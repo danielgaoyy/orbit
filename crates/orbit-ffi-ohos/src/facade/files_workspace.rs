@@ -276,4 +276,16 @@ impl OhosCoreFacade {
             req.updated_by,
         ))
     }
+
+    pub fn resolve_media_url_json(
+        &self,
+        host_id: &str,
+        cwd: &str,
+        path: &str,
+    ) -> Result<String, String> {
+        require_non_empty("resolve_media_url", host_id, "host_id")?;
+        require_non_empty("resolve_media_url", path, "path")?;
+        let view = self.inner.resolve_media_url(host_id, cwd, path)?;
+        to_json(&view)
+    }
 }

@@ -41,7 +41,7 @@ fn normalize_detected_url(raw: &str) -> String {
 }
 
 pub(super) fn collect_local_urls(text: &str, out: &mut Vec<String>) {
-    if text.is_empty() || out.len() >= 8 {
+    if text.is_empty() || out.len() >= 8 || !text.contains("://") {
         return;
     }
     let lower = text.to_ascii_lowercase();
@@ -370,7 +370,7 @@ pub(super) fn collect_session_urls_from_text(
     pr_map: &mut HashMap<String, SessionPullRequestView>,
     mut link_map: Option<&mut HashMap<String, SessionLinkView>>,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || !text.contains("://") {
         return;
     }
     let lower = text.to_ascii_lowercase();
@@ -555,7 +555,7 @@ fn collect_prose_urls(
     pr_map: &mut HashMap<String, SessionPullRequestView>,
     link_map: &mut HashMap<String, SessionLinkView>,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || !text.contains("://") {
         return;
     }
     let prose = strip_markdown_code_regions(text);

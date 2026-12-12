@@ -3953,3 +3953,50 @@ fn resolve_agent_activity_state_enforces_strict_orthogonality() {
         AgentActivityState::Closed
     );
 }
+
+#[test]
+fn media_binary_frame_and_read_media_range_wire_roundtrip() {
+    let req_id = Uuid::new_v4();
+    let msg = WireMessage::ReadMediaRange {
+        request_id: req_id,
+        cwd: "/repo".into(),
+        path: "clips/demo.mp4".into(),
+        offset_bytes: 65_536,
+        max_bytes: 524_288,
+        expected_etag: Some("etag-42".into()),
+    };
+    let z = msg.encode_zstd(3).expect("encode ReadMediaRange");
+    match WireMessage::decode_zstd(&z).expect("decode ReadMediaRange") {
+        WireMessage::ReadMediaRange {
+            request_id,
+            cwd,
+            path,
+            offset_bytes,
+            max_bytes,
+            expected_etag,
+        } => {
+            assert_eq!(request_id, req_id);
+            assert_eq!(cwd, "/repo");
+            assert_eq!(path, "clips/demo.mp4");
+            assert_eq!(offset_bytes, 65_536);
+            assert_eq!(max_bytes, 524_288);
+            assert_eq!(expected_etag.as_deref(), Some("etag-42"));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let frame = MediaBinaryFrame {
+        request_id: req_id,
+        total_size_bytes: 1_048_576,
+        offset_bytes: 65_536,
+        flags: MEDIA_FRAME_FLAG_EOF,
+        mime_type: "video/mp4".into(),
+        etag: "etag-42".into(),
+        data: vec![0x00, 0x01, 0x02, 0x03, 0xFE, 0xFF],
+    };
+    let encoded = frame.encode();
+    let decoded = MediaBinaryFrame::decode(&encoded).expect("decode MediaBinaryFrame");
+    assert_eq!(decoded, frame);
+    assert!(decoded.is_eof());
+    assert!(!decoded.is_etag_mismatch());
+}

@@ -39,6 +39,7 @@ ffi_from_data_enum!(RichBlockView => FfiRichBlock {
     BlockQuote { vec spans, .. },
     Table { vec alignments, vec headers, vec rows, .. },
     MathBlock { tex, math_ml, unicode_fallback, content_hash },
+    Media { url, alt, media_kind, content_hash },
     HorizontalRule,
 });
 ffi_bi_enum!(DiffLineKind <=> FfiDiffLineKind { Meta, HunkHeader, Context, Added, Removed });

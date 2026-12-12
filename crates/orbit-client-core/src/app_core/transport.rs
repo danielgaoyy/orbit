@@ -524,6 +524,7 @@ impl OrbitAppCore {
                     }
                     fail_pending_host_requests(h, "Host session replaced before request completed");
                     h.session = Some(handle.clone());
+                    self.media_server.clear_host_legacy_fallback(host_id);
                     h.board_cas_supported = false;
                     h.caught_up_agents.clear();
                     h.slot_attach_dispatched_gen.clear();

@@ -3129,6 +3129,26 @@
       "value": "複雑な数式"
     },
     {
+      "name": "media_play",
+      "value": "再生"
+    },
+    {
+      "name": "media_tap_play_audio",
+      "value": "タップして音声を再生"
+    },
+    {
+      "name": "media_tap_play_video",
+      "value": "タップして動画を再生"
+    },
+    {
+      "name": "media_tap_preview",
+      "value": "タップしてプレビュー"
+    },
+    {
+      "name": "media_tap_view_pdf",
+      "value": "タップして PDF を表示"
+    },
+    {
       "name": "model_picker_refresh_a11y",
       "value": "モデル一覧を更新"
     },

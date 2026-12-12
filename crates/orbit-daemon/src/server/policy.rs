@@ -438,6 +438,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::ListWorkspaceFiles { request_id, .. }
         | WireMessage::SearchWorkspaceSymbols { request_id, .. }
         | WireMessage::ReadWorkspaceFile { request_id, .. }
+        | WireMessage::ReadMediaRange { request_id, .. }
         | WireMessage::WriteWorkspaceFile { request_id, .. }
         | WireMessage::CreateWorkspaceEntry { request_id, .. }
         | WireMessage::RenameWorkspaceEntry { request_id, .. }

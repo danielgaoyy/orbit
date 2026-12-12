@@ -917,7 +917,58 @@ export interface RichBlockDto {
   tex?: string;
   math_ml?: string;
   unicode_fallback?: string | null;
+  url?: string;
+  alt?: string;
+  media_kind?: string;
   content_hash?: string;
+}
+
+export interface MediaUrlDto {
+  url: string;
+  modality: string;
+  mime_type: string;
+  filename: string;
+}
+
+export type OrbitMediaModality = '' | 'image' | 'video' | 'audio' | 'pdf';
+
+export function inferMediaModalityFromPath(rawPath: string): OrbitMediaModality {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const hashIdx = trimmed.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? trimmed.substring(0, hashIdx) : trimmed;
+  const qIdx = withoutHash.indexOf('?');
+  const clean = qIdx >= 0 ? withoutHash.substring(0, qIdx) : withoutHash;
+  const dot = clean.lastIndexOf('.');
+  if (dot < 0 || dot === clean.length - 1) {
+    return '';
+  }
+  const ext = clean.substring(dot + 1).toLowerCase();
+  if (
+    ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' ||
+    ext === 'gif' || ext === 'bmp' || ext === 'ico' || ext === 'avif' ||
+    ext === 'heic' || ext === 'heif'
+  ) {
+    return 'image';
+  }
+  if (
+    ext === 'mp4' || ext === 'm4v' || ext === 'mov' || ext === 'webm' ||
+    ext === 'mkv' || ext === 'ogv' || ext === '3gp'
+  ) {
+    return 'video';
+  }
+  if (
+    ext === 'mp3' || ext === 'm4a' || ext === 'wav' || ext === 'ogg' ||
+    ext === 'oga' || ext === 'opus' || ext === 'flac' || ext === 'aac'
+  ) {
+    return 'audio';
+  }
+  if (ext === 'pdf') {
+    return 'pdf';
+  }
+  return '';
 }
 
 export interface DiffLineDto {

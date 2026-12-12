@@ -1576,6 +1576,15 @@ enum OrbitStageRowBuilder {
         var seenIds: Set<String> = []
         var anyEmittedYet = hasPriorRows
 
+        let resolvedActiveTurnKey: String? = {
+            if let explicit = activeTurnKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty,
+               turns.contains(where: { $0.key == explicit }) {
+                return explicit
+            }
+            return lastTurnKey
+        }()
+
         for turnOffset in start..<turns.count {
             let turn = turns[turnOffset]
             var turnRows: [StageDisplayRow] = []
@@ -1610,14 +1619,6 @@ enum OrbitStageRowBuilder {
                 ))
             }
 
-            let resolvedActiveTurnKey: String? = {
-                if let explicit = activeTurnKey?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !explicit.isEmpty,
-                   turns.contains(where: { $0.key == explicit }) {
-                    return explicit
-                }
-                return lastTurnKey
-            }()
             let isLastTurn = (turn.key == lastTurnKey)
             let isTurnActive = isLatestTurnActive && (turn.key == resolvedActiveTurnKey)
             let isFirstTurn = (turn.key == firstTurnKey)
@@ -2192,7 +2193,7 @@ enum OrbitStageRowBuilder {
                     )
                 }
                 chunkIndex += 1
-            case .table, .mathBlock, .blockQuote, .horizontalRule:
+            case .table, .mathBlock, .media, .blockQuote, .horizontalRule:
                 flushProseChunk()
                 let version = blockChunkVersion([block])
                 let spacing: StageDisplayRowSpacing = chunkIndex == 0 ? .sectionGap : .blockGap
@@ -2347,6 +2348,9 @@ enum OrbitStageRowBuilder {
             case let .mathBlock(tex, _, _, _):
                 let clean = tex.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty { parts.append("$$\n\(clean)\n$$") }
+            case let .media(url, alt, _, _):
+                let label = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                parts.append(label.isEmpty ? url : "\(label) (\(url))")
             case let .table(_, headers, rows):
                 let headerLine = headers.map { $0.spans.map(\.text).joined() }.joined(separator: " | ")
                 if !headerLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2372,6 +2376,8 @@ enum OrbitStageRowBuilder {
                 return "cb:\(language):\(diagramKind ?? ""):\(contentHash)"
             case let .mathBlock(_, _, _, contentHash) where !contentHash.isEmpty:
                 return "mb:\(contentHash)"
+            case let .media(_, _, mediaKind, contentHash) where !contentHash.isEmpty:
+                return "md:\(mediaKind):\(contentHash)"
             default:
                 break
             }
@@ -2387,6 +2393,10 @@ enum OrbitStageRowBuilder {
                 hasher.combine(contentHash)
             case let .mathBlock(_, _, _, contentHash) where !contentHash.isEmpty:
                 hasher.combine(UInt8(8))
+                hasher.combine(contentHash)
+            case let .media(_, _, mediaKind, contentHash) where !contentHash.isEmpty:
+                hasher.combine(UInt8(9))
+                hasher.combine(mediaKind)
                 hasher.combine(contentHash)
             default:
                 hasher.combine(block)
@@ -3842,7 +3852,7 @@ struct StageScopedConversationView: View {
                 onOpenFile: { path in
                     imageGalleryPresentation = nil
                     DispatchQueue.main.async {
-                        actions.openWorkspaceFiles(initialPath: path, line: nil)
+                        actions.openWorkspaceFiles(initialPath: path, line: nil, forceFileViewer: true)
                     }
                 },
                 onDismiss: {

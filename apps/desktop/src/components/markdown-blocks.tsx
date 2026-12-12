@@ -12,7 +12,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Play } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Film, Maximize2, Music, Play } from "lucide-react";
 import { InlineMathSpan, MathBlockView } from "@/components/math-block";
 
 const LazyDiagramBlock = lazy(() =>
@@ -39,7 +39,9 @@ import {
   type TableCellView,
   type TableRowView,
   detectDiagramKind,
+  orbitIpc,
 } from "@/lib/orbit-ipc";
+import { basenameOfPath } from "@/lib/media-utils";
 import { openOrbitLink, parseOrbitLinkTarget, prefetchOrbitLink } from "@/lib/file-links";
 import {
   cancelHoverPrefetch,
@@ -198,10 +200,186 @@ function richBlockIsEqual(a: RichBlockView, b: RichBlockView): boolean {
       );
     case "math_block":
       return b.kind === "math_block" && a.tex === b.tex && a.math_ml === b.math_ml;
+    case "media":
+      return (
+        b.kind === "media" &&
+        a.url === b.url &&
+        (a.alt ?? "") === (b.alt ?? "") &&
+        a.media_kind === b.media_kind
+      );
     case "horizontal_rule":
       return b.kind === "horizontal_rule";
   }
 }
+
+const InlineMediaBlock = memo(function InlineMediaBlock({
+  url,
+  alt,
+  mediaKind,
+}: {
+  url: string;
+  alt?: string;
+  mediaKind: string;
+}) {
+  const linkCtx = useContext(MarkdownLinkContext);
+  const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
+  const selectedCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
+  const hostId = linkCtx?.hostId || selectedHostId || "";
+  const cwd = linkCtx?.cwd || selectedCwd || "~";
+
+  const isExternal = /^https?:\/\//i.test(url.trim());
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(isExternal ? url.trim() : null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const clean = url.trim();
+    if (/^https?:\/\//i.test(clean)) {
+      setResolvedUrl(clean);
+      setFailed(false);
+      return;
+    }
+    if (!hostId || !clean) {
+      setResolvedUrl(null);
+      return;
+    }
+    let cancelled = false;
+    setFailed(false);
+    void orbitIpc
+      .resolveMediaUrl(hostId, cwd, clean)
+      .then((res) => {
+        if (!cancelled) {
+          setResolvedUrl(res?.url ?? null);
+          if (!res?.url) setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostId, cwd, url]);
+
+  const label = alt?.trim() || basenameOfPath(url);
+  const openInViewer = useCallback(() => {
+    const kind =
+      mediaKind === "video" || mediaKind === "audio" || mediaKind === "pdf"
+        ? mediaKind
+        : "image";
+    orbitActions.openMediaPreview({
+      kind,
+      filename: label,
+      path: isExternal ? null : url,
+      hostId: isExternal ? null : hostId,
+      cwd: isExternal ? null : cwd,
+      localUrl: resolvedUrl,
+    });
+  }, [mediaKind, label, isExternal, url, hostId, cwd, resolvedUrl]);
+
+  if (mediaKind === "video") {
+    return (
+      <figure className="my-2 flex flex-col gap-1.5">
+        <div className="bg-surface-recessed relative w-fit max-w-full overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
+          {resolvedUrl && !failed ? (
+            <>
+              <video
+                src={resolvedUrl}
+                controls
+                playsInline
+                preload="metadata"
+                onError={() => setFailed(true)}
+                className="block max-h-[380px] max-w-full bg-black object-contain"
+              />
+              <button
+                type="button"
+                onClick={openInViewer}
+                title="Open fullscreen player"
+                aria-label="Open fullscreen player"
+                className="absolute top-2 right-2 flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+              >
+                <Maximize2 className="size-3.5" />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={openInViewer}
+              className="text-ink-secondary hover:text-ink-primary flex cursor-pointer items-center gap-2 px-3.5 py-2.5 text-[13px]"
+            >
+              <Film className="size-4 shrink-0 opacity-75" />
+              <span className="truncate">{label}</span>
+            </button>
+          )}
+        </div>
+        {alt?.trim() && (
+          <figcaption className="text-ink-tertiary px-0.5 text-[11px]">{alt.trim()}</figcaption>
+        )}
+      </figure>
+    );
+  }
+
+  if (mediaKind === "audio") {
+    return (
+      <div className="bg-surface-recessed border-border-subtle my-2 flex max-w-[460px] items-center gap-2.5 rounded-xl border px-3 py-2">
+        <Music className="text-ink-tertiary size-4 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="text-ink-primary truncate text-[12px] font-medium">{label}</div>
+          {resolvedUrl && !failed ? (
+            <audio
+              src={resolvedUrl}
+              controls
+              preload="metadata"
+              onError={() => setFailed(true)}
+              className="mt-1 h-8 w-full"
+            />
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={openInViewer}
+          title="Open audio player"
+          aria-label="Open audio player"
+          className="text-ink-tertiary hover:text-ink-primary flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+        >
+          <Maximize2 className="size-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <figure className="my-2 flex flex-col gap-1.5">
+      {resolvedUrl && !failed ? (
+        <button
+          type="button"
+          onClick={openInViewer}
+          className="group relative block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl bg-surface-recessed text-left ring-1 ring-black/10 ring-inset transition-transform duration-150 active:scale-[0.99] dark:ring-white/10"
+          aria-label={`Preview image ${label}`}
+        >
+          <img
+            src={resolvedUrl}
+            alt={label}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailed(true)}
+            className="block max-h-[380px] max-w-full object-contain"
+          />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={openInViewer}
+          className="bg-surface-recessed border-border-subtle text-ink-secondary hover:text-ink-primary flex w-fit max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-[12.5px]"
+        >
+          <span className="truncate">{label}</span>
+        </button>
+      )}
+      {alt?.trim() && (
+        <figcaption className="text-ink-tertiary px-0.5 text-[11px]">{alt.trim()}</figcaption>
+      )}
+    </figure>
+  );
+});
 
 const InlineSpans = memo(
   function InlineSpans({ spans }: { spans: InlineSpanView[] }) {
@@ -1048,6 +1226,8 @@ function renderGroupedNodeContent(
       );
     case "math_block":
       return <MathBlockView tex={block.tex} mathMl={block.math_ml} settled={settled} />;
+    case "media":
+      return <InlineMediaBlock url={block.url} alt={block.alt} mediaKind={block.media_kind} />;
     case "horizontal_rule":
       return <hr className="border-border-subtle my-3.5 first:mt-0 last:mb-0 select-none" />;
     case "list_item":

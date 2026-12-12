@@ -107,6 +107,7 @@ import {
   QueuedPromptDto,
   QueuedPromptItem,
   QuotedDiffSnippet,
+  MediaUrlDto,
   PrimaryRouterSelectionDto,
   ReadWorkspaceFileRequestDto,
   RegisterPushDeviceRequestDto,
@@ -158,6 +159,7 @@ import {
   WorkspaceDto,
   WorkspaceEventRecordDto,
   WorkspaceFileViewDto,
+  inferMediaModalityFromPath,
   WorkspaceFileWriteResultDto,
   WorkspaceScriptInfoDto,
   WorktreeHandoffOutcomeDto,
@@ -4066,6 +4068,46 @@ export class OrbitHarmonyStore {
       kind: 'image_viewer',
       imageUri: cleanUri,
       imageLabel: imageLabel
+    });
+    this.triggerHapticPreset('selection');
+  }
+
+  public resolveMediaUrl(hostId: string, cwd: string, path: string): MediaUrlDto | null {
+    const cleanHost = hostId.trim();
+    const cleanPath = nonBlankPath(path);
+    if (cleanHost.length === 0 || cleanPath.length === 0) {
+      return null;
+    }
+    const cleanCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~';
+    const bridge = this.bridge;
+    if (bridge === null) {
+      return null;
+    }
+    try {
+      const rawJson = bridge.resolveMediaUrlJson(cleanHost, cleanCwd, cleanPath);
+      if (rawJson.length === 0) {
+        return null;
+      }
+      const parsed = JSON.parse(rawJson) as MediaUrlDto;
+      if (parsed !== null && typeof parsed.url === 'string' && parsed.url.length > 0) {
+        return parsed;
+      }
+    } catch (_err) {
+      // Graceful fallback to legacy Base64 path when unavailable
+    }
+    return null;
+  }
+
+  public openMediaViewerModal(mediaUrl: string, title: string = '', mediaKind: string = 'video'): void {
+    const cleanUrl = mediaUrl.trim();
+    if (cleanUrl.length === 0) {
+      return;
+    }
+    this.shellStore.openModal({
+      kind: 'media_viewer',
+      mediaUrl: cleanUrl,
+      mediaKind: mediaKind,
+      title: title
     });
     this.triggerHapticPreset('selection');
   }
@@ -14057,7 +14099,8 @@ export class OrbitHarmonyStore {
     cwd: string,
     filePath: string,
     focusLine?: number | null,
-    focusEndLine?: number | null
+    focusEndLine?: number | null,
+    forceFileViewer: boolean = false
   ): void {
     const cleanHost = hostId.trim();
     const cleanPath = nonBlankPath(filePath);
@@ -14066,6 +14109,22 @@ export class OrbitHarmonyStore {
     }
     const rawCwd = nonBlankPath(cwd);
     const cleanCwd = rawCwd.length > 0 ? rawCwd : '~';
+    if (!forceFileViewer && (focusLine === undefined || focusLine === null)) {
+      const modality = inferMediaModalityFromPath(cleanPath);
+      if (modality === 'image') {
+        const resolved = this.resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
+        if (resolved !== null) {
+          this.openImageViewerModal(resolved.url, basenameOfPath(cleanPath));
+          return;
+        }
+      } else if (modality === 'video' || modality === 'audio') {
+        const resolved = this.resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
+        if (resolved !== null) {
+          this.openMediaViewerModal(resolved.url, basenameOfPath(cleanPath), modality);
+          return;
+        }
+      }
+    }
     const tab: OrbitSidePanelTab = {
       tabId: canonicalFileTabId(cleanHost, cleanCwd, cleanPath),
       kind: 'file',

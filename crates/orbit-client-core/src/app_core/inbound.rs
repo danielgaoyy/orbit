@@ -2026,14 +2026,7 @@ impl OrbitAppCore {
                             state.observe_outline_prompt(event);
                         }
                         let list = state.timelines.entry(agent_id.clone()).or_default();
-                        let mut combined = std::mem::take(list).into_owned_events();
-                        combined.extend(events);
-                        combined.sort_by_key(|e| (e.seq == 0, e.seq));
-                        let mut rebuilt = Vec::with_capacity(combined.len());
-                        for ev in combined {
-                            coalesce_or_push_timeline(&mut rebuilt, ev);
-                        }
-                        *list = rebuilt.into();
+                        let _ = list.prepend_older(events);
                         state.mark_stage_dirty(&agent_id, 0, true);
                     }
                     push_notify_timeline(agent_id);

@@ -2119,6 +2119,13 @@ export type RichBlockView =
       unicode_fallback?: string;
       content_hash?: string;
     }
+  | {
+      kind: "media";
+      url: string;
+      alt?: string;
+      media_kind: "image" | "video" | "audio" | string;
+      content_hash?: string;
+    }
   | { kind: "horizontal_rule" };
 
 export type DiffLineKind = "meta" | "hunk_header" | "context" | "added" | "removed";
@@ -2602,6 +2609,51 @@ export type GitMutationOutcome =
   | ({ kind: "stash_mutated" } & GitStashMutationResult)
   | ({ kind: "rebase_action" } & GitRebaseActionResult)
   | ({ kind: "conflict_resolved" } & GitResolveConflictResult);
+
+export interface AgentStagePrependRequest {
+  host_id: string;
+  agent_id: string;
+  since_revision: number;
+  since_aux_revision?: number | null;
+  known_first_turn_key: string;
+  known_second_turn_key?: string;
+  known_tail_turn_key?: string;
+  known_turn_count: number;
+  known_latest_seq?: number | null;
+  omit_session_diffs?: boolean;
+}
+
+export interface AgentStagePrependDeltaView {
+  revision: number;
+  host_id: string;
+  agent: AgentCardView | null;
+  fallback_full: boolean;
+  replace_head_count: number;
+  prepended_turns: StageTurnView[];
+  tail_replace_from_turn_index: number;
+  tail_changed_turns: StageTurnView[];
+  total_turn_count: number;
+  window_start_turn_index: number;
+  has_older_turns: boolean;
+  has_older_history: boolean;
+  oldest_loaded_seq: number;
+  latest_seq: number;
+  aux_revision: number;
+  aux_unchanged: boolean;
+  pending_permissions: TimelineItemView[];
+  pending_questions: TimelineItemView[];
+  pending_plan_approval?: PendingPlanApprovalView | null;
+  session_turn_diffs: DiffFileView[];
+  insights: SessionInsightsView;
+  active_turn_key?: string | null;
+}
+
+export interface MediaUrlView {
+  url: string;
+  modality: "image" | "video" | "audio" | "pdf" | "unknown" | string;
+  mime_type: string;
+  filename: string;
+}
 
 export interface WorkspaceFileView {
   host_id: string;

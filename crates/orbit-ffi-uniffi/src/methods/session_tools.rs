@@ -362,6 +362,15 @@ impl OrbitMobileCore {
         ffi_res(self.inner.read_workspace_file_blocking(&host_id, &cwd, &path))
     }
 
+    pub fn resolve_media_url(
+        &self,
+        host_id: String,
+        cwd: String,
+        path: String,
+    ) -> Result<FfiMediaUrl, FfiOrbitError> {
+        ffi_res(self.inner.resolve_media_url(&host_id, &cwd, &path))
+    }
+
     pub fn write_workspace_file(
         &self,
         req: FfiWriteWorkspaceFileRequest,

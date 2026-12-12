@@ -21,6 +21,8 @@ pub mod export;
 #[cfg(feature = "native")]
 pub mod logging;
 pub mod math;
+#[cfg(feature = "native")]
+pub(crate) mod media_server;
 pub mod personal_agent;
 pub mod render;
 pub mod sidebar;

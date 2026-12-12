@@ -459,6 +459,89 @@ public final class OrbitStageStreamState: ObservableObject {
             }
         }
 
+        // Fast O(K) incremental head-prepend path: when older turns are prepended onto an unchanged
+        // suffix (`lastFlattenedTurns[0]` or `[1]` aligns at `shift > 0`), only flatten the newly
+        // prepended prefix + boundary turn and reuse `cachedTurnSlices[keepFrom...]` directly on
+        // `@MainActor` instead of re-flattening and deep-comparing all `0..<N` turns.
+        if let prevOpts = lastFlattenedOptions,
+           prevOpts.matchesGlobalFields(of: options),
+           !lastFlattenedTurns.isEmpty,
+           cachedTurnSlices.count == lastFlattenedTurns.count,
+           turns.count > lastFlattenedTurns.count {
+            let oldFirstKey = lastFlattenedTurns[0].key
+            let oldSecondKey = lastFlattenedTurns.count > 1 ? lastFlattenedTurns[1].key : nil
+            let prependAlignment: (prefixEndTurn: Int, keptOldStart: Int)? = {
+                if let idx = turns.firstIndex(where: { $0.key == oldFirstKey }), idx > 0 {
+                    let oldSuffixCount = lastFlattenedTurns.count - 1
+                    if idx + 1 + oldSuffixCount == turns.count
+                        && (oldSecondKey == nil || turns[idx + 1].key == oldSecondKey) {
+                        return (idx + 1, 1)
+                    }
+                }
+                if let secondKey = oldSecondKey,
+                   let sIdx = turns.firstIndex(where: { $0.key == secondKey }), sIdx >= 2 {
+                    let oldSuffixCount = lastFlattenedTurns.count - 1
+                    if sIdx + oldSuffixCount == turns.count {
+                        return (sIdx, 1)
+                    }
+                }
+                return nil
+            }()
+
+            if let (prefixEndTurn, keptOldStart) = prependAlignment,
+               keptOldStart < cachedTurnSlices.count,
+               prefixEndTurn <= turns.count {
+                let tailUnchanged = lastFlattenedTurns.last?.key == turns.last?.key
+                    && prevOpts == options
+                    && lastFlattenedTurns[keptOldStart...].elementsEqual(
+                        turns[prefixEndTurn...],
+                        by: { $0.key == $1.key && $0.anchorSeq == $1.anchorSeq }
+                    )
+                if tailUnchanged {
+                    let nextFirstStepKey = OrbitStageRowBuilder.firstStepBearingTurnKey(
+                        in: turns,
+                        isPersonalAgentSession: options.isPersonalAgentSession
+                    )
+                    let prefixTurns = Array(turns[..<prefixEndTurn])
+                    let newPrefixSlices = OrbitStageRowBuilder.flattenTurnRange(
+                        turns: prefixTurns,
+                        fromTurnIndex: 0,
+                        isLatestTurnActive: false,
+                        activeTurnKey: options.activeTurnKey,
+                        agentStatusLabel: nil,
+                        hasLiveBackgroundTasks: false,
+                        stepDisplayMode: options.stepDisplayMode,
+                        isPersonalAgentSession: options.isPersonalAgentSession,
+                        firstStepBearingTurnKeyOverride: nextFirstStepKey,
+                        hasFirstStepBearingOverride: true
+                    )
+                    var nextSlices: [[StageDisplayRow]] = []
+                    nextSlices.reserveCapacity(newPrefixSlices.count + (cachedTurnSlices.count - keptOldStart))
+                    nextSlices.append(contentsOf: newPrefixSlices)
+                    nextSlices.append(contentsOf: cachedTurnSlices[keptOldStart...])
+
+                    let totalRows = nextSlices.reduce(0) { $0 + $1.count }
+                    var nextRows: [StageDisplayRow] = []
+                    nextRows.reserveCapacity(totalRows)
+                    for slice in nextSlices {
+                        nextRows.append(contentsOf: slice)
+                    }
+
+                    lastFlattenedTurns = turns
+                    lastFlattenedOptions = options
+                    cachedTurnSlices = nextSlices
+                    cachedFirstStepBearingTurnKey = nextFirstStepKey
+                    if emitWillChange {
+                        objectWillChange.send()
+                    }
+                    cachedFlattenedRows = nextRows
+                    cachedRowIndexById = Self.buildRowIndexById(nextRows)
+                    rowsVersion &+= 1
+                    return true
+                }
+            }
+        }
+
         let (nextSlices, nextRows, firstStepKey) = Self.flattenAllSlices(turns: turns, options: options)
         lastFlattenedTurns = turns
         lastFlattenedOptions = options
@@ -982,8 +1065,8 @@ extension OrbitIosStore {
     /// 3. Dispatches `loadOlderAgentTimeline(..., limitEvents: 48)` for remote/replica history and applies the arriving
     ///    `FfiAgentStagePrependDelta` cleanly, falling back to `loadOlderStageTurns()` if `fallbackFull` is returned.
     public func loadOlderStagePrependParity(
-        localPageSize: UInt32 = 8,
-        remoteEventStep: UInt32 = 48,
+        localPageSize: UInt32 = 20,
+        remoteEventStep: UInt32 = 200,
         managedLoadingGeneration: UInt64? = nil
     ) async -> OrbitOlderStageLoadResult {
         guard (managedLoadingGeneration != nil || !stageState.isLoadingOlderTurns),
@@ -1005,11 +1088,15 @@ extension OrbitIosStore {
         let ownsLoadingIndicator = managedLoadingGeneration == nil
         let loadGeneration = managedLoadingGeneration ?? stageState.beginLoadingOlderTurns()
         var handedOffToFallback = false
+        var appliedIncrementalPrepend = false
         defer {
             if ownsLoadingIndicator && !handedOffToFallback {
                 stageState.endLoadingOlderTurns(generation: loadGeneration)
             }
-            if !handedOffToFallback, isScopeCurrent(scope), selectedAgentId == agentId, stageSelectionGeneration == selectionGeneration {
+            if !handedOffToFallback && !appliedIncrementalPrepend,
+               isScopeCurrent(scope),
+               selectedAgentId == agentId,
+               stageSelectionGeneration == selectionGeneration {
                 scheduleStageReloadAfterPrepend(hostId: hostId, agentId: agentId)
             }
         }
@@ -1049,6 +1136,7 @@ extension OrbitIosStore {
                 )
                 let added = stageState.applyPrependedTurnSlice(slice, newWindowStart: start, hostId: hostId)
                 guard added > 0 else { return .noProgress(hasOlderHistory: stageState.effectiveHasOlderHistory) }
+                appliedIncrementalPrepend = true
                 refreshStageProjection()
                 let nextFirstKey = stageState.agentStage?.turns.first?.key ?? ""
                 return .prepended(
@@ -1115,6 +1203,7 @@ extension OrbitIosStore {
             )
             switch stageState.applyPrependDelta(delta, hostId: hostId) {
             case let .applied(added, headChanged, seqAdvanced, hasOlder):
+                appliedIncrementalPrepend = true
                 refreshStageProjection()
                 updateActivePendingDecisions()
                 syncLiveActivityFromFleetState(stageAgent: delta.agent)
@@ -1133,7 +1222,6 @@ extension OrbitIosStore {
             }
         }
 
-        if let immediate = await probeHistory(allowFallback: false) { return immediate }
         guard scopeIsCurrent() else { return .skipped }
         // Install the continuation before dispatch so an immediate replica notification is retained.
         let notifications = stageState.olderHistoryNotifications(hostId: hostId, agentId: agentId)

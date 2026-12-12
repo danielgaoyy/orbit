@@ -71,6 +71,7 @@ data class StageMergeOutcome(
     val hasOlderHistory: Boolean = hasOlderTurns,
     val activeTurnKey: String? = null,
     val pendingPlanApproval: FfiPendingPlanApproval? = null,
+    val windowStartTurnIndex: UInt = 0u,
 )
 
 /**
@@ -240,6 +241,7 @@ object StageDeltaReducer {
             hasOlderHistory = effectiveOlderHistory,
             activeTurnKey = delta.activeTurnKey,
             pendingPlanApproval = resolvedPlanApproval,
+            windowStartTurnIndex = delta.windowStartTurnIndex,
         )
     }
 
@@ -352,16 +354,20 @@ object StageDeltaReducer {
 }
 
 /**
- * Loads one screen (~48 events) of older timeline history using `agent_stage_prepend_delta`
- * with `omitSessionDiffs = true` and `knownLatestSeq` so active tails and session diffs are
- * never redundantly re-serialized on scroll-up pagination (`H-10`).
+ * Loads one screen of older timeline history:
+ * 1. Fast local window expansion (`agent_stage_turns_slice`, 20 turns, <2ms, zero network RPC)
+ *    when `stageWindowStartTurnIndex > 0`.
+ * 2. Otherwise dispatches a remote page fetch (`limitEvents = 200`) and commits synchronous
+ *    cache hits directly into `OrbitAndroidStore._state` (or parks `markAwaitingRemoteOlderPrepend`
+ *    without a wasted pre-reply `agentStagePrependDelta` call).
  */
 suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
     hostId: String,
     agentId: String,
     currentStage: FfiAgentStage,
     sinceAuxRevision: ULong?,
-    limitEvents: UInt = 48u,
+    limitEvents: UInt = 200u,
+    localPageSize: UInt = 20u,
 ): StageLoadOlderParityResult {
     val emptyResult = StageLoadOlderParityResult(
         outcome = null,
@@ -380,6 +386,66 @@ suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
     if (!isTargetStillCurrent()) return emptyResult
 
     return withContext(Dispatchers.IO) {
+        // 1. Instant local turn-window reveal when Rust already holds older turns locally.
+        val currentWindowStart = state.value.stageWindowStartTurnIndex
+        if (currentWindowStart > 0u) {
+            val step = localPageSize.coerceAtLeast(1u)
+            val nextWindowStart = if (currentWindowStart > step) currentWindowStart - step else 0u
+            val sliceCount = currentWindowStart - nextWindowStart
+            val olderSlice = try {
+                activeCore.agentStageTurnsSlice(
+                    hostId = hostId,
+                    agentId = agentId,
+                    startTurnIndex = nextWindowStart,
+                    count = sliceCount,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (!isTargetStillCurrent()) return@withContext emptyResult
+            if (olderSlice.isNotEmpty()) {
+                val existingKeys = currentStage.turns.asSequence().map { it.key }.toHashSet()
+                val dedupedOlder = olderSlice.filter { it.key !in existingKeys }
+                val mergedTurns = ArrayList<FfiStageTurn>(dedupedOlder.size + currentStage.turns.size).apply {
+                    addAll(dedupedOlder)
+                    addAll(currentStage.turns)
+                }
+                val mergedStage = currentStage.copy(turns = mergedTurns)
+                val earliest = mergedTurns.firstOrNull()?.let { StageDeltaReducer.earliestSeqInTurn(it) }
+                    ?: state.value.stageOldestLoadedSeq
+                val moreLocal = nextWindowStart > 0u
+                val moreRemote = moreLocal ||
+                    state.value.stageHasOlderTurns ||
+                    StageDeltaReducer.outlineProvesOlder(mergedStage, earliest)
+                val localOutcome = StagePrependOutcome(
+                    stage = mergedStage,
+                    hasOlderTurns = moreLocal,
+                    hasOlderHistory = moreRemote,
+                    oldestLoadedSeq = earliest,
+                    auxRevision = sinceAuxRevision ?: state.value.stageAuxRevision,
+                    prependedTurnCount = dedupedOlder.size,
+                    replacedHeadCount = 0,
+                    activeTurnKey = null,
+                    pendingPlanApproval = mergedStage.pendingPlanApproval,
+                )
+                commitStagePrependOutcome(
+                    hostId = hostId,
+                    agentId = agentId,
+                    outcome = localOutcome,
+                    windowStartTurnIndex = nextWindowStart,
+                )
+                return@withContext StageLoadOlderParityResult(
+                    outcome = localOutcome,
+                    requestedRemoteLoad = false,
+                    usedFallbackFull = false,
+                )
+            }
+        }
+
+        // 2. Dispatch remote older-history fetch; avoid wasting a pre-reply `agentStagePrependDelta`
+        //    when an async remote fetch was just queued and will arrive via `TimelineChanged`.
         val requestedRemote = try {
             activeCore.loadOlderAgentTimeline(hostId, agentId, limitEvents)
         } catch (ce: CancellationException) {
@@ -388,6 +454,15 @@ suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
             false
         }
         if (!isTargetStillCurrent()) return@withContext emptyResult
+
+        if (requestedRemote) {
+            markAwaitingRemoteOlderPrepend(hostId, agentId)
+            return@withContext StageLoadOlderParityResult(
+                outcome = null,
+                requestedRemoteLoad = true,
+                usedFallbackFull = false,
+            )
+        }
 
         val turns = currentStage.turns
         val req = FfiAgentStagePrependRequest(
@@ -412,25 +487,26 @@ suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
         if (!isTargetStillCurrent()) return@withContext emptyResult
 
         if (delta == null) {
-            if (requestedRemote) {
-                markAwaitingRemoteOlderPrepend(hostId, agentId)
-            }
             return@withContext StageLoadOlderParityResult(
                 outcome = null,
-                requestedRemoteLoad = requestedRemote,
+                requestedRemoteLoad = false,
                 usedFallbackFull = true,
             )
         }
         val applied = StageDeltaReducer.applyStagePrependDelta(currentStage, hostId, agentId, delta)
         val result = StageLoadOlderParityResult(
             outcome = applied,
-            requestedRemoteLoad = requestedRemote,
+            requestedRemoteLoad = false,
             usedFallbackFull = delta.fallbackFull,
         )
-        if (result.isAwaitingRemoteTimeline) {
-            markAwaitingRemoteOlderPrepend(hostId, agentId)
-        } else if (applied != null && applied.madeHeadProgress) {
+        if (applied != null && applied.madeHeadProgress) {
             clearAwaitingRemoteOlderPrepend(hostId, agentId)
+            commitStagePrependOutcome(
+                hostId = hostId,
+                agentId = agentId,
+                outcome = applied,
+                windowStartTurnIndex = 0u,
+            )
         }
         result
     }

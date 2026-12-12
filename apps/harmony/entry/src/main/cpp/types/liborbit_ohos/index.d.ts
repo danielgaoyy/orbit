@@ -252,6 +252,7 @@ export class OrbitHarmonyCore {
   updateAgentJson(reqJson: string): void;
   getPrimaryRouterSelectionJson(): string;
   setPrimaryRouterSelectionJson(selectionJson?: string | null): string;
+  resolveMediaUrlJson(hostId: string, cwd: string, path: string): string;
   gitPushJson(reqJson: string): Promise<string>;
   gitDiscardFilesJson(reqJson: string): Promise<string>;
   highlightWorkspaceCodeJson(reqJson: string): string;

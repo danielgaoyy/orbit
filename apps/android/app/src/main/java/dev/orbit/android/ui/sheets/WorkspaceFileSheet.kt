@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButtonDefaults
@@ -118,6 +119,12 @@ import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.highlightWorkspaceCode
 import dev.orbit.android.store.readWorkspaceFileChunk
 import dev.orbit.android.ui.stage.MarkdownBlocks
+import dev.orbit.android.ui.stage.OrbitNativeMediaDialog
+import dev.orbit.android.ui.stage.OrbitNativeMediaKind
+import dev.orbit.android.ui.stage.OrbitNativeMediaRequest
+import dev.orbit.android.ui.stage.PromptGalleryItem
+import dev.orbit.android.ui.stage.PromptGalleryRequest
+import dev.orbit.android.ui.stage.PromptImageGalleryDialog
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
 import dev.orbit.android.ui.theme.OrbitLucideIcon
@@ -2111,6 +2118,7 @@ internal fun WorkspaceFileContent(
                     }
                 }
                 current.contentKind == "image" -> {
+                    var galleryOverlay by remember { mutableStateOf<PromptGalleryRequest?>(null) }
                     var decodedBitmap by remember(current.etag, current.content.length) {
                         mutableStateOf<ImageBitmap?>(null)
                     }
@@ -2151,7 +2159,15 @@ internal fun WorkspaceFileContent(
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(RoundedCornerShape(10.dp)),
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(role = Role.Image) {
+                                        galleryOverlay = PromptGalleryRequest(
+                                            hostId = host,
+                                            cwd = cwd,
+                                            items = listOf(PromptGalleryItem(label = path.substringAfterLast('/'), path = path)),
+                                            initialIndex = 0,
+                                        )
+                                    },
                             )
                             else -> BinaryOrUnavailableFileNotice(
                                 filename = path.substringAfterLast('/'),
@@ -2159,6 +2175,87 @@ internal fun WorkspaceFileContent(
                                 notice = stringResource(R.string.w2_tools_files_image_too_large),
                             )
                         }
+                    }
+                    galleryOverlay?.let { req ->
+                        PromptImageGalleryDialog(
+                            request = req,
+                            store = store,
+                            onDismiss = { galleryOverlay = null },
+                        )
+                    }
+                }
+                current.contentKind == "video" || current.contentKind == "audio" || current.contentKind == "pdf" -> {
+                    var nativeMediaOverlay by remember { mutableStateOf<OrbitNativeMediaRequest?>(null) }
+                    val mediaKind = when (current.contentKind) {
+                        "video" -> OrbitNativeMediaKind.VIDEO
+                        "audio" -> OrbitNativeMediaKind.AUDIO
+                        else -> OrbitNativeMediaKind.PDF
+                    }
+                    Box(
+                        modifier = bodySizeModifier
+                            .background(colors.code)
+                            .padding(OrbitSpacing.xl),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                        ) {
+                            OrbitLucideIcon(
+                                iconRes = when (mediaKind) {
+                                    OrbitNativeMediaKind.VIDEO -> OrbitLucideIcons.Film
+                                    OrbitNativeMediaKind.AUDIO -> OrbitLucideIcons.Music
+                                    else -> OrbitLucideIcons.FileText
+                                },
+                                contentDescription = null,
+                                tint = colors.primary,
+                                size = 32.dp,
+                            )
+                            Text(
+                                text = path.substringAfterLast('/'),
+                                style = typography.subheadSemiBold,
+                                color = colors.fgPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.MiddleEllipsis,
+                            )
+                            Text(
+                                text = formatFileBytes(context, current.sizeBytes),
+                                style = typography.meta,
+                                color = colors.fgMuted,
+                            )
+                            FilledTonalButton(
+                                onClick = {
+                                    val streamUrl = store.resolveMediaUrl(host, cwd, path)?.url
+                                    if (!streamUrl.isNullOrBlank()) {
+                                        nativeMediaOverlay = OrbitNativeMediaRequest(
+                                            kind = mediaKind,
+                                            hostId = host,
+                                            cwd = cwd,
+                                            path = path,
+                                            title = path.substringAfterLast('/'),
+                                            streamUrl = streamUrl,
+                                        )
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        if (mediaKind == OrbitNativeMediaKind.PDF) {
+                                            R.string.stage_media_open_pdf
+                                        } else {
+                                            R.string.stage_media_play
+                                        },
+                                    ),
+                                    style = typography.subheadMedium,
+                                )
+                            }
+                        }
+                    }
+                    nativeMediaOverlay?.let { req ->
+                        OrbitNativeMediaDialog(
+                            request = req,
+                            onDismiss = { nativeMediaOverlay = null },
+                        )
                     }
                 }
                 current.contentKind != "text" -> {

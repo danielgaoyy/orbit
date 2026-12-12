@@ -3129,6 +3129,26 @@
       "value": "复杂公式"
     },
     {
+      "name": "media_play",
+      "value": "播放"
+    },
+    {
+      "name": "media_tap_play_audio",
+      "value": "轻点播放音频"
+    },
+    {
+      "name": "media_tap_play_video",
+      "value": "轻点播放视频"
+    },
+    {
+      "name": "media_tap_preview",
+      "value": "轻点预览"
+    },
+    {
+      "name": "media_tap_view_pdf",
+      "value": "轻点查看 PDF"
+    },
+    {
       "name": "model_picker_refresh_a11y",
       "value": "刷新模型目录"
     },

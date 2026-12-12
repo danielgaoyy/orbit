@@ -12,6 +12,7 @@ export type OrbitModalRouteKind =
   | 'work_picker'
   | 'pa_briefing'
   | 'image_viewer'
+  | 'media_viewer'
   | 'diagram_viewer'
   | 'worktree_handoff'
   | 'workspace_scripts'
@@ -36,6 +37,8 @@ export interface OrbitModalRoute {
   imageGalleryUris?: string[];
   imageGalleryLabels?: string[];
   imageGalleryIndex?: number;
+  mediaUrl?: string;
+  mediaKind?: string;
   diagramKind?: string;
   diagramLanguage?: string;
   diagramSource?: string;
@@ -76,7 +79,7 @@ export const ORBIT_KEYCODE_META_LEFT: number = 2076;
 export const ORBIT_KEYCODE_META_RIGHT: number = 2077;
 
 export function isLightboxModalKind(kind: OrbitModalRouteKind | undefined): boolean {
-  return kind === 'image_viewer' || kind === 'diagram_viewer';
+  return kind === 'image_viewer' || kind === 'media_viewer' || kind === 'diagram_viewer';
 }
 
 export function isFullScreenPageModalKind(kind: OrbitModalRouteKind | undefined): boolean {

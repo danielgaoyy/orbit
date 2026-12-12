@@ -6488,5 +6488,30 @@
     "en": "Voice dictation unavailable on this device",
     "zh-CN": "当前设备暂不支持语音输入",
     "ja": "この端末では音声入力を利用できません"
+  },
+  "media_tap_preview": {
+    "en": "Tap to preview",
+    "zh-CN": "轻点预览",
+    "ja": "タップしてプレビュー"
+  },
+  "media_tap_play_video": {
+    "en": "Tap to play video",
+    "zh-CN": "轻点播放视频",
+    "ja": "タップして動画を再生"
+  },
+  "media_tap_play_audio": {
+    "en": "Tap to play audio",
+    "zh-CN": "轻点播放音频",
+    "ja": "タップして音声を再生"
+  },
+  "media_tap_view_pdf": {
+    "en": "Tap to view PDF",
+    "zh-CN": "轻点查看 PDF",
+    "ja": "タップして PDF を表示"
+  },
+  "media_play": {
+    "en": "Play",
+    "zh-CN": "播放",
+    "ja": "再生"
   }
 }

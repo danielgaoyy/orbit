@@ -25,7 +25,10 @@ use uuid::Uuid;
 
 use crate::desktop_ops::{SshTunnelGuard, spawn_ssh_local_tunnel};
 
-pub use orbit_protocol::{E2EE_FRAME_TERMINAL, E2EE_FRAME_WIRE, E2EE_FRAME_WIRE_JSON};
+pub use orbit_protocol::{
+    DIRECT_BIN_MEDIA, E2EE_FRAME_MEDIA, E2EE_FRAME_TERMINAL, E2EE_FRAME_WIRE, E2EE_FRAME_WIRE_JSON,
+    MediaBinaryFrame,
+};
 
 /// Raw direct WS frame discriminator when sending binary over unencrypted LAN/TLS WebSocket:
 /// `0x00` = Zstd-compressed `WireMessage`, `0x01..=0x04` = `TerminalBinaryFrame` opcodes!
@@ -214,14 +217,21 @@ impl NativeWireRpcMux {
 }
 
 /// Isolated inbound delivery bus separating control `WireMessage` traffic, correlated RPC
-/// oneshot waiters, and high-frequency PTY `TerminalBinaryFrame` traffic so PTY bursts can
-/// never lag or fail control messages or in-flight RPCs.
+/// oneshot waiters, binary media range waiters, and high-frequency PTY `TerminalBinaryFrame` traffic
+/// so PTY or media bursts can never lag or fail control messages or in-flight RPCs.
+type MediaMuxMap = Arc<
+    std::sync::Mutex<
+        HashMap<Uuid, tokio::sync::oneshot::Sender<Result<MediaBinaryFrame, (String, String)>>>,
+    >,
+>;
+
 #[derive(Clone)]
 struct SessionInboundBus {
     wire_events_tx: broadcast::Sender<ClientInboundEvent>,
     terminal_tx: broadcast::Sender<TerminalBinaryFrame>,
     events_tx: broadcast::Sender<ClientInboundEvent>,
     rpc_mux: Arc<std::sync::Mutex<NativeWireRpcMux>>,
+    media_mux: MediaMuxMap,
 }
 
 impl SessionInboundBus {
@@ -234,10 +244,21 @@ impl SessionInboundBus {
             terminal_tx,
             events_tx,
             rpc_mux: Arc::new(std::sync::Mutex::new(NativeWireRpcMux::default())),
+            media_mux: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     fn deliver_wire(&self, wire: WireMessage) {
+        if let WireMessage::RpcError {
+            request_id: Some(req_id),
+            ref code,
+            ref message,
+        } = wire
+            && let Ok(mut mux) = self.media_mux.lock()
+            && let Some(tx) = mux.remove(&req_id)
+        {
+            let _ = tx.send(Err((code.clone(), message.clone())));
+        }
         if let Ok(mut mux) = self.rpc_mux.lock() {
             mux.try_resolve(&wire);
         }
@@ -250,6 +271,14 @@ impl SessionInboundBus {
             let _ = self.wire_events_tx.send(ClientInboundEvent::Wire(wire));
         } else if has_legacy_sub {
             let _ = self.events_tx.send(ClientInboundEvent::Wire(wire));
+        }
+    }
+
+    fn deliver_media(&self, frame: MediaBinaryFrame) {
+        if let Ok(mut mux) = self.media_mux.lock()
+            && let Some(tx) = mux.remove(&frame.request_id)
+        {
+            let _ = tx.send(Ok(frame));
         }
     }
 
@@ -271,6 +300,14 @@ impl SessionInboundBus {
     fn deliver_disconnected(&self) {
         if let Ok(mut mux) = self.rpc_mux.lock() {
             mux.fail_all(None);
+        }
+        if let Ok(mut media) = self.media_mux.lock() {
+            for (_, tx) in media.drain() {
+                let _ = tx.send(Err((
+                    "disconnected".to_string(),
+                    "host disconnected".to_string(),
+                )));
+            }
         }
         if self.wire_events_tx.receiver_count() > 0 {
             let _ = self.wire_events_tx.send(ClientInboundEvent::Disconnected);
@@ -326,6 +363,52 @@ impl HostSessionHandle {
 
     pub fn subscribe(&self) -> broadcast::Receiver<ClientInboundEvent> {
         self.bus.events_tx.subscribe()
+    }
+
+    /// Dispatch a `WireMessage::ReadMediaRange` request and await its zero-Base64 binary
+    /// [`MediaBinaryFrame`] reply (or correlated `RpcError`).
+    pub async fn request_media_range(
+        &self,
+        msg: WireMessage,
+        request_id: Uuid,
+        timeout: Duration,
+    ) -> Result<MediaBinaryFrame, (String, String)> {
+        struct MediaWaiterCleanup {
+            mux: MediaMuxMap,
+            request_id: Uuid,
+        }
+        impl Drop for MediaWaiterCleanup {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.mux.lock() {
+                    guard.remove(&self.request_id);
+                }
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut guard = self
+                .bus
+                .media_mux
+                .lock()
+                .map_err(|_| ("internal".to_string(), "media mux poisoned".to_string()))?;
+            guard.insert(request_id, tx);
+        }
+        let _cleanup = MediaWaiterCleanup {
+            mux: Arc::clone(&self.bus.media_mux),
+            request_id,
+        };
+        if let Err(err) = self.send_wire(msg).await {
+            return Err(("send_failed".to_string(), err.to_string()));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err((
+                "disconnected".to_string(),
+                "media channel closed".to_string(),
+            )),
+            Err(_) => Err(("timeout".to_string(), "media range timed out".to_string())),
+        }
     }
 
     /// Subscribe strictly to control `WireMessage` and `Disconnected` events (isolated from
@@ -994,6 +1077,10 @@ async fn connect_direct_with_mesh_and_timeouts(
                                             tracing::warn!(host_id = %owned_host_id, error = %err, compressed_bytes = bin.len(), "failed to decode direct zstd wire message");
                                         }
                                     }
+                                } else if bin[0] == DIRECT_BIN_MEDIA {
+                                    if let Ok(media) = MediaBinaryFrame::decode(&bin[1..]) {
+                                        read_bus.deliver_media(media);
+                                    }
                                 } else if let Ok(term) = TerminalBinaryFrame::decode(&bin) {
                                     read_bus.deliver_terminal(term);
                                 }
@@ -1646,6 +1733,11 @@ async fn complete_e2ee_session_tasks(
                                 E2EE_FRAME_TERMINAL => {
                                     if let Ok(term) = TerminalBinaryFrame::decode(&plain[1..]) {
                                         read_bus.deliver_terminal(term);
+                                    }
+                                }
+                                E2EE_FRAME_MEDIA => {
+                                    if let Ok(media) = MediaBinaryFrame::decode(&plain[1..]) {
+                                        read_bus.deliver_media(media);
                                     }
                                 }
                                 _ => {}

@@ -788,6 +788,16 @@ pub struct RemotePreviewTunnelView {
     pub is_tunneled: bool,
 }
 
+/// Instant loopback HTTP/1.1 Range URL for zero-Base64 multimodal playback/viewing across all clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaUrlView {
+    pub url: String,
+    /// `"image"` | `"video"` | `"audio"` | `"pdf"` | `"unknown"`
+    pub modality: String,
+    pub mime_type: String,
+    pub filename: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartBatchFanoutRequest {
     pub host_id: String,

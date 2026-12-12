@@ -332,6 +332,87 @@ struct OrbitImageViewerContent {
  * and full-screen Lightbox host (`image_viewer` / `diagram_viewer` for diagrams & formulas).
  */
 @ComponentV2
+struct OrbitMediaViewerContent {
+  @Param mediaUrl: string = '';
+  @Param title: string = '';
+  @Param mediaKind: string = 'video';
+  @Event onClose: () => void = () => {};
+
+  private readonly videoController: VideoController = new VideoController();
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private isMounted: boolean = false;
+
+  aboutToAppear(): void {
+    this.isMounted = true;
+    activeImageViewerCount += 1;
+    orbitApplyWindowSystemBars(true);
+  }
+
+  aboutToDisappear(): void {
+    this.isMounted = false;
+    this.videoController.stop();
+    if (activeImageViewerCount > 0) {
+      activeImageViewerCount -= 1;
+    }
+    if (activeImageViewerCount === 0) {
+      orbitApplyWindowSystemBars(this.store.palette.isDark);
+    }
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Top }) {
+      Column() {
+        Video({
+          src: this.mediaUrl,
+          controller: this.videoController
+        })
+          .width('100%')
+          .height('100%')
+          .autoPlay(true)
+          .controls(true)
+          .objectFit(ImageFit.Contain)
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#000000')
+      .justifyContent(FlexAlign.Center)
+
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        Text(this.title)
+          .attributeModifier(orbitTextSubhead('#F4F5F8'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.xmark'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: this.store.palette.terminalFg,
+          accessibilityLabel: $r('app.string.action_close'),
+          buttonSize: OrbitTokens.HIT_COMPACT,
+          onAction: (): void => {
+            this.onClose();
+          }
+        })
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: Math.max(OrbitTokens.SPACE_MD, this.store.safeTopVp + OrbitTokens.SPACE_XS),
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .backgroundColor('#99000000')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#000000')
+  }
+}
+
+@ComponentV2
 export struct OrbitModalContentRouter {
   @Param route: OrbitModalRoute | null = null;
   @Param presentationId: number = 0;
@@ -389,7 +470,7 @@ export struct OrbitModalContentRouter {
     if (current === null) {
       return this.store.palette.drawer;
     }
-    if (current.kind === 'image_viewer') {
+    if (current.kind === 'image_viewer' || current.kind === 'media_viewer') {
       return this.store.palette.terminalBg;
     }
     if (current.kind === 'pa_briefing' || current.kind === 'diagram_viewer') {
@@ -417,6 +498,7 @@ export struct OrbitModalContentRouter {
       current.kind === 'host_settings' ||
       current.kind === 'automations' ||
       current.kind === 'image_viewer' ||
+      current.kind === 'media_viewer' ||
       current.kind === 'diagram_viewer'
     ) {
       return 0;
@@ -557,6 +639,16 @@ export struct OrbitModalContentRouter {
           galleryUris: this.activeRoute()!.imageGalleryUris ?? [],
           galleryLabels: this.activeRoute()!.imageGalleryLabels ?? [],
           initialIndex: this.activeRoute()!.imageGalleryIndex ?? 0,
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
+      } else if (this.activeRoute()!.kind === 'media_viewer') {
+        OrbitMediaViewerContent({
+          mediaUrl: this.activeRoute()!.mediaUrl ?? '',
+          title: this.activeRoute()!.title ?? '',
+          mediaKind: this.activeRoute()!.mediaKind ?? 'video',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);

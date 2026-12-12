@@ -197,7 +197,7 @@ export interface DiffQuoteSnippet {
 }
 
 export interface MediaPreviewTarget {
-  kind: RichMediaKind;
+  kind: RichMediaKind | "image";
   filename: string;
   path?: string | null;
   hostId?: string | null;
@@ -206,6 +206,15 @@ export interface MediaPreviewTarget {
   mimeType?: string | null;
   sizeBytes?: number | null;
   pdfPageCount?: number | null;
+  /** Optional sibling images for gallery navigation when `kind === "image"`. */
+  gallery?: Array<{
+    url: string;
+    label: string;
+    path?: string | null;
+    hostId?: string;
+    cwd?: string;
+  }>;
+  galleryInitialIndex?: number;
 }
 
 export type ContextMentionItem =

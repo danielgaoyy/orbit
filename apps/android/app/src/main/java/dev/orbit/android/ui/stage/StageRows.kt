@@ -51,6 +51,7 @@ enum class StageRowContentType {
     MARKDOWN_CODE,
     MARKDOWN_TABLE,
     MARKDOWN_MATH,
+    MARKDOWN_MEDIA,
     MARKDOWN_DIVIDER,
     DIAGRAM,
     CHANGES_BAR,
@@ -640,6 +641,10 @@ internal fun extractAssistantReplyPlainText(reply: FfiTimelineItem.AssistantMess
                     appendLine(block.tex)
                     appendLine("$$")
                 }
+                is FfiRichBlock.Media -> {
+                    val label = block.alt.trim()
+                    appendLine(if (label.isNotEmpty()) "$label (${block.url})" else block.url)
+                }
                 FfiRichBlock.HorizontalRule -> appendLine("---")
             }
         }
@@ -791,6 +796,8 @@ internal fun computeBlockVersionHash(block: FfiRichBlock): Int = when (block) {
         if (block.contentHash.isNotEmpty()) block.contentHash.hashCode() else block.hashCode()
     is FfiRichBlock.MathBlock ->
         if (block.contentHash.isNotEmpty()) block.contentHash.hashCode() else block.hashCode()
+    is FfiRichBlock.Media ->
+        if (block.contentHash.isNotEmpty()) block.contentHash.hashCode() else block.hashCode()
     else -> block.hashCode()
 }
 
@@ -798,6 +805,7 @@ private fun classifyMarkdownContentType(block: FfiRichBlock): StageRowContentTyp
     is FfiRichBlock.CodeBlock -> StageRowContentType.MARKDOWN_CODE
     is FfiRichBlock.Table -> StageRowContentType.MARKDOWN_TABLE
     is FfiRichBlock.MathBlock -> StageRowContentType.MARKDOWN_MATH
+    is FfiRichBlock.Media -> StageRowContentType.MARKDOWN_MEDIA
     FfiRichBlock.HorizontalRule -> StageRowContentType.MARKDOWN_DIVIDER
     is FfiRichBlock.Heading,
     is FfiRichBlock.Paragraph,
@@ -813,6 +821,7 @@ private fun blockKindKeyTag(block: FfiRichBlock): String = when (block) {
     is FfiRichBlock.BlockQuote -> "bq"
     is FfiRichBlock.Table -> "tbl"
     is FfiRichBlock.MathBlock -> "math"
+    is FfiRichBlock.Media -> "media"
     FfiRichBlock.HorizontalRule -> "hr"
 }
 

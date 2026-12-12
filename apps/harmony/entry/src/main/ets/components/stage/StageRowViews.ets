@@ -40,6 +40,7 @@ import { DiagramBlockView } from './DiagramBlockView';
 import {
   CodeHighlightBox,
   MarkdownTableBox,
+  OrbitInlineMediaCard,
   OrbitMathBlockCard,
   OrbitPlainQuotableText,
   OrbitQuotableSpanText
@@ -916,6 +917,9 @@ export struct StageMarkdownMediaRow {
             .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         } else if (this.row.block.kind === 'math_block') {
           OrbitMathBlockCard({ block: this.row.block })
+            .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        } else if (this.row.block.kind === 'media') {
+          OrbitInlineMediaCard({ block: this.row.block })
             .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         } else if (this.row.block.kind === 'horizontal_rule') {
           Divider()

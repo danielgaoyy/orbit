@@ -14,15 +14,16 @@ use orbit_client_core::composer::{
     SlashCommandView,
 };
 use orbit_client_core::contract::{
-    ConversationSearchHit, ForkAgentRequest, ForkAgentResultView, MentionRankRequest,
-    ModelSelectionRequest, RewindPreviewView, SearchMessagesRequest, SearchMessagesResponse,
+    AgentStagePrependRequest, ConversationSearchHit, ForkAgentRequest, ForkAgentResultView,
+    MentionRankRequest, ModelSelectionRequest, RewindPreviewView, SearchMessagesRequest,
+    SearchMessagesResponse,
 };
 use orbit_client_core::desktop_ops::{pick_local_save_file, resolve_user_home};
 use orbit_client_core::export::{
     ExportOptions, ExportedTranscript, ExtractedCodeBlock, write_file_atomically,
 };
 use orbit_client_core::render::parse_markdown_blocks;
-use orbit_client_core::stage::{AgentStageDeltaView, StageTurnView};
+use orbit_client_core::stage::{AgentStageDeltaView, AgentStagePrependDeltaView, StageTurnView};
 use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
     ForkTarget, PlanApprovalAction, PromptBadge, ProviderKind, ProviderModelCatalog,
@@ -57,6 +58,9 @@ core_blocking! {
         start_turn_index: usize,
         count: usize
     ) -> Vec<StageTurnView> => |c| c.agent_stage_turns_slice(&host_id, &agent_id, start_turn_index, count);
+    get_agent_stage_prepend_delta(
+        req: AgentStagePrependRequest
+    ) -> AgentStagePrependDeltaView => |c| c.agent_stage_prepend_delta(&req);
     load_older_agent_timeline(host_id: String, agent_id: String, limit_events: Option<u32>) -> bool
         => |c| c.load_older_agent_timeline(&host_id, &agent_id, limit_events.unwrap_or(300));
     get_agent_timeline(host_id: String, agent_id: String) -> AgentTimelineView

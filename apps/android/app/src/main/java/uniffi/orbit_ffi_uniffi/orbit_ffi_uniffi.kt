@@ -1025,6 +1025,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal_slot(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_media_url(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_model_selection(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_permission(
@@ -1661,6 +1663,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resize_terminal_slot(`ptr`: Long,`hostId`: RustBuffer.ByValue,`slot`: Byte,`cols`: Short,`rows`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_media_url(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_model_selection(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_permission(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`permissionRequestId`: RustBuffer.ByValue,`decision`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2556,6 +2560,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal_slot() and 0xFFFF) != 44094) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_media_url() and 0xFFFF) != 47541) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_model_selection() and 0xFFFF) != 8163) {
@@ -4193,6 +4200,8 @@ public interface OrbitMobileCoreInterface {
     fun `resizeTerminal`(`hostId`: kotlin.String, `cols`: kotlin.UShort, `rows`: kotlin.UShort)
     
     fun `resizeTerminalSlot`(`hostId`: kotlin.String, `slot`: kotlin.UByte, `cols`: kotlin.UShort, `rows`: kotlin.UShort)
+    
+    fun `resolveMediaUrl`(`hostId`: kotlin.String, `cwd`: kotlin.String, `path`: kotlin.String): FfiMediaUrl
     
     fun `resolveModelSelection`(`req`: FfiModelSelectionRequest): FfiResolvedModelSelection
     
@@ -6756,6 +6765,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `resolveMediaUrl`(`hostId`: kotlin.String, `cwd`: kotlin.String, `path`: kotlin.String): FfiMediaUrl {
+            return FfiConverterTypeFfiMediaUrl.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_media_url(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `resolveModelSelection`(`req`: FfiModelSelectionRequest): FfiResolvedModelSelection {
@@ -16228,6 +16254,54 @@ public object FfiConverterTypeFfiMcpToolSummary: FfiConverterRustBuffer<FfiMcpTo
     override fun write(value: FfiMcpToolSummary, buf: ByteBuffer) {
             FfiConverterString.write(value.`name`, buf)
             FfiConverterString.write(value.`description`, buf)
+    }
+}
+
+
+
+data class FfiMediaUrl (
+    var `url`: kotlin.String
+    , 
+    var `modality`: kotlin.String
+    , 
+    var `mimeType`: kotlin.String
+    , 
+    var `filename`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMediaUrl: FfiConverterRustBuffer<FfiMediaUrl> {
+    override fun read(buf: ByteBuffer): FfiMediaUrl {
+        return FfiMediaUrl(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMediaUrl) = (
+            FfiConverterString.allocationSize(value.`url`) +
+            FfiConverterString.allocationSize(value.`modality`) +
+            FfiConverterString.allocationSize(value.`mimeType`) +
+            FfiConverterString.allocationSize(value.`filename`)
+    )
+
+    override fun write(value: FfiMediaUrl, buf: ByteBuffer) {
+            FfiConverterString.write(value.`url`, buf)
+            FfiConverterString.write(value.`modality`, buf)
+            FfiConverterString.write(value.`mimeType`, buf)
+            FfiConverterString.write(value.`filename`, buf)
     }
 }
 
@@ -28316,6 +28390,18 @@ sealed class FfiRichBlock {
         companion object
     }
     
+    data class Media(
+        val `url`: kotlin.String, 
+        val `alt`: kotlin.String, 
+        val `mediaKind`: kotlin.String, 
+        val `contentHash`: kotlin.String) : FfiRichBlock()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -28366,6 +28452,12 @@ public object FfiConverterTypeFfiRichBlock : FfiConverterRustBuffer<FfiRichBlock
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterOptionalString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            9 -> FfiRichBlock.Media(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -28442,6 +28534,16 @@ public object FfiConverterTypeFfiRichBlock : FfiConverterRustBuffer<FfiRichBlock
                 + FfiConverterString.allocationSize(value.`contentHash`)
             )
         }
+        is FfiRichBlock.Media -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`url`)
+                + FfiConverterString.allocationSize(value.`alt`)
+                + FfiConverterString.allocationSize(value.`mediaKind`)
+                + FfiConverterString.allocationSize(value.`contentHash`)
+            )
+        }
     }
 
     override fun write(value: FfiRichBlock, buf: ByteBuffer) {
@@ -28496,6 +28598,14 @@ public object FfiConverterTypeFfiRichBlock : FfiConverterRustBuffer<FfiRichBlock
                 FfiConverterString.write(value.`tex`, buf)
                 FfiConverterString.write(value.`mathMl`, buf)
                 FfiConverterOptionalString.write(value.`unicodeFallback`, buf)
+                FfiConverterString.write(value.`contentHash`, buf)
+                Unit
+            }
+            is FfiRichBlock.Media -> {
+                buf.putInt(9)
+                FfiConverterString.write(value.`url`, buf)
+                FfiConverterString.write(value.`alt`, buf)
+                FfiConverterString.write(value.`mediaKind`, buf)
                 FfiConverterString.write(value.`contentHash`, buf)
                 Unit
             }

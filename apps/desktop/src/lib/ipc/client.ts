@@ -153,6 +153,33 @@ export const orbitIpc = {
     ),
   getAgentStageTurnsSlice: (hostId: string, agentId: string, startTurnIndex: number, count: number): Promise<T.StageTurnView[]> =>
     invokeArray("get_agent_stage_turns_slice", { hostId, agentId, startTurnIndex, count }),
+  getAgentStagePrependDelta: (req: T.AgentStagePrependRequest): Promise<T.AgentStagePrependDeltaView> =>
+    invokeOrFallback(
+      "get_agent_stage_prepend_delta",
+      () => ({
+        revision: 0,
+        host_id: req.host_id,
+        agent: null,
+        fallback_full: true,
+        replace_head_count: 0,
+        prepended_turns: [],
+        tail_replace_from_turn_index: 0,
+        tail_changed_turns: [],
+        total_turn_count: 0,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: false,
+        oldest_loaded_seq: 0,
+        latest_seq: 0,
+        aux_revision: 0,
+        aux_unchanged: true,
+        pending_permissions: [],
+        pending_questions: [],
+        session_turn_diffs: [],
+        insights: { touched_files: [], background_tasks: [], subagents: [], detected_local_urls: [] },
+      }),
+      { req },
+    ),
   loadOlderAgentTimeline: (hostId: string, agentId: string, limitEvents = 300): Promise<boolean> =>
     invokeOrFallback("load_older_agent_timeline", false, { hostId, agentId, limitEvents }),
   getFallbackProviderCatalogs: (): Promise<T.ProviderModelCatalog[]> => invokeArray("get_fallback_provider_catalogs"),
@@ -546,6 +573,8 @@ export const orbitIpc = {
       highlighted_lines: [{ line_number: 1, tokens: [{ text: "// Desktop runtime required to read host files.", fg_hex: "#94A3B8", light_fg_hex: "#6E7781", bold: false, italic: false }] }],
       markdown_blocks: [],
     }), { hostId, cwd, path }),
+  resolveMediaUrl: (hostId: string, cwd: string, path: string): Promise<T.MediaUrlView | null> =>
+    invokeOrFallback("resolve_media_url", null, { hostId, cwd, path }),
   searchWorkspaceSymbols: (hostId: string, cwd: string, query: string, limit = 30): Promise<T.WorkspaceSymbolsView> =>
     invokeOrFallback("search_workspace_symbols", () => ({ host_id: hostId, cwd, symbols: [], truncated: false }), { hostId, cwd, query, limit }),
   writeWorkspaceFile: (p: HostCwd & { path: string; content: string; expectedEtag?: string | null; force?: boolean }): Promise<T.WorkspaceFileWriteResult> =>

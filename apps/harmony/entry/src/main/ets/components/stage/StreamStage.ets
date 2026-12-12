@@ -1728,7 +1728,7 @@ export struct StreamStage {
       this.setAtBottomEdge(false);
     }
     const nowMs = Date.now();
-    if (!manualTap && nowMs - this.lastOlderTriggerAtMs < 400) {
+    if (!manualTap && nowMs - this.lastOlderTriggerAtMs < 120) {
       return;
     }
     // Disarm immediately so each user upward drag triggers AT MOST ONE page load (BUG-002).

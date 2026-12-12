@@ -77,7 +77,7 @@ pub use crate::contract::{
     ExecuteWorktreeHandoffRequest, ForkAgentRequest, ForkAgentResultView,
     InstructionFileContentView, InstructionFileSavedView, InstructionFilesSnapshotView,
     LifecycleHooksSnapshotView, ListInstructionFilesRequest, MatchPathRulesRequest,
-    MatchedPathRulesView, PathRulesSnapshotView, PreviewWorktreeHandoffRequest,
+    MatchedPathRulesView, MediaUrlView, PathRulesSnapshotView, PreviewWorktreeHandoffRequest,
     ReadInstructionFileRequest, RemotePreviewTunnelView, RenameWorkspaceEntryRequest,
     SaveInstructionFileRequest, SearchMessagesRequest, SearchMessagesResponse,
     SelectBestOfNWinnerRequest, StartBatchFanoutRequest, StartBestOfNRequest,
@@ -583,6 +583,7 @@ pub struct OrbitAppCore {
     ui_prefs: Arc<RwLock<orbit_protocol::ClientUiPrefsState>>,
     client_instance_id: String,
     draft_coalescer: Arc<ComposerDraftCoalescer>,
+    media_server: Arc<crate::media_server::MediaServerState>,
     /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
     runtime: tokio::runtime::Handle,
     /// MUST remain the LAST field so all channel senders (especially `replica_writer`) drop
@@ -706,7 +707,8 @@ impl OrbitAppCore {
                     "Purged legacy daemon timeline_events rows from client replica database"
                 );
             }
-            Self::from_store(store, auto_discover_local_daemon, false)
+            let cache_dir = path_buf.parent().map(|p| p.join("media_cache"));
+            Self::from_store(store, auto_discover_local_daemon, false, cache_dir)
         };
         #[cfg(any(target_os = "ios", target_os = "android", target_env = "ohos"))]
         {
@@ -738,13 +740,14 @@ impl OrbitAppCore {
         auto_discover_local_daemon: bool,
     ) -> Result<Arc<Self>, ClientCoreError> {
         let store = Arc::new(OrbitStore::open_in_memory()?);
-        Self::from_store(store, auto_discover_local_daemon, true)
+        Self::from_store(store, auto_discover_local_daemon, true, None)
     }
 
     fn from_store(
         store: Arc<OrbitStore>,
         auto_discover_local_daemon: bool,
         is_ephemeral_memory: bool,
+        media_cache_dir: Option<std::path::PathBuf>,
     ) -> Result<Arc<Self>, ClientCoreError> {
         let runtime_owned = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -989,6 +992,7 @@ impl OrbitAppCore {
             ui_prefs: Arc::new(RwLock::new(initial_ui_prefs)),
             client_instance_id: format!("cli_{}", Uuid::new_v4().simple()),
             draft_coalescer: Arc::new(ComposerDraftCoalescer::default()),
+            media_server: Arc::new(crate::media_server::MediaServerState::new(media_cache_dir)),
         });
         {
             let weak_core = Arc::downgrade(&core);

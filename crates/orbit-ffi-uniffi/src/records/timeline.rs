@@ -94,6 +94,12 @@ pub enum FfiRichBlock {
         unicode_fallback: Option<String>,
         content_hash: String,
     },
+    Media {
+        url: String,
+        alt: String,
+        media_kind: String,
+        content_hash: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

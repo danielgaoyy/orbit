@@ -742,6 +742,94 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 },
             )
         }
+        WireMessage::ReadMediaRange {
+            request_id,
+            cwd,
+            path,
+            offset_bytes,
+            max_bytes,
+            expected_etag,
+        } => {
+            let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
+            let store = Arc::clone(&runtime.store);
+            let out_tx = ctx.out_tx.clone();
+            let zstd = ctx.zstd;
+            ctx.session.spawn_tracked(async move {
+                let trimmed_path = path.trim();
+                let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
+                    || trimmed_path.starts_with("~/")
+                    || trimmed_path.starts_with(r"~\");
+                let (extra_allowed_roots, extra_allowed_temp_files) = if needs_host_roots {
+                    let path_for_check = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let roots =
+                            crate::server::upgrade::collect_authorized_host_roots_sync(&store);
+                        let temp_files =
+                            orbit_store::temp_refs::validate_temp_file_candidate(&path_for_check)
+                                .filter(|canon| {
+                                    store.host_references_temp_file(canon).unwrap_or(false)
+                                })
+                                .into_iter()
+                                .collect::<Vec<_>>();
+                        (roots, temp_files)
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                match git::read_media_range_with_scope(
+                    &expand_host_path(&cwd),
+                    &path,
+                    offset_bytes,
+                    max_bytes,
+                    expected_etag.as_deref(),
+                    git::WorkspaceFileReadScope {
+                        extra_attachments_dir: Some(&attachments_dir),
+                        extra_allowed_roots: &extra_allowed_roots,
+                        extra_allowed_temp_files: &extra_allowed_temp_files,
+                    },
+                )
+                .await
+                {
+                    Ok(chunk) => {
+                        let mut flags = 0u8;
+                        if chunk.eof {
+                            flags |= orbit_protocol::MEDIA_FRAME_FLAG_EOF;
+                        }
+                        if chunk.etag_mismatch {
+                            flags |= orbit_protocol::MEDIA_FRAME_FLAG_ETAG_MISMATCH;
+                        }
+                        let frame = orbit_protocol::MediaBinaryFrame {
+                            request_id,
+                            offset_bytes: chunk.offset_bytes,
+                            total_size_bytes: chunk.total_size_bytes,
+                            flags,
+                            mime_type: chunk.mime_type,
+                            etag: chunk.etag,
+                            data: chunk.data,
+                        };
+                        let _ = out_tx.send(SessionFrame::Media(frame)).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            cwd = %cwd,
+                            path = %path,
+                            offset_bytes,
+                            error = %err,
+                            "ReadMediaRange failed"
+                        );
+                        let _ = out_tx
+                            .send(SessionFrame::Wire {
+                                msg: rpc_err(request_id, "read_media_failed", err),
+                                zstd,
+                            })
+                            .await;
+                    }
+                }
+            });
+            None
+        }
         WireMessage::WriteWorkspaceFile {
             request_id,
             cwd,

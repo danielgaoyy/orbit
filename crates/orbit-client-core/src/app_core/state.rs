@@ -594,6 +594,132 @@ impl CachedTimeline {
     pub(super) fn retain_local(&mut self, mut keep: impl FnMut(&TimelineEvent) -> bool) {
         self.events.retain(|event| event.seq > 0 || keep(event));
     }
+
+    /// Prepends an older page of history events (`FetchTimelineBefore` / local SQLite replica).
+    ///
+    /// Fast path (O(K) coalesce + O(N) `Arc` pointer copy, zero deep-cloning or sorting of the
+    /// existing suffix): used whenever all incoming events have `seq > 0`, strictly precede the
+    /// earliest existing positive `seq`, and have no boundary logical-key collision with the
+    /// existing leading turn. Falls back to full sort + coalesce when sequence ranges overlap.
+    pub(super) fn prepend_older(&mut self, mut older: Vec<TimelineEvent>) -> u64 {
+        if older.is_empty() {
+            return self
+                .events
+                .iter()
+                .filter(|e| e.seq > 0)
+                .map(|e| e.seq)
+                .min()
+                .unwrap_or(0);
+        }
+
+        older.sort_by_key(|e| (e.seq == 0, e.seq));
+        let mut older_coalesced = Vec::with_capacity(older.len());
+        for ev in older {
+            coalesce_or_push_timeline(&mut older_coalesced, ev);
+        }
+
+        let older_max_seq = older_coalesced.iter().map(|e| e.seq).max().unwrap_or(0);
+        let older_all_positive = older_coalesced.iter().all(|e| e.seq > 0);
+        let existing_min_positive = self
+            .events
+            .iter()
+            .filter(|e| e.seq > 0)
+            .map(|e| e.seq)
+            .min();
+
+        let can_fast_prepend = older_all_positive
+            && !self.events.is_empty()
+            && existing_min_positive.is_some_and(|min_seq| older_max_seq < min_seq)
+            && !has_boundary_coalesce_collision(&older_coalesced, &self.events);
+
+        if can_fast_prepend {
+            let mut next = Vec::with_capacity(older_coalesced.len() + self.events.len());
+            for ev in older_coalesced {
+                self.max_seq = self.max_seq.max(ev.seq);
+                next.push(Arc::new(ev));
+            }
+            next.append(&mut self.events);
+            self.events = next;
+        } else {
+            let existing = std::mem::take(&mut self.events);
+            let mut combined: Vec<TimelineEvent> =
+                Vec::with_capacity(older_coalesced.len() + existing.len());
+            combined.extend(older_coalesced);
+            combined.extend(existing.into_iter().map(Arc::unwrap_or_clone));
+            combined.sort_by_key(|e| (e.seq == 0, e.seq));
+            let mut rebuilt = Vec::with_capacity(combined.len());
+            for ev in combined {
+                coalesce_or_push_timeline(&mut rebuilt, ev);
+            }
+            *self = rebuilt.into();
+        }
+
+        self.events
+            .iter()
+            .filter(|e| e.seq > 0)
+            .map(|e| e.seq)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+fn timeline_event_logical_key(ev: &TimelineEvent) -> Option<(&'static str, &str)> {
+    match &ev.payload {
+        TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
+            Some(("thinking", item_id.as_str()))
+        }
+        TimelinePayload::AssistantMessage { item_id, .. } if !item_id.is_empty() => {
+            Some(("msg", item_id.as_str()))
+        }
+        TimelinePayload::ToolCall { call_id, .. } if !call_id.is_empty() => {
+            Some(("tool", call_id.as_str()))
+        }
+        TimelinePayload::PermissionRequest { request_id, .. } if !request_id.is_empty() => {
+            Some(("perm", request_id.as_str()))
+        }
+        TimelinePayload::QuestionRequest { request_id, .. } if !request_id.is_empty() => {
+            Some(("question", request_id.as_str()))
+        }
+        TimelinePayload::UserPrompt { message_id, .. } if !message_id.is_empty() => {
+            Some(("user", message_id.as_str()))
+        }
+        TimelinePayload::AgentMessage { message_id, .. } if !message_id.is_empty() => {
+            Some(("agent_msg", message_id.as_str()))
+        }
+        TimelinePayload::AgentMessageDeliveryUpdated { message_id, .. }
+            if !message_id.is_empty() =>
+        {
+            Some(("agent_msg", message_id.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn has_boundary_coalesce_collision(
+    older: &[TimelineEvent],
+    existing: &[Arc<TimelineEvent>],
+) -> bool {
+    let mut existing_keys: HashSet<(&'static str, &str)> = HashSet::new();
+    for ev in existing {
+        if ev.seq == 0 {
+            // Pending optimistic local events may need seq-0 reconciliation against older history.
+            return true;
+        }
+        if let Some(key) = timeline_event_logical_key(ev) {
+            existing_keys.insert(key);
+        }
+    }
+    if existing_keys.is_empty() {
+        return false;
+    }
+    older.iter().any(|ev| {
+        timeline_event_logical_key(ev).is_some_and(|key| existing_keys.contains(&key))
+            || matches!(
+                ev.payload,
+                TimelinePayload::PermissionResolved { .. }
+                    | TimelinePayload::QuestionResolved { .. }
+            )
+    })
 }
 
 pub(super) struct HostMemoryState {

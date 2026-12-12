@@ -2091,8 +2091,18 @@ pub(crate) fn render_timeline_event_view(
             let (display_text, slash_directive, inferred_badges) =
                 crate::stage::clean_user_prompt_presentation_with_badges(text, badges);
             let parse_src = cleaned_for_blocks.as_deref().unwrap_or(text.as_str());
+            let code_highlight_cap = if highlight_diff {
+                crate::render::DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES
+            } else {
+                crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
+            };
             let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
-                crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
+                crate::render::parse_markdown_blocks_with_options(
+                    parse_src,
+                    false,
+                    false,
+                    code_highlight_cap,
+                )
             });
             Some(TimelineItemView::UserPrompt {
                 seq: ev.seq,
@@ -2152,8 +2162,18 @@ pub(crate) fn render_timeline_event_view(
                 if !item_id.is_empty() {
                     streaming_markdown_cache.remove(&(agent_id.to_string(), item_id.clone()));
                 }
+                let code_highlight_cap = if highlight_diff {
+                    crate::render::DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES
+                } else {
+                    crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
+                };
                 let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, text, || {
-                    parse_markdown_blocks(text, false)
+                    crate::render::parse_markdown_blocks_with_options(
+                        text,
+                        false,
+                        true,
+                        code_highlight_cap,
+                    )
                 });
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
@@ -2258,8 +2278,18 @@ pub(crate) fn render_timeline_event_view(
                 None
             };
             let parse_src = cleaned_for_blocks.as_deref().unwrap_or(text.as_str());
+            let code_highlight_cap = if highlight_diff {
+                crate::render::DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES
+            } else {
+                crate::render::HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES
+            };
             let blocks = markdown_cache.get_or_insert_with(agent_id, ev.seq, parse_src, || {
-                crate::render::parse_markdown_blocks_with_math(parse_src, false, false)
+                crate::render::parse_markdown_blocks_with_options(
+                    parse_src,
+                    false,
+                    false,
+                    code_highlight_cap,
+                )
             });
             let folded = delivery_updates.get(message_id);
             let resolved_status = match (delivery_status, folded.and_then(|f| f.delivery_status)) {

@@ -415,8 +415,9 @@ fun StreamStageScreen(
 
     val listState = rememberLazyListState()
 
-    // Modal state for Image Gallery (`H-16`), Rewind (`H-15`), Math Lightbox (`H-18`), File Link Fallback (`H-14`)
+    // Modal state for Image Gallery (`H-16`), Native Video/Audio/PDF Player, Rewind (`H-15`), Math Lightbox (`H-18`), File Link Fallback (`H-14`)
     var galleryRequest by remember { mutableStateOf<PromptGalleryRequest?>(null) }
+    var nativeMediaRequest by remember { mutableStateOf<OrbitNativeMediaRequest?>(null) }
     var rewindRequest by remember { mutableStateOf<RewindDialogRequest?>(null) }
     var mathLightbox by remember { mutableStateOf<MathLightboxRequest?>(null) }
     var inlineFilePreview by remember { mutableStateOf<StageFilePreviewRequest?>(null) }
@@ -425,9 +426,44 @@ fun StreamStageScreen(
         onOpenWorkspaceFile,
         currentHostId,
         ui.activeCwd,
+        store,
     ) {
         { path, startLine, endLine ->
-            if (onOpenWorkspaceFile != null) {
+            val mediaKind = if (startLine == null && endLine == null) {
+                OrbitNativeMediaKind.inferFromPath(path)
+            } else {
+                null
+            }
+            if (mediaKind == OrbitNativeMediaKind.IMAGE && currentHostId.isNotBlank()) {
+                galleryRequest = PromptGalleryRequest(
+                    hostId = currentHostId,
+                    cwd = ui.activeCwd,
+                    items = listOf(PromptGalleryItem(label = OrbitFormatters.shortPath(path), path = path)),
+                    initialIndex = 0,
+                )
+            } else if (mediaKind != null && currentHostId.isNotBlank()) {
+                val streamUrl = store.resolveMediaUrl(currentHostId, ui.activeCwd, path)?.url
+                if (!streamUrl.isNullOrBlank()) {
+                    nativeMediaRequest = OrbitNativeMediaRequest(
+                        kind = mediaKind,
+                        hostId = currentHostId,
+                        cwd = ui.activeCwd,
+                        path = path,
+                        title = OrbitFormatters.shortPath(path),
+                        streamUrl = streamUrl,
+                    )
+                } else if (onOpenWorkspaceFile != null) {
+                    onOpenWorkspaceFile(path, startLine, endLine)
+                } else {
+                    inlineFilePreview = StageFilePreviewRequest(
+                        hostId = currentHostId,
+                        cwd = ui.activeCwd,
+                        path = path,
+                        startLine = startLine,
+                        endLine = endLine,
+                    )
+                }
+            } else if (onOpenWorkspaceFile != null) {
                 onOpenWorkspaceFile(path, startLine, endLine)
             } else if (currentHostId.isNotBlank()) {
                 inlineFilePreview = StageFilePreviewRequest(
@@ -655,7 +691,7 @@ fun StreamStageScreen(
                     agentId = expectedAgentId,
                     currentStage = activeStage,
                     sinceAuxRevision = latestAuxRev,
-                    limitEvents = 48u,
+                    limitEvents = 200u,
                 )
                 // Never mutate state or scroll if user switched sessions while suspended (`P0-2`)
                 if (latestSelectedHostId != expectedHostId || latestSelectedAgentId != expectedAgentId) {
@@ -737,7 +773,7 @@ fun StreamStageScreen(
                             isAwaitingRemote = false,
                         )
                         if (latestSelectedHostId == expectedHostId && latestSelectedAgentId == expectedAgentId) {
-                            store.loadOlderTimeline(limitEvents = 48u)
+                            store.loadOlderTimeline(limitEvents = 200u)
                         }
                     }
 
@@ -1101,6 +1137,56 @@ fun StreamStageScreen(
         }
     }
 
+    val rowOpenImageGallery = remember(currentHostId, ui.activeCwd) {
+        { items: List<PromptGalleryItem>, idx: Int ->
+            if (currentHostId.isNotBlank()) {
+                galleryRequest = PromptGalleryRequest(
+                    hostId = currentHostId,
+                    cwd = ui.activeCwd,
+                    items = items,
+                    initialIndex = idx,
+                )
+            }
+        }
+    }
+    val rowOpenFileBadge = remember(stageLinkHandler) { { path: String -> stageLinkHandler(path) } }
+    val rowCopyPrompt = remember(context, store) {
+        { text: String ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
+            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
+        }
+    }
+    val rowCopyReply = remember(context, store) {
+        { replyText: String ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
+            store.showToast(context.getString(R.string.stage_w1_copied_reply))
+        }
+    }
+    val rowRequestRewind = remember(currentHostId, currentAgentId) {
+        { seq: ULong, promptText: String ->
+            if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
+                rewindRequest = RewindDialogRequest(
+                    hostId = currentHostId,
+                    agentId = currentAgentId,
+                    toSeq = seq,
+                    promptText = promptText,
+                )
+            }
+        }
+    }
+    val rowOpenDiffFile = remember(onOpenDiffForFile) { { filePath: String -> onOpenDiffForFile(filePath) } }
+    val rowQuoteDiffLine = remember(store) {
+        { path: String, lineLabel: String, content: String ->
+            store.addQuotedDiffLine(path, lineLabel, content)
+        }
+    }
+    val rowInterruptDeliver = remember(store) { { store.interruptAgentAndContinue() } }
+    val rowOpenSourceAgent = remember(store) {
+        { hId: String, aId: String -> store.selectHostAndAgent(hId, aId) }
+    }
+
     val stageStreamContent: @Composable (Modifier) -> Unit = { boxModifier ->
         Box(
             modifier = boxModifier
@@ -1202,45 +1288,15 @@ fun StreamStageScreen(
                                         parentHostId = activeParentHostId,
                                         parentAgentId = activeParentAgentId,
                                         parentAgentTitle = activeParentTitle,
-                                        onOpenImageGallery = { items, idx ->
-                                            if (currentHostId.isNotBlank()) {
-                                                galleryRequest = PromptGalleryRequest(
-                                                    hostId = currentHostId,
-                                                    cwd = ui.activeCwd,
-                                                    items = items,
-                                                    initialIndex = idx,
-                                                )
-                                            }
-                                        },
-                                        onOpenFileBadge = { path -> stageLinkHandler(path) },
-                                        onCopyPrompt = { text ->
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
-                                            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
-                                        },
-                                        onCopyReply = { replyText ->
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
-                                            store.showToast(context.getString(R.string.stage_w1_copied_reply))
-                                        },
-                                        onRequestRewind = { seq, promptText ->
-                                            if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
-                                                rewindRequest = RewindDialogRequest(
-                                                    hostId = currentHostId,
-                                                    agentId = currentAgentId,
-                                                    toSeq = seq,
-                                                    promptText = promptText,
-                                                )
-                                            }
-                                        },
-                                        onOpenDiffFile = { filePath -> onOpenDiffForFile(filePath) },
-                                        onQuoteDiffLine = { path, lineLabel, content ->
-                                            store.addQuotedDiffLine(path, lineLabel, content)
-                                        },
-                                        onInterruptDeliver = { store.interruptAgentAndContinue() },
-                                        onOpenSourceAgent = { hId, aId ->
-                                            store.selectHostAndAgent(hId, aId)
-                                        },
+                                        onOpenImageGallery = rowOpenImageGallery,
+                                        onOpenFileBadge = rowOpenFileBadge,
+                                        onCopyPrompt = rowCopyPrompt,
+                                        onCopyReply = rowCopyReply,
+                                        onRequestRewind = rowRequestRewind,
+                                        onOpenDiffFile = rowOpenDiffFile,
+                                        onQuoteDiffLine = rowQuoteDiffLine,
+                                        onInterruptDeliver = rowInterruptDeliver,
+                                        onOpenSourceAgent = rowOpenSourceAgent,
                                     )
                                 }
                             }
@@ -1409,9 +1465,23 @@ fun StreamStageScreen(
     }
 
     var windowTop by remember { mutableStateOf(0.dp) }
+    val inlineMediaContext = remember(store, currentHostId, ui.activeCwd) {
+        if (currentHostId.isBlank()) {
+            null
+        } else {
+            OrbitInlineMediaContext(
+                store = store,
+                hostId = currentHostId,
+                cwd = ui.activeCwd,
+                onOpenImage = { req -> galleryRequest = req },
+                onOpenMedia = { req -> nativeMediaRequest = req },
+            )
+        }
+    }
     CompositionLocalProvider(
         LocalStageLinkHandler provides stageLinkHandler,
         LocalMathLightboxHandler provides mathLightboxHandler,
+        LocalInlineMediaContext provides inlineMediaContext,
     ) {
         Column(
             modifier = modifier
@@ -1551,6 +1621,14 @@ fun StreamStageScreen(
             request = req,
             store = store,
             onDismiss = { galleryRequest = null },
+        )
+    }
+
+    // Fullscreen Native Video / Audio / PDF Player (HTTP 206 Range streaming)
+    nativeMediaRequest?.let { req ->
+        OrbitNativeMediaDialog(
+            request = req,
+            onDismiss = { nativeMediaRequest = null },
         )
     }
 
@@ -2254,7 +2332,111 @@ internal fun StageFileLinkPreviewDialog(
                     }
                     fileState != null -> {
                         val file = fileState ?: return@Box
-                        if (!file.contentKind.equals("text", ignoreCase = true)) {
+                        if (file.contentKind.equals("image", ignoreCase = true)) {
+                            var imgEntry by remember(request.hostId, request.cwd, request.path) {
+                                mutableStateOf(
+                                    OrbitPromptImageCache.getCached(request.hostId, request.path, request.cwd, thumbnail = false),
+                                )
+                            }
+                            LaunchedEffect(request.hostId, request.cwd, request.path) {
+                                if (imgEntry?.status == PromptImageStatus.READY && imgEntry?.bitmap != null) return@LaunchedEffect
+                                imgEntry = OrbitPromptImageCache.load(
+                                    store = store,
+                                    hostId = request.hostId,
+                                    cwd = request.cwd,
+                                    path = request.path,
+                                    thumbnail = false,
+                                )
+                            }
+                            val readyBmp = imgEntry?.bitmap
+                            if (readyBmp != null) {
+                                androidx.compose.foundation.Image(
+                                    bitmap = readyBmp,
+                                    contentDescription = OrbitFormatters.shortPath(request.path),
+                                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(OrbitSpacing.lg)
+                                        .clip(RoundedCornerShape(10.dp)),
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .align(Alignment.Center),
+                                    strokeWidth = 2.dp,
+                                    color = colors.primary,
+                                )
+                            }
+                        } else if (
+                            file.contentKind.equals("video", ignoreCase = true) ||
+                            file.contentKind.equals("audio", ignoreCase = true) ||
+                            file.contentKind.equals("pdf", ignoreCase = true)
+                        ) {
+                            var previewMediaReq by remember { mutableStateOf<OrbitNativeMediaRequest?>(null) }
+                            val mediaKind = when {
+                                file.contentKind.equals("video", ignoreCase = true) -> OrbitNativeMediaKind.VIDEO
+                                file.contentKind.equals("audio", ignoreCase = true) -> OrbitNativeMediaKind.AUDIO
+                                else -> OrbitNativeMediaKind.PDF
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(OrbitSpacing.xl),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = when (mediaKind) {
+                                        OrbitNativeMediaKind.VIDEO -> OrbitLucideIcons.Film
+                                        OrbitNativeMediaKind.AUDIO -> OrbitLucideIcons.Music
+                                        else -> OrbitLucideIcons.FileText
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.primary,
+                                    size = 32.dp,
+                                )
+                                Text(
+                                    text = OrbitFormatters.shortPath(request.path),
+                                    style = typography.subheadSemiBold,
+                                    color = colors.fgPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.MiddleEllipsis,
+                                )
+                                androidx.compose.material3.FilledTonalButton(
+                                    onClick = {
+                                        val streamUrl = store.resolveMediaUrl(request.hostId, request.cwd, request.path)?.url
+                                        if (!streamUrl.isNullOrBlank()) {
+                                            previewMediaReq = OrbitNativeMediaRequest(
+                                                kind = mediaKind,
+                                                hostId = request.hostId,
+                                                cwd = request.cwd,
+                                                path = request.path,
+                                                title = OrbitFormatters.shortPath(request.path),
+                                                streamUrl = streamUrl,
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (mediaKind == OrbitNativeMediaKind.PDF) {
+                                                R.string.stage_media_open_pdf
+                                            } else {
+                                                R.string.stage_media_play
+                                            },
+                                        ),
+                                        style = typography.subheadMedium,
+                                    )
+                                }
+                            }
+                            previewMediaReq?.let { mediaReq ->
+                                OrbitNativeMediaDialog(
+                                    request = mediaReq,
+                                    onDismiss = { previewMediaReq = null },
+                                )
+                            }
+                        } else if (!file.contentKind.equals("text", ignoreCase = true)) {
                             Text(
                                 text = stringResource(
                                     R.string.stage_w1_file_preview_binary,

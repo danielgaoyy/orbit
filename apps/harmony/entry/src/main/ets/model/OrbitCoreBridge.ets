@@ -1060,6 +1060,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public resolveMediaUrlJson(hostId: string, cwd: string, path: string): string {
+    return this.traceJsonSync('resolveMediaUrlJson', (): string => {
+      return this.core.resolveMediaUrlJson(hostId, cwd, path);
+    });
+  }
+
   public async writeWorkspaceFileJson(reqJson: string): Promise<string> {
     return await this.traceJsonAsync('writeWorkspaceFileJson', async (): Promise<string> => {
       return await this.core.writeWorkspaceFileJson(reqJson);

@@ -1111,6 +1111,24 @@ export async function loadPromptImage(
         }
       }
 
+      // Ultra-fast zero-Base64 loopback HTTP Range URL (backed by Rust disk cache -> zero double-fetch).
+      if (reader === undefined) {
+        const directMedia = orbitRuntime().resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
+        if (directMedia !== null && directMedia.url.length > 0) {
+          const fastEntry: OrbitPromptImageEntry = {
+            status: 'ready',
+            detailStatus: 'ready',
+            uri: directMedia.url,
+            resolvedPath: cleanPath,
+            isLocalSeed: false
+          };
+          if (getKeyEpoch(key) === startEpoch) {
+            setCachedEntry(key, fastEntry);
+          }
+          return fastEntry;
+        }
+      }
+
       const file: WorkspaceFileViewDto | null = await readFile(cleanHost, cleanCwd, cleanPath);
       if (file !== null && file.truncated) {
         const resolvedTooLarge: string = nonBlankPath(file.resolved_path);

@@ -845,7 +845,7 @@ internal fun StagePromptBubbleRow(
                             verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                         ) {
                             contextBadges.forEach { badge ->
-                                val fileTarget = if (badge.kind == "file") {
+                                val fileTarget = if (badge.kind in setOf("file", "video", "audio", "pdf")) {
                                     badge.path?.takeIf { it.isNotBlank() }
                                         ?: badge.label.removePrefix("@").trim().takeIf { it.isNotEmpty() }
                                 } else {

@@ -762,6 +762,7 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var totalPendingApprovals: UInt32 = 0
     @Published public var selectedHostId: String? {
         didSet {
+            OrbitPromptImageCache.shared.activeHostId = selectedHostId ?? ""
             if oldValue != selectedHostId {
                 hostSelectionEpoch &+= 1
                 clearWorkspaceFilesSelection()
@@ -769,6 +770,8 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
     }
+    @Published var presentedNativeMedia: OrbitNativeMediaPresentation? = nil
+    @Published var presentedDirectImageGallery: PromptImageGalleryPresentation? = nil
     public private(set) var hostSelectionEpoch: UInt64 = 0
     @Published public private(set) var currentHostDetail: FfiHostDetail?
     @Published public private(set) var hostDetailsByHostId: [String: FfiHostDetail] = [:]
@@ -1189,7 +1192,7 @@ public final class OrbitIosStore: ObservableObject {
     private let draftPersistQueue = DispatchQueue(label: "dev.orbit.ios.draft-persist", qos: .utility)
     private var stageFetchEpoch: UInt64 = 0
     private var stageHydrateTimeoutTask: Task<Void, Never>?
-    private var stageTurnLimit: UInt32 = 4
+    private var stageTurnLimit: UInt32 = 24
     private var pendingTimelineRefreshWorkItem: DispatchWorkItem?
     private var isTimelineRefreshCoalescing = false
     private var isStageFetchInFlight = false
@@ -1607,6 +1610,20 @@ public final class OrbitIosStore: ObservableObject {
         }
         self.masterKeySource = payload.masterKeySource
         self.core = payload.instance
+        OrbitPromptImageCache.shared.activeHostId = self.selectedHostId ?? ""
+        OrbitPromptImageCache.shared.configureMediaUrlResolver { [weak core = payload.instance] hostId, cwd, path in
+            guard let core else { return nil }
+            guard let resolved = try? core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: path),
+                  let url = URL(string: resolved.url) else {
+                return nil
+            }
+            return url
+        }
+        OrbitPromptImageCache.shared.configureFallbackFileReader { [weak self] hostId, cwd, path in
+            guard let store = await MainActor.run(body: { self }) else { return nil }
+            let outcome = await store.readWorkspaceFileChunk(hostId: hostId, cwd: cwd, path: path)
+            return outcome.value
+        }
         self.isCoreReady = true
 
         if payload.migratedLegacyPrefs {
@@ -2949,7 +2966,7 @@ public final class OrbitIosStore: ObservableObject {
 
         case let .timelineChanged(_, hostId, agentId):
             stageState.signalOlderHistory(hostId: hostId, agentId: agentId)
-            if hostId == selectedHostId, agentId == selectedAgentId {
+            if hostId == selectedHostId, agentId == selectedAgentId, !stageState.isLoadingOlderTurns {
                 scheduleCoalescedStageReload(hostId: hostId, agentId: agentId)
             }
             timelineChangedSubject.send((hostId: hostId, agentId: agentId))
@@ -4555,7 +4572,7 @@ public final class OrbitIosStore: ObservableObject {
                 if activeStageLoadError != nil { activeStageLoadError = nil }
                 if isStageHydrating { isStageHydrating = false }
             } else {
-                stageTurnLimit = 4
+                stageTurnLimit = 24
                 stageHasOlderTurns = false
                 agentStage = nil
                 agentStageHostId = nil
@@ -8277,6 +8294,20 @@ public final class OrbitIosStore: ObservableObject {
                 case let .success((instance, source)):
                     self.masterKeySource = source
                     self.core = instance
+                    OrbitPromptImageCache.shared.activeHostId = self.selectedHostId ?? ""
+                    OrbitPromptImageCache.shared.configureMediaUrlResolver { [weak core = instance] hostId, cwd, path in
+                        guard let core else { return nil }
+                        guard let resolved = try? core.resolveMediaUrl(hostId: hostId, cwd: cwd, path: path),
+                              let url = URL(string: resolved.url) else {
+                            return nil
+                        }
+                        return url
+                    }
+                    OrbitPromptImageCache.shared.configureFallbackFileReader { [weak self] hostId, cwd, path in
+                        guard let store = await MainActor.run(body: { self }) else { return nil }
+                        let outcome = await store.readWorkspaceFileChunk(hostId: hostId, cwd: cwd, path: path)
+                        return outcome.value
+                    }
                     let bridge = WeakMobileListenerBridge(owner: self)
                     self.listenerBridge = bridge
                     self.coreWriteQueue.async { instance.subscribeThrottled(listener: bridge, intervalMs: 40) }
@@ -9846,12 +9877,49 @@ public final class OrbitIosStore: ObservableObject {
         line: Int? = nil,
         endLine: Int? = nil,
         hostId: String? = nil,
-        rootCwd: String? = nil
+        rootCwd: String? = nil,
+        forceFileViewer: Bool = false
     ) {
-        let previousHost = selectedHostId
-        let previousCwd = OrbitPathLogic.normalizePath(activeCwd)
         let trimmedHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedRoot = rootCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !forceFileViewer,
+           line == nil,
+           let p = initialPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !p.isEmpty,
+           let mediaKind = OrbitNativeMediaKind.infer(fromPath: p) {
+            let effectiveHost = (trimmedHost?.isEmpty == false ? trimmedHost : nil) ?? selectedHostId ?? ""
+            let effectiveRoot = (trimmedRoot?.isEmpty == false ? trimmedRoot : nil) ?? activeCwd
+            let resolved = OrbitPathLogic.resolveWorkspaceFilePath(p, rootCwd: effectiveRoot)
+            if mediaKind == .image {
+                hapticLight()
+                let item = OrbitPromptImageGalleryItem(
+                    index: 0,
+                    path: resolved,
+                    label: OrbitPathLogic.basename(resolved),
+                    hostId: effectiveHost,
+                    cwd: effectiveRoot
+                )
+                presentedDirectImageGallery = PromptImageGalleryPresentation(items: [item], initialIndex: 0)
+                return
+            } else if let streamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(
+                hostId: effectiveHost,
+                cwd: effectiveRoot,
+                path: resolved
+            ) {
+                hapticLight()
+                presentedNativeMedia = OrbitNativeMediaPresentation(
+                    kind: mediaKind,
+                    hostId: effectiveHost,
+                    cwd: effectiveRoot,
+                    path: resolved,
+                    title: OrbitPathLogic.basename(resolved),
+                    streamUrl: streamUrl
+                )
+                return
+            }
+        }
+        let previousHost = selectedHostId
+        let previousCwd = OrbitPathLogic.normalizePath(activeCwd)
         if let targetHost = trimmedHost, !targetHost.isEmpty, targetHost != selectedHostId {
             switchSelectedHostAtomicallyForNavigation(
                 targetHost,
@@ -11413,6 +11481,13 @@ private enum OrbitSideQuestionPayload: Sendable {
             return .mathBlock(
                 tex: block["tex"] as? String ?? "", mathMl: block["math_ml"] as? String ?? "",
                 unicodeFallback: block["unicode_fallback"] as? String, contentHash: hash
+            )
+        case "media":
+            return .media(
+                url: block["url"] as? String ?? "",
+                alt: block["alt"] as? String ?? "",
+                mediaKind: block["media_kind"] as? String ?? "image",
+                contentHash: hash
             )
         case "table":
             let alignments: [FfiTableAlignment] = (block["alignments"] as? [String] ?? []).map {

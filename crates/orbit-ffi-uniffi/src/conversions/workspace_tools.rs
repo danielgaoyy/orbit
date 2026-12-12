@@ -3,8 +3,8 @@ use orbit_client_core::app_core::{
     WorkspaceFileView,
 };
 use orbit_client_core::contract::{
-    ForkAgentResultView, RenderDiagramRequest, RenderDiagramView, WorkspaceEntryMutationResultView,
-    WorkspaceFileWriteResultView,
+    ForkAgentResultView, MediaUrlView, RenderDiagramRequest, RenderDiagramView,
+    WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
 };
 use orbit_client_core::diagram::{DiagramKind, DiagramTheme};
 use orbit_client_core::render::{TerminalRowView, TerminalScreenView, TerminalSpanView};
@@ -40,6 +40,7 @@ ffi_from_struct!(WorkspaceFileView => FfiWorkspaceFile {
     truncated, etag, mtime_unix_ms, writable, line_ending, vec highlighted_lines,
     vec markdown_blocks, offset_bytes, next_offset_bytes, etag_mismatch, highlight_truncated
 });
+ffi_from_struct!(MediaUrlView => FfiMediaUrl { url, modality, mime_type, filename });
 ffi_from_struct!(WorkspaceFileConflict => FfiWorkspaceFileConflict {
     current_etag, current_content, current_size_bytes, current_mtime_unix_ms
 });

@@ -141,6 +141,16 @@ pub enum RichBlockView {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         content_hash: String,
     },
+    /// First-class inline multimodal block (Markdown `![alt](url)`, HTML `<img/video/audio>`).
+    Media {
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        alt: String,
+        /// `"image"` | `"video"` | `"audio"`
+        media_kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
+    },
     HorizontalRule,
 }
 
@@ -660,6 +670,17 @@ pub fn compute_rich_block_content_hash(block: &RichBlockView) -> String {
                 h.write_str(uni);
             }
         }
+        RichBlockView::Media {
+            url,
+            alt,
+            media_kind,
+            ..
+        } => {
+            h.write_str("media");
+            h.write_str(media_kind);
+            h.write_str(url);
+            h.write_str(alt);
+        }
         RichBlockView::HorizontalRule => {
             h.write_str("horizontal_rule");
         }
@@ -677,7 +698,8 @@ fn populate_rich_block_hashes(blocks: &mut [RichBlockView]) {
             | RichBlockView::ListItem { content_hash, .. }
             | RichBlockView::BlockQuote { content_hash, .. }
             | RichBlockView::Table { content_hash, .. }
-            | RichBlockView::MathBlock { content_hash, .. } => {
+            | RichBlockView::MathBlock { content_hash, .. }
+            | RichBlockView::Media { content_hash, .. } => {
                 *content_hash = hash;
             }
             RichBlockView::HorizontalRule => {}
@@ -1180,12 +1202,22 @@ pub(crate) fn highlight_code_lines_capped_arc(
 ) -> Arc<Vec<HighlightedLineView>> {
     let lang_token = language.trim();
     let cacheable = code.len() <= CODE_HIGHLIGHT_MAX_CACHE_BYTES;
+    let total_lines = code
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        .saturating_add(1);
+    let cache_cap = if total_lines <= max_highlighted_lines {
+        usize::MAX
+    } else {
+        max_highlighted_lines
+    };
     let cache_key = if cacheable {
         let key = CodeHighlightCacheKey {
             lang_token: lang_token.to_string(),
             content_hash: fnv1a_64(code.as_bytes()),
             content_len: code.len(),
-            max_highlighted_lines,
+            max_highlighted_lines: cache_cap,
         };
         if let Ok(mut guard) = code_highlight_cache().lock()
             && let Some(cached) = guard.get(&key, code)
@@ -1516,9 +1548,21 @@ fn flush_active_list_item_prefix(
     }
 }
 
+/// Maximum lines of `syntect` syntax highlighting per Markdown fenced code block in recent turns
+/// (aligned with Workspace File Viewer's 250-line prefix cap).
+pub const DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES: usize = 250;
+/// Tighter `syntect` line cap for historical Markdown code blocks outside the recent tail window
+/// so paginating upward through long code-heavy transcripts stays instant on mobile CPUs.
+pub const HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES: usize = 40;
+
 /// Parse streaming or completed Markdown into platform-agnostic native render blocks.
 pub fn parse_markdown_blocks(markdown: &str, streaming: bool) -> Vec<RichBlockView> {
-    parse_markdown_blocks_with_math(markdown, streaming, true)
+    parse_markdown_blocks_with_options(
+        markdown,
+        streaming,
+        true,
+        DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES,
+    )
 }
 
 /// Parse Markdown into native render blocks with explicit control over `$...$` / `$$...$$` math.
@@ -1526,6 +1570,21 @@ pub fn parse_markdown_blocks_with_math(
     markdown: &str,
     streaming: bool,
     enable_math: bool,
+) -> Vec<RichBlockView> {
+    parse_markdown_blocks_with_options(
+        markdown,
+        streaming,
+        enable_math,
+        DEFAULT_MARKDOWN_CODE_HIGHLIGHT_LINES,
+    )
+}
+
+/// Parse Markdown into native render blocks with explicit math and code-highlighting caps.
+pub fn parse_markdown_blocks_with_options(
+    markdown: &str,
+    streaming: bool,
+    enable_math: bool,
+    max_code_highlight_lines: usize,
 ) -> Vec<RichBlockView> {
     let (normalized, had_unclosed_fence) = if streaming {
         heal_streaming_fences(markdown)
@@ -1548,6 +1607,7 @@ pub fn parse_markdown_blocks_with_math(
     let mut strike_depth: u32 = 0;
     let mut html_code_depth: u32 = 0;
     let mut current_link: Option<String> = None;
+    let mut active_image: Option<(String, String)> = None;
 
     let mut in_heading: Option<u8> = None;
     let mut in_blockquote = false;
@@ -1659,6 +1719,13 @@ pub fn parse_markdown_blocks_with_math(
                 Tag::Link { dest_url, .. } => {
                     current_link = Some(dest_url.to_string());
                 }
+                Tag::Image {
+                    dest_url, title, ..
+                } => {
+                    let url = dest_url.trim().to_string();
+                    let initial_alt = title.trim().to_string();
+                    active_image = Some((url, initial_alt));
+                }
                 _ => {}
             },
             Event::End(tag_end) => match tag_end {
@@ -1708,10 +1775,14 @@ pub fn parse_markdown_blocks_with_math(
                             content_hash: String::new(),
                         });
                     } else {
-                        let lines = if is_streaming_tail {
+                        let lines = if is_streaming_tail || max_code_highlight_lines == 0 {
                             plain_code_lines(&raw_code)
                         } else {
-                            highlight_code_lines(&language, &raw_code)
+                            highlight_code_lines_capped(
+                                &language,
+                                &raw_code,
+                                max_code_highlight_lines,
+                            )
                         };
                         let diagram_kind =
                             crate::diagram::detect_diagram_kind(&language, &raw_code).map(|kind| {
@@ -1806,11 +1877,68 @@ pub fn parse_markdown_blocks_with_math(
                         });
                     }
                 }
+                TagEnd::Image => {
+                    if let Some((url, alt)) = active_image.take()
+                        && !url.is_empty()
+                    {
+                        let media_kind = classify_markdown_media_kind(&url, "image");
+                        if in_table_cell {
+                            let label = if alt.is_empty() {
+                                url.rsplit(['/', '\\']).next().unwrap_or(&url).to_string()
+                            } else {
+                                alt
+                            };
+                            push_inline_span(
+                                &mut cur_spans,
+                                &label,
+                                bold_depth > 0,
+                                italic_depth > 0,
+                                strike_depth > 0,
+                                false,
+                                &Some(url),
+                            );
+                        } else {
+                            if !cur_spans.is_empty()
+                                && in_heading.is_none()
+                                && !in_blockquote
+                                && list_item_stack.is_empty()
+                            {
+                                trim_edge_breaks(&mut cur_spans);
+                                if spans_have_visible_content(&cur_spans) {
+                                    blocks.push(RichBlockView::Paragraph {
+                                        spans: std::mem::take(&mut cur_spans),
+                                        content_hash: String::new(),
+                                    });
+                                } else {
+                                    cur_spans.clear();
+                                }
+                            } else if !list_item_stack.is_empty() {
+                                flush_active_list_item_prefix(
+                                    &mut blocks,
+                                    &mut cur_spans,
+                                    &mut list_stack,
+                                    &mut list_item_stack,
+                                );
+                            }
+                            blocks.push(RichBlockView::Media {
+                                url,
+                                alt,
+                                media_kind: media_kind.to_string(),
+                                content_hash: String::new(),
+                            });
+                        }
+                    }
+                }
                 _ => {}
             },
             Event::Text(text) => {
                 if in_code_block.is_some() {
                     code_buf.push_str(&text);
+                } else if let Some((_, ref mut alt_buf)) = active_image {
+                    if !alt_buf.is_empty() && !alt_buf.ends_with(' ') && !text.starts_with(' ') {
+                        alt_buf.push(' ');
+                    }
+                    alt_buf.push_str(text.trim());
                 } else {
                     push_inline_span(
                         &mut cur_spans,
@@ -1824,15 +1952,22 @@ pub fn parse_markdown_blocks_with_math(
                 }
             }
             Event::Code(code) => {
-                push_inline_span(
-                    &mut cur_spans,
-                    &code,
-                    bold_depth > 0,
-                    italic_depth > 0,
-                    strike_depth > 0,
-                    true,
-                    &current_link,
-                );
+                if let Some((_, ref mut alt_buf)) = active_image {
+                    if !alt_buf.is_empty() {
+                        alt_buf.push(' ');
+                    }
+                    alt_buf.push_str(code.trim());
+                } else {
+                    push_inline_span(
+                        &mut cur_spans,
+                        &code,
+                        bold_depth > 0,
+                        italic_depth > 0,
+                        strike_depth > 0,
+                        true,
+                        &current_link,
+                    );
+                }
             }
             Event::InlineHtml(html) | Event::Html(html) => {
                 if in_code_block.is_some() {
@@ -1895,6 +2030,45 @@ pub fn parse_markdown_blocks_with_math(
                         html_code_depth += 1;
                     } else if matches_close_html_tag(&lower, "code") {
                         html_code_depth = html_code_depth.saturating_sub(1);
+                    } else if let Some((url, alt, media_kind)) = parse_html_media_tag(&html) {
+                        if in_table_cell {
+                            let label = if alt.is_empty() {
+                                url.rsplit(['/', '\\']).next().unwrap_or(&url).to_string()
+                            } else {
+                                alt
+                            };
+                            push_inline_span(
+                                &mut cur_spans,
+                                &label,
+                                bold_depth > 0,
+                                italic_depth > 0,
+                                strike_depth > 0,
+                                false,
+                                &Some(url),
+                            );
+                        } else {
+                            if !cur_spans.is_empty()
+                                && in_heading.is_none()
+                                && !in_blockquote
+                                && list_item_stack.is_empty()
+                            {
+                                trim_edge_breaks(&mut cur_spans);
+                                if spans_have_visible_content(&cur_spans) {
+                                    blocks.push(RichBlockView::Paragraph {
+                                        spans: std::mem::take(&mut cur_spans),
+                                        content_hash: String::new(),
+                                    });
+                                } else {
+                                    cur_spans.clear();
+                                }
+                            }
+                            blocks.push(RichBlockView::Media {
+                                url,
+                                alt,
+                                media_kind: media_kind.to_string(),
+                                content_hash: String::new(),
+                            });
+                        }
                     }
                 }
             }
@@ -2024,4 +2198,98 @@ pub(crate) fn heading_level_u8(level: HeadingLevel) -> u8 {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
+}
+
+fn classify_markdown_media_kind(url: &str, default_kind: &'static str) -> &'static str {
+    match orbit_protocol::media::infer_media_from_path_hint(url).map(|m| m.modality) {
+        Some(orbit_protocol::media::AttachmentModality::Video) => "video",
+        Some(orbit_protocol::media::AttachmentModality::Audio) => "audio",
+        Some(orbit_protocol::media::AttachmentModality::Image) => "image",
+        _ => default_kind,
+    }
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<')
+        {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let quote = bytes[j];
+                if quote == b'"' || quote == b'\'' {
+                    let start = j + 1;
+                    if let Some(rel_end) = tag[start..].find(quote as char) {
+                        let val = tag[start..start + rel_end].trim();
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                    return None;
+                } else {
+                    let start = j;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && !bytes[end].is_ascii_whitespace()
+                        && bytes[end] != b'>'
+                        && bytes[end] != b'/'
+                    {
+                        end += 1;
+                    }
+                    let val = tag[start..end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_html_media_tag(html: &str) -> Option<(String, String, &'static str)> {
+    let trimmed = html.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let default_kind =
+        if lower.starts_with("<img ") || lower.starts_with("<img\t") || lower.starts_with("<img\n")
+        {
+            "image"
+        } else if lower.starts_with("<video ")
+            || lower.starts_with("<video\t")
+            || lower.starts_with("<video\n")
+        {
+            "video"
+        } else if lower.starts_with("<audio ")
+            || lower.starts_with("<audio\t")
+            || lower.starts_with("<audio\n")
+        {
+            "audio"
+        } else {
+            return None;
+        };
+    let src = extract_html_attr(trimmed, "src")?;
+    let alt = extract_html_attr(trimmed, "alt")
+        .or_else(|| extract_html_attr(trimmed, "title"))
+        .unwrap_or_default();
+    let kind = classify_markdown_media_kind(&src, default_kind);
+    Some((src, alt, kind))
 }

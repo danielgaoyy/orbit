@@ -1086,11 +1086,28 @@ export const FileViewerTab = memo(function FileViewerTab({
           className="min-h-0 flex-1"
           viewportClassName="flex min-h-full items-center justify-center p-6"
         >
-          <img
-            src={`data:${data.mime_type};base64,${data.content}`}
-            alt={relPath}
-            className="border-border max-h-[75vh] max-w-full rounded-xl border object-contain shadow-xs"
-          />
+          <button
+            type="button"
+            onClick={() =>
+              orbitActions.openMediaPreview({
+                kind: "image",
+                filename: relPath,
+                path,
+                hostId,
+                cwd,
+                mimeType: data.mime_type,
+                localUrl: data.content ? `data:${data.mime_type};base64,${data.content}` : null,
+              })
+            }
+            className="cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10"
+            aria-label={`Preview image ${relPath}`}
+          >
+            <img
+              src={`data:${data.mime_type};base64,${data.content}`}
+              alt={relPath}
+              className="block max-h-[75vh] max-w-full object-contain"
+            />
+          </button>
         </ScrollArea>
       ) : data.content_kind === "pdf" ? (
         <PdfViewer

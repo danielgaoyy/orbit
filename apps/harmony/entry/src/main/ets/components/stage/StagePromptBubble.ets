@@ -1113,7 +1113,12 @@ export struct StagePromptBubble {
       // Reply quotes (e.g. `label: "Reply #3: ..."`, `path: null`) have no backing file.
       return nonBlankPath(badge.path).length > 0;
     }
-    if (badge.kind !== 'file') {
+    if (
+      badge.kind !== 'file' &&
+      badge.kind !== 'video' &&
+      badge.kind !== 'audio' &&
+      badge.kind !== 'pdf'
+    ) {
       return false;
     }
     const byPath: string = nonBlankPath(badge.path);

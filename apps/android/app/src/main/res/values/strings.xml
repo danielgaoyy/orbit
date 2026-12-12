@@ -277,4 +277,11 @@
     <string name="header_personal_agent">Personal Agent</string>
     <string name="header_touched_files">Changed Files</string>
     <string name="header_background_tasks">Background Tasks</string>
+    <string name="stage_media_tap_preview">Tap to preview</string>
+    <string name="stage_media_tap_play_video">Tap to play video</string>
+    <string name="stage_media_tap_play_audio">Tap to play audio</string>
+    <string name="stage_media_tap_view_pdf">Tap to view PDF</string>
+    <string name="stage_media_play">Play</string>
+    <string name="stage_media_open_pdf">Open PDF</string>
+    <string name="stage_media_pdf_error">Unable to load PDF</string>
 </resources>

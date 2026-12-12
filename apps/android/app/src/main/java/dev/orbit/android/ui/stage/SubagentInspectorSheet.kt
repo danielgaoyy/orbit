@@ -311,6 +311,7 @@ internal fun SubagentInspectorSheet(
     }
 
     var galleryRequest by remember(target.scopeKey) { mutableStateOf<PromptGalleryRequest?>(null) }
+    var nativeMediaRequest by remember(target.scopeKey) { mutableStateOf<OrbitNativeMediaRequest?>(null) }
     var mathLightbox by remember(target.scopeKey) { mutableStateOf<MathLightboxRequest?>(null) }
     var inlineFilePreview by remember(target.scopeKey) { mutableStateOf<StageFilePreviewRequest?>(null) }
 
@@ -1022,9 +1023,23 @@ internal fun SubagentInspectorSheet(
         contentColor = colors.fgPrimary,
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
+        val subagentInlineMediaCtx = remember(store, target.effectiveHostId, effectiveCwd) {
+            if (target.effectiveHostId.isBlank()) {
+                null
+            } else {
+                OrbitInlineMediaContext(
+                    store = store,
+                    hostId = target.effectiveHostId,
+                    cwd = effectiveCwd,
+                    onOpenImage = { req -> galleryRequest = req },
+                    onOpenMedia = { req -> nativeMediaRequest = req },
+                )
+            }
+        }
         CompositionLocalProvider(
             LocalStageLinkHandler provides stageLinkHandler,
             LocalMathLightboxHandler provides mathLightboxHandler,
+            LocalInlineMediaContext provides subagentInlineMediaCtx,
         ) {
             Column(
                 modifier = Modifier
@@ -1599,6 +1614,13 @@ internal fun SubagentInspectorSheet(
             request = req,
             store = store,
             onDismiss = { galleryRequest = null },
+        )
+    }
+
+    nativeMediaRequest?.let { req ->
+        OrbitNativeMediaDialog(
+            request = req,
+            onDismiss = { nativeMediaRequest = null },
         )
     }
 

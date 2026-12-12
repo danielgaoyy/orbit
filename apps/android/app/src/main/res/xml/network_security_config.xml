@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Forbid cleartext HTTP across Android JVM/WebView networking.
+    <!-- Forbid cleartext HTTP across Android JVM/WebView external networking, while
+         permitting localhost 127.0.0.1 loopback for Orbit's authenticated Rust HTTP/1.1
+         Range media server (256-bit per-launch bearer token).
          Direct LAN daemon sessions run inside native Rust (orbit-client-core)
          over Noise_NK_25519_ChaChaPoly_SHA256 end-to-end encrypted WebSockets. -->
     <base-config cleartextTrafficPermitted="false">
@@ -8,4 +10,7 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

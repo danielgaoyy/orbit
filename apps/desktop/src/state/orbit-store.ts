@@ -7,6 +7,7 @@ import {
   hasNonEmptyScopeDraft,
 } from "@/lib/draft-persistence";
 import { registerOrbitLinkOpener } from "@/lib/file-links";
+import { basenameOfPath, detectAttachmentModality } from "@/lib/media-utils";
 import {
   type NotificationSoundTone,
 } from "@/lib/notification-sound";
@@ -1201,6 +1202,12 @@ if (typeof window !== "undefined" && window.matchMedia) {
 
 registerOrbitLinkOpener({
   openFile(rawPath, opts) {
+    const modality = !opts?.focusLine ? detectAttachmentModality(rawPath) : null;
+    if (modality) {
+      const snap = kernel.getState();
+      orbitActions.openMediaPreview({ kind: modality, filename: basenameOfPath(rawPath), path: rawPath, hostId: opts?.hostId ?? snap.selectedHostId ?? null, cwd: opts?.cwd ?? snap.selectedWorkspaceCwd ?? "~" });
+      return;
+    }
     orbitActions.openFileInSidePanel(rawPath, opts);
   },
   prefetchFile(rawPath, opts) {

@@ -462,6 +462,97 @@ pub fn sniff_media_or_viewer_image_mime(
     sniff_media_inner(bytes, filename_hint, true)
 }
 
+/// Pure extension-based UI hint for classifying links/paths into a viewer modality
+/// (`image` / `video` / `audio` / `pdf`) before any file bytes are fetched.
+/// Server-side authorization ALWAYS verifies actual magic header bytes via
+/// [`sniff_media_or_viewer_image_mime`].
+pub fn infer_media_from_path_hint(raw_path: &str) -> Option<SniffedMedia> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let ext = Path::new(without_query)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/png",
+        }),
+        "jpg" | "jpeg" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/jpeg",
+        }),
+        "gif" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/gif",
+        }),
+        "webp" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/webp",
+        }),
+        "bmp" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/bmp",
+        }),
+        "ico" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/x-icon",
+        }),
+        "mp4" | "m4v" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/mp4",
+        }),
+        "mov" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/quicktime",
+        }),
+        "webm" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/webm",
+        }),
+        "mkv" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/x-matroska",
+        }),
+        "mp3" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/mpeg",
+        }),
+        "wav" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/wav",
+        }),
+        "m4a" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/mp4",
+        }),
+        "aac" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/aac",
+        }),
+        "ogg" | "opus" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/ogg",
+        }),
+        "flac" => Some(SniffedMedia {
+            modality: AttachmentModality::Audio,
+            mime_type: "audio/flac",
+        }),
+        "pdf" => Some(SniffedMedia {
+            modality: AttachmentModality::Pdf,
+            mime_type: "application/pdf",
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

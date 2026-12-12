@@ -482,4 +482,16 @@ impl OrbitHarmonyCore {
         self.facade
             .send_terminal_bytes(host_id, slot.clamp(1, 255) as u8, bytes.to_vec())
     }
+
+    #[napi]
+    pub fn resolve_media_url_json(
+        &self,
+        host_id: String,
+        cwd: String,
+        path: String,
+    ) -> Result<String> {
+        self.facade
+            .resolve_media_url_json(&host_id, &cwd, &path)
+            .map_err(Error::from_reason)
+    }
 }

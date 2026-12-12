@@ -181,6 +181,20 @@ export async function loadPromptImage(
 
   const promise = (async (): Promise<PromptImageEntry> => {
     try {
+      // Fast path: instant zero-Base64 loopback HTTP Range URL from Rust core (with disk cache).
+      const resolved = await orbitIpc.resolveMediaUrl(hostId, cwd || "~", cleanPath);
+      if (resolved && resolved.url) {
+        const entry: PromptImageEntry = {
+          status: "ready",
+          url: resolved.url,
+          resolvedPath: cleanPath,
+          ownedBlob: false,
+        };
+        setCachedEntry(key, entry);
+        return entry;
+      }
+
+      // Fallback for pure Web/WASM runtime without native loopback media server.
       const file = await orbitIpc.readWorkspaceFile(hostId, cwd || "~", cleanPath);
       if (file.content_kind === "image" && file.mime_type && file.content) {
         const blob = base64ToBlob(file.content, file.mime_type);

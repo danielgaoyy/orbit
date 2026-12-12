@@ -484,6 +484,31 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           };
         case "get_agent_stage_turns_slice":
           return [];
+        case "get_agent_stage_prepend_delta":
+          return {
+            revision: 0,
+            host_id: args?.req?.host_id ?? "host-local",
+            agent: null,
+            fallback_full: true,
+            replace_head_count: 0,
+            prepended_turns: [],
+            tail_replace_from_turn_index: 0,
+            tail_changed_turns: [],
+            total_turn_count: 0,
+            window_start_turn_index: 0,
+            has_older_turns: false,
+            has_older_history: false,
+            oldest_loaded_seq: 0,
+            latest_seq: 0,
+            aux_revision: 1,
+            aux_unchanged: true,
+            pending_permissions: [],
+            pending_questions: [],
+            session_turn_diffs: [],
+            insights: { touched_files: [], background_tasks: [], subagents: [], detected_local_urls: [] },
+          };
+        case "resolve_media_url":
+          return null;
         case "harvest_conversation":
         case "reset_workspace_board":
         case "resolve_plan_approval":
@@ -1155,6 +1180,33 @@ function paginatedSessionScript({ longReplies = false } = {}) {
     }
     if (cmd === "get_agent_stage_turns_slice" || cmd === "load_older_agent_timeline") {
       return cmd === "load_older_agent_timeline" ? true : [];
+    }
+    if (cmd === "get_agent_stage_prepend_delta") {
+      return {
+        revision: 0,
+        host_id: args?.req?.host_id ?? "host-local",
+        agent: null,
+        fallback_full: true,
+        replace_head_count: 0,
+        prepended_turns: [],
+        tail_replace_from_turn_index: 0,
+        tail_changed_turns: [],
+        total_turn_count: 0,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: false,
+        oldest_loaded_seq: 0,
+        latest_seq: 0,
+        aux_revision: 1,
+        aux_unchanged: true,
+        pending_permissions: [],
+        pending_questions: [],
+        session_turn_diffs: [],
+        insights: { touched_files: [], background_tasks: [], subagents: [], detected_local_urls: [] },
+      };
+    }
+    if (cmd === "resolve_media_url") {
+      return null;
     }
     return origInvoke(cmd, args);
   };

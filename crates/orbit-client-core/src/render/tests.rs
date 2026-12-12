@@ -1022,3 +1022,39 @@ fn code_highlight_lru_cache_promotes_hot_entries_past_eviction_and_returns_share
         }
     }
 }
+
+#[test]
+fn parses_markdown_and_html_images_videos_and_audio_into_media_blocks() {
+    let md = concat!(
+        "Look at the UI:\n\n",
+        "![Home screenshot](screenshots/home.png)\n\n",
+        "![Walkthrough clip](recordings/demo.mp4)\n\n",
+        "<video src=\"clips/intro.webm\" title=\"Intro\"></video>\n\n",
+        "<audio src=\"voice/note.mp3\" alt=\"Voice note\"></audio>\n",
+    );
+    let blocks = parse_markdown_blocks(md, false);
+    let media_blocks: Vec<(&str, &str, &str)> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            RichBlockView::Media {
+                url,
+                alt,
+                media_kind,
+                content_hash,
+            } => {
+                assert!(!content_hash.is_empty());
+                Some((url.as_str(), alt.as_str(), media_kind.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        media_blocks,
+        vec![
+            ("screenshots/home.png", "Home screenshot", "image"),
+            ("recordings/demo.mp4", "Walkthrough clip", "video"),
+            ("clips/intro.webm", "Intro", "video"),
+            ("voice/note.mp3", "Voice note", "audio"),
+        ]
+    );
+}

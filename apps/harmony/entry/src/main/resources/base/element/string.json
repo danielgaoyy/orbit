@@ -3129,6 +3129,26 @@
       "value": "Complex formula"
     },
     {
+      "name": "media_play",
+      "value": "Play"
+    },
+    {
+      "name": "media_tap_play_audio",
+      "value": "Tap to play audio"
+    },
+    {
+      "name": "media_tap_play_video",
+      "value": "Tap to play video"
+    },
+    {
+      "name": "media_tap_preview",
+      "value": "Tap to preview"
+    },
+    {
+      "name": "media_tap_view_pdf",
+      "value": "Tap to view PDF"
+    },
+    {
       "name": "model_picker_refresh_a11y",
       "value": "Refresh Model Catalog"
     },

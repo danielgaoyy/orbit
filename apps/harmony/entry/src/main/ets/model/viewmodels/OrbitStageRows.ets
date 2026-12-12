@@ -234,7 +234,7 @@ function classifyMarkdownBlockRowKind(blk: OrbitRichBlockModel): OrbitStageRowKi
   if (blk.kind === 'table') {
     return 'md_table';
   }
-  if (blk.kind === 'math_block' || blk.kind === 'horizontal_rule') {
+  if (blk.kind === 'math_block' || blk.kind === 'media' || blk.kind === 'horizontal_rule') {
     return 'md_media';
   }
   if (

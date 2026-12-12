@@ -440,6 +440,89 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
 
     async pullStageDelta(hostId: string, agentId: string, forceFull = false): Promise<void> {
       const tlKey = `${hostId}::${agentId}`;
+      const existingBeforePull = getState().stages[tlKey];
+      const shouldTryPrepend =
+        !forceFull &&
+        loadingEarlierStageKeys.has(tlKey) &&
+        Boolean(existingBeforePull) &&
+        existingBeforePull.revision > 0 &&
+        (existingBeforePull.window_start_turn_index ?? 0) === 0 &&
+        existingBeforePull.turns.length > 0;
+      if (shouldTryPrepend && existingBeforePull) {
+        try {
+          const prevTurns = existingBeforePull.turns;
+          const prependDelta = await orbitIpc.getAgentStagePrependDelta({
+            host_id: hostId,
+            agent_id: agentId,
+            since_revision: existingBeforePull.revision,
+            since_aux_revision: existingBeforePull.aux_revision ?? null,
+            known_first_turn_key: prevTurns[0]?.key ?? "",
+            known_second_turn_key: prevTurns[1]?.key ?? "",
+            known_tail_turn_key: prevTurns[prevTurns.length - 1]?.key ?? "",
+            known_turn_count: prevTurns.length,
+            known_latest_seq: existingBeforePull.latest_seq || null,
+            omit_session_diffs: true,
+          });
+          if (!prependDelta.fallback_full && prependDelta.revision >= existingBeforePull.revision) {
+            setState((s) => {
+              const cur = s.stages[tlKey];
+              if (!cur || cur.revision > prependDelta.revision) return s;
+              const replaceHead = Math.min(prependDelta.replace_head_count, cur.turns.length);
+              const nextTurns = [
+                ...prependDelta.prepended_turns,
+                ...cur.turns.slice(replaceHead),
+              ];
+              if (prependDelta.tail_changed_turns.length > 0) {
+                const tailFrom = Math.min(
+                  prependDelta.tail_replace_from_turn_index,
+                  nextTurns.length,
+                );
+                nextTurns.splice(
+                  tailFrom,
+                  nextTurns.length - tailFrom,
+                  ...prependDelta.tail_changed_turns,
+                );
+              }
+              const auxUnchanged = Boolean(prependDelta.aux_unchanged);
+              const nextStage: WindowedAgentStageView = {
+                ...cur,
+                revision: prependDelta.revision,
+                agent: prependDelta.agent ?? cur.agent,
+                turns: nextTurns,
+                pending_permissions: auxUnchanged
+                  ? cur.pending_permissions
+                  : prependDelta.pending_permissions,
+                pending_questions: auxUnchanged
+                  ? cur.pending_questions
+                  : prependDelta.pending_questions,
+                pending_plan_approval: auxUnchanged
+                  ? cur.pending_plan_approval
+                  : (prependDelta.pending_plan_approval ?? null),
+                session_turn_diffs:
+                  auxUnchanged || prependDelta.session_turn_diffs.length === 0
+                    ? cur.session_turn_diffs
+                    : prependDelta.session_turn_diffs,
+                insights: auxUnchanged ? cur.insights : prependDelta.insights,
+                latest_seq: Math.max(prependDelta.latest_seq, cur.latest_seq),
+                aux_revision: prependDelta.aux_revision,
+                window_start_turn_index: prependDelta.window_start_turn_index,
+                total_turn_count: prependDelta.total_turn_count,
+                has_older_history: prependDelta.has_older_history,
+                oldest_loaded_seq: prependDelta.oldest_loaded_seq || cur.oldest_loaded_seq,
+                active_turn_key: prependDelta.active_turn_key ?? cur.active_turn_key,
+              };
+              return {
+                ...s,
+                stages: applyStageCacheUpdate(s, tlKey, nextStage),
+              };
+            });
+            return;
+          }
+        } catch {
+          // Fall through cleanly to regular stage delta on transient error.
+        }
+      }
+
       let gate = stagePullGates.get(tlKey);
       if (!gate) {
         gate = { inFlight: false, queued: false, forceFull: false };
@@ -637,7 +720,11 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           if (!started) {
             return 0;
           }
-          for (let attempt = 0; attempt < 25; attempt += 1) {
+          // Immediately pull once (instant for local SQLite replica hits), then wait cleanly
+          // with adaptive backoff up to 6s so high-latency remote Relay pages never bail at 1s.
+          const deadlineMs = Date.now() + 6000;
+          let sleepMs = 25;
+          while (Date.now() < deadlineMs) {
             await ctx.actions.pullStageDelta(hostId, agentId);
             const refreshed = getState().stages[tlKey];
             if (!refreshed) return 0;
@@ -649,7 +736,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             ) {
               return Math.max(addedTurns, (refreshed.oldest_loaded_seq ?? prevOldest) < prevOldest ? 1 : 0);
             }
-            await new Promise((r) => window.setTimeout(r, 40));
+            await new Promise((r) => window.setTimeout(r, sleepMs));
+            sleepMs = Math.min(120, Math.round(sleepMs * 1.35));
           }
           return 0;
         } catch {

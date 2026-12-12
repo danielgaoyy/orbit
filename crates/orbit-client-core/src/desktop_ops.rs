@@ -3311,6 +3311,77 @@ pub fn read_local_workspace_file_chunk_with_roots(
     )
 }
 
+/// Authorized local media file metadata for zero-copy HTTP/1.1 Range streaming on local hosts.
+#[derive(Debug, Clone)]
+pub struct LocalMediaFileResolved {
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub etag: String,
+}
+
+/// Authorize and sniff a local viewer-safe media file (image, video, audio, PDF) without
+/// loading its contents or Base64-encoding it into memory.
+pub fn resolve_local_media_file_with_scope(
+    cwd: &str,
+    raw_path: &str,
+    scope: LocalFileReadScope<'_>,
+) -> Result<LocalMediaFileResolved, String> {
+    use std::io::Read;
+
+    let home = resolve_user_home();
+    let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
+    let trimmed = raw_path.trim();
+    let canonical = resolve_allowed_local_file_path_with_roots_and_scope(
+        Some(cwd),
+        trimmed,
+        true,
+        &worktree_roots,
+        scope,
+    )?;
+    let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
+    #[cfg(unix)]
+    if scope
+        .extra_allowed_temp_files
+        .iter()
+        .any(|p| p == &canonical)
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
+        return Err(format!(
+            "Access denied: `{trimmed}` is not owned by the current user"
+        ));
+    }
+
+    let size_bytes = meta.len();
+    if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
+        return Err(format!(
+            "Media file `{trimmed}` exceeds maximum streamable size"
+        ));
+    }
+    let mtime_unix_ms = local_metadata_mtime_unix_ms(&meta).unwrap_or(0);
+    let etag = format!("{size_bytes:x}-{mtime_unix_ms:x}");
+
+    let mut header = Vec::with_capacity((size_bytes as usize).min(4096));
+    (&mut file)
+        .take(4096)
+        .read_to_end(&mut header)
+        .map_err(|e| format!("Failed sniffing local media `{trimmed}`: {e}"))?;
+
+    let filename_hint = canonical.file_name().and_then(|n| n.to_str());
+    let Some(sniffed) =
+        orbit_protocol::media::sniff_media_or_viewer_image_mime(&header, filename_hint)
+    else {
+        return Err(format!("`{trimmed}` is not a supported media file"));
+    };
+
+    Ok(LocalMediaFileResolved {
+        canonical_path: canonical,
+        size_bytes,
+        mime_type: sniffed.mime_type.to_string(),
+        etag,
+    })
+}
+
 /// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`),
 /// full-file SHA-256 `expected_etag` verification, and an explicit [`LocalFileReadScope`]
 /// permitting read-only reads into agent-referenced temporary files alongside registered local

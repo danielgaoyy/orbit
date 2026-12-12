@@ -5,7 +5,7 @@ use orbit_client_core::contract::{
     CreateWorkspaceEntryRequest, DeletePathRuleRequest, DeleteWorkspaceEntryRequest,
     ExecuteWorktreeHandoffRequest, InstructionFileContentView, InstructionFileSavedView,
     InstructionFilesSnapshotView, ListInstructionFilesRequest, MatchPathRulesRequest,
-    MatchedPathRulesView, PathRulesSnapshotView, PreviewWorktreeHandoffRequest,
+    MatchedPathRulesView, MediaUrlView, PathRulesSnapshotView, PreviewWorktreeHandoffRequest,
     ReadInstructionFileRequest, RenameWorkspaceEntryRequest, SaveInstructionFileRequest,
     SearchWorkspaceSymbolsRequest, SpawnWorkspacePeerRequest, UpsertPathRuleRequest,
     UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
@@ -21,7 +21,9 @@ use orbit_protocol::{
     WorktreeHandoffPreview,
 };
 
-use crate::commands::{core_async, core_blocking, core_passthrough, run_blocking};
+use crate::commands::{
+    core_async, core_blocking, core_blocking_try, core_passthrough, run_blocking,
+};
 
 core_passthrough! {
     list_directory(host_id: String, path: Option<String>) => |c| c.list_directory(&host_id, path);
@@ -103,6 +105,11 @@ core_blocking! {
             c.workspace_files(&host_id, &cwd)
         }
     };
+}
+
+core_blocking_try! {
+    resolve_media_url(host_id: String, cwd: String, path: String) -> MediaUrlView
+        => |c| c.resolve_media_url(&host_id, &cwd, &path);
 }
 
 core_async! {

@@ -37,8 +37,8 @@ import {
 
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
-export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 6;
-export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 60;
+export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 20;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 200;
 const MAX_CACHED_STAGE_SESSIONS: number = 14;
 const ORBIT_STAGE_LOADING_OLDER_TIMEOUT_MS: number = 10_000;
 const ORBIT_STAGE_REFETCH_PACE_MS: number = 16;

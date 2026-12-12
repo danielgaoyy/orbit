@@ -5,6 +5,7 @@ import {
   HighlightedTokenDto,
   InlineSpanDto,
   RichBlockDto,
+  inferMediaModalityFromPath,
   resolveScopedCwd
 } from '../../model/OrbitTypes';
 import {
@@ -17,15 +18,17 @@ import {
   resolveInlineMathCapsulePiece
 } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import { openExternalLinkSmart } from '../../model/OrbitDeviceBridge';
 import { parseStageLinkTarget, resolveStageFileLinkPath } from './StageLinkLogic';
 import {
   ORBIT_COLOR,
   OrbitTokens,
   orbitTextMeta,
-  orbitTextMono
+  orbitTextMono,
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
   guardClickAgainstDrawerSwipe,
@@ -2959,6 +2962,190 @@ export struct OrbitMathBlockCard {
   }
 }
 
+@ComponentV2
+export struct OrbitInlineMediaCard {
+  @Param @Require block: OrbitRichBlockModel;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
+
+  @Local private resolvedUri: string = '';
+  @Local private imageFailed: boolean = false;
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  aboutToAppear(): void {
+    this.resolveMediaSource();
+  }
+
+  aboutToReuse(): void {
+    this.resolveMediaSource();
+  }
+
+  @Monitor('block.mediaUrl', 'hostId', 'cwd')
+  onMediaInputsChanged(_mon: IMonitor): void {
+    this.resolveMediaSource();
+  }
+
+  private effectiveHostId(): string {
+    const clean = this.hostId.trim();
+    return clean.length > 0 ? clean : this.store.selectedHostId.trim();
+  }
+
+  private effectiveCwd(): string {
+    return resolveScopedCwd(this.effectiveHostId(), this.cwd, this.store.selectedHostId, this.store.activeCwd);
+  }
+
+  private normalizedKind(): 'image' | 'video' | 'audio' | 'pdf' {
+    const k = this.block.mediaKind.trim().toLowerCase();
+    if (k === 'video' || k === 'audio' || k === 'pdf') {
+      return k;
+    }
+    const inferred = inferMediaModalityFromPath(this.block.mediaUrl);
+    return inferred.length > 0 ? inferred : 'image';
+  }
+
+  private displayTitle(): string {
+    const cleanAlt = this.block.mediaAlt.trim();
+    if (cleanAlt.length > 0) {
+      return cleanAlt;
+    }
+    const raw = this.block.mediaUrl.trim();
+    const slash = raw.lastIndexOf('/');
+    return slash >= 0 && slash < raw.length - 1 ? raw.substring(slash + 1) : raw;
+  }
+
+  private resolveMediaSource(): void {
+    this.imageFailed = false;
+    const raw = this.block.mediaUrl.trim();
+    if (raw.length === 0) {
+      this.resolvedUri = '';
+      return;
+    }
+    const lower = raw.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('data:')) {
+      this.resolvedUri = raw;
+      return;
+    }
+    const resolved = this.store.resolveMediaUrl(this.effectiveHostId(), this.effectiveCwd(), raw);
+    this.resolvedUri = resolved !== null ? resolved.url : '';
+  }
+
+  build() {
+    Column({ space: 4 }) {
+      if (this.normalizedKind() === 'image') {
+        if (this.resolvedUri.length > 0 && !this.imageFailed) {
+          Image(this.resolvedUri)
+            .width('100%')
+            .constraintSize({ maxHeight: 300 })
+            .objectFit(ImageFit.Contain)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+            .backgroundColor(ORBIT_COLOR.subtleFill)
+            .onError(() => {
+              this.imageFailed = true;
+            })
+            .onClick(() => {
+              this.store.openImageViewerModal(this.resolvedUri, this.displayTitle());
+            })
+        } else {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_image'),
+              iconSize: 16,
+              iconColor: ORBIT_COLOR.fgSecondary
+            })
+            Column({ space: 2 }) {
+              Text(this.displayTitle())
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text($r('app.string.media_tap_preview'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+          }
+          .width('100%')
+          .padding(OrbitTokens.SPACE_SM)
+          .backgroundColor(ORBIT_COLOR.subtleFill)
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+          .onClick(() => {
+            if (this.resolvedUri.length > 0) {
+              this.store.openImageViewerModal(this.resolvedUri, this.displayTitle());
+            } else {
+              this.store.openSidePanelFileTab(this.effectiveHostId(), this.effectiveCwd(), this.block.mediaUrl);
+            }
+          })
+        }
+        if (this.block.mediaAlt.trim().length > 0) {
+          Text(this.block.mediaAlt.trim())
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      } else {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Stack({ alignContent: Alignment.Center }) {
+            OrbitIcon({
+              icon: this.normalizedKind() === 'video'
+                ? $r('app.media.ic_lucide_play')
+                : (this.normalizedKind() === 'audio'
+                  ? $r('app.media.ic_lucide_music')
+                  : $r('app.media.ic_lucide_file_text')),
+              iconSize: 16,
+              iconColor: this.normalizedKind() === 'video' ? '#FFFFFF' : ORBIT_COLOR.fgSecondary
+            })
+          }
+          .width(this.normalizedKind() === 'video' ? 48 : 34)
+          .height(36)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .backgroundColor(this.normalizedKind() === 'video' ? '#CC111318' : ORBIT_COLOR.elevated)
+
+          Column({ space: 2 }) {
+            Text(this.displayTitle())
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(
+              this.normalizedKind() === 'video'
+                ? $r('app.string.media_tap_play_video')
+                : (this.normalizedKind() === 'audio'
+                  ? $r('app.string.media_tap_play_audio')
+                  : $r('app.string.media_tap_view_pdf'))
+            )
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .maxLines(1)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_right'),
+            iconSize: 14,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+        }
+        .width('100%')
+        .padding(OrbitTokens.SPACE_SM)
+        .backgroundColor(ORBIT_COLOR.subtleFill)
+        .borderRadius(OrbitTokens.RADIUS_MD)
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+        .onClick(() => {
+          const kind = this.normalizedKind();
+          if ((kind === 'video' || kind === 'audio') && this.resolvedUri.length > 0) {
+            this.store.openMediaViewerModal(this.resolvedUri, this.displayTitle(), kind);
+          } else {
+            this.store.openSidePanelFileTab(this.effectiveHostId(), this.effectiveCwd(), this.block.mediaUrl, null, null, true);
+          }
+        })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
 /**
  * Pure core-driven rich Markdown renderer used by modal sheets, agent cards, and subagent views.
  * Main `StreamStage` flattens blocks directly into virtualized `ListItem` rows while sharing
@@ -3205,6 +3392,9 @@ export struct RichMarkdownView {
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'math_block') {
               OrbitMathBlockCard({ block: blk, inSheet: this.inSheet })
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
+            } else if (blk.kind === 'media') {
+              OrbitInlineMediaCard({ block: blk, hostId: this.hostId, cwd: this.cwd })
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'horizontal_rule') {
               Divider()

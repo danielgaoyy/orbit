@@ -1,4 +1,4 @@
-import { memo, useEffect } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { FileWarning } from "lucide-react";
 import {
   Dialog,
@@ -8,9 +8,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog-tabs";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
+import { ImageLightbox, type ImageLightboxItem } from "@/components/viewers/image-lightbox";
 import { MediaPlayer } from "@/components/viewers/media-player";
 import { PdfViewer } from "@/components/viewers/pdf-viewer";
 import { basenameOfPath } from "@/lib/media-utils";
+import { orbitIpc } from "@/lib/orbit-ipc";
 import { useDelayedLoading } from "@/lib/use-delayed-loading";
 import { fileCacheKey, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
@@ -20,15 +22,50 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
   const hostId = target?.hostId ?? "";
   const cwd = target?.cwd ?? "~";
   const path = target?.path ?? "";
-  const needsRemoteLoad = Boolean(target && !target.localUrl && hostId && path);
-  const cKey = needsRemoteLoad ? fileCacheKey(hostId, cwd, path) : "";
+  const hasDirectUrl = Boolean(target?.localUrl);
+  const [resolvedRangeUrl, setResolvedRangeUrl] = useState<string | null>(null);
+  const [resolvedMime, setResolvedMime] = useState<string | null>(null);
+  const [rangeProbeDone, setRangeProbeDone] = useState(false);
+
+  useEffect(() => {
+    setResolvedRangeUrl(null);
+    setResolvedMime(null);
+    if (!target || hasDirectUrl || !hostId || !path) {
+      setRangeProbeDone(true);
+      return;
+    }
+    let cancelled = false;
+    setRangeProbeDone(false);
+    void orbitIpc
+      .resolveMediaUrl(hostId, cwd, path)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.url) {
+          setResolvedRangeUrl(res.url);
+          setResolvedMime(res.mime_type || null);
+        }
+        setRangeProbeDone(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRangeProbeDone(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [target, hasDirectUrl, hostId, cwd, path]);
+
+  const directMediaUrl = target?.localUrl || resolvedRangeUrl;
+  const needsLegacyBase64Load = Boolean(
+    target && !directMediaUrl && rangeProbeDone && hostId && path,
+  );
+  const cKey = needsLegacyBase64Load ? fileCacheKey(hostId, cwd, path) : "";
   const cacheEntry = useOrbitSelector((s) => (cKey ? (s.fileViewCache[cKey] ?? null) : null));
 
   useEffect(() => {
-    if (needsRemoteLoad && !cacheEntry) {
+    if (needsLegacyBase64Load && !cacheEntry) {
       void orbitActions.loadWorkspaceFile(hostId, cwd, path, false);
     }
-  }, [needsRemoteLoad, hostId, cwd, path, cacheEntry]);
+  }, [needsLegacyBase64Load, hostId, cwd, path, cacheEntry]);
 
   const close = () => orbitActions.closeMediaPreview();
 
@@ -49,19 +86,68 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
       : undefined;
 
   const data = cacheEntry?.data ?? null;
+  const displayName = target ? basenameOfPath(target.filename || target.path || "Attachment") : "";
+
+  // Frameless pan/zoom lightbox for `kind === "image"` (conversation inline images, media links, side panel)
+  const imageLightboxItems = useMemo<ImageLightboxItem[]>(() => {
+    if (!target || target.kind !== "image") return [];
+    if (target.gallery && target.gallery.length > 0) {
+      return target.gallery;
+    }
+    const url =
+      directMediaUrl ||
+      (data?.content && data.mime_type ? `data:${data.mime_type};base64,${data.content}` : "");
+    if (!url) return [];
+    return [
+      {
+        url,
+        label: displayName,
+        path: target.path,
+        hostId: target.hostId ?? undefined,
+        cwd: target.cwd ?? undefined,
+      },
+    ];
+  }, [target, directMediaUrl, data?.content, data?.mime_type, displayName]);
+
   const isInitialLoading = Boolean(
-    needsRemoteLoad && (!cacheEntry || cacheEntry.status === "loading") && !data,
+    target &&
+      !directMediaUrl &&
+      (!rangeProbeDone ||
+        (needsLegacyBase64Load && (!cacheEntry || cacheEntry.status === "loading") && !data)),
   );
   const showLoadingIndicator = useDelayedLoading(isInitialLoading);
+
+  if (target?.kind === "image") {
+    return (
+      <ImageLightbox
+        open={imageLightboxItems.length > 0}
+        items={imageLightboxItems}
+        initialIndex={target.galleryInitialIndex ?? 0}
+        onClose={close}
+        onOpenInSidePanel={
+          handleOpenInSidePanel
+            ? (item) => {
+                close();
+                if (item.path) {
+                  orbitActions.openFileInSidePanel(item.path, {
+                    hostId: item.hostId ?? target.hostId ?? undefined,
+                    cwd: item.cwd ?? target.cwd ?? undefined,
+                  });
+                }
+              }
+            : undefined
+        }
+      />
+    );
+  }
+
   const effectiveKind =
     data && (data.content_kind === "pdf" || data.content_kind === "audio" || data.content_kind === "video")
       ? data.content_kind
       : target?.kind ?? "pdf";
 
-  const displayName = target ? basenameOfPath(target.filename || target.path || "Attachment") : "";
   const isAudioOnly = effectiveKind === "audio";
-
-  const viewerKey = `${hostId}:${cwd}:${path}:${target?.localUrl ?? ""}`;
+  const viewerKey = `${hostId}:${cwd}:${path}:${directMediaUrl ?? ""}`;
 
   return (
     <Dialog open={target !== null} onOpenChange={(open) => !open && close()}>
@@ -88,7 +174,7 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
               ) : (
                 <div className="flex flex-1 py-20" />
               )
-            ) : needsRemoteLoad && cacheEntry?.status === "error" && !data ? (
+            ) : needsLegacyBase64Load && cacheEntry?.status === "error" && !data ? (
               <div className="text-muted-foreground flex flex-1 flex-col items-center justify-center gap-2 px-6 py-20 text-center">
                 <FileWarning className="size-5 opacity-65" />
                 <div className="text-foreground/85 text-[13px] font-medium">
@@ -112,10 +198,10 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
                 path={target.path}
                 hostId={target.hostId}
                 cwd={target.cwd}
-                sourceUrl={target.localUrl}
-                base64Content={data?.content ?? null}
+                sourceUrl={directMediaUrl}
+                base64Content={directMediaUrl ? null : (data?.content ?? null)}
                 sizeBytes={data?.size_bytes ?? target.sizeBytes}
-                truncated={Boolean(data?.truncated)}
+                truncated={directMediaUrl ? false : Boolean(data?.truncated)}
                 pageCountHint={target.pdfPageCount ?? null}
                 onCitePage={handleCite}
                 onOpenInSidePanel={handleOpenInSidePanel}
@@ -129,11 +215,11 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
                 path={target.path}
                 hostId={target.hostId}
                 cwd={target.cwd}
-                sourceUrl={target.localUrl}
-                base64Content={data?.content ?? null}
-                mimeType={data?.mime_type ?? target.mimeType}
+                sourceUrl={directMediaUrl}
+                base64Content={directMediaUrl ? null : (data?.content ?? null)}
+                mimeType={resolvedMime ?? data?.mime_type ?? target.mimeType}
                 sizeBytes={data?.size_bytes ?? target.sizeBytes}
-                truncated={Boolean(data?.truncated)}
+                truncated={directMediaUrl ? false : Boolean(data?.truncated)}
                 onCiteTimestamp={handleCite}
                 onOpenInSidePanel={handleOpenInSidePanel}
                 className="min-h-0 flex-1 [&>div:first-child]:pr-10"

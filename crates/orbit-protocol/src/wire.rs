@@ -977,6 +977,20 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_etag: Option<String>,
     },
+    /// Zero-Base64 binary Range fetch for viewer-safe media (images, video, audio, PDF).
+    /// Daemon responds with a binary [`MediaBinaryFrame`] (`DIRECT_BIN_MEDIA` / `E2EE_FRAME_MEDIA`)
+    /// or a correlated [`WireMessage::RpcError`].
+    ReadMediaRange {
+        request_id: Uuid,
+        cwd: String,
+        path: String,
+        #[serde(default)]
+        offset_bytes: u64,
+        #[serde(default)]
+        max_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_etag: Option<String>,
+    },
     WorkspaceFileContentResponse(Box<WorkspaceFileContentResponsePayload>),
     WriteWorkspaceFile {
         request_id: Uuid,
@@ -3335,10 +3349,33 @@ pub const MAX_WS_FRAME_BYTES: usize = 48 * 1024 * 1024;
 /// Target uncompressed JSON byte budget per paginated timeline batch (`TimelineCatchup` / `AgentRewound`).
 pub const MAX_WIRE_TIMELINE_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Binary media chunk frame (zero-Base64, zero-JSON, zero-Zstd overhead for instant image loading
+/// and HTTP Range progressive video/audio streaming over direct WebSockets and Noise E2EE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaBinaryFrame {
+    pub request_id: Uuid,
+    pub offset_bytes: u64,
+    pub total_size_bytes: u64,
+    pub flags: u8,
+    pub mime_type: String,
+    pub etag: String,
+    pub data: Vec<u8>,
+}
+
+pub const MEDIA_FRAME_FLAG_EOF: u8 = 0x01;
+pub const MEDIA_FRAME_FLAG_ETAG_MISMATCH: u8 = 0x02;
+pub const DEFAULT_MEDIA_RANGE_CHUNK_BYTES: u32 = 512 * 1024;
+pub const MAX_MEDIA_RANGE_CHUNK_BYTES: u32 = 1024 * 1024;
+pub const MAX_MEDIA_STREAM_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Discriminator byte prefix for raw binary media frames on direct WebSockets (`'M'`).
+pub const DIRECT_BIN_MEDIA: u8 = 0x4D;
+
 /// Discriminators in the authenticated plaintext of a Noise transport record.
 pub const E2EE_FRAME_WIRE: u8 = 0x00;
 pub const E2EE_FRAME_TERMINAL: u8 = 0x01;
 pub const E2EE_FRAME_WIRE_JSON: u8 = 0x02;
+pub const E2EE_FRAME_MEDIA: u8 = 0x03;
 
 impl WireMessage {
     /// Returns the correlated RPC `request_id` when this message is a daemon-to-client
@@ -3569,6 +3606,7 @@ impl WireMessage {
             | Self::SearchWorkspaceSymbols { .. }
             | Self::SearchMessages { .. }
             | Self::ReadWorkspaceFile { .. }
+            | Self::ReadMediaRange { .. }
             | Self::WriteWorkspaceFile { .. }
             | Self::CreateWorkspaceEntry { .. }
             | Self::RenameWorkspaceEntry { .. }
@@ -3986,5 +4024,85 @@ impl TerminalBinaryFrame {
             }),
             _ => Err(ProtocolError::InvalidBinaryFrame),
         }
+    }
+}
+
+impl MediaBinaryFrame {
+    /// Fixed binary layout:
+    /// `[16B request_id][8B offset_be][8B total_size_be][1B flags][1B mime_len][mime][1B etag_len][etag][raw_data...]`
+    pub fn encode(&self) -> Vec<u8> {
+        let mime_bytes = self.mime_type.as_bytes();
+        let mime_len = mime_bytes.len().min(u8::MAX as usize);
+        let etag_bytes = self.etag.as_bytes();
+        let etag_len = etag_bytes.len().min(u8::MAX as usize);
+        let mut buf =
+            Vec::with_capacity(16 + 8 + 8 + 1 + 1 + mime_len + 1 + etag_len + self.data.len());
+        buf.extend_from_slice(self.request_id.as_bytes());
+        buf.extend_from_slice(&self.offset_bytes.to_be_bytes());
+        buf.extend_from_slice(&self.total_size_bytes.to_be_bytes());
+        buf.push(self.flags);
+        buf.push(mime_len as u8);
+        buf.extend_from_slice(&mime_bytes[..mime_len]);
+        buf.push(etag_len as u8);
+        buf.extend_from_slice(&etag_bytes[..etag_len]);
+        buf.extend_from_slice(&self.data);
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        if bytes.len() < 35 {
+            return Err(ProtocolError::InvalidBinaryFrame);
+        }
+        let mut id_bytes = [0u8; 16];
+        id_bytes.copy_from_slice(&bytes[0..16]);
+        let request_id = Uuid::from_bytes(id_bytes);
+        let offset_bytes = u64::from_be_bytes(
+            bytes[16..24]
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidBinaryFrame)?,
+        );
+        let total_size_bytes = u64::from_be_bytes(
+            bytes[24..32]
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidBinaryFrame)?,
+        );
+        let flags = bytes[32];
+        let mime_len = bytes[33] as usize;
+        let mime_end = 34usize.saturating_add(mime_len);
+        if bytes.len() < mime_end.saturating_add(1) {
+            return Err(ProtocolError::InvalidBinaryFrame);
+        }
+        let mime_type = std::str::from_utf8(&bytes[34..mime_end])
+            .map_err(|_| ProtocolError::InvalidBinaryFrame)?
+            .to_string();
+        let etag_len = bytes[mime_end] as usize;
+        let etag_start = mime_end + 1;
+        let etag_end = etag_start.saturating_add(etag_len);
+        if bytes.len() < etag_end {
+            return Err(ProtocolError::InvalidBinaryFrame);
+        }
+        let etag = std::str::from_utf8(&bytes[etag_start..etag_end])
+            .map_err(|_| ProtocolError::InvalidBinaryFrame)?
+            .to_string();
+        let data = bytes[etag_end..].to_vec();
+        Ok(Self {
+            request_id,
+            offset_bytes,
+            total_size_bytes,
+            flags,
+            mime_type,
+            etag,
+            data,
+        })
+    }
+
+    #[must_use]
+    pub fn is_eof(&self) -> bool {
+        (self.flags & MEDIA_FRAME_FLAG_EOF) != 0
+    }
+
+    #[must_use]
+    pub fn is_etag_mismatch(&self) -> bool {
+        (self.flags & MEDIA_FRAME_FLAG_ETAG_MISMATCH) != 0
     }
 }

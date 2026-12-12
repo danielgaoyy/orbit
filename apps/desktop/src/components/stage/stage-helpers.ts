@@ -1476,6 +1476,8 @@ function estimateRichBlockHeight(
       );
     case "math_block":
       return Math.max(68, block.tex.split("\n").length * 28 + 40);
+    case "media":
+      return block.media_kind === "audio" ? 72 : 240;
     case "horizontal_rule":
       return 28;
   }

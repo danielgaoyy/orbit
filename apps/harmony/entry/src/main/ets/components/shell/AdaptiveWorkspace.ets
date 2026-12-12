@@ -1153,6 +1153,7 @@ export struct AdaptiveWorkspace {
       kind === 'host_settings' ||
       kind === 'automations' ||
       kind === 'image_viewer' ||
+      kind === 'media_viewer' ||
       kind === 'diagram_viewer' ||
       kind === 'directory_browser'
     ) {
@@ -1225,7 +1226,7 @@ export struct AdaptiveWorkspace {
 
   private modalSheetBgColor(): ResourceColor {
     const kind = this.store.shellStore.modalRoute?.kind;
-    if (kind === 'image_viewer') {
+    if (kind === 'image_viewer' || kind === 'media_viewer') {
       return this.store.palette.terminalBg;
     }
     if (
@@ -3338,7 +3339,8 @@ export struct AdaptiveWorkspace {
         .height('100%')
         .zIndex(999)
         .backgroundColor(
-          this.store.shellStore.modalRoute.kind === 'image_viewer'
+          (this.store.shellStore.modalRoute.kind === 'image_viewer' ||
+            this.store.shellStore.modalRoute.kind === 'media_viewer')
             ? this.store.palette.terminalBg
             : this.store.palette.canvas
         )

@@ -425,7 +425,7 @@ final class StageTurnActions: ObservableObject {
         return store?.activeCwd ?? ""
     }
 
-    func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil, endLine: Int? = nil) {
+    func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil, endLine: Int? = nil, forceFileViewer: Bool = false) {
         if let onOpenFile {
             onOpenFile(initialPath, line, endLine)
             return
@@ -435,7 +435,8 @@ final class StageTurnActions: ObservableObject {
             line: line,
             endLine: endLine,
             hostId: scopedHostId,
-            rootCwd: scopedCwd
+            rootCwd: scopedCwd,
+            forceFileViewer: forceFileViewer
         )
     }
     func describeTool(_ item: FfiTimelineItem) -> FfiToolStepDescriptor? {
@@ -1024,7 +1025,7 @@ struct StageTurnView: View, Equatable {
                         onOpenFile: { path in
                             imageGalleryPresentation = nil
                             DispatchQueue.main.async {
-                                actions.openWorkspaceFiles(initialPath: path, line: nil)
+                                actions.openWorkspaceFiles(initialPath: path, line: nil, forceFileViewer: true)
                             }
                         },
                         onDismiss: {
@@ -1370,6 +1371,9 @@ struct StageTurnView: View, Equatable {
                 if !cleanTex.isEmpty {
                     parts.append("$$\n\(cleanTex)\n$$")
                 }
+            case let .media(url, alt, _, _):
+                let cleanAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                parts.append(cleanAlt.isEmpty ? url : "\(cleanAlt) (\(url))")
             case let .table(_, headers, rows):
                 var tableLines: [String] = []
                 let headerLine = headers
@@ -2470,7 +2474,7 @@ struct UserPromptBubbleView: View {
         switch first {
         case let .paragraph(spans):
             return spans.contains { $0.bold || $0.italic || $0.strikethrough || $0.inlineCode || $0.linkUrl != nil }
-        case .heading, .listItem, .blockQuote, .codeBlock, .table, .horizontalRule, .mathBlock:
+        case .heading, .listItem, .blockQuote, .codeBlock, .table, .horizontalRule, .mathBlock, .media:
             return true
         }
     }
@@ -2831,7 +2835,7 @@ struct UserPromptBubbleView: View {
         )
 
         if let rawPath = badge.path, !rawPath.isEmpty,
-           (badge.kind == "file" || badge.kind == "quote"),
+           (badge.kind == "file" || badge.kind == "quote" || badge.kind == "video" || badge.kind == "audio" || badge.kind == "pdf"),
            let onOpenFileLink {
             Button {
                 OrbitHaptics.trigger(.light)

@@ -88,6 +88,8 @@ struct WorkspaceFilesPanel: View {
     @State private var activeHighlightGeneration: UInt64 = 0
     @State private var activeScope: OrbitHostRequestScope? = nil
     @State private var pendingLineChunkTask: Task<Void, Never>? = nil
+    @State private var nativeMediaPreview: OrbitNativeMediaPresentation? = nil
+    @State private var imageGalleryPreview: PromptImageGalleryPresentation? = nil
 
     private struct SearchCacheKey: Equatable {
         let workspaceScopeKey: String
@@ -636,6 +638,28 @@ struct WorkspaceFilesPanel: View {
             guard openNonce > 0, let path = activePreviewPath else { return }
             await fetchFreshFile(path: path)
         }
+        .fullScreenCover(item: $nativeMediaPreview) { presentation in
+            OrbitNativeMediaPlayerSheet(presentation: presentation) {
+                nativeMediaPreview = nil
+            }
+            .environment(\.orbitPalette, palette)
+        }
+        .background(
+            Color.clear
+                .fullScreenCover(item: $imageGalleryPreview) { presentation in
+                    PromptImageGalleryView(
+                        presentation: presentation,
+                        reader: { h, c, p in
+                            let outcome = await store.readWorkspaceFileChunk(hostId: h, cwd: c, path: p)
+                            return outcome.value
+                        },
+                        onDismiss: {
+                            imageGalleryPreview = nil
+                        }
+                    )
+                    .environment(\.orbitPalette, palette)
+                }
+        )
     }
 
     // MARK: - File Explorer Tree (H-40)
@@ -1228,16 +1252,29 @@ struct WorkspaceFilesPanel: View {
                     if let uiImage = decodedPreviewImage {
                         ScrollView(.vertical, showsIndicators: true) {
                             VStack(spacing: OrbitSpacing.md) {
-                                Image(uiImage: uiImage)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(maxWidth: .infinity)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                Button {
+                                    OrbitHaptics.trigger(.light)
+                                    let item = OrbitPromptImageGalleryItem(
+                                        index: 0,
+                                        path: file.path,
+                                        label: basename.isEmpty ? path : basename,
+                                        hostId: effectiveHostId,
+                                        cwd: effectiveCwd
                                     )
-                                    .accessibilityLabel(basename.isEmpty ? path : basename)
+                                    imageGalleryPreview = PromptImageGalleryPresentation(items: [item], initialIndex: 0)
+                                } label: {
+                                    Image(uiImage: uiImage)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: .infinity)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(basename.isEmpty ? path : basename)
                             }
                             .padding(OrbitSpacing.lg)
                         }
@@ -1276,6 +1313,48 @@ struct WorkspaceFilesPanel: View {
                         )
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if file.contentKind == "video" || file.contentKind == "audio" || file.contentKind == "pdf" {
+                    let mediaKind: OrbitNativeMediaKind = file.contentKind == "video"
+                        ? .video
+                        : (file.contentKind == "audio" ? .audio : .pdf)
+                    VStack(spacing: OrbitSpacing.md) {
+                        Image(systemName: mediaKind == .video ? "play.rectangle.fill" : (mediaKind == .audio ? "waveform" : "doc.richtext"))
+                            .font(.system(size: 32, weight: .medium))
+                            .foregroundStyle(palette.primary)
+                            .accessibilityHidden(true)
+                        Text(OrbitPathLogic.basename(file.path))
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                        Text(Self.formatBytes(file.sizeBytes))
+                            .font(OrbitTypography.meta(.regular))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.fgMuted)
+                        if let streamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(hostId: effectiveHostId, cwd: effectiveCwd, path: file.path) {
+                            Button {
+                                OrbitHaptics.trigger(.light)
+                                nativeMediaPreview = OrbitNativeMediaPresentation(
+                                    kind: mediaKind,
+                                    hostId: effectiveHostId,
+                                    cwd: effectiveCwd,
+                                    path: file.path,
+                                    title: OrbitPathLogic.basename(file.path),
+                                    streamUrl: streamUrl
+                                )
+                            } label: {
+                                Text(mediaKind == .pdf ? OrbitL10n.tr("Open PDF") : OrbitL10n.tr("Play"))
+                                    .font(OrbitTypography.subhead(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 20)
+                                    .frame(height: 38)
+                                    .background(palette.primary, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(OrbitSpacing.xl)
                 } else if file.contentKind == "binary" || file.contentKind != "text" {
                     VStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "doc.zipper")

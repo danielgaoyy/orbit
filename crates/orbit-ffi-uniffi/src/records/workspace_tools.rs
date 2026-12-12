@@ -93,6 +93,14 @@ pub struct FfiWorkspaceFile {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaUrl {
+    pub url: String,
+    pub modality: String,
+    pub mime_type: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiWorkspaceFileConflict {
     pub current_etag: String,
     pub current_content: Option<String>,

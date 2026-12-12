@@ -1954,6 +1954,7 @@ private enum MarkdownRenderSegment {
     case blockQuote([FfiInlineSpan])
     case horizontalRule
     case mathBlock(tex: String, mathMl: String, unicodeFallback: String?)
+    case media(url: String, alt: String, mediaKind: String)
     case codeBlock(
         language: String,
         rawCode: String,
@@ -1996,6 +1997,7 @@ struct RichMarkdownView: View, Equatable {
     var fallbackText: String = ""
     var isStreaming: Bool = false
     var workspaceCwd: String? = nil
+    var mediaHostId: String? = nil
     var rowKey: String? = nil
     var blockVersion: String? = nil
     var onQuoteSelection: ((String) -> Void)? = nil
@@ -2005,6 +2007,7 @@ struct RichMarkdownView: View, Equatable {
     static func == (lhs: RichMarkdownView, rhs: RichMarkdownView) -> Bool {
         guard lhs.isStreaming == rhs.isStreaming,
               lhs.workspaceCwd == rhs.workspaceCwd,
+              lhs.mediaHostId == rhs.mediaHostId,
               lhs.rowKey == rhs.rowKey,
               lhs.blockVersion == rhs.blockVersion else {
             return false
@@ -2194,6 +2197,9 @@ struct RichMarkdownView: View, Equatable {
                     resolvedFallback = cleaned.isEmpty ? nil : OrbitMathFormatter.format(cleaned)
                 }
                 out.append(.mathBlock(tex: tex, mathMl: mathMl, unicodeFallback: resolvedFallback))
+            case let .media(url, alt, mediaKind, _):
+                flushProseBuffer()
+                out.append(.media(url: url, alt: alt, mediaKind: mediaKind))
             case .table:
                 break
             }
@@ -2356,6 +2362,15 @@ struct RichMarkdownView: View, Equatable {
                 onExpandLightbox: { content in
                     openLightbox(content)
                 }
+            )
+
+        case let .media(url, alt, mediaKind):
+            OrbitInlineMediaBlockView(
+                url: url,
+                alt: alt,
+                mediaKind: mediaKind,
+                hostId: mediaHostId ?? OrbitPromptImageCache.shared.activeHostId,
+                cwd: workspaceCwd ?? "~"
             )
 
         case let .codeBlock(language, rawCode, lines, resolvedDiagramKind, contentHash):

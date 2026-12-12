@@ -26441,3 +26441,142 @@ fn coalesce_timeline_out_of_order_optimistic_commit_preserves_seq_order() {
     let seqs: Vec<u64> = list.iter().map(|e| e.seq).collect();
     assert_eq!(seqs, vec![1, 2, 3, 0]);
 }
+
+#[test]
+fn prepend_older_reuses_suffix_arcs_and_stamps_exact_turn_indices() {
+    let now = Utc::now();
+    let mut list = CachedTimeline::default();
+    let make_prompt = |seq: u64, turn: &str, text: &str| TimelineEvent {
+        seq,
+        epoch: 1,
+        agent_id: "ag".into(),
+        turn_id: Some(turn.into()),
+        timestamp: now,
+        payload: TimelinePayload::UserPrompt {
+            message_id: format!("m_{seq}"),
+            text: text.into(),
+            badges: Vec::new(),
+        },
+    };
+    let make_reply = |seq: u64, turn: &str, text: &str| TimelineEvent {
+        seq,
+        epoch: 1,
+        agent_id: "ag".into(),
+        turn_id: Some(turn.into()),
+        timestamp: now,
+        payload: TimelinePayload::AssistantMessage {
+            item_id: format!("a_{seq}"),
+            text: text.into(),
+            streaming: false,
+        },
+    };
+
+    // Initial tail (turns 3 and 4)
+    for ev in [
+        make_prompt(5, "t3", "prompt 3"),
+        make_reply(6, "t3", "reply 3"),
+        make_prompt(7, "t4", "prompt 4"),
+        make_reply(8, "t4", "reply 4"),
+    ] {
+        list.push(ev);
+    }
+    let tail_arc_before = Arc::clone(&list.events[3]);
+
+    // Prepend older page (turns 1 and 2)
+    list.prepend_older(vec![
+        make_prompt(1, "t1", "prompt 1"),
+        make_reply(2, "t1", "reply 1"),
+        make_prompt(3, "t2", "prompt 2"),
+        make_reply(4, "t2", "reply 2"),
+    ]);
+
+    let seqs: Vec<u64> = list.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(
+        Arc::ptr_eq(&tail_arc_before, &list.events[7]),
+        "prepend_older must preserve suffix Arc pointer identity without cloning/unwrapping"
+    );
+}
+
+#[test]
+fn media_server_streams_local_file_with_http_206_range_and_rejects_bad_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = std::env::temp_dir().join(format!("orbit_media_srv_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend((0..256u32).map(|i| (i & 0xFF) as u8));
+    std::fs::write(root.join("sample.png"), &png).expect("write png");
+
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let mut state = HostMemoryState::new(SavedHostProfile {
+        host_id: "local-host".into(),
+        hostname: "local-host".into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "test-key".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "paired".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineDirect,
+    });
+    state.is_local = true;
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert("local-host".into(), state);
+
+    let resolved = core
+        .resolve_media_url("local-host", &root.to_string_lossy(), "sample.png")
+        .expect("resolve local media url");
+    let stripped = resolved.url.strip_prefix("http://").expect("http prefix");
+    let (addr, path) = stripped.split_once('/').expect("host/path");
+    let req_path = format!("/{path}");
+
+    core.runtime.block_on(async {
+        // 1. Valid Range request -> 206 Partial Content with exact bytes
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=8-23\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.expect("write req");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read resp");
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header separator");
+        let hdr = String::from_utf8_lossy(&resp[..sep]);
+        let body = &resp[sep + 4..];
+        assert!(hdr.starts_with("HTTP/1.1 206 Partial Content"), "hdr={hdr}");
+        assert!(hdr.contains("Content-Type: image/png"), "hdr={hdr}");
+        assert!(
+            hdr.contains(&format!("Content-Range: bytes 8-23/{}", png.len())),
+            "hdr={hdr}"
+        );
+        assert_eq!(body, &png[8..24]);
+
+        // 2. Forged token -> 403 Forbidden
+        let mut stream2 = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect 2");
+        let bad_req = format!(
+            "GET /m/forgedtoken/1/sample.png HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        stream2
+            .write_all(bad_req.as_bytes())
+            .await
+            .expect("write bad req");
+        let mut resp2 = Vec::new();
+        stream2.read_to_end(&mut resp2).await.expect("read resp 2");
+        let hdr2 = String::from_utf8_lossy(&resp2);
+        assert!(hdr2.starts_with("HTTP/1.1 403 Forbidden"), "hdr2={hdr2}");
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+}

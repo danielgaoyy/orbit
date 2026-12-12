@@ -18,6 +18,17 @@ pub(super) fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) 
             call_id, status, ..
         } if *status != ToolCallStatus::Running => (ev.seq, 4, call_id.len()),
         TimelinePayload::Notice { message, .. } => (ev.seq, 5, message.len()),
+        TimelinePayload::AgentMessage {
+            text,
+            delivery_status,
+            ..
+        } if !matches!(
+            delivery_status,
+            Some(orbit_protocol::AgentMessageDeliveryStatus::Queued)
+        ) =>
+        {
+            (ev.seq, 6, text.len())
+        }
         _ => (0, 0, 0),
     }
 }
@@ -1115,6 +1126,11 @@ impl OrbitAppCore {
                         let reuse_key = immutable_event_reuse_key(ev);
                         event_reuse_keys.push(reuse_key);
                         let reused = if reuse_key.0 > 0
+                            && !matches!(
+                                &ev.payload,
+                                TimelinePayload::AgentMessage { message_id, .. }
+                                    if delivery_updates.contains_key(message_id)
+                            )
                             && let Some((prefix, prev)) = suffix_reuse_prefix
                             && ev_idx >= prefix
                         {
@@ -1149,13 +1165,87 @@ impl OrbitAppCore {
                     }
                 }
 
-                let sliced = stage::process_timeline_turns_slice_borrowed(
-                    &items,
-                    0,
-                    0,
-                    cwd,
-                    split_finish_reports,
-                );
+                // Incremental head-prepend turn reuse: when older history events were prepended
+                // onto an unchanged suffix, only re-project the newly prepended prefix + Turn 0
+                // boundary and reuse `prev.turns[1..]` via O(1) `Arc::clone` (normalizing
+                // `turn_index` lazily on the sliced views returned to callers).
+                let (next_turns, next_turn_item_starts): (Vec<Arc<StageTurnView>>, Vec<usize>) =
+                    if !split_finish_reports
+                        && let Some((_, prev)) = suffix_reuse_prefix
+                        && prev.turns.len() > 1
+                        && prev.turn_item_starts.len() == prev.turns.len()
+                        && items.len() >= prev.items.len()
+                        && prev.turns[1..]
+                            .iter()
+                            .all(|t| !t.key.starts_with("turn-init-idx-"))
+                    {
+                        let prefix_items = items.len() - prev.items.len();
+                        let old_t1_start = prev.turn_item_starts[1];
+                        let boundary_item_end = prefix_items + old_t1_start;
+                        let suffix_items_match = boundary_item_end <= items.len()
+                            && items[boundary_item_end..]
+                                .iter()
+                                .zip(prev.items[old_t1_start..].iter())
+                                .all(|(a, b)| Arc::ptr_eq(a, b));
+                        let prefix_turn_ids: HashSet<&str> = items[..boundary_item_end]
+                            .iter()
+                            .filter_map(|it| it.turn_id())
+                            .collect();
+                        let no_cross_turn_id = suffix_items_match
+                            && (prefix_turn_ids.is_empty()
+                                || !items[boundary_item_end..].iter().any(|it| {
+                                    it.turn_id()
+                                        .is_some_and(|tid| prefix_turn_ids.contains(tid))
+                                }));
+                        if no_cross_turn_id {
+                            let head_sliced = stage::process_timeline_turns_slice_borrowed(
+                                &items[..boundary_item_end],
+                                0,
+                                0,
+                                cwd,
+                                false,
+                            );
+                            let mut merged_turns = Vec::with_capacity(
+                                head_sliced.turns.len() + prev.turns.len().saturating_sub(1),
+                            );
+                            merged_turns.extend(head_sliced.turns.into_iter().map(Arc::new));
+                            merged_turns.extend(prev.turns[1..].iter().cloned());
+
+                            let mut merged_starts = Vec::with_capacity(
+                                head_sliced.turn_item_starts.len()
+                                    + prev.turn_item_starts.len().saturating_sub(1),
+                            );
+                            merged_starts.extend(head_sliced.turn_item_starts);
+                            merged_starts.extend(
+                                prev.turn_item_starts[1..].iter().map(|&s| s + prefix_items),
+                            );
+                            (merged_turns, merged_starts)
+                        } else {
+                            let sliced = stage::process_timeline_turns_slice_borrowed(
+                                &items,
+                                0,
+                                0,
+                                cwd,
+                                split_finish_reports,
+                            );
+                            (
+                                sliced.turns.into_iter().map(Arc::new).collect(),
+                                sliced.turn_item_starts,
+                            )
+                        }
+                    } else {
+                        let sliced = stage::process_timeline_turns_slice_borrowed(
+                            &items,
+                            0,
+                            0,
+                            cwd,
+                            split_finish_reports,
+                        );
+                        (
+                            sliced.turns.into_iter().map(Arc::new).collect(),
+                            sliced.turn_item_starts,
+                        )
+                    };
                 let (
                     pending_permissions,
                     pending_questions,
@@ -1196,14 +1286,14 @@ impl OrbitAppCore {
                 };
                 let tail_turn_unchanged = prev_cached.as_deref().is_some_and(|prev| {
                     let (Some(&prev_start), Some(&next_start)) =
-                        (prev.turn_item_starts.last(), sliced.turn_item_starts.last())
+                        (prev.turn_item_starts.last(), next_turn_item_starts.last())
                     else {
-                        return prev.turns.is_empty() && sliced.turns.is_empty();
+                        return prev.turns.is_empty() && next_turns.is_empty();
                     };
                     let prev_slice = prev.items.get(prev_start..).unwrap_or(&[]);
                     let next_slice = items.get(next_start..).unwrap_or(&[]);
                     prev.turns.last().map(|t| t.key.as_str())
-                        == sliced.turns.last().map(|t| t.key.as_str())
+                        == next_turns.last().map(|t| t.key.as_str())
                         && prev_slice.len() == next_slice.len()
                         && prev_slice
                             .iter()
@@ -1223,8 +1313,8 @@ impl OrbitAppCore {
                     event_reuse_keys,
                     items,
                     event_to_item_idx,
-                    turns: sliced.turns.into_iter().map(Arc::new).collect(),
-                    turn_item_starts: sliced.turn_item_starts,
+                    turns: next_turns,
+                    turn_item_starts: next_turn_item_starts,
                     pending_permissions: Arc::new(pending_permissions),
                     pending_questions: Arc::new(pending_questions),
                     pending_plan_approval: Arc::new(pending_plan_approval),
@@ -1586,8 +1676,16 @@ impl OrbitAppCore {
                     &c.pending_permissions,
                     &c.pending_questions,
                 );
-                let mut turns: Vec<crate::stage::StageTurnView> =
-                    c.turns.iter().map(|t| (**t).clone()).collect();
+                let mut turns: Vec<crate::stage::StageTurnView> = c
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| {
+                        let mut view = (**t).clone();
+                        view.turn_index = idx as u32;
+                        view
+                    })
+                    .collect();
                 Self::apply_foreground_trailing_anchor(
                     &mut turns,
                     active_turn_key.as_deref(),
@@ -1762,7 +1860,12 @@ impl OrbitAppCore {
 
             let mut changed_turns: Vec<crate::stage::StageTurnView> = c.turns[replace_from..]
                 .iter()
-                .map(|t| (**t).clone())
+                .enumerate()
+                .map(|(offset, t)| {
+                    let mut view = (**t).clone();
+                    view.turn_index = (replace_from + offset) as u32;
+                    view
+                })
                 .collect();
             Self::apply_foreground_trailing_anchor(
                 &mut changed_turns,
@@ -1975,7 +2078,12 @@ impl OrbitAppCore {
 
             let mut changed_turns: Vec<crate::stage::StageTurnView> = c.turns[slice_start..]
                 .iter()
-                .map(|t| (**t).clone())
+                .enumerate()
+                .map(|(offset, t)| {
+                    let mut view = (**t).clone();
+                    view.turn_index = (slice_start + offset) as u32;
+                    view
+                })
                 .collect();
             Self::apply_foreground_trailing_anchor(
                 &mut changed_turns,
@@ -2069,7 +2177,12 @@ impl OrbitAppCore {
             let end = start_turn_index.saturating_add(count).min(total);
             c.turns[start_turn_index..end]
                 .iter()
-                .map(|t| (**t).clone())
+                .enumerate()
+                .map(|(offset, t)| {
+                    let mut view = (**t).clone();
+                    view.turn_index = (start_turn_index + offset) as u32;
+                    view
+                })
                 .collect()
         })
     }
@@ -2209,7 +2322,12 @@ impl OrbitAppCore {
 
             let mut prepended_turns: Vec<StageTurnView> = c.turns[..head_slice_end]
                 .iter()
-                .map(|t| (**t).clone())
+                .enumerate()
+                .map(|(idx, t)| {
+                    let mut view = (**t).clone();
+                    view.turn_index = idx as u32;
+                    view
+                })
                 .collect();
 
             let (tail_replace_from, mut tail_changed_turns) = if replace_head_count == 0
@@ -2228,7 +2346,15 @@ impl OrbitAppCore {
                 };
                 (
                     raw_from,
-                    c.turns[raw_from..].iter().map(|t| (**t).clone()).collect(),
+                    c.turns[raw_from..]
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, t)| {
+                            let mut view = (**t).clone();
+                            view.turn_index = (raw_from + offset) as u32;
+                            view
+                        })
+                        .collect(),
                 )
             } else {
                 let last_key_matches = c
@@ -2250,7 +2376,12 @@ impl OrbitAppCore {
                         tail_start,
                         c.turns[tail_start..]
                             .iter()
-                            .map(|t| (**t).clone())
+                            .enumerate()
+                            .map(|(offset, t)| {
+                                let mut view = (**t).clone();
+                                view.turn_index = (tail_start + offset) as u32;
+                                view
+                            })
                             .collect(),
                     )
                 } else {
@@ -3315,20 +3446,7 @@ impl OrbitAppCore {
                     h.observe_outline_prompt(ev);
                 }
                 let list = h.timelines.entry(agent_id.to_string()).or_default();
-                let mut combined = std::mem::take(list).into_owned_events();
-                combined.extend(local_older);
-                combined.sort_by_key(|e| (e.seq == 0, e.seq));
-                let mut rebuilt = Vec::with_capacity(combined.len());
-                for ev in combined {
-                    coalesce_or_push_timeline(&mut rebuilt, ev);
-                }
-                let new_oldest = rebuilt
-                    .iter()
-                    .filter(|e| e.seq > 0)
-                    .map(|e| e.seq)
-                    .min()
-                    .unwrap_or(0);
-                *list = rebuilt.into();
+                let new_oldest = list.prepend_older(local_older);
                 h.mark_stage_dirty(agent_id, 0, true);
                 Some(new_oldest)
             } else {

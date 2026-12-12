@@ -1372,6 +1372,8 @@ struct StreamStageView: View {
                 || store.isModelPickerPresented
                 || store.renameTarget != nil
                 || store.isComposerModalPresented
+                || store.presentedNativeMedia != nil
+                || store.presentedDirectImageGallery != nil
                 || rewindRequest.wrappedValue != nil
                 || imageGalleryPresentation.wrappedValue != nil
                 || isPlanEditorPresented.wrappedValue
@@ -1618,6 +1620,8 @@ struct StreamStageView: View {
         .onChange(of: sessionKey) { _ in
             rewindRequest = nil
             imageGalleryPresentation = nil
+            store.presentedNativeMedia = nil
+            store.presentedDirectImageGallery = nil
             if store.isStageFindBarVisible { store.isStageFindBarVisible = false }
             if !store.stageFindQuery.isEmpty { store.stageFindQuery = "" }
             isFindFieldFocused = false
@@ -1705,7 +1709,8 @@ struct StreamStageView: View {
                     await turnActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
                 },
                 onOpenFile: { path in
-                    turnActions.openWorkspaceFiles(initialPath: path, line: nil)
+                    imageGalleryPresentation = nil
+                    turnActions.openWorkspaceFiles(initialPath: path, line: nil, forceFileViewer: true)
                 },
                 onDismiss: {
                     imageGalleryPresentation = nil
@@ -1713,6 +1718,34 @@ struct StreamStageView: View {
             )
             .environment(\.orbitPalette, palette)
         }
+        .background(
+            Color.clear
+                .fullScreenCover(item: $store.presentedDirectImageGallery) { presentation in
+                    PromptImageGalleryView(
+                        presentation: presentation,
+                        reader: { hostId, cwd, path in
+                            await turnActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                        },
+                        onOpenFile: { path in
+                            store.presentedDirectImageGallery = nil
+                            turnActions.openWorkspaceFiles(initialPath: path, line: nil, forceFileViewer: true)
+                        },
+                        onDismiss: {
+                            store.presentedDirectImageGallery = nil
+                        }
+                    )
+                    .environment(\.orbitPalette, palette)
+                }
+                .background(
+                    Color.clear
+                        .fullScreenCover(item: $store.presentedNativeMedia) { presentation in
+                            OrbitNativeMediaPlayerSheet(presentation: presentation) {
+                                store.presentedNativeMedia = nil
+                            }
+                            .environment(\.orbitPalette, palette)
+                        }
+                )
+        )
     }
 
     private var findInChatBar: some View {
@@ -1964,8 +1997,8 @@ struct StreamStageView: View {
                     break
                 }
                 let result = await store.loadOlderStagePrependParity(
-                    localPageSize: 8,
-                    remoteEventStep: 48,
+                    localPageSize: 20,
+                    remoteEventStep: 200,
                     managedLoadingGeneration: hoistedLoadGeneration
                 )
                 guard myGen == autoPrefetchGeneration.wrappedValue,

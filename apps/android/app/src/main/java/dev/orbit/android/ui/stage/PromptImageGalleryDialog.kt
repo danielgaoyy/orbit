@@ -1,8 +1,14 @@
 package dev.orbit.android.ui.stage
 
+import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.util.Base64
 import android.util.LruCache
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +29,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
@@ -33,6 +40,8 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,6 +54,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -55,6 +65,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,6 +78,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -76,6 +88,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -91,7 +104,11 @@ import dev.orbit.android.ui.theme.OrbitPalette
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
@@ -101,6 +118,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
 
 enum class PromptImageStatus {
@@ -297,6 +315,47 @@ object OrbitPromptImageCache {
             // observer never cancels the Deferred awaited by the fullscreen gallery (`P1-7`).
             val created = cacheScope.async(start = CoroutineStart.LAZY) {
                 try {
+                    // Ultra-fast zero-Base64 loopback HTTP Range URL (backed by Rust disk cache -> zero double-fetch).
+                    val directUrl = if (
+                        cleanPath.startsWith("http://", ignoreCase = true) ||
+                        cleanPath.startsWith("https://", ignoreCase = true)
+                    ) {
+                        cleanPath
+                    } else {
+                        store.resolveMediaUrl(cleanHost, cleanCwd, cleanPath)?.url
+                    }
+                    if (!directUrl.isNullOrBlank()) {
+                        val directBytes = runCatching {
+                            val conn = (URL(directUrl).openConnection() as HttpURLConnection).apply {
+                                connectTimeout = 10_000
+                                readTimeout = 20_000
+                                requestMethod = "GET"
+                            }
+                            try {
+                                if (conn.responseCode in 200..299) {
+                                    conn.inputStream.use { it.readBytes() }
+                                } else {
+                                    null
+                                }
+                            } finally {
+                                conn.disconnect()
+                            }
+                        }.getOrNull()
+                        if (directBytes != null && directBytes.isNotEmpty()) {
+                            val decoded = runCatching { decodeSampledBitmap(directBytes, maxDim) }.getOrNull()
+                            if (decoded != null) {
+                                val fastEntry = OrbitPromptImageEntry(
+                                    status = PromptImageStatus.READY,
+                                    bitmap = decoded.first,
+                                    resolvedPath = cleanPath,
+                                    byteCount = decoded.second,
+                                )
+                                synchronized(lock) { cache.put(key, fastEntry) }
+                                return@async fastEntry
+                            }
+                        }
+                    }
+
                     val outcome = store.readWorkspaceFileChunk(
                         hostId = cleanHost,
                         cwd = cleanCwd,
@@ -1010,5 +1069,517 @@ private fun GalleryImageErrorState(
                 style = typography.subheadMedium,
             )
         }
+    }
+}
+
+enum class OrbitNativeMediaKind {
+    IMAGE,
+    VIDEO,
+    AUDIO,
+    PDF;
+
+    companion object {
+        fun inferFromPath(rawPath: String): OrbitNativeMediaKind? {
+            val clean = rawPath.trim().substringBefore('#').substringBefore('?')
+            val dot = clean.lastIndexOf('.')
+            if (dot < 0 || dot == clean.lastIndex) return null
+            return when (clean.substring(dot + 1).lowercase(Locale.ROOT)) {
+                "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif", "heic", "heif" -> IMAGE
+                "mp4", "m4v", "mov", "webm", "mkv", "ogv", "3gp" -> VIDEO
+                "mp3", "m4a", "wav", "ogg", "oga", "opus", "flac", "aac" -> AUDIO
+                "pdf" -> PDF
+                else -> null
+            }
+        }
+    }
+}
+
+@Immutable
+data class OrbitNativeMediaRequest(
+    val kind: OrbitNativeMediaKind,
+    val hostId: String,
+    val cwd: String,
+    val path: String,
+    val title: String,
+    val streamUrl: String,
+)
+
+@Immutable
+data class OrbitInlineMediaContext(
+    val store: OrbitAndroidStore,
+    val hostId: String,
+    val cwd: String,
+    val onOpenImage: (PromptGalleryRequest) -> Unit,
+    val onOpenMedia: (OrbitNativeMediaRequest) -> Unit,
+)
+
+val LocalInlineMediaContext = staticCompositionLocalOf<OrbitInlineMediaContext?> { null }
+
+/**
+ * Fullscreen native Android video/audio player (streaming HTTP 206 Range via `VideoView` + `MediaController`)
+ * and native `PdfRenderer` vertical page viewer. Zero Base64, zero WebView overhead.
+ */
+@Composable
+fun OrbitNativeMediaDialog(
+    request: OrbitNativeMediaRequest,
+    onDismiss: () -> Unit,
+) {
+    val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val context = LocalContext.current
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.let { win ->
+                WindowCompat.setDecorFitsSystemWindows(win, false)
+                WindowCompat.getInsetsController(win, win.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(LightboxChromeTokens.Scrim),
+        ) {
+            when (request.kind) {
+                OrbitNativeMediaKind.VIDEO,
+                OrbitNativeMediaKind.AUDIO,
+                -> {
+                    var isPrepared by remember(request.streamUrl) { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                VideoView(ctx).apply {
+                                    val controller = MediaController(ctx)
+                                    controller.setAnchorView(this)
+                                    setMediaController(controller)
+                                    setVideoURI(Uri.parse(request.streamUrl))
+                                    setOnPreparedListener { mp ->
+                                        isPrepared = true
+                                        mp.isLooping = false
+                                        start()
+                                    }
+                                }
+                            },
+                            update = { view ->
+                                val targetUri = Uri.parse(request.streamUrl)
+                                if (view.tag != request.streamUrl) {
+                                    view.tag = request.streamUrl
+                                    view.setVideoURI(targetUri)
+                                }
+                            },
+                            onRelease = { view ->
+                                runCatching { view.stopPlayback() }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (!isPrepared) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 2.5.dp,
+                                color = LightboxChromeTokens.OnScrim,
+                            )
+                        }
+                    }
+                }
+
+                OrbitNativeMediaKind.PDF -> {
+                    var pdfPages by remember(request.streamUrl) { mutableStateOf<List<ImageBitmap>>(emptyList()) }
+                    var pdfLoading by remember(request.streamUrl) { mutableStateOf(true) }
+                    var pdfFailed by remember(request.streamUrl) { mutableStateOf(false) }
+
+                    LaunchedEffect(request.streamUrl) {
+                        pdfLoading = true
+                        pdfFailed = false
+                        val rendered = withContext(Dispatchers.IO) {
+                            val tmpFile = File.createTempFile("orbit-pdf-", ".pdf", context.cacheDir)
+                            try {
+                                val conn = (URL(request.streamUrl).openConnection() as HttpURLConnection).apply {
+                                    connectTimeout = 10_000
+                                    readTimeout = 25_000
+                                    requestMethod = "GET"
+                                }
+                                try {
+                                    if (conn.responseCode !in 200..299) return@withContext null
+                                    conn.inputStream.use { input ->
+                                        tmpFile.outputStream().use { output -> input.copyTo(output) }
+                                    }
+                                } finally {
+                                    conn.disconnect()
+                                }
+                                val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                                pfd.use { fd ->
+                                    PdfRenderer(fd).use { renderer ->
+                                        val count = minOf(renderer.pageCount, 48)
+                                        val out = ArrayList<ImageBitmap>(count)
+                                        for (idx in 0 until count) {
+                                            renderer.openPage(idx).use { page ->
+                                                val scale = (1440f / page.width.coerceAtLeast(1)).coerceIn(1f, 2.5f)
+                                                val w = (page.width * scale).toInt().coerceAtLeast(1)
+                                                val h = (page.height * scale).toInt().coerceAtLeast(1)
+                                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                                bmp.eraseColor(android.graphics.Color.WHITE)
+                                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                                out.add(bmp.asImageBitmap())
+                                            }
+                                        }
+                                        out
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                runCatching { tmpFile.delete() }
+                            }
+                        }
+                        pdfLoading = false
+                        if (rendered != null && rendered.isNotEmpty()) {
+                            pdfPages = rendered
+                        } else {
+                            pdfFailed = true
+                        }
+                    }
+
+                    when {
+                        pdfLoading -> {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .align(Alignment.Center),
+                                strokeWidth = 2.5.dp,
+                                color = LightboxChromeTokens.OnScrim,
+                            )
+                        }
+                        pdfFailed -> {
+                            Text(
+                                text = stringResource(R.string.stage_media_pdf_error),
+                                style = typography.subhead,
+                                color = LightboxChromeTokens.OnScrimMuted,
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(OrbitSpacing.xl),
+                            )
+                        }
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .windowInsetsPadding(
+                                        WindowInsets.statusBars.union(WindowInsets.displayCutout)
+                                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                                    )
+                                    .padding(top = 60.dp)
+                                    .navigationBarsPadding(),
+                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                            ) {
+                                itemsIndexed(pdfPages) { idx, pageBitmap ->
+                                    Image(
+                                        bitmap = pageBitmap,
+                                        contentDescription = "${request.title} #${idx + 1}",
+                                        contentScale = ContentScale.FillWidth,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = OrbitSpacing.sm)
+                                            .clip(RoundedCornerShape(8.dp)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OrbitNativeMediaKind.IMAGE -> Unit
+            }
+
+            // Floating translucent top chrome matching PromptImageGalleryDialog
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(LightboxChromeTokens.TopFeatherVeil)
+                    .windowInsetsPadding(
+                        WindowInsets.statusBars.union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                    )
+                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            ) {
+                Text(
+                    text = request.title,
+                    style = typography.subheadMedium,
+                    color = LightboxChromeTokens.OnScrimCaption,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                FilledTonalIconButton(
+                    onClick = {
+                        haptics.perform(OrbitHapticTier.SELECTION)
+                        onDismiss()
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = LightboxChromeTokens.ControlContainer,
+                        contentColor = LightboxChromeTokens.OnScrim,
+                    ),
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.X,
+                        contentDescription = stringResource(R.string.common_close),
+                        tint = LightboxChromeTokens.OnScrim,
+                        size = 18.dp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Inline conversation media block (`FfiRichBlock.Media`) supporting zero-Base64 images, videos,
+ * audio, and PDFs with 1-tap fullscreen lightbox / native HTTP 206 Range playback.
+ */
+@Composable
+fun OrbitInlineMediaBlock(
+    url: String,
+    alt: String,
+    mediaKind: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val mediaCtx = LocalInlineMediaContext.current
+
+    val cleanUrl = url.trim()
+    val displayTitle = alt.trim().ifEmpty { cleanUrl.substringAfterLast('/').ifEmpty { cleanUrl } }
+    val normalizedKind = remember(mediaKind, cleanUrl) {
+        when (mediaKind.trim().lowercase(Locale.ROOT)) {
+            "video" -> OrbitNativeMediaKind.VIDEO
+            "audio" -> OrbitNativeMediaKind.AUDIO
+            "pdf" -> OrbitNativeMediaKind.PDF
+            else -> OrbitNativeMediaKind.inferFromPath(cleanUrl) ?: OrbitNativeMediaKind.IMAGE
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        when (normalizedKind) {
+            OrbitNativeMediaKind.IMAGE -> {
+                var imageEntry by remember(mediaCtx?.hostId, mediaCtx?.cwd, cleanUrl) {
+                    mutableStateOf(
+                        mediaCtx?.let {
+                            OrbitPromptImageCache.getCached(it.hostId, cleanUrl, it.cwd, thumbnail = false)
+                        },
+                    )
+                }
+                LaunchedEffect(mediaCtx?.hostId, mediaCtx?.cwd, cleanUrl) {
+                    val ctx = mediaCtx ?: return@LaunchedEffect
+                    if (imageEntry?.status == PromptImageStatus.READY && imageEntry?.bitmap != null) return@LaunchedEffect
+                    imageEntry = OrbitPromptImageCache.load(
+                        store = ctx.store,
+                        hostId = ctx.hostId,
+                        cwd = ctx.cwd,
+                        path = cleanUrl,
+                        thumbnail = false,
+                    )
+                }
+
+                val shape = RoundedCornerShape(12.dp)
+                val readyBitmap = imageEntry?.bitmap
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .border(OrbitSpacing.hairline, colors.hairline, shape)
+                        .clickable(enabled = mediaCtx != null, role = Role.Image) {
+                            val ctx = mediaCtx ?: return@clickable
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            ctx.onOpenImage(
+                                PromptGalleryRequest(
+                                    hostId = ctx.hostId,
+                                    cwd = ctx.cwd,
+                                    items = listOf(PromptGalleryItem(label = displayTitle, path = cleanUrl)),
+                                    initialIndex = 0,
+                                ),
+                            )
+                        },
+                ) {
+                    when {
+                        readyBitmap != null -> {
+                            Image(
+                                bitmap = readyBitmap,
+                                contentDescription = displayTitle,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 300.dp),
+                            )
+                        }
+                        imageEntry?.status == PromptImageStatus.ERROR -> {
+                            InlineMediaCardRow(
+                                iconRes = OrbitLucideIcons.Image,
+                                title = displayTitle,
+                                subtitle = stringResource(R.string.stage_media_tap_preview),
+                            )
+                        }
+                        else -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp)
+                                    .background(colors.subtleFill),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.fgMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (alt.trim().isNotEmpty()) {
+                    Text(
+                        text = alt.trim(),
+                        style = typography.meta,
+                        color = colors.fgMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            OrbitNativeMediaKind.VIDEO,
+            OrbitNativeMediaKind.AUDIO,
+            OrbitNativeMediaKind.PDF,
+            -> {
+                val shape = RoundedCornerShape(12.dp)
+                val iconRes = when (normalizedKind) {
+                    OrbitNativeMediaKind.VIDEO -> OrbitLucideIcons.Play
+                    OrbitNativeMediaKind.AUDIO -> OrbitLucideIcons.Music
+                    else -> OrbitLucideIcons.FileText
+                }
+                val subtitle = when (normalizedKind) {
+                    OrbitNativeMediaKind.VIDEO -> stringResource(R.string.stage_media_tap_play_video)
+                    OrbitNativeMediaKind.AUDIO -> stringResource(R.string.stage_media_tap_play_audio)
+                    else -> stringResource(R.string.stage_media_tap_view_pdf)
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(colors.subtleFill)
+                        .border(OrbitSpacing.hairline, colors.hairline, shape)
+                        .clickable(enabled = mediaCtx != null, role = Role.Button) {
+                            val ctx = mediaCtx ?: return@clickable
+                            haptics.perform(OrbitHapticTier.SELECTION)
+                            val streamUrl = if (
+                                cleanUrl.startsWith("http://", ignoreCase = true) ||
+                                cleanUrl.startsWith("https://", ignoreCase = true)
+                            ) {
+                                cleanUrl
+                            } else {
+                                ctx.store.resolveMediaUrl(ctx.hostId, ctx.cwd, cleanUrl)?.url
+                            }
+                            if (!streamUrl.isNullOrBlank()) {
+                                ctx.onOpenMedia(
+                                    OrbitNativeMediaRequest(
+                                        kind = normalizedKind,
+                                        hostId = ctx.hostId,
+                                        cwd = ctx.cwd,
+                                        path = cleanUrl,
+                                        title = displayTitle,
+                                        streamUrl = streamUrl,
+                                    ),
+                                )
+                            }
+                        },
+                ) {
+                    InlineMediaCardRow(
+                        iconRes = iconRes,
+                        title = displayTitle,
+                        subtitle = subtitle,
+                        accentDarkThumb = normalizedKind == OrbitNativeMediaKind.VIDEO,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineMediaCardRow(
+    iconRes: Int,
+    title: String,
+    subtitle: String,
+    accentDarkThumb: Boolean = false,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(OrbitSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = if (accentDarkThumb) 48.dp else 34.dp, height = 36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (accentDarkThumb) OrbitPalette.DarkScrim.copy(alpha = 0.85f) else colors.elevated),
+            contentAlignment = Alignment.Center,
+        ) {
+            OrbitLucideIcon(
+                iconRes = iconRes,
+                contentDescription = null,
+                tint = if (accentDarkThumb) OrbitPalette.DarkInkPrimary else colors.fgSecondary,
+                size = 16.dp,
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = typography.subheadMedium,
+                color = colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = typography.meta,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        OrbitLucideIcon(
+            iconRes = OrbitLucideIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.fgMuted,
+            size = 14.dp,
+        )
     }
 }

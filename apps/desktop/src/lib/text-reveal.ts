@@ -89,6 +89,9 @@ export function countRichBlocksChars(blocks: RichBlockView[]): number {
       case "math_block":
         total += Math.min(Math.max(b.tex.length, 1), 16);
         break;
+      case "media":
+        total += Math.max(1, (b.alt?.length ?? 0) + 1);
+        break;
       case "horizontal_rule":
         total += 1;
         break;
@@ -213,6 +216,11 @@ export function sliceRichBlocks(blocks: RichBlockView[], budget: number): RichBl
         const cost = Math.min(Math.max(block.tex.length, 1), 16);
         out.push(block);
         rem = Math.max(0, rem - cost);
+        break;
+      }
+      case "media": {
+        out.push(block);
+        rem = Math.max(0, rem - Math.max(1, (block.alt?.length ?? 0) + 1));
         break;
       }
       case "horizontal_rule":

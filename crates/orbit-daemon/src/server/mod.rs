@@ -36,7 +36,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use orbit_protocol::{MeshScope, TerminalBinaryFrame, WireMessage};
+use orbit_protocol::{DIRECT_BIN_MEDIA, MeshScope, TerminalBinaryFrame, WireMessage};
 use orbit_relay_transport::redact_relay_url;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -737,6 +737,13 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
                     None => continue,
                 },
                 SessionFrame::Terminal(t) => AxumWsMsg::Binary(t.encode().into()),
+                SessionFrame::Media(m) => {
+                    let enc = m.encode();
+                    let mut buf = Vec::with_capacity(1 + enc.len());
+                    buf.push(DIRECT_BIN_MEDIA);
+                    buf.extend_from_slice(&enc);
+                    AxumWsMsg::Binary(buf.into())
+                }
             };
             if sink.send(ws_msg).await.is_err() {
                 break;

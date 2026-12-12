@@ -2073,4 +2073,75 @@ impl OrbitAppCore {
         pub fn save_instruction_file_blocking(self: &Arc<Self>, req: SaveInstructionFileRequest) -> InstructionFileSavedView =>
             self.run_mobile_rpc(self.save_instruction_file_on_host(req));
     }
+
+    /// Instant (<1 ms) loopback HTTP/1.1 Range URL for zero-Base64 multimodal viewing &
+    /// progressive video/audio streaming across Desktop, iOS, Android, and HarmonyOS.
+    pub fn resolve_media_url(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+        path: &str,
+    ) -> Result<MediaUrlView, String> {
+        self.media_server
+            .resolve_media_url(self, &self.runtime, host_id, cwd, path)
+    }
+
+    pub(crate) fn is_host_local(&self, host_id: &str) -> bool {
+        self.hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.is_local))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn connected_session_for_host(&self, host_id: &str) -> Option<HostSessionHandle> {
+        self.hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).and_then(|h| h.session.clone()))
+    }
+
+    pub(crate) async fn read_workspace_file_request_async(
+        self: &Arc<Self>,
+        req: crate::contract::ReadWorkspaceFileRequest,
+    ) -> Result<WorkspaceFileView, String> {
+        self.read_workspace_file_request_on_host(req, true).await
+    }
+
+    pub(crate) async fn resolve_local_media_file_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+        path: &str,
+    ) -> Result<crate::desktop_ops::LocalMediaFileResolved, String> {
+        let trimmed_path = path.trim();
+        let extra_local_roots = if std::path::Path::new(trimmed_path).is_absolute()
+            || trimmed_path.starts_with("~/")
+            || trimmed_path.starts_with(r"~\")
+        {
+            self.collect_registered_local_roots(host_id)
+        } else {
+            Vec::new()
+        };
+        let extra_local_temp_files = if std::path::Path::new(trimmed_path).is_absolute() {
+            self.collect_authorized_local_temp_files(host_id, trimmed_path)
+                .await
+        } else {
+            Vec::new()
+        };
+        let cwd_owned = cwd.to_string();
+        let path_owned = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::desktop_ops::resolve_local_media_file_with_scope(
+                &cwd_owned,
+                &path_owned,
+                crate::desktop_ops::LocalFileReadScope {
+                    extra_allowed_roots: &extra_local_roots,
+                    extra_allowed_temp_files: &extra_local_temp_files,
+                },
+            )
+        })
+        .await
+        .map_err(|_| "local media resolve task cancelled".to_string())?
+    }
 }

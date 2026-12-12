@@ -63,6 +63,7 @@ import uniffi.orbit_ffi_uniffi.FfiAgentActivityState
 import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiAgentStageDelta
+import uniffi.orbit_ffi_uniffi.FfiAgentStageDeltaRequest
 import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependRequest
 import uniffi.orbit_ffi_uniffi.FfiAskSideQuestionRequest
 import uniffi.orbit_ffi_uniffi.FfiClientPlatform
@@ -98,6 +99,7 @@ import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiHostRouteMode
 import uniffi.orbit_ffi_uniffi.FfiLaunchpadProject
+import uniffi.orbit_ffi_uniffi.FfiMediaUrl
 import uniffi.orbit_ffi_uniffi.FfiMentionCandidate
 import uniffi.orbit_ffi_uniffi.FfiMentionRankRequest
 import uniffi.orbit_ffi_uniffi.FfiModelSelectionRequest
@@ -549,6 +551,7 @@ data class OrbitUiState(
     val overviewPendingDecisions: List<OverviewPendingDecision> = emptyList(),
     val stageHasOlderTurns: Boolean = false,
     val stageOldestLoadedSeq: ULong = 0uL,
+    val stageWindowStartTurnIndex: UInt = 0u,
     val stageAuxRevision: ULong = 0uL,
     val isLoadingOlderTurns: Boolean = false,
     val gitPrStatus: GitPrStatus? = null,
@@ -2420,6 +2423,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 agentStage = nextAgentStage,
                 stageHasOlderTurns = if (keepExistingStage) prev.stageHasOlderTurns else false,
                 stageOldestLoadedSeq = if (keepExistingStage) prev.stageOldestLoadedSeq else 0uL,
+                stageWindowStartTurnIndex = if (keepExistingStage) prev.stageWindowStartTurnIndex else 0u,
                 stageAuxRevision = if (keepExistingStage) prev.stageAuxRevision else 0uL,
                 isLoadingOlderTurns = if (keepExistingStage) prev.isLoadingOlderTurns else false,
                 contextOccupancy = nextOccupancy,
@@ -2622,6 +2626,52 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         awaitingRemoteOlderPrependAtMs.remove(agentQueueKey(hostId, agentId))
     }
 
+    /**
+     * Resolves a fast loopback HTTP/1.1 Range URL (`http://127.0.0.1:<port>/m/...`) for
+     * zero-Base64 image/video/audio/PDF streaming backed by Rust's bounded disk cache.
+     */
+    fun resolveMediaUrl(hostId: String, cwd: String, path: String): FfiMediaUrl? {
+        val cleanHost = hostId.trim()
+        val cleanPath = path.trim()
+        if (cleanHost.isEmpty() || cleanPath.isEmpty()) return null
+        val cleanCwd = cwd.trim().ifEmpty { "~" }
+        return runCatching {
+            core?.resolveMediaUrl(cleanHost, cleanCwd, cleanPath)
+        }.getOrNull()
+    }
+
+    /**
+     * Commits an incremental head-prepend outcome directly into `OrbitAndroidStore._state` so
+     * subsequent `TimelineChanged` reloads see the updated revision & turns without triggering
+     * a redundant full `reset = true` re-fetch (`H-10`).
+     */
+    internal fun commitStagePrependOutcome(
+        hostId: String,
+        agentId: String,
+        outcome: StagePrependOutcome,
+        windowStartTurnIndex: UInt? = null,
+    ) {
+        _state.update { prev ->
+            if (prev.selectedHostId != hostId || prev.selectedAgentId != agentId || prev.isNewSessionMode) {
+                return@update prev
+            }
+            if (prev.agentStage?.hostId == hostId &&
+                prev.agentStage.agent?.agentId == agentId &&
+                prev.agentStage.revision > outcome.stage.revision
+            ) {
+                return@update prev
+            }
+            prev.copy(
+                agentStage = outcome.stage,
+                stageHasOlderTurns = outcome.hasOlderHistory || outcome.hasOlderTurns,
+                stageOldestLoadedSeq = outcome.oldestLoadedSeq,
+                stageWindowStartTurnIndex = windowStartTurnIndex ?: prev.stageWindowStartTurnIndex,
+                stageAuxRevision = outcome.auxRevision,
+                isLoadingOlderTurns = false,
+            )
+        }
+    }
+
     private fun isAwaitingRemoteOlderPrepend(hostId: String, agentId: String): Boolean {
         val key = agentQueueKey(hostId, agentId)
         val ts = awaitingRemoteOlderPrependAtMs[key] ?: return false
@@ -2676,23 +2726,56 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val stage: FfiAgentStage
         val effectiveHasOlder: Boolean
         val nextOldestLoadedSeq: ULong
+        val nextWindowStartTurnIndex: UInt
         val nextAuxRevision: ULong
         if (appliedPrepend != null) {
             stage = appliedPrepend.stage
-            effectiveHasOlder = appliedPrepend.hasOlderHistory
+            effectiveHasOlder = appliedPrepend.hasOlderHistory || appliedPrepend.hasOlderTurns
             nextOldestLoadedSeq = appliedPrepend.oldestLoadedSeq
+            nextWindowStartTurnIndex = 0u
             nextAuxRevision = appliedPrepend.auxRevision
         } else {
+            val activeTurnLimit = if (sameStage && prevStage != null) {
+                maxOf(24u, prevStage.turns.size.toUInt())
+            } else {
+                24u
+            }
+            val sinceWindowStart = if (sameStage && sinceRev > 0uL) {
+                prevState.stageWindowStartTurnIndex
+            } else {
+                null
+            }
             var delta = runCatching {
-                core?.agentStageDeltaWithAux(hostId, agentId, sinceRev, sinceAuxRev)
+                core?.agentStageDeltaRequest(
+                    FfiAgentStageDeltaRequest(
+                        hostId = hostId,
+                        agentId = agentId,
+                        sinceRevision = sinceRev,
+                        sinceAuxRevision = sinceAuxRev,
+                        turnLimit = activeTurnLimit,
+                        sinceWindowStartTurnIndex = sinceWindowStart,
+                    ),
+                )
             }.getOrNull() ?: return
             if (!delta.reset && sinceRev > 0uL && prevStage != null && delta.replaceFromTurnIndex.toInt() > prevStage.turns.size) {
-                delta = runCatching { core?.agentStageDeltaWithAux(hostId, agentId, 0uL, null) }.getOrNull() ?: delta
+                delta = runCatching {
+                    core?.agentStageDeltaRequest(
+                        FfiAgentStageDeltaRequest(
+                            hostId = hostId,
+                            agentId = agentId,
+                            sinceRevision = 0uL,
+                            sinceAuxRevision = null,
+                            turnLimit = activeTurnLimit,
+                            sinceWindowStartTurnIndex = null,
+                        ),
+                    )
+                }.getOrNull() ?: delta
             }
             val merged = StageDeltaReducer.merge(prevStage, hostId, agentId, delta)
             stage = merged.stage
-            effectiveHasOlder = merged.hasOlderHistory
+            effectiveHasOlder = merged.hasOlderHistory || merged.windowStartTurnIndex > 0u
             nextOldestLoadedSeq = merged.oldestLoadedSeq
+            nextWindowStartTurnIndex = merged.windowStartTurnIndex
             nextAuxRevision = merged.auxRevision
             if (sameStage && prevStage != null &&
                 (nextOldestLoadedSeq != prevState.stageOldestLoadedSeq ||
@@ -2749,6 +2832,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 agentStage = stage,
                 stageHasOlderTurns = effectiveHasOlder,
                 stageOldestLoadedSeq = nextOldestLoadedSeq,
+                stageWindowStartTurnIndex = nextWindowStartTurnIndex,
                 stageAuxRevision = nextAuxRevision,
                 isLoadingOlderTurns = prev.isLoadingOlderTurns && effectiveHasOlder && headUnchanged && appliedPrepend == null,
                 activeCwd = ag?.cwd ?: prev.activeCwd,
@@ -2757,6 +2841,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
 
         if (!stageApplied) return
+
+        // Pure scroll-up history prepends never alter sidebar unread/status state: skip redundant sidebar rebuilds.
+        if (appliedPrepend != null) return
 
         val curAfter = _state.value
         if (!curAfter.isNewSessionMode && curAfter.selectedHostId == hostId && curAfter.selectedAgentId == agentId) {
@@ -3150,6 +3237,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 workspaceFiles = if (switchingHost) emptyList() else prev.workspaceFiles,
                 stageHasOlderTurns = false,
                 stageOldestLoadedSeq = 0uL,
+                stageWindowStartTurnIndex = 0u,
                 stageAuxRevision = 0uL,
                 activeCwd = nextCwd,
                 composer = nextComposer,
@@ -3356,6 +3444,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 isLoadingOlderTurns = false,
                 stageHasOlderTurns = if (keepStage) prev.stageHasOlderTurns else false,
                 stageOldestLoadedSeq = if (keepStage) prev.stageOldestLoadedSeq else 0uL,
+                stageWindowStartTurnIndex = if (keepStage) prev.stageWindowStartTurnIndex else 0u,
                 stageAuxRevision = if (keepStage) prev.stageAuxRevision else 0uL,
                 lastError = null,
             )
@@ -6964,6 +7053,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 isLoadingOlderTurns = false,
                 stageHasOlderTurns = if (keepStage) prev.stageHasOlderTurns else false,
                 stageOldestLoadedSeq = if (keepStage) prev.stageOldestLoadedSeq else 0uL,
+                stageWindowStartTurnIndex = if (keepStage) prev.stageWindowStartTurnIndex else 0u,
                 stageAuxRevision = if (keepStage) prev.stageAuxRevision else 0uL,
                 lastError = null,
             )
@@ -7127,7 +7217,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Tail Pagination & Delivery Interruption ---
 
-    fun loadOlderTimeline(limitEvents: UInt = 80u) {
+    fun loadOlderTimeline(limitEvents: UInt = 200u) {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return
         val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return

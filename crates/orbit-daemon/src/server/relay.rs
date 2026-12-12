@@ -10,8 +10,8 @@ use axum::extract::ws::Message as AxumWsMsg;
 use futures_util::{SinkExt, StreamExt};
 use orbit_crypto::{DaemonHandshake, RelayPopResponder, SecureChannel};
 use orbit_protocol::{
-    E2EE_FRAME_TERMINAL, E2EE_FRAME_WIRE, E2EE_FRAME_WIRE_JSON, MeshScope, TerminalBinaryFrame,
-    WireMessage,
+    E2EE_FRAME_MEDIA, E2EE_FRAME_TERMINAL, E2EE_FRAME_WIRE, E2EE_FRAME_WIRE_JSON, MeshScope,
+    TerminalBinaryFrame, WireMessage,
 };
 use orbit_relay_transport::{MAX_RELAY_CONTROL_WS_FRAME_BYTES, RelayConnector, redact_relay_url};
 use tokio::sync::mpsc;
@@ -745,6 +745,13 @@ where
                     let enc = t.encode();
                     let mut p = Vec::with_capacity(1 + enc.len());
                     p.push(E2EE_FRAME_TERMINAL);
+                    p.extend_from_slice(&enc);
+                    p
+                }
+                SessionFrame::Media(m) => {
+                    let enc = m.encode();
+                    let mut p = Vec::with_capacity(1 + enc.len());
+                    p.push(E2EE_FRAME_MEDIA);
                     p.extend_from_slice(&enc);
                     p
                 }

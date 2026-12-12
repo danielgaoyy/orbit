@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::ws::Message as AxumWsMsg;
 use futures_util::{SinkExt, StreamExt};
-use orbit_protocol::{MeshScope, TerminalBinaryFrame, WireMessage};
+use orbit_protocol::{MediaBinaryFrame, MeshScope, TerminalBinaryFrame, WireMessage};
 use orbit_store::OrbitStore;
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -541,6 +541,7 @@ pub(crate) use {
 pub(crate) enum SessionFrame {
     Wire { msg: WireMessage, zstd: bool },
     Terminal(TerminalBinaryFrame),
+    Media(MediaBinaryFrame),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -875,6 +876,7 @@ async fn run_client_session_loop(
                 }
                 match frame {
                     SessionFrame::Terminal(_) if auth.is_mesh_token() => {}
+                    SessionFrame::Media(_) => {}
                     SessionFrame::Terminal(tframe) => {
                         match tframe {
                             TerminalBinaryFrame::Input { slot, data } => {

@@ -1173,6 +1173,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func resizeTerminalSlot(hostId: String, slot: UInt8, cols: UInt16, rows: UInt16) 
     
+    func resolveMediaUrl(hostId: String, cwd: String, path: String) throws  -> FfiMediaUrl
+    
     func resolveModelSelection(req: FfiModelSelectionRequest)  -> FfiResolvedModelSelection
     
     func resolvePermission(hostId: String, agentId: String, permissionRequestId: String, decision: String) 
@@ -3091,6 +3093,18 @@ open func resizeTerminalSlot(hostId: String, slot: UInt8, cols: UInt16, rows: UI
         FfiConverterUInt16.lower(rows),uniffiCallStatus
     )
 }
+}
+    
+open func resolveMediaUrl(hostId: String, cwd: String, path: String)throws  -> FfiMediaUrl  {
+    return try  FfiConverterTypeFfiMediaUrl_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_resolve_media_url(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(cwd),
+        FfiConverterString.lower(path),uniffiCallStatus
+    )
+})
 }
     
 open func resolveModelSelection(req: FfiModelSelectionRequest) -> FfiResolvedModelSelection  {
@@ -12545,6 +12559,68 @@ public func FfiConverterTypeFfiMcpToolSummary_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeFfiMcpToolSummary_lower(_ value: FfiMcpToolSummary) -> RustBuffer {
     return FfiConverterTypeFfiMcpToolSummary.lower(value)
+}
+
+
+public struct FfiMediaUrl: Equatable, Hashable {
+    public var url: String
+    public var modality: String
+    public var mimeType: String
+    public var filename: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(url: String, modality: String, mimeType: String, filename: String) {
+        self.url = url
+        self.modality = modality
+        self.mimeType = mimeType
+        self.filename = filename
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMediaUrl: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMediaUrl: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMediaUrl {
+        return
+            try FfiMediaUrl(
+                url: FfiConverterString.read(from: &buf), 
+                modality: FfiConverterString.read(from: &buf), 
+                mimeType: FfiConverterString.read(from: &buf), 
+                filename: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMediaUrl, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterString.write(value.modality, into: &buf)
+        FfiConverterString.write(value.mimeType, into: &buf)
+        FfiConverterString.write(value.filename, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMediaUrl_lift(_ buf: RustBuffer) throws -> FfiMediaUrl {
+    return try FfiConverterTypeFfiMediaUrl.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMediaUrl_lower(_ value: FfiMediaUrl) -> RustBuffer {
+    return FfiConverterTypeFfiMediaUrl.lower(value)
 }
 
 
@@ -27580,6 +27656,8 @@ public enum FfiRichBlock: Equatable, Hashable {
     case horizontalRule
     case mathBlock(tex: String, mathMl: String, unicodeFallback: String?, contentHash: String
     )
+    case media(url: String, alt: String, mediaKind: String, contentHash: String
+    )
 
 
 
@@ -27622,6 +27700,9 @@ public struct FfiConverterTypeFfiRichBlock: FfiConverterRustBuffer {
         case 7: return .horizontalRule
         
         case 8: return .mathBlock(tex: try FfiConverterString.read(from: &buf), mathMl: try FfiConverterString.read(from: &buf), unicodeFallback: try FfiConverterOptionString.read(from: &buf), contentHash: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 9: return .media(url: try FfiConverterString.read(from: &buf), alt: try FfiConverterString.read(from: &buf), mediaKind: try FfiConverterString.read(from: &buf), contentHash: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -27682,6 +27763,14 @@ public struct FfiConverterTypeFfiRichBlock: FfiConverterRustBuffer {
             FfiConverterString.write(tex, into: &buf)
             FfiConverterString.write(mathMl, into: &buf)
             FfiConverterOptionString.write(unicodeFallback, into: &buf)
+            FfiConverterString.write(contentHash, into: &buf)
+            
+        
+        case let .media(url,alt,mediaKind,contentHash):
+            writeInt(&buf, Int32(9))
+            FfiConverterString.write(url, into: &buf)
+            FfiConverterString.write(alt, into: &buf)
+            FfiConverterString.write(mediaKind, into: &buf)
             FfiConverterString.write(contentHash, into: &buf)
             
         }
@@ -37985,6 +38074,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resize_terminal_slot() != 44094) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_media_url() != 47541) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_resolve_model_selection() != 8163) {

@@ -190,6 +190,7 @@ private fun countBlockChars(block: FfiRichBlock): Int = when (block) {
     is FfiRichBlock.BlockQuote -> countSpansChars(block.spans)
     is FfiRichBlock.CodeBlock -> block.rawCode.length
     is FfiRichBlock.MathBlock -> block.tex.length
+    is FfiRichBlock.Media -> block.url.length + block.alt.length
     is FfiRichBlock.Table,
     FfiRichBlock.HorizontalRule -> 0
 }
@@ -434,6 +435,7 @@ private fun blockHasInteractiveSpans(block: FfiRichBlock): Boolean = when (block
     is FfiRichBlock.CodeBlock,
     is FfiRichBlock.Table,
     is FfiRichBlock.MathBlock,
+    is FfiRichBlock.Media,
     FfiRichBlock.HorizontalRule -> false
 }
 
@@ -770,6 +772,15 @@ internal fun MarkdownSingleBlockRow(
             )
         }
 
+        is FfiRichBlock.Media -> {
+            OrbitInlineMediaBlock(
+                url = block.url,
+                alt = block.alt,
+                mediaKind = block.mediaKind,
+                modifier = modifier,
+            )
+        }
+
         FfiRichBlock.HorizontalRule -> {
             HorizontalDivider(
                 thickness = OrbitSpacing.hairline,
@@ -787,6 +798,7 @@ private sealed class MarkdownRenderSegment {
     data class CodeBlock(val block: FfiRichBlock.CodeBlock) : MarkdownRenderSegment()
     data class Table(val block: FfiRichBlock.Table) : MarkdownRenderSegment()
     data class MathBlock(val block: FfiRichBlock.MathBlock) : MarkdownRenderSegment()
+    data class Media(val block: FfiRichBlock.Media) : MarkdownRenderSegment()
     data object HorizontalRule : MarkdownRenderSegment()
 }
 
@@ -798,6 +810,7 @@ private fun isProseMergeable(block: FfiRichBlock): Boolean = when (block) {
     is FfiRichBlock.CodeBlock,
     is FfiRichBlock.Table,
     is FfiRichBlock.MathBlock,
+    is FfiRichBlock.Media,
     FfiRichBlock.HorizontalRule -> false
 }
 
@@ -823,6 +836,7 @@ private fun groupMarkdownBlocks(blocks: List<FfiRichBlock>): List<MarkdownRender
                 is FfiRichBlock.CodeBlock -> result += MarkdownRenderSegment.CodeBlock(block)
                 is FfiRichBlock.Table -> result += MarkdownRenderSegment.Table(block)
                 is FfiRichBlock.MathBlock -> result += MarkdownRenderSegment.MathBlock(block)
+                is FfiRichBlock.Media -> result += MarkdownRenderSegment.Media(block)
                 FfiRichBlock.HorizontalRule -> result += MarkdownRenderSegment.HorizontalRule
                 is FfiRichBlock.Heading,
                 is FfiRichBlock.Paragraph -> Unit
@@ -1029,6 +1043,14 @@ fun MarkdownBlocks(
                                 },
                                 enableSelection = false,
                                 stateKey = "${keyPrefix}math:$segIdx",
+                            )
+                        }
+
+                        is MarkdownRenderSegment.Media -> {
+                            OrbitInlineMediaBlock(
+                                url = seg.block.url,
+                                alt = seg.block.alt,
+                                mediaKind = seg.block.mediaKind,
                             )
                         }
 
@@ -1426,6 +1448,7 @@ private fun AnnotatedString.Builder.appendProseBlock(
         is FfiRichBlock.CodeBlock,
         is FfiRichBlock.Table,
         is FfiRichBlock.MathBlock,
+        is FfiRichBlock.Media,
         FfiRichBlock.HorizontalRule -> Unit
     }
 }

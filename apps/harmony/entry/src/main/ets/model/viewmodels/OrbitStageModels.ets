@@ -210,6 +210,18 @@ export function computeRichBlockContentSig(dto: RichBlockDto): string {
   if (dto.unicode_fallback !== undefined && dto.unicode_fallback !== null) {
     h = fnv1aUpdate(h, dto.unicode_fallback);
   }
+  if (dto.url !== undefined) {
+    h = fnv1aSep(h);
+    h = fnv1aUpdate(h, dto.url);
+  }
+  if (dto.alt !== undefined) {
+    h = fnv1aSep(h);
+    h = fnv1aUpdate(h, dto.alt);
+  }
+  if (dto.media_kind !== undefined) {
+    h = fnv1aSep(h);
+    h = fnv1aUpdate(h, dto.media_kind);
+  }
   h = fnv1aSep(h);
   h = fnv1aUpdate(h, `${dto.ordered === true ? 1 : 0}:${dto.index ?? 0}:${dto.checked === true ? 1 : (dto.checked === false ? 0 : -1)}:${dto.depth ?? 0}`);
   h = fnv1aSep(h);
@@ -957,6 +969,9 @@ export class OrbitRichBlockModel {
   @Trace mathTex: string = '';
   @Trace mathMl: string = '';
   @Trace mathUnicode: string = '';
+  @Trace mediaUrl: string = '';
+  @Trace mediaAlt: string = '';
+  @Trace mediaKind: string = '';
   @Trace checked: boolean | null = null;
   @Trace isPlainSingleSpan: boolean = false;
   @Trace blockVersion: number = 0;
@@ -1072,6 +1087,18 @@ export class OrbitRichBlockModel {
     const nextMathUni = dto.unicode_fallback ?? '';
     if (this.mathUnicode !== nextMathUni) {
       this.mathUnicode = nextMathUni;
+    }
+    const nextMediaUrl = dto.url ?? '';
+    if (this.mediaUrl !== nextMediaUrl) {
+      this.mediaUrl = nextMediaUrl;
+    }
+    const nextMediaAlt = dto.alt ?? '';
+    if (this.mediaAlt !== nextMediaAlt) {
+      this.mediaAlt = nextMediaAlt;
+    }
+    const nextMediaKind = dto.media_kind ?? '';
+    if (this.mediaKind !== nextMediaKind) {
+      this.mediaKind = nextMediaKind;
     }
     if (dto.kind === 'table') {
       const nextAlignments = dto.alignments ?? [];

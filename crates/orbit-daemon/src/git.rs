@@ -1842,6 +1842,145 @@ pub async fn read_workspace_file_chunk_with_scope(
     })
 }
 
+/// Raw binary media Range payload returned by [`read_media_range_with_scope`].
+#[derive(Debug, Clone)]
+pub struct MediaRangePayload {
+    pub offset_bytes: u64,
+    pub total_size_bytes: u64,
+    pub mime_type: String,
+    pub etag: String,
+    pub eof: bool,
+    pub etag_mismatch: bool,
+    pub data: Vec<u8>,
+}
+
+/// Read an authorized byte range of a viewer-safe media file (image, video, audio, PDF)
+/// directly into raw bytes with O(1) stat-based ETag validation and zero Base64 overhead.
+pub async fn read_media_range_with_scope(
+    cwd: &Path,
+    raw_path: &str,
+    offset_bytes: u64,
+    max_bytes: u32,
+    expected_etag: Option<&str>,
+    scope: WorkspaceFileReadScope<'_>,
+) -> Result<MediaRangePayload, String> {
+    let trimmed = raw_path.trim();
+    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
+    let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
+    #[cfg(unix)]
+    if scope
+        .extra_allowed_temp_files
+        .iter()
+        .any(|p| p == &canonical)
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
+        return Err(format!(
+            "Access denied: `{trimmed}` is not owned by the current user"
+        ));
+    }
+
+    let size_bytes = meta.len();
+    if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
+        return Err(format!(
+            "Media file `{trimmed}` exceeds maximum streamable size ({} bytes)",
+            orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES
+        ));
+    }
+    let mtime_unix_ms = metadata_mtime_unix_ms(&meta).unwrap_or(0);
+    let etag = format!("{size_bytes:x}-{mtime_unix_ms:x}");
+
+    // Always sniff the first 4 KiB header strictly by magic bytes so arbitrary text/secret
+    // files can never be streamed via the binary media endpoint.
+    let mut header_buf =
+        Vec::with_capacity((size_bytes as usize).min(MEDIA_SNIFF_PROBE_BYTES as usize));
+    (&mut file)
+        .take(MEDIA_SNIFF_PROBE_BYTES)
+        .read_to_end(&mut header_buf)
+        .await
+        .map_err(|e| format!("Failed sniffing media `{trimmed}`: {e}"))?;
+
+    let filename_hint = canonical.file_name().and_then(|n| n.to_str());
+    let Some(sniffed) =
+        orbit_protocol::media::sniff_media_or_viewer_image_mime(&header_buf, filename_hint)
+    else {
+        return Err(format!("`{trimmed}` is not a supported media file"));
+    };
+
+    let clean_expected = expected_etag.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(exp) = clean_expected
+        && exp != etag
+    {
+        return Ok(MediaRangePayload {
+            offset_bytes,
+            total_size_bytes: size_bytes,
+            mime_type: sniffed.mime_type.to_string(),
+            etag,
+            eof: false,
+            etag_mismatch: true,
+            data: Vec::new(),
+        });
+    }
+
+    if offset_bytes >= size_bytes {
+        return Ok(MediaRangePayload {
+            offset_bytes,
+            total_size_bytes: size_bytes,
+            mime_type: sniffed.mime_type.to_string(),
+            etag,
+            eof: true,
+            etag_mismatch: false,
+            data: Vec::new(),
+        });
+    }
+
+    let requested = if max_bytes == 0 {
+        orbit_protocol::DEFAULT_MEDIA_RANGE_CHUNK_BYTES
+    } else {
+        max_bytes.clamp(4096, orbit_protocol::MAX_MEDIA_RANGE_CHUNK_BYTES)
+    } as u64;
+    let remaining = size_bytes.saturating_sub(offset_bytes);
+    let to_read = requested.min(remaining) as usize;
+
+    let data = if offset_bytes == 0 && to_read <= header_buf.len() {
+        header_buf.truncate(to_read);
+        header_buf
+    } else if offset_bytes == 0 {
+        let mut out = header_buf;
+        let more = (to_read.saturating_sub(out.len())) as u64;
+        if more > 0 {
+            out.reserve(more as usize);
+            (&mut file)
+                .take(more)
+                .read_to_end(&mut out)
+                .await
+                .map_err(|e| format!("Failed reading media `{trimmed}`: {e}"))?;
+        }
+        out
+    } else {
+        file.seek(SeekFrom::Start(offset_bytes))
+            .await
+            .map_err(|e| format!("Failed seeking media `{trimmed}`: {e}"))?;
+        let mut out = Vec::with_capacity(to_read);
+        (&mut file)
+            .take(to_read as u64)
+            .read_to_end(&mut out)
+            .await
+            .map_err(|e| format!("Failed reading media range `{trimmed}`: {e}"))?;
+        out
+    };
+
+    let eof = offset_bytes.saturating_add(data.len() as u64) >= size_bytes;
+    Ok(MediaRangePayload {
+        offset_bytes,
+        total_size_bytes: size_bytes,
+        mime_type: sniffed.mime_type.to_string(),
+        etag,
+        eof,
+        etag_mismatch: false,
+        data,
+    })
+}
+
 // --- Turn Checkpoint Snapshots & Rewind File Restoration ---
 
 struct TempFileGuard(PathBuf);
@@ -4751,5 +4890,63 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_media_range_serves_png_slices_enforces_etag_and_rejects_text() {
+        let root = std::env::temp_dir().join(format!("orbit_media_range_{}", Uuid::new_v4()));
+        let ws = root.join("repo");
+        tokio::fs::create_dir_all(&ws).await.expect("create ws");
+
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&[0x42; 10_240]);
+        tokio::fs::write(ws.join("shot.png"), &png_bytes)
+            .await
+            .expect("write png");
+        tokio::fs::write(ws.join("notes.rs"), "fn main() {}")
+            .await
+            .expect("write rs");
+
+        let scope = WorkspaceFileReadScope::default();
+        let first = read_media_range_with_scope(&ws, "shot.png", 0, 4096, None, scope)
+            .await
+            .expect("read first range");
+        assert_eq!(first.mime_type, "image/png");
+        assert_eq!(first.total_size_bytes, png_bytes.len() as u64);
+        assert_eq!(first.offset_bytes, 0);
+        assert_eq!(first.data.as_slice(), &png_bytes[..4096]);
+        assert!(!first.eof);
+        assert!(!first.etag_mismatch);
+
+        let second = read_media_range_with_scope(
+            &ws,
+            "shot.png",
+            4096,
+            8192,
+            Some(first.etag.as_str()),
+            scope,
+        )
+        .await
+        .expect("read tail range");
+        assert_eq!(second.offset_bytes, 4096);
+        assert_eq!(second.data.as_slice(), &png_bytes[4096..]);
+        assert!(second.eof);
+        assert!(!second.etag_mismatch);
+
+        let mismatch =
+            read_media_range_with_scope(&ws, "shot.png", 0, 64, Some("wrong-etag"), scope)
+                .await
+                .expect("read with mismatched etag");
+        assert!(mismatch.etag_mismatch);
+        assert!(mismatch.data.is_empty());
+
+        // Non-media text files must be rejected by magic-byte sniffing
+        assert!(
+            read_media_range_with_scope(&ws, "notes.rs", 0, 64, None, scope)
+                .await
+                .is_err()
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

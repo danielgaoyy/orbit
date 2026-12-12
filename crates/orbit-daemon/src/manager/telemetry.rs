@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use orbit_protocol::{
     SessionTelemetrySnapshot, SessionTelemetryStats, SessionUsage, ToolCallStatus, TurnTelemetry,
+    UsageLedgerEntry,
 };
 use orbit_store::{SessionTelemetryTotals, TurnTimingMetrics};
 
@@ -928,6 +929,45 @@ pub(super) fn assemble_telemetry_snapshot(
     }
 }
 
+fn fallback_turn_telemetry_from_ledger(
+    entry: UsageLedgerEntry,
+    metrics: TurnTimingMetrics,
+) -> TurnTelemetry {
+    let output_tps = if metrics.active_generation_ms >= MIN_ACTIVE_GEN_MS && entry.output_tokens > 0
+    {
+        clamp_tps((entry.output_tokens as f64) / ((metrics.active_generation_ms as f64) / 1000.0))
+    } else {
+        None
+    };
+    let ttft_ms = metrics
+        .ttft_sum_ms
+        .checked_div(u64::from(metrics.ttft_samples))
+        .filter(|&ms| ms > 0);
+    TurnTelemetry {
+        output_tps,
+        ttft_ms,
+        active_generation_ms: metrics.active_generation_ms,
+        total_duration_ms: metrics
+            .model_duration_ms
+            .saturating_add(metrics.tool_duration_ms),
+        steps: metrics.steps,
+        model_duration_ms: metrics.model_duration_ms,
+        tool_duration_ms: metrics.tool_duration_ms,
+        ttft_sum_ms: metrics.ttft_sum_ms,
+        ttft_samples: metrics.ttft_samples,
+        input_tokens: entry.input_tokens,
+        output_tokens: entry.output_tokens,
+        cache_read_tokens: entry.cache_read_tokens,
+        cache_write_tokens: entry.cache_write_tokens,
+        estimated_cost_usd: entry.estimated_cost_usd,
+        cost_is_official: metrics.cost_is_official,
+        is_streaming: false,
+        is_estimated: false,
+        model: Some(entry.model),
+        updated_at_ms: entry.recorded_at_ms,
+    }
+}
+
 impl AgentOrchestrator {
     pub(super) fn broadcast_live_telemetry(self: &Arc<Self>, agent_id: &str, now_ms: i64) {
         if self.broadcast_tx.receiver_count() == 0 {
@@ -1016,43 +1056,7 @@ impl AgentOrchestrator {
             .latest_usage_entry_with_metrics_for_agent(agent_id)
             .ok()
             .flatten()
-            .map(|(entry, metrics)| {
-                let output_tps = if metrics.active_generation_ms >= MIN_ACTIVE_GEN_MS
-                    && entry.output_tokens > 0
-                {
-                    clamp_tps(
-                        (entry.output_tokens as f64)
-                            / ((metrics.active_generation_ms as f64) / 1000.0),
-                    )
-                } else {
-                    None
-                };
-                let ttft_ms = (metrics.ttft_samples > 0 && metrics.ttft_sum_ms > 0)
-                    .then_some(metrics.ttft_sum_ms / u64::from(metrics.ttft_samples));
-                TurnTelemetry {
-                    output_tps,
-                    ttft_ms,
-                    active_generation_ms: metrics.active_generation_ms,
-                    total_duration_ms: metrics
-                        .model_duration_ms
-                        .saturating_add(metrics.tool_duration_ms),
-                    steps: metrics.steps,
-                    model_duration_ms: metrics.model_duration_ms,
-                    tool_duration_ms: metrics.tool_duration_ms,
-                    ttft_sum_ms: metrics.ttft_sum_ms,
-                    ttft_samples: metrics.ttft_samples,
-                    input_tokens: entry.input_tokens,
-                    output_tokens: entry.output_tokens,
-                    cache_read_tokens: entry.cache_read_tokens,
-                    cache_write_tokens: entry.cache_write_tokens,
-                    estimated_cost_usd: entry.estimated_cost_usd,
-                    cost_is_official: metrics.cost_is_official,
-                    is_streaming: false,
-                    is_estimated: false,
-                    model: Some(entry.model),
-                    updated_at_ms: entry.recorded_at_ms,
-                }
-            });
+            .map(|(entry, metrics)| fallback_turn_telemetry_from_ledger(entry, metrics));
         self.slots
             .with_existing_state_mut(agent_id, |st| {
                 st.cached_telemetry_totals = Some(totals.clone());
@@ -1415,5 +1419,172 @@ mod tests {
                 samples.last().copied().unwrap_or("")
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn build_session_telemetry_snapshot_handles_zero_ttft_samples_without_panicking() {
+        use orbit_protocol::OrchestrationConfig;
+        use orbit_store::OrbitStore;
+        use tokio::sync::RwLock;
+        use uuid::Uuid;
+
+        use crate::hooks::HooksEngine;
+        use crate::keep_awake::KeepAwakeManager;
+        use crate::workspace_runtime::WorkspaceScriptRegistry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_telemetry_ttft_zero_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("shims")).expect("create shims dir");
+        let store = Arc::new(OrbitStore::open(dir.join("orbit.db")).expect("open store"));
+        let orch = AgentOrchestrator::new(
+            dir.clone(),
+            "host_test".into(),
+            "tok_test".into(),
+            Arc::new(RwLock::new(0u16)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            store.clone(),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            HooksEngine::new(dir.clone()),
+        )
+        .await;
+
+        let now_ms = Utc::now().timestamp_millis();
+        // 1. Legacy row inserted before v0.15.14: all TurnTimingMetrics fields are 0 (ttft_samples == 0).
+        store
+            .record_usage_entry(&UsageLedgerEntry {
+                id: "u_legacy_zero".into(),
+                agent_id: "ag_legacy".into(),
+                workspace_cwd: "/tmp/ws".into(),
+                provider: "antigravity".into(),
+                account_slot_id: None,
+                model: "gemini-3-pro".into(),
+                input_tokens: 1_500,
+                output_tokens: 320,
+                cache_read_tokens: 400,
+                cache_write_tokens: 0,
+                estimated_cost_usd: 0.012,
+                cache_savings_usd: 0.002,
+                recorded_at_ms: now_ms,
+            })
+            .expect("record legacy usage entry");
+
+        let snap_legacy = orch.build_session_telemetry_snapshot("ag_legacy");
+        let lt_legacy = snap_legacy
+            .last_turn
+            .expect("legacy session must expose fallback last_turn");
+        assert_eq!(lt_legacy.ttft_ms, None);
+        assert_eq!(lt_legacy.ttft_samples, 0);
+        assert_eq!(lt_legacy.output_tokens, 320);
+
+        // 2. Corrupted/partial row with non-zero ttft_sum_ms but ttft_samples == 0 must also not panic.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_zero_samples_nonzero_sum".into(),
+                    agent_id: "ag_partial".into(),
+                    workspace_cwd: "/tmp/ws".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-opus-4-6".into(),
+                    input_tokens: 800,
+                    output_tokens: 120,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.01,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    model_duration_ms: 900,
+                    tool_duration_ms: 0,
+                    active_generation_ms: 500,
+                    ttft_sum_ms: 400,
+                    ttft_samples: 0,
+                    cost_is_official: true,
+                }),
+            )
+            .expect("record partial metrics entry");
+
+        let snap_partial = orch.build_session_telemetry_snapshot("ag_partial");
+        let lt_partial = snap_partial
+            .last_turn
+            .expect("partial session must expose fallback last_turn");
+        assert_eq!(lt_partial.ttft_ms, None);
+        assert_eq!(lt_partial.ttft_samples, 0);
+
+        // 3. Valid row with positive ttft_samples computes average TTFT accurately.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_valid_ttft".into(),
+                    agent_id: "ag_valid".into(),
+                    workspace_cwd: "/tmp/ws".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-opus-4-6".into(),
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.02,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 2,
+                    model_duration_ms: 2_500,
+                    tool_duration_ms: 500,
+                    active_generation_ms: 1_000,
+                    ttft_sum_ms: 1_500,
+                    ttft_samples: 3,
+                    cost_is_official: true,
+                }),
+            )
+            .expect("record valid metrics entry");
+
+        let snap_valid = orch.build_session_telemetry_snapshot("ag_valid");
+        let lt_valid = snap_valid
+            .last_turn
+            .expect("valid session must expose fallback last_turn");
+        assert_eq!(lt_valid.ttft_ms, Some(500));
+        assert_eq!(lt_valid.ttft_samples, 3);
+        assert_eq!(lt_valid.total_duration_ms, 3_000);
+        let tps = lt_valid.output_tps.expect("expected valid output_tps");
+        assert!(
+            (tps - 200.0).abs() < 0.01,
+            "expected 200.0 tok/s, got {tps}"
+        );
+
+        // 4. Positive ttft_samples with zero ttft_sum_ms yields None rather than Some(0).
+        let zero_sum_turn = fallback_turn_telemetry_from_ledger(
+            UsageLedgerEntry {
+                id: "u_zero_sum".into(),
+                agent_id: "ag_zero_sum".into(),
+                workspace_cwd: "/tmp/ws".into(),
+                provider: "claude_code".into(),
+                account_slot_id: None,
+                model: "claude-opus-4-6".into(),
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                estimated_cost_usd: 0.001,
+                cache_savings_usd: 0.0,
+                recorded_at_ms: now_ms,
+            },
+            TurnTimingMetrics {
+                ttft_sum_ms: 0,
+                ttft_samples: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(zero_sum_turn.ttft_ms, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

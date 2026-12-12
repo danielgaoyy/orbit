@@ -65,11 +65,26 @@ export function getSlotRemainingPercent(
   if (!snap || snap.error || snap.windows.length === 0) return null;
   let minRem: number | null = null;
   for (const w of snap.windows) {
-    if (w.unknown) continue;
+    if (w.unknown || !Number.isFinite(w.used_percent)) continue;
     const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
     minRem = minRem === null ? rem : Math.min(minRem, rem);
   }
   return minRem !== null ? Math.round(minRem) : null;
+}
+
+export function getSlotUsedPercent(
+  slot: Pick<ProviderAccountSlot, "provider" | "slot_id" | "is_system_default">,
+  quotas: readonly ProviderQuotaSnapshot[],
+): number | null {
+  const snap = findQuotaSnapshotForSlot(slot, quotas);
+  if (!snap || snap.error || snap.windows.length === 0) return null;
+  let maxUsed: number | null = null;
+  for (const w of snap.windows) {
+    if (w.unknown || !Number.isFinite(w.used_percent)) continue;
+    const used = Math.max(0, Math.min(100, w.used_percent));
+    maxUsed = maxUsed === null ? used : Math.max(maxUsed, used);
+  }
+  return maxUsed !== null ? Math.round(maxUsed) : null;
 }
 
 export function getSlotResetAt(
@@ -151,8 +166,8 @@ export function isSlotExhausted(
     const ts = Date.parse(slot.cooldown_until);
     if (!Number.isNaN(ts) && ts > nowMs) return true;
   }
-  const rem = getSlotRemainingPercent(slot, quotas);
-  return rem !== null && rem <= 0;
+  const used = getSlotUsedPercent(slot, quotas);
+  return used !== null && used >= 100;
 }
 
 export function authStateI18nKey(state: AccountSlotAuthState):

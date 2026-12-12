@@ -2862,6 +2862,58 @@ fn resolve_local_registered_root_file_if_allowed(
     None
 }
 
+/// Additional read-only authorization scopes permitted when resolving local workspace files.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalFileReadScope<'a> {
+    pub extra_allowed_roots: &'a [PathBuf],
+    /// Exact canonicalized system-temp regular files authorized read-only because an agent
+    /// session on this local host explicitly referenced them.
+    pub extra_allowed_temp_files: &'a [PathBuf],
+}
+
+fn resolve_local_allowed_temp_file_if_authorized(
+    trimmed: &str,
+    allow_agent_log_roots: bool,
+    extra_allowed_temp_files: &[PathBuf],
+) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if !allow_agent_log_roots || extra_allowed_temp_files.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let lmeta_cand = fs::symlink_metadata(candidate).ok()?;
+    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
+        return None;
+    }
+    let canonical = orbit_store::temp_refs::canonicalize_clean(candidate).ok()?;
+    if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
+        return None;
+    }
+    if is_sensitive_local_read_only_path(&canonical) {
+        return None;
+    }
+    let lmeta_canon = fs::symlink_metadata(&canonical).ok()?;
+    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
+        return None;
+    }
+    extra_allowed_temp_files
+        .iter()
+        .any(|allowed| allowed == &canonical)
+        .then_some(canonical)
+}
+
 fn resolve_allowed_local_file_path(
     cwd: Option<&str>,
     raw_path: &str,
@@ -2878,12 +2930,15 @@ fn resolve_allowed_local_file_path_with_extra_roots(
 ) -> Result<PathBuf, String> {
     let home = resolve_user_home();
     let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
-    resolve_allowed_local_file_path_with_roots_and_extra(
+    resolve_allowed_local_file_path_with_roots_and_scope(
         cwd,
         raw_path,
         allow_agent_log_roots,
         &worktree_roots,
-        extra_allowed_roots,
+        LocalFileReadScope {
+            extra_allowed_roots,
+            extra_allowed_temp_files: &[],
+        },
     )
 }
 
@@ -2894,21 +2949,41 @@ fn resolve_allowed_local_file_path_with_roots(
     allow_agent_log_roots: bool,
     worktree_roots: &ManagedLocalWorktreeRoots,
 ) -> Result<PathBuf, String> {
-    resolve_allowed_local_file_path_with_roots_and_extra(
+    resolve_allowed_local_file_path_with_roots_and_scope(
         cwd,
         raw_path,
         allow_agent_log_roots,
         worktree_roots,
-        &[],
+        LocalFileReadScope::default(),
     )
 }
 
+#[allow(dead_code)]
 fn resolve_allowed_local_file_path_with_roots_and_extra(
     cwd: Option<&str>,
     raw_path: &str,
     allow_agent_log_roots: bool,
     worktree_roots: &ManagedLocalWorktreeRoots,
     extra_allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    resolve_allowed_local_file_path_with_roots_and_scope(
+        cwd,
+        raw_path,
+        allow_agent_log_roots,
+        worktree_roots,
+        LocalFileReadScope {
+            extra_allowed_roots,
+            extra_allowed_temp_files: &[],
+        },
+    )
+}
+
+fn resolve_allowed_local_file_path_with_roots_and_scope(
+    cwd: Option<&str>,
+    raw_path: &str,
+    allow_agent_log_roots: bool,
+    worktree_roots: &ManagedLocalWorktreeRoots,
+    scope: LocalFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
     use std::path::Component;
 
@@ -2963,9 +3038,16 @@ fn resolve_allowed_local_file_path_with_roots_and_extra(
         if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
             trimmed,
             allow_agent_log_roots,
-            extra_allowed_roots,
+            scope.extra_allowed_roots,
         ) {
             return Ok(reg_path);
+        }
+        if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
+            trimmed,
+            allow_agent_log_roots,
+            scope.extra_allowed_temp_files,
+        ) {
+            return Ok(temp_path);
         }
         return Err(format!(
             "Access denied: `{trimmed}` is outside the allowed attachments directory"
@@ -2990,9 +3072,16 @@ fn resolve_allowed_local_file_path_with_roots_and_extra(
             if let Some(reg_path) = resolve_local_registered_root_file_if_allowed(
                 trimmed,
                 allow_agent_log_roots,
-                extra_allowed_roots,
+                scope.extra_allowed_roots,
             ) {
                 return Ok(reg_path);
+            }
+            if let Some(temp_path) = resolve_local_allowed_temp_file_if_authorized(
+                trimmed,
+                allow_agent_log_roots,
+                scope.extra_allowed_temp_files,
+            ) {
+                return Ok(temp_path);
             }
             return Err(format!("Workspace directory unavailable: {e}"));
         }
@@ -3043,9 +3132,15 @@ fn resolve_allowed_local_file_path_with_roots_and_extra(
         || resolve_local_registered_root_file_if_allowed(
             trimmed,
             allow_agent_log_roots,
-            extra_allowed_roots,
+            scope.extra_allowed_roots,
         )
-        .is_some_and(|reg| reg == canon);
+        .is_some_and(|reg| reg == canon)
+        || resolve_local_allowed_temp_file_if_authorized(
+            trimmed,
+            allow_agent_log_roots,
+            scope.extra_allowed_temp_files,
+        )
+        .is_some_and(|tmp| std::fs::canonicalize(&tmp).ok().as_ref() == Some(&canon));
     if !allowed {
         return Err(format!(
             "Access denied: `{trimmed}` is outside the workspace directory"
@@ -3202,6 +3297,33 @@ pub fn read_local_workspace_file_chunk_with_roots(
     allow_writable: bool,
     extra_allowed_roots: &[PathBuf],
 ) -> Result<LocalFileReadPayload, String> {
+    read_local_workspace_file_chunk_with_scope(
+        cwd,
+        raw_path,
+        offset_bytes,
+        max_bytes,
+        expected_etag,
+        allow_writable,
+        LocalFileReadScope {
+            extra_allowed_roots,
+            extra_allowed_temp_files: &[],
+        },
+    )
+}
+
+/// Local filesystem reader supporting bounded chunked text continuation (`offset_bytes`),
+/// full-file SHA-256 `expected_etag` verification, and an explicit [`LocalFileReadScope`]
+/// permitting read-only reads into agent-referenced temporary files alongside registered local
+/// project roots.
+pub fn read_local_workspace_file_chunk_with_scope(
+    cwd: &str,
+    raw_path: &str,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    expected_etag: Option<&str>,
+    allow_writable: bool,
+    scope: LocalFileReadScope<'_>,
+) -> Result<LocalFileReadPayload, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
     use std::io::{Read, Seek, SeekFrom};
 
@@ -3211,14 +3333,28 @@ pub fn read_local_workspace_file_chunk_with_roots(
     const LOCAL_IMAGE_MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
     const LOCAL_MEDIA_MAX_READ_BYTES: u64 = 25 * 1024 * 1024;
 
+    let home = resolve_user_home();
+    let worktree_roots = ManagedLocalWorktreeRoots::from_env(home.as_deref());
     let trimmed = raw_path.trim();
-    let canonical = resolve_allowed_local_file_path_with_extra_roots(
+    let canonical = resolve_allowed_local_file_path_with_roots_and_scope(
         Some(cwd),
         trimmed,
         true,
-        extra_allowed_roots,
+        &worktree_roots,
+        scope,
     )?;
     let (mut file, meta) = open_validated_local_regular_file(&canonical, trimmed)?;
+    #[cfg(unix)]
+    if scope
+        .extra_allowed_temp_files
+        .iter()
+        .any(|p| p == &canonical)
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
+        return Err(format!(
+            "Access denied: `{trimmed}` is not owned by the current user"
+        ));
+    }
 
     let size_bytes = meta.len();
     let mtime_unix_ms = local_metadata_mtime_unix_ms(&meta);
@@ -3684,6 +3820,317 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
         let _ = validated;
         Err("External URL launch is unsupported on this platform".into())
     }
+}
+
+const MAX_LOCAL_LISTED_BRANCHES: usize = 200;
+const MAX_LOCAL_BRANCH_NAME_BYTES: usize = 256;
+
+fn run_local_git(repo_root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    headless_cmd("git")
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            format!(
+                "Failed to run `git {}`: {e}",
+                args.first().copied().unwrap_or("command")
+            )
+        })
+}
+
+fn format_local_git_failure(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("git exited with status {}", out.status)
+}
+
+fn resolve_local_git_repo_root(cwd: &str) -> Result<PathBuf, String> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return Err("Repository path cannot be empty".to_string());
+    }
+    let candidate = orbit_store::temp_refs::canonicalize_clean(Path::new(trimmed))
+        .unwrap_or_else(|_| PathBuf::from(trimmed));
+    if !candidate.is_dir() {
+        return Err(format!("Directory `{trimmed}` does not exist"));
+    }
+    let out = run_local_git(&candidate, &["rev-parse", "--show-toplevel"])?;
+    if !out.status.success() {
+        return Err(format!(
+            "Not a Git repository: {}",
+            format_local_git_failure(&out)
+        ));
+    }
+    let toplevel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if toplevel.is_empty() {
+        return Err(format!("Unable to resolve Git root for `{trimmed}`"));
+    }
+    Ok(
+        orbit_store::temp_refs::canonicalize_clean(Path::new(&toplevel))
+            .unwrap_or_else(|_| PathBuf::from(toplevel)),
+    )
+}
+
+fn local_git_current_symbolic_branch(repo_root: &Path) -> Option<String> {
+    let out = run_local_git(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!branch.is_empty()).then_some(branch)
+}
+
+fn local_git_is_worktree(repo_root: &Path) -> bool {
+    let Ok(out) = run_local_git(repo_root, &["rev-parse", "--git-dir", "--git-common-dir"]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(raw_git_dir), Some(raw_common_dir)) = (lines.next(), lines.next()) else {
+        return false;
+    };
+    let resolve = |raw: &str| {
+        let p = Path::new(raw);
+        if p.is_relative() {
+            repo_root.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let git_dir_path = resolve(raw_git_dir);
+    let common_dir_path = resolve(raw_common_dir);
+    let canon_git =
+        orbit_store::temp_refs::canonicalize_clean(&git_dir_path).unwrap_or(git_dir_path);
+    let canon_common =
+        orbit_store::temp_refs::canonicalize_clean(&common_dir_path).unwrap_or(common_dir_path);
+    canon_git != canon_common
+}
+
+fn validate_local_branch_name(repo_root: &Path, raw: &str, field: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} cannot be empty"));
+    }
+    if trimmed.len() > MAX_LOCAL_BRANCH_NAME_BYTES {
+        return Err(format!("{field} exceeds maximum length"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "{field} contains invalid whitespace or control characters"
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('+')
+        || trimmed.starts_with(':')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+    {
+        return Err(format!("{field} `{trimmed}` is not a valid branch name"));
+    }
+    let check = run_local_git(repo_root, &["check-ref-format", "--branch", trimmed])?;
+    if !check.status.success() {
+        return Err(format!(
+            "{field} `{trimmed}` failed git branch name validation"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_local_start_point(repo_root: &Path, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_LOCAL_BRANCH_NAME_BYTES
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("start_point `{trimmed}` is not a valid revision"));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    let out = run_local_git(
+        repo_root,
+        &["rev-parse", "--verify", "-q", "--end-of-options", &spec],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "start_point `{trimmed}` does not resolve to a valid commit"
+        ));
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() {
+        return Err(format!(
+            "start_point `{trimmed}` resolved to an empty object id"
+        ));
+    }
+    Ok(oid)
+}
+
+/// List local Git branches for a registered local workspace directory.
+/// Used as a local fallback when the local daemon predates `GitListBranches`.
+pub fn local_git_list_branches(cwd: &str) -> Result<orbit_protocol::GitBranchListResult, String> {
+    let repo_root = resolve_local_git_repo_root(cwd)?;
+    let is_worktree = local_git_is_worktree(&repo_root);
+    let current_branch = local_git_current_symbolic_branch(&repo_root);
+    let detached_head = current_branch.is_none();
+
+    let out = run_local_git(
+        &repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(objectname:short)%00%(committerdate:iso-strict)%00%(worktreepath)",
+            "refs/heads",
+        ],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git for-each-ref failed: {}",
+            format_local_git_failure(&out)
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut branches = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\0');
+        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let head_marker = parts.next().map(str::trim).unwrap_or("");
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let commit_sha = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let committer_date = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let wt_raw = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+        let is_current = head_marker == "*" || current_branch.as_deref() == Some(name);
+        let checked_out_worktree_path = if !is_current && let Some(wt) = wt_raw {
+            let wt_canon = orbit_store::temp_refs::canonicalize_clean(Path::new(wt))
+                .unwrap_or_else(|_| PathBuf::from(wt));
+            if head_marker == "+" || wt_canon != repo_root {
+                Some(wt.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        branches.push(orbit_protocol::GitBranchInfo {
+            name: name.to_string(),
+            is_current,
+            is_remote: false,
+            upstream,
+            commit_sha,
+            committer_date,
+            checked_out_worktree_path,
+        });
+    }
+
+    branches.sort_by_key(|b| !b.is_current);
+    branches.truncate(MAX_LOCAL_LISTED_BRANCHES);
+
+    Ok(orbit_protocol::GitBranchListResult {
+        current_branch,
+        detached_head,
+        is_worktree,
+        branches,
+    })
+}
+
+/// Safely switch to an existing local branch or create + switch (`git switch [-c]`),
+/// never forcing over uncommitted conflicting edits.
+pub fn local_git_checkout_branch(
+    cwd: &str,
+    branch: &str,
+    create: bool,
+    start_point: Option<&str>,
+) -> Result<orbit_protocol::GitCheckoutBranchResult, String> {
+    let repo_root = resolve_local_git_repo_root(cwd)?;
+    let valid_branch = validate_local_branch_name(&repo_root, branch, "branch")?;
+    let previous_branch = local_git_current_symbolic_branch(&repo_root);
+    let full_ref = format!("refs/heads/{valid_branch}");
+    let exists_out = run_local_git(&repo_root, &["show-ref", "--verify", "--quiet", &full_ref])?;
+    let exists_locally = exists_out.status.success();
+
+    if !create {
+        if !exists_locally {
+            return Err(format!("local branch `{valid_branch}` does not exist"));
+        }
+        if previous_branch.as_deref() == Some(valid_branch.as_str()) {
+            return Ok(orbit_protocol::GitCheckoutBranchResult {
+                branch: valid_branch,
+                created: false,
+                previous_branch,
+            });
+        }
+        let out = run_local_git(&repo_root, &["switch", &valid_branch])?;
+        if !out.status.success() {
+            return Err(format!(
+                "git switch failed: {}",
+                format_local_git_failure(&out)
+            ));
+        }
+    } else {
+        if exists_locally {
+            return Err(format!("branch `{valid_branch}` already exists"));
+        }
+        let pinned_start = if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(validate_local_start_point(&repo_root, sp)?)
+        } else {
+            None
+        };
+        let out = if let Some(ref start_oid) = pinned_start {
+            run_local_git(&repo_root, &["switch", "-c", &valid_branch, start_oid])?
+        } else {
+            run_local_git(&repo_root, &["switch", "-c", &valid_branch])?
+        };
+        if !out.status.success() {
+            return Err(format!(
+                "git switch -c failed: {}",
+                format_local_git_failure(&out)
+            ));
+        }
+    }
+
+    Ok(orbit_protocol::GitCheckoutBranchResult {
+        branch: valid_branch,
+        created: create,
+        previous_branch,
+    })
 }
 
 #[cfg(test)]
@@ -4263,5 +4710,199 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_temp_file_scope_authorizes_readonly_and_external_open_stays_denied() {
+        let root = std::env::temp_dir().join(format!("orbit_local_tmp_{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let logs = root.join("logs");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&logs).expect("mkdir logs");
+
+        let allowed_log = logs.join("final_make_check.log");
+        let sibling_log = logs.join("unreferenced.log");
+        let sensitive_env = logs.join(".env");
+        let allowed_pdf = logs.join("temp_preview.pdf");
+
+        fs::write(&allowed_log, "check ok\n").expect("write allowed");
+        fs::write(&sibling_log, "nope\n").expect("write sibling");
+        fs::write(&sensitive_env, "SECRET=1\n").expect("write env");
+        fs::write(&allowed_pdf, b"%PDF-1.4\n").expect("write pdf");
+
+        let canon_allowed =
+            orbit_store::temp_refs::canonicalize_clean(&allowed_log).expect("canon allowed");
+        let canon_env =
+            orbit_store::temp_refs::canonicalize_clean(&sensitive_env).expect("canon env");
+        let allow_list = vec![canon_allowed, canon_env];
+        let scope = LocalFileReadScope {
+            extra_allowed_roots: &[],
+            extra_allowed_temp_files: &allow_list,
+        };
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let ok = read_local_workspace_file_chunk_with_scope(
+            &ws_str,
+            &allowed_log.to_string_lossy(),
+            None,
+            None,
+            None,
+            true,
+            scope,
+        )
+        .expect("authorized local temp file read must succeed");
+        assert_eq!(ok.content, "check ok\n");
+        assert!(!ok.writable, "local temp file read must remain read-only");
+
+        for denied in [&sibling_log, &sensitive_env] {
+            assert!(
+                read_local_workspace_file_chunk_with_scope(
+                    &ws_str,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    true,
+                    scope,
+                )
+                .is_err(),
+                "local path {} must be denied",
+                denied.display()
+            );
+        }
+
+        // validate_external_local_file keeps allow_agent_log_roots=false
+        assert!(
+            validate_external_local_file(Some(&ws_str), &allowed_pdf.to_string_lossy()).is_err(),
+            "external file open must continue denying temp paths"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_log = logs.join("sym_check.log");
+            std::os::unix::fs::symlink(&allowed_log, &link_log).expect("create symlink");
+            assert!(
+                read_local_workspace_file_chunk_with_scope(
+                    &ws_str,
+                    &link_log.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    true,
+                    scope,
+                )
+                .is_err(),
+                "symlink to temp file must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_git_list_and_checkout_branch_validates_worktree_and_dirty_safety() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_local_git_branches_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let repo = root.join("repo");
+        let wt = root.join("wt-feature");
+        fs::create_dir_all(&repo).expect("create repo dir");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = headless_cmd("git")
+                .current_dir(cwd)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "Orbit Test"]);
+        run_git(&repo, &["config", "user.email", "test@orbit.local"]);
+        fs::write(repo.join("README.md"), "base\n").expect("write base");
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        run_git(&repo, &["checkout", "-b", "feature/in-worktree"]);
+        fs::write(repo.join("README.md"), "feature branch\n").expect("write feature");
+        run_git(&repo, &["commit", "-am", "feature commit"]);
+        run_git(&repo, &["checkout", "main"]);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                &wt.to_string_lossy(),
+                "feature/in-worktree",
+            ],
+        );
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let listed = local_git_list_branches(&repo_str).expect("list branches");
+        assert_eq!(listed.current_branch.as_deref(), Some("main"));
+        assert!(!listed.detached_head);
+        assert!(!listed.is_worktree);
+        assert!(
+            listed
+                .branches
+                .iter()
+                .any(|b| b.name == "main" && b.is_current)
+        );
+        let wt_branch = listed
+            .branches
+            .iter()
+            .find(|b| b.name == "feature/in-worktree")
+            .expect("feature branch listed");
+        assert!(wt_branch.checked_out_worktree_path.is_some());
+
+        let wt_str = wt.to_string_lossy().to_string();
+        let wt_listed = local_git_list_branches(&wt_str).expect("list worktree branches");
+        assert!(wt_listed.is_worktree);
+        assert_eq!(
+            wt_listed.current_branch.as_deref(),
+            Some("feature/in-worktree")
+        );
+
+        assert!(local_git_checkout_branch(&repo_str, "-bad", true, None).is_err());
+        assert!(local_git_checkout_branch(&repo_str, "a..b", true, None).is_err());
+
+        let created = local_git_checkout_branch(&repo_str, "feat/local-created", true, None)
+            .expect("create and checkout branch");
+        assert!(created.created);
+        assert_eq!(created.branch, "feat/local-created");
+        assert_eq!(created.previous_branch.as_deref(), Some("main"));
+
+        // Diverge feat/local-created and create dirty conflict on README.md before switching back.
+        fs::write(repo.join("README.md"), "committed on feat\n").expect("write feat commit");
+        run_git(&repo, &["commit", "-am", "feat edit"]);
+        fs::write(repo.join("README.md"), "uncommitted dirty edit\n").expect("write dirty");
+        assert!(
+            local_git_checkout_branch(&repo_str, "main", false, None).is_err(),
+            "switch must refuse to overwrite uncommitted conflicting edit"
+        );
+
+        run_git(&repo, &["checkout", "--", "README.md"]);
+        let switched = local_git_checkout_branch(&repo_str, "main", false, None)
+            .expect("clean switch back to main");
+        assert!(!switched.created);
+        assert_eq!(switched.branch, "main");
+        assert_eq!(
+            switched.previous_branch.as_deref(),
+            Some("feat/local-created")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

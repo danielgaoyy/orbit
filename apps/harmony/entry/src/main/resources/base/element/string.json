@@ -4605,6 +4605,10 @@
       "value": "Quota Burn Forecasts"
     },
     {
+      "name": "settings_usage_left_pct",
+      "value": "%d%% left"
+    },
+    {
       "name": "settings_usage_live_quotas",
       "value": "Live Provider Quotas"
     },

@@ -429,6 +429,7 @@ fn try_resolve_simple_rpc(
         UsageInsightsResponse { request_id, snapshot } => *snapshot,
         TaskRouteResolved { request_id, decision } => *decision,
         ContextOccupancyResponse { request_id, breakdown } => breakdown,
+        SessionTelemetryResponse { request_id, telemetry } => *telemetry,
         ControlOperationStatus { request_id, status } => status,
         HookTestResultResponse { request_id, record } => *record,
         EventTriggerTestResponse { request_id, delivery } => *delivery,
@@ -927,6 +928,9 @@ impl OrbitAppCore {
                             .retain(|(pid, _)| state.provider_subagents.contains_key(pid));
                         state.enforce_provider_subagent_timeline_bounds(None);
                     }
+                    state
+                        .session_telemetry
+                        .retain(|aid, _| state.agents.contains_key(aid));
                     notify_fleet = true;
                     notify_host = true;
                 }
@@ -1289,6 +1293,7 @@ impl OrbitAppCore {
                     state.stage_dirty.remove(&agent_id);
                     state.caught_up_agents.remove(&agent_id);
                     state.rewound_agents.remove(&agent_id);
+                    state.session_telemetry.remove(&agent_id);
                     if let Some((parent_host, pid)) = parent_ref {
                         push_ancestor_seed(parent_host.as_deref(), &pid);
                     }
@@ -1885,7 +1890,14 @@ impl OrbitAppCore {
                     let min_incoming_seq = ordered.first().map(|e| e.seq);
                     let max_seq = ordered.last().map(|e| e.seq);
 
-                    let (is_backfill, min_dirty, min_aux_dirty, persist_tail_jump, persist_events) = {
+                    let (
+                        is_backfill,
+                        min_dirty,
+                        min_aux_dirty,
+                        persist_tail_jump,
+                        persist_events,
+                        pruned_catchup_err,
+                    ) = {
                         let list = state.timelines.entry(agent_id.clone()).or_default();
                         let existing_max_seq = list.max_seq;
                         let is_tail_jump = has_older_history
@@ -1902,8 +1914,17 @@ impl OrbitAppCore {
                             *list = rebuilt.into();
                             state.timeline_has_older.insert(agent_id.clone(), true);
                             catchup_has_older_persist = Some(true);
-                            (true, None, true, true, persist_evs)
+                            (true, None, true, true, persist_evs, false)
                         } else {
+                            let has_new_committed_prompt = ordered.iter().any(|ev| {
+                                ev.seq > existing_max_seq
+                                    && matches!(ev.payload, TimelinePayload::UserPrompt { .. })
+                            });
+                            let pruned_err_idx = if has_new_committed_prompt {
+                                prune_stale_send_prompt_failed_notices(list)
+                            } else {
+                                None
+                            };
                             let persist_evs: Vec<TimelineEvent> =
                                 ordered.iter().filter(|e| e.seq > 0).cloned().collect();
                             let is_backfill = min_incoming_seq.is_some_and(|min_s| {
@@ -1921,8 +1942,8 @@ impl OrbitAppCore {
                                 *list = rebuilt.into();
                                 (None, true)
                             } else {
-                                let mut min_d: Option<usize> = None;
-                                let mut any_aux = false;
+                                let mut min_d: Option<usize> = pruned_err_idx;
+                                let mut any_aux = pruned_err_idx.is_some();
                                 for ev in ordered {
                                     let idx = list.coalesce(ev);
                                     any_aux |= payload_affects_auxiliary_state(&list[idx].payload);
@@ -1931,11 +1952,18 @@ impl OrbitAppCore {
                                 }
                                 (min_d, any_aux)
                             };
-                            (is_backfill, min_dirty, min_aux_dirty, false, persist_evs)
+                            (
+                                is_backfill,
+                                min_dirty,
+                                min_aux_dirty,
+                                false,
+                                persist_evs,
+                                pruned_err_idx.is_some(),
+                            )
                         }
                     };
 
-                    if is_backfill {
+                    if is_backfill || pruned_catchup_err {
                         state.rewound_agents.insert(agent_id.clone());
                         state.mark_stage_dirty(&agent_id, 0, true);
                     } else if let Some(d) = min_dirty {
@@ -2035,51 +2063,33 @@ impl OrbitAppCore {
                     {
                         ag.latest_seq = live_seq;
                     }
-                    let committed_prompt_mid = if live_seq > 0 {
-                        match &event.payload {
-                            TimelinePayload::UserPrompt { message_id, .. } => {
-                                Some(message_id.clone())
-                            }
-                            _ => None,
-                        }
+                    let is_committed_prompt = live_seq > 0
+                        && matches!(&event.payload, TimelinePayload::UserPrompt { .. });
+                    let list = state.timelines.entry(agent_id.clone()).or_default();
+                    // Whenever an authoritative UserPrompt commits (seq > 0), prune all stale
+                    // client-local `seq == 0` `[send_prompt_failed]` error notices so prior failed
+                    // attempts or daemon-spawn errors (which omit `mid`) never linger after recovery.
+                    let pruned_error_idx = if is_committed_prompt {
+                        prune_stale_send_prompt_failed_notices(list)
                     } else {
                         None
                     };
-                    let list = state.timelines.entry(agent_id.clone()).or_default();
-                    // If a previously timed-out prompt later commits cleanly (seq > 0), prune
-                    // the stale client-local `seq == 0` `[send_prompt_failed]` error notice so
-                    // the stage never displays a phantom red error above a healthy running turn.
-                    let mut pruned_error_idx: Option<usize> = None;
-                    if let Some(ref mid) = committed_prompt_mid
-                        && !mid.is_empty()
-                    {
-                        let mut i = 0usize;
-                        while i < list.len() {
-                            let is_stale_send_err = list[i].seq == 0
-                                && matches!(
-                                    &list[i].payload,
-                                    TimelinePayload::Notice { level, message }
-                                        if level == "error"
-                                            && message.starts_with("[send_prompt_failed]")
-                                            && message.contains(mid.as_str())
-                                );
-                            if is_stale_send_err {
-                                list.remove(i);
-                                pruned_error_idx =
-                                    Some(pruned_error_idx.map_or(i, |prev| prev.min(i)));
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
                     let live_event_to_persist = (live_seq > 0).then(|| event.clone());
                     let idx = list.coalesce(*event);
                     let mut dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
+                    let mut force_full_dirty = false;
                     if let Some(p_idx) = pruned_error_idx {
                         dirty_idx = dirty_idx.min(p_idx);
+                        force_full_dirty = true;
+                        state.rewound_agents.insert(agent_id.clone());
                     }
                     let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
-                    state.mark_stage_dirty_with_aux(&agent_id, dirty_idx, false, aux_dirty);
+                    state.mark_stage_dirty_with_aux(
+                        &agent_id,
+                        dirty_idx,
+                        force_full_dirty,
+                        aux_dirty,
+                    );
                     if is_status_changed {
                         state.mark_stage_meta_dirty(&agent_id);
                     }
@@ -3534,6 +3544,74 @@ impl OrbitAppCore {
                         }
                     }
                 }
+                WireMessage::GitBranchCheckedOut {
+                    request_id,
+                    cwd,
+                    result,
+                    status,
+                } => {
+                    let branch_name = result.branch.clone();
+                    let branch_opt = (!branch_name.is_empty()).then_some(branch_name);
+                    let git_cwd_key = state.canonical_git_cwd(&cwd);
+                    let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
+
+                    let effective_branch = if let Some(status_snap) = status {
+                        let resolved_branch = status_snap.branch.clone().or(branch_opt);
+                        state.next_git_status_req_seq =
+                            state.next_git_status_req_seq.saturating_add(1);
+                        let status_seq = state.next_git_status_req_seq;
+                        state
+                            .git_status_seq_by_cwd
+                            .insert(git_cwd_key.clone(), status_seq);
+                        state.bump_git_status_revision(&git_cwd_key);
+                        state
+                            .git_diffs
+                            .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
+                        state.git_repos_by_cwd.insert(
+                            norm_cwd.clone(),
+                            GitReposInspectionView {
+                                path: norm_cwd.clone(),
+                                is_git_repo: status_snap.is_git_repo,
+                                git_branch: status_snap.branch.clone(),
+                                nested_git_repos: status_snap.nested_git_repos.clone(),
+                            },
+                        );
+                        state.git_statuses.insert(git_cwd_key.clone(), *status_snap);
+                        resolved_branch
+                    } else {
+                        state.bump_git_status_revision(&git_cwd_key);
+                        state
+                            .git_diffs
+                            .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
+                        if let Some(entry) = state.git_repos_by_cwd.get_mut(&norm_cwd) {
+                            entry.git_branch = branch_opt.clone();
+                        }
+                        if let Some(existing_status) = state.git_statuses.get_mut(&git_cwd_key)
+                            && branch_opt.is_some()
+                        {
+                            existing_status.branch = branch_opt.clone();
+                        }
+                        branch_opt
+                    };
+
+                    for ws in &mut state.workspaces {
+                        if crate::sidebar::normalize_project_path(&ws.cwd) == norm_cwd
+                            && ws.archived_at.is_none()
+                        {
+                            ws.git_branch = effective_branch.clone();
+                        }
+                    }
+                    for dp in &mut state.discovered_projects {
+                        if crate::sidebar::normalize_project_path(&dp.path) == norm_cwd {
+                            dp.git_branch = effective_branch.clone();
+                        }
+                    }
+
+                    push_notify_git_cwd(cwd);
+                    notify_host = true;
+                    notify_fleet = true;
+                    state.pending_rpcs.resolve_with(request_id, || *result);
+                }
                 WireMessage::WorkspaceFilesResponse { cwd, files, .. } => {
                     state.workspace_files.insert(cwd.clone(), files);
                     push_notify_git_cwd(cwd);
@@ -4109,12 +4187,20 @@ impl OrbitAppCore {
                     state.quotas = snapshots;
                     notify_host = true;
                 }
+                WireMessage::SessionTelemetryUpdated { telemetry } => {
+                    let agent_id = telemetry.agent_id.clone();
+                    state.session_telemetry.insert(agent_id.clone(), *telemetry);
+                    push_notify_timeline(agent_id);
+                }
                 WireMessage::ProviderModelsSnapshot { catalogs, .. } => {
                     state.provider_catalogs = catalogs;
                     notify_host = true;
                 }
                 WireMessage::Ack { request_id } => {
                     state.agent_req_by_req_id.remove(&request_id);
+                    state
+                        .pending_optimistic_prompt_by_req_id
+                        .remove(&request_id);
                     state
                         .pending_config_guards
                         .retain(|_, g| g.req_id != request_id);
@@ -4330,6 +4416,28 @@ impl OrbitAppCore {
                                 push_notify_timeline(opt_id);
                             } else if let Some(agent_id) = state.agent_req_by_req_id.remove(&req_id)
                             {
+                                let failed_opt_msg_id = state
+                                    .pending_optimistic_prompt_by_req_id
+                                    .remove(&req_id)
+                                    .and_then(|(opt_agent_id, opt_msg_id)| {
+                                        (opt_agent_id == agent_id).then_some(opt_msg_id)
+                                    });
+                                if let Some(ref opt_msg_id) = failed_opt_msg_id
+                                    && let Some(list) = state.timelines.get_mut(&agent_id)
+                                {
+                                    let before_len = list.len();
+                                    list.retain_local(|ev| {
+                                        !matches!(
+                                            &ev.payload,
+                                            TimelinePayload::UserPrompt { message_id, .. }
+                                                if message_id == opt_msg_id
+                                        )
+                                    });
+                                    if list.len() != before_len {
+                                        state.mark_stage_dirty(&agent_id, 0, true);
+                                        state.rewound_agents.insert(agent_id.clone());
+                                    }
+                                }
                                 if let Some(guard) = state.pending_config_guards.get(&agent_id)
                                     && guard.req_id == req_id
                                     && let Some(removed) =
@@ -4919,4 +5027,24 @@ impl OrbitAppCore {
         );
         Some((slot, data))
     }
+}
+
+fn prune_stale_send_prompt_failed_notices(list: &mut CachedTimeline) -> Option<usize> {
+    let mut first_removed_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < list.len() {
+        let is_stale_send_err = list[i].seq == 0
+            && matches!(
+                &list[i].payload,
+                TimelinePayload::Notice { level, message }
+                    if level == "error" && message.starts_with("[send_prompt_failed]")
+            );
+        if is_stale_send_err {
+            list.remove(i);
+            first_removed_idx = Some(first_removed_idx.map_or(i, |prev| prev.min(i)));
+        } else {
+            i += 1;
+        }
+    }
+    first_removed_idx
 }

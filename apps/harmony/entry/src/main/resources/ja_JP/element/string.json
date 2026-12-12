@@ -4605,6 +4605,10 @@
       "value": "クォータ消費予測"
     },
     {
+      "name": "settings_usage_left_pct",
+      "value": "残り %d%%"
+    },
+    {
       "name": "settings_usage_live_quotas",
       "value": "プロバイダー別クォータ"
     },

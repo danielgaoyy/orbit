@@ -1,5 +1,8 @@
+import { DEFAULT_COMPOSER_FOOTER_METRICS } from "../lib/composer-footer-prefs.ts";
+
 // The initial store and Settings' Reset actions use the same factory values.
 export const preferenceDefaults = {
+  composerFooterMetrics: DEFAULT_COMPOSER_FOOTER_METRICS,
   theme: "system",
   draftMode: "accept_edits",
   draftProvider: "codex",

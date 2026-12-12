@@ -221,6 +221,97 @@ pub struct SessionUsage {
     pub cache_savings_usd: f64,
 }
 
+/// Live or settled runtime performance & token telemetry for a single turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default)]
+    pub active_generation_ms: u64,
+    #[serde(default)]
+    pub total_duration_ms: u64,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub model_duration_ms: u64,
+    #[serde(default)]
+    pub tool_duration_ms: u64,
+    #[serde(default)]
+    pub ttft_sum_ms: u64,
+    #[serde(default)]
+    pub ttft_samples: u32,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub cost_is_official: bool,
+    #[serde(default)]
+    pub is_streaming: bool,
+    #[serde(default)]
+    pub is_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Aggregated session-level timing, throughput, token, cache, and cost telemetry
+/// (persisted SQLite history merged cleanly with any active live turn overlay).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTelemetryStats {
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub steps: u64,
+    #[serde(default)]
+    pub model_duration_ms: u64,
+    #[serde(default)]
+    pub tool_duration_ms: u64,
+    #[serde(default)]
+    pub active_generation_ms: u64,
+    #[serde(default)]
+    pub ttft_sum_ms: u64,
+    #[serde(default)]
+    pub ttft_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f64>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub cache_savings_usd: f64,
+    #[serde(default)]
+    pub cost_is_official: bool,
+}
+
+/// Authoritative per-session runtime telemetry snapshot (latest/streaming turn + session totals).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTelemetrySnapshot {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<TurnTelemetry>,
+    #[serde(default)]
+    pub session_usage: SessionUsage,
+    #[serde(default)]
+    pub session_stats: SessionTelemetryStats,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +372,110 @@ mod tests {
                 serde_json::from_value(json).expect("legacy breakdown json must deserialize");
             assert_eq!(parsed.level, expected, "pct={pct}");
         }
+    }
+
+    #[test]
+    fn session_telemetry_snapshot_roundtrip_and_defaults() {
+        let minimal = serde_json::json!({
+            "agent_id": "ag_tel_min"
+        });
+        let parsed_min: SessionTelemetrySnapshot =
+            serde_json::from_value(minimal).expect("minimal snapshot deserializes with defaults");
+        assert_eq!(parsed_min.agent_id, "ag_tel_min");
+        assert!(parsed_min.last_turn.is_none());
+        assert_eq!(parsed_min.session_usage.turns, 0);
+        assert_eq!(parsed_min.session_stats, SessionTelemetryStats::default());
+
+        let legacy_turn = serde_json::json!({
+            "agent_id": "ag_tel_legacy",
+            "last_turn": {
+                "output_tps": 55.0,
+                "ttft_ms": 500,
+                "active_generation_ms": 2000,
+                "total_duration_ms": 4000,
+                "input_tokens": 1000,
+                "output_tokens": 110,
+                "cache_read_tokens": 500,
+                "cache_write_tokens": 0,
+                "estimated_cost_usd": 0.01,
+                "is_streaming": false,
+                "is_estimated": false,
+                "updated_at_ms": 1760000000000_i64
+            },
+            "session_usage": {
+                "agent_id": "ag_tel_legacy",
+                "turns": 1,
+                "input_tokens": 1000,
+                "output_tokens": 110,
+                "cache_read_tokens": 500,
+                "cache_write_tokens": 0,
+                "estimated_cost_usd": 0.01,
+                "cache_savings_usd": 0.004
+            }
+        });
+        let parsed_legacy: SessionTelemetrySnapshot = serde_json::from_value(legacy_turn)
+            .expect("legacy snapshot deserializes with defaults");
+        let lt = parsed_legacy.last_turn.expect("legacy last_turn");
+        assert_eq!(lt.steps, 0);
+        assert_eq!(lt.model_duration_ms, 0);
+        assert_eq!(lt.tool_duration_ms, 0);
+        assert!(!lt.cost_is_official);
+        assert_eq!(parsed_legacy.session_stats.turns, 0);
+
+        let full = SessionTelemetrySnapshot {
+            agent_id: "ag_tel_1".into(),
+            last_turn: Some(TurnTelemetry {
+                output_tps: Some(68.4),
+                ttft_ms: Some(820),
+                active_generation_ms: 4_200,
+                total_duration_ms: 19_500,
+                steps: 6,
+                model_duration_ms: 7_500,
+                tool_duration_ms: 11_200,
+                ttft_sum_ms: 3_600,
+                ttft_samples: 6,
+                input_tokens: 14_000,
+                output_tokens: 288,
+                cache_read_tokens: 11_000,
+                cache_write_tokens: 500,
+                estimated_cost_usd: 0.042,
+                cost_is_official: true,
+                is_streaming: false,
+                is_estimated: false,
+                model: Some("claude-opus-4-6".into()),
+                updated_at_ms: 1_760_000_000_000,
+            }),
+            session_usage: SessionUsage {
+                agent_id: "ag_tel_1".into(),
+                turns: 3,
+                input_tokens: 42_000,
+                output_tokens: 1_200,
+                cache_read_tokens: 30_000,
+                cache_write_tokens: 1_500,
+                estimated_cost_usd: 0.145,
+                cache_savings_usd: 0.09,
+            },
+            session_stats: SessionTelemetryStats {
+                turns: 3,
+                steps: 18,
+                model_duration_ms: 21_000,
+                tool_duration_ms: 34_000,
+                active_generation_ms: 15_000,
+                ttft_sum_ms: 10_800,
+                ttft_samples: 18,
+                output_tps: Some(80.0),
+                input_tokens: 42_000,
+                output_tokens: 1_200,
+                cache_read_tokens: 30_000,
+                cache_write_tokens: 1_500,
+                cost_usd: 0.145,
+                cache_savings_usd: 0.09,
+                cost_is_official: true,
+            },
+        };
+        let json = serde_json::to_value(&full).expect("serialize full snapshot");
+        let decoded: SessionTelemetrySnapshot =
+            serde_json::from_value(json).expect("deserialize full snapshot");
+        assert_eq!(decoded, full);
     }
 }

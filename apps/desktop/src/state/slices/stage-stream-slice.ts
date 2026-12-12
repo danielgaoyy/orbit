@@ -1,5 +1,10 @@
 import { type ComposerInlineDirective, resolveComposerSubmission } from "@/lib/slash-commands";
 import {
+  createSideQuestionThreadKey,
+  formatSideQuestionTabTitle,
+  sideQuestionStateScopeKey,
+} from "../side-panel-scope";
+import {
   PROVIDERS,
   modeLabel,
 } from "@/components/composer/composer-constants";
@@ -1769,8 +1774,29 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         };
         if (submission.kind === "btw") {
           clearDirectiveDraft();
-          ctx.actions.openSideQuestionTab({ source: "auto" });
-          if (submission.text) void ctx.actions.submitSideQuestion(submission.text);
+          const opened = ctx.actions.openSideQuestionTab({
+            newThread: true,
+            title: formatSideQuestionTabTitle(submission.text),
+            skipWarm: Boolean(submission.text),
+            source: "user",
+          });
+          if (submission.text) {
+            const agentId = state.isDraftNewSession ? null : state.selectedAgentId;
+            const currentAgent =
+              agentId ? state.hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId) : null;
+            void ctx.actions.submitSideQuestion(submission.text, {
+              hostId,
+              scopeKey: opened.scopeKey,
+              threadKey: opened.threadKey,
+              isDraftNewSession: state.isDraftNewSession || !agentId,
+              agentId,
+              workspaceCwd: currentAgent?.cwd || state.selectedWorkspaceCwd || "~",
+              draftProvider: state.draftProvider,
+              draftAcpAgentId: state.draftAcpAgentId,
+              draftModels: state.draftModels,
+              forceFreshFork: true,
+            });
+          }
           return;
         }
 
@@ -2312,17 +2338,33 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
 
       if (composed.is_btw) {
         clearScopeDraft(submitTarget.scopeKey);
-        if (isStillOnSubmitOrigin()) ctx.actions.openSideQuestionTab({ source: "auto" });
-        if (composed.btw_question) {
-          void ctx.actions.submitSideQuestion(composed.btw_question, {
+        const questionText = composed.btw_question?.trim() ?? "";
+        const opened = isStillOnSubmitOrigin()
+          ? ctx.actions.openSideQuestionTab({
+              newThread: true,
+              title: formatSideQuestionTabTitle(questionText),
+              skipWarm: Boolean(questionText),
+              source: "user",
+            })
+          : (() => {
+              const threadKey = createSideQuestionThreadKey();
+              return {
+                threadKey,
+                scopeKey: sideQuestionStateScopeKey(submitTarget.scopeKey, threadKey),
+              };
+            })();
+        if (questionText) {
+          void ctx.actions.submitSideQuestion(questionText, {
             hostId: submitTarget.hostId,
-            scopeKey: submitTarget.scopeKey,
+            scopeKey: opened.scopeKey,
+            threadKey: opened.threadKey,
             isDraftNewSession: submitTarget.isDraftNewSession,
             agentId: submitTarget.agentId,
             workspaceCwd: submitTarget.workspaceCwd,
             draftProvider: submitTarget.draftProvider,
             draftAcpAgentId: submitTarget.draftAcpAgentId,
             draftModels: submitTarget.draftModels,
+            forceFreshFork: true,
           });
         }
         return;

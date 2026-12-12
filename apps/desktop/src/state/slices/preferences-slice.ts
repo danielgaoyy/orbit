@@ -1,6 +1,12 @@
 import { mergeSyncedDismissedGoalIds } from "@/components/composer/composer-goal-shelf-model";
 import { mergeSyncedPaLastVisitMs } from "@/components/personal-agent/personal-agent-briefing-model";
 import {
+  type ComposerFooterMetricsPref,
+  DEFAULT_COMPOSER_FOOTER_METRICS,
+  composerFooterMetricsEqual,
+  normalizeComposerFooterMetrics,
+} from "@/lib/composer-footer-prefs";
+import {
   type OrbitLocale,
   resolveLocale,
   setLocale as setI18nLocale,
@@ -171,6 +177,9 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         fresh.codeFontCustom !== undefined
           ? sanitizeFontName(fresh.codeFontCustom)
           : cur.codeFontCustom;
+      const nextFooterMetrics = normalizeComposerFooterMetrics(
+        fresh.composerFooterMetrics ?? cur.composerFooterMetrics,
+      );
 
       applyTypography(
         resolveTypography({
@@ -196,7 +205,8 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         nextCodeFontId === cur.codeFontId &&
         nextUiFontCustom === cur.uiFontCustom &&
         nextContentFontCustom === cur.contentFontCustom &&
-        nextCodeFontCustom === cur.codeFontCustom
+        nextCodeFontCustom === cur.codeFontCustom &&
+        composerFooterMetricsEqual(nextFooterMetrics, cur.composerFooterMetrics)
       ) {
         return;
       }
@@ -213,6 +223,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         uiFontCustom: nextUiFontCustom,
         contentFontCustom: nextContentFontCustom,
         codeFontCustom: nextCodeFontCustom,
+        composerFooterMetrics: nextFooterMetrics,
       }));
     },
 
@@ -531,6 +542,28 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         step_display_mode: mode,
         coalesce_exploration: coalesces,
       });
+    },
+
+
+    setComposerFooterMetrics(patch: Partial<ComposerFooterMetricsPref>): void {
+      setState((s) => {
+        const next = normalizeComposerFooterMetrics({
+          ...s.composerFooterMetrics,
+          ...patch,
+        });
+        if (composerFooterMetricsEqual(s.composerFooterMetrics, next)) return s;
+        return { ...s, composerFooterMetrics: next };
+      }, true);
+    },
+
+
+    resetComposerFooterMetrics(): void {
+      setState((s) => {
+        if (composerFooterMetricsEqual(s.composerFooterMetrics, DEFAULT_COMPOSER_FOOTER_METRICS)) {
+          return s;
+        }
+        return { ...s, composerFooterMetrics: { ...DEFAULT_COMPOSER_FOOTER_METRICS } };
+      }, true);
     },
 
     setWorktreePrefs(patch: {

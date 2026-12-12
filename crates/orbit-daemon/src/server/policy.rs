@@ -257,6 +257,11 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
             request_id,
             agent_id,
             ..
+        }
+        | WireMessage::GetSessionTelemetry {
+            request_id,
+            agent_id,
+            ..
         } => RpcAccessPolicy::ScopedAgent {
             request_id: *request_id,
             agent_id: agent_id.as_str(),
@@ -472,6 +477,8 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::GitResolveConflict { request_id, .. }
         | WireMessage::GitPrStatus { request_id, .. }
         | WireMessage::GitGenerateCommitMessage { request_id, .. }
+        | WireMessage::GitListBranches { request_id, .. }
+        | WireMessage::GitCheckoutBranch { request_id, .. }
         // Project Memory & Instructions
         | WireMessage::ListProjectMemories { request_id, .. }
         | WireMessage::ConfirmProjectMemory { request_id, .. }
@@ -596,6 +603,7 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::GitReposResponse { .. }
         | WireMessage::GitDiffResponse { .. }
         | WireMessage::GitMutationResult { .. }
+        | WireMessage::GitBranchCheckedOut { .. }
         | WireMessage::GitCollabResponse { .. }
         | WireMessage::WorkspaceFilesResponse { .. }
         | WireMessage::WorkspaceSymbolsResponse { .. }
@@ -704,6 +712,8 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::SessionUsageResponse { .. }
         | WireMessage::UsageInsightsResponse { .. }
         | WireMessage::ContextOccupancyResponse { .. }
+        | WireMessage::SessionTelemetryResponse { .. }
+        | WireMessage::SessionTelemetryUpdated { .. }
         | WireMessage::ControlOperationStatus { .. }
         | WireMessage::LifecycleHooksSnapshot { .. }
         | WireMessage::HookTestResultResponse { .. }

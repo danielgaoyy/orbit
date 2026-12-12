@@ -21,6 +21,7 @@ export const STORE_TOPICS = [
   "cloud",
   "ui",
   "zoom",
+  "telemetry",
 ] as const;
 
 export type StoreTopic = (typeof STORE_TOPICS)[number];
@@ -38,6 +39,7 @@ export const TOPIC_BIT: Readonly<Record<StoreTopic, number>> = {
   cloud: 1 << 9,
   ui: 1 << 10,
   zoom: 1 << 11,
+  telemetry: 1 << 12,
 };
 
 export const ALL_TOPICS_MASK: number = (1 << STORE_TOPICS.length) - 1;
@@ -64,8 +66,9 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   isBrowserOffline: "fleet",
   dismissedVersionMismatchHosts: "fleet",
 
-  // stage
+  // stage & telemetry
   stages: "stage",
+  sessionTelemetryByScope: "telemetry",
   rewoundSessions: "stage",
   sessionScrollNonce: "stage",
   pendingJumpTarget: "stage",
@@ -178,6 +181,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   notifyQuietEndHour: "preferences",
   stepDisplayMode: "preferences",
   coalesceExploration: "preferences",
+  composerFooterMetrics: "preferences",
   worktreeBranchPrefix: "preferences",
   preferredEditor: "preferences",
   voiceInputDeviceId: "preferences",

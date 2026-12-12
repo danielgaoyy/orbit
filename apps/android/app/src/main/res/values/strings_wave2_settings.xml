@@ -251,6 +251,7 @@
     <string name="w2_settings_usage_daily">Recent Days</string>
     <string name="w2_settings_usage_live_quotas">Live Provider Quotas</string>
     <string name="w2_settings_usage_no_quotas">No active rate-limit windows reported yet.</string>
+    <string name="w2_settings_usage_left_pct">%1$d%% left</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">Host + Project</string>

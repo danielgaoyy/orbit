@@ -274,7 +274,9 @@ export const QuotaFailoverStrip = memo(function QuotaFailoverStrip({
                         idx === 0 ? "opacity-80" : "text-ink-muted",
                       )}
                     >
-                      {Math.round(cand.remaining_percent)}%
+                      {t("accounts.remainingPct", {
+                        pct: Math.round(Math.max(0, Math.min(100, cand.remaining_percent))),
+                      })}
                     </span>
                   )}
                 </Button>

@@ -3,7 +3,9 @@
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, Wry};
 
 pub const TRAY_ID: &str = "orbit-main-tray";
@@ -101,7 +103,7 @@ pub fn setup_system_tray(app: &App) {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip(&initial_label)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_ID_SHOW => {
                 let _ = focus_main_window_impl(app);
@@ -114,8 +116,11 @@ pub fn setup_system_tray(app: &App) {
                 app.exit(0);
             }
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -125,6 +130,7 @@ pub fn setup_system_tray(app: &App) {
                 let _ = focus_main_window_impl(tray.app_handle());
             }
         });
+    }
 
     #[cfg(target_os = "macos")]
     {

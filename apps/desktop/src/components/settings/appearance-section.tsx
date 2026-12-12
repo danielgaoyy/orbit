@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Minus, Plus } from "lucide-react";
+import { ComposerFooterMetricToggles } from "@/components/composer/composer-footer-metric-toggles";
 import {
   SettingCard,
   SettingGroup,
@@ -148,6 +149,7 @@ export const AppearanceSection = memo(function AppearanceSection() {
   const theme = useOrbitSelector((s) => s.theme);
   const diffLayout = useOrbitSelector((s) => s.diffLayout);
   const stepDisplayMode = useOrbitSelector((s) => s.stepDisplayMode);
+  const composerFooterMetrics = useOrbitSelector((s) => s.composerFooterMetrics);
   const conversationFontSize = useOrbitSelector((s) => s.conversationFontSize);
   const codeFontSize = useOrbitSelector((s) => s.codeFontSize);
   const uiFontId = useOrbitSelector((s) => s.uiFontId);
@@ -246,6 +248,20 @@ export const AppearanceSection = memo(function AppearanceSection() {
             onChange={(mode) => orbitActions.setStepDisplayMode(mode)}
             menuClassName="w-[288px]"
           />
+          <div
+            data-setting-id="settings.composerFooter"
+            className="flex flex-col gap-2.5 px-4 py-3"
+          >
+            <div>
+              <div className="text-ink-primary text-[13px] font-medium">
+                {t("settings.composerFooter")}
+              </div>
+              <div className="text-ink-secondary mt-1 text-[13px] leading-[1.45]">
+                {t("settings.composerFooterDesc")}
+              </div>
+            </div>
+            <ComposerFooterMetricToggles prefs={composerFooterMetrics} variant="settings" />
+          </div>
         </SettingCard>
       </SettingGroup>
     </div>

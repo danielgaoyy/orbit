@@ -77,6 +77,7 @@ import {
   isAgentErrorState,
   omitComposerScopeMaps,
   omitRecordKeys,
+  omitSideQuestionScopeKeys,
   purgeThreadScopeMaps,
   resolveAvailableDraftProvider,
   revokeContextPreviewUrls,
@@ -206,6 +207,11 @@ const HOST_DETAIL_DEEP_EQUAL_FIELDS = [
   "goal_runs",
   "monitor_watches",
   "workflow_runs",
+  "account_slots",
+  "account_capabilities",
+  "account_failover_policy",
+  "active_failovers",
+  "active_account_logins",
 ] as const satisfies readonly (keyof HostDetailView)[];
 
 const HOST_DETAIL_RECORD_FIELDS = [
@@ -1381,21 +1387,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           [[hostId, detail]],
           activeScopeKey,
         );
-        const remappedSideQ = {
-          sideQuestionsByScope: remapScopedRecord(s.sideQuestionsByScope),
-          sideQuestionDrafts: remapScopedRecord(s.sideQuestionDrafts),
-          sideQuestionMetaByScope: remapScopedRecord(s.sideQuestionMetaByScope),
-          sideQuestionModelOverrideByScope: remapScopedRecord(s.sideQuestionModelOverrideByScope),
-          sideQuestionQuotesByScope: remapScopedRecord(s.sideQuestionQuotesByScope),
-          sideQuestionAttachmentsByScope: remapScopedRecord(s.sideQuestionAttachmentsByScope),
-        };
-        const sideQChanged =
-          remappedSideQ.sideQuestionsByScope !== s.sideQuestionsByScope ||
-          remappedSideQ.sideQuestionDrafts !== s.sideQuestionDrafts ||
-          remappedSideQ.sideQuestionMetaByScope !== s.sideQuestionMetaByScope ||
-          remappedSideQ.sideQuestionModelOverrideByScope !== s.sideQuestionModelOverrideByScope ||
-          remappedSideQ.sideQuestionQuotesByScope !== s.sideQuestionQuotesByScope ||
-          remappedSideQ.sideQuestionAttachmentsByScope !== s.sideQuestionAttachmentsByScope;
 
         const nextHostId = overview
           ? (s.selectedHostId ?? overview.hosts[0]?.host_id ?? null)
@@ -1404,9 +1395,6 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           Object.keys(replacedMap).length > 0
             ? remapOptimisticSidePanelScopes(s, hostId, replacedMap)
             : s;
-        if (sideQChanged) {
-          scoped = { ...scoped, ...remappedSideQ };
-        }
         if (remotelyArchivedAgents.keys.size > 0) {
           scoped = dropSidePanelScopes(
             scoped,
@@ -1453,7 +1441,10 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
           contextItems: remapScopedRecord(s.contextItems),
           pastedAttachments: pruneDrafts(remapScopedRecord(s.pastedAttachments)),
           diffQuotes: pruneDrafts(remapScopedRecord(s.diffQuotes)),
-          sideQuestionDrafts: pruneDrafts(scoped.sideQuestionDrafts),
+          sideQuestionDrafts:
+            remotelyArchivedDraftKeys.size > 0
+              ? omitSideQuestionScopeKeys(scoped.sideQuestionDrafts, remotelyArchivedDraftKeys)
+              : scoped.sideQuestionDrafts,
         };
       });
 

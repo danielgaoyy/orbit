@@ -224,13 +224,29 @@ pub enum SideQuestionEventPayload {
 }
 
 /// Canonical daemon scope key for persisted `/btw` side threads.
-/// - Active parent conversation: `agent:<agent_id>`
-/// - Draft (no parent conversation yet): `draft:<cwd>`
+/// - Active parent conversation: `agent:<agent_id>` (or `agent:<agent_id>::<thread_key>`)
+/// - Draft (no parent conversation yet): `draft:<cwd>` (or `draft:<cwd>::<thread_key>`)
 pub fn canonical_side_question_scope_key(parent_agent_id: Option<&str>, cwd: &str) -> String {
-    if let Some(aid) = parent_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+    canonical_side_question_scope_key_with_thread(parent_agent_id, cwd, None)
+}
+
+/// Canonical daemon scope key for persisted `/btw` side threads, optionally scoped to an
+/// individual side conversation (`thread_key`) so multiple `/btw` threads under the same parent
+/// session remain isolated across workers and SQLite persistence.
+pub fn canonical_side_question_scope_key_with_thread(
+    parent_agent_id: Option<&str>,
+    cwd: &str,
+    thread_key: Option<&str>,
+) -> String {
+    let base = if let Some(aid) = parent_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
         format!("agent:{aid}")
     } else {
         format!("draft:{}", cwd.trim())
+    };
+    if let Some(tk) = thread_key.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{base}::{tk}")
+    } else {
+        base
     }
 }
 
@@ -251,6 +267,26 @@ mod tests {
         assert_eq!(
             canonical_side_question_scope_key(None, "/tmp/repo"),
             "draft:/tmp/repo"
+        );
+        assert_eq!(
+            canonical_side_question_scope_key_with_thread(Some("ag_123"), "/tmp/repo", None),
+            "agent:ag_123"
+        );
+        assert_eq!(
+            canonical_side_question_scope_key_with_thread(Some("ag_123"), "/tmp/repo", Some("  ")),
+            "agent:ag_123"
+        );
+        assert_eq!(
+            canonical_side_question_scope_key_with_thread(
+                Some("ag_123"),
+                "/tmp/repo",
+                Some("sq_1")
+            ),
+            "agent:ag_123::sq_1"
+        );
+        assert_eq!(
+            canonical_side_question_scope_key_with_thread(None, "/tmp/repo", Some("sq_2")),
+            "draft:/tmp/repo::sq_2"
         );
     }
 

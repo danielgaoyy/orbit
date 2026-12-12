@@ -318,6 +318,7 @@ impl OrbitAppCore {
                     .is_ok_and(|pending| !pending)
             {
                 h.agent_req_by_req_id.clear();
+                h.pending_optimistic_prompt_by_req_id.clear();
             }
             fail_pending_host_requests(h, "Host reconnecting before request completed");
             (h.profile.clone(), h.is_local, online_bridge)
@@ -1246,6 +1247,7 @@ impl OrbitAppCore {
                     .is_ok_and(|pending| !pending)
             {
                 h.agent_req_by_req_id.clear();
+                h.pending_optimistic_prompt_by_req_id.clear();
                 h.pending_queue_adds.clear();
                 h.rejected_queue_add_ids.clear();
                 h.pending_queue_removals.clear();

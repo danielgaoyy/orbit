@@ -595,6 +595,55 @@ impl OrbitAppCore {
         Ok(breakdown)
     }
 
+    pub async fn get_session_telemetry_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Result<SessionTelemetrySnapshot, String> {
+        let agent_id_owned = agent_id.to_string();
+        if agent_id_owned.starts_with("opt_") || agent_id_owned.is_empty() {
+            return Ok(SessionTelemetrySnapshot {
+                agent_id: agent_id_owned.clone(),
+                last_turn: None,
+                session_usage: orbit_protocol::SessionUsage {
+                    agent_id: agent_id_owned,
+                    ..Default::default()
+                },
+                session_stats: Default::default(),
+            });
+        }
+        let snapshot: SessionTelemetrySnapshot = host_rpc!(
+            self,
+            host_id,
+            15,
+            "inspect session telemetry",
+            |request_id| {
+                WireMessage::GetSessionTelemetry {
+                    request_id,
+                    agent_id: agent_id_owned.clone(),
+                }
+            }
+        )?;
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(host) = hosts.get_mut(host_id)
+        {
+            host.session_telemetry
+                .insert(snapshot.agent_id.clone(), snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    pub fn cached_session_telemetry(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Option<SessionTelemetrySnapshot> {
+        self.hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id)?.session_telemetry.get(agent_id).cloned())
+    }
+
     pub async fn get_control_operation_status_on_host(
         self: &Arc<Self>,
         host_id: &str,

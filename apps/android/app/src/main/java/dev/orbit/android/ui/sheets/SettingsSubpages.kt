@@ -4719,6 +4719,7 @@ internal fun SettingsUsageQuotasSubpage(
                                         )
                                         OrbitGroupedInsetCard {
                                             snap.forecasts.forEachIndexed { idx, fc ->
+                                                val remainingPct = fc.remainingPercent.coerceIn(0.0, 100.0).roundToInt()
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
@@ -4745,7 +4746,7 @@ internal fun SettingsUsageQuotasSubpage(
                                                         )
                                                     }
                                                     Text(
-                                                        text = "${fc.remainingPercent.roundToInt()}%",
+                                                        text = stringResource(R.string.w2_settings_usage_left_pct, remainingPct),
                                                         style = typography.codeMedium,
                                                         color = if (fc.likelyToExhaustBeforeReset) {
                                                             colors.warning

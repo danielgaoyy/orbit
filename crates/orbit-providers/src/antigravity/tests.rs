@@ -14930,8 +14930,8 @@ async fn probe_antigravity_quota_kills_and_reaps_child_on_timeout() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
+#[tokio::test]
+async fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
     let root = std::env::temp_dir().join(format!(
         "orbit_agy_usage_mon_test_{}_{}",
         std::process::id(),
@@ -15020,7 +15020,30 @@ fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
     )
     .expect("append step4");
     mon.sync_silent();
-    assert_eq!(mon.take_live_context_update(), Some(Some(18_000)));
+    let (evt_tx, mut evt_rx) = mpsc::channel(8);
+    mon.emit_live_context_telemetry(None, &evt_tx).await;
+    match evt_rx.try_recv().expect("context telemetry emitted") {
+        DriverEvent::ContextTelemetry { prompt_tokens, .. } => assert_eq!(prompt_tokens, 18_000),
+        other => panic!("expected ContextTelemetry, got {other:?}"),
+    }
+    match evt_rx.try_recv().expect("live usage progress emitted") {
+        DriverEvent::TurnUsageProgress {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reported_cost_usd,
+            model,
+        } => {
+            assert_eq!(input_tokens, 25_000);
+            assert_eq!(output_tokens, 5_700);
+            assert_eq!(cache_read_tokens, 435_000);
+            assert_eq!(cache_write_tokens, 1_000);
+            assert!(reported_cost_usd.is_none());
+            assert_eq!(model.as_deref(), Some("gemini-3.1-pro-high"));
+        }
+        other => panic!("expected TurnUsageProgress, got {other:?}"),
+    }
 
     match mon.take_turn_usage().expect("turn usage emitted") {
         DriverEvent::TurnUsage {
@@ -15030,6 +15053,7 @@ fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             cache_write_tokens,
             last_call_prompt_tokens,
             context_window_tokens,
+            reported_cost_usd,
             model,
         } => {
             assert_eq!(input_tokens, 25_000);
@@ -15038,6 +15062,7 @@ fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             assert_eq!(cache_write_tokens, 1_000);
             assert_eq!(last_call_prompt_tokens, Some(18_000));
             assert_eq!(context_window_tokens, Some(512_000));
+            assert!(reported_cost_usd.is_none());
             assert_eq!(model.as_deref(), Some("gemini-3.1-pro-high"));
         }
         other => panic!("expected TurnUsage, got {other:?}"),

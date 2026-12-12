@@ -69,6 +69,7 @@ import { cn } from "@/lib/utils";
 import {
   orbitActions,
   sidePanelTabScopeKey,
+  sideQuestionTabStateKey,
   useOrbitSelector,
   type SidePanelTab,
   type SideQuestionEntry,
@@ -283,7 +284,9 @@ const SideEntryTrace = memo(function SideEntryTrace({
 
 export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: SidePanelTab }) {
   const { t } = useI18n();
-  const scope = sidePanelTabScopeKey(tab);
+  const baseScope = sidePanelTabScopeKey(tab);
+  const threadKey = tab.sideQuestionThreadKey ?? null;
+  const scope = sideQuestionTabStateKey(tab);
   const hostId = tab.hostId ?? null;
   const tabAgentId = tab.agentId ?? null;
   const cwd = tab.cwd ?? "~";
@@ -379,20 +382,32 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
     return formatCatalogModelLabel(effectiveCatalog, effectiveModel);
   }, [effectiveModel, effectiveCatalog, effectiveProviderLabel]);
 
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const scopeMetaRef = useRef(scopeMeta);
+  scopeMetaRef.current = scopeMeta;
+
   // Hydrate persisted SQLite side thread & trigger 0-token predictive pre-warm on scope open/change.
   useEffect(() => {
     if (!hostId) return;
-    void orbitActions.hydrateSideQuestionThread(scope, {
-      hostId,
-      agentId: tabAgentId,
-      cwd,
-    });
-    void orbitActions.warmSideQuestionSession(scope, {
-      hostId,
-      agentId: tabAgentId,
-      cwd,
-    });
-  }, [scope, hostId, tabAgentId, cwd]);
+    const isStreamingEntry = entriesRef.current.some((e) => e.status === "streaming");
+    if (!isStreamingEntry && !scopeMetaRef.current?.hydrated) {
+      void orbitActions.hydrateSideQuestionThread(scope, {
+        hostId,
+        agentId: tabAgentId,
+        cwd,
+        threadKey,
+      });
+    }
+    if (!isStreamingEntry) {
+      void orbitActions.warmSideQuestionSession(scope, {
+        hostId,
+        agentId: tabAgentId,
+        cwd,
+        threadKey,
+      });
+    }
+  }, [scope, hostId, tabAgentId, cwd, threadKey]);
 
   useEffect(() => {
     if (!targetEntryId || !rootRef.current) return;
@@ -460,13 +475,14 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
       void orbitActions.submitSideQuestion(question, {
         hostId,
         scopeKey: scope,
+        threadKey,
         isDraftNewSession: !tabAgentId,
         agentId: tabAgentId,
         workspaceCwd: cwd,
         forceFreshFork: opts?.forceFreshFork,
       });
     },
-    [hostId, scope, tabAgentId, cwd],
+    [hostId, scope, threadKey, tabAgentId, cwd],
   );
 
   const handleSubmit = useCallback(() => {
@@ -486,6 +502,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
           hostId,
           agentId: tabAgentId,
           cwd,
+          threadKey,
           worktree,
           initialPrompt: initialPrompt ?? null,
         });
@@ -493,7 +510,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
         setPromoting(false);
       }
     },
-    [hostId, promoting, scope, tabAgentId, cwd],
+    [hostId, promoting, scope, threadKey, tabAgentId, cwd],
   );
 
   const handleRefreshSnapshot = useCallback(() => {
@@ -502,8 +519,9 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
       hostId,
       agentId: tabAgentId,
       cwd,
+      threadKey,
     });
-  }, [hostId, scope, tabAgentId, cwd]);
+  }, [hostId, scope, threadKey, tabAgentId, cwd]);
 
   const lastAutoSyncedSeqRef = useRef<string | null>(null);
   useEffect(() => {
@@ -540,8 +558,9 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
       hostId,
       agentId: tabAgentId,
       cwd,
+      threadKey,
     });
-  }, [hostId, scope, tabAgentId, cwd]);
+  }, [hostId, scope, threadKey, tabAgentId, cwd]);
 
   const handleStageFiles = useCallback(
     async (files: FileList | null) => {
@@ -896,7 +915,7 @@ export const SideQuestionTab = memo(function SideQuestionTab({ tab }: { tab: Sid
                                       `Regarding "${entry.question}":\n${entry.answer}`,
                                       {
                                         sendImmediately: e.shiftKey,
-                                        scopeOverride: scope,
+                                        scopeOverride: baseScope,
                                       },
                                     )
                                   }

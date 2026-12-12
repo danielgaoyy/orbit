@@ -26,8 +26,8 @@ use orbit_client_core::stage::{AgentStageDeltaView, StageTurnView};
 use orbit_protocol::{
     ActiveTurnBehavior, ComposerDraftConfig, ComposerDraftState, ContextOccupancyBreakdown,
     ForkTarget, PlanApprovalAction, PromptBadge, ProviderKind, ProviderModelCatalog,
-    ReasoningEffort, ResolvePermissionsBatchResult, SessionMode, SideQuestionAttachment,
-    SideQuestionQuote,
+    ReasoningEffort, ResolvePermissionsBatchResult, SessionMode, SessionTelemetrySnapshot,
+    SideQuestionAttachment, SideQuestionQuote,
 };
 use orbit_providers::{SideQuestionSpec, run_side_question};
 use tauri::{State, ipc::Channel};
@@ -89,6 +89,8 @@ core_blocking! {
         => |c| c.synced_composer_draft(&host_id, &scope_key);
     list_synced_composer_drafts(host_id: String) -> Vec<ComposerDraftState>
         => |c| c.list_synced_composer_drafts(&host_id);
+    get_cached_session_telemetry(host_id: String, agent_id: String) -> Option<SessionTelemetrySnapshot>
+        => |c| c.cached_session_telemetry(&host_id, &agent_id);
     list_provider_subagents(host_id: String, parent_agent_id: String) -> ()
         => |c| c.list_provider_subagents(&host_id, &parent_agent_id);
     get_provider_subagent_turns(
@@ -309,10 +311,13 @@ core_async! {
     ) -> ResolvePermissionsBatchResult => |c| c.resolve_permissions_batch_on_host(&host_id, items, decision);
     get_context_occupancy(host_id: String, agent_id: String) -> ContextOccupancyBreakdown
         => |c| c.get_context_occupancy_on_host(&host_id, &agent_id);
+    get_session_telemetry(host_id: String, agent_id: String) -> SessionTelemetrySnapshot
+        => |c| c.get_session_telemetry_on_host(&host_id, &agent_id);
     warm_side_session(
         host_id: String,
         agent_id: Option<String>,
         cwd: String,
+        thread_key: Option<String>,
         provider: ProviderKind,
         acp_agent_id: Option<String>,
         model: Option<String>,
@@ -327,13 +332,14 @@ core_async! {
         model,
         effort,
         fast_mode,
+        thread_key,
     });
     cancel_side_question(host_id: String, request_id: String) -> ()
         => |c| c.cancel_side_question_on_host(&host_id, &request_id);
-    get_side_question_thread(host_id: String, agent_id: Option<String>, cwd: String) -> Option<SideQuestionThreadView>
-        => |c| c.get_side_question_thread_on_host(&host_id, agent_id, cwd);
-    reset_side_question_thread(host_id: String, agent_id: Option<String>, cwd: String, clear_history: bool) -> ()
-        => |c| c.reset_side_question_thread_on_host(&host_id, agent_id, cwd, clear_history);
+    get_side_question_thread(host_id: String, agent_id: Option<String>, cwd: String, thread_key: Option<String>) -> Option<SideQuestionThreadView>
+        => |c| c.get_side_question_thread_on_host(&host_id, agent_id, cwd, thread_key);
+    reset_side_question_thread(host_id: String, agent_id: Option<String>, cwd: String, thread_key: Option<String>, clear_history: bool) -> ()
+        => |c| c.reset_side_question_thread_on_host(&host_id, agent_id, cwd, thread_key, clear_history);
 }
 
 #[tauri::command]
@@ -362,6 +368,7 @@ pub async fn ask_side_question(
     host_id: String,
     agent_id: Option<String>,
     cwd: String,
+    thread_key: Option<String>,
     provider: ProviderKind,
     acp_agent_id: Option<String>,
     model: Option<String>,
@@ -405,6 +412,7 @@ pub async fn ask_side_question(
                 quotes: quotes.unwrap_or_default(),
                 force_fresh_fork: force_fresh_fork.unwrap_or(false),
                 entry_id,
+                thread_key,
             },
             ev_tx,
         )
@@ -507,6 +515,7 @@ pub async fn promote_side_question_to_session(
     host_id: String,
     agent_id: Option<String>,
     cwd: String,
+    thread_key: Option<String>,
     worktree: Option<bool>,
     branch: Option<String>,
     base_ref: Option<String>,
@@ -527,6 +536,7 @@ pub async fn promote_side_question_to_session(
             target,
             title,
             initial_prompt,
+            thread_key,
         })
         .await
 }

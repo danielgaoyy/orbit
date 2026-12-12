@@ -4605,6 +4605,10 @@
       "value": "配额消耗预测"
     },
     {
+      "name": "settings_usage_left_pct",
+      "value": "剩余 %d%%"
+    },
+    {
       "name": "settings_usage_live_quotas",
       "value": "实时提供商配额"
     },

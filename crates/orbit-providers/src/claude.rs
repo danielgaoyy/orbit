@@ -735,6 +735,8 @@ struct SuspendedClaudeLiveTurn {
     emitted_text_in_turn: bool,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
+    turn_step_usages: HashMap<String, (u64, u64, u64, u64)>,
+    turn_anon_step_seq: u64,
     reattach_guard: crate::driver::ReattachSegmentGuard,
     deferred_open_segments: crate::driver::DeferredOpenSegments,
 }
@@ -1149,6 +1151,9 @@ struct ClaudeActorState {
     suspended_live_turn: Option<SuspendedClaudeLiveTurn>,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
+    turn_step_usages: HashMap<String, (u64, u64, u64, u64)>,
+    turn_anon_step_seq: u64,
+    result_usage_tracker: ClaudeResultUsageTracker,
     managed_dispatches: HashSet<String>,
     pending_perms: HashMap<String, PendingClaudePerm>,
     pending_perm_order: VecDeque<String>,
@@ -1270,6 +1275,8 @@ impl ClaudeActorState {
         self.emitted_text_in_turn = false;
         self.last_call_prompt_tokens = None;
         self.root_turn_model = None;
+        self.turn_step_usages.clear();
+        self.turn_anon_step_seq = 0;
     }
 
     fn hydrate_turn_open_segments(&mut self, turn_id: &str) {
@@ -1285,6 +1292,8 @@ impl ClaudeActorState {
         );
         self.last_call_prompt_tokens = None;
         self.root_turn_model = None;
+        self.turn_step_usages.clear();
+        self.turn_anon_step_seq = 0;
     }
 
     fn restore_suspended_turn_fields(
@@ -1304,6 +1313,8 @@ impl ClaudeActorState {
         self.emitted_text_in_turn = suspended.emitted_text_in_turn;
         self.last_call_prompt_tokens = suspended.last_call_prompt_tokens;
         self.root_turn_model = suspended.root_turn_model;
+        self.turn_step_usages = suspended.turn_step_usages;
+        self.turn_anon_step_seq = suspended.turn_anon_step_seq;
         self.reattach_guard = suspended.reattach_guard;
         self.deferred_open_segments = suspended.deferred_open_segments;
         tid
@@ -1326,6 +1337,8 @@ impl ClaudeActorState {
                     emitted_text_in_turn: self.emitted_text_in_turn,
                     last_call_prompt_tokens: self.last_call_prompt_tokens.take(),
                     root_turn_model: self.root_turn_model.take(),
+                    turn_step_usages: std::mem::take(&mut self.turn_step_usages),
+                    turn_anon_step_seq: std::mem::take(&mut self.turn_anon_step_seq),
                     reattach_guard: std::mem::take(&mut self.reattach_guard),
                     deferred_open_segments: std::mem::take(&mut self.deferred_open_segments),
                 });
@@ -2306,6 +2319,7 @@ impl ClaudeActorState {
                         {
                             Ok((fresh_shim, fast_notice)) => {
                                 self.shim = fresh_shim;
+                                self.result_usage_tracker.reset_for_fresh_process();
                                 self.forked_natively = false;
                                 self.session_id = fresh_id;
                                 self.emitted_session_init = true;
@@ -2881,6 +2895,30 @@ impl ClaudeActorState {
                 })
                 .await;
         }
+        if !self.core.active_turn_is_historical_recovery
+            && let Some((sum_in, sum_out, sum_cr, sum_cw)) = record_claude_step_usage(
+                &mut self.turn_step_usages,
+                &mut self.turn_anon_step_seq,
+                val,
+            )
+        {
+            let progress_model = self
+                .root_turn_model
+                .clone()
+                .or_else(|| self.session_model.clone())
+                .or_else(|| self.cfg.model.clone());
+            let _ = self
+                .evt_tx
+                .send(DriverEvent::TurnUsageProgress {
+                    input_tokens: sum_in,
+                    output_tokens: sum_out,
+                    cache_read_tokens: sum_cr,
+                    cache_write_tokens: sum_cw,
+                    reported_cost_usd: None,
+                    model: progress_model,
+                })
+                .await;
+        }
         let mid = val
             .pointer("/message/id")
             .and_then(|v| v.as_str())
@@ -3298,45 +3336,45 @@ impl ClaudeActorState {
         }
         let single_call_prompt = self.last_call_prompt_tokens.take();
         let turn_root_model = self.root_turn_model.take();
-        if !self.core.active_turn_is_historical_recovery {
+        let step_usage_sum = sum_claude_step_usages(&self.turn_step_usages);
+        self.turn_step_usages.clear();
+        self.turn_anon_step_seq = 0;
+        if self.core.active_turn_is_historical_recovery {
+            self.result_usage_tracker.observe_historical_result(val);
+        } else {
             let preferred_root_model = turn_root_model
                 .as_deref()
                 .or(self.session_model.as_deref())
                 .or(self.cfg.model.as_deref());
-            let (primary_usage, extra_model_usages) =
-                extract_claude_result_usages(val, preferred_root_model);
-            if let Some((
-                reported_model,
-                reported_window,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-            )) = primary_usage
-            {
+            let (primary_usage, extra_model_usages) = self
+                .result_usage_tracker
+                .extract_turn_usages(val, preferred_root_model, step_usage_sum);
+            if let Some(primary) = primary_usage {
                 let _ = self
                     .evt_tx
                     .send(DriverEvent::TurnUsage {
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
+                        input_tokens: primary.quad.input,
+                        output_tokens: primary.quad.output,
+                        cache_read_tokens: primary.quad.cache_read,
+                        cache_write_tokens: primary.quad.cache_write,
                         last_call_prompt_tokens: single_call_prompt,
-                        context_window_tokens: reported_window,
-                        model: reported_model,
+                        context_window_tokens: primary.context_window,
+                        reported_cost_usd: primary.reported_cost_usd,
+                        model: primary.model,
                     })
                     .await;
-                for (aux_model, aux_in, aux_out, aux_cr, aux_cw) in extra_model_usages {
+                for aux in extra_model_usages {
                     let _ = self
                         .evt_tx
                         .send(DriverEvent::SubagentTurnUsage {
-                            subagent_id: format!("model:{aux_model}"),
-                            input_tokens: aux_in,
-                            output_tokens: aux_out,
-                            cache_read_tokens: aux_cr,
-                            cache_write_tokens: aux_cw,
+                            subagent_id: format!("model:{}", aux.model),
+                            input_tokens: aux.quad.input,
+                            output_tokens: aux.quad.output,
+                            cache_read_tokens: aux.quad.cache_read,
+                            cache_write_tokens: aux.quad.cache_write,
                             last_call_prompt_tokens: None,
-                            model: Some(aux_model),
+                            reported_cost_usd: aux.reported_cost_usd,
+                            model: Some(aux.model),
                         })
                         .await;
                 }
@@ -3671,6 +3709,9 @@ async fn run_claude_actor(
         suspended_live_turn: None,
         last_call_prompt_tokens: None,
         root_turn_model: None,
+        turn_step_usages: HashMap::new(),
+        turn_anon_step_seq: 0,
+        result_usage_tracker: ClaudeResultUsageTracker::new(is_reattached),
         managed_dispatches: HashSet::new(),
         pending_perms,
         pending_perm_order,
@@ -3878,52 +3919,151 @@ async fn run_claude_actor(
     }
 }
 
-/// Extract instantaneous single-call prompt token count from a top-level Claude `"assistant"` event.
-fn extract_claude_message_prompt_tokens(val: &Value) -> Option<u64> {
-    let usage = val.pointer("/message/usage")?;
-    let input = usage
-        .get("input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_read = usage
-        .get("cache_read_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_write = usage
-        .get("cache_creation_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let total = input.saturating_add(cache_read).saturating_add(cache_write);
-    (total > 0).then_some(total)
+fn sum_claude_step_usages(
+    turn_step_usages: &HashMap<String, (u64, u64, u64, u64)>,
+) -> ClaudeUsageQuad {
+    let mut sum = ClaudeUsageQuad::default();
+    for &(i, o, r, w) in turn_step_usages.values() {
+        sum.input = sum.input.saturating_add(i);
+        sum.output = sum.output.saturating_add(o);
+        sum.cache_read = sum.cache_read.saturating_add(r);
+        sum.cache_write = sum.cache_write.saturating_add(w);
+    }
+    sum
 }
 
-/// Select the dominant model from Claude Code's `result.modelUsage` map by highest total token volume
-/// (never alphabetical key order, so an Opus turn with a small Haiku helper is priced as Opus).
-type ClaudePrimaryUsage = (Option<String>, Option<u64>, u64, u64, u64, u64);
-type ClaudeAuxModelUsage = (String, u64, u64, u64, u64);
+/// Record per-step token usage from a top-level Claude `"assistant"` event, deduplicated by
+/// `message.id` so incremental frames for the same assistant message never double-count, and
+/// return the running turn cumulative `(input, output, cache_read, cache_write)` totals when updated.
+fn record_claude_step_usage(
+    turn_step_usages: &mut HashMap<String, (u64, u64, u64, u64)>,
+    anon_seq: &mut u64,
+    val: &Value,
+) -> Option<(u64, u64, u64, u64)> {
+    let usage = val.pointer("/message/usage")?;
+    let quad = ClaudeUsageQuad::from_value(usage);
+    if !quad.is_non_zero() {
+        return None;
+    }
+    let key = val
+        .pointer("/message/id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            *anon_seq = anon_seq.saturating_add(1);
+            format!("__anon_{}", *anon_seq)
+        });
+    let prev = turn_step_usages.get(&key).copied().unwrap_or((0, 0, 0, 0));
+    let merged = (
+        prev.0.max(quad.input),
+        prev.1.max(quad.output),
+        prev.2.max(quad.cache_read),
+        prev.3.max(quad.cache_write),
+    );
+    if merged == prev && turn_step_usages.contains_key(&key) {
+        return None;
+    }
+    turn_step_usages.insert(key, merged);
+    let sum = sum_claude_step_usages(turn_step_usages);
+    Some((sum.input, sum.output, sum.cache_read, sum.cache_write))
+}
 
-fn parse_claude_usage_quad(v: &Value) -> (u64, u64, u64, u64) {
-    let inp = v
-        .get("inputTokens")
-        .or_else(|| v.get("input_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let out = v
-        .get("outputTokens")
-        .or_else(|| v.get("output_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let cr = v
-        .get("cacheReadInputTokens")
-        .or_else(|| v.get("cache_read_input_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    let cw = v
-        .get("cacheCreationInputTokens")
-        .or_else(|| v.get("cache_creation_input_tokens"))
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
-    (inp, out, cr, cw)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ClaudeUsageQuad {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+impl ClaudeUsageQuad {
+    fn from_value(v: &Value) -> Self {
+        Self {
+            input: v
+                .get("inputTokens")
+                .or_else(|| v.get("input_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            output: v
+                .get("outputTokens")
+                .or_else(|| v.get("output_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cache_read: v
+                .get("cacheReadInputTokens")
+                .or_else(|| v.get("cache_read_input_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cache_write: v
+                .get("cacheCreationInputTokens")
+                .or_else(|| v.get("cache_creation_input_tokens"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+        }
+    }
+
+    fn is_non_zero(self) -> bool {
+        self.input > 0 || self.output > 0 || self.cache_read > 0 || self.cache_write > 0
+    }
+
+    fn total_tokens(self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    fn is_monotonic_from(self, prev: Self) -> bool {
+        self.input >= prev.input
+            && self.output >= prev.output
+            && self.cache_read >= prev.cache_read
+            && self.cache_write >= prev.cache_write
+    }
+
+    fn delta_since(self, prev: Self) -> Self {
+        if self.is_monotonic_from(prev) {
+            Self {
+                input: self.input - prev.input,
+                output: self.output - prev.output,
+                cache_read: self.cache_read - prev.cache_read,
+                cache_write: self.cache_write - prev.cache_write,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn max_componentwise(self, other: Self) -> Self {
+        Self {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_read: self.cache_read.max(other.cache_read),
+            cache_write: self.cache_write.max(other.cache_write),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClaudeModelCumulative {
+    quad: ClaudeUsageQuad,
+    cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ClaudeTurnPrimaryUsage {
+    model: Option<String>,
+    context_window: Option<u64>,
+    quad: ClaudeUsageQuad,
+    reported_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ClaudeTurnAuxUsage {
+    model: String,
+    quad: ClaudeUsageQuad,
+    reported_cost_usd: Option<f64>,
 }
 
 fn strip_claude_1m_suffix(model: &str) -> &str {
@@ -3935,114 +4075,403 @@ fn strip_claude_1m_suffix(model: &str) -> &str {
     }
 }
 
-/// Extract primary turn usage + any auxiliary per-model usages (e.g., Haiku/Sonnet subagents)
-/// from a Claude CLI `"result"` frame so multi-model subagent work is never dropped and heavy
-/// subagent runs never overwrite the parent session's root model or context window.
+/// Match a root model preference against candidate model keys (exact case-insensitive, stripped
+/// `[1m]` suffix, then Claude family alias `opus`/`sonnet`/`haiku`).
+fn match_preferred_claude_model_index<T>(
+    items: &[T],
+    preferred_clean: Option<&str>,
+    name_of: impl Fn(&T) -> &str,
+) -> Option<usize> {
+    let pref = preferred_clean?;
+    if let Some(idx) = items
+        .iter()
+        .position(|item| name_of(item).trim().eq_ignore_ascii_case(pref))
+    {
+        return Some(idx);
+    }
+    let pref_base = strip_claude_1m_suffix(pref);
+    if !pref_base.is_empty() {
+        if let Some(idx) = items
+            .iter()
+            .position(|item| strip_claude_1m_suffix(name_of(item)).eq_ignore_ascii_case(pref_base))
+        {
+            return Some(idx);
+        }
+        let pref_lower = pref_base.to_ascii_lowercase();
+        if matches!(pref_lower.as_str(), "opus" | "sonnet" | "haiku")
+            && let Some(idx) = items.iter().position(|item| {
+                strip_claude_1m_suffix(name_of(item))
+                    .to_ascii_lowercase()
+                    .contains(&pref_lower)
+            })
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Process-scoped tracker for Claude CLI `"result"` `modelUsage` snapshots.
+///
+/// In bidirectional `stream-json` sessions, Claude Code reports session-cumulative per-model
+/// token & cost totals inside `result.modelUsage` on every turn while top-level `result.usage`
+/// carries per-invocation totals. This tracker diffs monotonic `modelUsage` snapshots against the
+/// prior turn baseline so multi-turn sessions and inactive auxiliary models never re-record
+/// cumulative totals, while safely handling hot-reattach and counter resets.
+#[derive(Debug, Default)]
+struct ClaudeResultUsageTracker {
+    reattached_without_baseline: bool,
+    prev_model_usage: HashMap<String, ClaudeModelCumulative>,
+    prev_total_cost_usd: Option<f64>,
+}
+
+impl ClaudeResultUsageTracker {
+    fn new(is_reattached: bool) -> Self {
+        Self {
+            reattached_without_baseline: is_reattached,
+            prev_model_usage: HashMap::new(),
+            prev_total_cost_usd: None,
+        }
+    }
+
+    fn reset_for_fresh_process(&mut self) {
+        self.prev_model_usage.clear();
+        self.prev_total_cost_usd = None;
+        self.reattached_without_baseline = false;
+    }
+
+    fn parse_model_usage_map(val: &Value) -> Option<Vec<(String, ClaudeModelCumulative)>> {
+        let map = val.get("modelUsage").and_then(Value::as_object)?;
+        let mut entries: Vec<(String, ClaudeModelCumulative)> = map
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| {
+                let cost_usd = v
+                    .get("costUSD")
+                    .or_else(|| v.get("cost_usd"))
+                    .and_then(Value::as_f64)
+                    .filter(|c| c.is_finite() && *c >= 0.0);
+                (
+                    k.clone(),
+                    ClaudeModelCumulative {
+                        quad: ClaudeUsageQuad::from_value(v),
+                        cost_usd,
+                    },
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(entries)
+    }
+
+    fn parse_top_total_cost_usd(val: &Value) -> Option<f64> {
+        val.get("total_cost_usd")
+            .or_else(|| val.get("totalCostUsd"))
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    }
+
+    fn observe_historical_result(&mut self, val: &Value) {
+        if let Some(entries) = Self::parse_model_usage_map(val) {
+            for (k, v) in entries {
+                self.prev_model_usage.insert(k, v);
+            }
+            self.reattached_without_baseline = false;
+        }
+        if let Some(tc) = Self::parse_top_total_cost_usd(val) {
+            self.prev_total_cost_usd = Some(tc);
+        }
+    }
+
+    fn extract_turn_usages(
+        &mut self,
+        val: &Value,
+        preferred_root_model: Option<&str>,
+        step_usage_sum: ClaudeUsageQuad,
+    ) -> (Option<ClaudeTurnPrimaryUsage>, Vec<ClaudeTurnAuxUsage>) {
+        let preferred_clean = preferred_root_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let top_quad = val
+            .get("usage")
+            .map(ClaudeUsageQuad::from_value)
+            .unwrap_or_default();
+        let cur_total_cost = Self::parse_top_total_cost_usd(val);
+
+        if let Some(cur_entries) = Self::parse_model_usage_map(val) {
+            if self.reattached_without_baseline {
+                for (model_key, cur_cum) in &cur_entries {
+                    self.prev_model_usage.insert(model_key.clone(), *cur_cum);
+                }
+                self.prev_total_cost_usd = cur_total_cost;
+                self.reattached_without_baseline = false;
+
+                let turn_quad = if top_quad.is_non_zero() {
+                    top_quad
+                } else {
+                    step_usage_sum
+                };
+                if !turn_quad.is_non_zero() {
+                    return (None, Vec::new());
+                }
+                let reported_model =
+                    match_preferred_claude_model_index(&cur_entries, preferred_clean, |(k, _)| {
+                        k.as_str()
+                    })
+                    .map(|idx| cur_entries[idx].0.clone())
+                    .or_else(|| preferred_clean.map(ToOwned::to_owned))
+                    .or_else(|| select_dominant_claude_model(val));
+                let reported_window =
+                    extract_claude_model_context_window(val, reported_model.as_deref());
+                return (
+                    Some(ClaudeTurnPrimaryUsage {
+                        model: reported_model,
+                        context_window: reported_window,
+                        quad: turn_quad,
+                        reported_cost_usd: None,
+                    }),
+                    Vec::new(),
+                );
+            }
+
+            let cur_entries_len = cur_entries.len();
+            let any_model_non_zero = cur_entries.iter().any(|(_, c)| c.quad.is_non_zero());
+            let mut any_monotonic_from_prev = false;
+            let mut all_had_prev_and_zero_delta = true;
+            let mut delta_entries: Vec<(String, ClaudeUsageQuad, Option<f64>, bool)> =
+                Vec::with_capacity(cur_entries_len);
+
+            for (model_key, cur_cum) in cur_entries {
+                let prev_opt = self.prev_model_usage.get(&model_key).copied();
+                let (delta_quad, delta_cost, had_prev) = match prev_opt {
+                    Some(prev) => {
+                        let mono = cur_cum.quad.is_monotonic_from(prev.quad);
+                        if mono {
+                            any_monotonic_from_prev = true;
+                        }
+                        let dq = cur_cum.quad.delta_since(prev.quad);
+                        let dc = match (cur_cum.cost_usd, prev.cost_usd, mono) {
+                            (Some(c), Some(pc), true) if c + 1e-9 >= pc => Some((c - pc).max(0.0)),
+                            (Some(c), Some(_), true) => Some(c),
+                            (Some(_), None, true) => None,
+                            (Some(c), _, false) => Some(c),
+                            (None, _, _) => None,
+                        };
+                        (dq, dc, true)
+                    }
+                    None => {
+                        all_had_prev_and_zero_delta = false;
+                        (cur_cum.quad, cur_cum.cost_usd, false)
+                    }
+                };
+                self.prev_model_usage.insert(model_key.clone(), cur_cum);
+                if delta_quad.is_non_zero() {
+                    all_had_prev_and_zero_delta = false;
+                    delta_entries.push((model_key, delta_quad, delta_cost, had_prev));
+                }
+            }
+
+            let prev_total_cost = self.prev_total_cost_usd;
+            if cur_total_cost.is_some() {
+                self.prev_total_cost_usd = cur_total_cost;
+            }
+
+            if delta_entries.is_empty() {
+                if any_model_non_zero && all_had_prev_and_zero_delta {
+                    return (None, Vec::new());
+                }
+            } else {
+                let dom_idx = match_preferred_claude_model_index(
+                    &delta_entries,
+                    preferred_clean,
+                    |(k, _, _, _)| k.as_str(),
+                )
+                .or_else(|| {
+                    delta_entries
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| {
+                            a.1.total_tokens()
+                                .cmp(&b.1.total_tokens())
+                                .then_with(|| a.0.cmp(&b.0))
+                        })
+                        .map(|(idx, _)| idx)
+                })
+                .unwrap_or(0);
+                let (dom_name, mut dom_quad, dom_model_cost, dom_had_prev) =
+                    delta_entries.remove(dom_idx);
+                let reported_window = extract_claude_model_context_window(val, Some(&dom_name));
+                if delta_entries.is_empty() && cur_entries_len == 1 && !dom_had_prev {
+                    dom_quad = dom_quad.max_componentwise(top_quad);
+                }
+                let primary_cost_usd = dom_model_cost.or_else(|| {
+                    if delta_entries.is_empty()
+                        && let Some(ct) = cur_total_cost
+                    {
+                        if any_monotonic_from_prev {
+                            Some(match prev_total_cost {
+                                Some(pt) if ct + 1e-9 >= pt => (ct - pt).max(0.0),
+                                Some(_) | None => ct,
+                            })
+                        } else {
+                            Some(ct)
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let extras = delta_entries
+                    .into_iter()
+                    .map(|(model, quad, reported_cost_usd, _)| ClaudeTurnAuxUsage {
+                        model,
+                        quad,
+                        reported_cost_usd,
+                    })
+                    .collect();
+                return (
+                    Some(ClaudeTurnPrimaryUsage {
+                        model: Some(dom_name),
+                        context_window: reported_window,
+                        quad: dom_quad,
+                        reported_cost_usd: primary_cost_usd,
+                    }),
+                    extras,
+                );
+            }
+        } else if cur_total_cost.is_some() {
+            let prev_total_cost = self.prev_total_cost_usd;
+            self.prev_total_cost_usd = cur_total_cost;
+            let effective_quad = if top_quad.is_non_zero() {
+                top_quad
+            } else {
+                step_usage_sum
+            };
+            if effective_quad.is_non_zero() {
+                let fallback_model = preferred_clean
+                    .map(ToOwned::to_owned)
+                    .or_else(|| select_dominant_claude_model(val));
+                let reported_window =
+                    extract_claude_model_context_window(val, fallback_model.as_deref());
+                let reported_cost_usd = if self.reattached_without_baseline {
+                    self.reattached_without_baseline = false;
+                    None
+                } else {
+                    match (cur_total_cost, prev_total_cost) {
+                        (Some(ct), Some(pt)) if ct + 1e-9 >= pt => Some((ct - pt).max(0.0)),
+                        (Some(ct), _) => Some(ct),
+                        _ => None,
+                    }
+                };
+                return (
+                    Some(ClaudeTurnPrimaryUsage {
+                        model: fallback_model,
+                        context_window: reported_window,
+                        quad: effective_quad,
+                        reported_cost_usd,
+                    }),
+                    Vec::new(),
+                );
+            }
+        }
+
+        if top_quad.is_non_zero() {
+            let fallback_model = preferred_clean
+                .map(ToOwned::to_owned)
+                .or_else(|| select_dominant_claude_model(val));
+            let reported_window =
+                extract_claude_model_context_window(val, fallback_model.as_deref());
+            let reported_cost_usd = if self.reattached_without_baseline {
+                None
+            } else {
+                cur_total_cost
+            };
+            return (
+                Some(ClaudeTurnPrimaryUsage {
+                    model: fallback_model,
+                    context_window: reported_window,
+                    quad: top_quad,
+                    reported_cost_usd,
+                }),
+                Vec::new(),
+            );
+        }
+        (None, Vec::new())
+    }
+}
+
+/// Extract upstream official USD cost for the primary model without double-counting auxiliary
+/// subagent models reported separately via `DriverEvent::SubagentTurnUsage`.
+#[cfg(test)]
+fn extract_claude_official_cost_usd(
+    val: &Value,
+    primary_model: Option<&str>,
+    has_extra_models: bool,
+) -> Option<f64> {
+    let model_cost = primary_model.and_then(|pm| {
+        val.get("modelUsage")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(pm))
+            .and_then(|entry| entry.get("costUSD").or_else(|| entry.get("cost_usd")))
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    });
+    if has_extra_models {
+        return model_cost;
+    }
+    ClaudeResultUsageTracker::parse_top_total_cost_usd(val).or(model_cost)
+}
+
+/// Extract instantaneous single-call prompt token count from a top-level Claude `"assistant"` event.
+fn extract_claude_message_prompt_tokens(val: &Value) -> Option<u64> {
+    let usage = val.pointer("/message/usage")?;
+    let quad = ClaudeUsageQuad::from_value(usage);
+    let total = quad
+        .input
+        .saturating_add(quad.cache_read)
+        .saturating_add(quad.cache_write);
+    (total > 0).then_some(total)
+}
+
+#[cfg(test)]
+type ClaudePrimaryUsage = (Option<String>, Option<u64>, u64, u64, u64, u64);
+#[cfg(test)]
+type ClaudeAuxModelUsage = (String, u64, u64, u64, u64);
+
+#[cfg(test)]
 fn extract_claude_result_usages(
     val: &Value,
     preferred_root_model: Option<&str>,
 ) -> (Option<ClaudePrimaryUsage>, Vec<ClaudeAuxModelUsage>) {
-    let preferred_clean = preferred_root_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let top_quad = val
-        .get("usage")
-        .map(parse_claude_usage_quad)
-        .unwrap_or((0, 0, 0, 0));
-
-    if let Some(map) = val.get("modelUsage").and_then(|v| v.as_object()) {
-        let mut entries: Vec<(String, (u64, u64, u64, u64))> = map
-            .iter()
-            .filter(|(k, _)| !k.trim().is_empty())
-            .map(|(k, v)| (k.clone(), parse_claude_usage_quad(v)))
-            .filter(|(_, (i, o, cr, cw))| *i > 0 || *o > 0 || *cr > 0 || *cw > 0)
-            .collect();
-        if !entries.is_empty() {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let preferred_idx = preferred_clean.and_then(|pref| {
-                // 1. Exact case-insensitive match
-                if let Some(idx) = entries
-                    .iter()
-                    .position(|(k, _)| k.trim().eq_ignore_ascii_case(pref))
-                {
-                    return Some(idx);
-                }
-                // 2. Stripped `[1m]` suffix match
-                let pref_base = strip_claude_1m_suffix(pref);
-                if !pref_base.is_empty() {
-                    if let Some(idx) = entries.iter().position(|(k, _)| {
-                        strip_claude_1m_suffix(k).eq_ignore_ascii_case(pref_base)
-                    }) {
-                        return Some(idx);
-                    }
-                    // 3. Family alias fallback (`opus`, `sonnet`, `haiku`)
-                    let pref_lower = pref_base.to_ascii_lowercase();
-                    if matches!(pref_lower.as_str(), "opus" | "sonnet" | "haiku")
-                        && let Some(idx) = entries.iter().position(|(k, _)| {
-                            strip_claude_1m_suffix(k)
-                                .to_ascii_lowercase()
-                                .contains(&pref_lower)
-                        })
-                    {
-                        return Some(idx);
-                    }
-                }
-                None
-            });
-            let dom_idx = preferred_idx
-                .or_else(|| {
-                    let dominant_model = select_dominant_claude_model(val);
-                    dominant_model
-                        .as_deref()
-                        .and_then(|dm| entries.iter().position(|(k, _)| k == dm))
-                })
-                .unwrap_or(0);
-            let (dom_name, mut dom_quad) = entries.remove(dom_idx);
-            let reported_window = extract_claude_model_context_window(val, Some(&dom_name));
-            if entries.is_empty() {
-                dom_quad = (
-                    dom_quad.0.max(top_quad.0),
-                    dom_quad.1.max(top_quad.1),
-                    dom_quad.2.max(top_quad.2),
-                    dom_quad.3.max(top_quad.3),
-                );
-            }
-            let extras = entries
-                .into_iter()
-                .map(|(m, (i, o, cr, cw))| (m, i, o, cr, cw))
-                .collect();
-            return (
-                Some((
-                    Some(dom_name),
-                    reported_window,
-                    dom_quad.0,
-                    dom_quad.1,
-                    dom_quad.2,
-                    dom_quad.3,
-                )),
-                extras,
-            );
-        }
-    }
-
-    let fallback_model = preferred_clean
-        .map(ToOwned::to_owned)
-        .or_else(|| select_dominant_claude_model(val));
-    let reported_window = extract_claude_model_context_window(val, fallback_model.as_deref());
-    if top_quad.0 > 0 || top_quad.1 > 0 || top_quad.2 > 0 || top_quad.3 > 0 {
-        return (
-            Some((
-                fallback_model,
-                reported_window,
-                top_quad.0,
-                top_quad.1,
-                top_quad.2,
-                top_quad.3,
-            )),
-            Vec::new(),
-        );
-    }
-    (None, Vec::new())
+    let mut tracker = ClaudeResultUsageTracker::new(false);
+    let (primary, extras) =
+        tracker.extract_turn_usages(val, preferred_root_model, ClaudeUsageQuad::default());
+    (
+        primary.map(|p| {
+            (
+                p.model,
+                p.context_window,
+                p.quad.input,
+                p.quad.output,
+                p.quad.cache_read,
+                p.quad.cache_write,
+            )
+        }),
+        extras
+            .into_iter()
+            .map(|a| {
+                (
+                    a.model,
+                    a.quad.input,
+                    a.quad.output,
+                    a.quad.cache_read,
+                    a.quad.cache_write,
+                )
+            })
+            .collect(),
+    )
 }
 
 fn select_dominant_claude_model(val: &Value) -> Option<String> {
@@ -8847,6 +9276,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn record_claude_step_usage_deduplicates_message_id_and_extracts_official_cost() {
+        let mut steps = HashMap::new();
+        let mut anon_seq = 0u64;
+
+        let step1_a = json!({
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 40,
+                    "cache_read_input_tokens": 1_000,
+                    "cache_creation_input_tokens": 100
+                }
+            }
+        });
+        assert_eq!(
+            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_a),
+            Some((200, 40, 1_000, 100))
+        );
+        // Repeat identical frame for same message id does not emit duplicate increment
+        assert_eq!(
+            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_a),
+            None
+        );
+        // Updated final output count for msg_1 takes max rather than summing twice
+        let step1_b = json!({
+            "message": {
+                "id": "msg_1",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 95,
+                    "cache_read_input_tokens": 1_000,
+                    "cache_creation_input_tokens": 100
+                }
+            }
+        });
+        assert_eq!(
+            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_b),
+            Some((200, 95, 1_000, 100))
+        );
+
+        let step2 = json!({
+            "message": {
+                "id": "msg_2",
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 60,
+                    "cache_read_input_tokens": 1_300,
+                    "cache_creation_input_tokens": 0
+                }
+            }
+        });
+        assert_eq!(
+            record_claude_step_usage(&mut steps, &mut anon_seq, &step2),
+            Some((250, 155, 2_300, 100))
+        );
+
+        let single_result = json!({
+            "total_cost_usd": 0.142,
+            "modelUsage": {
+                "claude-opus-4-6": { "costUSD": 0.142 }
+            }
+        });
+        assert_eq!(
+            extract_claude_official_cost_usd(&single_result, Some("claude-opus-4-6"), false),
+            Some(0.142)
+        );
+
+        // With subagent aux models present, top-level total_cost_usd must NOT be used on primary
+        // so SubagentTurnUsage rows are never double-counted.
+        let multi_result = json!({
+            "total_cost_usd": 0.250,
+            "modelUsage": {
+                "claude-opus-4-6": { "costUSD": 0.190 },
+                "claude-haiku-4-5": { "costUSD": 0.060 }
+            }
+        });
+        assert_eq!(
+            extract_claude_official_cost_usd(&multi_result, Some("claude-opus-4-6"), true),
+            Some(0.190)
+        );
+    }
+
     #[tokio::test]
     async fn claude_transfer_strips_thinking_drops_empty_envelopes_detects_mid_tool_loop_and_blocks_cwd_collision()
      {
@@ -9173,6 +9686,601 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_diffs_cumulative_multi_turn_model_usage_and_skips_idle_aux_models()
+     {
+        let mut tracker = ClaudeResultUsageTracker::new(false);
+
+        let turn1 = json!({
+            "type": "result",
+            "total_cost_usd": 2.9270,
+            "usage": {
+                "input_tokens": 8_120,
+                "output_tokens": 58_160,
+                "cache_read_input_tokens": 547_015,
+                "cache_creation_input_tokens": 168_085
+            },
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 8_120,
+                    "outputTokens": 58_160,
+                    "cacheReadInputTokens": 547_015,
+                    "cacheCreationInputTokens": 168_085,
+                    "costUSD": 2.8186,
+                    "contextWindow": 1_000_000
+                },
+                "deepseek-v4.1-flash": {
+                    "inputTokens": 247_359,
+                    "outputTokens": 37_797,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "costUSD": 0.1084,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+        let (p1, a1) = tracker.extract_turn_usages(
+            &turn1,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p1 = p1.expect("turn 1 primary");
+        assert_eq!(p1.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(p1.context_window, Some(1_000_000));
+        assert_eq!(
+            p1.quad,
+            ClaudeUsageQuad {
+                input: 8_120,
+                output: 58_160,
+                cache_read: 547_015,
+                cache_write: 168_085,
+            }
+        );
+        assert!((p1.reported_cost_usd.expect("p1 cost") - 2.8186).abs() < 1e-9);
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].model, "deepseek-v4.1-flash");
+        assert_eq!(
+            a1[0].quad,
+            ClaudeUsageQuad {
+                input: 247_359,
+                output: 37_797,
+                cache_read: 0,
+                cache_write: 0,
+            }
+        );
+        assert!((a1[0].reported_cost_usd.expect("a1 cost") - 0.1084).abs() < 1e-9);
+
+        // Turn 2: primary grows monotonically, auxiliary model stays identical -> aux MUST NOT re-emit.
+        let turn2 = json!({
+            "type": "result",
+            "total_cost_usd": 3.1948,
+            "usage": {
+                "input_tokens": 132,
+                "output_tokens": 4_118,
+                "cache_read_input_tokens": 114_372,
+                "cache_creation_input_tokens": 17_109
+            },
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 8_252,
+                    "outputTokens": 62_278,
+                    "cacheReadInputTokens": 661_387,
+                    "cacheCreationInputTokens": 185_194,
+                    "costUSD": 3.0864,
+                    "contextWindow": 1_000_000
+                },
+                "deepseek-v4.1-flash": {
+                    "inputTokens": 247_359,
+                    "outputTokens": 37_797,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "costUSD": 0.1084,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+        let (p2, a2) = tracker.extract_turn_usages(
+            &turn2,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p2 = p2.expect("turn 2 primary");
+        assert_eq!(p2.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            p2.quad,
+            ClaudeUsageQuad {
+                input: 132,
+                output: 4_118,
+                cache_read: 114_372,
+                cache_write: 17_109,
+            }
+        );
+        assert!((p2.reported_cost_usd.expect("p2 cost") - (3.0864 - 2.8186)).abs() < 1e-9);
+        assert!(
+            a2.is_empty(),
+            "unchanged aux model must not re-emit on turn 2"
+        );
+
+        // Turn 3: both primary and aux advance monotonically -> both emit exact Turn 3 deltas.
+        let turn3 = json!({
+            "type": "result",
+            "total_cost_usd": 9.4797,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 25_885,
+                    "outputTokens": 167_783,
+                    "cacheReadInputTokens": 2_115_586,
+                    "cacheCreationInputTokens": 635_124,
+                    "costUSD": 9.3513,
+                    "contextWindow": 1_000_000
+                },
+                "deepseek-v4.1-flash": {
+                    "inputTokens": 250_311,
+                    "outputTokens": 55_265,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "costUSD": 0.1284,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+        let (p3, a3) = tracker.extract_turn_usages(
+            &turn3,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p3 = p3.expect("turn 3 primary");
+        assert_eq!(
+            p3.quad,
+            ClaudeUsageQuad {
+                input: 17_633,
+                output: 105_505,
+                cache_read: 1_454_199,
+                cache_write: 449_930,
+            }
+        );
+        assert!((p3.reported_cost_usd.expect("p3 cost") - (9.3513 - 3.0864)).abs() < 1e-9);
+        assert_eq!(a3.len(), 1);
+        assert_eq!(a3[0].model, "deepseek-v4.1-flash");
+        assert_eq!(
+            a3[0].quad,
+            ClaudeUsageQuad {
+                input: 2_952,
+                output: 17_468,
+                cache_read: 0,
+                cache_write: 0,
+            }
+        );
+        assert!((a3[0].reported_cost_usd.expect("a3 cost") - (0.1284 - 0.1084)).abs() < 1e-9);
+
+        // Conservation check: sum of emitted deltas across all 3 turns equals Turn 3 cumulative.
+        let total_opus_cr = p1.quad.cache_read + p2.quad.cache_read + p3.quad.cache_read;
+        let total_opus_cost = p1.reported_cost_usd.expect("p1 reported cost")
+            + p2.reported_cost_usd.expect("p2 reported cost")
+            + p3.reported_cost_usd.expect("p3 reported cost");
+        assert_eq!(total_opus_cr, 2_115_586);
+        assert!((total_opus_cost - 9.3513).abs() < 1e-9);
+
+        let total_ds_in = a1[0].quad.input + a3[0].quad.input;
+        let total_ds_cost = a1[0].reported_cost_usd.expect("a1 reported cost")
+            + a3[0].reported_cost_usd.expect("a3 reported cost");
+        assert_eq!(total_ds_in, 250_311);
+        assert!((total_ds_cost - 0.1284).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_drops_duplicate_noop_result_frame() {
+        let mut tracker = ClaudeResultUsageTracker::new(false);
+        let frame = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 120,
+                "cache_read_input_tokens": 10_000,
+                "cache_creation_input_tokens": 1_000
+            },
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 500,
+                    "outputTokens": 120,
+                    "cacheReadInputTokens": 10_000,
+                    "cacheCreationInputTokens": 1_000,
+                    "costUSD": 0.12
+                }
+            }
+        });
+        assert!(
+            tracker
+                .extract_turn_usages(&frame, Some("claude-opus-5-5"), ClaudeUsageQuad::default())
+                .0
+                .is_some()
+        );
+        // Repeating the identical result frame must not fall back to `result.usage` or re-emit.
+        let (dup_primary, dup_aux) = tracker.extract_turn_usages(
+            &frame,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        assert!(dup_primary.is_none());
+        assert!(dup_aux.is_empty());
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_historical_replay_seeds_baseline_before_live_turn() {
+        let mut tracker = ClaudeResultUsageTracker::new(true);
+        let historical_turn10 = json!({
+            "type": "result",
+            "total_cost_usd": 5.00,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 10_000,
+                    "outputTokens": 50_000,
+                    "cacheReadInputTokens": 2_000_000,
+                    "cacheCreationInputTokens": 300_000,
+                    "costUSD": 5.00
+                }
+            }
+        });
+        tracker.observe_historical_result(&historical_turn10);
+
+        let live_turn11 = json!({
+            "type": "result",
+            "total_cost_usd": 5.45,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 10_800,
+                    "outputTokens": 51_200,
+                    "cacheReadInputTokens": 2_250_000,
+                    "cacheCreationInputTokens": 320_000,
+                    "costUSD": 5.45
+                }
+            }
+        });
+        let (primary, extras) = tracker.extract_turn_usages(
+            &live_turn11,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let primary = primary.expect("live turn 11 primary");
+        assert_eq!(
+            primary.quad,
+            ClaudeUsageQuad {
+                input: 800,
+                output: 1_200,
+                cache_read: 250_000,
+                cache_write: 20_000,
+            }
+        );
+        assert!((primary.reported_cost_usd.expect("delta cost") - 0.45).abs() < 1e-9);
+        assert!(extras.is_empty());
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_reattach_without_baseline_falls_back_safely_then_diffs_next_turn()
+     {
+        // Case A: top-level per-turn `result.usage` is present on Turn 11 cold reattach.
+        let mut tracker = ClaudeResultUsageTracker::new(true);
+        let turn11 = json!({
+            "type": "result",
+            "total_cost_usd": 50.0,
+            "usage": {
+                "input_tokens": 2_000,
+                "output_tokens": 400,
+                "cache_read_input_tokens": 60_000,
+                "cache_creation_input_tokens": 5_000
+            },
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 200_000,
+                    "outputTokens": 900_000,
+                    "cacheReadInputTokens": 60_000_000,
+                    "cacheCreationInputTokens": 8_000_000,
+                    "costUSD": 48.0,
+                    "contextWindow": 1_000_000
+                },
+                "claude-haiku-4-5": {
+                    "inputTokens": 30_000,
+                    "outputTokens": 10_000,
+                    "cacheReadInputTokens": 500_000,
+                    "cacheCreationInputTokens": 0,
+                    "costUSD": 2.0,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+        let (p11, a11) = tracker.extract_turn_usages(
+            &turn11,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p11 = p11.expect("reattach turn 11 primary");
+        assert_eq!(p11.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            p11.quad,
+            ClaudeUsageQuad {
+                input: 2_000,
+                output: 400,
+                cache_read: 60_000,
+                cache_write: 5_000,
+            }
+        );
+        assert!(p11.reported_cost_usd.is_none());
+        assert!(a11.is_empty());
+
+        // Turn 12 now diffs cleanly from the seeded Turn 11 `modelUsage` baseline.
+        let turn12 = json!({
+            "type": "result",
+            "total_cost_usd": 50.65,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 201_500,
+                    "outputTokens": 900_900,
+                    "cacheReadInputTokens": 60_200_000,
+                    "cacheCreationInputTokens": 8_010_000,
+                    "costUSD": 48.60,
+                    "contextWindow": 1_000_000
+                },
+                "claude-haiku-4-5": {
+                    "inputTokens": 31_000,
+                    "outputTokens": 10_500,
+                    "cacheReadInputTokens": 540_000,
+                    "cacheCreationInputTokens": 0,
+                    "costUSD": 2.05,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+        let (p12, a12) = tracker.extract_turn_usages(
+            &turn12,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p12 = p12.expect("turn 12 primary");
+        assert_eq!(
+            p12.quad,
+            ClaudeUsageQuad {
+                input: 1_500,
+                output: 900,
+                cache_read: 200_000,
+                cache_write: 10_000,
+            }
+        );
+        assert!((p12.reported_cost_usd.expect("p12 cost") - 0.60).abs() < 1e-9);
+        assert_eq!(a12.len(), 1);
+        assert_eq!(a12[0].model, "claude-haiku-4-5");
+        assert_eq!(
+            a12[0].quad,
+            ClaudeUsageQuad {
+                input: 1_000,
+                output: 500,
+                cache_read: 40_000,
+                cache_write: 0,
+            }
+        );
+        assert!((a12[0].reported_cost_usd.expect("a12 cost") - 0.05).abs() < 1e-9);
+
+        // Case B: if `result.usage` is omitted on cold reattach, falls back to step_usage_sum.
+        let mut tracker_steps = ClaudeResultUsageTracker::new(true);
+        let turn_no_top = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 200_000,
+                    "outputTokens": 900_000,
+                    "cacheReadInputTokens": 60_000_000,
+                    "cacheCreationInputTokens": 8_000_000,
+                    "costUSD": 48.0
+                }
+            }
+        });
+        let step_sum = ClaudeUsageQuad {
+            input: 350,
+            output: 95,
+            cache_read: 18_000,
+            cache_write: 1_200,
+        };
+        let (p_step, a_step) =
+            tracker_steps.extract_turn_usages(&turn_no_top, Some("claude-opus-5-5"), step_sum);
+        let p_step = p_step.expect("step sum fallback");
+        assert_eq!(p_step.quad, step_sum);
+        assert!(p_step.reported_cost_usd.is_none());
+        assert!(a_step.is_empty());
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_handles_counter_reset_and_fresh_process_reset() {
+        let mut tracker = ClaudeResultUsageTracker::new(false);
+        let turn1 = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 5_000,
+                    "outputTokens": 1_000,
+                    "cacheReadInputTokens": 100_000,
+                    "cacheCreationInputTokens": 10_000,
+                    "costUSD": 1.20
+                }
+            }
+        });
+        assert!(
+            tracker
+                .extract_turn_usages(&turn1, Some("claude-opus-5-5"), ClaudeUsageQuad::default())
+                .0
+                .is_some()
+        );
+
+        // Non-cumulative / counter-reset frame returns lower numbers directly instead of 0.
+        let reset_turn = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 400,
+                    "outputTokens": 80,
+                    "cacheReadInputTokens": 5_000,
+                    "cacheCreationInputTokens": 500,
+                    "costUSD": 0.08
+                }
+            }
+        });
+        let (p_reset, _) = tracker.extract_turn_usages(
+            &reset_turn,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p_reset = p_reset.expect("reset turn primary");
+        assert_eq!(
+            p_reset.quad,
+            ClaudeUsageQuad {
+                input: 400,
+                output: 80,
+                cache_read: 5_000,
+                cache_write: 500,
+            }
+        );
+        assert!((p_reset.reported_cost_usd.expect("reset cost") - 0.08).abs() < 1e-9);
+
+        // Fresh process reset clears prior baseline completely.
+        tracker.reset_for_fresh_process();
+        let fresh_turn = json!({
+            "type": "result",
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 600,
+                    "outputTokens": 90,
+                    "cacheReadInputTokens": 6_000,
+                    "cacheCreationInputTokens": 600,
+                    "costUSD": 0.11
+                }
+            }
+        });
+        let (p_fresh, _) = tracker.extract_turn_usages(
+            &fresh_turn,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        let p_fresh = p_fresh.expect("fresh turn primary");
+        assert_eq!(
+            p_fresh.quad,
+            ClaudeUsageQuad {
+                input: 600,
+                output: 90,
+                cache_read: 6_000,
+                cache_write: 600,
+            }
+        );
+        assert!((p_fresh.reported_cost_usd.expect("fresh cost") - 0.11).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_diffs_total_cost_usd_only_for_single_model_when_cost_usd_absent()
+    {
+        let mut tracker = ClaudeResultUsageTracker::new(false);
+        let t1 = json!({
+            "type": "result",
+            "total_cost_usd": 0.10,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 1_000,
+                    "outputTokens": 200,
+                    "cacheReadInputTokens": 10_000,
+                    "cacheCreationInputTokens": 1_000
+                }
+            }
+        });
+        let (p1, _) =
+            tracker.extract_turn_usages(&t1, Some("claude-opus-5-5"), ClaudeUsageQuad::default());
+        assert!((p1.expect("p1").reported_cost_usd.expect("c1") - 0.10).abs() < 1e-9);
+
+        let t2 = json!({
+            "type": "result",
+            "total_cost_usd": 0.35,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 1_500,
+                    "outputTokens": 350,
+                    "cacheReadInputTokens": 25_000,
+                    "cacheCreationInputTokens": 2_000
+                }
+            }
+        });
+        let (p2, _) =
+            tracker.extract_turn_usages(&t2, Some("claude-opus-5-5"), ClaudeUsageQuad::default());
+        assert!((p2.expect("p2").reported_cost_usd.expect("c2") - 0.25).abs() < 1e-9);
+
+        // When multiple active models report in the same turn without per-model `costUSD`,
+        // top-level `total_cost_usd` must NOT be attributed to primary so aux rows avoid double-counting.
+        let t3_multi = json!({
+            "type": "result",
+            "total_cost_usd": 0.80,
+            "modelUsage": {
+                "claude-opus-5-5": {
+                    "inputTokens": 2_000,
+                    "outputTokens": 500,
+                    "cacheReadInputTokens": 40_000,
+                    "cacheCreationInputTokens": 3_000
+                },
+                "claude-haiku-4-5": {
+                    "inputTokens": 800,
+                    "outputTokens": 150,
+                    "cacheReadInputTokens": 12_000,
+                    "cacheCreationInputTokens": 0
+                }
+            }
+        });
+        let (p3, a3) = tracker.extract_turn_usages(
+            &t3_multi,
+            Some("claude-opus-5-5"),
+            ClaudeUsageQuad::default(),
+        );
+        assert!(p3.expect("p3").reported_cost_usd.is_none());
+        assert_eq!(a3.len(), 1);
+        assert!(a3[0].reported_cost_usd.is_none());
+    }
+
+    #[test]
+    fn claude_result_usage_tracker_diffs_total_cost_usd_without_model_usage() {
+        let mut tracker = ClaudeResultUsageTracker::new(false);
+        let t1 = json!({
+            "type": "result",
+            "total_cost_usd": 0.12
+        });
+        let q1 = ClaudeUsageQuad {
+            input: 500,
+            output: 100,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        let (p1, _) = tracker.extract_turn_usages(&t1, Some("claude-sonnet-4-6"), q1);
+        assert!((p1.expect("p1").reported_cost_usd.expect("c1") - 0.12).abs() < 1e-9);
+
+        let t2 = json!({
+            "type": "result",
+            "total_cost_usd": 0.30
+        });
+        let q2 = ClaudeUsageQuad {
+            input: 600,
+            output: 120,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        let (p2, _) = tracker.extract_turn_usages(&t2, Some("claude-sonnet-4-6"), q2);
+        assert!((p2.expect("p2").reported_cost_usd.expect("c2") - 0.18).abs() < 1e-9);
+
+        let t3 = json!({
+            "type": "result",
+            "total_cost_usd": 0.45,
+            "usage": {
+                "input_tokens": 700,
+                "output_tokens": 140
+            }
+        });
+        let (p3, _) =
+            tracker.extract_turn_usages(&t3, Some("claude-sonnet-4-6"), ClaudeUsageQuad::default());
+        let p3 = p3.expect("p3");
+        assert_eq!(p3.quad.input, 700);
+        assert!((p3.reported_cost_usd.expect("c3") - 0.15).abs() < 1e-9);
     }
 
     #[test]

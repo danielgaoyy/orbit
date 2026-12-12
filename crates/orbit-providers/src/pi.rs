@@ -554,12 +554,167 @@ struct PendingExtensionRequest {
     source_shim_seq: u64,
 }
 
+#[derive(Debug, Default, Clone, PartialEq)]
+struct PiStepUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    official_cost_usd: Option<f64>,
+    model: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct PiTurnUsageAccumulator {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    last_call_prompt_tokens: Option<u64>,
+    model: Option<String>,
+    total_steps: u32,
+    official_cost_steps: u32,
+    official_cost_sum_usd: f64,
+}
+
+impl PiTurnUsageAccumulator {
+    fn record_step(&mut self, step: PiStepUsage) {
+        if step.input_tokens == 0
+            && step.output_tokens == 0
+            && step.cache_read_tokens == 0
+            && step.cache_write_tokens == 0
+        {
+            return;
+        }
+        self.input_tokens = self.input_tokens.saturating_add(step.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(step.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(step.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(step.cache_write_tokens);
+        let call_prompt = step
+            .input_tokens
+            .saturating_add(step.cache_read_tokens)
+            .saturating_add(step.cache_write_tokens);
+        if call_prompt > 0 {
+            self.last_call_prompt_tokens = Some(call_prompt);
+        }
+        if step.model.is_some() {
+            self.model = step.model;
+        }
+        self.total_steps = self.total_steps.saturating_add(1);
+        if let Some(cost) = step.official_cost_usd {
+            self.official_cost_steps = self.official_cost_steps.saturating_add(1);
+            self.official_cost_sum_usd += cost;
+        }
+    }
+
+    fn reported_cost_usd(&self) -> Option<f64> {
+        (self.total_steps > 0
+            && self.official_cost_steps == self.total_steps
+            && self.official_cost_sum_usd.is_finite()
+            && self.official_cost_sum_usd > 0.0)
+            .then_some(self.official_cost_sum_usd)
+    }
+
+    fn is_non_zero(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read_tokens > 0
+            || self.cache_write_tokens > 0
+    }
+
+    fn to_progress_event(&self) -> Option<DriverEvent> {
+        self.is_non_zero().then(|| DriverEvent::TurnUsageProgress {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reported_cost_usd: self.reported_cost_usd(),
+            model: self.model.clone(),
+        })
+    }
+
+    fn into_turn_usage(self) -> Option<DriverEvent> {
+        self.is_non_zero().then(|| {
+            let reported_cost_usd = self.reported_cost_usd();
+            DriverEvent::TurnUsage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                last_call_prompt_tokens: self.last_call_prompt_tokens,
+                context_window_tokens: None,
+                reported_cost_usd,
+                model: self.model,
+            }
+        })
+    }
+}
+
+fn parse_pi_message_usage(msg: &Value) -> Option<PiStepUsage> {
+    let usage = msg.get("usage")?;
+    let input_tokens = usage
+        .get("input")
+        .or_else(|| usage.get("inputTokens"))
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output")
+        .or_else(|| usage.get("outputTokens"))
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read_tokens = usage
+        .get("cacheRead")
+        .or_else(|| usage.get("cache_read"))
+        .or_else(|| usage.get("cacheReadInputTokens"))
+        .or_else(|| usage.get("cache_read_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write_tokens = usage
+        .get("cacheWrite")
+        .or_else(|| usage.get("cache_write"))
+        .or_else(|| usage.get("cacheCreationInputTokens"))
+        .or_else(|| usage.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0
+    {
+        return None;
+    }
+    let official_cost_usd = usage
+        .pointer("/cost/total")
+        .or_else(|| usage.get("costUsd"))
+        .or_else(|| usage.get("cost_usd"))
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c > 0.0);
+    let model = msg
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(PiStepUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        official_cost_usd,
+        model,
+    })
+}
+
 /// Preserves an actively running foreground turn and its live streaming accumulators while
 /// cold-reattach replays unconfirmed frames from an earlier settled historical turn (R20-04).
 struct SuspendedPiLiveTurn {
     turn_id: String,
     message_ids: Vec<String>,
     seg_state: PiStreamSegmentState,
+    turn_usage: PiTurnUsageAccumulator,
 }
 
 struct PiBootState {
@@ -1055,6 +1210,7 @@ struct PiActorState {
     pending_handoff_context: Option<String>,
     active_turn_id: Option<String>,
     seg_state: PiStreamSegmentState,
+    turn_usage: PiTurnUsageAccumulator,
     pending_ext_reqs: HashMap<String, PendingExtensionRequest>,
     suspended_live_turn: Option<SuspendedPiLiveTurn>,
     pending_control_batches: HashMap<String, PendingControlBatch<PiSettingEffect>>,
@@ -1087,6 +1243,7 @@ impl PiActorState {
         self.core.active_turn_message_ids = u.message_ids;
         self.seg_state.reset_for_turn(&u.turn_id);
         self.seg_state.current_frame_seq = cur_frame_seq;
+        self.turn_usage = PiTurnUsageAccumulator::default();
         emit_turn_running_dispatched(
             &self.evt_tx,
             &u.turn_id,
@@ -1117,6 +1274,7 @@ impl PiActorState {
                 already.message_ids
             };
             self.seg_state = suspended.seg_state;
+            self.turn_usage = suspended.turn_usage;
         } else {
             self.active_turn_id = Some(already.turn_id.clone());
             self.core.active_turn_message_ids = already.message_ids;
@@ -1128,6 +1286,7 @@ impl PiActorState {
                 .unwrap_or(0);
             self.seg_state
                 .reset_for_turn_with_step(&already.turn_id, step_seq);
+            self.turn_usage = PiTurnUsageAccumulator::default();
             if hydrate_open_segments {
                 self.seg_state.hydrate_turn_open_segments(
                     &already.turn_id,
@@ -1160,6 +1319,7 @@ impl PiActorState {
         self.active_turn_id = Some(suspended.turn_id.clone());
         self.core.active_turn_message_ids = suspended.message_ids;
         self.seg_state = suspended.seg_state;
+        self.turn_usage = suspended.turn_usage;
         emit_turn_activated(&self.evt_tx, &suspended.turn_id, None).await;
     }
 
@@ -1207,6 +1367,7 @@ impl PiActorState {
         self.active_turn_id = Some(next_q.turn_id.clone());
         self.core.active_turn_message_ids = next_q.message_ids;
         self.seg_state.reset_for_turn(&next_q.turn_id);
+        self.turn_usage = PiTurnUsageAccumulator::default();
         emit_turn_running_dispatched(
             &self.evt_tx,
             &next_q.turn_id,
@@ -1516,6 +1677,7 @@ async fn run_pi_actor_with_readiness(
         pending_handoff_context,
         active_turn_id,
         seg_state,
+        turn_usage: PiTurnUsageAccumulator::default(),
         pending_ext_reqs,
         suspended_live_turn: None,
         pending_control_batches: HashMap::new(),
@@ -1952,6 +2114,7 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
             state.active_turn_id = Some(turn_id.clone());
             state.core.active_turn_message_ids = message_ids;
             state.seg_state.reset_for_turn(&turn_id);
+            state.turn_usage = PiTurnUsageAccumulator::default();
             if let Some(ref receipt) = delivery_receipt {
                 receipt
                     .acknowledge_on(message_id, &state.evt_tx, &turn_id)
@@ -2376,6 +2539,7 @@ async fn handle_pi_stdout_line(
                     turn_id: live_tid,
                     message_ids: std::mem::take(&mut state.core.active_turn_message_ids),
                     seg_state: std::mem::take(&mut state.seg_state),
+                    turn_usage: std::mem::take(&mut state.turn_usage),
                 });
             } else {
                 if let Some(prev_tid) = state.active_turn_id.as_ref() {
@@ -2619,6 +2783,7 @@ async fn handle_pi_stdout_line(
                 let tid = format!("pi_turn_{}", uuid::Uuid::new_v4().simple());
                 state.active_turn_id = Some(tid.clone());
                 state.seg_state.reset_for_turn(&tid);
+                state.turn_usage = PiTurnUsageAccumulator::default();
                 let _ = state
                     .evt_tx
                     .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -2662,6 +2827,23 @@ async fn handle_pi_stdout_line(
                 }
                 state.seg_state.clear_active_thought();
                 state.seg_state.emitted_text_in_message = false;
+                if !state.core.active_turn_is_historical_recovery
+                    && let Some(step) = parse_pi_message_usage(msg)
+                {
+                    state.turn_usage.record_step(step);
+                    if let Some(call_prompt) = state.turn_usage.last_call_prompt_tokens {
+                        let _ = state
+                            .evt_tx
+                            .send(DriverEvent::ContextTelemetry {
+                                prompt_tokens: call_prompt,
+                                context_window_tokens: None,
+                            })
+                            .await;
+                    }
+                    if let Some(progress) = state.turn_usage.to_progress_event() {
+                        let _ = state.evt_tx.send(progress).await;
+                    }
+                }
             }
         }
         "tool_execution_start" | "tool_execution_update" => {
@@ -2743,6 +2925,12 @@ async fn handle_pi_stdout_line(
                     .insert(tid.clone(), state.seg_state.step_seq);
             }
             state.seg_state.finalize_all_messages(&state.evt_tx).await;
+            let settled_usage = std::mem::take(&mut state.turn_usage);
+            if !state.core.active_turn_is_historical_recovery
+                && let Some(usage_evt) = settled_usage.into_turn_usage()
+            {
+                let _ = state.evt_tx.send(usage_evt).await;
+            }
             let finished_tid = state.active_turn_id.take();
             if !state.core.active_turn_is_historical_recovery {
                 state.pending_ext_reqs.clear();
@@ -4464,5 +4652,93 @@ done
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         shim_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pi_message_usage_parses_omp_fields_accumulates_steps_and_preserves_official_cost() {
+        let mut accum = PiTurnUsageAccumulator::default();
+        let msg1 = json!({
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "usage": {
+                "input": 400,
+                "output": 120,
+                "cacheRead": 12_000,
+                "cacheWrite": 300,
+                "cost": { "total": 0.015 }
+            }
+        });
+        let step1 = parse_pi_message_usage(&msg1).expect("step1");
+        accum.record_step(step1);
+
+        let msg2 = json!({
+            "role": "assistant",
+            "model": "claude-opus-4-6",
+            "usage": {
+                "input": 100,
+                "output": 80,
+                "cacheRead": 12_400,
+                "cacheWrite": 0,
+                "cost": { "total": 0.011 }
+            }
+        });
+        let step2 = parse_pi_message_usage(&msg2).expect("step2");
+        accum.record_step(step2);
+
+        match accum.to_progress_event().expect("progress") {
+            DriverEvent::TurnUsageProgress {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reported_cost_usd,
+                model,
+            } => {
+                assert_eq!(input_tokens, 500);
+                assert_eq!(output_tokens, 200);
+                assert_eq!(cache_read_tokens, 24_400);
+                assert_eq!(cache_write_tokens, 300);
+                assert!((reported_cost_usd.expect("official cost") - 0.026).abs() < 1e-9);
+                assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
+            }
+            other => panic!("expected TurnUsageProgress, got {other:?}"),
+        }
+
+        match accum.into_turn_usage().expect("turn usage") {
+            DriverEvent::TurnUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                last_call_prompt_tokens,
+                reported_cost_usd,
+                model,
+                ..
+            } => {
+                assert_eq!(input_tokens, 500);
+                assert_eq!(output_tokens, 200);
+                assert_eq!(cache_read_tokens, 24_400);
+                assert_eq!(cache_write_tokens, 300);
+                assert_eq!(last_call_prompt_tokens, Some(12_500));
+                assert!((reported_cost_usd.expect("official cost") - 0.026).abs() < 1e-9);
+                assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
+            }
+            other => panic!("expected TurnUsage, got {other:?}"),
+        }
+
+        // Zero cost.total falls back to None so pricing table handles uncatalogued paid models
+        let unknown_cost_msg = json!({
+            "role": "assistant",
+            "model": "deepseek-v4-pro",
+            "usage": {
+                "input": 200,
+                "output": 50,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "cost": { "total": 0.0 }
+            }
+        });
+        let step_unknown = parse_pi_message_usage(&unknown_cost_msg).expect("unknown cost step");
+        assert!(step_unknown.official_cost_usd.is_none());
     }
 }

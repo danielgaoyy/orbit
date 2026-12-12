@@ -301,6 +301,48 @@ pub struct GitGeneratedCommitMessage {
     pub generator: String,
 }
 
+/// Single Git branch entry returned by `WireMessage::GitListBranches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchInfo {
+    pub name: String,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committer_date: Option<String>,
+    /// Absolute worktree path if this branch is currently checked out in another linked worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_worktree_path: Option<String>,
+}
+
+/// Branch inventory returned by `WireMessage::GitListBranches` via `GitCollabQueryResult::Branches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchListResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    #[serde(default)]
+    pub detached_head: bool,
+    #[serde(default)]
+    pub is_worktree: bool,
+    #[serde(default)]
+    pub branches: Vec<GitBranchInfo>,
+}
+
+/// Result payload returned by `WireMessage::GitBranchCheckedOut`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCheckoutBranchResult {
+    pub branch: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
+}
+
 /// Typed read-only query payload returned by `WireMessage::GitCollabResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -310,4 +352,5 @@ pub enum GitCollabQueryResult {
     ConflictList(GitConflictListResult),
     PrStatus(GitPrStatus),
     CommitMessage(GitGeneratedCommitMessage),
+    Branches(GitBranchListResult),
 }

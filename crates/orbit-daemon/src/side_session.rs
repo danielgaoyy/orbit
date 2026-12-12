@@ -1,7 +1,7 @@
 //! Daemon-managed warm `/btw` Side Session Pool, predictive pre-warm, real cancellation,
 //! SQLite persistence, and one-click Promote-to-Session orchestration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use orbit_protocol::{
     SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
     SideQuestionEventPayload, SideQuestionQuote, SideQuestionStepRecord, SideQuestionStepStatus,
     SideQuestionThreadSnapshot, SideQuestionUsage, SideQuestionWriteBlockNotice, WorkspaceSummary,
-    WorktreeCreateMode, canonical_side_question_scope_key,
+    WorktreeCreateMode, canonical_side_question_scope_key_with_thread,
 };
 use orbit_providers::side_session::{
     DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SharedCodexSideServer,
@@ -32,7 +32,7 @@ use crate::side_context::{
     build_promotion_initial_prompt, build_warm_side_turn_prompt, capture_workspace_git_brief,
 };
 
-const MAX_WARM_SIDE_SESSIONS: usize = 3;
+const MAX_WARM_SIDE_SESSIONS: usize = 6;
 const IDLE_PREWARMED_TTL: Duration = Duration::from_secs(120);
 const IDLE_ACTIVE_TTL: Duration = Duration::from_secs(600);
 const SIDE_TURN_IDLE_TIMEOUT: Duration = DEFAULT_SIDE_TURN_IDLE_TIMEOUT;
@@ -95,6 +95,7 @@ pub struct DaemonAskSideQuestionParams {
     pub request_id: Uuid,
     pub agent_id: Option<String>,
     pub cwd: String,
+    pub thread_key: Option<String>,
     pub provider: ProviderKind,
     pub acp_agent_id: Option<String>,
     pub model: Option<String>,
@@ -282,6 +283,16 @@ impl SideSessionManager {
             }
         }
 
+        // Best-effort prune of idle unreferenced per-scope spawn locks.
+        let active_scopes: HashSet<String> = {
+            let pool = self.sessions.lock().await;
+            pool.keys().cloned().collect()
+        };
+        {
+            let mut locks = self.spawn_locks.lock().await;
+            locks.retain(|k, lock| active_scopes.contains(k) || Arc::strong_count(lock) > 1);
+        }
+
         // Best-effort prune of expired (>7d) persisted side threads outside timeline_events.
         let cutoff = Utc::now().timestamp_millis() - SIDE_QUESTION_RETENTION_MS;
         let store = Arc::clone(&self.store);
@@ -298,6 +309,7 @@ impl SideSessionManager {
         &self,
         agent_id: Option<&str>,
         requested_cwd: &str,
+        thread_key: Option<&str>,
         requested_provider: ProviderKind,
         requested_acp_agent_id: Option<&str>,
         requested_model: Option<&str>,
@@ -388,9 +400,10 @@ impl SideSessionManager {
             extra_dirs.push(attachments_dir);
         }
 
-        let scope_key = canonical_side_question_scope_key(
+        let scope_key = canonical_side_question_scope_key_with_thread(
             parent.as_ref().map(|p| p.agent_id.as_str()).or(agent_id),
             &effective_cwd_str,
+            thread_key,
         );
 
         ResolvedSideTarget {
@@ -802,6 +815,7 @@ impl SideSessionManager {
         &self,
         agent_id: Option<&str>,
         cwd: &str,
+        thread_key: Option<&str>,
         provider: ProviderKind,
         acp_agent_id: Option<&str>,
         model: Option<&str>,
@@ -812,6 +826,7 @@ impl SideSessionManager {
             .resolve_target_context(
                 agent_id,
                 cwd,
+                thread_key,
                 provider,
                 acp_agent_id,
                 model,
@@ -844,8 +859,9 @@ impl SideSessionManager {
         &self,
         agent_id: Option<&str>,
         cwd: &str,
+        thread_key: Option<&str>,
     ) -> Result<Option<SideQuestionThreadSnapshot>, String> {
-        let scope_key = canonical_side_question_scope_key(agent_id, cwd);
+        let scope_key = canonical_side_question_scope_key_with_thread(agent_id, cwd, thread_key);
         let warm = {
             let pool = self.sessions.lock().await;
             pool.get(&scope_key).is_some_and(|e| e.handle.is_alive())
@@ -874,9 +890,10 @@ impl SideSessionManager {
         &self,
         agent_id: Option<&str>,
         cwd: &str,
+        thread_key: Option<&str>,
         clear_history: bool,
     ) -> Result<(), String> {
-        let scope_key = canonical_side_question_scope_key(agent_id, cwd);
+        let scope_key = canonical_side_question_scope_key_with_thread(agent_id, cwd, thread_key);
         let removed = self.sessions.lock().await.remove(&scope_key);
         if let Some(entry) = removed {
             entry.handle.cancel_active();
@@ -885,6 +902,14 @@ impl SideSessionManager {
             }
         }
         if clear_history {
+            let mut locks = self.spawn_locks.lock().await;
+            if locks
+                .get(&scope_key)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            {
+                locks.remove(&scope_key);
+            }
+            drop(locks);
             let store = Arc::clone(&self.store);
             let sk = scope_key.clone();
             tokio::task::spawn_blocking(move || store.delete_side_question_thread_by_scope(&sk))
@@ -901,11 +926,12 @@ impl SideSessionManager {
         &self,
         agent_id: Option<&str>,
         cwd: &str,
+        thread_key: Option<&str>,
         target: ForkTarget,
         title: Option<String>,
         initial_prompt: Option<String>,
     ) -> Result<(AgentSummary, Option<WorkspaceSummary>), String> {
-        let thread = self.get_thread(agent_id, cwd).await?;
+        let thread = self.get_thread(agent_id, cwd, thread_key).await?;
         let entries = thread.as_ref().map(|t| t.entries.as_slice()).unwrap_or(&[]);
         let handoff_prompt = build_promotion_initial_prompt(entries, initial_prompt.as_deref());
 
@@ -1000,8 +1026,11 @@ impl SideSessionManager {
         params: DaemonAskSideQuestionParams,
         event_tx: mpsc::Sender<(String, String, String, SideQuestionEventPayload)>,
     ) -> Result<SideAskOutcome, SideAskFailure> {
-        let initial_scope =
-            canonical_side_question_scope_key(params.agent_id.as_deref(), &params.cwd);
+        let initial_scope = canonical_side_question_scope_key_with_thread(
+            params.agent_id.as_deref(),
+            &params.cwd,
+            params.thread_key.as_deref(),
+        );
         let initial_entry_id = params
             .entry_id
             .clone()
@@ -1023,6 +1052,7 @@ impl SideSessionManager {
             .resolve_target_context(
                 params.agent_id.as_deref(),
                 &params.cwd,
+                params.thread_key.as_deref(),
                 params.provider,
                 params.acp_agent_id.as_deref(),
                 params.model.as_deref(),
@@ -1057,6 +1087,7 @@ impl SideSessionManager {
             .get_thread(
                 target.parent.as_ref().map(|p| p.agent_id.as_str()),
                 &target.cwd_str,
+                params.thread_key.as_deref(),
             )
             .await
             .ok()

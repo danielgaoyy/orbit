@@ -295,7 +295,7 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
               providerSlots.map((slot) => {
                 const isActive = activeSlot?.slot_id === slot.slot_id;
                 const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
-                const rem = getSlotRemainingPercent(slot, quotas);
+                const remaining = getSlotRemainingPercent(slot, quotas);
                 const resetAt = getSlotResetAt(slot, quotas);
                 const resetLabel = formatResetRemaining(resetAt, resetFormatters);
                 const exhausted = isSlotExhausted(slot, quotas);
@@ -346,16 +346,16 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
                           <span className="text-signal-warning text-[11px] font-medium">
                             {t("accounts.signInAction")} →
                           </span>
-                        ) : rem !== null ? (
+                        ) : remaining !== null ? (
                           <>
                             <Progress
-                              value={Math.max(0, Math.min(100, 100 - rem))}
+                              value={Math.max(0, Math.min(100, remaining))}
                               max={100}
                               className="h-[3px] flex-1"
                               indicatorClassName={
-                                rem <= 10
+                                remaining <= 10
                                   ? "bg-signal-danger"
-                                  : rem <= 25
+                                  : remaining <= 25
                                     ? "bg-signal-warning"
                                     : "bg-ink-secondary"
                               }
@@ -363,14 +363,14 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
                             <span
                               className={cn(
                                 "shrink-0 font-mono text-[11px] tabular-nums",
-                                rem <= 10
+                                remaining <= 10
                                   ? "text-signal-danger font-medium"
-                                  : rem <= 25
+                                  : remaining <= 25
                                     ? "text-signal-warning"
                                     : "text-ink-muted",
                               )}
                             >
-                              {t("accounts.remainingPct", { pct: rem })}
+                              {t("accounts.remainingPct", { pct: remaining })}
                             </span>
                           </>
                         ) : (

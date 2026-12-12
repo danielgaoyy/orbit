@@ -38,6 +38,7 @@ function sendWebNotification(
   try {
     const notif = new Notification(opts.title, {
       body: opts.body,
+      icon: "/orbit-logo.png",
       silent: chimePlayed || !policy.soundEnabled,
       tag: opts.tag,
     });
@@ -82,10 +83,10 @@ export function dispatchDesktopNotificationWithNativeFallback(
     ? playSoftNotificationChime(opts.tone ?? "default")
     : false;
 
-  if (isTauriRuntime() && opts.hostId && opts.agentId) {
+  if (isTauriRuntime() && opts.hostId) {
     const req: NativeApprovalNotificationRequest = {
       host_id: opts.hostId,
-      agent_id: opts.agentId,
+      agent_id: opts.agentId ?? "",
       permission_request_id: opts.permissionRequestId ?? null,
       title: opts.title,
       body: opts.body,

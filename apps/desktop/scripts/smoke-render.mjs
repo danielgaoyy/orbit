@@ -713,6 +713,61 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             occupancy_percent: 0,
             segments: [],
           };
+        case "get_cached_session_telemetry":
+        case "get_session_telemetry": {
+          const aid = args.agentId ?? "ag_smoke_1";
+          return {
+            agent_id: aid,
+            last_turn: {
+              output_tps: 248,
+              ttft_ms: 600,
+              active_generation_ms: 4200,
+              total_duration_ms: 19400,
+              steps: 14,
+              model_duration_ms: 8200,
+              tool_duration_ms: 11200,
+              ttft_sum_ms: 8400,
+              ttft_samples: 14,
+              input_tokens: 14200,
+              output_tokens: 288,
+              cache_read_tokens: 11200,
+              cache_write_tokens: 400,
+              estimated_cost_usd: 0.042,
+              cost_is_official: true,
+              is_streaming: false,
+              is_estimated: false,
+              model: "claude-sonnet-4-6",
+              updated_at_ms: 1760000000000,
+            },
+            session_usage: {
+              agent_id: aid,
+              turns: 4,
+              input_tokens: 48200,
+              output_tokens: 1420,
+              cache_read_tokens: 34600,
+              cache_write_tokens: 1200,
+              estimated_cost_usd: 0.148,
+              cache_savings_usd: 0.092,
+            },
+            session_stats: {
+              turns: 4,
+              steps: 42,
+              model_duration_ms: 106000,
+              tool_duration_ms: 333000,
+              active_generation_ms: 8000,
+              ttft_sum_ms: 25200,
+              ttft_samples: 42,
+              output_tps: 248,
+              input_tokens: 74236,
+              output_tokens: 19713,
+              cache_read_tokens: 2702592,
+              cache_write_tokens: 0,
+              cost_usd: 0.18,
+              cache_savings_usd: 0.09,
+              cost_is_official: false,
+            },
+          };
+        }
         case "get_guardian_config":
         case "update_guardian_config":
           return {

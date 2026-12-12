@@ -800,6 +800,17 @@ pub enum DriverEvent {
         prompt_tokens: u64,
         context_window_tokens: Option<u64>,
     },
+    /// Live mid-turn cumulative token & optional cost update emitted after individual LLM steps.
+    /// Does NOT record a billing ledger row; only updates live runtime session telemetry.
+    TurnUsageProgress {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        #[serde(default)]
+        reported_cost_usd: Option<f64>,
+        model: Option<String>,
+    },
     /// Provider-reported token telemetry for a completed turn.
     TurnUsage {
         input_tokens: u64,
@@ -811,6 +822,8 @@ pub enum DriverEvent {
         last_call_prompt_tokens: Option<u64>,
         /// Authoritative model context window size reported by the provider, when available.
         context_window_tokens: Option<u64>,
+        #[serde(default)]
+        reported_cost_usd: Option<f64>,
         model: Option<String>,
     },
     /// Provider-reported token telemetry for a native subagent or auxiliary model call,
@@ -823,6 +836,8 @@ pub enum DriverEvent {
         cache_write_tokens: u64,
         #[serde(default)]
         last_call_prompt_tokens: Option<u64>,
+        #[serde(default)]
+        reported_cost_usd: Option<f64>,
         model: Option<String>,
     },
     /// Authoritative delivery lifecycle transition for queued/dispatched/settled/dropped

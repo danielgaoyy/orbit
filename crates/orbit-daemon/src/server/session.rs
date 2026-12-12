@@ -1212,6 +1212,13 @@ async fn run_client_session_loop(
                             catalogs,
                         })
                     }
+                    DaemonBroadcast::SessionTelemetryUpdated(telemetry) => subscribed_agents
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(&telemetry.agent_id)
+                        .then_some(WireMessage::SessionTelemetryUpdated {
+                            telemetry: Box::new(telemetry),
+                        }),
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx

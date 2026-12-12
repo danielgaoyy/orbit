@@ -286,15 +286,20 @@ export interface OrbitCrossSliceActions {
   ): void;
   openSideQuestionTab(opts?: {
     entryId?: string;
+    threadKey?: string | null;
+    newThread?: boolean;
+    title?: string;
+    skipWarm?: boolean;
     source?: SidePanelOpenSource;
     activate?: boolean;
-  }): void;
+  }): { tabId: string; threadKey: string | null; scopeKey: string };
   hydrateSideQuestionThread(
     scopeOverride?: string,
     targetOverride?: {
       hostId: string;
       agentId: string | null;
       cwd: string;
+      threadKey?: string | null;
     },
   ): Promise<void>;
   warmSideQuestionSession(
@@ -303,6 +308,7 @@ export interface OrbitCrossSliceActions {
       hostId: string;
       agentId: string | null;
       cwd: string;
+      threadKey?: string | null;
       provider?: ProviderKind;
       acpAgentId?: string | null;
       model?: string | null;
@@ -317,6 +323,7 @@ export interface OrbitCrossSliceActions {
       hostId: string;
       agentId: string | null;
       cwd: string;
+      threadKey?: string | null;
     },
   ): Promise<void>;
   promoteSideQuestionToSession(opts?: {
@@ -324,6 +331,7 @@ export interface OrbitCrossSliceActions {
     hostId?: string;
     agentId?: string | null;
     cwd?: string;
+    threadKey?: string | null;
     worktree?: boolean;
     branch?: string | null;
     baseRef?: string | null;
@@ -348,6 +356,7 @@ export interface OrbitCrossSliceActions {
     targetOverride?: {
       hostId: string;
       scopeKey?: string;
+      threadKey?: string | null;
       isDraftNewSession: boolean;
       agentId: string | null;
       workspaceCwd: string;
@@ -380,6 +389,8 @@ export interface OrbitCrossSliceActions {
   applyUiZoomState(state: Pick<UiZoomState, "zoom_percent">): void;
   setActiveTurnSendBehavior(behavior: ActiveTurnSendBehavior): void;
   setStepDisplayMode(mode: "always_collapsed" | "expand_active" | "always_expanded"): void;
+  refreshSessionTelemetry(hostId: string, agentId: string): Promise<import("@/lib/orbit-ipc").SessionTelemetrySnapshot | null>;
+  syncCachedSessionTelemetry(hostId: string, agentId: string): Promise<void>;
   inspectGitRepos(
     hostId: string,
     path: string,

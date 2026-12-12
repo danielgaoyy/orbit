@@ -203,10 +203,10 @@ async fn handle_wire_rpc_fleet_inner(
         ConfigurePersonalRouter { request_id: r, config, external_webhook_secret, activate } [pr = Arc::clone(&runtime.personal_router)] => "configure_personal_router_failed" => pr.configure(*config, external_webhook_secret, activate).await => |status| WireMessage::PersonalRouterStatusSnapshot { request_id: r, status: Box::new(status) };
         InspectProjectContext { request_id: r, cwd } [pr = Arc::clone(&runtime.personal_router)] => "inspect_project_context_failed" => pr.inspect_local_project_context(&cwd).await => |context| WireMessage::ProjectContextResponse { request_id: r, context: Box::new(context) };
         StageAttachmentChunk { request_id: r, upload_id, filename, chunk_index, total_chunks, data_b64 } [rt = Arc::clone(runtime)] => "stage_attachment_failed" => rt.attachments.ingest_chunk(upload_id, filename, chunk_index, total_chunks, data_b64).await => |res| WireMessage::AttachmentStaged { request_id: r, upload_id: res.upload_id, chunk_index: res.chunk_index, completed: res.completed, path: res.path, filename: res.filename, size_bytes: res.size_bytes };
-        WarmSideSession { request_id: r, agent_id, cwd, provider, acp_agent_id, model, effort, fast_mode } [ss = Arc::clone(&runtime.side_sessions)] => "warm_side_session_failed" => ss.warm_session(agent_id.as_deref(), &cwd, provider, acp_agent_id.as_deref(), model.as_deref(), effort, fast_mode).await => |res| WireMessage::SideSessionWarmed { request_id: r, scope_key: res.scope_key, strategy: res.strategy, synced_parent_seq: res.synced_parent_seq, warm: res.warm };
-        GetSideQuestionThread { request_id: r, agent_id, cwd } [ss = Arc::clone(&runtime.side_sessions)] => "get_side_question_thread_failed" => ss.get_thread(agent_id.as_deref(), &cwd).await => |thread| WireMessage::SideQuestionThreadLoaded { request_id: r, thread: thread.map(Box::new) };
-        ResetSideQuestionThread { request_id: r, agent_id, cwd, clear_history } [ss = Arc::clone(&runtime.side_sessions)] => "reset_side_question_thread_failed" => ss.reset_thread(agent_id.as_deref(), &cwd, clear_history).await => |()| WireMessage::Ack { request_id: r };
-        PromoteSideQuestionToSession { request_id: r, agent_id, cwd, target, title, initial_prompt } [ss = Arc::clone(&runtime.side_sessions)] => "promote_side_question_failed" => ss.promote_to_session(agent_id.as_deref(), &cwd, *target, title, initial_prompt).await => |(agent, workspace)| WireMessage::AgentForked { request_id: r, agent: Box::new(agent), workspace: workspace.map(Box::new) };
+        WarmSideSession { request_id: r, agent_id, cwd, thread_key, provider, acp_agent_id, model, effort, fast_mode } [ss = Arc::clone(&runtime.side_sessions)] => "warm_side_session_failed" => ss.warm_session(agent_id.as_deref(), &cwd, thread_key.as_deref(), provider, acp_agent_id.as_deref(), model.as_deref(), effort, fast_mode).await => |res| WireMessage::SideSessionWarmed { request_id: r, scope_key: res.scope_key, strategy: res.strategy, synced_parent_seq: res.synced_parent_seq, warm: res.warm };
+        GetSideQuestionThread { request_id: r, agent_id, cwd, thread_key } [ss = Arc::clone(&runtime.side_sessions)] => "get_side_question_thread_failed" => ss.get_thread(agent_id.as_deref(), &cwd, thread_key.as_deref()).await => |thread| WireMessage::SideQuestionThreadLoaded { request_id: r, thread: thread.map(Box::new) };
+        ResetSideQuestionThread { request_id: r, agent_id, cwd, thread_key, clear_history } [ss = Arc::clone(&runtime.side_sessions)] => "reset_side_question_thread_failed" => ss.reset_thread(agent_id.as_deref(), &cwd, thread_key.as_deref(), clear_history).await => |()| WireMessage::Ack { request_id: r };
+        PromoteSideQuestionToSession { request_id: r, agent_id, cwd, thread_key, target, title, initial_prompt } [ss = Arc::clone(&runtime.side_sessions)] => "promote_side_question_failed" => ss.promote_to_session(agent_id.as_deref(), &cwd, thread_key.as_deref(), *target, title, initial_prompt).await => |(agent, workspace)| WireMessage::AgentForked { request_id: r, agent: Box::new(agent), workspace: workspace.map(Box::new) };
         ListImChannels { request_id: r } [im = Arc::clone(&runtime.im_channels)] => "list_im_channels_failed" => im.list_snapshot().await => |s| im_snap(r, s);
         DeleteImChannel { request_id: r, channel_id } [im = Arc::clone(&runtime.im_channels)] => "delete_im_channel_failed" => im.delete_channel(&channel_id).await => |s| im_snap(r, s);
         SwitchConversationAccount { request_id: r, agent_id, target_slot_id, resume_partial_turn } [rt = Arc::clone(runtime), aid = agent_id.clone()] => "switch_conversation_account_failed" => rt.orchestrator.switch_conversation_account(&agent_id, target_slot_id, resume_partial_turn).await => |(from_slot_id, to_slot_id, generation, transfer_tier, state)| WireMessage::ConversationAccountSwitched { request_id: r, agent_id: aid, from_slot_id, to_slot_id, generation, transfer_tier, state: Box::new(state) };
@@ -892,6 +892,26 @@ async fn handle_wire_rpc_fleet_inner(
                 },
             )
         }
+        WireMessage::GetSessionTelemetry {
+            request_id,
+            agent_id,
+        } => {
+            let orch = Arc::clone(&runtime.orchestrator);
+            ctx.spawn_res(
+                request_id,
+                "session_telemetry_failed",
+                async move {
+                    run_blocking_rpc(move || {
+                        Ok::<_, String>(orch.build_session_telemetry_snapshot(&agent_id))
+                    })
+                    .await
+                },
+                move |telemetry| WireMessage::SessionTelemetryResponse {
+                    request_id,
+                    telemetry: Box::new(telemetry),
+                },
+            )
+        }
         WireMessage::GetControlOperationStatus { request_id, op_id } => {
             let orch = Arc::clone(&runtime.orchestrator);
             ctx.spawn_wire(async move {
@@ -984,6 +1004,7 @@ async fn handle_wire_rpc_fleet_inner(
                             request_id,
                             agent_id: r.agent_id,
                             cwd: r.cwd,
+                            thread_key: r.thread_key,
                             provider: r.provider,
                             acp_agent_id: r.acp_agent_id,
                             model: r.model,

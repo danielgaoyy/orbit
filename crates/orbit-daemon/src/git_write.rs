@@ -1482,7 +1482,7 @@ pub async fn commit_changes(
     })
 }
 
-async fn validate_branch_name(
+pub(crate) async fn validate_branch_name(
     repo_root: &Path,
     raw: &str,
     field: &str,

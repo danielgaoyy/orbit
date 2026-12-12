@@ -7,6 +7,7 @@ import type {
   SidePanelSplitState,
   SidePanelTab,
   SidePanelTabKind,
+  SideQuestionEntry,
 } from "./store-types.ts";
 
 export const SIDE_PANEL_STORAGE_KEY = "orbit.desktop.sidePanel.v1";
@@ -134,12 +135,167 @@ export function parseSidePanelScopeKey(
   return { kind: "agent", hostId: prefix, agentId: suffix };
 }
 
+export const SIDE_QUESTION_THREAD_SEP = "::sq:";
+
+export function sideQuestionStateScopeKey(baseScope: string, threadKey?: string | null): string {
+  const tk = threadKey?.trim();
+  return tk ? `${baseScope}${SIDE_QUESTION_THREAD_SEP}${tk}` : baseScope;
+}
+
+export function parseSideQuestionStateScopeKey(scopeKey: string): {
+  baseScope: string;
+  threadKey: string | null;
+} {
+  const idx = scopeKey.indexOf(SIDE_QUESTION_THREAD_SEP);
+  if (idx < 0) return { baseScope: scopeKey, threadKey: null };
+  const baseScope = scopeKey.slice(0, idx);
+  const threadKey = scopeKey.slice(idx + SIDE_QUESTION_THREAD_SEP.length).trim() || null;
+  return { baseScope, threadKey };
+}
+
 export function sidePanelTabScopeKey(
   tab: Pick<SidePanelTab, "hostId" | "parentHostId" | "agentId" | "parentAgentId">,
 ): SidePanelScopeKey {
   const host = tab.parentHostId || tab.hostId || "none";
   const agent = tab.agentId ?? tab.parentAgentId ?? null;
   return agent ? `${host}::${agent}` : `draft::${host}`;
+}
+
+export function sideQuestionTabStateKey(
+  tab: Pick<
+    SidePanelTab,
+    "hostId" | "parentHostId" | "agentId" | "parentAgentId" | "sideQuestionThreadKey"
+  >,
+): string {
+  return sideQuestionStateScopeKey(sidePanelTabScopeKey(tab), tab.sideQuestionThreadKey);
+}
+
+export function sideQuestionTabId(threadKey?: string | null): string {
+  const tk = threadKey?.trim();
+  return tk ? `tab:side_question:${tk}` : "tab:side_question";
+}
+
+export function createSideQuestionThreadKey(): string {
+  return `sq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function formatSideQuestionTabTitle(question?: string | null): string {
+  const normalized = (question ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return "Side Question";
+  const chars = Array.from(normalized);
+  if (chars.length <= 26) return normalized;
+  return `${chars.slice(0, 25).join("")}…`;
+}
+
+export function doesSideQuestionScopeBelongToBase(scopeKey: string, baseScope: string): boolean {
+  return scopeKey === baseScope || scopeKey.startsWith(`${baseScope}${SIDE_QUESTION_THREAD_SEP}`);
+}
+
+export function collectSideQuestionsForBaseScope(
+  byScope: Readonly<Record<string, SideQuestionEntry[]>>,
+  baseScope: string,
+): Array<{ entry: SideQuestionEntry; threadKey: string | null; stateScope: string }> {
+  const items: Array<{ entry: SideQuestionEntry; threadKey: string | null; stateScope: string }> = [];
+  for (const [scopeKey, list] of Object.entries(byScope)) {
+    if (!list || list.length === 0 || !doesSideQuestionScopeBelongToBase(scopeKey, baseScope)) {
+      continue;
+    }
+    const { threadKey } = parseSideQuestionStateScopeKey(scopeKey);
+    for (const entry of list) {
+      items.push({ entry, threadKey, stateScope: scopeKey });
+    }
+  }
+  if (items.length > 1) {
+    items.sort((a, b) => b.entry.createdAtMs - a.entry.createdAtMs);
+  }
+  return items;
+}
+
+function remapSideQuestionRecordPrefix<T>(
+  record: Record<string, T>,
+  pairs: ReadonlyArray<readonly [fromBase: string, toBase: string]>,
+  hasValue: (val: T | undefined) => boolean,
+): Record<string, T> {
+  if (pairs.length === 0) return record;
+  let next: Record<string, T> | null = null;
+  for (const [fromBase, toBase] of pairs) {
+    if (!fromBase || fromBase === toBase) continue;
+    const prefix = `${fromBase}${SIDE_QUESTION_THREAD_SEP}`;
+    const keys = Object.keys(record);
+    for (const oldKey of keys) {
+      let newKey: string | null = null;
+      if (oldKey === fromBase) {
+        newKey = toBase;
+      } else if (oldKey.startsWith(prefix)) {
+        newKey = `${toBase}${SIDE_QUESTION_THREAD_SEP}${oldKey.slice(prefix.length)}`;
+      }
+      if (!newKey) continue;
+      if (!next) next = { ...record };
+      const oldVal = next[oldKey];
+      if (hasValue(oldVal) && !hasValue(next[newKey])) {
+        next[newKey] = oldVal;
+      }
+      delete next[oldKey];
+    }
+  }
+  return next ?? record;
+}
+
+function remapSideQuestionScopeMaps(
+  s: OrbitUiState,
+  pairs: ReadonlyArray<readonly [fromBase: string, toBase: string]>,
+): {
+  changed: boolean;
+  sideQuestionsByScope: OrbitUiState["sideQuestionsByScope"];
+  sideQuestionDrafts: OrbitUiState["sideQuestionDrafts"];
+  sideQuestionMetaByScope: OrbitUiState["sideQuestionMetaByScope"];
+  sideQuestionModelOverrideByScope: OrbitUiState["sideQuestionModelOverrideByScope"];
+  sideQuestionQuotesByScope: OrbitUiState["sideQuestionQuotesByScope"];
+  sideQuestionAttachmentsByScope: OrbitUiState["sideQuestionAttachmentsByScope"];
+} {
+  const hasItems = <T>(val: readonly T[] | undefined) => Boolean(val && val.length > 0);
+  const hasText = (val: string | undefined) => Boolean(val && val.length > 0);
+  const hasDefined = <T>(val: T | undefined) => val !== undefined;
+
+  const sideQuestionsByScope = remapSideQuestionRecordPrefix(s.sideQuestionsByScope, pairs, hasItems);
+  const sideQuestionDrafts = remapSideQuestionRecordPrefix(s.sideQuestionDrafts, pairs, hasText);
+  const sideQuestionMetaByScope = remapSideQuestionRecordPrefix(
+    s.sideQuestionMetaByScope,
+    pairs,
+    hasDefined,
+  );
+  const sideQuestionModelOverrideByScope = remapSideQuestionRecordPrefix(
+    s.sideQuestionModelOverrideByScope,
+    pairs,
+    hasDefined,
+  );
+  const sideQuestionQuotesByScope = remapSideQuestionRecordPrefix(
+    s.sideQuestionQuotesByScope,
+    pairs,
+    hasItems,
+  );
+  const sideQuestionAttachmentsByScope = remapSideQuestionRecordPrefix(
+    s.sideQuestionAttachmentsByScope,
+    pairs,
+    hasItems,
+  );
+  const changed =
+    sideQuestionsByScope !== s.sideQuestionsByScope ||
+    sideQuestionDrafts !== s.sideQuestionDrafts ||
+    sideQuestionMetaByScope !== s.sideQuestionMetaByScope ||
+    sideQuestionModelOverrideByScope !== s.sideQuestionModelOverrideByScope ||
+    sideQuestionQuotesByScope !== s.sideQuestionQuotesByScope ||
+    sideQuestionAttachmentsByScope !== s.sideQuestionAttachmentsByScope;
+
+  return {
+    changed,
+    sideQuestionsByScope,
+    sideQuestionDrafts,
+    sideQuestionMetaByScope,
+    sideQuestionModelOverrideByScope,
+    sideQuestionQuotesByScope,
+    sideQuestionAttachmentsByScope,
+  };
 }
 
 /** Tab kinds whose content is "the workspace", not one pinned file or entity. */
@@ -606,62 +762,9 @@ export function promoteDraftSidePanelScope(
     targetKey,
   ).slice(0, SIDE_PANEL_MAX_CLOSED_TABS);
 
-  // Also migrate any draft side-question entries/draft text to the promoted session scope
-  // so an open Side Question tab keeps its Q&A seamlessly after promotion.
-  let nextSideQuestionsByScope = s.sideQuestionsByScope;
-  if (s.sideQuestionsByScope[draftKey]?.length && !s.sideQuestionsByScope[targetKey]?.length) {
-    nextSideQuestionsByScope = {
-      ...s.sideQuestionsByScope,
-      [targetKey]: s.sideQuestionsByScope[draftKey],
-    };
-    delete nextSideQuestionsByScope[draftKey];
-  }
-  let nextSideQuestionDrafts = s.sideQuestionDrafts;
-  if (s.sideQuestionDrafts[draftKey] && !s.sideQuestionDrafts[targetKey]) {
-    nextSideQuestionDrafts = {
-      ...s.sideQuestionDrafts,
-      [targetKey]: s.sideQuestionDrafts[draftKey],
-    };
-    delete nextSideQuestionDrafts[draftKey];
-  }
-  let nextSideQuestionMeta = s.sideQuestionMetaByScope;
-  if (s.sideQuestionMetaByScope[draftKey] && !s.sideQuestionMetaByScope[targetKey]) {
-    nextSideQuestionMeta = {
-      ...s.sideQuestionMetaByScope,
-      [targetKey]: s.sideQuestionMetaByScope[draftKey],
-    };
-    delete nextSideQuestionMeta[draftKey];
-  }
-  let nextSideQuestionOverrides = s.sideQuestionModelOverrideByScope;
-  if (
-    s.sideQuestionModelOverrideByScope[draftKey] !== undefined &&
-    s.sideQuestionModelOverrideByScope[targetKey] === undefined
-  ) {
-    nextSideQuestionOverrides = {
-      ...s.sideQuestionModelOverrideByScope,
-      [targetKey]: s.sideQuestionModelOverrideByScope[draftKey],
-    };
-    delete nextSideQuestionOverrides[draftKey];
-  }
-  let nextSideQuestionQuotes = s.sideQuestionQuotesByScope;
-  if (s.sideQuestionQuotesByScope[draftKey]?.length && !s.sideQuestionQuotesByScope[targetKey]?.length) {
-    nextSideQuestionQuotes = {
-      ...s.sideQuestionQuotesByScope,
-      [targetKey]: s.sideQuestionQuotesByScope[draftKey],
-    };
-    delete nextSideQuestionQuotes[draftKey];
-  }
-  let nextSideQuestionAttachments = s.sideQuestionAttachmentsByScope;
-  if (
-    s.sideQuestionAttachmentsByScope[draftKey]?.length &&
-    !s.sideQuestionAttachmentsByScope[targetKey]?.length
-  ) {
-    nextSideQuestionAttachments = {
-      ...s.sideQuestionAttachmentsByScope,
-      [targetKey]: s.sideQuestionAttachmentsByScope[draftKey],
-    };
-    delete nextSideQuestionAttachments[draftKey];
-  }
+  // Also migrate any draft side-question entries/draft text (including `::sq:` multi-thread keys)
+  // to the promoted session scope so open Side Question tabs keep their Q&A seamlessly after promotion.
+  const migratedSideQ = remapSideQuestionScopeMaps(s, [[draftKey, targetKey]]);
 
   void now;
   return {
@@ -672,12 +775,12 @@ export function promoteDraftSidePanelScope(
     activeSidePanelTabId: promotedActive,
     sidePanelSplit: promotedSplit,
     sidePanelClosedTabs: promotedClosed,
-    sideQuestionsByScope: nextSideQuestionsByScope,
-    sideQuestionDrafts: nextSideQuestionDrafts,
-    sideQuestionMetaByScope: nextSideQuestionMeta,
-    sideQuestionModelOverrideByScope: nextSideQuestionOverrides,
-    sideQuestionQuotesByScope: nextSideQuestionQuotes,
-    sideQuestionAttachmentsByScope: nextSideQuestionAttachments,
+    sideQuestionsByScope: migratedSideQ.sideQuestionsByScope,
+    sideQuestionDrafts: migratedSideQ.sideQuestionDrafts,
+    sideQuestionMetaByScope: migratedSideQ.sideQuestionMetaByScope,
+    sideQuestionModelOverrideByScope: migratedSideQ.sideQuestionModelOverrideByScope,
+    sideQuestionQuotesByScope: migratedSideQ.sideQuestionQuotesByScope,
+    sideQuestionAttachmentsByScope: migratedSideQ.sideQuestionAttachmentsByScope,
   };
 }
 
@@ -823,12 +926,18 @@ export function remapOptimisticSidePanelScopes(
     s.sidePanelUnseenTabIds,
   );
   const liveClosedRes = remapTabList(s.sidePanelClosedTabs, null, null, []);
+  const scopePairs = entries.map(([optId, _]) => {
+    const resolved = resolveId(optId) ?? optId;
+    return [`${hostId}::${optId}`, `${hostId}::${resolved}`] as const;
+  });
+  const sideQRes = remapSideQuestionScopeMaps(s, scopePairs);
 
   if (
     !byScopeChanged &&
     nextLiveScopeKey === s.sidePanelScopeKey &&
     !liveRes.changed &&
-    !liveClosedRes.changed
+    !liveClosedRes.changed &&
+    !sideQRes.changed
   ) {
     return s;
   }
@@ -842,6 +951,16 @@ export function remapOptimisticSidePanelScopes(
     sidePanelSplit: liveRes.changed ? liveRes.split : s.sidePanelSplit,
     sidePanelUnseenTabIds: liveRes.changed ? liveRes.unseenTabIds : s.sidePanelUnseenTabIds,
     sidePanelClosedTabs: liveClosedRes.changed ? liveClosedRes.tabs : s.sidePanelClosedTabs,
+    ...(sideQRes.changed
+      ? {
+          sideQuestionsByScope: sideQRes.sideQuestionsByScope,
+          sideQuestionDrafts: sideQRes.sideQuestionDrafts,
+          sideQuestionMetaByScope: sideQRes.sideQuestionMetaByScope,
+          sideQuestionModelOverrideByScope: sideQRes.sideQuestionModelOverrideByScope,
+          sideQuestionQuotesByScope: sideQRes.sideQuestionQuotesByScope,
+          sideQuestionAttachmentsByScope: sideQRes.sideQuestionAttachmentsByScope,
+        }
+      : {}),
   };
 }
 
@@ -1420,6 +1539,9 @@ function sanitizePersistedTab(raw: unknown): SidePanelTab | null {
   if (typeof obj.workspaceId === "string") tab.workspaceId = obj.workspaceId;
   if (typeof obj.peerAgentId === "string") tab.peerAgentId = obj.peerAgentId;
   if (typeof obj.artifactId === "string") tab.artifactId = obj.artifactId;
+  if (typeof obj.sideQuestionThreadKey === "string" && obj.sideQuestionThreadKey.trim()) {
+    tab.sideQuestionThreadKey = obj.sideQuestionThreadKey.trim();
+  }
   if (typeof obj.sideQuestionEntryId === "string") {
     tab.sideQuestionEntryId = obj.sideQuestionEntryId;
   }

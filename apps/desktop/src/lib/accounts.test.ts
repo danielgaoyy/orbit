@@ -9,6 +9,7 @@ import {
   formatResetRemaining,
   getSlotRemainingPercent,
   getSlotResetAt,
+  getSlotUsedPercent,
   isSlotExhausted,
   resolveActiveSlotForAgent,
 } from "./accounts.ts";
@@ -75,10 +76,12 @@ test("quota matching separates host default slot from isolated slots", () => {
   ];
 
   assert.equal(getSlotRemainingPercent(defaultSlot, quotas), 58);
+  assert.equal(getSlotUsedPercent(defaultSlot, quotas), 42);
   assert.equal(getSlotResetAt(defaultSlot, quotas), "2026-12-11T18:00:00Z");
   assert.equal(isSlotExhausted(defaultSlot, quotas), false);
 
   assert.equal(getSlotRemainingPercent(spareSlot, quotas), 0);
+  assert.equal(getSlotUsedPercent(spareSlot, quotas), 100);
   assert.equal(getSlotResetAt(spareSlot, quotas), "2026-12-12T06:00:00Z");
   assert.equal(isSlotExhausted(spareSlot, quotas), true);
 });

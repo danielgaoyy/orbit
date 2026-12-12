@@ -11,6 +11,7 @@ use orbit_protocol::SessionMode;
 
 use super::async_work::DeferredFinishState;
 use super::spill_journal::{ConflictTurnFence, GapRebuildTurnState};
+use super::telemetry::TurnTelemetryTracker;
 use crate::workspace_board::WorkspaceRosterState;
 
 /// Multi-failure control-settlement cursor fence (`R38-04` / Wave 4B P1 fix).
@@ -312,6 +313,15 @@ pub(super) struct AgentSlotState {
     pub(super) last_call_prompt_occupancy: Option<orbit_store::AgentContextTelemetry>,
     /// Deferred finish grace timer state for top-level sessions with active async work.
     pub(super) deferred_finish: Option<DeferredFinishState>,
+    /// Live and last-settled per-turn streaming telemetry tracker (TPS, TTFT, active gen time).
+    pub(super) telemetry: TurnTelemetryTracker,
+    /// Cached per-session aggregate usage & runtime timing totals updated whenever turn usage settles.
+    pub(super) cached_telemetry_totals: Option<orbit_store::SessionTelemetryTotals>,
+    pub(super) telemetry_totals_hydrated: bool,
+    pub(super) telemetry_totals_hydrating: bool,
+    /// Cached `(provider_slug, model)` metadata for live mid-turn cost estimation without disk I/O.
+    pub(super) telemetry_provider_slug: Option<String>,
+    pub(super) telemetry_fallback_model: Option<String>,
 }
 
 /// Cohesive per-agent runtime slot bundling serialization locks and synchronous runtime state.

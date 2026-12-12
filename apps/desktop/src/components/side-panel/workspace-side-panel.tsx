@@ -50,7 +50,7 @@ import {
   type SidePanelTab,
   fileCacheKey,
   orbitActions,
-  sidePanelTabScopeKey,
+  sideQuestionTabStateKey,
   useOrbitSelector,
 } from "@/state/orbit-store";
 import { cn, prefersReducedMotion } from "@/lib/utils";
@@ -411,8 +411,6 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
     },
   });
 
-  const sideQuestionTab = tabs.find((t) => t.kind === "side_question") ?? null;
-  const sideQuestionTabScope = sideQuestionTab ? sidePanelTabScopeKey(sideQuestionTab) : null;
   const terminalTab = tabs.find((t) => t.kind === "terminal") ?? null;
   const terminalHostId = terminalTab?.hostId ?? selectedHostId;
   const artifactsTab = tabs.find((t) => t.kind === "artifacts") ?? null;
@@ -420,11 +418,21 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
   const artifactsAgentId = artifactsTab?.agentId ?? null;
   const artifactsWorkspaceId = artifactsTab?.workspaceId ?? "";
 
-  const hasStreamingSideQuestion = useOrbitSelector((s) => {
-    if (!sideQuestionTabScope) return false;
-    const list = s.sideQuestionsByScope[sideQuestionTabScope];
-    return Boolean(list?.some((e) => e.status === "streaming"));
+  const streamingSideQuestionTabIdsKey = useOrbitSelector((s) => {
+    let ids = "";
+    for (const t of s.sidePanelTabs) {
+      if (t.kind !== "side_question") continue;
+      const list = s.sideQuestionsByScope[sideQuestionTabStateKey(t)];
+      if (list?.some((e) => e.status === "streaming")) {
+        ids = ids ? `${ids}\0${t.id}` : t.id;
+      }
+    }
+    return ids;
   });
+  const streamingSideQuestionTabIds = useMemo(
+    () => (streamingSideQuestionTabIdsKey ? new Set(streamingSideQuestionTabIdsKey.split("\0")) : null),
+    [streamingSideQuestionTabIdsKey],
+  );
   const activeTerminalCount = useOrbitSelector(
     (s) => s.terminalTabs.filter((t) => t.hostId === terminalHostId).length,
   );
@@ -604,7 +612,8 @@ const WorkspaceSidePanelInner = memo(function WorkspaceSidePanelInner({
                       const isSecondary = tab.id === secondaryTab?.id;
                       const isActive = isPrimary || isSecondary;
                       const showPulseDot =
-                        (tab.kind === "side_question" && hasStreamingSideQuestion) ||
+                        (tab.kind === "side_question" &&
+                          Boolean(streamingSideQuestionTabIds?.has(tab.id))) ||
                         (tab.kind === "terminal" && activeTerminalCount > 0 && !isActive);
 
                       const displayTitle = resolveSidePanelTabTitle(tab, t);

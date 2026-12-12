@@ -723,6 +723,8 @@ impl OrbitAppCore {
                         if !owned_agent_id.starts_with("opt_") {
                             h.subscribed_timelines.insert(owned_agent_id.clone());
                             h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                            h.pending_optimistic_prompt_by_req_id
+                                .insert(req_id, (owned_agent_id.clone(), opt_msg_id.clone()));
                         }
                         let list = h.timelines.entry(owned_agent_id.clone()).or_default();
                         let push_idx = list.len();
@@ -780,6 +782,7 @@ impl OrbitAppCore {
                     {
                         h.pending_rpcs.remove(&req_id);
                         h.agent_req_by_req_id.remove(&req_id);
+                        h.pending_optimistic_prompt_by_req_id.remove(&req_id);
                         if let Some(list) = h.timelines.get_mut(agent_id) {
                             let before_len = list.len();
                             list.retain_local(|ev| {
@@ -947,6 +950,8 @@ impl OrbitAppCore {
             if !agent_id.starts_with("opt_") {
                 h.subscribed_timelines.insert(agent_id.to_string());
                 h.agent_req_by_req_id.insert(req_id, agent_id.to_string());
+                h.pending_optimistic_prompt_by_req_id
+                    .insert(req_id, (agent_id.to_string(), opt_msg_id.clone()));
             }
             let list = h.timelines.entry(agent_id.to_string()).or_default();
             let push_idx = list.len();
@@ -3392,6 +3397,7 @@ impl OrbitAppCore {
                 quotes: req.quotes,
                 force_fresh_fork: req.force_fresh_fork,
                 entry_id: req.entry_id,
+                thread_key: req.thread_key,
                 rich_events,
             }));
 
@@ -3526,9 +3532,10 @@ impl OrbitAppCore {
     ) -> Result<WarmSideSessionResultView, String> {
         if !self.supports_rich_side_sessions(&req.host_id) {
             return Ok(WarmSideSessionResultView {
-                scope_key: orbit_protocol::canonical_side_question_scope_key(
+                scope_key: orbit_protocol::canonical_side_question_scope_key_with_thread(
                     req.agent_id.as_deref(),
                     &req.cwd,
+                    req.thread_key.as_deref(),
                 ),
                 strategy: orbit_protocol::SideQuestionContextStrategy::ContextSnapshot,
                 synced_parent_seq: 0,
@@ -3544,6 +3551,7 @@ impl OrbitAppCore {
                 request_id,
                 agent_id: req.agent_id,
                 cwd: req.cwd,
+                thread_key: req.thread_key,
                 provider: req.provider,
                 acp_agent_id: req.acp_agent_id,
                 model: req.model,
@@ -3603,6 +3611,7 @@ impl OrbitAppCore {
         host_id: &str,
         agent_id: Option<String>,
         cwd: String,
+        thread_key: Option<String>,
     ) -> Result<Option<SideQuestionThreadView>, String> {
         if !self.supports_rich_side_sessions(host_id) {
             return Ok(None);
@@ -3616,6 +3625,7 @@ impl OrbitAppCore {
                 request_id,
                 agent_id,
                 cwd,
+                thread_key,
             },
             SideQuestionThreadLoaded { thread } => thread.map(|t| project_side_question_thread(*t))
         )
@@ -3627,7 +3637,7 @@ impl OrbitAppCore {
         agent_id: Option<String>,
         cwd: String,
     ) -> Result<Option<SideQuestionThreadView>, String> {
-        self.run_mobile_rpc(self.get_side_question_thread_on_host(host_id, agent_id, cwd))
+        self.run_mobile_rpc(self.get_side_question_thread_on_host(host_id, agent_id, cwd, None))
     }
 
     /// Reset the warm `/btw` side worker (re-fork fresh on next turn) and optionally clear persisted history.
@@ -3636,6 +3646,7 @@ impl OrbitAppCore {
         host_id: &str,
         agent_id: Option<String>,
         cwd: String,
+        thread_key: Option<String>,
         clear_history: bool,
     ) -> Result<(), String> {
         if !self.supports_rich_side_sessions(host_id) {
@@ -3651,6 +3662,7 @@ impl OrbitAppCore {
                     request_id,
                     agent_id,
                     cwd,
+                    thread_key,
                     clear_history,
                 }
             }
@@ -3668,6 +3680,7 @@ impl OrbitAppCore {
             host_id,
             agent_id,
             cwd,
+            None,
             clear_history,
         ))
     }
@@ -3702,6 +3715,7 @@ impl OrbitAppCore {
                     request_id,
                     agent_id: req.agent_id,
                     cwd: req.cwd,
+                    thread_key: req.thread_key,
                     target: Box::new(req.target),
                     title: req.title,
                     initial_prompt: req.initial_prompt,

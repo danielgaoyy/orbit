@@ -60,6 +60,11 @@ impl GitReviewViewCache {
         self.order.push_back(key.clone());
         self.entries.insert(key, view);
     }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
 }
 
 pub(super) fn resolve_repo_rel_request_path(req_path: &str, repo_prefix: Option<&str>) -> String {
@@ -720,6 +725,148 @@ impl OrbitAppCore {
             .await?;
         extract(res).map_err(|other| format!("Unexpected {op_label} outcome: {other}"))
     }
+
+    pub async fn git_list_branches_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+    ) -> Result<GitBranchListResult, String> {
+        match self
+            .git_collab_extract(
+                host_id,
+                cwd,
+                10,
+                "list git branches",
+                |request_id, cwd| WireMessage::GitListBranches { request_id, cwd },
+                |payload| match payload {
+                    GitCollabQueryResult::Branches(res) => Ok(res),
+                    other => Err(format!("{other:?}")),
+                },
+            )
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err)
+                if is_legacy_daemon_rpc_error(&err)
+                    && self.is_local_host(host_id)
+                    && self.is_registered_local_cwd(host_id, cwd) =>
+            {
+                let cwd_fb = cwd.to_string();
+                tokio::task::spawn_blocking(move || {
+                    crate::desktop_ops::local_git_list_branches(&cwd_fb)
+                })
+                .await
+                .map_err(|e| format!("Local git branch listing task failed: {e}"))?
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn git_checkout_branch_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+        branch: &str,
+        create: bool,
+        start_point: Option<&str>,
+    ) -> Result<GitCheckoutBranchResult, String> {
+        let cwd_wire = cwd.to_string();
+        let branch_wire = branch.to_string();
+        let start_point_wire = start_point.map(ToOwned::to_owned);
+        let rpc_res: Result<GitCheckoutBranchResult, String> = self
+            .send_rpc(
+                host_id,
+                move |request_id| WireMessage::GitCheckoutBranch {
+                    request_id,
+                    cwd: cwd_wire,
+                    branch: branch_wire,
+                    create,
+                    start_point: start_point_wire,
+                },
+                "git_checkout_branch",
+                Duration::from_secs(20),
+            )
+            .await;
+
+        let result = match rpc_res {
+            Ok(res) => res,
+            Err(err)
+                if is_legacy_daemon_rpc_error(&err)
+                    && self.is_local_host(host_id)
+                    && self.is_registered_local_cwd(host_id, cwd) =>
+            {
+                let cwd_fb = cwd.to_string();
+                let branch_fb = branch.to_string();
+                let sp_fb = start_point.map(ToOwned::to_owned);
+                let local_res = tokio::task::spawn_blocking(move || {
+                    crate::desktop_ops::local_git_checkout_branch(
+                        &cwd_fb,
+                        &branch_fb,
+                        create,
+                        sp_fb.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Local git checkout task failed: {e}"))??;
+
+                let branch_opt = (!local_res.branch.is_empty()).then(|| local_res.branch.clone());
+                let norm_cwd = crate::sidebar::normalize_project_path(cwd);
+                if let Ok(mut guard) = self.hosts.write()
+                    && let Some(state) = guard.get_mut(host_id)
+                {
+                    let git_cwd_key = state.canonical_git_cwd(cwd);
+                    state.bump_git_status_revision(&git_cwd_key);
+                    state.git_diffs.retain(|(sc, _, _), _| sc != &git_cwd_key);
+                    if let Some(status) = state.git_statuses.get_mut(&git_cwd_key) {
+                        status.branch = branch_opt.clone();
+                    }
+                    if let Some(insp) = state.git_repos_by_cwd.get_mut(&norm_cwd) {
+                        insp.git_branch = branch_opt.clone();
+                    }
+                    for ws in &mut state.workspaces {
+                        if crate::sidebar::normalize_project_path(&ws.cwd) == norm_cwd
+                            && ws.archived_at.is_none()
+                        {
+                            ws.git_branch = branch_opt.clone();
+                        }
+                    }
+                    for dp in &mut state.discovered_projects {
+                        if crate::sidebar::normalize_project_path(&dp.path) == norm_cwd {
+                            dp.git_branch = branch_opt.clone();
+                        }
+                    }
+                }
+                if let Ok(mut cache) = self.git_review_cache.lock() {
+                    cache.clear();
+                }
+                self.emit(|revision| CoreNotification::GitChanged {
+                    revision,
+                    host_id: host_id.to_string(),
+                    cwd: cwd.to_string(),
+                });
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: host_id.to_string(),
+                });
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+                local_res
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.fetch_git_status(host_id, cwd);
+        self.fetch_git_diff(host_id, cwd, None, false);
+        Ok(result)
+    }
+}
+
+fn is_legacy_daemon_rpc_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unknown variant")
+        || lower.contains("invalid_message")
+        || lower.contains("invalid_wire_message")
+        || lower.contains("failed to decode wire message")
+        || lower.contains("invalid_json")
 }
 
 macro_rules! define_git_rpcs {

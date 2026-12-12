@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  DEFAULT_COMPOSER_FOOTER_METRICS,
+  composerFooterMetricsEqual,
+  computeAverageTtftMs,
+  computeCacheHitPercent,
+  computeTotalTokens,
+  formatCompactTokens,
+  formatCostUsd,
+  formatDurationShortMs,
+  formatExactTokens,
+  formatTpsLabel,
+  formatTtftLabel,
+  isComposerFooterMetricsCustomized,
+  normalizeComposerFooterMetrics,
+  resolveEffectiveSessionStats,
+  resolveFooterDensityTier,
+  resolveQuotaSummary,
+  splitDurationParts,
+} from "./composer-footer-prefs.ts";
+
+describe("composer-footer-prefs", () => {
+  it("normalizes missing, partial, and malformed metric preferences safely", () => {
+    assert.deepEqual(normalizeComposerFooterMetrics(undefined), DEFAULT_COMPOSER_FOOTER_METRICS);
+    assert.deepEqual(normalizeComposerFooterMetrics(null), DEFAULT_COMPOSER_FOOTER_METRICS);
+    assert.deepEqual(normalizeComposerFooterMetrics("bad"), DEFAULT_COMPOSER_FOOTER_METRICS);
+
+    assert.deepEqual(
+      normalizeComposerFooterMetrics({
+        tps: false,
+        cost: true,
+        cache: "yes",
+        tokens: 1,
+      }),
+      {
+        ...DEFAULT_COMPOSER_FOOTER_METRICS,
+        tps: false,
+        cost: true,
+        quota: true,
+      },
+    );
+  });
+
+  it("tracks customization and equality accurately", () => {
+    const base = { ...DEFAULT_COMPOSER_FOOTER_METRICS };
+    assert.equal(isComposerFooterMetricsCustomized(base), false);
+    assert.equal(composerFooterMetricsEqual(base, DEFAULT_COMPOSER_FOOTER_METRICS), true);
+
+    const modified = { ...base, ttft: true };
+    assert.equal(isComposerFooterMetricsCustomized(modified), true);
+    assert.equal(composerFooterMetricsEqual(base, modified), false);
+  });
+
+  it("formats TPS with streaming prefix and precision thresholds", () => {
+    assert.equal(formatTpsLabel(null), null);
+    assert.equal(formatTpsLabel(0), null);
+    assert.equal(formatTpsLabel(-5), null);
+    assert.equal(formatTpsLabel(Number.NaN), null);
+    assert.equal(formatTpsLabel(4.84), "4.8 tok/s");
+    assert.equal(formatTpsLabel(9.94, true), "~9.9 tok/s");
+    assert.equal(formatTpsLabel(68.4), "68 tok/s");
+    assert.equal(formatTpsLabel(74.2, true), "~74 tok/s");
+  });
+
+  it("formats TTFT, durations, compact tokens, cache hits, and USD costs", () => {
+    assert.equal(formatTtftLabel(null), null);
+    assert.equal(formatTtftLabel(0), null);
+    assert.equal(formatTtftLabel(820), "820ms");
+    assert.equal(formatTtftLabel(1240), "1.2s");
+    assert.equal(formatTtftLabel(12_400), "12s");
+
+    assert.equal(formatDurationShortMs(null), null);
+    assert.equal(formatDurationShortMs(650), "650ms");
+    assert.equal(formatDurationShortMs(4200), "4.2s");
+    assert.equal(formatDurationShortMs(74_000), "1m 14s");
+
+    assert.equal(formatCompactTokens(null), "0");
+    assert.equal(formatCompactTokens(842), "842");
+    assert.equal(formatCompactTokens(1_240), "1.2k");
+    assert.equal(formatCompactTokens(148_200), "148k");
+    assert.equal(formatCompactTokens(2_796_541), "2.8M");
+    assert.equal(formatCompactTokens(12_400_000), "12M");
+    assert.equal(formatExactTokens(2_796_541), "2,796,541");
+    assert.equal(computeTotalTokens(74_236, 19_713, 2_702_592), 2_796_541);
+    assert.equal(computeTotalTokens(1_000, 200, 3_000, 500), 4_700);
+
+    assert.equal(computeCacheHitPercent(1000, 0), null);
+    assert.equal(computeCacheHitPercent(0, 0), null);
+    assert.equal(computeCacheHitPercent(2500, 7500), 75);
+    assert.equal(computeCacheHitPercent(74_236, 2_702_592), 97);
+    assert.equal(computeCacheHitPercent(1_000, 8_000, 1_000), 80);
+    assert.equal(computeCacheHitPercent(0, 1000), 100);
+
+    assert.equal(computeAverageTtftMs(0, 0, null), null);
+    assert.equal(computeAverageTtftMs(2_400, 4, 800), 600);
+    assert.equal(computeAverageTtftMs(0, 0, 820), 820);
+
+    assert.deepEqual(splitDurationParts(0), null);
+    assert.deepEqual(splitDurationParts(85), { kind: "ms", ms: 85 });
+    assert.deepEqual(splitDurationParts(600), { kind: "sec", sec: "0.6" });
+    assert.deepEqual(splitDurationParts(106_000), { kind: "minSec", mins: 1, secs: 46 });
+    assert.deepEqual(splitDurationParts(3_900_000), { kind: "hourMin", hours: 1, mins: 5 });
+
+    assert.equal(formatCostUsd(0), null);
+    assert.equal(formatCostUsd(0.0042), "$0.004");
+    assert.equal(formatCostUsd(0.148), "$0.15");
+    assert.equal(formatCostUsd(12.34), "$12.3");
+  });
+
+  it("resolves effective session stats for both modern session_stats and legacy snapshots", () => {
+    const modern = resolveEffectiveSessionStats({
+      last_turn: { output_tps: 200 },
+      session_usage: {
+        turns: 1,
+        input_tokens: 74_236,
+        output_tokens: 19_713,
+        cache_read_tokens: 2_702_592,
+        cache_write_tokens: 0,
+        estimated_cost_usd: 0.18,
+        cache_savings_usd: 0.09,
+      },
+      session_stats: {
+        turns: 1,
+        steps: 42,
+        model_duration_ms: 106_000,
+        tool_duration_ms: 333_000,
+        active_generation_ms: 80_000,
+        ttft_sum_ms: 25_200,
+        ttft_samples: 42,
+        output_tps: 248,
+        input_tokens: 74_236,
+        output_tokens: 19_713,
+        cache_read_tokens: 2_702_592,
+        cache_write_tokens: 0,
+        cost_usd: 0.18,
+        cache_savings_usd: 0.09,
+        cost_is_official: true,
+      },
+    });
+    assert.equal(modern?.steps, 42);
+    assert.equal(modern?.output_tps, 248);
+    assert.equal(modern?.cost_is_official, true);
+
+    const legacy = resolveEffectiveSessionStats({
+      last_turn: { output_tps: 68.4, ttft_ms: 820, active_generation_ms: 4200, cost_is_official: false },
+      session_usage: {
+        turns: 3,
+        input_tokens: 12_000,
+        output_tokens: 900,
+        cache_read_tokens: 9_000,
+        cache_write_tokens: 300,
+        estimated_cost_usd: 0.05,
+        cache_savings_usd: 0.02,
+      },
+    });
+    assert.equal(legacy?.turns, 3);
+    assert.equal(legacy?.steps, 0);
+    assert.equal(legacy?.output_tps, 68.4);
+    assert.equal(legacy?.ttft_sum_ms, 820);
+    assert.equal(legacy?.ttft_samples, 1);
+  });
+
+  it("resolves footer width density breakpoints cleanly", () => {
+    assert.equal(resolveFooterDensityTier(0), "full");
+    assert.equal(resolveFooterDensityTier(740), "full");
+    assert.equal(resolveFooterDensityTier(560), "full");
+    assert.equal(resolveFooterDensityTier(559), "medium");
+    assert.equal(resolveFooterDensityTier(440), "medium");
+    assert.equal(resolveFooterDensityTier(439), "compact");
+  });
+
+  it("summarizes bottleneck provider quota windows and thresholds accurately", () => {
+    assert.equal(resolveQuotaSummary(null), null);
+    assert.equal(resolveQuotaSummary({ windows: [], credits_remaining: null }), null);
+    assert.equal(
+      resolveQuotaSummary({
+        windows: [{ used_percent: 50, unknown: true }],
+        credits_remaining: null,
+      }),
+      null,
+    );
+
+    assert.deepEqual(
+      resolveQuotaSummary({
+        windows: [
+          { used_percent: 32 },
+          { used_percent: 61.4 },
+          { used_percent: 99, unknown: true },
+        ],
+        credits_remaining: 42.5,
+      }),
+      {
+        remainingPercent: 39,
+        severity: "normal",
+        creditsRemaining: 42.5,
+      },
+    );
+
+    assert.deepEqual(
+      resolveQuotaSummary({
+        windows: [{ used_percent: 76 }],
+        credits_remaining: null,
+      }),
+      {
+        remainingPercent: 24,
+        severity: "warning",
+        creditsRemaining: null,
+      },
+    );
+
+    assert.deepEqual(
+      resolveQuotaSummary({
+        windows: [{ used_percent: 91.2 }],
+        credits_remaining: null,
+      }),
+      {
+        remainingPercent: 9,
+        severity: "danger",
+        creditsRemaining: null,
+      },
+    );
+
+    assert.deepEqual(
+      resolveQuotaSummary({
+        windows: [],
+        credits_remaining: 15,
+      }),
+      {
+        remainingPercent: null,
+        severity: "normal",
+        creditsRemaining: 15,
+      },
+    );
+  });
+});

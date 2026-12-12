@@ -244,6 +244,20 @@ impl AcpStreamSegmentState {
     }
 }
 
+/// Accumulates optional per-turn ACP usage updates & context window metadata when an ACP
+/// server emits `usage_update` notifications or `session/prompt` result usage objects.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct AcpTurnUsageAccumulator {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) last_call_prompt_tokens: Option<u64>,
+    pub(crate) context_window_tokens: Option<u64>,
+    pub(crate) reported_cost_usd: Option<f64>,
+    pub(crate) model: Option<String>,
+}
+
 /// Preserves an actively running foreground turn and its live streaming accumulators while
 /// cold-reattach replays unconfirmed frames from an earlier settled historical turn (R20-04).
 pub(crate) struct SuspendedAcpLiveTurn {
@@ -252,6 +266,7 @@ pub(crate) struct SuspendedAcpLiveTurn {
     pub(crate) reattached_turn_in_flight: bool,
     pub(crate) active_prompt_rpc_key: Option<String>,
     pub(crate) seg_state: AcpStreamSegmentState,
+    pub(crate) turn_usage: AcpTurnUsageAccumulator,
 }
 
 #[derive(Debug, Clone)]

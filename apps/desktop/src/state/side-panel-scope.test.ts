@@ -12,8 +12,11 @@ import {
   SIDE_PANEL_STORAGE_KEY,
   applyOpenSidePanelTab,
   applyReopenClosedSidePanelTab,
+  collectSideQuestionsForBaseScope,
+  formatSideQuestionTabTitle,
   loadPersistedSidePanelSnapshots,
   normalizeSidePanelSplit,
+  parseSideQuestionStateScopeKey,
   promoteDraftSidePanelScope,
   remapOptimisticSidePanelScopes,
   rebindDraftSidePanelCwd,
@@ -24,6 +27,9 @@ import {
   savePersistedSidePanelSnapshots,
   serializeSidePanelPersistence,
   sidePanelTabScopeKey,
+  sideQuestionStateScopeKey,
+  sideQuestionTabId,
+  sideQuestionTabStateKey,
   switchSidePanelScope,
 } from "./side-panel-scope.ts";
 import type { OrbitUiState, SidePanelTab, SideQuestionEntry } from "./store-types.ts";
@@ -1454,4 +1460,226 @@ it("Desktop multi-host MarkdownLinkProvider & file-open callsites forward hostId
     launchpad,
     /makeFilePrefetchProps\(file\.path,\s*\{\s*hostId:\s*selectedHostId\s*\?\?\s*undefined,\s*cwd:\s*cwd\s*\|\|\s*undefined/,
   );
+});
+
+it("formats and parses multi-thread side-question scope keys and tab titles", () => {
+  assert.equal(sideQuestionStateScopeKey("h1::ag1", null), "h1::ag1");
+  assert.equal(sideQuestionStateScopeKey("h1::ag1", "  "), "h1::ag1");
+  assert.equal(sideQuestionStateScopeKey("h1::ag1", "sq_1"), "h1::ag1::sq:sq_1");
+  assert.deepEqual(parseSideQuestionStateScopeKey("h1::ag1"), {
+    baseScope: "h1::ag1",
+    threadKey: null,
+  });
+  assert.deepEqual(parseSideQuestionStateScopeKey("h1::ag1::sq:sq_1"), {
+    baseScope: "h1::ag1",
+    threadKey: "sq_1",
+  });
+  assert.equal(sideQuestionTabId(null), "tab:side_question");
+  assert.equal(sideQuestionTabId("sq_1"), "tab:side_question:sq_1");
+  assert.equal(
+    sideQuestionTabStateKey({
+      hostId: "h1",
+      agentId: "ag1",
+      sideQuestionThreadKey: "sq_1",
+    }),
+    "h1::ag1::sq:sq_1",
+  );
+  assert.equal(formatSideQuestionTabTitle(""), "Side Question");
+  assert.equal(formatSideQuestionTabTitle("  Why   did tests fail?  "), "Why did tests fail?");
+  const longTitle = formatSideQuestionTabTitle("A very long question about caching behavior in sidebar");
+  assert.ok(longTitle.endsWith("…"));
+  assert.equal(Array.from(longTitle).length, 26);
+
+  const collected = collectSideQuestionsForBaseScope(
+    {
+      "h1::ag1::sq:sq_1": [
+        {
+          id: "e1",
+          question: "First",
+          answer: "A1",
+          blocks: [],
+          status: "done",
+          error: null,
+          createdAtMs: 100,
+          providerLabel: "Claude",
+        },
+      ],
+      "h1::ag1::sq:sq_2": [
+        {
+          id: "e2",
+          question: "Second",
+          answer: "A2",
+          blocks: [],
+          status: "done",
+          error: null,
+          createdAtMs: 200,
+          providerLabel: "Claude",
+        },
+      ],
+      "h1::ag_other::sq:sq_3": [
+        {
+          id: "e3",
+          question: "Other agent",
+          answer: "A3",
+          blocks: [],
+          status: "done",
+          error: null,
+          createdAtMs: 300,
+          providerLabel: "Claude",
+        },
+      ],
+    },
+    "h1::ag1",
+  );
+  assert.deepEqual(
+    collected.map((c) => [c.entry.id, c.threadKey]),
+    [
+      ["e2", "sq_2"],
+      ["e1", "sq_1"],
+    ],
+  );
+});
+
+it("migrates ::sq: multi-thread side-question maps during draft promotion and optimistic remap, and preserves sideQuestionThreadKey in persistence", () => {
+  const entryDraft: SideQuestionEntry = {
+    id: "sq-draft",
+    question: "Draft side question",
+    answer: "Answer",
+    blocks: [],
+    status: "done",
+    error: null,
+    createdAtMs: 10,
+    providerLabel: "Claude",
+  };
+  const draftState = makeBaseState({
+    selectedHostId: "host-a",
+    selectedAgentId: null,
+    isDraftNewSession: true,
+    sidePanelOpen: true,
+    sidePanelScopeKey: "draft::host-a",
+    sidePanelTabs: [
+      {
+        id: "tab:side_question:sq_d1",
+        kind: "side_question",
+        title: "Draft side question",
+        hostId: "host-a",
+        agentId: null,
+        cwd: "/repo-a",
+        sideQuestionThreadKey: "sq_d1",
+      },
+    ],
+    activeSidePanelTabId: "tab:side_question:sq_d1",
+    sideQuestionsByScope: { "draft::host-a::sq:sq_d1": [entryDraft] },
+    sideQuestionDrafts: { "draft::host-a::sq:sq_d1": "follow-up" },
+    sideQuestionQuotesByScope: {
+      "draft::host-a::sq:sq_d1": [{ label: "main.rs", content: "fn main() {}", path: "main.rs", start_line: 1 }],
+    },
+  });
+
+  const promoted = promoteDraftSidePanelScope(draftState, "host-a", "opt_1", "/repo-a");
+  assert.equal(promoted.sideQuestionsByScope["host-a::opt_1::sq:sq_d1"]?.length, 1);
+  assert.equal(promoted.sideQuestionsByScope["draft::host-a::sq:sq_d1"], undefined);
+  assert.equal(promoted.sideQuestionDrafts["host-a::opt_1::sq:sq_d1"], "follow-up");
+  assert.equal(promoted.sideQuestionQuotesByScope["host-a::opt_1::sq:sq_d1"]?.length, 1);
+  assert.equal(promoted.sidePanelTabs[0].sideQuestionThreadKey, "sq_d1");
+
+  const remapped = remapOptimisticSidePanelScopes(promoted, "host-a", { opt_1: "ag_real" });
+  assert.equal(remapped.sideQuestionsByScope["host-a::ag_real::sq:sq_d1"]?.length, 1);
+  assert.equal(remapped.sideQuestionsByScope["host-a::opt_1::sq:sq_d1"], undefined);
+  assert.equal(remapped.sideQuestionDrafts["host-a::ag_real::sq:sq_d1"], "follow-up");
+
+  // Persistence roundtrip preserves sideQuestionThreadKey.
+  const storage = new Map<string, string>();
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    },
+  };
+  try {
+    savePersistedSidePanelSnapshots(remapped, window.localStorage);
+    const hydrated = loadPersistedSidePanelSnapshots(window.localStorage);
+    assert.equal(
+      hydrated["host-a::ag_real"]?.tabs[0]?.sideQuestionThreadKey,
+      "sq_d1",
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
+it("renders two SideQuestionTab instances under the same parent session with isolated thread entries", async () => {
+  const { SideQuestionTab } = await server.ssrLoadModule(
+    "/src/components/side-panel/side-question-tab.tsx",
+  );
+  const { getOrbitState } = await server.ssrLoadModule("/src/state/orbit-store.ts");
+
+  const detailA = makeHostDetail("host-a", [
+    { agent_id: "agent-a", cwd: "/repo-a", workspace_id: "ws-a", provider_label: "Claude A" },
+  ]);
+  const q1: SideQuestionEntry = {
+    id: "sq-1",
+    question: "Thread one unique question",
+    answer: "Answer one",
+    blocks: [],
+    status: "done",
+    error: null,
+    createdAtMs: 1,
+    providerLabel: "Claude",
+  };
+  const q2: SideQuestionEntry = {
+    id: "sq-2",
+    question: "Thread two unique question",
+    answer: "Answer two",
+    blocks: [],
+    status: "done",
+    error: null,
+    createdAtMs: 2,
+    providerLabel: "Claude",
+  };
+
+  Object.assign(getOrbitState(), {
+    selectedHostId: "host-a",
+    selectedAgentId: "agent-a",
+    selectedWorkspaceCwd: "/repo-a",
+    isDraftNewSession: false,
+    hostDetails: { "host-a": detailA },
+    sideQuestionsByScope: {
+      "host-a::agent-a::sq:t1": [q1],
+      "host-a::agent-a::sq:t2": [q2],
+    },
+    sideQuestionDrafts: {
+      "host-a::agent-a::sq:t1": "",
+      "host-a::agent-a::sq:t2": "",
+    },
+  });
+
+  const tab1: SidePanelTab = {
+    id: "tab:side_question:t1",
+    kind: "side_question",
+    title: "Thread one unique question",
+    hostId: "host-a",
+    agentId: "agent-a",
+    cwd: "/repo-a",
+    sideQuestionThreadKey: "t1",
+  };
+  const tab2: SidePanelTab = {
+    id: "tab:side_question:t2",
+    kind: "side_question",
+    title: "Thread two unique question",
+    hostId: "host-a",
+    agentId: "agent-a",
+    cwd: "/repo-a",
+    sideQuestionThreadKey: "t2",
+  };
+
+  const html1 = renderToStaticMarkup(createElement(SideQuestionTab, { tab: tab1 }));
+  assert.match(html1, /Thread one unique question/);
+  assert.doesNotMatch(html1, /Thread two unique question/);
+
+  const html2 = renderToStaticMarkup(createElement(SideQuestionTab, { tab: tab2 }));
+  assert.match(html2, /Thread two unique question/);
+  assert.doesNotMatch(html2, /Thread one unique question/);
 });

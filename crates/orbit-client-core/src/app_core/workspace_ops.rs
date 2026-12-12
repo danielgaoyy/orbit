@@ -68,6 +68,11 @@ pub(super) fn build_workspace_file_view(
     }
 }
 
+struct OwnedLocalReadScope {
+    extra_allowed_roots: Vec<std::path::PathBuf>,
+    extra_allowed_temp_files: Vec<std::path::PathBuf>,
+}
+
 impl OrbitAppCore {
     pub fn list_directory(self: &Arc<Self>, host_id: &str, path: Option<String>) {
         self.dispatch_wire_queued(
@@ -1355,6 +1360,78 @@ impl OrbitAppCore {
         .await
     }
 
+    async fn collect_authorized_local_temp_files(
+        self: &Arc<Self>,
+        host_id: &str,
+        raw_path: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let trimmed = raw_path.trim();
+        if !std::path::Path::new(trimmed).is_absolute() {
+            return Vec::new();
+        }
+        let raw_owned = trimmed.to_string();
+        let Ok(Some((canon_tmp, matcher))) = tokio::task::spawn_blocking(move || {
+            orbit_store::temp_refs::validate_temp_file_candidate(&raw_owned).and_then(|canon| {
+                orbit_store::temp_refs::TempFileMatcher::new(&canon).map(|m| (canon, m))
+            })
+        })
+        .await
+        else {
+            return Vec::new();
+        };
+
+        let mut fallback_candidates = Vec::new();
+        let referenced_in_mem = {
+            let Ok(guard) = self.hosts.read() else {
+                return Vec::new();
+            };
+            guard.get(host_id).is_some_and(|h| {
+                h.timelines
+                    .values()
+                    .flat_map(|tl| tl.events.iter())
+                    .any(|ev| matcher.matches_payload_fast(&ev.payload, &mut fallback_candidates))
+                    || h.provider_subagent_timelines
+                        .values()
+                        .flat_map(|evs| evs.iter())
+                        .any(|ev| {
+                            matcher.matches_payload_fast(&ev.payload, &mut fallback_candidates)
+                        })
+            })
+        };
+        if referenced_in_mem {
+            return vec![canon_tmp];
+        }
+        if !fallback_candidates.is_empty() {
+            let matcher_fallback = matcher;
+            let matched_fallback = tokio::task::spawn_blocking(move || {
+                fallback_candidates
+                    .into_iter()
+                    .any(|candidate| matcher_fallback.matches_fallback_candidate(&candidate))
+            })
+            .await
+            .unwrap_or(false);
+            if matched_fallback {
+                return vec![canon_tmp];
+            }
+        }
+
+        let store = Arc::clone(&self.store);
+        let host_id_owned = host_id.to_string();
+        let canon_check = canon_tmp.clone();
+        let referenced_in_store = tokio::task::spawn_blocking(move || {
+            store
+                .client_replica_references_temp_file(&host_id_owned, &canon_check)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if referenced_in_store {
+            vec![canon_tmp]
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn read_local_raw_file(
         cwd: String,
         path: String,
@@ -1362,17 +1439,21 @@ impl OrbitAppCore {
         max_bytes: Option<u64>,
         expected_etag: Option<String>,
         writable: bool,
-        extra_allowed_roots: Vec<std::path::PathBuf>,
+        local_scope: OwnedLocalReadScope,
     ) -> Result<RawFileReadResponse, String> {
         tokio::task::spawn_blocking(move || {
-            let local = crate::desktop_ops::read_local_workspace_file_chunk_with_roots(
+            let scope = crate::desktop_ops::LocalFileReadScope {
+                extra_allowed_roots: &local_scope.extra_allowed_roots,
+                extra_allowed_temp_files: &local_scope.extra_allowed_temp_files,
+            };
+            let local = crate::desktop_ops::read_local_workspace_file_chunk_with_scope(
                 &cwd,
                 &path,
                 offset_bytes,
                 max_bytes,
                 expected_etag.as_deref(),
                 writable,
-                &extra_allowed_roots,
+                scope,
             )?;
             Ok(RawFileReadResponse {
                 resolved_path: local.resolved_path,
@@ -1426,6 +1507,13 @@ impl OrbitAppCore {
         } else {
             Vec::new()
         };
+        let extra_local_temp_files = if is_local && std::path::Path::new(trimmed_path).is_absolute()
+        {
+            self.collect_authorized_local_temp_files(host_id, trimmed_path)
+                .await
+        } else {
+            Vec::new()
+        };
 
         if is_local {
             let local_raw = Self::read_local_raw_file(
@@ -1435,7 +1523,10 @@ impl OrbitAppCore {
                 max_bytes,
                 expected_etag.clone(),
                 has_session,
-                extra_local_roots.clone(),
+                OwnedLocalReadScope {
+                    extra_allowed_roots: extra_local_roots.clone(),
+                    extra_allowed_temp_files: extra_local_temp_files.clone(),
+                },
             )
             .await;
             match local_raw {
@@ -1481,7 +1572,10 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
-                    extra_local_roots.clone(),
+                    OwnedLocalReadScope {
+                        extra_allowed_roots: extra_local_roots,
+                        extra_allowed_temp_files: extra_local_temp_files,
+                    },
                 )
                 .await
                 .map_err(|_| err)?
@@ -1494,7 +1588,10 @@ impl OrbitAppCore {
                     max_bytes,
                     expected_etag,
                     false,
-                    extra_local_roots,
+                    OwnedLocalReadScope {
+                        extra_allowed_roots: extra_local_roots,
+                        extra_allowed_temp_files: extra_local_temp_files,
+                    },
                 )
                 .await?
             }

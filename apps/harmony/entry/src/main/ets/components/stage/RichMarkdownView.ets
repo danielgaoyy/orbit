@@ -3000,7 +3000,10 @@ export struct OrbitInlineMediaCard {
       return k;
     }
     const inferred = inferMediaModalityFromPath(this.block.mediaUrl);
-    return inferred.length > 0 ? inferred : 'image';
+    if (inferred === 'image' || inferred === 'video' || inferred === 'audio' || inferred === 'pdf') {
+      return inferred;
+    }
+    return 'image';
   }
 
   private displayTitle(): string {
@@ -3039,7 +3042,7 @@ export struct OrbitInlineMediaCard {
             .objectFit(ImageFit.Contain)
             .borderRadius(OrbitTokens.RADIUS_MD)
             .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-            .backgroundColor(ORBIT_COLOR.subtleFill)
+            .backgroundColor(ORBIT_COLOR.code)
             .onError(() => {
               this.imageFailed = true;
             })
@@ -3067,7 +3070,7 @@ export struct OrbitInlineMediaCard {
           }
           .width('100%')
           .padding(OrbitTokens.SPACE_SM)
-          .backgroundColor(ORBIT_COLOR.subtleFill)
+          .backgroundColor(ORBIT_COLOR.code)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           .onClick(() => {
@@ -3128,7 +3131,7 @@ export struct OrbitInlineMediaCard {
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_SM)
-        .backgroundColor(ORBIT_COLOR.subtleFill)
+        .backgroundColor(ORBIT_COLOR.code)
         .borderRadius(OrbitTokens.RADIUS_MD)
         .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .onClick(() => {

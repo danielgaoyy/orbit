@@ -1340,7 +1340,7 @@ fun OrbitNativeMediaDialog(
                 ) {
                     OrbitLucideIcon(
                         iconRes = OrbitLucideIcons.X,
-                        contentDescription = stringResource(R.string.common_close),
+                        contentDescription = stringResource(R.string.nav_close),
                         tint = LightboxChromeTokens.OnScrim,
                         size = 18.dp,
                     )

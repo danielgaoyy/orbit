@@ -4079,8 +4079,12 @@ export class OrbitHarmonyStore {
       return null;
     }
     const cleanCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~';
+    const bridge = this.bridge;
+    if (bridge === null) {
+      return null;
+    }
     try {
-      const rawJson = this.bridge.resolveMediaUrlJson(cleanHost, cleanCwd, cleanPath);
+      const rawJson = bridge.resolveMediaUrlJson(cleanHost, cleanCwd, cleanPath);
       if (rawJson.length === 0) {
         return null;
       }

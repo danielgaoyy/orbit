@@ -1137,6 +1137,56 @@ fun StreamStageScreen(
         }
     }
 
+    val rowOpenImageGallery = remember(currentHostId, ui.activeCwd) {
+        { items: List<PromptGalleryItem>, idx: Int ->
+            if (currentHostId.isNotBlank()) {
+                galleryRequest = PromptGalleryRequest(
+                    hostId = currentHostId,
+                    cwd = ui.activeCwd,
+                    items = items,
+                    initialIndex = idx,
+                )
+            }
+        }
+    }
+    val rowOpenFileBadge = remember(stageLinkHandler) { { path: String -> stageLinkHandler(path) } }
+    val rowCopyPrompt = remember(context, store) {
+        { text: String ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
+            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
+        }
+    }
+    val rowCopyReply = remember(context, store) {
+        { replyText: String ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
+            store.showToast(context.getString(R.string.stage_w1_copied_reply))
+        }
+    }
+    val rowRequestRewind = remember(currentHostId, currentAgentId) {
+        { seq: ULong, promptText: String ->
+            if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
+                rewindRequest = RewindDialogRequest(
+                    hostId = currentHostId,
+                    agentId = currentAgentId,
+                    toSeq = seq,
+                    promptText = promptText,
+                )
+            }
+        }
+    }
+    val rowOpenDiffFile = remember(onOpenDiffForFile) { { filePath: String -> onOpenDiffForFile(filePath) } }
+    val rowQuoteDiffLine = remember(store) {
+        { path: String, lineLabel: String, content: String ->
+            store.addQuotedDiffLine(path, lineLabel, content)
+        }
+    }
+    val rowInterruptDeliver = remember(store) { { store.interruptAgentAndContinue() } }
+    val rowOpenSourceAgent = remember(store) {
+        { hId: String, aId: String -> store.selectHostAndAgent(hId, aId) }
+    }
+
     val stageStreamContent: @Composable (Modifier) -> Unit = { boxModifier ->
         Box(
             modifier = boxModifier
@@ -1412,56 +1462,6 @@ fun StreamStageScreen(
                 }
             }
         }
-    }
-
-    val rowOpenImageGallery = remember(currentHostId, ui.activeCwd) {
-        { items: List<PromptGalleryItem>, idx: Int ->
-            if (currentHostId.isNotBlank()) {
-                galleryRequest = PromptGalleryRequest(
-                    hostId = currentHostId,
-                    cwd = ui.activeCwd,
-                    items = items,
-                    initialIndex = idx,
-                )
-            }
-        }
-    }
-    val rowOpenFileBadge = remember(stageLinkHandler) { { path: String -> stageLinkHandler(path) } }
-    val rowCopyPrompt = remember(context, store) {
-        { text: String ->
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", text))
-            store.showToast(context.getString(R.string.stage_w1_copied_prompt))
-        }
-    }
-    val rowCopyReply = remember(context, store) {
-        { replyText: String ->
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("assistant_reply", replyText))
-            store.showToast(context.getString(R.string.stage_w1_copied_reply))
-        }
-    }
-    val rowRequestRewind = remember(currentHostId, currentAgentId) {
-        { seq: ULong, promptText: String ->
-            if (currentHostId.isNotBlank() && currentAgentId.isNotBlank()) {
-                rewindRequest = RewindDialogRequest(
-                    hostId = currentHostId,
-                    agentId = currentAgentId,
-                    toSeq = seq,
-                    promptText = promptText,
-                )
-            }
-        }
-    }
-    val rowOpenDiffFile = remember(onOpenDiffForFile) { { filePath: String -> onOpenDiffForFile(filePath) } }
-    val rowQuoteDiffLine = remember(store) {
-        { path: String, lineLabel: String, content: String ->
-            store.addQuotedDiffLine(path, lineLabel, content)
-        }
-    }
-    val rowInterruptDeliver = remember(store) { { store.interruptAgentAndContinue() } }
-    val rowOpenSourceAgent = remember(store) {
-        { hId: String, aId: String -> store.selectHostAndAgent(hId, aId) }
     }
 
     var windowTop by remember { mutableStateOf(0.dp) }

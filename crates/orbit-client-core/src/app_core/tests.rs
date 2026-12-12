@@ -1419,6 +1419,7 @@ fn rpc_error_for_existing_agent_resets_pending_status_and_surfaces_in_delta() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -1548,6 +1549,7 @@ fn projects_autonomous_wakeup_and_legacy_provider_warnings_as_notices() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -1618,9 +1620,12 @@ fn projects_autonomous_wakeup_and_legacy_provider_warnings_as_notices() {
                     turn_id: None,
                     timestamp: now,
                     payload: TimelinePayload::StatusChanged {
-                        status: AgentStatus::AutonomousWakeup {
-                            turn_id: "bgwait_1".into(),
-                            source: "waiting:3 background tasks".into(),
+                        status: AgentStatus::Waiting {
+                            turn_id: Some("bgwait_1".into()),
+                            waiting_on: orbit_protocol::AgentWaitingSummary {
+                                background_tasks: 3,
+                                ..Default::default()
+                            },
                         },
                     },
                 },
@@ -1863,6 +1868,7 @@ fn outline_anchors_never_decrease_as_content_grows_across_epoch_races_and_replic
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         timeline_epoch,
         created_at: now,
         updated_at: now,
@@ -2211,6 +2217,7 @@ fn incremental_agent_stage_delta_slices_tail_resolves_gates_and_resets_on_rewind
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -2398,6 +2405,7 @@ fn incremental_agent_stage_delta_slices_tail_resolves_gates_and_resets_on_rewind
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 2,
                 created_at: now,
                 updated_at: now,
@@ -2487,6 +2495,7 @@ fn agent_updated_closed_and_deleted_prune_stale_pending_permissions() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -2661,6 +2670,7 @@ fn fleet_sidebar_thread_prefs_opt_migration_and_multislot_terminal() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -2714,6 +2724,7 @@ fn fleet_sidebar_thread_prefs_opt_migration_and_multislot_terminal() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -2760,6 +2771,7 @@ fn fleet_sidebar_thread_prefs_opt_migration_and_multislot_terminal() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -4502,6 +4514,7 @@ fn streaming_markdown_updates_do_not_evict_settled_cache_and_preserve_aux_revisi
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
             timeline_epoch: 1,
             created_at: now,
             updated_at: now,
@@ -4689,6 +4702,7 @@ fn subagent_and_provider_subagent_updates_emit_parent_timeline_changed() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 archived_at: None,
                 parent_agent_id: None,
@@ -4748,6 +4762,7 @@ fn subagent_and_provider_subagent_updates_emit_parent_timeline_changed() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 archived_at: None,
                 parent_agent_id: Some("ag_parent".into()),
@@ -4852,6 +4867,7 @@ fn agent_to_card_view_splits_foreground_running_from_background_waiting() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     let pref = ClientThreadPref {
@@ -4866,9 +4882,12 @@ fn agent_to_card_view_splits_foreground_running_from_background_waiting() {
     // 1. Waiting on background task: foreground is NOT busy, background flag IS true,
     //    pending async work suppresses premature blue-dot unread (while ManualUnread is preserved).
     let waiting = agent_to_card_view(
-        &make_summary(AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_1".into(),
-            source: "waiting:1 background task".into(),
+        &make_summary(AgentStatus::Waiting {
+            turn_id: Some("bgwait_1".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                background_tasks: 1,
+                ..Default::default()
+            },
         }),
         Some(&pref),
     );
@@ -4880,9 +4899,12 @@ fn agent_to_card_view_splits_foreground_running_from_background_waiting() {
     assert_eq!(waiting.status_label, "Waiting for 1 background task");
     assert!(!waiting.is_unread);
 
-    let mut manual_unread_waiting = make_summary(AgentStatus::AutonomousWakeup {
-        turn_id: "bgwait_1".into(),
-        source: "waiting:1 timer".into(),
+    let mut manual_unread_waiting = make_summary(AgentStatus::Waiting {
+        turn_id: Some("bgwait_1".into()),
+        waiting_on: orbit_protocol::AgentWaitingSummary {
+            timers: 1,
+            ..Default::default()
+        },
     });
     manual_unread_waiting.attention = AttentionState::ManualUnread;
     let manual_card = agent_to_card_view(&manual_unread_waiting, Some(&pref));
@@ -5480,6 +5502,7 @@ fn mark_agent_seen_quiet_cursor_advance_does_not_spam_fleet_events() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
         );
         hosts.insert("h_seen".into(), mem);
@@ -5569,6 +5592,7 @@ fn agent_updated_read_seq_echo_does_not_bump_stage_aux_revision() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     {
         let mut hosts = core.hosts.write().expect("hosts");
@@ -5694,6 +5718,7 @@ fn stage_cache_lru_evicts_idle_agents_beyond_cap_while_keeping_running() {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
             );
         }
@@ -6462,6 +6487,7 @@ fn live_event_before_catchup_never_jumps_contiguous_cursor_over_missing_user_pro
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
             queued_prompts: Vec::new(),
         },
     );
@@ -6669,6 +6695,7 @@ fn search_messages_cross_host_enrichment_cjk_punctuation_and_cleanup() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
             queued_prompts: Vec::new(),
         },
     );
@@ -6728,6 +6755,7 @@ fn search_messages_cross_host_enrichment_cjk_punctuation_and_cleanup() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
             queued_prompts: Vec::new(),
         },
     );
@@ -7039,6 +7067,7 @@ fn search_messages_remote_merges_unloaded_remote_hits_and_handles_offline_hosts(
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     // 1. Register an offline host (session: None) with a locally replicated tail event at seq 20
@@ -7307,6 +7336,7 @@ fn agent_forked_updates_host_state_and_projects_provenance_card() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     core.handle_inbound_wire(
@@ -7670,6 +7700,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -8371,6 +8402,7 @@ fn has_running_subagents_tracks_orbit_children_cross_host_and_provider_subagents
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         timeline_epoch: 1,
         archived_at: archived.then_some(now),
         parent_agent_id: parent_agent_id.map(ToOwned::to_owned),
@@ -9108,6 +9140,7 @@ fn windowed_stage_delta_paginates_and_widens_without_spurious_reset() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -9251,6 +9284,7 @@ fn windowed_stage_delta_paginates_and_widens_without_spurious_reset() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -9385,6 +9419,7 @@ fn slim_tool_detail_and_session_turn_diffs_dedup() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -9626,6 +9661,7 @@ fn agent_stage_prepend_delta_sends_only_new_head_and_handles_boundary_merge_and_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -9897,6 +9933,7 @@ fn outline_prompts_self_heals_stale_has_older_until_origin_reached() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -10040,6 +10077,7 @@ fn aux_revision_remains_stable_when_status_event_does_not_change_aux() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -10254,9 +10292,12 @@ fn remote_host_is_never_local_and_strips_loopback_endpoints() {
 #[test]
 fn waiting_timer_is_not_active_subagent_and_sets_has_armed_timers() {
     assert!(!agent_status_is_active_for_subagent(
-        &AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_1".into(),
-            source: "waiting:1 timer".into(),
+        &AgentStatus::Waiting {
+            turn_id: Some("bgwait_1".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                ..Default::default()
+            },
         }
     ));
     assert!(agent_status_is_active_for_subagent(
@@ -10277,9 +10318,12 @@ fn waiting_timer_is_not_active_subagent_and_sets_has_armed_timers() {
         effort: None,
         fast_mode: false,
         mode: SessionMode::Auto,
-        status: AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_t".into(),
-            source: "waiting:1 timer".into(),
+        status: AgentStatus::Waiting {
+            turn_id: Some("bgwait_t".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                ..Default::default()
+            },
         },
         parent_agent_id: None,
         parent_host_id: None,
@@ -10308,6 +10352,7 @@ fn waiting_timer_is_not_active_subagent_and_sets_has_armed_timers() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     let card = agent_to_card_view_with_timers(&ag, None, false, false);
     assert!(!card.is_running);
@@ -10436,6 +10481,7 @@ fn agent_message_delivery_updates_fold_in_place_across_stage_and_stage_delta() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     core.handle_inbound_wire(
         "h_deliv",
@@ -12084,6 +12130,7 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     core.handle_inbound_wire(
         "host_opt_cancel",
@@ -13876,6 +13923,7 @@ fn safe_queue_flush_capability_negotiation_and_reorder_rollback() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -14185,6 +14233,7 @@ fn r3_06_r3_07_r3_10_async_queue_reorder_preserves_c_remove_rollback_and_answer_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 model: None,
                 effort: None,
                 fast_mode: false,
@@ -14668,6 +14717,7 @@ fn r4_01_stale_dial_identity_mismatch_preserves_new_generation_sqlite_replica() 
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             }),
         },
     );
@@ -15145,6 +15195,7 @@ fn r5_05_optimistic_enqueue_projection_distinguished_from_authoritative_and_rpc_
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     core.handle_inbound_wire_for_gen(
         &hid,
@@ -15323,6 +15374,7 @@ fn r6_03_disconnect_preserves_optimistic_flag_and_reconnect_empty_snapshot_marks
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     core.handle_inbound_wire_for_gen(
         &hid,
@@ -15655,6 +15707,7 @@ fn r8_02_delayed_turn_recovery_groups_subsequent_live_reply_under_original_turn(
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             }],
         },
     );
@@ -15824,6 +15877,7 @@ fn r8_02_delayed_turn_recovery_groups_subsequent_live_reply_under_original_turn(
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             }],
         },
     );
@@ -22492,6 +22546,7 @@ fn stage_cache_build_drops_hosts_lock_and_tail_jump_replaces_stale_window() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
         );
         mem.timelines.insert(agent_id.into(), stale_evs.into());
@@ -22616,6 +22671,7 @@ fn archive_and_delete_agent_cascade_archive_cross_host_subagents_and_clear_needs
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     };
 
@@ -22799,6 +22855,7 @@ fn host_detail_agents_and_monotonic_human_prompt_merge_stay_consistent_across_re
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     {
@@ -23102,6 +23159,7 @@ fn pending_agent_config_guard_prevents_stale_flicker_and_rolls_back_on_rpc_error
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     {
         let mut guard = core.hosts.write().expect("hosts lock");
@@ -23483,6 +23541,7 @@ fn send_prompt_failed_notice_pruned_on_committed_prompt_and_preserves_running_tu
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     {
         let mut guard = core.hosts.write().expect("hosts lock");
@@ -23733,6 +23792,7 @@ fn agent_stage_prepend_delta_falls_back_on_idx_zero_full_reset_instead_of_droppi
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -23927,6 +23987,7 @@ fn agent_stage_prepend_delta_includes_tail_on_same_seq_streaming_update_and_turn
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -24176,6 +24237,7 @@ fn timeline_gap_watchdog_resubscribes_when_agent_updated_advances_without_live_e
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         timeline_epoch: 1,
         created_at: now,
         updated_at: now,
@@ -24382,6 +24444,7 @@ fn prewarm_preserves_active_pins_and_skips_up_to_date_wire_traffic() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         timeline_epoch: 1,
         created_at: now,
         updated_at: now,
@@ -24561,6 +24624,7 @@ fn foreground_trailing_activity_anchor_consistent_across_all_stage_endpoints() {
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: fg,
+        foreground_phase: None,
         timeline_epoch: 1,
         created_at: now,
         updated_at: now,
@@ -24906,6 +24970,7 @@ fn ensure_stage_fresh_and_read_anti_livelock_and_delta_fast_path() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
                 queued_prompts: Vec::new(),
             },
         );
@@ -25429,6 +25494,7 @@ fn archive_workspace_confirmed_updates_local_workspace_and_agent_cache_immediate
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         queued_prompts: Vec::new(),
     };
 

@@ -1474,9 +1474,7 @@ impl OrbitStore {
             {
                 return Some(turn_id.clone());
             }
-            AgentStatus::AutonomousWakeup { turn_id, .. }
-                if !status.is_background_waiting() && !turn_id.is_empty() =>
-            {
+            AgentStatus::AutonomousWakeup { turn_id, .. } if !turn_id.is_empty() => {
                 return Some(turn_id.clone());
             }
             _ => {}
@@ -1497,12 +1495,13 @@ impl OrbitStore {
         let mut saw_settled_status = false;
         for ev in recent.iter().rev() {
             match &ev.payload {
-                TimelinePayload::StatusChanged { status: st }
-                    if matches!(
-                        st,
-                        AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
-                    ) || st.is_background_waiting() =>
-                {
+                TimelinePayload::StatusChanged {
+                    status:
+                        AgentStatus::Idle
+                        | AgentStatus::Closed
+                        | AgentStatus::Error { .. }
+                        | AgentStatus::Waiting { .. },
+                } => {
                     saw_settled_status = true;
                 }
                 TimelinePayload::AssistantMessage {
@@ -1634,9 +1633,7 @@ impl OrbitStore {
                 {
                     Some(turn_id)
                 }
-                AgentStatus::AutonomousWakeup { ref turn_id, .. }
-                    if !st.is_background_waiting() && !turn_id.trim().is_empty() =>
-                {
+                AgentStatus::AutonomousWakeup { ref turn_id, .. } if !turn_id.trim().is_empty() => {
                     Some(turn_id.clone())
                 }
                 _ => None,
@@ -1849,8 +1846,7 @@ impl OrbitStore {
                                     current_turn = Some(next_tid);
                                 }
                                 AgentStatus::AutonomousWakeup { ref turn_id, .. }
-                                    if !status.is_background_waiting()
-                                        && !turn_id.trim().is_empty() =>
+                                    if !turn_id.trim().is_empty() =>
                                 {
                                     if let Some(prev) = current_turn.as_ref()
                                         && prev != turn_id
@@ -1956,10 +1952,13 @@ impl OrbitStore {
             }
             if let Ok(TimelinePayload::StatusChanged { status }) =
                 serde_json::from_str::<TimelinePayload>(&payload_json)
-                && (matches!(
+                && matches!(
                     status,
-                    AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
-                ) || status.is_background_waiting())
+                    AgentStatus::Idle
+                        | AgentStatus::Closed
+                        | AgentStatus::Error { .. }
+                        | AgentStatus::Waiting { .. }
+                )
             {
                 max_seq = seq;
                 break;
@@ -2376,8 +2375,7 @@ impl OrbitStore {
                                     current_turn = Some(next_tid);
                                 }
                                 AgentStatus::AutonomousWakeup { ref turn_id, .. }
-                                    if !status.is_background_waiting()
-                                        && !turn_id.trim().is_empty() =>
+                                    if !turn_id.trim().is_empty() =>
                                 {
                                     if within_confirmed
                                         && let Some(prev) = current_turn.as_ref()

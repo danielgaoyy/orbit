@@ -368,6 +368,8 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.mode === b.mode &&
     a.status.state === b.status.state &&
     (a.status.source ?? '') === (b.status.source ?? '') &&
+    (a.activity_state ?? '') === (b.activity_state ?? '') &&
+    (a.foreground_phase ?? '') === (b.foreground_phase ?? '') &&
     a.status_label === b.status_label &&
     a.latest_seq === b.latest_seq &&
     a.is_running === b.is_running &&
@@ -8111,6 +8113,27 @@ export class OrbitHarmonyStore {
   }
 
   public modelsForProvider(provider: string): ProviderModelSpecDto[] {
+    if (provider === 'acp') {
+      const detail = this.currentHostDetail;
+      const acpAgents = detail?.acp_agents ?? [];
+      const activeAcpId = (
+        (!this.isNewSessionDraft && this.currentAgent !== null ? this.currentAgent.acp_agent_id : null) ??
+        ''
+      ).trim();
+      if (activeAcpId.length > 0) {
+        for (let i = 0; i < acpAgents.length; i++) {
+          if (acpAgents[i].spec.id === activeAcpId && (acpAgents[i].available_models?.length ?? 0) > 0) {
+            return acpAgents[i].available_models ?? [];
+          }
+        }
+      }
+      for (let i = 0; i < acpAgents.length; i++) {
+        if (acpAgents[i].installed && (acpAgents[i].available_models?.length ?? 0) > 0) {
+          return acpAgents[i].available_models ?? [];
+        }
+      }
+      return [];
+    }
     const cat = this.catalogForProvider(provider);
     if (cat !== null && cat.models.length > 0) {
       return cat.models;
@@ -8217,9 +8240,10 @@ export class OrbitHarmonyStore {
         return false;
       }
       const isWakeupWaiting =
-        agent.status.state === 'autonomous_wakeup' &&
-        typeof agent.status.source === 'string' &&
-        agent.status.source.trim().startsWith('waiting:');
+        agent.status.state === 'waiting' ||
+        (agent.status.state === 'autonomous_wakeup' &&
+          typeof agent.status.source === 'string' &&
+          agent.status.source.trim().startsWith('waiting:'));
       if (isWakeupWaiting || agent.is_background_waiting === true) {
         return false;
       }
@@ -14153,9 +14177,11 @@ export class OrbitHarmonyStore {
     }
     this.navigationSeq += 1;
     const navSeq = this.navigationSeq;
-    const label = (peer.handle !== undefined && peer.handle !== null && peer.handle.trim().length > 0)
-      ? `@${peer.handle.trim()}`
-      : (peer.title.trim().length > 0 ? peer.title.trim() : peer.provider_label);
+    const label = peer.title.trim().length > 0
+      ? peer.title.trim()
+      : ((peer.handle !== undefined && peer.handle !== null && peer.handle.trim().length > 0)
+        ? `@${peer.handle.trim().replace(/^@+/, '')}`
+        : peer.provider_label);
 
     if (peer.parent_agent_id !== null && peer.parent_agent_id.trim().length > 0) {
       const directParentHost = (
@@ -18243,9 +18269,10 @@ export class OrbitHarmonyStore {
       return 'canceled';
     }
     const wakeupWaiting =
-      cardState === 'autonomous_wakeup' &&
-      typeof card.status?.source === 'string' &&
-      card.status.source.trim().startsWith('waiting:');
+      cardState === 'waiting' ||
+      (cardState === 'autonomous_wakeup' &&
+        typeof card.status?.source === 'string' &&
+        card.status.source.trim().startsWith('waiting:'));
     const fgRunning =
       !wakeupWaiting &&
       (typeof card.is_foreground_running === 'boolean'
@@ -18327,9 +18354,10 @@ export class OrbitHarmonyStore {
     const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
     const rootWakeupWaiting =
       rootCard !== null &&
-      rootCard.status.state === 'autonomous_wakeup' &&
-      typeof rootCard.status.source === 'string' &&
-      rootCard.status.source.trim().startsWith('waiting:');
+      (rootCard.status.state === 'waiting' ||
+        (rootCard.status.state === 'autonomous_wakeup' &&
+          typeof rootCard.status.source === 'string' &&
+          rootCard.status.source.trim().startsWith('waiting:')));
     const rootIsActive =
       rootHasActiveTurn ||
       (rootCard !== null &&

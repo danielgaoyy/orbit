@@ -107,6 +107,9 @@ export function mapAgentCardToItemStatus(
   ) {
     return "running";
   }
+  if (state === "waiting") {
+    return "idle";
+  }
   if (isAgentStatusFailed(agent)) {
     return "failed";
   }

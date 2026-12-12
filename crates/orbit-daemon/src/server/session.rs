@@ -1064,6 +1064,12 @@ async fn run_client_session_loop(
                             } else if agent.waiting_on.as_ref().is_some_and(|w| !w.is_empty()) {
                                 agent.has_pending_async_work = true;
                             }
+                            if agent.foreground_phase.is_none() && agent.status.is_foreground_busy() {
+                                agent.foreground_phase =
+                                    runtime.orchestrator.cached_foreground_phase(&agent);
+                            } else if !agent.status.is_foreground_busy() {
+                                agent.foreground_phase = None;
+                            }
                             WireMessage::AgentUpdated { agent: Box::new(agent) }
                         })
                     }

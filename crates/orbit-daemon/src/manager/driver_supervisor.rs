@@ -906,11 +906,7 @@ impl AgentOrchestrator {
             }
         }
 
-        let persisted_bg_wait = matches!(
-            &effective_boot_status,
-            AgentStatus::AutonomousWakeup { source, .. }
-                if source.trim().starts_with("waiting:")
-        );
+        let persisted_bg_wait = effective_boot_status.is_waiting();
         let persisted_initializing = matches!(&effective_boot_status, AgentStatus::Initializing);
 
         let initial_confirmed_shim_seq = confirmed_shim_after_seq
@@ -3394,8 +3390,11 @@ impl AgentOrchestrator {
         ));
         let persisted_status_settled_at_boot = matches!(
             effective_boot_status,
-            AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
-        ) || effective_boot_status.is_background_waiting();
+            AgentStatus::Idle
+                | AgentStatus::Closed
+                | AgentStatus::Error { .. }
+                | AgentStatus::Waiting { .. }
+        );
         let persisted_reattach_state = orbit_providers::driver::ReattachPersistenceContext {
             settled_within_confirmed_cursor,
             extra_dispatched_prompts: extra_queried_dispatched,
@@ -3656,6 +3655,7 @@ impl AgentOrchestrator {
                                     | AgentStatus::Initializing
                                     | AgentStatus::AwaitingPermission { .. }
                                     | AgentStatus::AutonomousWakeup { .. }
+                                    | AgentStatus::Waiting { .. }
                             );
                             if !transient && ag.attention != AttentionState::Permission {
                                 return (None, settled_subs, parent_id);

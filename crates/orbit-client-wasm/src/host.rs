@@ -700,67 +700,37 @@ impl WasmHost {
 }
 
 fn agent_card_is_active_subagent(card: &AgentCardView) -> bool {
-    matches!(
-        card.status,
-        AgentStatus::Initializing
-            | AgentStatus::Running { .. }
-            | AgentStatus::AwaitingPermission { .. }
-    ) || matches!(
-        &card.status,
-        AgentStatus::AutonomousWakeup { source, .. } if !source.trim().starts_with("waiting:")
-    )
+    card.status.is_foreground_busy()
+        || matches!(
+            card.status,
+            AgentStatus::Initializing | AgentStatus::AwaitingPermission { .. }
+        )
+        || card.status.is_waiting()
+        || card.has_pending_async_work
 }
 
 fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
-    let (
-        status_label,
-        is_running,
-        has_background_tasks,
-        has_provider_timer_wait,
-        is_awaiting_permission,
-    ) = match status {
-        AgentStatus::Initializing => ("Starting".to_string(), true, false, false, false),
-        AgentStatus::Idle => ("Idle".to_string(), false, false, false, false),
-        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false, false),
-        AgentStatus::AutonomousWakeup { source, .. } => {
-            if let Some(rest) = source.trim().strip_prefix("waiting:") {
-                let desc = rest.trim();
-                let label = if desc.is_empty() {
-                    "Waiting for background tasks".to_string()
-                } else if desc.to_ascii_lowercase().starts_with("waiting") {
-                    desc.to_string()
-                } else {
-                    format!("Waiting for {desc}")
-                };
-                if status.is_timer_only_waiting() {
-                    (label, false, false, true, false)
-                } else {
-                    (label, false, true, false, false)
-                }
-            } else {
-                (format!("Waking ({source})"), true, false, false, false)
-            }
-        }
-        AgentStatus::AwaitingPermission { .. } => {
-            ("Needs approval".to_string(), false, false, false, true)
-        }
-        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false, false),
-        AgentStatus::Closed => ("Closed".to_string(), false, false, false, false),
-    };
-    let is_background_waiting = has_background_tasks
-        || has_provider_timer_wait
-        || status_label
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("waiting");
     card.status = status.clone();
-    card.status_label = status_label;
-    card.is_running = is_running;
-    card.is_background_waiting = is_background_waiting;
-    card.is_foreground_running = is_running && !is_background_waiting;
-    card.has_background_tasks = has_background_tasks;
-    card.has_armed_timers = has_provider_timer_wait;
-    card.is_awaiting_permission = is_awaiting_permission;
+    if !status.is_foreground_busy() {
+        card.foreground_phase = None;
+    } else if card.foreground_phase.is_none() {
+        card.foreground_phase = Some(orbit_protocol::ForegroundTurnPhase::Working);
+    }
+    if matches!(
+        status,
+        AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
+    ) {
+        card.waiting_on = None;
+    } else if let AgentStatus::Waiting { waiting_on, .. } = status {
+        card.waiting_on = (!waiting_on.is_empty()).then_some(*waiting_on);
+    }
+    orbit_client_core::viewmodel::reconcile_agent_card_activity(
+        card,
+        card.has_pending_async_work,
+        card.has_running_subagents,
+        card.has_armed_timers,
+        card.waiting_on.is_some_and(|w| w.goals > 0),
+    );
 }
 
 fn reconcile_agent_runtime_flags(h: &mut HostDetailView) {
@@ -831,21 +801,17 @@ fn reconcile_agent_runtime_flags(h: &mut HostDetailView) {
         .collect();
 
     for ag in &mut h.agents {
-        let is_archived = ag.archived_at_rfc3339.is_some();
-        let is_closed_or_err = matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
-        let has_provider_timer = ag.status.is_timer_only_waiting();
-        ag.has_running_subagents =
-            !is_archived && active_ancestors.contains(&(host_id.clone(), ag.agent_id.clone()));
-        ag.has_armed_timers = !is_archived
-            && !is_closed_or_err
-            && (has_provider_timer || armed_timer_agents.contains(ag.agent_id.as_str()));
-        ag.has_pending_async_work = !is_archived
-            && !is_closed_or_err
-            && (ag.has_pending_async_work
-                || ag.has_running_subagents
-                || ag.has_background_tasks
-                || ag.has_armed_timers
-                || active_goal_agents.contains(ag.agent_id.as_str()));
+        let has_running_sub = active_ancestors.contains(&(host_id.clone(), ag.agent_id.clone()));
+        let has_armed_timer = armed_timer_agents.contains(ag.agent_id.as_str());
+        let has_active_goal = active_goal_agents.contains(ag.agent_id.as_str());
+        let raw_pending = ag.has_pending_async_work;
+        orbit_client_core::viewmodel::reconcile_agent_card_activity(
+            ag,
+            raw_pending,
+            has_running_sub,
+            has_armed_timer,
+            has_active_goal,
+        );
         if ag.has_pending_async_work
             && !matches!(
                 ag.attention,

@@ -1661,6 +1661,7 @@ impl AgentOrchestrator {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
         let summary_insert = summary.clone();
         let extra_dirs_insert = extra_strs;
@@ -2535,6 +2536,7 @@ impl AgentOrchestrator {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         struct ForkInitialPromptEvent {
@@ -3023,12 +3025,26 @@ impl AgentOrchestrator {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn control_ack_timeout(&self) -> std::time::Duration {
+        self.control_ack_timeout_for_provider(None).await
+    }
+
+    pub(super) async fn control_ack_timeout_for_provider(
+        &self,
+        provider: Option<ProviderKind>,
+    ) -> std::time::Duration {
         #[cfg(test)]
         if let Some(custom) = *self.control_ack_timeout.read().await {
             return custom;
         }
-        std::time::Duration::from_secs(10)
+        // Generic ACP agents (e.g. Hermes `session/set_model`) can perform synchronous cold
+        // provider/model validation taking ~10s, so give ACP control commands a 25s budget.
+        if matches!(provider, Some(ProviderKind::Acp)) {
+            std::time::Duration::from_secs(25)
+        } else {
+            std::time::Duration::from_secs(10)
+        }
     }
 
     pub(super) async fn reconcile_partial_control_delivery(
@@ -3146,12 +3162,15 @@ impl AgentOrchestrator {
         &self,
         agent_id: &str,
         tx: &mpsc::Sender<DriverCommand>,
+        existing_provider: Option<ProviderKind>,
         existing_mode: Option<&SessionMode>,
         build_cmd: impl FnOnce(orbit_providers::driver::ControlCommandReceipt) -> DriverCommand,
     ) -> anyhow::Result<orbit_providers::driver::ControlPersistedFields> {
         let (receipt, mut handle) = orbit_providers::driver::ControlCommandReceipt::new();
         let op_id = handle.op_id().to_string();
-        let timeout_dur = self.control_ack_timeout().await;
+        let timeout_dur = self
+            .control_ack_timeout_for_provider(existing_provider)
+            .await;
         let deadline = tokio::time::Instant::now() + timeout_dur;
         let cmd = build_cmd(receipt);
         match tokio::time::timeout_at(deadline, tx.send(cmd)).await {
@@ -3259,20 +3278,23 @@ impl AgentOrchestrator {
         mode: SessionMode,
     ) -> anyhow::Result<()> {
         let aid_prev = agent_id.to_string();
-        let existing_mode = self
-            .try_store(move |s| s.get_agent(&aid_prev))
-            .await?
-            .map(|a| a.mode);
+        let existing_prev = self.try_store(move |s| s.get_agent(&aid_prev)).await?;
+        let existing_provider = existing_prev.as_ref().map(|a| a.provider);
+        let existing_mode = existing_prev.map(|a| a.mode);
         let mut persisted = orbit_providers::driver::ControlPersistedFields::default();
         if let Some((tx, true)) = self.live_agent_tx_with_real_flag(agent_id).await {
             let mode_wire = mode.clone();
             persisted = self
-                .dispatch_live_control_command(agent_id, &tx, existing_mode.as_ref(), |receipt| {
-                    DriverCommand::SetMode {
+                .dispatch_live_control_command(
+                    agent_id,
+                    &tx,
+                    existing_provider,
+                    existing_mode.as_ref(),
+                    |receipt| DriverCommand::SetMode {
                         mode: mode_wire,
                         ack: Some(receipt),
-                    }
-                })
+                    },
+                )
                 .await?;
         }
         let prev_mode = if !persisted.mode {
@@ -3365,6 +3387,7 @@ impl AgentOrchestrator {
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let existing_opt = self.try_store(move |s| s.get_agent(&aid)).await?;
+        let existing_provider = existing_opt.as_ref().map(|a| a.provider);
         let existing_mode = existing_opt.as_ref().map(|a| a.mode.clone());
         let effective_fast = if let Some(existing) = existing_opt {
             let supports_fast = self
@@ -3394,14 +3417,18 @@ impl AgentOrchestrator {
         if let Some((tx, true)) = self.live_agent_tx_with_real_flag(agent_id).await {
             let model_wire = model.clone();
             persisted = self
-                .dispatch_live_control_command(agent_id, &tx, existing_mode.as_ref(), |receipt| {
-                    DriverCommand::SetConfig {
+                .dispatch_live_control_command(
+                    agent_id,
+                    &tx,
+                    existing_provider,
+                    existing_mode.as_ref(),
+                    |receipt| DriverCommand::SetConfig {
                         model: model_wire,
                         effort,
                         fast_mode: effective_fast,
                         ack: Some(receipt),
-                    }
-                })
+                    },
+                )
                 .await?;
         }
         let write_model = if persisted.model {
@@ -3444,6 +3471,17 @@ impl AgentOrchestrator {
         }
         let aid_get = agent_id.to_string();
         if let Ok(Some(updated)) = self.try_store(move |s| s.get_agent(&aid_get)).await {
+            if updated.is_personal_router()
+                && let Some(router) = self.personal_router().await
+            {
+                router
+                    .sync_router_model_from_agent(
+                        &updated.agent_id,
+                        updated.model.clone(),
+                        updated.effort,
+                    )
+                    .await;
+            }
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(updated));
@@ -3458,6 +3496,7 @@ impl AgentOrchestrator {
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let existing_opt = self.try_store(move |s| s.get_agent(&aid)).await?;
+        let existing_provider = existing_opt.as_ref().map(|a| a.provider);
         let existing_mode = existing_opt.as_ref().map(|a| a.mode.clone());
         let (clear_fast, clamped_effort) = if let Some(existing) = existing_opt {
             let supports_fast = self
@@ -3480,14 +3519,18 @@ impl AgentOrchestrator {
             let model_wire = model.clone();
             let effort_wire = clamped_effort.flatten();
             persisted = self
-                .dispatch_live_control_command(agent_id, &tx, existing_mode.as_ref(), |receipt| {
-                    DriverCommand::SetConfig {
+                .dispatch_live_control_command(
+                    agent_id,
+                    &tx,
+                    existing_provider,
+                    existing_mode.as_ref(),
+                    |receipt| DriverCommand::SetConfig {
                         model: model_wire,
                         effort: effort_wire,
                         fast_mode: clear_fast,
                         ack: Some(receipt),
-                    }
-                })
+                    },
+                )
                 .await?;
         }
         let write_model = if persisted.model {
@@ -3534,6 +3577,17 @@ impl AgentOrchestrator {
         }
         let aid_get = agent_id.to_string();
         if let Ok(Some(updated)) = self.try_store(move |s| s.get_agent(&aid_get)).await {
+            if updated.is_personal_router()
+                && let Some(router) = self.personal_router().await
+            {
+                router
+                    .sync_router_model_from_agent(
+                        &updated.agent_id,
+                        updated.model.clone(),
+                        updated.effort,
+                    )
+                    .await;
+            }
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(updated));
@@ -3623,37 +3677,49 @@ impl AgentOrchestrator {
                 let mode_wire = mode.clone();
                 let model_wire = model.clone();
                 persisted = self
-                    .dispatch_live_control_command(agent_id, tx, Some(&existing.mode), |receipt| {
-                        DriverCommand::UpdateSettings {
+                    .dispatch_live_control_command(
+                        agent_id,
+                        tx,
+                        Some(existing.provider),
+                        Some(&existing.mode),
+                        |receipt| DriverCommand::UpdateSettings {
                             mode: mode_wire,
                             model: model_wire,
                             effort: driver_effort,
                             fast_mode: effective_fast_mode,
                             ack: Some(receipt),
-                        }
-                    })
+                        },
+                    )
                     .await?;
             } else if let Some(ref md) = mode {
                 let mode_wire = md.clone();
                 persisted = self
-                    .dispatch_live_control_command(agent_id, tx, Some(&existing.mode), |receipt| {
-                        DriverCommand::SetMode {
+                    .dispatch_live_control_command(
+                        agent_id,
+                        tx,
+                        Some(existing.provider),
+                        Some(&existing.mode),
+                        |receipt| DriverCommand::SetMode {
                             mode: mode_wire,
                             ack: Some(receipt),
-                        }
-                    })
+                        },
+                    )
                     .await?;
             } else if has_config_change {
                 let model_wire = model.clone();
                 persisted = self
-                    .dispatch_live_control_command(agent_id, tx, Some(&existing.mode), |receipt| {
-                        DriverCommand::SetConfig {
+                    .dispatch_live_control_command(
+                        agent_id,
+                        tx,
+                        Some(existing.provider),
+                        Some(&existing.mode),
+                        |receipt| DriverCommand::SetConfig {
                             model: model_wire,
                             effort: driver_effort,
                             fast_mode: effective_fast_mode,
                             ack: Some(receipt),
-                        }
-                    })
+                        },
+                    )
                     .await?;
             }
         }
@@ -3693,6 +3759,8 @@ impl AgentOrchestrator {
             })
             .await?;
         }
+        let has_model_or_effort_change =
+            model.is_some() || effort.is_some() || clamped_effort.is_some();
         if let Some((tx, false)) = live_driver_opt {
             if let Some(ref md) = mode {
                 let _ = tx
@@ -3702,11 +3770,7 @@ impl AgentOrchestrator {
                     })
                     .await;
             }
-            if model.is_some()
-                || effort.is_some()
-                || clamped_effort.is_some()
-                || effective_fast_mode.is_some()
-            {
+            if has_model_or_effort_change || effective_fast_mode.is_some() {
                 let _ = tx
                     .send(DriverCommand::SetConfig {
                         model,
@@ -3738,6 +3802,18 @@ impl AgentOrchestrator {
             }
         }
         let entered_full_access = mode.is_some() && matches!(updated.mode, SessionMode::FullAccess);
+        if updated.is_personal_router()
+            && has_model_or_effort_change
+            && let Some(router) = self.personal_router().await
+        {
+            router
+                .sync_router_model_from_agent(
+                    &updated.agent_id,
+                    updated.model.clone(),
+                    updated.effort,
+                )
+                .await;
+        }
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(updated.clone()));

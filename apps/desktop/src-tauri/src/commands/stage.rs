@@ -215,6 +215,8 @@ core_passthrough! {
         => |c| c.reorder_queued_prompts(&host_id, &agent_id, queue_ids);
     interrupt_agent(host_id: String, agent_id: String)
         => |c| c.interrupt_agent(&host_id, &agent_id);
+    interrupt_agent_and_continue(host_id: String, agent_id: String)
+        => |c| c.interrupt_agent_and_continue(&host_id, &agent_id);
     set_session_mode(host_id: String, agent_id: String, mode: SessionMode)
         => |c| c.set_session_mode(&host_id, &agent_id, mode);
     set_agent_config(

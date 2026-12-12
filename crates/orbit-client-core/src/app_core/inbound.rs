@@ -1122,10 +1122,9 @@ impl OrbitAppCore {
                     let unread_badge_changed = prev_summary.is_none_or(|prev| {
                         let prev_running = agent_status_is_foreground_running(&prev.status);
                         let next_running = agent_status_is_foreground_running(&agent.status);
-                        let prev_pending =
-                            prev.has_pending_async_work || prev.status.is_background_waiting();
+                        let prev_pending = prev.has_pending_async_work || prev.status.is_waiting();
                         let next_pending =
-                            agent.has_pending_async_work || agent.status.is_background_waiting();
+                            agent.has_pending_async_work || agent.status.is_waiting();
                         let prev_preserve = matches!(
                             prev.attention,
                             AttentionState::ManualUnread

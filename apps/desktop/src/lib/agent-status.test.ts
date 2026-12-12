@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  getAgentActivityState,
   isAgentAsyncWorkRunning,
   isAgentBackgroundWaiting,
   isAgentForegroundRunning,
   isAgentSessionInFlight,
+  isAgentThinking,
   isAgentTimerWaiting,
   isAgentTurnBusy,
+  isAgentWaitingForSubagents,
   resolvePromptDispatchMode,
 } from "./agent-status.ts";
 import { isSidebarConversationUnread } from "../components/sidebar/sidebar-model.ts";
@@ -234,5 +237,85 @@ describe("agent-status & session settlement parity", () => {
     assert.equal(isAgentBackgroundWaiting(runningWithConcurrentBg), false);
     assert.equal(resolvePromptDispatchMode(runningWithConcurrentBg, true, false), "enqueue_server");
     assert.equal(resolvePromptDispatchMode(runningWithConcurrentBg, true, true), "steer");
+  });
+
+  it("enforces strict orthogonality across Thinking, Working, WaitingForSubagent, WaitingForTimer, and WaitingForBackgroundTask", () => {
+    const thinking = makeCard({
+      status: { state: "running", turn_id: "t1" },
+      activity_state: "thinking",
+      foreground_phase: "thinking",
+      status_label: "Thinking",
+      is_running: true,
+      is_foreground_running: true,
+    });
+    assert.equal(getAgentActivityState(thinking), "thinking");
+    assert.equal(isAgentThinking(thinking), true);
+    assert.equal(isAgentForegroundRunning(thinking), true);
+    assert.equal(isAgentTurnBusy(thinking), true);
+
+    const working = makeCard({
+      status: { state: "running", turn_id: "t1" },
+      activity_state: "working",
+      foreground_phase: "working",
+      status_label: "Working",
+      is_running: true,
+      is_foreground_running: true,
+    });
+    assert.equal(getAgentActivityState(working), "working");
+    assert.equal(isAgentThinking(working), false);
+    assert.equal(isAgentForegroundRunning(working), true);
+
+    // Waiting for subagent MUST NOT leak into background tasks or block direct prompt delivery!
+    const waitingSubagent = makeCard({
+      status: {
+        state: "waiting",
+        turn_id: "t1",
+        waiting_on: { timers: 0, subagents: 2, background_tasks: 0, goals: 0 },
+      },
+      activity_state: "waiting_for_subagent",
+      foreground_phase: null,
+      status_label: "Waiting for 2 subagents",
+      is_running: false,
+      is_foreground_running: false,
+      is_background_waiting: false,
+      has_running_subagents: true,
+      has_background_tasks: false,
+      has_pending_async_work: true,
+      waiting_on: { timers: 0, subagents: 2, background_tasks: 0, goals: 0 },
+    });
+    assert.equal(getAgentActivityState(waitingSubagent), "waiting_for_subagent");
+    assert.equal(isAgentWaitingForSubagents(waitingSubagent), true);
+    assert.equal(isAgentBackgroundWaiting(waitingSubagent), false);
+    assert.equal(isAgentTimerWaiting(waitingSubagent), false);
+    assert.equal(isAgentForegroundRunning(waitingSubagent), false);
+    assert.equal(isAgentTurnBusy(waitingSubagent), false);
+    assert.equal(isAgentAsyncWorkRunning(waitingSubagent), true);
+    assert.equal(resolvePromptDispatchMode(waitingSubagent, true, false), "send_idle");
+
+    // Waiting for timer MUST NOT block prompt delivery or show active async spinner!
+    const waitingTimer = makeCard({
+      status: {
+        state: "waiting",
+        turn_id: "t1",
+        waiting_on: { timers: 1, subagents: 0, background_tasks: 0, goals: 0 },
+      },
+      activity_state: "waiting_for_timer",
+      foreground_phase: null,
+      status_label: "Waiting for 1 timer",
+      is_running: false,
+      is_foreground_running: false,
+      is_background_waiting: true,
+      has_armed_timers: true,
+      has_background_tasks: false,
+      has_pending_async_work: true,
+      waiting_on: { timers: 1, subagents: 0, background_tasks: 0, goals: 0 },
+    });
+    assert.equal(getAgentActivityState(waitingTimer), "waiting_for_timer");
+    assert.equal(isAgentTimerWaiting(waitingTimer), true);
+    assert.equal(isAgentBackgroundWaiting(waitingTimer), false);
+    assert.equal(isAgentAsyncWorkRunning(waitingTimer), false);
+    assert.equal(isAgentForegroundRunning(waitingTimer), false);
+    assert.equal(isAgentTurnBusy(waitingTimer), false);
+    assert.equal(resolvePromptDispatchMode(waitingTimer, true, false), "send_idle");
   });
 });

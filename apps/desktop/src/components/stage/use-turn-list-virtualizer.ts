@@ -6,7 +6,12 @@ import {
   type ReactVirtualizer,
   type Virtualizer,
 } from "@tanstack/react-virtual";
-import type { StageTurnView } from "@/lib/orbit-ipc";
+import type {
+  AgentActivityState,
+  ForegroundTurnPhase,
+  StageTurnView,
+} from "@/lib/orbit-ipc";
+import { getAgentActivityState, getAgentForegroundPhase } from "@/lib/agent-status";
 import { useTypography } from "@/lib/use-typography";
 import { useOrbitSelector } from "@/state/orbit-store";
 import {
@@ -20,6 +25,8 @@ import type { PromptSourceMeta } from "./stage-prompt-controls";
 
 export interface TurnListAgentMeta {
   foregroundStartedAtMs: number | null;
+  activityState: AgentActivityState | null;
+  foregroundPhase: ForegroundTurnPhase | null;
   parentSource: PromptSourceMeta | null;
 }
 
@@ -38,6 +45,16 @@ export function useTurnListAgentMeta(
           ?.foreground_started_at_ms ?? null)
       : null,
   );
+  const activityState = useOrbitSelector((s) => {
+    if (!isActive) return null;
+    const ag = s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId);
+    return ag ? getAgentActivityState(ag) : null;
+  });
+  const foregroundPhase = useOrbitSelector((s) => {
+    if (!isActive) return null;
+    const ag = s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId);
+    return ag ? getAgentForegroundPhase(ag) : null;
+  });
   // Pack parent source into a single primitive string so `useSyncExternalStore` stays 100% stable.
   const packedParentSource = useOrbitSelector((s) => {
     const ag = s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId);
@@ -54,7 +71,7 @@ export function useTurnListAgentMeta(
     };
   }, [packedParentSource]);
 
-  return { foregroundStartedAtMs, parentSource };
+  return { foregroundStartedAtMs, activityState, foregroundPhase, parentSource };
 }
 
 export interface UseTurnListVirtualizerOptions {

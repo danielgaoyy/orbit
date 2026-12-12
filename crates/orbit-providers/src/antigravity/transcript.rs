@@ -390,6 +390,7 @@ pub(super) const WAKEUP_ERROR_EXHAUSTED_TIMEOUT: Duration = Duration::from_secs(
 pub(super) const WAKEUP_ERROR_EXHAUSTED_COUNT: u32 = 8;
 pub(super) const WAKEUP_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(3);
 pub(super) const FOREGROUND_BG_WAIT_SETTLE_GRACE: Duration = Duration::from_millis(1500);
+pub(super) const FOREGROUND_BG_WAIT_STALE_OPEN_TOOL_GRACE: Duration = Duration::from_secs(8);
 pub(super) const FOREGROUND_BG_WAIT_NO_PROSE_GRACE: Duration = Duration::from_secs(20);
 pub(super) const SELF_HEAL_GRACE_PERIOD: Duration = Duration::from_secs(4);
 pub(super) const MAX_CONSECUTIVE_SELF_HEALS: u32 = 3;
@@ -482,6 +483,7 @@ pub(super) enum BgTaskDelta {
         created_at: Option<DateTime<Utc>>,
         is_recurring: bool,
         command: Option<String>,
+        schedule_spec: Option<NormalizedScheduleSpec>,
     },
     Completed {
         task_id: String,
@@ -512,6 +514,7 @@ pub(super) struct PendingUnboundBgTask {
     pub(super) task_id: String,
     pub(super) description: Option<String>,
     pub(super) command: Option<String>,
+    pub(super) schedule_spec: Option<NormalizedScheduleSpec>,
     pub(super) log_path: Option<String>,
     pub(super) bg_info: BackgroundTaskInfo,
     pub(super) expires_at: Option<DateTime<Utc>>,
@@ -603,6 +606,7 @@ impl BackgroundTaskTracker {
         task_id: String,
         description: Option<String>,
         command: Option<String>,
+        schedule_spec: Option<NormalizedScheduleSpec>,
         log_path: Option<String>,
         bg_info: BackgroundTaskInfo,
         expires_at: Option<DateTime<Utc>>,
@@ -637,6 +641,9 @@ impl BackgroundTaskTracker {
             if command.is_some() {
                 existing.command = command;
             }
+            if schedule_spec.is_some() {
+                existing.schedule_spec = schedule_spec;
+            }
             if log_path.is_some() {
                 existing.log_path = log_path;
             }
@@ -650,6 +657,7 @@ impl BackgroundTaskTracker {
             task_id,
             description,
             command,
+            schedule_spec,
             log_path,
             bg_info,
             expires_at,
@@ -731,11 +739,24 @@ impl BackgroundTaskTracker {
         }
         let incoming_sig = normalize_tool_signature(incoming_detail);
         if incoming_sig.kind == "generic" && incoming_sig.target == "schedule" {
-            return self
-                .pending_unbound
-                .iter()
-                .find(|p| Self::is_unbound_timer_or_schedule(p))
-                .map(|p| (p.task_id.clone(), p.bg_info.clone()));
+            if let Some(found) = self.pending_unbound.iter().find(|p| {
+                Self::is_unbound_timer_or_schedule(p)
+                    && schedule_spec_matches_detail(
+                        p.schedule_spec.as_ref(),
+                        p.description.as_deref(),
+                        incoming_detail,
+                    )
+            }) {
+                return Some((found.task_id.clone(), found.bg_info.clone()));
+            }
+            if detail_is_argless_schedule(incoming_detail) {
+                return self
+                    .pending_unbound
+                    .iter()
+                    .find(|p| Self::is_unbound_timer_or_schedule(p))
+                    .map(|p| (p.task_id.clone(), p.bg_info.clone()));
+            }
+            return None;
         }
         if incoming_sig.kind == "shell" {
             if let Some(found) = self.pending_unbound.iter().find(|p| {
@@ -896,19 +917,28 @@ impl BackgroundTaskTracker {
         self.tasks.values().any(|t| t.blocks_bg_wait)
     }
 
-    pub(super) fn waiting_source_label(&self) -> String {
-        let blocking: Vec<&BgTaskInfo> = self.tasks.values().filter(|t| t.blocks_bg_wait).collect();
-        let n = blocking.len();
-        if n > 0 && blocking.iter().all(|t| t.is_timer) {
-            if n == 1 {
-                "waiting:1 timer".to_string()
+    /// Independent structured counts `(timers, background_tasks)` for all active blocking tasks.
+    /// Mixed workloads (e.g. 1 background shell + 1 timer) preserve BOTH counts without losing either.
+    pub(super) fn blocking_counts(&self) -> (u32, u32) {
+        let mut timers: u32 = 0;
+        let mut bg_tasks: u32 = 0;
+        for t in self.tasks.values().filter(|t| t.blocks_bg_wait) {
+            if t.is_timer {
+                timers = timers.saturating_add(1);
             } else {
-                format!("waiting:{n} timers")
+                bg_tasks = bg_tasks.saturating_add(1);
             }
-        } else if n == 1 {
-            "waiting:1 background task".to_string()
-        } else {
-            format!("waiting:{n} background tasks")
+        }
+        (timers, bg_tasks)
+    }
+
+    pub(super) fn blocking_waiting_summary(&self) -> orbit_protocol::AgentWaitingSummary {
+        let (timers, background_tasks) = self.blocking_counts();
+        orbit_protocol::AgentWaitingSummary {
+            timers,
+            subagents: 0,
+            background_tasks,
+            goals: 0,
         }
     }
 }
@@ -1341,7 +1371,7 @@ impl WakeupToolRegistry {
     /// Marks `call_id` as an active background task. Returns `(detail, merged_bg_info, changed)`
     /// where `changed` is `false` when the entry was already `Running` with identical metadata,
     /// preventing redundant post-reply re-emissions that would move the tool card below the reply.
-    /// Never regresses a shell entry that already completed with an exit code or real output.
+    /// Never resurrects a failed tool call or regresses a finished shell entry.
     pub(super) fn mark_background_task(
         &mut self,
         call_id: &str,
@@ -1349,6 +1379,9 @@ impl WakeupToolRegistry {
     ) -> Option<(ToolCallDetail, BackgroundTaskInfo, bool)> {
         let canon = self.canonical_id_for_wakeup(call_id).to_string();
         let entry = self.entries.get_mut(&canon)?;
+        if entry.status == ToolCallStatus::Failed {
+            return None;
+        }
         if entry.status != ToolCallStatus::Running && Self::shell_detail_is_finished(&entry.detail)
         {
             return None;
@@ -1367,33 +1400,70 @@ impl WakeupToolRegistry {
         &self,
         description: Option<&str>,
         full_command: Option<&str>,
+        schedule_spec: Option<&NormalizedScheduleSpec>,
     ) -> Option<String> {
         let current_gen = self.current_turn_gen;
         let is_unbound_in_turn = |e: &WakeupToolEntry| {
-            !e.has_bg_task && e.bg_info.is_none() && e.turn_gen == current_gen
+            !e.has_bg_task
+                && e.bg_info.is_none()
+                && e.turn_gen == current_gen
+                && e.status != ToolCallStatus::Failed
         };
 
-        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm_desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
-            let lower_desc = norm_desc.to_ascii_lowercase();
-            // Match unbound `schedule` tool calls (Timer / Cron) from this turn even if ACP already
-            // emitted a dispatch-ack `completed` status before `transcript_full.jsonl` exposed the task ID.
-            // Never fall through to shell-matching for timers/crons, otherwise a parallel `run_command`
-            // shell gets hijacked with the timer's `task_id` and label!
-            if lower_desc.starts_with("timer:") || lower_desc.starts_with("cron:") {
-                return self
-                    .order
-                    .iter()
-                    .rev()
-                    .find(|cid| {
+        let is_schedule_desc = description.map(str::trim).is_some_and(|d| {
+            let lower = d.to_ascii_lowercase();
+            lower.starts_with("timer:")
+                || lower.starts_with("cron:")
+                || lower.starts_with("recurring:")
+        });
+        if schedule_spec.is_some() || is_schedule_desc {
+            // Match unbound `schedule` tool calls (Timer / Cron) from this turn strictly by
+            // schedule spec (`DurationSeconds` / `CronExpression` / `Prompt` / `TimerCondition`),
+            // excluding `Failed` calls so a newly armed timer can NEVER hijack a prior failed or
+            // differently-configured `schedule` call in the same turn. Prefer still-Running cards.
+            // Only fall back to arg-less ACP placeholder `schedule` cards (`arguments_json == "{}"`)
+            // when no concrete spec-matched entry exists.
+            let is_unbound_schedule = |e: &WakeupToolEntry| {
+                is_unbound_in_turn(e)
+                    && e.signature.kind == "generic"
+                    && e.signature.target == "schedule"
+            };
+            let matches_schedule_strict = |e: &WakeupToolEntry| {
+                is_unbound_schedule(e)
+                    && schedule_spec_matches_detail(schedule_spec, description, &e.detail)
+            };
+            let matches_schedule_argless = |e: &WakeupToolEntry| {
+                is_unbound_schedule(e) && detail_is_argless_schedule(&e.detail)
+            };
+            return self
+                .order
+                .iter()
+                .rev()
+                .find(|cid| {
+                    self.entries.get(*cid).is_some_and(|e| {
+                        e.status == ToolCallStatus::Running && matches_schedule_strict(e)
+                    })
+                })
+                .or_else(|| {
+                    self.order
+                        .iter()
+                        .rev()
+                        .find(|cid| self.entries.get(*cid).is_some_and(matches_schedule_strict))
+                })
+                .or_else(|| {
+                    self.order.iter().rev().find(|cid| {
                         self.entries.get(*cid).is_some_and(|e| {
-                            is_unbound_in_turn(e)
-                                && e.signature.kind == "generic"
-                                && e.signature.target == "schedule"
+                            e.status == ToolCallStatus::Running && matches_schedule_argless(e)
                         })
                     })
-                    .cloned();
-            }
+                })
+                .or_else(|| {
+                    self.order
+                        .iter()
+                        .rev()
+                        .find(|cid| self.entries.get(*cid).is_some_and(matches_schedule_argless))
+                })
+                .cloned();
         }
 
         let not_finished_shell = |e: &WakeupToolEntry| {
@@ -1876,16 +1946,149 @@ impl WakeupToolRegistry {
         closed
     }
 
-    /// True when at least one tracked tool call is still `Running` and is NOT
+    /// True when at least one tracked non-daemon tool call is still `Running` and is NOT
     /// registered as an active background task/timer.
     pub(super) fn has_open_non_bg_tools(&self, active_bg_call_ids: &HashSet<String>) -> bool {
         self.order.iter().any(|cid| {
             !active_bg_call_ids.contains(cid)
+                && !self.daemon_tool_call_ids.contains(cid)
                 && self
                     .entries
                     .get(cid)
                     .is_some_and(|entry| entry.status == ToolCallStatus::Running)
         })
+    }
+}
+
+pub(super) fn detail_is_argless_schedule(detail: &ToolCallDetail) -> bool {
+    let ToolCallDetail::Generic {
+        tool_name,
+        arguments_json,
+    } = detail
+    else {
+        return false;
+    };
+    if !is_schedule_tool_name(tool_name) {
+        return false;
+    }
+    let trimmed = arguments_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return true;
+    }
+    matches!(serde_json::from_str::<Value>(trimmed).ok(), Some(Value::Object(map)) if map.is_empty())
+}
+
+pub(super) fn parse_schedule_spec_from_detail(
+    detail: &ToolCallDetail,
+) -> Option<NormalizedScheduleSpec> {
+    let ToolCallDetail::Generic {
+        tool_name,
+        arguments_json,
+    } = detail
+    else {
+        return None;
+    };
+    if !is_schedule_tool_name(tool_name) {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(arguments_json.trim()).ok()? else {
+        return None;
+    };
+    Some(parse_normalized_schedule_spec(&map))
+}
+
+pub(super) fn parse_schedule_spec_from_description(
+    desc: Option<&str>,
+) -> Option<NormalizedScheduleSpec> {
+    let trimmed = desc.map(str::trim).filter(|s| !s.is_empty())?;
+    if is_recurring_bg_task_description(Some(trimmed)) {
+        let lower = trimmed.to_ascii_lowercase();
+        let after = if let Some(rest) = lower.strip_prefix("cron:") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else if let Some(rest) = lower.strip_prefix("recurring:") {
+            &trimmed[trimmed.len() - rest.len()..]
+        } else {
+            ""
+        };
+        let expr = after
+            .split(", Prompt:")
+            .next()
+            .unwrap_or(after)
+            .trim()
+            .to_string();
+        let kind = if expr.is_empty() {
+            ScheduleTimerKind::Unknown
+        } else {
+            ScheduleTimerKind::Cron(expr)
+        };
+        let prompt = trimmed
+            .split_once("Prompt:")
+            .map(|(_, p)| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        return Some(NormalizedScheduleSpec {
+            kind,
+            prompt,
+            timer_condition: None,
+        });
+    }
+    if let Some(secs) = parse_timer_duration_secs(trimmed) {
+        let prompt = trimmed
+            .split_once("Prompt:")
+            .map(|(_, p)| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        return Some(NormalizedScheduleSpec {
+            kind: ScheduleTimerKind::OneShot(secs),
+            prompt,
+            timer_condition: None,
+        });
+    }
+    None
+}
+
+pub(super) fn schedule_spec_matches_detail(
+    expected_spec: Option<&NormalizedScheduleSpec>,
+    description: Option<&str>,
+    detail: &ToolCallDetail,
+) -> bool {
+    let incoming_spec = expected_spec
+        .cloned()
+        .or_else(|| parse_schedule_spec_from_description(description));
+    let detail_spec = parse_schedule_spec_from_detail(detail);
+    match (incoming_spec, detail_spec) {
+        (Some(exp), Some(cand)) => {
+            if matches!(exp.kind, ScheduleTimerKind::Unknown)
+                || matches!(cand.kind, ScheduleTimerKind::Unknown)
+            {
+                return matches!(exp.kind, ScheduleTimerKind::Unknown)
+                    && matches!(cand.kind, ScheduleTimerKind::Unknown);
+            }
+            if exp.kind != cand.kind {
+                return false;
+            }
+            if let (Some(ep), Some(cp)) = (exp.prompt.as_deref(), cand.prompt.as_deref()) {
+                let ep_norm = ep.trim();
+                let cp_norm = cp.trim();
+                if !ep_norm.is_empty()
+                    && !cp_norm.is_empty()
+                    && !(ep_norm == cp_norm
+                        || ep_norm.starts_with(cp_norm)
+                        || cp_norm.starts_with(ep_norm))
+                {
+                    return false;
+                }
+            }
+            if let (Some(ec), Some(cc)) = (
+                exp.timer_condition.as_deref(),
+                cand.timer_condition.as_deref(),
+            ) && ec != cc
+            {
+                return false;
+            }
+            true
+        }
+        (None, None) => true,
+        (Some(exp), None) => matches!(exp.kind, ScheduleTimerKind::Unknown),
+        (None, Some(cand)) => matches!(cand.kind, ScheduleTimerKind::Unknown),
     }
 }
 
@@ -2953,8 +3156,10 @@ pub(super) enum PendingTranscriptToolMeta {
     },
     Schedule {
         is_cron: bool,
+        cron_expr: Option<String>,
         duration_secs: Option<u64>,
         timer_condition: Option<String>,
+        prompt: Option<String>,
     },
     ManageTask {
         action: String,
@@ -3613,15 +3818,19 @@ impl AgyTranscriptMonitor {
     pub(super) fn next_foreground_bg_wait_deadline(
         &self,
         last_acp_update_at: Option<Instant>,
+        has_open_non_bg_tools: bool,
     ) -> Option<Instant> {
         if self.has_unfinished_foreground_step {
             return None;
         }
         if self.foreground_planner_settled {
+            let grace = if has_open_non_bg_tools {
+                FOREGROUND_BG_WAIT_STALE_OPEN_TOOL_GRACE
+            } else {
+                FOREGROUND_BG_WAIT_SETTLE_GRACE
+            };
             return self.foreground_settled_at.map(|a| {
-                last_acp_update_at.map_or(a, |b| a.max(b))
-                    + FOREGROUND_BG_WAIT_SETTLE_GRACE
-                    + Duration::from_millis(5)
+                last_acp_update_at.map_or(a, |b| a.max(b)) + grace + Duration::from_millis(5)
             });
         }
         self.foreground_bg_tool_only_at.map(|a| {
@@ -3632,9 +3841,9 @@ impl AgyTranscriptMonitor {
     }
 
     /// True once foreground transcript steps have settled (final `PLANNER_RESPONSE(DONE)` with
-    /// no tool calls, or a background-task-only dispatch that stayed quiet beyond the no-prose
-    /// grace), no unfinished foreground step remains, no synchronous tool is open, and ACP
-    /// streaming updates have also gone quiet.
+    /// no tool calls, or a background-task/subagent-only dispatch that stayed quiet beyond the
+    /// no-prose grace), no unfinished foreground step remains, no synchronous tool is open, and
+    /// ACP streaming updates have also gone quiet.
     pub(super) fn foreground_bg_wait_ready(
         &self,
         now: Instant,
@@ -3661,6 +3870,28 @@ impl AgyTranscriptMonitor {
                 && now.saturating_duration_since(bg_only_at) >= FOREGROUND_BG_WAIT_NO_PROSE_GRACE;
         }
         false
+    }
+
+    /// Fallback liveness guard: when a final `PLANNER_RESPONSE(DONE, tool_calls=[])` has already
+    /// committed and BOTH transcript and ACP have stayed completely quiet beyond
+    /// [`FOREGROUND_BG_WAIT_STALE_OPEN_TOOL_GRACE`], no synchronous tool can still be executing;
+    /// any remaining open non-bg tool card in `WakeupToolRegistry` is an orphaned/missed ACP
+    /// close frame that must be settled so the session cannot deadlock in `Running` for 40+ mins.
+    pub(super) fn foreground_bg_wait_stale_open_tools_ready(
+        &self,
+        now: Instant,
+        last_acp_update_at: Option<Instant>,
+    ) -> bool {
+        if self.has_unfinished_foreground_step || !self.foreground_planner_settled {
+            return false;
+        }
+        let acp_quiet = last_acp_update_at.is_none_or(|t| {
+            now.saturating_duration_since(t) >= FOREGROUND_BG_WAIT_STALE_OPEN_TOOL_GRACE
+        });
+        let transcript_quiet = self.foreground_settled_at.is_some_and(|t| {
+            now.saturating_duration_since(t) >= FOREGROUND_BG_WAIT_STALE_OPEN_TOOL_GRACE
+        });
+        acp_quiet && transcript_quiet
     }
 
     pub(super) fn sync_silent_for_turn_end(&mut self) -> (Vec<BgTaskDelta>, Vec<String>) {
@@ -4518,8 +4749,11 @@ impl AgyTranscriptMonitor {
                             prompt_preview: prompt,
                         });
                 } else if tname.eq_ignore_ascii_case("schedule") {
-                    let is_cron =
-                        transcript_arg_str(args, &["CronExpression", "cron_expression"]).is_some();
+                    let cron_expr =
+                        transcript_arg_str(args, &["CronExpression", "cron_expression"])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    let is_cron = cron_expr.is_some();
                     let duration_secs =
                         transcript_arg_u32(args, &["DurationSeconds", "duration_seconds"])
                             .map(u64::from);
@@ -4527,11 +4761,16 @@ impl AgyTranscriptMonitor {
                         transcript_arg_str(args, &["TimerCondition", "timer_condition"])
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("never"));
+                    let prompt = transcript_arg_str(args, &["Prompt", "prompt"])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     self.pending_silent_tools
                         .push_back(PendingTranscriptToolMeta::Schedule {
                             is_cron,
+                            cron_expr,
                             duration_secs,
                             timer_condition,
+                            prompt,
                         });
                 } else if tname.eq_ignore_ascii_case("manage_task") {
                     let action = transcript_arg_str(args, &["Action", "action"])
@@ -4649,6 +4888,7 @@ impl AgyTranscriptMonitor {
                 _ => (None, false),
             };
             started_is_daemon = shell_is_daemon;
+            let mut spawned_subagent_in_step = false;
             let is_error_step = matches!(status.as_str(), "ERROR" | "FAILED" | "CANCELED");
             if !is_error_step
                 && (popped_subagent.is_some()
@@ -4669,6 +4909,7 @@ impl AgyTranscriptMonitor {
                         prompt_preview,
                     });
                 }
+                spawned_subagent_in_step = true;
             }
             let started_bg_task = if status == "RUNNING" && !shell_is_daemon {
                 parse_bg_task_started(content, &self.session_id)
@@ -4676,14 +4917,35 @@ impl AgyTranscriptMonitor {
                 None
             };
             if let Some((task_id, description, log_path)) = started_bg_task {
-                let (sched_is_cron, sched_duration_secs, sched_condition) = match &pending_meta {
-                    PendingTranscriptToolMeta::Schedule {
-                        is_cron,
-                        duration_secs,
-                        timer_condition,
-                    } => (*is_cron, *duration_secs, timer_condition.clone()),
-                    _ => (false, None, None),
-                };
+                let (sched_is_cron, sched_duration_secs, sched_condition, sched_spec) =
+                    match &pending_meta {
+                        PendingTranscriptToolMeta::Schedule {
+                            is_cron,
+                            cron_expr,
+                            duration_secs,
+                            timer_condition,
+                            prompt,
+                        } => {
+                            let kind = if let Some(expr) = cron_expr {
+                                ScheduleTimerKind::Cron(expr.clone())
+                            } else if let Some(secs) = duration_secs {
+                                ScheduleTimerKind::OneShot(*secs)
+                            } else {
+                                ScheduleTimerKind::Unknown
+                            };
+                            (
+                                *is_cron,
+                                *duration_secs,
+                                timer_condition.clone(),
+                                Some(NormalizedScheduleSpec {
+                                    kind,
+                                    prompt: prompt.clone(),
+                                    timer_condition: timer_condition.clone(),
+                                }),
+                            )
+                        }
+                        _ => (false, None, None, None),
+                    };
                 let is_recurring =
                     sched_is_cron || is_recurring_bg_task_description(description.as_deref());
                 let step_created_at = parse_step_created_at(&step, content);
@@ -4717,6 +4979,11 @@ impl AgyTranscriptMonitor {
                         timer_condition: if is_recurring { None } else { sched_condition },
                     },
                 );
+                let schedule_spec = sched_spec.or_else(|| {
+                    (task_kind != TranscriptBgTaskKind::CommandOrOther)
+                        .then(|| parse_schedule_spec_from_description(description.as_deref()))
+                        .flatten()
+                });
                 bg_deltas.push(BgTaskDelta::Started {
                     task_id,
                     call_id: None,
@@ -4726,6 +4993,7 @@ impl AgyTranscriptMonitor {
                     created_at: step_created_at,
                     is_recurring,
                     command: shell_command,
+                    schedule_spec,
                 });
                 self.foreground_planner_settled = false;
                 self.foreground_settled_at = None;
@@ -4733,7 +5001,7 @@ impl AgyTranscriptMonitor {
             } else {
                 self.foreground_planner_settled = false;
                 self.foreground_settled_at = None;
-                self.foreground_bg_tool_only_at = None;
+                self.foreground_bg_tool_only_at = spawned_subagent_in_step.then(Instant::now);
                 if status != "RUNNING" {
                     // Authoritative completions/cancellations returned by `manage_task` tools:
                     // 1) `Task "<session_id>/task-XX" cancelled.`

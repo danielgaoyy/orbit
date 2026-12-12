@@ -1098,32 +1098,21 @@ pub(crate) fn resolve_active_turn_key_borrowed<T: std::borrow::Borrow<StageTurnV
     let Some(ag) = agent else {
         return (last_turn.has_active_item || has_streaming).then(|| last_turn.key.clone());
     };
-    let is_bg_waiting = ag.is_background_waiting
-        || ag.has_background_tasks
-        || ag
-            .status_label
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("waiting");
-    let is_fg_running = ag.is_running && !is_bg_waiting;
-    let awaiting_gate = ag.is_awaiting_permission
+    let activity = ag.effective_activity_state();
+    let is_waiting_or_terminal = activity.is_waiting() || activity.is_terminal();
+    let is_fg_running = activity.is_foreground_running();
+    let awaiting_gate = activity == orbit_protocol::AgentActivityState::AwaitingPermission
+        || ag.is_awaiting_permission
         || matches!(
             ag.status,
             orbit_protocol::AgentStatus::AwaitingPermission { .. }
         )
         || !pending_permissions.is_empty()
         || !pending_questions.is_empty();
-    let initializing = matches!(ag.status, orbit_protocol::AgentStatus::Initializing);
-    if is_fg_running || awaiting_gate || initializing {
+    if is_fg_running || awaiting_gate {
         return Some(last_turn.key.clone());
     }
-    if !is_bg_waiting
-        && !matches!(
-            ag.status,
-            orbit_protocol::AgentStatus::Closed | orbit_protocol::AgentStatus::Error { .. }
-        )
-        && has_streaming
-    {
+    if !is_waiting_or_terminal && has_streaming {
         return Some(last_turn.key.clone());
     }
     None

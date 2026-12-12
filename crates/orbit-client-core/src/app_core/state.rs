@@ -1400,6 +1400,7 @@ impl HostMemoryState {
                 AgentStatus::Initializing
                     | AgentStatus::Running { .. }
                     | AgentStatus::AutonomousWakeup { .. }
+                    | AgentStatus::Waiting { .. }
                     | AgentStatus::AwaitingPermission { .. }
             )
         })

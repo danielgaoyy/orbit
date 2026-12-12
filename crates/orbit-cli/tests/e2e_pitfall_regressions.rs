@@ -4468,7 +4468,7 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                             .list_agents_filtered(None, false, false, None)
                             .unwrap_or_default()
                             .into_iter()
-                            .any(|a| a.status.is_background_waiting())
+                            .any(|a| a.status.is_waiting())
                     },
                     "idle_bg agent must enter waiting:* after scheduling timer",
                 )
@@ -4478,7 +4478,7 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
                     .list_agents_filtered(None, false, false, None)
                     .expect("list")
                     .into_iter()
-                    .find(|a| a.status.is_background_waiting())
+                    .find(|a| a.status.is_waiting())
                     .expect("bg waiting agent")
                     .agent_id;
                 std::fs::write(&wake_rt1, "go").expect("trigger timer wake");
@@ -4724,4 +4724,260 @@ async fn pitfall_21_session_state_ssot_no_phantom_resurrection_self_heal_and_sil
     }
     drop_core(core2).await;
     drop(rt2);
+}
+
+// ============================================================================
+// PITFALL 22: Activity State Machine Orthogonality — Schedule Hijack Fix,
+// Native Subagent Wait Without Background-Task Contamination, Thinking vs Working
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_22_activity_state_machine_schedule_hijack_and_native_subagent_wait() {
+    ensure_mock_antigravity_with_data_dir();
+
+    let home = new_temp_dir("p22_h");
+    let work = new_temp_dir("p22_w");
+    let work_str = work.to_string_lossy().to_string();
+    let timer_gate = work.join("p22_timer_gate.flag");
+    let subagent_gate = work.join("p22_subagent_gate.flag");
+    let think_gate = work.join("p22_think_gate.flag");
+    let (_addr, rt, core, host_id) = start_daemon_and_core(&home, "c22.db").await;
+
+    // Scenario A: Exact reproduction of the 40-min watchdog schedule hijack incident
+    // (`Failed` 30s schedule + 40m `task` written in transcript before ACP `call_40m`).
+    // Must enter `AgentStatus::Waiting { waiting_on: { timers: 1 } }` -> `WaitingForTimer`
+    // (NEVER stuck in `Running` / `Thinking`) and immediately deliver a concurrent prompt!
+    core.create_agent(
+        &host_id,
+        &work_str,
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &format!(
+            "OPEN_RPC_FAILED_THEN_LONG_TIMER_FILE={}",
+            timer_gate.display()
+        ),
+        None,
+    );
+    let timer_ag_id = wait_real_agent_by_provider(
+        &core,
+        &host_id,
+        ProviderKind::Antigravity,
+        false,
+        true,
+        Duration::from_secs(15),
+        "p22 timer agent must be created",
+    )
+    .await;
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let db_ok = rt
+                .store
+                .get_agent(&timer_ag_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
+                    matches!(
+                        a.status,
+                        AgentStatus::Waiting { waiting_on, .. }
+                            if waiting_on.timers == 1
+                                && waiting_on.background_tasks == 0
+                                && waiting_on.subagents == 0
+                    )
+                });
+            let card_ok = find_agent_card(&core, &host_id, &timer_ag_id).is_some_and(|c| {
+                c.activity_state == orbit_protocol::AgentActivityState::WaitingForTimer
+                    && c.foreground_phase.is_none()
+                    && !c.is_running
+                    && !c.is_foreground_running
+                    && c.has_armed_timers
+                    && !c.has_background_tasks
+            });
+            db_ok && card_ok
+        },
+        "40m schedule after failed 30s schedule must enter WaitingForTimer without sticking in Running",
+    )
+    .await;
+
+    // Deliver a concurrent prompt while the 40m timer RPC is still open -> must NOT stay queued!
+    core.send_prompt(&host_id, &timer_ag_id, "ECHO=PEER_UNBLOCKED_40M");
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let stage = core.agent_stage(&host_id, &timer_ag_id);
+            let replied = stage.turns.iter().any(|t| {
+                t.live_segments.iter().any(|s| {
+                    matches!(
+                        s,
+                        orbit_client_core::stage::TurnLiveSegmentView::AssistantMessage {
+                            item: TimelineItemView::AssistantMessage { text, streaming: false, .. },
+                            ..
+                        } if text.contains("REPLY=PEER_UNBLOCKED_40M")
+                    )
+                })
+            });
+            let back_waiting = find_agent_card(&core, &host_id, &timer_ag_id).is_some_and(|c| {
+                c.activity_state == orbit_protocol::AgentActivityState::WaitingForTimer
+            });
+            replied && back_waiting
+        },
+        "concurrent prompt during WaitingForTimer must deliver immediately and return to WaitingForTimer",
+    )
+    .await;
+
+    // Scenario B: Native `invoke_subagent` wait with ZERO background tasks -> must enter
+    // `WaitingForSubagent` (`is_background_waiting == false`, `has_background_tasks == false`,
+    // ZERO synthetic background task card in `insights.background_tasks`) and accept prompts!
+    core.create_agent(
+        &host_id,
+        &work_str,
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &format!(
+            "OPEN_RPC_SUBAGENT_WAIT_FILE={} SUBAGENT_WAIT_ID=sub_p22_native",
+            subagent_gate.display()
+        ),
+        None,
+    );
+    let mut sub_ag_id_opt: Option<String> = None;
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            sub_ag_id_opt = rt
+                .store
+                .list_agents_filtered(None, false, false, None)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| a.agent_id != timer_ag_id)
+                .map(|a| a.agent_id);
+            sub_ag_id_opt.is_some()
+        },
+        "p22 subagent-wait agent must be created",
+    )
+    .await;
+    let sub_ag_id = sub_ag_id_opt.expect("sub_ag_id populated");
+    core.open_agent_timeline(&host_id, &sub_ag_id);
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let db_ok = rt
+                .store
+                .get_agent(&sub_ag_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
+                    matches!(
+                        a.status,
+                        AgentStatus::Waiting { waiting_on, .. }
+                            if waiting_on.subagents >= 1
+                                && waiting_on.background_tasks == 0
+                                && waiting_on.timers == 0
+                    )
+                });
+            let card_ok = find_agent_card(&core, &host_id, &sub_ag_id).is_some_and(|c| {
+                c.activity_state == orbit_protocol::AgentActivityState::WaitingForSubagent
+                    && c.foreground_phase.is_none()
+                    && !c.is_running
+                    && !c.is_foreground_running
+                    && c.has_running_subagents
+                    && !c.has_background_tasks
+                    && !c.is_background_waiting
+            });
+            let stage = core.agent_stage(&host_id, &sub_ag_id);
+            let insights_clean =
+                stage.insights.background_tasks.is_empty() && !stage.insights.subagents.is_empty();
+            db_ok && card_ok && insights_clean
+        },
+        "native subagent wait must project WaitingForSubagent with ZERO fake background tasks",
+    )
+    .await;
+
+    // Concurrent prompt during native subagent wait must deliver immediately!
+    core.send_prompt(&host_id, &sub_ag_id, "ECHO=PEER_DURING_SUBAGENT");
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let stage = core.agent_stage(&host_id, &sub_ag_id);
+            stage.turns.iter().any(|t| {
+                t.live_segments.iter().any(|s| {
+                    matches!(
+                        s,
+                        orbit_client_core::stage::TurnLiveSegmentView::AssistantMessage {
+                            item: TimelineItemView::AssistantMessage { text, streaming: false, .. },
+                            ..
+                        } if text.contains("REPLY=PEER_DURING_SUBAGENT")
+                    )
+                })
+            })
+        },
+        "concurrent prompt during WaitingForSubagent must deliver immediately",
+    )
+    .await;
+
+    // Scenario C: Live `Thinking` foreground_phase while thinking, settling cleanly to `Idle`!
+    core.create_agent(
+        &host_id,
+        &work_str,
+        ProviderKind::Antigravity,
+        SessionMode::FullAccess,
+        &format!(
+            "WAIT_FILE={} THINK_LOOP=1 ECHO=P22_THOUGHT_DONE",
+            think_gate.display()
+        ),
+        None,
+    );
+    let mut think_ag_id_opt: Option<String> = None;
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            think_ag_id_opt = rt
+                .store
+                .list_agents_filtered(None, false, false, None)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|a| a.agent_id != timer_ag_id && a.agent_id != sub_ag_id)
+                .map(|a| a.agent_id);
+            think_ag_id_opt.is_some()
+        },
+        "p22 thinking agent must be created",
+    )
+    .await;
+    let think_ag_id = think_ag_id_opt.expect("think_ag_id populated");
+
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            find_agent_card(&core, &host_id, &think_ag_id).is_some_and(|c| {
+                c.activity_state == orbit_protocol::AgentActivityState::Thinking
+                    && c.foreground_phase == Some(orbit_protocol::ForegroundTurnPhase::Thinking)
+                    && c.is_foreground_running
+            })
+        },
+        "live thinking turn must project activity_state=Thinking and foreground_phase=Thinking",
+    )
+    .await;
+
+    std::fs::write(&think_gate, "done").expect("release thinking gate");
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            find_agent_card(&core, &host_id, &think_ag_id).is_some_and(|c| {
+                c.activity_state == orbit_protocol::AgentActivityState::Idle
+                    && c.foreground_phase.is_none()
+                    && !c.is_foreground_running
+            })
+        },
+        "completed thinking turn must settle cleanly to Idle with foreground_phase=None",
+    )
+    .await;
+
+    std::fs::write(&timer_gate, "done").expect("release timer gate");
+    std::fs::write(&subagent_gate, "done").expect("release subagent gate");
+    for aid in [&timer_ag_id, &sub_ag_id, &think_ag_id] {
+        let _ = rt.orchestrator.archive_agent(aid).await;
+    }
+    drop_core(core).await;
+    drop(rt);
 }

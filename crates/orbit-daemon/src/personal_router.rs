@@ -272,6 +272,77 @@ impl PersonalRouterManager {
         Ok(self.status_snapshot().await)
     }
 
+    /// Keep `personal_router.json`'s persisted model & effort aligned whenever the user switches
+    /// the active Personal Router's model or effort live from any client composer.
+    pub async fn sync_router_model_from_agent(
+        &self,
+        agent_id: &str,
+        model: Option<String>,
+        effort: Option<orbit_protocol::ReasoningEffort>,
+    ) {
+        let mut guard = self.state.write().await;
+        if guard.config.router_agent_id.as_deref() != Some(agent_id) {
+            return;
+        }
+        if guard.config.model == model && guard.config.effort == effort {
+            return;
+        }
+        guard.config.model = model;
+        guard.config.effort = effort;
+        if let Err(err) = save_router_file(&self.home_dir, &guard) {
+            warn!(%err, "Failed to persist synced Personal Router model/effort");
+        }
+    }
+
+    /// Trigger a one-shot non-blocking model discovery probe for an installed ACP router backend
+    /// (e.g. Hermes) when the host has not yet cached any `available_models` for it.
+    fn maybe_warm_acp_models_in_background(&self, acp_agent_id: &str) {
+        static PROBED_IDS: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashSet<String>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let key = format!("{}::{acp_agent_id}", self.home_dir.display());
+        let cached = orbit_providers::load_acp_models_cache(&self.home_dir);
+        if cached.get(acp_agent_id).is_some_and(|m| !m.is_empty()) {
+            return;
+        }
+        {
+            let Ok(mut set) = PROBED_IDS.lock() else {
+                return;
+            };
+            if !set.insert(key.clone()) {
+                return;
+            }
+        }
+        let home = self.home_dir.clone();
+        let aid = acp_agent_id.to_string();
+        let broadcast_tx = self.orchestrator.broadcast_tx.clone();
+        tokio::spawn(async move {
+            let Some(spec) = orbit_providers::get_acp_agent_spec(&home, &aid) else {
+                return;
+            };
+            if let Ok(models) = orbit_providers::probe_acp_agent_models(&spec, None).await
+                && !models.is_empty()
+            {
+                let home_save = home.clone();
+                let aid_save = aid.clone();
+                if let Ok(Some(agents)) = tokio::task::spawn_blocking(move || {
+                    if orbit_providers::save_acp_agent_models(&home_save, &aid_save, &models)
+                        .is_ok()
+                    {
+                        Some(orbit_providers::list_acp_agents(&home_save))
+                    } else {
+                        None
+                    }
+                })
+                .await
+                {
+                    let _ = broadcast_tx
+                        .send(crate::manager::DaemonBroadcast::AcpAgentsUpdated(agents));
+                }
+            }
+        });
+    }
+
     /// Ensure the host's canonical `PersonalRouter` conversation exists and is ready.
     pub async fn ensure_router_agent(&self) -> anyhow::Result<AgentSummary> {
         let cfg = self.state.read().await.config.clone();
@@ -289,6 +360,25 @@ impl PersonalRouterManager {
                     ag.set_role(AgentRole::PersonalRouter);
                     ag.is_pinned = true;
                     let _ = self.store.upsert_agent(&ag, None);
+                }
+                // Apply live model/effort changes without tearing down or archiving the session!
+                let desired_model = cfg
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let model_changed = desired_model.is_some() && desired_model != ag.model;
+                let effort_changed = cfg.effort.is_some() && cfg.effort != ag.effort;
+                if model_changed || effort_changed {
+                    let target_model = desired_model.or_else(|| ag.model.clone());
+                    let target_effort = cfg.effort.or(ag.effort);
+                    self.orchestrator
+                        .set_agent_config(&ag.agent_id, target_model, target_effort)
+                        .await?;
+                    if let Ok(Some(refreshed)) = self.store.get_agent(&ag.agent_id) {
+                        return Ok(refreshed);
+                    }
                 }
                 return Ok(ag);
             }
@@ -371,6 +461,9 @@ impl PersonalRouterManager {
     pub async fn status_snapshot(&self) -> RouterStatusSnapshot {
         let config = self.state.read().await.config.clone();
         let host_capabilities = self.probe_local_capabilities().await;
+        if host_capabilities.hermes_installed {
+            self.maybe_warm_acp_models_in_background("hermes");
+        }
         let router_agent = config
             .router_agent_id
             .as_deref()
@@ -1830,6 +1923,7 @@ fn format_compact_agent_status(status: &AgentStatus) -> String {
         AgentStatus::Idle => "idle".to_string(),
         AgentStatus::Running { .. } => "running".to_string(),
         AgentStatus::AutonomousWakeup { .. } => "wakeup".to_string(),
+        AgentStatus::Waiting { .. } => "waiting".to_string(),
         AgentStatus::AwaitingPermission { .. } => "awaiting_permission".to_string(),
         AgentStatus::Error { message, .. } => format!("error({})", compact_inline(message, 40)),
         AgentStatus::Closed => "closed".to_string(),

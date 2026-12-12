@@ -350,7 +350,9 @@ impl FinishSubscriptionManager {
             }
             match &cur.status {
                 AgentStatus::Initializing => {}
-                AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+                AgentStatus::Running { .. }
+                | AgentStatus::AutonomousWakeup { .. }
+                | AgentStatus::Waiting { .. } => {
                     saw_running_or_perm = true;
                 }
                 AgentStatus::AwaitingPermission { request_id, .. } => {
@@ -402,7 +404,9 @@ impl FinishSubscriptionManager {
                     }
                     match &ag.status {
                         AgentStatus::Initializing => {}
-                        AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+                        AgentStatus::Running { .. }
+                        | AgentStatus::AutonomousWakeup { .. }
+                        | AgentStatus::Waiting { .. } => {
                             saw_running_or_perm = true;
                         }
                         AgentStatus::AwaitingPermission { request_id, .. } => {
@@ -620,7 +624,9 @@ impl FinishSubscriptionManager {
                         }
                         match &child.status {
                             AgentStatus::Initializing => {}
-                            AgentStatus::Running { .. } | AgentStatus::AutonomousWakeup { .. } => {
+                            AgentStatus::Running { .. }
+                            | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::Waiting { .. } => {
                                 saw_running = true;
                             }
                             AgentStatus::AwaitingPermission { request_id, .. } => {
@@ -743,6 +749,7 @@ impl FinishSubscriptionManager {
                         agent.status,
                         AgentStatus::Running { .. }
                             | AgentStatus::AutonomousWakeup { .. }
+                            | AgentStatus::Waiting { .. }
                             | AgentStatus::AwaitingPermission { .. }
                     ) {
                         saw_running = true;
@@ -1486,6 +1493,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
         store.upsert_agent(&ag, None).expect("upsert agent");
         ag

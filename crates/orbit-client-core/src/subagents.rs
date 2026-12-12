@@ -400,6 +400,8 @@ mod tests {
                 } else {
                     AgentStatus::Idle
                 },
+                activity_state: orbit_protocol::AgentActivityState::Idle,
+                foreground_phase: None,
                 status_label: if running {
                     "Working".into()
                 } else {

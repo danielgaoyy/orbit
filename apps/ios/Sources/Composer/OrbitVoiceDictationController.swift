@@ -102,12 +102,13 @@ public final class OrbitVoiceDictationController: ObservableObject {
         self.onTranscriptChanged = onTranscriptChanged
         self.onPermissionDenied = onPermissionDenied
 
-        let permissionMessage = OrbitL10n.tr("Speech recognition permission is required for voice input.")
+        let speechPermissionMessage = OrbitL10n.tr("Speech recognition permission is required for voice input.")
+        let micPermissionMessage = OrbitL10n.tr("Microphone permission is required for voice input.")
         SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
             Task { @MainActor [weak self] in
                 guard let self, self.attemptId == attempt, self.lifecycle == .starting else { return }
                 guard authStatus == .authorized else {
-                    self.failActiveAttempt(permissionMessage)
+                    self.failActiveAttempt(speechPermissionMessage)
                     return
                 }
 
@@ -116,7 +117,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptId == attempt, self.lifecycle == .starting else { return }
                             guard micGranted else {
-                                self.failActiveAttempt(permissionMessage)
+                                self.failActiveAttempt(micPermissionMessage)
                                 return
                             }
                             self.beginAudioCapture(attempt: attempt)
@@ -127,7 +128,7 @@ public final class OrbitVoiceDictationController: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptId == attempt, self.lifecycle == .starting else { return }
                             guard micGranted else {
-                                self.failActiveAttempt(permissionMessage)
+                                self.failActiveAttempt(micPermissionMessage)
                                 return
                             }
                             self.beginAudioCapture(attempt: attempt)

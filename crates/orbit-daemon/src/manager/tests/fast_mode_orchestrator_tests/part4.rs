@@ -314,6 +314,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -1694,6 +1695,7 @@ for raw in sys.stdin:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -3245,6 +3247,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -4679,6 +4682,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -5565,6 +5569,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -6353,6 +6358,7 @@ while True:
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
         model: None,
         effort: None,
         fast_mode: false,
@@ -7332,6 +7338,7 @@ async fn startup_recovery_and_self_healing_clear_stale_awaiting_permission_gates
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store.upsert_workspace(&make_ws("ws_1")).expect("ws_1");
@@ -7638,6 +7645,7 @@ async fn human_prompt_timestamp_advances_only_on_trusted_human_send_and_enqueue_
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&ag, Some("pers_hp")).expect("upsert ag");
 
@@ -8071,6 +8079,7 @@ async fn queued_prompt_post_persistence_channel_failure_requeues_and_redelivers_
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8318,6 +8327,7 @@ fn bug08_boxed_driver_spawn_future_stays_bounded_on_2mb_tokio_worker() {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         // Verify `spawn_and_wire_driver` does NOT inline `spawn_and_wire_driver_locked` +
@@ -8432,6 +8442,7 @@ async fn remove_queued_user_prompt_deletes_unsent_item_and_broadcasts_update() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8644,6 +8655,7 @@ async fn set_agent_config_with_fast_mode_updates_atomically_and_broadcasts_once(
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8750,6 +8762,7 @@ async fn pre_dequeue_delivery_ack_timeout_cancels_prepared_and_prevents_orphan_d
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8867,6 +8880,7 @@ async fn wait_for_driver_ready_prevents_false_ack_timeout_during_slow_boot() {
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -8985,6 +8999,7 @@ async fn late_confirmed_turn_activated_autonomously_finalizes_without_client_ret
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -9165,6 +9180,7 @@ fn make_settlement_test_agent(
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     }
 }
 
@@ -9967,6 +9983,7 @@ async fn full_access_defense_in_depth_respects_deny_rules_and_plan_gates_and_res
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
 
     store
@@ -10289,6 +10306,7 @@ async fn full_access_transition_reconciles_ordinary_pending_and_preserves_protec
                 has_pending_async_work: false,
                 waiting_on: None,
                 foreground_started_at_ms: None,
+                foreground_phase: None,
             },
             None,
         )
@@ -10570,6 +10588,7 @@ async fn delivered_plan_journal_survives_transient_pre_sweep_failure_and_replays
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     };
     store.upsert_agent(&agent, None).expect("upsert agent");
 
@@ -11650,9 +11669,14 @@ async fn structured_waiting_on_counts_timers_subagents_and_excludes_handoff_grac
     orch.ingest_driver_event(
         "ag_wait_parent",
         p_gen,
-        DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-            turn_id: "bg_mix".into(),
-            source: "waiting:3 background tasks".into(),
+        DriverEvent::StatusChanged(AgentStatus::Waiting {
+            turn_id: Some("bg_mix".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 2,
+                subagents: 0,
+                background_tasks: 1,
+                goals: 0,
+            },
         }),
     )
     .await;

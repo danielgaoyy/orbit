@@ -391,6 +391,8 @@ fn ffi_agent_card_is_personal_router_matches_core_canonical_classifier() {
             fast_mode: false,
             mode: SessionMode::Default,
             status: orbit_protocol::AgentStatus::Idle,
+            activity_state: orbit_protocol::AgentActivityState::Idle,
+            foreground_phase: None,
             status_label: "Idle".into(),
             is_running: false,
             is_foreground_running: false,

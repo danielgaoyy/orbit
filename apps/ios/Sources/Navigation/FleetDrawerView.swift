@@ -1591,7 +1591,7 @@ struct FleetDrawerView: View, Equatable {
                 if workspace.isWorktree || project.isGitRepo {
                     Button {
                         if isCompactOverlay { store.isDrawerOpen = false }
-                        store.presentSheetSafely(.worktreeHandoff(workspaceId: workspace.workspaceId))
+                        store.presentSheetSafely(.worktreeHandoff(hostId: project.hostId, workspaceId: workspace.workspaceId))
                     } label: {
                         Label(OrbitL10n.tr("Worktree Handoff"), systemImage: "arrow.triangle.branch")
                     }

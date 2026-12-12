@@ -40,11 +40,22 @@ const LLM_ORGANIZE_TIMEOUT_SECS: u64 = 55;
 const MAX_CONCISE_TITLE_CHARS: usize = 48;
 
 pub const LABEL_TITLE_LOCKED: &str = "orbit.title_locked";
+pub const LABEL_HANDLE_LOCKED: &str = "orbit.handle_locked";
 pub const LABEL_AUTO_NAMED: &str = "orbit.auto_named";
+pub const LABEL_TITLE_SOURCE: &str = "orbit.title_source";
+pub const LABEL_AUTO_NAME_ATTEMPTS: &str = "orbit.auto_name_attempts";
+const MAX_AUTO_NAME_ATTEMPTS: u32 = 3;
 
 pub fn is_title_locked(labels: &HashMap<String, String>) -> bool {
     labels
         .get(LABEL_TITLE_LOCKED)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+pub fn is_handle_locked(labels: &HashMap<String, String>) -> bool {
+    labels
+        .get(LABEL_HANDLE_LOCKED)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
@@ -54,6 +65,46 @@ pub fn is_auto_named(labels: &HashMap<String, String>) -> bool {
         .get(LABEL_AUTO_NAMED)
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+fn auto_name_attempts(labels: &HashMap<String, String>) -> u32 {
+    labels
+        .get(LABEL_AUTO_NAME_ATTEMPTS)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Returns `true` when an agent should run bounded Turn-1 semantic auto-naming / summary backfill.
+/// Covers:
+/// - primary sessions and workspace helpers (`orbit.workspace_helper = "1"`)
+/// - sessions not yet marked `orbit.auto_named = "1"`
+/// - legacy sessions prematurely marked `orbit.auto_named = "1"` by provider title updates
+///   that still lack a `task_summary` and have an unlocked `handle`.
+pub fn needs_auto_naming(agent: &AgentSummary) -> bool {
+    if agent.archived_at.is_some() || agent.background {
+        return false;
+    }
+    let is_workspace_helper = agent
+        .labels
+        .get("orbit.workspace_helper")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if agent.parent_agent_id.is_some() && !is_workspace_helper {
+        return false;
+    }
+    if auto_name_attempts(&agent.labels) >= MAX_AUTO_NAME_ATTEMPTS {
+        return false;
+    }
+    if !is_auto_named(&agent.labels) {
+        return true;
+    }
+    let missing_summary = agent
+        .task_summary
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    missing_summary && !is_handle_locked(&agent.labels)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -597,8 +648,13 @@ fn derive_heuristic_identity(
         agent.title.as_str()
     };
 
-    let handle = derive_semantic_handle_from_prompt(seed)
-        .or_else(|| derive_semantic_handle_from_prompt(&agent.title));
+    let handle = if !allow_title_update && !agent.title.trim().is_empty() {
+        derive_semantic_handle_from_prompt(&agent.title)
+            .or_else(|| derive_semantic_handle_from_prompt(seed))
+    } else {
+        derive_semantic_handle_from_prompt(seed)
+            .or_else(|| derive_semantic_handle_from_prompt(&agent.title))
+    };
 
     let fallback_title = extract_fallback_title(raw_seed);
     let summary_text = if !snippet.edited_files.is_empty() {
@@ -693,11 +749,7 @@ async fn auto_name_agent_after_first_turn_inner(
     let Some(agent) = mgr.store().get_agent(agent_id)? else {
         return Ok(None);
     };
-    if agent.archived_at.is_some()
-        || agent.background
-        || agent.parent_agent_id.is_some()
-        || is_auto_named(&agent.labels)
-    {
+    if !needs_auto_naming(&agent) {
         return Ok(None);
     }
 
@@ -793,6 +845,8 @@ async fn run_agent_summary_pipeline(
         derive_heuristic_identity(agent, snippet, allow_title);
 
     let providers = pick_organizer_providers(Some(agent.provider));
+    let mut providers_attempted = 0usize;
+    let mut llm_succeeded = false;
     if !providers.is_empty() {
         // Acquire bounded concurrency permit lazily right around the ephemeral LLM call
         // so ineligible/fast-path sessions never queue on the semaphore.
@@ -804,6 +858,7 @@ async fn run_agent_summary_pipeline(
         if !throttle_llm || _llm_permit.is_some() {
             let prompt = build_summarize_prompt(agent, snippet);
             for provider in providers.into_iter().take(2) {
+                providers_attempted += 1;
                 match run_ephemeral_text_prompt(
                     provider,
                     PathBuf::from(&agent.cwd),
@@ -828,6 +883,7 @@ async fn run_agent_summary_pipeline(
                             if let Some(ts) = clean_summary_line(parsed.task_summary.as_deref()) {
                                 desired_summary = ts;
                             }
+                            llm_succeeded = true;
                             break;
                         }
                         warn!(
@@ -859,8 +915,21 @@ async fn run_agent_summary_pipeline(
         .store()
         .get_agent(agent_id)?
         .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+    let previous_title = latest_agent.title.clone();
     if !identity_opts.force_title && is_title_locked(&latest_agent.labels) {
         desired_title = None;
+    }
+
+    // If ephemeral LLM was attempted during automatic Turn-1 naming and failed/timed out,
+    // allow bounded retries on subsequent turns instead of permanently locking in raw fallbacks.
+    let mut effective_identity_opts = identity_opts;
+    let mut next_attempt_label: Option<u32> = None;
+    if throttle_llm && providers_attempted > 0 && !llm_succeeded {
+        let next_attempts = auto_name_attempts(&latest_agent.labels).saturating_add(1);
+        next_attempt_label = Some(next_attempts);
+        if next_attempts < MAX_AUTO_NAME_ATTEMPTS {
+            effective_identity_opts.mark_auto_named = false;
+        }
     }
 
     // Ensure uniqueness inside the agent's workspace if we're updating its handle
@@ -883,16 +952,56 @@ async fn run_agent_summary_pipeline(
         None
     };
 
-    let updated = mgr
+    let mut updated = mgr
         .store()
         .set_agent_semantic_identity_with_options(
             agent_id,
             final_handle.as_deref(),
             desired_title.as_deref(),
             Some(desired_summary.as_str()),
-            identity_opts,
+            effective_identity_opts,
         )?
         .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+    if let Some(next_attempts) = next_attempt_label {
+        let mut patch = HashMap::new();
+        patch.insert(
+            LABEL_AUTO_NAME_ATTEMPTS.to_string(),
+            next_attempts.to_string(),
+        );
+        if mgr
+            .store()
+            .update_agent_fields(
+                agent_id,
+                None,
+                None,
+                None,
+                None,
+                Some(&patch),
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+            && let Ok(Some(patched)) = mgr.store().get_agent(agent_id)
+        {
+            updated = patched;
+        }
+    }
+    // Keep standalone (non-curated) workspace title aligned with the newly summarized title.
+    if let Some(ref new_title) = desired_title
+        && new_title != &previous_title
+        && let Ok(Some(ws)) = mgr.store().get_workspace(&updated.workspace_id)
+        && !ws.is_curated
+        && !ws.title_locked
+        && ws.title == previous_title
+        && let Ok(Some(updated_ws)) =
+            mgr.store()
+                .update_workspace_goal(&ws.workspace_id, Some(new_title), None, None, None)
+    {
+        let _ = mgr
+            .broadcast_tx
+            .send(DaemonBroadcast::WorkspaceUpdated(updated_ws));
+    }
     let _ = mgr
         .broadcast_tx
         .send(DaemonBroadcast::AgentUpdated(updated.clone()));
@@ -1749,6 +1858,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
         store.upsert_agent(&agent, None).expect("upsert agent");
     }
@@ -1965,5 +2075,138 @@ mod tests {
         let rules_first =
             "<WORKSPACE_RULES>\n### Rule: a\nBody\n</WORKSPACE_RULES>\n\nRefactor auth";
         assert_eq!(strip_orbit_workspace_xml(rules_first), "Refactor auth");
+    }
+
+    #[tokio::test]
+    async fn heals_provider_titled_sessions_and_names_workspace_helper_agent_messages() {
+        let (mgr, store) = make_test_orchestrator().await;
+
+        // 1. Legacy session where provider set a concise title AND prematurely stamped `orbit.auto_named = "1"`
+        //    leaving `handle` as a raw prompt prefix and `task_summary = None`.
+        let mut legacy_labels = HashMap::new();
+        legacy_labels.insert(LABEL_AUTO_NAMED.into(), "1".into());
+        legacy_labels.insert(LABEL_TITLE_SOURCE.into(), "provider".into());
+        seed_agent(
+            &store,
+            "ag_legacy_provider_title",
+            "自部署模型效果重评",
+            legacy_labels,
+        );
+        store
+            .update_agent_fields(
+                "ag_legacy_provider_title",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("我在另外一个会话里"),
+                None,
+                None,
+            )
+            .expect("set raw prefix handle");
+        store
+            .append_timeline_event(
+                "ag_legacy_provider_title",
+                1,
+                Some("t1"),
+                orbit_protocol::TimelinePayload::UserPrompt {
+                    message_id: "m_leg".into(),
+                    text: "我在另外一个会话里跑了新的基准测试，帮我重评模型效果".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("append user");
+        store
+            .append_timeline_event(
+                "ag_legacy_provider_title",
+                1,
+                Some("t1"),
+                orbit_protocol::TimelinePayload::AssistantMessage {
+                    item_id: "a_leg".into(),
+                    text: "已完成最新基准对比与结论汇总。".into(),
+                    streaming: false,
+                },
+            )
+            .expect("append assistant");
+
+        let before = store
+            .get_agent("ag_legacy_provider_title")
+            .expect("get")
+            .expect("exists");
+        assert!(needs_auto_naming(&before));
+
+        let healed = auto_name_agent_after_first_turn(&mgr, "ag_legacy_provider_title")
+            .await
+            .expect("heal")
+            .expect("healed agent");
+        // Preserves crisp provider title instead of overwriting with raw prompt prefix
+        assert_eq!(healed.title, "自部署模型效果重评");
+        // Replaces raw prompt prefix handle with concise title-derived handle & preserves alias
+        assert_eq!(healed.handle.as_deref(), Some("自部署模型效果重评"));
+        assert!(healed.task_summary.is_some());
+        assert!(
+            healed
+                .labels
+                .get("orbit.handle_aliases")
+                .is_some_and(|a| a.contains("我在另外一个会话里"))
+        );
+        assert!(!needs_auto_naming(&healed));
+
+        // 2. Agent-spawned workspace helper peer whose initial directive arrived as `AgentMessage`
+        let mut helper_labels = HashMap::new();
+        helper_labels.insert("orbit.workspace_helper".into(), "1".into());
+        seed_agent(&store, "ag_ws_helper", "New thread", helper_labels);
+        let mut helper = store
+            .get_agent("ag_ws_helper")
+            .expect("get helper")
+            .expect("helper exists");
+        helper.parent_agent_id = Some("ag_legacy_provider_title".into());
+        store.upsert_agent(&helper, None).expect("upsert helper");
+        store
+            .append_timeline_event(
+                "ag_ws_helper",
+                1,
+                Some("t1"),
+                orbit_protocol::TimelinePayload::AgentMessage {
+                    message_id: "am_1".into(),
+                    kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                    source_agent_id: Some("ag_legacy_provider_title".into()),
+                    source_host_id: None,
+                    source_title: Some("@lead".into()),
+                    event: Some("peer_message".into()),
+                    text: "Audit OAuth refresh token race conditions in daemon".into(),
+                    permission_context: None,
+                    delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                    delivery_turn_id: None,
+                    blocking_turn_id: None,
+                    queued_at_ms: None,
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            )
+            .expect("append agent_message");
+        store
+            .append_timeline_event(
+                "ag_ws_helper",
+                1,
+                Some("t1"),
+                orbit_protocol::TimelinePayload::AssistantMessage {
+                    item_id: "a_h1".into(),
+                    text: "Completed OAuth refresh audit.".into(),
+                    streaming: false,
+                },
+            )
+            .expect("append assistant");
+
+        let named_helper = auto_name_agent_after_first_turn(&mgr, "ag_ws_helper")
+            .await
+            .expect("name helper")
+            .expect("updated helper");
+        assert_eq!(
+            named_helper.title,
+            "Audit OAuth refresh token race conditions in…"
+        );
+        assert!(named_helper.task_summary.is_some());
     }
 }

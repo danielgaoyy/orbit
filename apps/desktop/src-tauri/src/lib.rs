@@ -310,6 +310,7 @@ pub fn run() {
             stage::flush_queued_prompt_now,
             stage::reorder_queued_prompts,
             stage::interrupt_agent,
+            stage::interrupt_agent_and_continue,
             stage::set_session_mode,
             stage::set_agent_config,
             stage::sync_composer_draft,

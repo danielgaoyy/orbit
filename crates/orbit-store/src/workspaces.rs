@@ -907,6 +907,7 @@ pub(crate) fn map_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSu
         has_pending_async_work: false,
         waiting_on: None,
         foreground_started_at_ms: None,
+        foreground_phase: None,
     })
 }
 
@@ -950,7 +951,7 @@ pub(crate) fn sync_turn_lifecycle_for_status_in_tx(
                 )?;
             }
         }
-        AgentStatus::AutonomousWakeup { turn_id, .. } if status.is_foreground_busy() => {
+        AgentStatus::AutonomousWakeup { turn_id, .. } => {
             let tid = turn_id.trim();
             if !tid.is_empty() {
                 tx.execute(
@@ -1003,12 +1004,12 @@ pub(crate) fn sync_turn_lifecycle_for_status_in_tx(
         AgentStatus::Idle
         | AgentStatus::Closed
         | AgentStatus::Error { .. }
-        | AgentStatus::AutonomousWakeup { .. } => {
+        | AgentStatus::Waiting { .. } => {
             let reason = match status {
                 AgentStatus::Idle => "idle",
                 AgentStatus::Closed => "closed",
                 AgentStatus::Error { .. } => "error",
-                AgentStatus::AutonomousWakeup { .. } => "background_waiting",
+                AgentStatus::Waiting { .. } => "background_waiting",
                 _ => "idle",
             };
             tx.execute(

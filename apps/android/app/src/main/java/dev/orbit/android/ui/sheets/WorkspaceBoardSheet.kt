@@ -1396,8 +1396,9 @@ fun WorkspaceBoardSheet(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
-                                                    val displayName = peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                                                        ?: peer.title.ifBlank { OrbitFormatters.providerLabel(peer.provider) }
+                                                    val displayName = peer.title.trim().takeIf { it.isNotBlank() }
+                                                        ?: peer.handle?.trim()?.trimStart('@')?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                                                        ?: OrbitFormatters.providerLabel(peer.provider)
                                                     Text(
                                                         text = displayName,
                                                         style = typography.subheadSemiBold,

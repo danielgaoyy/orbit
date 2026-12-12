@@ -140,9 +140,10 @@ export function resolveEffectiveBriefingWorkerStatus(
   }
 
   const isWakeupWaiting =
-    liveState === "autonomous_wakeup" &&
-    typeof liveAgent.status?.source === "string" &&
-    liveAgent.status.source.trim().startsWith("waiting:");
+    liveState === "waiting" ||
+    (liveState === "autonomous_wakeup" &&
+      typeof liveAgent.status?.source === "string" &&
+      liveAgent.status.source.trim().startsWith("waiting:"));
 
   const isLiveForegroundRunning =
     !liveAgent.has_background_tasks &&

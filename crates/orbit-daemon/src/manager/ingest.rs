@@ -356,6 +356,7 @@ impl AgentOrchestrator {
             | DriverEvent::PermissionRouteRegistered { .. }
             | DriverEvent::ReattachFrameConflict { .. }
             | DriverEvent::SessionInitialized { .. }
+            | DriverEvent::SessionModelsUpdated { .. }
             | DriverEvent::SessionTitleUpdated { .. }
             | DriverEvent::ProviderSubagentUpsert(_)
             | DriverEvent::ProviderSubagentTimeline { .. }
@@ -1217,6 +1218,52 @@ impl AgentOrchestrator {
                     .await?;
                 Ok(None)
             }
+            DriverEvent::SessionModelsUpdated { models } => {
+                if !models.is_empty() {
+                    let aid_models = agent_id.to_string();
+                    if let Ok(Some(acp_id)) = self
+                        .with_store(move |s| {
+                            let ag = s.get_agent(&aid_models).ok().flatten()?;
+                            if ag.provider == ProviderKind::Acp {
+                                ag.acp_agent_id
+                            } else {
+                                None
+                            }
+                        })
+                        .await
+                    {
+                        let home = self.home_dir.clone();
+                        let models_clone = models.clone();
+                        let acp_id_clone = acp_id.clone();
+                        let saved = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = orbit_providers::save_acp_agent_models(
+                                &home,
+                                &acp_id_clone,
+                                &models_clone,
+                            ) {
+                                tracing::warn!(
+                                    acp_agent_id = %acp_id_clone,
+                                    %err,
+                                    "Failed to cache ACP available models"
+                                );
+                                return None;
+                            }
+                            Some(orbit_providers::list_acp_agents(&home))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(updated_agents) = saved {
+                            let _ = self
+                                .broadcast_tx
+                                .send(DaemonBroadcast::AcpAgentsUpdated(updated_agents));
+                        }
+                    }
+                }
+                self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint)
+                    .await?;
+                Ok(None)
+            }
             DriverEvent::SessionTitleUpdated { title } => {
                 let clean_title: String = title
                     .split_whitespace()
@@ -1231,7 +1278,7 @@ impl AgentOrchestrator {
                     return Ok(None);
                 }
                 let aid_title = agent_id.to_string();
-                if let Ok(Some(updated_ag)) = self
+                if let Ok(Some((updated_ag, updated_ws))) = self
                     .with_store(move |s| {
                         let ag = s.get_agent(&aid_title).ok().flatten()?;
                         if ag.labels.get("orbit.title_locked").map(String::as_str) == Some("1")
@@ -1239,8 +1286,48 @@ impl AgentOrchestrator {
                         {
                             return None;
                         }
+                        let old_title = ag.title.clone();
                         let mut labels_patch = HashMap::new();
-                        labels_patch.insert("orbit.auto_named".to_string(), "1".to_string());
+                        // Mark title source as provider-generated WITHOUT setting `orbit.auto_named = "1"`
+                        // so Turn-1 semantic organizer still runs to synthesize `handle` + `task_summary`.
+                        labels_patch.insert(
+                            crate::workspace_organizer::LABEL_TITLE_SOURCE.to_string(),
+                            "provider".to_string(),
+                        );
+                        // Immediately refine provisional handle from the concise provider title when
+                        // handle is unlocked and semantic summary hasn't finalized yet (recording old
+                        // handle in `orbit.handle_aliases` atomically inside `update_agent_fields`).
+                        let handle_locked =
+                            crate::workspace_organizer::is_handle_locked(&ag.labels);
+                        let provisional_handle = if !handle_locked
+                            && ag
+                                .task_summary
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("")
+                                .is_empty()
+                        {
+                            let peers: Vec<AgentSummary> = s
+                                .list_agents_filtered(Some(&ag.workspace_id), false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|p| p.agent_id != aid_title)
+                                .collect();
+                            crate::workspace_cluster::derive_semantic_handle_from_prompt(
+                                &clean_title,
+                            )
+                            .map(|h| {
+                                crate::workspace_cluster::allocate_unique_handle(
+                                    Some(&h),
+                                    ag.provider,
+                                    None,
+                                    None,
+                                    &peers,
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         s.update_agent_fields(
                             &aid_title,
                             Some(&clean_title),
@@ -1248,18 +1335,43 @@ impl AgentOrchestrator {
                             None,
                             None,
                             Some(&labels_patch),
-                            None,
+                            provisional_handle.as_deref(),
                             None,
                             None,
                         )
                         .ok()?;
-                        s.get_agent(&aid_title).ok().flatten()
+                        // Keep standalone (non-curated) workspace title aligned so promotion never
+                        // inherits the old raw prompt prefix.
+                        let updated_ws = if let Ok(Some(ws)) = s.get_workspace(&ag.workspace_id)
+                            && !ws.is_curated
+                            && !ws.title_locked
+                            && ws.title == old_title
+                        {
+                            s.update_workspace_goal(
+                                &ws.workspace_id,
+                                Some(&clean_title),
+                                None,
+                                None,
+                                None,
+                            )
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let updated_ag = s.get_agent(&aid_title).ok().flatten()?;
+                        Some((updated_ag, updated_ws))
                     })
                     .await
                 {
                     let _ = self
                         .broadcast_tx
                         .send(DaemonBroadcast::AgentUpdated(updated_ag));
+                    if let Some(ws) = updated_ws {
+                        let _ = self
+                            .broadcast_tx
+                            .send(DaemonBroadcast::WorkspaceUpdated(ws));
+                    }
                 }
                 self.advance_spill_checkpoint_if_needed(agent_id, spill_checkpoint)
                     .await?;
@@ -1720,9 +1832,7 @@ impl AgentOrchestrator {
         let was_awaiting_permission = prev
             .as_ref()
             .is_some_and(|a| matches!(a.status, AgentStatus::AwaitingPermission { .. }));
-        let was_background_waiting = prev
-            .as_ref()
-            .is_some_and(|a| a.status.is_background_waiting());
+        let was_background_waiting = prev.as_ref().is_some_and(|a| a.status.is_waiting());
         effects.status_was_background_waiting = was_background_waiting;
         effects.status_was_active_before =
             was_foreground_busy || was_awaiting_permission || was_background_waiting;
@@ -1786,7 +1896,7 @@ impl AgentOrchestrator {
                     self.subagent_scheduler.release_slot(agent_id);
                 }
             }
-            AgentStatus::AutonomousWakeup { .. } if status.is_background_waiting() => {
+            AgentStatus::Waiting { .. } => {
                 self.clear_pending_requests(agent_id).await;
                 if prev_was_permission {
                     next_attention = Some(AttentionState::None);
@@ -2504,10 +2614,8 @@ impl AgentOrchestrator {
         let settles_streaming_turn = matches!(
             &payload,
             TimelinePayload::StatusChanged {
-                status: AgentStatus::Idle | AgentStatus::Closed
-            } | TimelinePayload::StatusChanged {
-                status: AgentStatus::AutonomousWakeup { .. }
-            } if !matches!(&payload, TimelinePayload::StatusChanged { status } if status.is_foreground_busy())
+                status: AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Waiting { .. }
+            }
         );
         let mut payload = payload;
         sanitize_timeline_payload(&mut payload);
@@ -2636,6 +2744,31 @@ impl AgentOrchestrator {
         } else {
             false
         };
+        let derived_live_phase = match &payload {
+            TimelinePayload::AssistantThinking { .. } => {
+                Some(orbit_protocol::ForegroundTurnPhase::Thinking)
+            }
+            TimelinePayload::ToolCall {
+                status: orbit_protocol::ToolCallStatus::Running,
+                background_task: None,
+                ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Working),
+            TimelinePayload::AssistantMessage {
+                streaming: true, ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Responding),
+            TimelinePayload::AssistantMessage {
+                streaming: false, ..
+            } => Some(orbit_protocol::ForegroundTurnPhase::Working),
+            TimelinePayload::Notice { level, .. } if level == "compaction_live" => {
+                Some(orbit_protocol::ForegroundTurnPhase::Compacting)
+            }
+            TimelinePayload::Notice { level, .. } if level == "compaction" => {
+                Some(orbit_protocol::ForegroundTurnPhase::Working)
+            }
+            _ => None,
+        };
+        let phase_might_change = derived_live_phase
+            .is_some_and(|p| self.cached_raw_foreground_phase(agent_id) != Some(p));
         let aid_save = agent_id.to_string();
         let tid_for_err = resolved_turn_id.clone();
         let tid_save = resolved_turn_id;
@@ -2681,7 +2814,10 @@ impl AgentOrchestrator {
                         saved_ev_opt = Some(saved_ev);
                         if !is_status_change
                             && let Ok(Some(ag)) = s.get_agent(&aid_save)
-                            && saved_seq < ag.latest_seq
+                            && (saved_seq < ag.latest_seq
+                                || (phase_might_change
+                                    && ag.archived_at.is_none()
+                                    && ag.status.is_foreground_busy()))
                         {
                             seq_bump_ag = Some(ag);
                         }
@@ -2781,9 +2917,16 @@ impl AgentOrchestrator {
                 .send(DaemonBroadcast::TimelineLive(saved_ev));
         }
         if let Some(mut ag) = seq_bump_ag {
+            if let Some(phase) = derived_live_phase
+                && ag.archived_at.is_none()
+                && ag.status.is_foreground_busy()
+            {
+                self.sync_foreground_phase(agent_id, Some(phase));
+            }
             let (pending, waiting_on) = self.cached_async_work_snapshot(&ag);
             ag.has_pending_async_work = pending;
             ag.waiting_on = waiting_on;
+            ag.foreground_phase = self.cached_foreground_phase(&ag);
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
         }
         let drained_prompt = status_meta_opt
@@ -2823,6 +2966,13 @@ impl AgentOrchestrator {
             if is_terminal_or_archived {
                 ag.waiting_on = None;
             }
+            let next_phase = if !is_terminal_or_archived && ag.status.is_foreground_busy() {
+                Some(orbit_protocol::ForegroundTurnPhase::Working)
+            } else {
+                None
+            };
+            self.sync_foreground_phase(agent_id, next_phase);
+            ag.foreground_phase = next_phase;
             self.sync_async_work_cache(agent_id, ag.has_pending_async_work, ag.waiting_on);
 
             let auto_arch = ag.auto_archive && ag.archived_at.is_none() && drained_prompt.is_none();
@@ -2838,12 +2988,11 @@ impl AgentOrchestrator {
             let ag_is_now_active = ag.archived_at.is_none()
                 && (ag.status.is_foreground_busy()
                     || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
-                    || ag.status.is_background_waiting());
+                    || ag.status.is_waiting());
             let ag_is_subagent = ag_parent_id.is_some();
             let is_top_level_session = !ag_bg && !ag_is_subagent;
             let ag_needs_auto_naming = effects.completed_running_turn
-                && !ag_is_subagent
-                && !crate::workspace_organizer::is_auto_named(&ag.labels);
+                && crate::workspace_organizer::needs_auto_naming(&ag);
             if effects.completed_running_turn || effects.preempted_running_turn {
                 let (already_recorded, expected_turn_seq) = self
                     .slots

@@ -89,6 +89,7 @@ fn format_agent_status_label(status: &AgentStatus) -> &'static str {
         AgentStatus::Idle => "idle",
         AgentStatus::Running { .. } => "running",
         AgentStatus::AutonomousWakeup { .. } => "autonomous_wakeup",
+        AgentStatus::Waiting { .. } => "waiting",
         AgentStatus::AwaitingPermission { .. } => "awaiting_permission",
         AgentStatus::Error { .. } => "error",
         AgentStatus::Closed => "closed",
@@ -782,6 +783,7 @@ mod tests {
                     has_pending_async_work: false,
                     waiting_on: None,
                     foreground_started_at_ms: None,
+                    foreground_phase: None,
                 },
                 None,
             )
@@ -916,6 +918,7 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         };
 
         store

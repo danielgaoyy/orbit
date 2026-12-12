@@ -245,6 +245,12 @@ pub struct AgentCardView {
     pub fast_mode: bool,
     pub mode: SessionMode,
     pub status: AgentStatus,
+    /// Canonical single-source-of-truth activity state resolved from `(status, foreground_phase, waiting_on, archived)`.
+    #[serde(default)]
+    pub activity_state: orbit_protocol::AgentActivityState,
+    /// Live foreground execution phase (`Thinking`, `Working`, `Responding`, `Compacting`) while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_phase: Option<orbit_protocol::ForegroundTurnPhase>,
     pub status_label: String,
     pub is_running: bool,
     #[serde(default)]
@@ -334,10 +340,47 @@ impl AgentCardView {
         self.session_tier() == SessionTier::Subagent
     }
 
+    /// Resolves the canonical `AgentActivityState` for this card, falling back cleanly for
+    /// hand-constructed fixtures or legacy JSON payloads that omitted `activity_state`.
+    #[must_use]
+    pub fn effective_activity_state(&self) -> orbit_protocol::AgentActivityState {
+        if self.activity_state != orbit_protocol::AgentActivityState::Idle {
+            return self.activity_state;
+        }
+        let resolved = orbit_protocol::resolve_agent_activity_state(
+            &self.status,
+            self.foreground_phase,
+            self.waiting_on,
+            self.archived_at_rfc3339.is_some(),
+        );
+        if resolved != orbit_protocol::AgentActivityState::Idle {
+            return resolved;
+        }
+        if self.is_awaiting_permission {
+            return orbit_protocol::AgentActivityState::AwaitingPermission;
+        }
+        if self.is_foreground_running
+            || (self.is_running && !self.is_background_waiting && !self.has_background_tasks)
+        {
+            return orbit_protocol::AgentActivityState::Working;
+        }
+        if self.has_running_subagents {
+            return orbit_protocol::AgentActivityState::WaitingForSubagent;
+        }
+        if self.has_background_tasks {
+            return orbit_protocol::AgentActivityState::WaitingForBackgroundTask;
+        }
+        if self.has_armed_timers || self.is_background_waiting {
+            return orbit_protocol::AgentActivityState::WaitingForTimer;
+        }
+        orbit_protocol::AgentActivityState::Idle
+    }
+
     /// True when the agent has an armed timer/schedule while not running in the foreground.
     #[must_use]
     pub fn is_timer_waiting(&self) -> bool {
-        !self.is_foreground_running && self.has_armed_timers
+        self.effective_activity_state() == orbit_protocol::AgentActivityState::WaitingForTimer
+            || (!self.is_foreground_running && self.has_armed_timers)
     }
 
     /// True when the agent has active non-timer asynchronous work in flight (running subagents,
@@ -345,6 +388,13 @@ impl AgentCardView {
     /// daemon's post-subagent handoff grace window).
     #[must_use]
     pub fn is_async_work_running(&self) -> bool {
+        let act = self.effective_activity_state();
+        if act.is_active_async_work() {
+            return true;
+        }
+        if act == orbit_protocol::AgentActivityState::WaitingForTimer {
+            return false;
+        }
         if let Some(w) = self.waiting_on {
             if w.has_non_timer_work() {
                 return true;
@@ -2287,24 +2337,14 @@ pub(crate) fn render_timeline_event_view(
         }),
         TimelinePayload::StatusChanged {
             status: AgentStatus::AutonomousWakeup { source, .. },
-        } => {
-            // `waiting:*` transitions represent passive background-task wait state, not a new
-            // wakeup boundary: the stage's trailing live indicator already renders
-            // `Waiting for N background tasks…` directly from `currentAgent.status_label`, so
-            // emitting a `WakeupDivider` here would duplicate the exact same text right above it.
-            if source.trim().starts_with("waiting:") {
-                None
-            } else {
-                Some(TimelineItemView::Notice {
-                    seq: ev.seq,
-                    turn_id,
-                    level: "wakeup".into(),
-                    message: format_autonomous_wakeup_notice(source),
-                    retry: None,
-                    timestamp_ms: ts_ms,
-                })
-            }
-        }
+        } => Some(TimelineItemView::Notice {
+            seq: ev.seq,
+            turn_id,
+            level: "wakeup".into(),
+            message: format_autonomous_wakeup_notice(source),
+            retry: None,
+            timestamp_ms: ts_ms,
+        }),
         TimelinePayload::PermissionResolved { .. }
         | TimelinePayload::QuestionResolved { .. }
         | TimelinePayload::AgentMessageDeliveryUpdated { .. }
@@ -2528,6 +2568,87 @@ pub(crate) fn slim_tool_detail_for_stage(detail: &ToolCallDetail) -> ToolCallDet
     }
 }
 
+/// Reconciles `activity_state`, `foreground_phase`, `waiting_on`, `status_label`, and every
+/// boolean compatibility flag on an `AgentCardView` from the single canonical state machine
+/// (`orbit_protocol::resolve_agent_activity_state`). Shared by native `project_agent_card` and
+/// WASM live-status / runtime-flag reconciliation so all clients stay 100% consistent.
+pub fn reconcile_agent_card_activity(
+    card: &mut AgentCardView,
+    raw_has_pending_async_work: bool,
+    has_running_subagents: bool,
+    has_armed_conditional_timer: bool,
+    has_active_goal: bool,
+) {
+    let archived = card.archived_at_rfc3339.is_some();
+    let is_terminal_or_archived =
+        archived || matches!(card.status, AgentStatus::Closed | AgentStatus::Error { .. });
+    let combined_waiting = if is_terminal_or_archived {
+        None
+    } else {
+        let mut w = card
+            .waiting_on
+            .unwrap_or_default()
+            .merge_max(card.status.waiting_summary());
+        if has_running_subagents && w.subagents == 0 {
+            w.subagents = 1;
+        }
+        if has_armed_conditional_timer && w.timers == 0 {
+            w.timers = 1;
+        }
+        if has_active_goal && w.goals == 0 {
+            w.goals = 1;
+        }
+        (!w.is_empty()).then_some(w)
+    };
+    let raw_phase = if card.status.is_foreground_busy() && !is_terminal_or_archived {
+        card.foreground_phase
+    } else {
+        None
+    };
+    let activity_state = orbit_protocol::resolve_agent_activity_state(
+        &card.status,
+        raw_phase,
+        combined_waiting,
+        archived,
+    );
+    let is_foreground_running = activity_state.is_foreground_running();
+    let is_awaiting_permission =
+        activity_state == orbit_protocol::AgentActivityState::AwaitingPermission;
+    let effective_has_background_tasks = !is_terminal_or_archived
+        && !is_foreground_running
+        && combined_waiting.is_some_and(|w| w.background_tasks > 0);
+    let effective_has_armed_timers =
+        !is_terminal_or_archived && combined_waiting.is_some_and(|w| w.timers > 0);
+    let effective_has_running_subagents =
+        !is_terminal_or_archived && combined_waiting.is_some_and(|w| w.subagents > 0);
+    let is_background_waiting = matches!(
+        activity_state,
+        orbit_protocol::AgentActivityState::WaitingForBackgroundTask
+            | orbit_protocol::AgentActivityState::WaitingForTimer
+    );
+    let has_pending_async_work = !is_terminal_or_archived
+        && (raw_has_pending_async_work
+            || combined_waiting.is_some()
+            || activity_state.is_waiting());
+
+    card.activity_state = activity_state;
+    card.foreground_phase = raw_phase;
+    card.status_label =
+        activity_state.canonical_status_label(combined_waiting, card.status.active_wakeup_source());
+    card.waiting_on = combined_waiting;
+    card.is_running = is_foreground_running;
+    card.is_foreground_running = is_foreground_running;
+    card.is_background_waiting = is_background_waiting;
+    card.has_background_tasks = effective_has_background_tasks;
+    card.has_armed_timers = effective_has_armed_timers;
+    card.has_running_subagents = effective_has_running_subagents;
+    card.has_pending_async_work = has_pending_async_work;
+    card.is_awaiting_permission = is_awaiting_permission;
+    if !is_foreground_running {
+        card.foreground_started_at_ms = None;
+    }
+}
+
 pub fn project_agent_card(
     a: &AgentSummary,
     local_seen_seq: u64,
@@ -2536,83 +2657,8 @@ pub fn project_agent_card(
     has_armed_conditional_timer: bool,
     has_active_goal: bool,
 ) -> AgentCardView {
-    let (
-        mut status_label,
-        is_running,
-        raw_has_background_tasks,
-        has_provider_timer_wait,
-        is_awaiting_permission,
-    ) = match &a.status {
-        AgentStatus::Initializing => ("Starting".to_string(), true, false, false, false),
-        AgentStatus::Idle => ("Idle".to_string(), false, false, false, false),
-        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false, false),
-        AgentStatus::AutonomousWakeup { source, .. } => {
-            if let Some(rest) = source.trim().strip_prefix("waiting:") {
-                let desc = rest.trim();
-                let label = if desc.is_empty() {
-                    "Waiting for background tasks".to_string()
-                } else if desc.to_ascii_lowercase().starts_with("waiting") {
-                    desc.to_string()
-                } else {
-                    format!("Waiting for {desc}")
-                };
-                if a.status.is_timer_only_waiting() {
-                    (label, false, false, true, false)
-                } else {
-                    (label, false, true, false, false)
-                }
-            } else {
-                (format!("Waking ({source})"), true, false, false, false)
-            }
-        }
-        AgentStatus::AwaitingPermission { .. } => {
-            ("Needs approval".to_string(), false, false, false, true)
-        }
-        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false, false),
-        AgentStatus::Closed => ("Closed".to_string(), false, false, false, false),
-    };
-    let is_terminal_or_archived = a.archived_at.is_some()
-        || matches!(a.status, AgentStatus::Closed | AgentStatus::Error { .. });
-    let waiting_on = if is_terminal_or_archived {
-        None
-    } else {
-        a.waiting_on.filter(|w| !w.is_empty())
-    };
-    let has_background_tasks = !is_terminal_or_archived
-        && !is_running
-        && (raw_has_background_tasks || waiting_on.is_some_and(|w| w.background_tasks > 0));
-    let has_armed_timers = !is_terminal_or_archived
-        && (has_provider_timer_wait
-            || has_armed_conditional_timer
-            || waiting_on.is_some_and(|w| w.timers > 0));
-    let has_running_subagents = !is_terminal_or_archived
-        && (has_running_subagents || waiting_on.is_some_and(|w| w.subagents > 0));
-    let has_active_goal =
-        !is_terminal_or_archived && (has_active_goal || waiting_on.is_some_and(|w| w.goals > 0));
-    if matches!(a.status, AgentStatus::Idle)
-        && let Some(w) = waiting_on
-        && let Some(wl) = w.waiting_label()
-    {
-        status_label = wl;
-    }
-    let has_pending_async_work = !is_terminal_or_archived
-        && (a.has_pending_async_work
-            || waiting_on.is_some()
-            || has_running_subagents
-            || has_background_tasks
-            || has_armed_timers
-            || has_active_goal);
     let effective_seen_seq = a.read_seq.max(local_seen_seq);
     let is_pinned = a.is_pinned || local_pin;
-    let preserve_unread_attention = matches!(
-        a.attention,
-        AttentionState::ManualUnread | AttentionState::Error | AttentionState::Permission
-    );
-    let is_auto_unread = a.attention != AttentionState::None
-        || (a.latest_seq > 0 && a.latest_seq > effective_seen_seq);
-    let is_unread = !a.agent_id.starts_with("opt_")
-        && !is_running
-        && (preserve_unread_attention || (!has_pending_async_work && is_auto_unread));
     let worktree_branch = a.labels.get("orbit.worktree_branch").cloned();
     let provider_label = if a.provider == ProviderKind::Acp {
         a.acp_agent_id
@@ -2621,23 +2667,10 @@ pub fn project_agent_card(
     } else {
         a.provider.display_name().to_string()
     };
-    let is_background_waiting = !is_running
-        && (has_background_tasks
-            || has_provider_timer_wait
-            || status_label
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("waiting"));
-    let is_foreground_running = is_running;
-    let foreground_started_at_ms = if is_foreground_running {
-        a.foreground_started_at_ms
-    } else {
-        None
-    };
     let supports_fast_mode =
         crate::catalog::resolve_model_selection(&[], a.provider, a.model.as_deref(), a.effort)
             .supports_fast_mode;
-    AgentCardView {
+    let mut card = AgentCardView {
         agent_id: a.agent_id.clone(),
         workspace_id: a.workspace_id.clone(),
         cwd: a.cwd.clone(),
@@ -2649,18 +2682,20 @@ pub fn project_agent_card(
         fast_mode: a.fast_mode,
         mode: a.mode.clone(),
         status: a.status.clone(),
-        status_label,
-        is_running,
-        is_foreground_running,
-        is_background_waiting,
+        activity_state: orbit_protocol::AgentActivityState::Idle,
+        foreground_phase: a.foreground_phase,
+        status_label: String::new(),
+        is_running: false,
+        is_foreground_running: false,
+        is_background_waiting: false,
         supports_fast_mode,
-        has_background_tasks,
-        has_armed_timers,
-        has_running_subagents,
-        has_pending_async_work,
-        waiting_on,
-        foreground_started_at_ms,
-        is_awaiting_permission,
+        has_background_tasks: false,
+        has_armed_timers: false,
+        has_running_subagents: false,
+        has_pending_async_work: false,
+        waiting_on: a.waiting_on.filter(|w| !w.is_empty()),
+        foreground_started_at_ms: a.foreground_started_at_ms,
+        is_awaiting_permission: false,
         parent_agent_id: a.parent_agent_id.clone(),
         parent_host_id: a.parent_host_id.clone(),
         profile_id: a.profile_id.clone(),
@@ -2676,7 +2711,7 @@ pub fn project_agent_card(
         is_pinned,
         seen_seq: effective_seen_seq,
         read_seq: a.read_seq,
-        is_unread,
+        is_unread: false,
         queued_prompts: a
             .queued_prompts
             .iter()
@@ -2691,7 +2726,24 @@ pub fn project_agent_card(
         forked_from_agent_id: a.forked_from_agent_id.clone(),
         forked_at_seq: a.forked_at_seq,
         acp_agent_id: a.acp_agent_id.clone(),
-    }
+    };
+    reconcile_agent_card_activity(
+        &mut card,
+        a.has_pending_async_work,
+        has_running_subagents,
+        has_armed_conditional_timer,
+        has_active_goal,
+    );
+    let preserve_unread_attention = matches!(
+        a.attention,
+        AttentionState::ManualUnread | AttentionState::Error | AttentionState::Permission
+    );
+    let is_auto_unread = a.attention != AttentionState::None
+        || (a.latest_seq > 0 && a.latest_seq > effective_seen_seq);
+    card.is_unread = !a.agent_id.starts_with("opt_")
+        && !card.is_running
+        && (preserve_unread_attention || (!card.has_pending_async_work && is_auto_unread));
+    card
 }
 
 pub fn project_timeline_items(
@@ -3154,17 +3206,25 @@ mod tests {
             has_pending_async_work: false,
             waiting_on: None,
             foreground_started_at_ms: None,
+            foreground_phase: None,
         }
     }
 
     #[test]
     fn project_agent_card_splits_timer_and_bg_tasks_and_suppresses_premature_unread() {
-        // 1. Timer-only wait: has_armed_timers=true, has_background_tasks=false, is_unread=false
-        let timer_ag = make_agent(AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_t".into(),
-            source: "waiting:1 timer".into(),
+        // 1. Timer-only wait: activity_state=WaitingForTimer, has_armed_timers=true, has_background_tasks=false, is_unread=false
+        let timer_ag = make_agent(AgentStatus::Waiting {
+            turn_id: Some("bgwait_t".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                timers: 1,
+                ..Default::default()
+            },
         });
         let timer_card = project_agent_card(&timer_ag, 5, false, false, false, false);
+        assert_eq!(
+            timer_card.activity_state,
+            orbit_protocol::AgentActivityState::WaitingForTimer
+        );
         assert!(!timer_card.is_running);
         assert!(!timer_card.has_background_tasks);
         assert!(timer_card.has_armed_timers);
@@ -3172,18 +3232,70 @@ mod tests {
         assert!(timer_card.has_pending_async_work);
         assert!(!timer_card.is_unread);
 
-        // 2. Blocking background command: has_background_tasks=true, has_armed_timers=false, is_unread=false
-        let bg_ag = make_agent(AgentStatus::AutonomousWakeup {
-            turn_id: "bgwait_c".into(),
-            source: "waiting:1 background task".into(),
+        // 2. Blocking background command: activity_state=WaitingForBackgroundTask, has_background_tasks=true, has_armed_timers=false
+        let bg_ag = make_agent(AgentStatus::Waiting {
+            turn_id: Some("bgwait_c".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                background_tasks: 1,
+                ..Default::default()
+            },
         });
         let bg_card = project_agent_card(&bg_ag, 5, false, false, false, false);
+        assert_eq!(
+            bg_card.activity_state,
+            orbit_protocol::AgentActivityState::WaitingForBackgroundTask
+        );
         assert!(!bg_card.is_running);
         assert!(bg_card.has_background_tasks);
         assert!(!bg_card.has_armed_timers);
         assert!(bg_card.is_background_waiting);
         assert!(bg_card.has_pending_async_work);
         assert!(!bg_card.is_unread);
+
+        // 2b. Subagent-only wait MUST NEVER leak into background tasks or is_background_waiting!
+        let sub_ag = make_agent(AgentStatus::Waiting {
+            turn_id: Some("bgwait_s".into()),
+            waiting_on: orbit_protocol::AgentWaitingSummary {
+                subagents: 2,
+                ..Default::default()
+            },
+        });
+        let sub_card = project_agent_card(&sub_ag, 5, false, false, false, false);
+        assert_eq!(
+            sub_card.activity_state,
+            orbit_protocol::AgentActivityState::WaitingForSubagent
+        );
+        assert_eq!(sub_card.status_label, "Waiting for 2 subagents");
+        assert!(!sub_card.is_running);
+        assert!(sub_card.has_running_subagents);
+        assert!(!sub_card.has_background_tasks);
+        assert!(!sub_card.is_background_waiting);
+        assert!(sub_card.has_pending_async_work);
+
+        // 2c. Thinking vs Working foreground phases remain strictly separated
+        let mut thinking_ag = make_agent(AgentStatus::Running {
+            turn_id: "t_think".into(),
+        });
+        thinking_ag.foreground_phase = Some(orbit_protocol::ForegroundTurnPhase::Thinking);
+        let thinking_card = project_agent_card(&thinking_ag, 5, false, false, false, false);
+        assert_eq!(
+            thinking_card.activity_state,
+            orbit_protocol::AgentActivityState::Thinking
+        );
+        assert_eq!(thinking_card.status_label, "Thinking");
+        assert!(thinking_card.is_foreground_running);
+
+        let mut working_ag = make_agent(AgentStatus::Running {
+            turn_id: "t_work".into(),
+        });
+        working_ag.foreground_phase = Some(orbit_protocol::ForegroundTurnPhase::Working);
+        let working_card = project_agent_card(&working_ag, 5, false, false, false, false);
+        assert_eq!(
+            working_card.activity_state,
+            orbit_protocol::AgentActivityState::Working
+        );
+        assert_eq!(working_card.status_label, "Working");
+        assert!(working_card.is_foreground_running);
 
         // 3. Idle with daemon has_pending_async_work (grace window / FinishSubscription) or active goal -> suppressed unread
         let mut grace_ag = make_agent(AgentStatus::Idle);
@@ -3260,6 +3372,7 @@ mod tests {
             has_pending_async_work: waiting_on.is_some(),
             waiting_on,
             foreground_started_at_ms: fg_ms,
+            foreground_phase: None,
         };
 
         // 1. Idle + timer-only waiting -> restrained timer state, NOT busy spinner.

@@ -152,6 +152,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const subHoverIntentTimerRef = useRef<number | null>(null);
 
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [acpModelQuery, setAcpModelQuery] = useState("");
+  const [acpCustomModelInput, setAcpCustomModelInput] = useState("");
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [hoveredSubKey, setHoveredSubKey] = useState<string | null>(null);
@@ -248,13 +250,28 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
             ? draftAcpAgentId
             : (installedAcpAgents[0]?.spec.id ?? draftAcpAgentId))
       : null;
-  const activeAcpSpec = useMemo(
+  const activeAcpAvailability = useMemo(
     () =>
       effectiveAcpAgentId
-        ? (hostAcpAgents.find((a) => a.spec.id === effectiveAcpAgentId)?.spec ?? null)
+        ? (hostAcpAgents.find((a) => a.spec.id === effectiveAcpAgentId) ?? null)
         : null,
     [hostAcpAgents, effectiveAcpAgentId],
   );
+  const activeAcpSpec = activeAcpAvailability?.spec ?? null;
+  const activeAcpModels = useMemo(
+    () => activeAcpAvailability?.available_models ?? [],
+    [activeAcpAvailability],
+  );
+  const filteredAcpModels = useMemo(() => {
+    const q = acpModelQuery.trim().toLowerCase();
+    if (!q) return activeAcpModels;
+    return activeAcpModels.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        m.label.toLowerCase().includes(q) ||
+        (m.description ?? "").toLowerCase().includes(q),
+    );
+  }, [activeAcpModels, acpModelQuery]);
 
   const catalogsArray = providerCatalogs as ProviderModelCatalog[];
   const activeCatalog = useMemo(
@@ -492,10 +509,29 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const showAgentRail = canSwitchAgentEngine && railProviderCount > 1;
   const compactAgentRail = railProviderCount > 5;
   const rawFormattedModelLabel = formatCatalogModelLabel(activeCatalog, rawActiveModel);
+  const formattedAcpModelLabel = useMemo(() => {
+    if (activeProvider !== "acp" || !rawActiveModel) return null;
+    const matched = activeAcpModels.find(
+      (m) => m.id.toLowerCase() === rawActiveModel.toLowerCase(),
+    );
+    const label = matched?.label?.trim() || rawActiveModel;
+    const dotParts = label.split("·").map((s) => s.trim()).filter(Boolean);
+    if (dotParts.length >= 2) {
+      return dotParts[dotParts.length - 1];
+    }
+    const colonIdx = label.indexOf(":");
+    if (colonIdx > 0 && colonIdx + 1 < label.length) {
+      return label.slice(colonIdx + 1).trim();
+    }
+    return label;
+  }, [activeProvider, activeAcpModels, rawActiveModel]);
   const activeTriggerLabel = activeDraftProfile
     ? activeDraftProfile.name
     : activeProvider === "acp"
-      ? (activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback"))
+      ? (formattedAcpModelLabel ??
+          activeAcpSpec?.name ??
+          effectiveAcpAgentId ??
+          t("composer.acpAgentFallback"))
       : rawFormattedModelLabel === "Default"
         ? t("common.default")
         : rawFormattedModelLabel;
@@ -857,23 +893,111 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                       );
                     })
                   ) : (
-                    <div
-                      title={[
-                        activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback"),
-                        rawActiveModel,
-                      ]
-                        .filter(Boolean)
-                        .join(" — ")}
-                      className="text-ink-primary flex items-center justify-between gap-2 overflow-hidden px-2 py-1 text-[13px] font-medium"
-                    >
-                      <span className="min-w-0 truncate">
-                        {activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback")}
-                      </span>
-                      {rawActiveModel && (
-                        <span className="text-ink-muted min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[11px] font-normal">
-                          {rawActiveModel}
+                    <div className="flex flex-col gap-1">
+                      <div className="text-ink-muted flex items-center justify-between gap-2 px-2 py-0.5 text-[11px] font-medium">
+                        <span className="min-w-0 truncate">
+                          {activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback")}
                         </span>
+                        {rawActiveModel && (
+                          <span
+                            title={rawActiveModel}
+                            className="text-ink-tertiary min-w-0 max-w-[55%] shrink-0 truncate font-mono font-normal"
+                          >
+                            {rawActiveModel}
+                          </span>
+                        )}
+                      </div>
+                      {activeAcpModels.length > 6 && (
+                        <div className="px-1">
+                          <input
+                            type="text"
+                            value={acpModelQuery}
+                            onChange={(e) => setAcpModelQuery(e.target.value)}
+                            placeholder={t("composer.searchModels")}
+                            className="bg-surface-recessed border-border-subtle text-ink-primary placeholder:text-ink-faint focus:border-border-strong h-[28px] w-full rounded-[7px] border px-2 text-[12px] outline-none"
+                          />
+                        </div>
                       )}
+                      {activeAcpModels.length > 0 ? (
+                        <ScrollArea
+                          className="max-h-[240px]"
+                          viewportClassName="max-h-[240px] flex flex-col gap-0.5 pr-1"
+                        >
+                          {filteredAcpModels.length === 0 ? (
+                            <div className="text-ink-muted px-2 py-3 text-center text-[12px]">
+                              {t("composer.noMatchingModels")}
+                            </div>
+                          ) : (
+                            filteredAcpModels.map((spec) => {
+                              const isSelectedModel =
+                                rawActiveModel?.toLowerCase() === spec.id.toLowerCase();
+                              return (
+                                <button
+                                  key={spec.id}
+                                  type="button"
+                                  title={`${spec.label} (${spec.id})`}
+                                  onClick={() => {
+                                    handleSelectModelAndEffort("acp", spec.id, null);
+                                    setAcpModelQuery("");
+                                    setModelPopoverOpen(false);
+                                  }}
+                                  className={cn(
+                                    "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
+                                    isSelectedModel
+                                      ? "bg-accent text-ink-primary"
+                                      : "hover:bg-accent/65",
+                                  )}
+                                >
+                                  <span
+                                    className={cn(
+                                      "min-w-0 flex-1 truncate text-[13px]",
+                                      isSelectedModel
+                                        ? "text-ink-primary font-medium"
+                                        : "text-ink-secondary font-normal",
+                                    )}
+                                  >
+                                    {spec.label}
+                                  </span>
+                                  {isSelectedModel && (
+                                    <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </ScrollArea>
+                      ) : (
+                        <div className="text-ink-muted px-2 py-1.5 text-[11px] leading-[1.45]">
+                          {t("composer.acpModelsPending")}
+                        </div>
+                      )}
+                      <form
+                        className="mt-0.5 flex items-center gap-1 px-1"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const next = acpCustomModelInput.trim();
+                          if (!next) return;
+                          handleSelectModelAndEffort("acp", next, null);
+                          setAcpCustomModelInput("");
+                          setAcpModelQuery("");
+                          setModelPopoverOpen(false);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={acpCustomModelInput}
+                          onChange={(e) => setAcpCustomModelInput(e.target.value)}
+                          placeholder={t("composer.customModelPlaceholder")}
+                          className="bg-surface-recessed border-border-subtle text-ink-primary placeholder:text-ink-faint focus:border-border-strong h-[28px] min-w-0 flex-1 rounded-[7px] border px-2 font-mono text-[11px] outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!acpCustomModelInput.trim()}
+                          className="bg-surface-recessed border-border-subtle text-ink-primary hover:bg-accent disabled:text-ink-faint h-[28px] shrink-0 cursor-pointer rounded-[7px] border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed"
+                        >
+                          {t("common.confirm")}
+                        </button>
+                      </form>
                     </div>
                   )}
                   {selectedHostId && (

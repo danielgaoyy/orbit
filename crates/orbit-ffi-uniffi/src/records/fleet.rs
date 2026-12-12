@@ -303,6 +303,29 @@ pub struct FfiQueuedPrompt {
     pub created_at_rfc3339: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiForegroundTurnPhase {
+    Thinking,
+    Working,
+    Responding,
+    Compacting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAgentActivityState {
+    Idle,
+    Initializing,
+    Thinking,
+    Working,
+    AwaitingPermission,
+    WaitingForSubagent,
+    WaitingForBackgroundTask,
+    WaitingForTimer,
+    WaitingForGoal,
+    Error,
+    Closed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAgentWaitingSummary {
     pub timers: u32,
@@ -361,6 +384,10 @@ pub struct FfiAgentCard {
     pub waiting_on: Option<FfiAgentWaitingSummary>,
     #[uniffi(default = None)]
     pub foreground_started_at_ms: Option<i64>,
+    #[uniffi(default = None)]
+    pub activity_state: Option<FfiAgentActivityState>,
+    #[uniffi(default = None)]
+    pub foreground_phase: Option<FfiForegroundTurnPhase>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

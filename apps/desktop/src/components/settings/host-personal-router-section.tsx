@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, ChevronRight, Copy, ExternalLink, Server } from "lucide-react";
+import { getCatalogForProvider } from "@/lib/model-catalog";
 import {
   SETTING_INTERACTIVE_ROW_CLASS,
   SettingCard,
@@ -170,6 +171,63 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     }
   };
 
+  const hostDetail = useOrbitSelector((s) =>
+    effectiveHostId ? s.hostDetails[effectiveHostId] : undefined,
+  );
+
+  const availableRouterModels = useMemo(() => {
+    if (!hostDetail) return [];
+    if (draft.provider === "acp") {
+      const acpId = draft.acp_agent_id ?? "hermes";
+      return hostDetail.acp_agents?.find((a) => a.spec.id === acpId)?.available_models ?? [];
+    }
+    return getCatalogForProvider(hostDetail.provider_catalogs ?? [], draft.provider).models;
+  }, [hostDetail, draft.provider, draft.acp_agent_id]);
+
+  const currentRouterModel =
+    status?.router_agent?.model ?? draft.model ?? "";
+
+  const routerModelOptions = useMemo(() => {
+    const opts: { value: string; label: string }[] = [
+      { value: "", label: t("common.default") },
+    ];
+    const seen = new Set<string>([""]);
+    if (currentRouterModel && !availableRouterModels.some((m) => m.id === currentRouterModel)) {
+      opts.push({ value: currentRouterModel, label: currentRouterModel });
+      seen.add(currentRouterModel);
+    }
+    for (const m of availableRouterModels) {
+      if (!seen.has(m.id)) {
+        opts.push({ value: m.id, label: m.label || m.id });
+        seen.add(m.id);
+      }
+    }
+    return opts;
+  }, [availableRouterModels, currentRouterModel, t]);
+
+  const applyModelSwitch = async (nextModelRaw: string) => {
+    if (!effectiveHostId) return;
+    const nextModel = nextModelRaw.trim() || null;
+    const savedBefore = status?.config ?? null;
+    const draftBefore = draft;
+    setSaving(true);
+    setError(null);
+    try {
+      const snap = await orbitIpc.configurePersonalRouter(
+        effectiveHostId,
+        { ...(savedBefore ?? draftBefore), model: nextModel },
+        Boolean(status?.router_agent?.agent_id || draftBefore.enabled),
+      );
+      loadedHostRef.current = effectiveHostId;
+      setStatus(snap);
+      setDraft(rebaseDraftOntoSnapshot(snap.config, savedBefore, draftBefore));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const applyEngineSwitch = async (value: string) => {
     if (!effectiveHostId) return;
     const provider: ProviderKind = value.startsWith("acp:") ? "acp" : (value as ProviderKind);
@@ -334,6 +392,17 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
                   else void applyEngineSwitch(val);
                 }}
               />
+              {routerModelOptions.length > 1 && (
+                <SettingSelectRow
+                  settingId="settings.personalAgentModelLabel"
+                  title={t("settings.personalAgentModelLabel")}
+                  description={t("settings.personalAgentModelHint")}
+                  disabled={pending || !status}
+                  value={currentRouterModel}
+                  options={routerModelOptions}
+                  onChange={(val) => void applyModelSwitch(val)}
+                />
+              )}
             </SettingCard>
             <details className="group/router border-border-subtle bg-surface-raised overflow-hidden rounded-xl border">
               <summary

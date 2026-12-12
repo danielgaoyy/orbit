@@ -426,156 +426,52 @@ pub(crate) async fn run_acp_actor_with_readiness(
             .map(ToOwned::to_owned)
     };
 
-    let (session_id, current_model, available_modes, config_options) = if is_reattached
-        && let Some(ref sid) = cfg.resume_session_id
-    {
-        (sid.clone(), cfg.model.clone(), Vec::new(), Vec::new())
-    } else {
-        // 1. ACP `initialize` handshake (with Gemini CLI `--experimental-acp` -> `--acp` fallback)
-        let init_res = match send_acp_initialize(
-            &dialect,
-            &mut shim,
-            &mut next_rpc_id,
-            &mut rpc_registry,
-            &mut pending_rpcs,
-            &cfg.shim_seq_tracker,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(first_err)
-                if should_retry_gemini_acp_flag(dialect.provider_kind(), first_err.message()) =>
-            {
-                warn!(
-                    agent_id = %cfg.agent_id,
-                    error = %first_err,
-                    "Gemini CLI rejected --experimental-acp; retrying with --acp"
-                );
-                kill_and_wait_shim(&mut shim).await;
-                cfg.shim_seq_tracker.store(0, Ordering::Relaxed);
-                pending_rpcs.clear();
-                match dialect
-                    .spawn_fresh_shim(&cfg, Some(vec!["--acp".to_string()]))
-                    .await
-                {
-                    Ok(mut retry_shim) => {
-                        rpc_registry.reset_for_fresh_shim(&retry_shim);
-                        next_rpc_id = 1;
-                        match send_acp_initialize(
-                            &dialect,
-                            &mut retry_shim,
-                            &mut next_rpc_id,
-                            &mut rpc_registry,
-                            &mut pending_rpcs,
-                            &cfg.shim_seq_tracker,
-                        )
-                        .await
-                        {
-                            Ok(v) => {
-                                shim = retry_shim;
-                                v
-                            }
-                            Err(e) => {
-                                kill_and_wait_shim(&mut retry_shim).await;
-                                let _ = evt_tx
-                                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                        message: format!(
-                                            "{} ACP initialize failed: {e}",
-                                            dialect.display_name()
-                                        ),
-                                        recoverable: false,
-                                    }))
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                message: format!(
-                                    "{} retry shim failed: {e}",
-                                    dialect.display_name()
-                                ),
-                                recoverable: false,
-                            }))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(
-                    agent_id = %cfg.agent_id,
-                    provider = %dialect.log_id(),
-                    error = %err,
-                    "ACP initialize failed"
-                );
-                if !is_reattached {
-                    kill_and_wait_shim(&mut shim).await;
-                }
-                let _ = evt_tx
-                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                        message: format!("{} ACP initialize failed: {err}", dialect.display_name()),
-                        recoverable: false,
-                    }))
-                    .await;
-                return;
-            }
-        };
-
-        // Per ACP specification, `agentCapabilities.loadSession` defaults to `false` when omitted.
-        let supports_load = init_res
-            .pointer("/agentCapabilities/loadSession")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        prompt_media_caps = AcpPromptMediaCaps::from_acp_initialize(&init_res);
-        let resume_target = if supports_load {
-            cfg.resume_session_id.as_deref()
+    let (session_id, current_model, available_modes, config_options, available_models) =
+        if is_reattached && let Some(ref sid) = cfg.resume_session_id {
+            (
+                sid.clone(),
+                cfg.model.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
-            None
-        };
-        if cfg.resume_session_id.is_some() && !supports_load {
-            inject_handoff_on_next_prompt = true;
-        }
-
-        // 2. Open session (`session/load` with transparent `session/new` + handoff fallback)
-        let opened = match open_acp_session(
-            &dialect,
-            &cfg,
-            &mut shim,
-            &mut next_rpc_id,
-            &mut rpc_registry,
-            &mut pending_rpcs,
-            resume_target,
-            cfg.model.as_deref(),
-            cfg.effort,
-            &cfg.mode,
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(first_err) if resume_target.is_some() && !first_err.is_persist_failed() => {
-                warn!(
-                    agent_id = %cfg.agent_id,
-                    provider = %dialect.log_id(),
-                    old_session_id = ?resume_target,
-                    error = %first_err,
-                    "ACP session/load failed; transparently starting fresh session with handoff context"
-                );
-                if first_err.is_shim_dead() {
-                    if !is_reattached {
-                        kill_and_wait_shim(&mut shim).await;
-                    }
-                    match dialect.spawn_fresh_shim(&cfg, None).await {
-                        Ok(fresh_shim) => {
-                            shim = fresh_shim;
-                            rpc_registry.reset_for_fresh_shim(&shim);
+            // 1. ACP `initialize` handshake (with Gemini CLI `--experimental-acp` -> `--acp` fallback)
+            let init_res = match send_acp_initialize(
+                &dialect,
+                &mut shim,
+                &mut next_rpc_id,
+                &mut rpc_registry,
+                &mut pending_rpcs,
+                &cfg.shim_seq_tracker,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(first_err)
+                    if should_retry_gemini_acp_flag(
+                        dialect.provider_kind(),
+                        first_err.message(),
+                    ) =>
+                {
+                    warn!(
+                        agent_id = %cfg.agent_id,
+                        error = %first_err,
+                        "Gemini CLI rejected --experimental-acp; retrying with --acp"
+                    );
+                    kill_and_wait_shim(&mut shim).await;
+                    cfg.shim_seq_tracker.store(0, Ordering::Relaxed);
+                    pending_rpcs.clear();
+                    match dialect
+                        .spawn_fresh_shim(&cfg, Some(vec!["--acp".to_string()]))
+                        .await
+                    {
+                        Ok(mut retry_shim) => {
+                            rpc_registry.reset_for_fresh_shim(&retry_shim);
                             next_rpc_id = 1;
-                            pending_rpcs.clear();
-                            if let Err(reinit_err) = send_acp_initialize(
+                            match send_acp_initialize(
                                 &dialect,
-                                &mut shim,
+                                &mut retry_shim,
                                 &mut next_rpc_id,
                                 &mut rpc_registry,
                                 &mut pending_rpcs,
@@ -583,8 +479,123 @@ pub(crate) async fn run_acp_actor_with_readiness(
                             )
                             .await
                             {
-                                kill_and_wait_shim(&mut shim).await;
-                                let _ = evt_tx
+                                Ok(v) => {
+                                    shim = retry_shim;
+                                    v
+                                }
+                                Err(e) => {
+                                    kill_and_wait_shim(&mut retry_shim).await;
+                                    let _ = evt_tx
+                                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                            message: format!(
+                                                "{} ACP initialize failed: {e}",
+                                                dialect.display_name()
+                                            ),
+                                            recoverable: false,
+                                        }))
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = evt_tx
+                                .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                    message: format!(
+                                        "{} retry shim failed: {e}",
+                                        dialect.display_name()
+                                    ),
+                                    recoverable: false,
+                                }))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        agent_id = %cfg.agent_id,
+                        provider = %dialect.log_id(),
+                        error = %err,
+                        "ACP initialize failed"
+                    );
+                    if !is_reattached {
+                        kill_and_wait_shim(&mut shim).await;
+                    }
+                    let _ = evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                            message: format!(
+                                "{} ACP initialize failed: {err}",
+                                dialect.display_name()
+                            ),
+                            recoverable: false,
+                        }))
+                        .await;
+                    return;
+                }
+            };
+
+            // Per ACP specification, `agentCapabilities.loadSession` defaults to `false` when omitted.
+            let supports_load = init_res
+                .pointer("/agentCapabilities/loadSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            prompt_media_caps = AcpPromptMediaCaps::from_acp_initialize(&init_res);
+            let resume_target = if supports_load {
+                cfg.resume_session_id.as_deref()
+            } else {
+                None
+            };
+            if cfg.resume_session_id.is_some() && !supports_load {
+                inject_handoff_on_next_prompt = true;
+            }
+
+            // 2. Open session (`session/load` with transparent `session/new` + handoff fallback)
+            let opened = match open_acp_session(
+                &dialect,
+                &cfg,
+                &mut shim,
+                &mut next_rpc_id,
+                &mut rpc_registry,
+                &mut pending_rpcs,
+                resume_target,
+                cfg.model.as_deref(),
+                cfg.effort,
+                &cfg.mode,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(first_err) if resume_target.is_some() && !first_err.is_persist_failed() => {
+                    warn!(
+                        agent_id = %cfg.agent_id,
+                        provider = %dialect.log_id(),
+                        old_session_id = ?resume_target,
+                        error = %first_err,
+                        "ACP session/load failed; transparently starting fresh session with handoff context"
+                    );
+                    if first_err.is_shim_dead() {
+                        if !is_reattached {
+                            kill_and_wait_shim(&mut shim).await;
+                        }
+                        match dialect.spawn_fresh_shim(&cfg, None).await {
+                            Ok(fresh_shim) => {
+                                shim = fresh_shim;
+                                rpc_registry.reset_for_fresh_shim(&shim);
+                                next_rpc_id = 1;
+                                pending_rpcs.clear();
+                                if let Err(reinit_err) = send_acp_initialize(
+                                    &dialect,
+                                    &mut shim,
+                                    &mut next_rpc_id,
+                                    &mut rpc_registry,
+                                    &mut pending_rpcs,
+                                    &cfg.shim_seq_tracker,
+                                )
+                                .await
+                                {
+                                    kill_and_wait_shim(&mut shim).await;
+                                    let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(AgentStatus::Error {
                                             message: format!(
                                                 "{} session open failed: {first_err} (respawn initialize failed: {reinit_err})",
@@ -593,11 +604,11 @@ pub(crate) async fn run_acp_actor_with_readiness(
                                             recoverable: false,
                                         }))
                                         .await;
-                                return;
+                                    return;
+                                }
                             }
-                        }
-                        Err(spawn_err) => {
-                            let _ = evt_tx
+                            Err(spawn_err) => {
+                                let _ = evt_tx
                                     .send(DriverEvent::StatusChanged(AgentStatus::Error {
                                         message: format!(
                                             "{} session open failed: {first_err} (respawn failed: {spawn_err})",
@@ -606,28 +617,28 @@ pub(crate) async fn run_acp_actor_with_readiness(
                                         recoverable: false,
                                     }))
                                     .await;
-                            return;
+                                return;
+                            }
                         }
                     }
-                }
-                match open_acp_session(
-                    &dialect,
-                    &cfg,
-                    &mut shim,
-                    &mut next_rpc_id,
-                    &mut rpc_registry,
-                    &mut pending_rpcs,
-                    None,
-                    cfg.model.as_deref(),
-                    cfg.effort,
-                    &cfg.mode,
-                )
-                .await
-                {
-                    Ok(fresh) => {
-                        inject_handoff_on_next_prompt = true;
-                        recovered_missing_session = true;
-                        let _ = evt_tx
+                    match open_acp_session(
+                        &dialect,
+                        &cfg,
+                        &mut shim,
+                        &mut next_rpc_id,
+                        &mut rpc_registry,
+                        &mut pending_rpcs,
+                        None,
+                        cfg.model.as_deref(),
+                        cfg.effort,
+                        &cfg.mode,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => {
+                            inject_handoff_on_next_prompt = true;
+                            recovered_missing_session = true;
+                            let _ = evt_tx
                                 .send(DriverEvent::Notice {
                                     level: "info".into(),
                                     message: format!(
@@ -636,46 +647,47 @@ pub(crate) async fn run_acp_actor_with_readiness(
                                     ),
                                 })
                                 .await;
-                        fresh
-                    }
-                    Err(e) => {
-                        if !is_reattached {
-                            kill_and_wait_shim(&mut shim).await;
+                            fresh
                         }
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                message: format!(
-                                    "{} session open failed: {first_err} (fresh fallback: {e})",
-                                    dialect.display_name()
-                                ),
-                                recoverable: false,
-                            }))
-                            .await;
-                        return;
+                        Err(e) => {
+                            if !is_reattached {
+                                kill_and_wait_shim(&mut shim).await;
+                            }
+                            let _ = evt_tx
+                                .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                    message: format!(
+                                        "{} session open failed: {first_err} (fresh fallback: {e})",
+                                        dialect.display_name()
+                                    ),
+                                    recoverable: false,
+                                }))
+                                .await;
+                            return;
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                if !is_reattached {
-                    kill_and_wait_shim(&mut shim).await;
+                Err(e) => {
+                    if !is_reattached {
+                        kill_and_wait_shim(&mut shim).await;
+                    }
+                    let _ = evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                            message: format!("{} session open failed: {e}", dialect.display_name()),
+                            recoverable: false,
+                        }))
+                        .await;
+                    return;
                 }
-                let _ = evt_tx
-                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                        message: format!("{} session open failed: {e}", dialect.display_name()),
-                        recoverable: false,
-                    }))
-                    .await;
-                return;
-            }
-        };
+            };
 
-        (
-            opened.session_id,
-            opened.current_model,
-            opened.available_modes,
-            opened.config_options,
-        )
-    };
+            (
+                opened.session_id,
+                opened.current_model,
+                opened.available_modes,
+                opened.config_options,
+                opened.available_models,
+            )
+        };
 
     let _ = evt_tx
         .send(DriverEvent::SessionInitialized {
@@ -687,6 +699,13 @@ pub(crate) async fn run_acp_actor_with_readiness(
             },
         })
         .await;
+    if !available_models.is_empty() {
+        let _ = evt_tx
+            .send(DriverEvent::SessionModelsUpdated {
+                models: available_models,
+            })
+            .await;
+    }
     if !is_reattached || cfg.persisted_initializing {
         let _ = evt_tx
             .send(DriverEvent::StatusChanged(AgentStatus::Idle))

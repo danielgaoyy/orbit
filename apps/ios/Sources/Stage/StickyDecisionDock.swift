@@ -381,6 +381,7 @@ struct StickyDecisionDock: View {
                                                     guard !isTransitionGuarded else { return }
                                                     guard !submittingRequestIds.contains(requestId) else { return }
                                                     beginSubmission(requestId: requestId)
+                                                    activateTransitionGuard()
                                                     store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
                                                         clearSubmission(requestId: requestId)
                                                         if let errMsg, !errMsg.isEmpty {
@@ -471,6 +472,7 @@ struct StickyDecisionDock: View {
         guard !isTransitionGuarded else { return }
         guard !submittingRequestIds.contains(requestId) else { return }
         beginSubmission(requestId: requestId)
+        activateTransitionGuard()
         store.resolvePlanApproval(
             hostId: hostId,
             agentId: agentId,
@@ -1313,7 +1315,11 @@ struct QuestionDecisionCard: View {
         }
 
         let payload: [[String]] = questions.map { q in
-            var list = Array(selectedByQuestion[q.id] ?? [])
+            let selected = selectedByQuestion[q.id] ?? []
+            var list = q.options.filter { selected.contains($0) }
+            let orderedSet = Set(list)
+            let extras = selected.filter { !orderedSet.contains($0) }.sorted()
+            list.append(contentsOf: extras)
             let custom = (customInputByQuestion[q.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !custom.isEmpty {
                 list.append(custom)

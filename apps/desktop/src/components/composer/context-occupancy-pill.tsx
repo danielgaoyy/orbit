@@ -86,19 +86,26 @@ function segmentDotTone(category: string): string {
 
 type SettledPhase = "running" | "idle" | "awaiting_permission" | "error" | "none";
 
-const OPEN_DELAY_MS = 140;
-const CLOSE_DELAY_MS = 180;
 const RUNNING_REFRESH_MS = 10_000;
 
 /**
- * Minimalist context window ring in the active session composer (`34px` uniform rhythm).
- * - Uses Base UI `<Popover>` with separate hover-preview vs click-pinned state so clicking right
- *   after hovering never accidentally dismisses the popover.
- * - Refreshes on session change, model switch, turn settle, and throttled `20s` running ticks.
- * - Localizes all breakdown categories, shows interactive segment hover highlighting, model window
- *   scale, high-occupancy numeric hint, and recoverable error retry state.
+ * Minimalist context window ring in the active session composer / footer.
+ * - Uses click-only Base UI `<Popover>` with optional controlled `open`/`onOpenChange`
+ *   for footer mutual exclusion.
+ * - Refreshes on session change, model switch, turn settle, and throttled `10s` running ticks.
+ * - Localizes all breakdown categories, shows interactive segment hover highlighting inside the
+ *   popover, model window scale, high-occupancy numeric hint, and recoverable error retry state.
  */
-export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
+export const ContextOccupancyPill = memo(function ContextOccupancyPill({
+  variant = "composer",
+  open: controlledOpen,
+  onOpenChange,
+}: {
+  variant?: "composer" | "footer";
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+} = {}) {
+  const isFooter = variant === "footer";
   const { t } = useI18n();
   const isDraft = useOrbitSelector((s) => s.isDraftNewSession);
   const hostId = useOrbitSelector((s) => s.selectedHostId);
@@ -107,7 +114,6 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     if (s.isDraftNewSession || !s.selectedHostId || !s.selectedAgentId) return "none\0";
     const detail = s.hostDetails[s.selectedHostId];
     const ag = detail?.agents.find((a) => a.agent_id === s.selectedAgentId);
-    const stageSeq = s.stages[`${s.selectedHostId}::${s.selectedAgentId}`]?.latest_seq ?? 0;
     if (!ag) return "none\0";
     let phase: SettledPhase = "idle";
     if (ag.is_running) phase = "running";
@@ -121,7 +127,14 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
       s.fleet.hosts.find((h) => h.host_id === s.selectedHostId)?.connection_state;
     const hostOnline =
       connState === "online_direct" || connState === "online_relay" ? "1" : "0";
-    const effectiveSeq = Math.max(ag.latest_seq ?? 0, stageSeq);
+    // Skip `s.stages` during active streaming so `TOPIC_BIT.stage` does not wake the context ring on every frame.
+    const effectiveSeq =
+      phase === "running"
+        ? 0
+        : Math.max(
+            ag.latest_seq ?? 0,
+            s.stages[`${s.selectedHostId}::${s.selectedAgentId}`]?.latest_seq ?? 0,
+          );
     return `${phase}\0${ag.model ?? ""}\0${effectiveSeq}\0${hostOnline}`;
   });
 
@@ -132,8 +145,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   const hostOnline = hostOnlineRaw === "1";
   const currentScopeKey = !isDraft && hostId && agentId ? `${hostId}::${agentId}` : null;
 
-  const [hoverOpen, setHoverOpen] = useState(false);
-  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
   const [breakdown, setBreakdown] = useState<ContextOccupancyBreakdown | null>(null);
   const [failedScopeKey, setFailedScopeKey] = useState<string | null>(null);
   const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
@@ -142,9 +154,16 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     currentScopeKey !== null && breakdown?.agent_id === agentId ? breakdown : null;
   const loadFailed = currentScopeKey !== null && failedScopeKey === currentScopeKey;
 
-  const open = pinnedOpen || hoverOpen;
-  const openTimerRef = useRef<number | null>(null);
-  const closeTimerRef = useRef<number | null>(null);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const setOpen = useCallback((next: boolean) => {
+    if (onOpenChangeRef.current) {
+      onOpenChangeRef.current(next);
+    } else {
+      setInternalOpen(next);
+    }
+  }, []);
   const reqSeqRef = useRef(0);
   const activeScopeRef = useRef<{ hostId: string | null; agentId: string | null }>({
     hostId,
@@ -155,17 +174,6 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   const prevModelRef = useRef<string>(activeModelRaw ?? "");
   const prevSeqRef = useRef<number>(latestSeq);
   const prevOnlineRef = useRef<boolean>(hostOnline);
-
-  const clearTimers = useCallback(() => {
-    if (openTimerRef.current !== null) {
-      window.clearTimeout(openTimerRef.current);
-      openTimerRef.current = null;
-    }
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  }, []);
 
   const fetchBreakdown = useCallback(
     async (targetHostId: string | null, targetAgentId: string | null) => {
@@ -201,16 +209,14 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     [],
   );
 
-  useEffect(() => clearTimers, [clearTimers]);
-
   // Reset immediately and fetch once when switching active session `(hostId, agentId)`.
   useEffect(() => {
     reqSeqRef.current += 1;
-    clearTimers();
     setBreakdown(null);
     setFailedScopeKey(null);
-    setHoverOpen(false);
-    setPinnedOpen(false);
+    if (!onOpenChangeRef.current) {
+      setInternalOpen(false);
+    }
     setHoveredCategory(null);
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
@@ -223,7 +229,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
       void fetchBreakdown(hostId, agentId);
     }, 1200);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDraft, hostId, agentId, fetchBreakdown, clearTimers]);
+  }, [isDraft, hostId, agentId, fetchBreakdown]);
 
   // Refresh quietly when an agent settles after a turn, advances settled/stage seq (e.g. `/compact`),
   // switches models mid-session, OR when its host reconnects.
@@ -268,57 +274,52 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     return () => window.clearInterval(id);
   }, [agentPhase, isDraft, hostId, agentId, fetchBreakdown]);
 
-  const handlePointerEnter = useCallback(() => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-    if (hoverOpen || pinnedOpen) return;
-    if (openTimerRef.current !== null) return;
-    openTimerRef.current = window.setTimeout(() => {
-      openTimerRef.current = null;
-      setHoverOpen(true);
-      if (!isDraft && hostId && agentId) {
-        void fetchBreakdown(hostId, agentId);
+  const handlePopoverOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setOpen(nextOpen);
+      if (nextOpen) {
+        if (!isDraft && hostId && agentId) {
+          void fetchBreakdown(hostId, agentId);
+        }
+      } else {
+        setHoveredCategory(null);
       }
-    }, OPEN_DELAY_MS);
-  }, [hoverOpen, pinnedOpen, isDraft, hostId, agentId, fetchBreakdown]);
-
-  const handlePointerLeave = useCallback(() => {
-    if (openTimerRef.current !== null) {
-      window.clearTimeout(openTimerRef.current);
-      openTimerRef.current = null;
-    }
-    if (pinnedOpen || !hoverOpen) return;
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-    }
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null;
-      setHoverOpen(false);
-    }, CLOSE_DELAY_MS);
-  }, [pinnedOpen, hoverOpen]);
+    },
+    [setOpen, isDraft, hostId, agentId, fetchBreakdown],
+  );
 
   if (isDraft || !hostId || !agentId) {
     return null;
   }
 
-  // Reserve exact `size-8.5` ring slot while loading so toolbar never jumps horizontally
+  // Reserve exact slot width while loading so toolbar never jumps horizontally
   if (!activeBreakdown && !loadFailed) {
+    const loadingSize = isFooter ? 13 : 15;
+    const loadingCenter = isFooter ? 6.5 : 7.5;
+    const loadingR = isFooter ? 4.8 : 5.6;
     return (
       <span
         aria-label={t("composer.contextLoadingAria")}
-        className="text-ink-faint inline-flex size-8.5 shrink-0 items-center justify-center rounded-full opacity-55"
+        className={cn(
+          "text-ink-faint inline-flex shrink-0 items-center justify-center opacity-55",
+          isFooter ? "h-[24px] w-[42px] rounded-[6px]" : "size-8.5 rounded-full",
+        )}
       >
-        <svg width="15" height="15" viewBox="0 0 15 15" className="shrink-0" aria-hidden="true">
+        <svg
+          width={loadingSize}
+          height={loadingSize}
+          viewBox={`0 0 ${loadingSize} ${loadingSize}`}
+          className="shrink-0"
+          aria-hidden="true"
+        >
           <circle
-            cx="7.5"
-            cy="7.5"
-            r="5.6"
+            cx={loadingCenter}
+            cy={loadingCenter}
+            r={loadingR}
             fill="none"
             stroke="currentColor"
             strokeOpacity="0.28"
-            strokeWidth="1.65"
+            strokeWidth={isFooter ? "1.5" : "1.65"}
           />
         </svg>
       </span>
@@ -327,20 +328,19 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
 
   if (!activeBreakdown && loadFailed) {
     return (
-      <Popover
-        open={pinnedOpen}
-        onOpenChange={(nextOpen) => {
-          setPinnedOpen(nextOpen);
-          if (nextOpen) void fetchBreakdown(hostId, agentId);
-        }}
-      >
+      <Popover open={open} onOpenChange={handlePopoverOpenChange}>
         <PopoverTrigger asChild>
           <button
             type="button"
             aria-label={t("composer.contextLoadFailed")}
-            className="text-ink-faint hover:text-ink-primary hover:bg-accent inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors"
+            className={cn(
+              "text-ink-faint hover:text-ink-primary inline-flex shrink-0 cursor-pointer items-center justify-center transition-colors",
+              isFooter
+                ? "hover:bg-surface-recessed/80 h-[24px] rounded-[6px] px-1.5"
+                : "hover:bg-accent size-8.5 rounded-full",
+            )}
           >
-            <AlertCircle className="size-3.5 stroke-[1.75]" />
+            <AlertCircle className={cn("stroke-[1.75]", isFooter ? "size-3" : "size-3.5")} />
           </button>
         </PopoverTrigger>
         <PopoverContent
@@ -386,7 +386,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     (pct >= 90 ? "critical" : pct >= 70 ? "warning" : "normal");
   const isWarning = resolvedLevel === "warning";
   const isCritical = resolvedLevel === "critical";
-  const showCompactPct = pct >= 75;
+  const showCompactPct = isFooter || pct >= 75;
   const windowTokens = Number.isFinite(activeBreakdown.context_window_tokens)
     ? activeBreakdown.context_window_tokens
     : 0;
@@ -398,48 +398,32 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     (seg) => seg.category !== "free" && seg.tokens > 0,
   );
 
-  // Minimalist 15px circular progress ring
-  const radius = 5.6;
+  const svgSize = isFooter ? 13 : 15;
+  const center = isFooter ? 6.5 : 7.5;
+  const radius = isFooter ? 4.8 : 5.6;
+  const strokeWidth = isFooter ? 1.5 : 1.65;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - pct / 100);
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(nextOpen) => {
-        clearTimers();
-        if (!nextOpen) {
-          setPinnedOpen(false);
-          setHoverOpen(false);
-          setHoveredCategory(null);
-        }
-      }}
-    >
+    <Popover open={open} onOpenChange={handlePopoverOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"
           aria-expanded={open}
           aria-label={t("composer.contextWindowAria", { percent: roundedPct })}
-          onMouseEnter={handlePointerEnter}
-          onMouseLeave={handlePointerLeave}
-          onClick={(e) => {
-            e.preventDefault();
-            clearTimers();
-            setPinnedOpen((prev) => {
-              const next = !prev;
-              if (next) {
-                setHoverOpen(false);
-                void fetchBreakdown(hostId, agentId);
-              } else {
-                setHoverOpen(false);
-              }
-              return next;
-            });
-          }}
           className={cn(
-            "inline-flex h-8.5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors",
-            showCompactPct ? "gap-1 px-2" : "w-8.5",
-            open ? "bg-accent" : "hover:bg-accent",
+            "inline-flex shrink-0 cursor-pointer items-center justify-center transition-colors",
+            isFooter
+              ? cn(
+                  "h-[24px] gap-1 rounded-[6px] px-1.5",
+                  open ? "bg-surface-recessed" : "hover:bg-surface-recessed/80",
+                )
+              : cn(
+                  "h-8.5 rounded-full",
+                  showCompactPct ? "gap-1 px-2" : "w-8.5",
+                  open ? "bg-accent" : "hover:bg-accent",
+                ),
             isCritical
               ? "text-signal-danger"
               : isWarning
@@ -450,28 +434,28 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
           )}
         >
           <svg
-            width="15"
-            height="15"
-            viewBox="0 0 15 15"
+            width={svgSize}
+            height={svgSize}
+            viewBox={`0 0 ${svgSize} ${svgSize}`}
             className="shrink-0 -rotate-90"
             aria-hidden="true"
           >
             <circle
-              cx="7.5"
-              cy="7.5"
+              cx={center}
+              cy={center}
               r={radius}
               fill="none"
               stroke="currentColor"
               strokeOpacity="0.22"
-              strokeWidth="1.65"
+              strokeWidth={strokeWidth}
             />
             <circle
-              cx="7.5"
-              cy="7.5"
+              cx={center}
+              cy={center}
               r={radius}
               fill="none"
               stroke="currentColor"
-              strokeWidth="1.65"
+              strokeWidth={strokeWidth}
               strokeDasharray={circumference}
               strokeDashoffset={dashOffset}
               strokeLinecap="round"
@@ -494,8 +478,6 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
         initialFocus={false}
         finalFocus={false}
         aria-label={t("composer.contextWindowUsage")}
-        onMouseEnter={handlePointerEnter}
-        onMouseLeave={handlePointerLeave}
         className="w-[264px] rounded-[12px] p-3"
       >
         <div className="flex flex-col gap-2">

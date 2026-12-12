@@ -251,6 +251,7 @@
     <string name="w2_settings_usage_daily">近期每日</string>
     <string name="w2_settings_usage_live_quotas">实时提供商配额</string>
     <string name="w2_settings_usage_no_quotas">暂未收到活跃限流窗口数据。</string>
+    <string name="w2_settings_usage_left_pct">剩余 %1$d%%</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">主机 + 项目</string>

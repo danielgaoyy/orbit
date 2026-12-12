@@ -72,6 +72,7 @@ mod prompt_delivery;
 mod slots;
 mod spill_journal;
 pub mod subagent_scheduler;
+mod telemetry;
 mod terminals;
 #[cfg(test)]
 mod tests;
@@ -230,6 +231,7 @@ pub enum DaemonBroadcast {
         snapshots: Vec<orbit_protocol::ProviderQuotaSnapshot>,
     },
     ProviderModelsUpdated(Vec<orbit_protocol::ProviderModelCatalog>),
+    SessionTelemetryUpdated(orbit_protocol::SessionTelemetrySnapshot),
     /// Emitted authoritatively when a top-level foreground session genuinely settles
     /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
     /// async subagents, finish subscriptions, background waits, timers, or active goals).

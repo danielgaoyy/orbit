@@ -2372,10 +2372,13 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
             )
         } else {
             quota.windows.forEach { win ->
-                val pct = win.usedPercent.coerceIn(0f, 100f)
+                val remainingPct = (100f - win.usedPercent).coerceIn(0f, 100f)
+                val displayLabel = win.label
+                    .replace(" Limit Remaining", "")
+                    .replace(" Remaining", "")
                 val barColor = when {
-                    pct > 90f -> colors.dangerRemoved
-                    pct >= 70f -> colors.warning
+                    remainingPct < 10f -> colors.dangerRemoved
+                    remainingPct <= 30f -> colors.warning
                     else -> colors.directAdded
                 }
 
@@ -2386,7 +2389,7 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     ) {
                         Text(
-                            text = win.label,
+                            text = displayLabel,
                             style = typography.metaMedium,
                             color = colors.fgSecondary,
                             maxLines = 1,
@@ -2403,14 +2406,14 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                             )
                         }
                         Text(
-                            text = "${pct.roundToInt()}%",
+                            text = stringResource(R.string.w2_settings_usage_left_pct, remainingPct.roundToInt()),
                             style = typography.codeMedium,
                             color = barColor,
                             maxLines = 1,
                         )
                     }
                     LinearProgressIndicator(
-                        progress = { (pct / 100f).coerceIn(0f, 1f) },
+                        progress = { (remainingPct / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)

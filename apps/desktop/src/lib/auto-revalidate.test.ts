@@ -365,6 +365,7 @@ describe("Zero-manual-refresh structural contracts", () => {
       "components/automations/automations-view.tsx",
       "components/automations/workflows-panel.tsx",
       "components/automations/event-triggers-section.tsx",
+      "components/composer/composer-quota-pill.tsx",
       "components/plugins/plugin-ui-renderer.tsx",
     ];
 
@@ -373,6 +374,10 @@ describe("Zero-manual-refresh structural contracts", () => {
       assert.doesNotMatch(src, /<RefreshCw\b/, `${relPath} should not render <RefreshCw />`);
       assert.doesNotMatch(src, /\bonRefresh=/, `${relPath} should not pass onRefresh`);
     }
+
+    const quotaPillSrc = readSrc("components/composer/composer-quota-pill.tsx");
+    assert.match(quotaPillSrc, /useAutoRevalidate/);
+    assert.doesNotMatch(quotaPillSrc, /openSettings/);
 
     // Onboarding removes Step 2 Refresh while keeping Step 1 Reconnect and Step 2 error Retry
     const onboardingSrc = readSrc("components/onboarding/onboarding-guide.tsx");

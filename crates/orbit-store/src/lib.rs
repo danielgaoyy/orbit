@@ -20,6 +20,7 @@ pub mod search;
 mod secrets;
 mod shim_recovery;
 pub mod side_question;
+pub mod temp_refs;
 mod timeline;
 pub mod timers;
 pub mod triggers;
@@ -75,7 +76,8 @@ pub use triggers::{
     mask_trigger_secret,
 };
 pub use usage::{
-    AgentContextTelemetry, QUOTA_SAMPLES_RETENTION_MS, QuotaSampleRecord, USAGE_LEDGER_RETENTION_MS,
+    AgentContextTelemetry, QUOTA_SAMPLES_RETENTION_MS, QuotaSampleRecord, SessionTelemetryTotals,
+    TurnTimingMetrics, USAGE_LEDGER_RETENTION_MS,
 };
 pub use workspace_sync::{
     AgentContextSnippet, DEFAULT_BOARD_GOAL_PLACEHOLDER, LABEL_HANDLE_ALIASES,

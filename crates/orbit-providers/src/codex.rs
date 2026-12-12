@@ -3081,7 +3081,30 @@ impl CodexTurnUsageTracker {
             cache_write_tokens: 0,
             last_call_prompt_tokens,
             context_window_tokens,
+            reported_cost_usd: None,
             model,
+        })
+    }
+
+    fn current_turn_progress(&self) -> Option<DriverEvent> {
+        let breakdown = if let Some(t) = self.latest_total {
+            let delta = match self.prev_total {
+                Some(prev) => t.delta_since(prev),
+                None => t,
+            };
+            delta.is_non_zero().then_some(delta)?
+        } else if self.accum_last.is_non_zero() {
+            self.accum_last
+        } else {
+            return None;
+        };
+        Some(DriverEvent::TurnUsageProgress {
+            input_tokens: breakdown.uncached_input_tokens(),
+            output_tokens: breakdown.output_tokens,
+            cache_read_tokens: breakdown.cache_read_tokens,
+            cache_write_tokens: 0,
+            reported_cost_usd: None,
+            model: self.model.clone(),
         })
     }
 }
@@ -3719,6 +3742,11 @@ async fn handle_codex_notification(
                         context_window_tokens: usage_tracker.context_window_tokens,
                     })
                     .await;
+            }
+            if !is_historical_recovery
+                && let Some(progress_evt) = usage_tracker.current_turn_progress()
+            {
+                let _ = evt_tx.send(progress_evt).await;
             }
         }
         "turn/completed" => {
@@ -6224,8 +6252,10 @@ mod tests {
                 cache_write_tokens,
                 last_call_prompt_tokens,
                 context_window_tokens,
+                reported_cost_usd,
                 model,
             } => {
+                assert!(reported_cost_usd.is_none());
                 // Uncached input = 83000 - 62000 = 21000
                 assert_eq!(input_tokens, 21_000);
                 // Output is 2800 (NOT 2800 + 1600!)
@@ -6247,6 +6277,26 @@ mod tests {
                 "total": { "inputTokens": 125000, "cachedInputTokens": 98000, "outputTokens": 3400, "reasoningOutputTokens": 1800 }
             }
         }));
+        match tracker
+            .current_turn_progress()
+            .expect("mid-turn incremental progress")
+        {
+            DriverEvent::TurnUsageProgress {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reported_cost_usd,
+                ..
+            } => {
+                assert_eq!(input_tokens, 6_000);
+                assert_eq!(output_tokens, 600);
+                assert_eq!(cache_read_tokens, 36_000);
+                assert_eq!(cache_write_tokens, 0);
+                assert!(reported_cost_usd.is_none());
+            }
+            other => panic!("expected TurnUsageProgress, got {other:?}"),
+        }
         let ev2 = tracker
             .finalize_turn(&json!({ "turn": { "status": "completed" } }))
             .expect("turn 2 usage");

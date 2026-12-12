@@ -1925,6 +1925,63 @@ export function buildShowcaseFixture(theme, opts = {}) {
               ],
             };
           }
+          case "get_cached_session_telemetry":
+          case "get_session_telemetry": {
+            const aid = args.agentId ?? "ag_personal_chief";
+            const rec = getStageRecord(aid);
+            const activeModel = rec.agent?.model ?? "claude-sonnet-4-6";
+            return {
+              agent_id: aid,
+              last_turn: {
+                output_tps: 248,
+                ttft_ms: 600,
+                active_generation_ms: 4800,
+                total_duration_ms: 18200,
+                steps: 12,
+                model_duration_ms: 7800,
+                tool_duration_ms: 10400,
+                ttft_sum_ms: 7200,
+                ttft_samples: 12,
+                input_tokens: 14200,
+                output_tokens: 356,
+                cache_read_tokens: 11800,
+                cache_write_tokens: 320,
+                estimated_cost_usd: 0.038,
+                cost_is_official: false,
+                is_streaming: false,
+                is_estimated: false,
+                model: activeModel,
+                updated_at_ms: 1760000000000,
+              },
+              session_usage: {
+                agent_id: aid,
+                turns: 4,
+                input_tokens: 48200,
+                output_tokens: 1420,
+                cache_read_tokens: 34600,
+                cache_write_tokens: 1200,
+                estimated_cost_usd: 0.148,
+                cache_savings_usd: 0.092,
+              },
+              session_stats: {
+                turns: 1,
+                steps: 42,
+                model_duration_ms: 106000,
+                tool_duration_ms: 333000,
+                active_generation_ms: 80000,
+                ttft_sum_ms: 25200,
+                ttft_samples: 42,
+                output_tps: 248,
+                input_tokens: 74236,
+                output_tokens: 19713,
+                cache_read_tokens: 2702592,
+                cache_write_tokens: 0,
+                cost_usd: 0.18,
+                cache_savings_usd: 0.09,
+                cost_is_official: false,
+              },
+            };
+          }
           case "get_fallback_provider_catalogs":
             return providerCatalogs;
           case "refresh_provider_models":

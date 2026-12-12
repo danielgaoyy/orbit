@@ -81,11 +81,9 @@ pub struct ValidatedRuleRelPath {
     pub filename: String,
 }
 
-/// Deterministic token approximation (~4 ASCII chars/token; CJK/non-ASCII weighted higher).
-pub fn estimate_tokens(text: &str) -> u32 {
-    if text.trim().is_empty() {
-        return 0;
-    }
+/// Sum raw ASCII/CJK weighting units (`1` per ASCII char, `3` per non-ASCII char) without
+/// trailing whitespace-check or division so incremental streaming callers stay `O(delta)`.
+pub fn estimate_weighted_units(text: &str) -> usize {
     let mut ascii_count = 0usize;
     let mut non_ascii_count = 0usize;
     for ch in text.chars() {
@@ -95,8 +93,17 @@ pub fn estimate_tokens(text: &str) -> u32 {
             non_ascii_count += 1;
         }
     }
-    let weighted = ascii_count.saturating_add(non_ascii_count.saturating_mul(3));
-    weighted.div_ceil(4).min(u32::MAX as usize) as u32
+    ascii_count.saturating_add(non_ascii_count.saturating_mul(3))
+}
+
+/// Deterministic token approximation (~4 ASCII chars/token; CJK/non-ASCII weighted higher).
+pub fn estimate_tokens(text: &str) -> u32 {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    estimate_weighted_units(text)
+        .div_ceil(4)
+        .min(u32::MAX as usize) as u32
 }
 
 // ============================================================================

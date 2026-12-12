@@ -44,10 +44,18 @@ import { createUpdaterSlice } from "./slices/updater-slice";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 import {
   SIDE_PANEL_STORAGE_KEY,
+  collectSideQuestionsForBaseScope,
+  createSideQuestionThreadKey,
+  doesSideQuestionScopeBelongToBase,
+  formatSideQuestionTabTitle,
   loadPersistedSidePanelSnapshots,
+  parseSideQuestionStateScopeKey,
   resolveSidePanelScopeKey,
   savePersistedSidePanelSnapshots,
   sidePanelTabScopeKey,
+  sideQuestionStateScopeKey,
+  sideQuestionTabId,
+  sideQuestionTabStateKey,
 } from "./side-panel-scope";
 import {
   MAX_NOTIFIED_TERMINAL_GOALS,
@@ -103,13 +111,21 @@ export {
   SIDE_PANEL_STORAGE_KEY,
   STORE_TOPICS,
   TOPIC_BIT,
+  collectSideQuestionsForBaseScope,
   composerScopeKey,
+  createSideQuestionThreadKey,
+  doesSideQuestionScopeBelongToBase,
   fileCacheKey,
+  formatSideQuestionTabTitle,
   isSubagentArchived,
+  parseSideQuestionStateScopeKey,
   resolveFleetTargetVersion,
   resolveSidePanelScopeKey,
   sidePanelTabScopeKey,
   sideQuestionScopeKey,
+  sideQuestionStateScopeKey,
+  sideQuestionTabId,
+  sideQuestionTabStateKey,
   subagentArchiveKey,
   threadScopeKey,
 };
@@ -242,6 +258,24 @@ const timelineStreamCoalescers = new Map<
   string,
   { lastDispatchedAt: number; timerId: ReturnType<typeof setTimeout> | null }
 >();
+const TELEMETRY_CACHE_SYNC_MS = 300;
+const telemetrySyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function scheduleCachedTelemetrySync(hostId: string, agentId: string): void {
+  const key = `${hostId}::${agentId}`;
+  if (typeof window === "undefined" || typeof window.setTimeout !== "function") {
+    void orbitActions.syncCachedSessionTelemetry(hostId, agentId);
+    return;
+  }
+  if (telemetrySyncTimers.has(key)) return;
+  telemetrySyncTimers.set(
+    key,
+    setTimeout(() => {
+      telemetrySyncTimers.delete(key);
+      if (!disposed) void orbitActions.syncCachedSessionTelemetry(hostId, agentId);
+    }, TELEMETRY_CACHE_SYNC_MS),
+  );
+}
 
 function scheduleCoalescedTimelinePull(hostId: string, agentId: string): void {
   if (typeof window === "undefined" || typeof window.setTimeout !== "function") {
@@ -961,6 +995,9 @@ function subscribeCoreEvents(): Promise<void> {
         if (isMainStage || isOpenTimelineTab) {
           scheduleCoalescedTimelinePull(ev.host_id, ev.agent_id);
         }
+        if (isMainStage) {
+          scheduleCachedTelemetrySync(ev.host_id, ev.agent_id);
+        }
       } else if (ev.kind === "git_changed") {
         if (
           ev.host_id === snap.selectedHostId &&
@@ -1255,6 +1292,8 @@ if (viteHot) {
       }
     }
     pendingSeenTimers.clear();
+    for (const timer of telemetrySyncTimers.values()) clearTimeout(timer);
+    telemetrySyncTimers.clear();
 
     const cancelGate = (gate: SimpleSyncGate) => {
       if (gate.rafId !== null && typeof window !== "undefined") {

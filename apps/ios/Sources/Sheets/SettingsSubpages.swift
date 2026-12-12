@@ -3501,6 +3501,7 @@ struct OrbitSettingsUsageQuotasPage: View {
         return Section {
             ForEach(stableRows) { item in
                 let fc = item.value
+                let remainingPct = Int(min(100.0, max(0.0, fc.remainingPercent)).rounded())
                 HStack(spacing: OrbitSpacing.sm) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(fc.provider) · \(fc.windowLabel)")
@@ -3513,7 +3514,7 @@ struct OrbitSettingsUsageQuotasPage: View {
                             .monospacedDigit()
                     }
                     Spacer(minLength: OrbitSpacing.sm)
-                    Text("\(Int(fc.remainingPercent.rounded()))%")
+                    Text(OrbitL10n.fmt("%d%% left", remainingPct))
                         .font(OrbitTypography.code(.semibold))
                         .foregroundStyle(fc.likelyToExhaustBeforeReset ? palette.warning : palette.direct)
                         .monospacedDigit()
@@ -3618,21 +3619,17 @@ struct OrbitSettingsUsageQuotasPage: View {
     }
 
     private func quotaWindowBar(_ window: FfiQuotaWindow) -> some View {
-        let clampedPct = min(100.0, max(0.0, Double(window.usedPercent)))
-        let pctInt = Int(clampedPct.rounded())
-        let isRemainingStyle = window.label.localizedCaseInsensitiveContains("remaining")
-        let normalizedUsedPct = isRemainingStyle ? (100.0 - clampedPct) : clampedPct
+        let remainingPct = min(100.0, max(0.0, 100.0 - Double(window.usedPercent)))
+        let pctInt = Int(remainingPct.rounded())
         let displayLabel = window.label
             .replacingOccurrences(of: " Limit Remaining", with: "")
             .replacingOccurrences(of: " Remaining", with: "")
         let barColor: Color = {
-            if normalizedUsedPct >= 90 { return palette.danger }
-            if normalizedUsedPct >= 70 { return palette.warning }
+            if remainingPct <= 10 { return palette.danger }
+            if remainingPct <= 30 { return palette.warning }
             return palette.direct
         }()
-        let percentText = isRemainingStyle
-            ? OrbitL10n.fmt("%d%% left", pctInt)
-            : OrbitL10n.fmt("%d%% used", pctInt)
+        let percentText = OrbitL10n.fmt("%d%% left", pctInt)
         let resetText = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339)
         let accessibilitySummary = resetText.map { "\(percentText), \($0)" } ?? percentText
 
@@ -3664,7 +3661,12 @@ struct OrbitSettingsUsageQuotasPage: View {
                         .frame(height: 3.5)
                     Capsule()
                         .fill(barColor)
-                        .frame(width: max(3.5, geo.size.width * CGFloat(clampedPct / 100.0)), height: 3.5)
+                        .frame(
+                            width: remainingPct > 0
+                                ? max(3.5, geo.size.width * CGFloat(remainingPct / 100.0))
+                                : 0,
+                            height: 3.5
+                        )
                 }
             }
             .frame(height: 3.5)

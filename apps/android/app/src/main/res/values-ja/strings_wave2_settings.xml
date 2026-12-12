@@ -251,6 +251,7 @@
     <string name="w2_settings_usage_daily">日別推移</string>
     <string name="w2_settings_usage_live_quotas">リアルタイムクォータ</string>
     <string name="w2_settings_usage_no_quotas">有効なレート制限ウィンドウはまだありません。</string>
+    <string name="w2_settings_usage_left_pct">残り %1$d%%</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">ホスト + プロジェクト</string>

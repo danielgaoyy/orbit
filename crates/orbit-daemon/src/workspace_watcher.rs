@@ -1638,9 +1638,6 @@ mod tests {
         assert!(mgr.watch_workspace("ws_enoent", &dir));
         assert!(!mgr.is_root_truncated(&dir));
 
-        let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
-        let vanished_subdir = canon.join("ephemeral_tmp_dir_that_vanished");
-
         // Error classifier distinguishes transient NotFound/PermissionDenied from ENOSPC/EMFILE.
         let enoent_err = notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound));
         assert!(is_transient_missing_watch_error(&enoent_err));
@@ -1652,6 +1649,8 @@ mod tests {
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
+            let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
+            let vanished_subdir = canon.join("ephemeral_tmp_dir_that_vanished");
             // Attaching a dynamic watch on an already-deleted subdirectory MUST NOT mark root_truncated.
             let discovered = attach_dynamic_subdir_watches(&mgr.state, &canon, &vanished_subdir);
             assert!(discovered.is_empty());

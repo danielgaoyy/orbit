@@ -165,7 +165,7 @@ pub fn resolve_path_preserving_symlinks(path: &Path) -> Result<PathBuf, PathReso
     Ok(acc)
 }
 
-fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     let canon = std::fs::canonicalize(path)?;
     Ok(strip_windows_verbatim_prefix(&canon))
 }

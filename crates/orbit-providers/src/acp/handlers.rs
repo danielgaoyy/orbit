@@ -19,8 +19,8 @@ use crate::driver::{
 };
 
 use super::protocol::{
-    AcpConfigOptionMeta, AcpDialect, AcpStreamSegmentState, PendingAcpPerm, effort_wire_slug,
-    find_effort_config_option, parse_config_options,
+    AcpConfigOptionMeta, AcpDialect, AcpStreamSegmentState, AcpTurnUsageAccumulator,
+    PendingAcpPerm, effort_wire_slug, find_effort_config_option, parse_config_options,
 };
 
 pub(crate) enum AcpSettingEffect {
@@ -918,5 +918,227 @@ pub(crate) async fn handle_acp_permission_request(
                 },
             ))
             .await;
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ParsedAcpUsageBreakdown {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) last_call_prompt_tokens: Option<u64>,
+    pub(crate) reported_cost_usd: Option<f64>,
+}
+
+pub(crate) fn parse_acp_usage_value(usage: &Value) -> Option<ParsedAcpUsageBreakdown> {
+    let raw_input = usage
+        .get("inputTokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("outputTokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read_tokens = usage
+        .get("cachedReadTokens")
+        .or_else(|| usage.get("cacheReadInputTokens"))
+        .or_else(|| usage.get("cache_read_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write_tokens = usage
+        .get("cachedWriteTokens")
+        .or_else(|| usage.get("cacheCreationInputTokens"))
+        .or_else(|| usage.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thought_tokens = usage
+        .get("thoughtTokens")
+        .or_else(|| usage.get("reasoningTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("totalTokens")
+        .or_else(|| usage.get("total_tokens"))
+        .and_then(Value::as_u64);
+
+    // Some ACP agents report `inputTokens` inclusive of cached read/write tokens (OpenAI style),
+    // while others report uncached input only (Anthropic style). Use `totalTokens` to disambiguate,
+    // handling both separated and reasoning-inclusive `outputTokens` shapes.
+    let inclusive_sum = raw_input
+        .saturating_add(output_tokens)
+        .saturating_add(thought_tokens);
+    let input_plus_output = raw_input.saturating_add(output_tokens);
+    let cached_total = cache_read_tokens.saturating_add(cache_write_tokens);
+    let input_tokens = if cached_total > 0
+        && raw_input >= cached_total
+        && (total_tokens == Some(inclusive_sum) || total_tokens == Some(input_plus_output))
+    {
+        raw_input.saturating_sub(cached_total)
+    } else {
+        raw_input
+    };
+    if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0
+    {
+        return None;
+    }
+    let prompt_total = input_tokens
+        .saturating_add(cache_read_tokens)
+        .saturating_add(cache_write_tokens);
+    let reported_cost_usd = usage
+        .get("costUsd")
+        .or_else(|| usage.get("cost_usd"))
+        .or_else(|| usage.get("total_cost_usd"))
+        .or_else(|| usage.get("cost").and_then(|c| c.get("amount")))
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c > 0.0);
+    Some(ParsedAcpUsageBreakdown {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        last_call_prompt_tokens: (prompt_total > 0).then_some(prompt_total),
+        reported_cost_usd,
+    })
+}
+
+pub(crate) async fn handle_acp_usage_session_update(
+    update: &Value,
+    turn_usage: &mut AcpTurnUsageAccumulator,
+    current_model: Option<&str>,
+    is_historical_recovery: bool,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+) {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+        return;
+    }
+    let used = update.get("used").and_then(Value::as_u64);
+    let size = update
+        .get("size")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    if let Some(w) = size {
+        turn_usage.context_window_tokens = Some(w);
+    }
+    if let Some(u) = used {
+        turn_usage.last_call_prompt_tokens = Some(u);
+    }
+    if let Some(prompt_tokens) = used.or(turn_usage.last_call_prompt_tokens)
+        && !is_historical_recovery
+    {
+        let _ = evt_tx
+            .send(DriverEvent::ContextTelemetry {
+                prompt_tokens,
+                context_window_tokens: size.or(turn_usage.context_window_tokens),
+            })
+            .await;
+    }
+    if let Some(usage_val) = update.get("usage").or_else(|| {
+        (update.get("inputTokens").is_some()
+            || update.get("input_tokens").is_some()
+            || update.get("outputTokens").is_some()
+            || update.get("output_tokens").is_some())
+        .then_some(update)
+    }) && let Some(parsed) = parse_acp_usage_value(usage_val)
+    {
+        turn_usage.input_tokens = parsed.input_tokens;
+        turn_usage.output_tokens = parsed.output_tokens;
+        turn_usage.cache_read_tokens = parsed.cache_read_tokens;
+        turn_usage.cache_write_tokens = parsed.cache_write_tokens;
+        if parsed.reported_cost_usd.is_some() {
+            turn_usage.reported_cost_usd = parsed.reported_cost_usd;
+        }
+        if turn_usage.model.is_none() {
+            turn_usage.model = current_model.map(ToOwned::to_owned);
+        }
+        if !is_historical_recovery {
+            let _ = evt_tx
+                .send(DriverEvent::TurnUsageProgress {
+                    input_tokens: turn_usage.input_tokens,
+                    output_tokens: turn_usage.output_tokens,
+                    cache_read_tokens: turn_usage.cache_read_tokens,
+                    cache_write_tokens: turn_usage.cache_write_tokens,
+                    reported_cost_usd: turn_usage.reported_cost_usd,
+                    model: turn_usage.model.clone(),
+                })
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_acp_usage_disambiguates_inclusive_vs_exclusive_cached_inputs() {
+        // Anthropic-style: inputTokens is uncached, totalTokens = input + cachedRead + output
+        let anthropic = json!({
+            "inputTokens": 400,
+            "outputTokens": 150,
+            "cachedReadTokens": 9_000,
+            "cachedWriteTokens": 200,
+            "totalTokens": 9_750
+        });
+        let p1 = parse_acp_usage_value(&anthropic).expect("anthropic usage");
+        assert_eq!(p1.input_tokens, 400);
+        assert_eq!(p1.cache_read_tokens, 9_000);
+        assert_eq!(p1.cache_write_tokens, 200);
+        assert_eq!(p1.output_tokens, 150);
+
+        // OpenAI-style: inputTokens already includes cachedReadTokens, totalTokens = input + output
+        let openai = json!({
+            "inputTokens": 9_400,
+            "outputTokens": 150,
+            "cachedReadTokens": 9_000,
+            "totalTokens": 9_550
+        });
+        let p2 = parse_acp_usage_value(&openai).expect("openai usage");
+        assert_eq!(p2.input_tokens, 400);
+        assert_eq!(p2.cache_read_tokens, 9_000);
+        assert_eq!(p2.output_tokens, 150);
+
+        // OpenAI-compatible ACP where outputTokens already includes thoughtTokens + nested cost.amount
+        let reasoning_included = json!({
+            "inputTokens": 9_400,
+            "outputTokens": 300,
+            "thoughtTokens": 150,
+            "cachedReadTokens": 9_000,
+            "totalTokens": 9_700,
+            "cost": { "amount": 0.042, "currency": "USD" }
+        });
+        let p3 = parse_acp_usage_value(&reasoning_included).expect("reasoning included");
+        assert_eq!(p3.input_tokens, 400);
+        assert_eq!(p3.cache_read_tokens, 9_000);
+        assert_eq!(p3.output_tokens, 300);
+        assert!((p3.reported_cost_usd.expect("cost") - 0.042).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn acp_usage_update_preserves_prior_used_when_only_size_arrives() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut acc = AcpTurnUsageAccumulator {
+            last_call_prompt_tokens: Some(42_000),
+            ..Default::default()
+        };
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "size": 200_000
+        });
+        handle_acp_usage_session_update(&update, &mut acc, None, false, &tx).await;
+        let evt = rx.recv().await.expect("context telemetry event");
+        match evt {
+            DriverEvent::ContextTelemetry {
+                prompt_tokens,
+                context_window_tokens,
+            } => {
+                assert_eq!(prompt_tokens, 42_000);
+                assert_eq!(context_window_tokens, Some(200_000));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

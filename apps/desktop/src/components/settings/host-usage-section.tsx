@@ -488,8 +488,12 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                                           ),
                                         })
                                       : null;
-                                  const isDanger = !isUnknown && w.used_percent >= 90;
-                                  const isWarning = !isUnknown && !isDanger && w.used_percent >= 75;
+                                  const remainingPct = isUnknown
+                                    ? null
+                                    : Math.max(0, Math.min(100, 100 - w.used_percent));
+                                  const isDanger = remainingPct !== null && remainingPct <= 10;
+                                  const isWarning =
+                                    remainingPct !== null && !isDanger && remainingPct <= 25;
                                   const progressAriaLabel = groupItem.group
                                     ? `${formatProviderLabel(q.provider)} ${groupItem.group} ${displayLabel}`
                                     : `${formatProviderLabel(q.provider)} ${displayLabel}`;
@@ -519,15 +523,15 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                                                   : "text-ink-primary",
                                           )}
                                         >
-                                          {isUnknown ? "—" : `${Math.round(w.used_percent)}%`}
+                                          {remainingPct === null
+                                            ? "—"
+                                            : t("accounts.remainingPct", {
+                                                pct: Math.round(remainingPct),
+                                              })}
                                         </span>
                                       </div>
                                       <Progress
-                                        value={
-                                          isUnknown
-                                            ? 0
-                                            : Math.min(100, Math.max(0, w.used_percent))
-                                        }
+                                        value={remainingPct ?? 0}
                                         max={100}
                                         aria-label={progressAriaLabel}
                                         className="h-[4px]"
@@ -675,7 +679,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                 const isSystemDefault =
                   Boolean(slot.is_system_default) || slot.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
                 const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
-                const rem = getSlotRemainingPercent(slot, quotas);
+                const remaining = getSlotRemainingPercent(slot, quotas);
                 const exhausted = isSlotExhausted(slot, quotas);
                 const needsAuth =
                   slot.auth_state === "unauthenticated" || slot.auth_state === "auth_required";
@@ -709,8 +713,8 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                               : "secondary"
                         }
                       >
-                        {rem !== null && !needsAuth
-                          ? t("accounts.remainingPct", { pct: rem })
+                        {remaining !== null && !needsAuth
+                          ? t("accounts.remainingPct", { pct: remaining })
                           : t(authStateI18nKey(effectiveState))}
                       </Badge>
                     </div>

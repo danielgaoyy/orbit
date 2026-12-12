@@ -25663,3 +25663,714 @@ fn resolve_registered_local_cwd_for_external_open_handles_tilde_and_registered_r
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_host_read_workspace_file_authorizes_agent_referenced_temp_files_across_memory_and_replica()
+{
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+    let offer_local = PairingOffer {
+        host_id: "host_local_tmp_test".into(),
+        hostname: "macbook".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64.clone(),
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "sec".into(),
+    };
+    core.pair_host(&offer_local.to_qr_uri().expect("uri"))
+        .expect("pair local");
+    let offer_other = PairingOffer {
+        host_id: "host_other_tmp_test".into(),
+        hostname: "devbox".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "sec2".into(),
+    };
+    core.pair_host(&offer_other.to_qr_uri().expect("uri"))
+        .expect("pair other");
+
+    let root = std::env::temp_dir().join(format!("orbit_app_tmp_{}", uuid::Uuid::new_v4()));
+    let ws = root.join("workspace");
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&logs).expect("mkdir logs");
+
+    let mem_log = logs.join("mem_check.log");
+    let subagent_log = logs.join("subagent_check.log");
+    let replica_log = logs.join("replica_check.log");
+    let other_host_log = logs.join("other_host.log");
+    let unreferenced_log = logs.join("unreferenced.log");
+
+    std::fs::write(&mem_log, "mem ok\n").expect("write mem");
+    std::fs::write(&subagent_log, "sub ok\n").expect("write sub");
+    std::fs::write(&replica_log, "replica ok\n").expect("write replica");
+    std::fs::write(&other_host_log, "other host ok\n").expect("write other host");
+    std::fs::write(&unreferenced_log, "denied\n").expect("write unref");
+
+    let now = Utc::now();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut("host_local_tmp_test").expect("local host");
+        h.is_local = true;
+
+        let mut mem_tl = CachedTimeline::default();
+        mem_tl.push(TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_mem".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::ToolCall {
+                call_id: "call_mem".into(),
+                status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::FileRead {
+                    path: mem_log.to_string_lossy().to_string(),
+                    start_line: None,
+                    end_line: None,
+                },
+                background_task: None,
+            },
+        });
+        h.timelines.insert("ag_mem".into(), mem_tl);
+
+        h.provider_subagent_timelines.insert(
+            ("ag_mem".into(), "sub_1".into()),
+            vec![ProviderSubagentEvent {
+                seq: 1,
+                parent_agent_id: "ag_mem".into(),
+                subagent_id: "sub_1".into(),
+                timestamp: now,
+                payload: TimelinePayload::ToolCall {
+                    call_id: "call_sub".into(),
+                    status: ToolCallStatus::Completed,
+                    detail: ToolCallDetail::FileRead {
+                        path: subagent_log.to_string_lossy().to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    background_task: None,
+                },
+            }],
+        );
+    }
+
+    // Populate client_replica_events for replica_log (host_local_tmp_test) and other_host_log (host_other_tmp_test)
+    core.store
+        .upsert_replica_timeline_event_for_host(
+            "host_local_tmp_test",
+            &TimelineEvent {
+                seq: 10,
+                epoch: 1,
+                agent_id: "ag_old".into(),
+                turn_id: None,
+                timestamp: now,
+                payload: TimelinePayload::ToolCall {
+                    call_id: "call_replica".into(),
+                    status: ToolCallStatus::Completed,
+                    detail: ToolCallDetail::FileRead {
+                        path: replica_log.to_string_lossy().to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    background_task: None,
+                },
+            },
+        )
+        .expect("insert replica event");
+    core.store
+        .upsert_replica_timeline_event_for_host(
+            "host_other_tmp_test",
+            &TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: "ag_other".into(),
+                turn_id: None,
+                timestamp: now,
+                payload: TimelinePayload::ToolCall {
+                    call_id: "call_other".into(),
+                    status: ToolCallStatus::Completed,
+                    detail: ToolCallDetail::FileRead {
+                        path: other_host_log.to_string_lossy().to_string(),
+                        start_line: None,
+                        end_line: None,
+                    },
+                    background_task: None,
+                },
+            },
+        )
+        .expect("insert other host replica event");
+
+    let ws_str = ws.to_string_lossy().to_string();
+    core.runtime.block_on(async {
+        for (path, expected_content) in [
+            (&mem_log, "mem ok\n"),
+            (&subagent_log, "sub ok\n"),
+            (&replica_log, "replica ok\n"),
+        ] {
+            let view = core
+                .read_workspace_file_on_host(
+                    "host_local_tmp_test",
+                    &ws_str,
+                    &path.to_string_lossy(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("expected {} to succeed: {e}", path.display()));
+            assert_eq!(view.content, expected_content);
+            assert!(!view.writable, "temp file view must remain read-only");
+        }
+
+        for denied in [&unreferenced_log, &other_host_log] {
+            assert!(
+                core.read_workspace_file_on_host(
+                    "host_local_tmp_test",
+                    &ws_str,
+                    &denied.to_string_lossy(),
+                )
+                .await
+                .is_err(),
+                "expected {} to remain denied",
+                denied.display()
+            );
+        }
+    });
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_branch_checked_out_updates_status_repos_workspaces_and_pending_rpc() {
+    let (core, host_id, _rx) = setup_connected_git_test_core();
+    let req_id = Uuid::new_v4();
+    let (tx, mut rpc_rx) =
+        tokio::sync::oneshot::channel::<Result<orbit_protocol::GitCheckoutBranchResult, String>>();
+    let now = Utc::now();
+
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        let h = guard.get_mut(&host_id).expect("host");
+        h.pending_rpcs.insert_typed(req_id, tx);
+        h.git_repos_by_cwd.insert(
+            "/repo".into(),
+            crate::contract::GitReposInspectionView {
+                path: "/repo".into(),
+                is_git_repo: true,
+                git_branch: Some("main".into()),
+                nested_git_repos: vec![],
+            },
+        );
+        h.workspaces.push(WorkspaceSummary {
+            workspace_id: "ws_active".into(),
+            cwd: "/repo".into(),
+            project_root: None,
+            title: "Active".into(),
+            mission_goal: None,
+            is_worktree: false,
+            git_branch: Some("main".into()),
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        });
+        h.workspaces.push(WorkspaceSummary {
+            workspace_id: "ws_archived".into(),
+            cwd: "/repo".into(),
+            project_root: None,
+            title: "Archived".into(),
+            mission_goal: None,
+            is_worktree: false,
+            git_branch: Some("main".into()),
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: Some(now),
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        });
+        h.discovered_projects.push(DiscoveredProject {
+            path: "/repo".into(),
+            name: "repo".into(),
+            git_branch: Some("main".into()),
+            is_git_repo: true,
+            last_modified_unix: 0,
+            nested_git_repos: vec![],
+        });
+    }
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::GitBranchCheckedOut {
+            request_id: req_id,
+            cwd: "/repo".into(),
+            result: Box::new(orbit_protocol::GitCheckoutBranchResult {
+                branch: "feat/new-branch".into(),
+                created: true,
+                previous_branch: Some("main".into()),
+            }),
+            status: Some(Box::new(GitStatusSnapshot {
+                cwd: "/repo".into(),
+                is_git_repo: true,
+                branch: Some("feat/new-branch".into()),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                files: vec![],
+                nested_git_repos: vec![],
+                repo_prefix: Some(String::new()),
+                repo_root: None,
+            })),
+        },
+    );
+
+    let review = core.git_review_for_mode(&host_id, "/repo", None, false);
+    assert_eq!(
+        review.status.as_ref().and_then(|s| s.branch.as_deref()),
+        Some("feat/new-branch")
+    );
+
+    let insp = core
+        .git_repos_inspection(&host_id, "/repo")
+        .expect("repo inspection");
+    assert_eq!(insp.git_branch.as_deref(), Some("feat/new-branch"));
+
+    let guard = core.hosts.read().expect("hosts");
+    let h = guard.get(&host_id).expect("host");
+    let active_ws = h
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == "ws_active")
+        .expect("active ws");
+    let archived_ws = h
+        .workspaces
+        .iter()
+        .find(|w| w.workspace_id == "ws_archived")
+        .expect("archived ws");
+    assert_eq!(active_ws.git_branch.as_deref(), Some("feat/new-branch"));
+    assert_eq!(archived_ws.git_branch.as_deref(), Some("main"));
+    assert_eq!(
+        h.discovered_projects[0].git_branch.as_deref(),
+        Some("feat/new-branch")
+    );
+    drop(guard);
+
+    let resolved = rpc_rx
+        .try_recv()
+        .expect("pending rpc resolved")
+        .expect("rpc ok");
+    assert_eq!(resolved.branch, "feat/new-branch");
+    assert!(resolved.created);
+    assert_eq!(resolved.previous_branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn git_branches_local_fallback_triggers_on_legacy_daemon_invalid_wire_message() {
+    let root = std::env::temp_dir().join(format!(
+        "orbit_client_core_branch_fb_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Orbit Test"]);
+    git(&["config", "user.email", "test@orbit.local"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("write readme");
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "initial"]);
+
+    let repo_canon = std::fs::canonicalize(&repo).expect("canon repo");
+    let repo_str = repo_canon.to_string_lossy().to_string();
+
+    let (core, host_id, mut rx) = setup_connected_git_test_core();
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        let h = guard.get_mut(&host_id).expect("host");
+        h.is_local = true;
+        h.discovered_projects.push(DiscoveredProject {
+            path: repo_str.clone(),
+            name: "repo".into(),
+            git_branch: Some("main".into()),
+            is_git_repo: true,
+            last_modified_unix: 0,
+            nested_git_repos: vec![],
+        });
+    }
+
+    let responder_core = Arc::clone(&core);
+    let responder_host = host_id.clone();
+    let responder = core.runtime.spawn(async move {
+        let mut handled_rpcs = 0usize;
+        while let Some(payload) = rx.recv().await {
+            if let crate::OutboundPayload::Wire(
+                WireMessage::GitListBranches { request_id, .. }
+                | WireMessage::GitCheckoutBranch { request_id, .. },
+            ) = payload
+            {
+                responder_core.handle_inbound_wire(
+                    &responder_host,
+                    WireMessage::RpcError {
+                        request_id: Some(request_id),
+                        code: "invalid_wire_message".into(),
+                        message:
+                            "Failed to decode wire message: unknown variant `git_list_branches`"
+                                .into(),
+                    },
+                );
+                handled_rpcs += 1;
+                if handled_rpcs >= 2 {
+                    break;
+                }
+            }
+        }
+    });
+
+    core.runtime.block_on(async {
+        let listed = core
+            .git_list_branches_on_host(&host_id, &repo_str)
+            .await
+            .expect("local fallback list branches");
+        assert_eq!(listed.current_branch.as_deref(), Some("main"));
+        assert!(
+            listed
+                .branches
+                .iter()
+                .any(|b| b.name == "main" && b.is_current)
+        );
+
+        let checked = core
+            .git_checkout_branch_on_host(&host_id, &repo_str, "feat/fallback", true, None)
+            .await
+            .expect("local fallback create + checkout branch");
+        assert!(checked.created);
+        assert_eq!(checked.branch, "feat/fallback");
+        assert_eq!(checked.previous_branch.as_deref(), Some("main"));
+    });
+
+    responder.abort();
+
+    let guard = core.hosts.read().expect("hosts");
+    let h = guard.get(&host_id).expect("host");
+    assert_eq!(
+        h.discovered_projects[0].git_branch.as_deref(),
+        Some("feat/fallback")
+    );
+    drop(guard);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn send_prompt_rpc_error_rolls_back_optimistic_prompt_and_recovery_turn_stays_ordered() {
+    let (core, host_id, _rx) = setup_connected_git_test_core();
+    let now = Utc::now();
+    let agent_id = "ag_order_test";
+
+    {
+        let mut guard = core.hosts.write().expect("hosts");
+        let h = guard.get_mut(&host_id).expect("host");
+        h.agents.insert(
+            agent_id.into(),
+            AgentSummary {
+                agent_id: agent_id.into(),
+                workspace_id: "ws_order".into(),
+                cwd: "/repo".into(),
+                title: "Order Test".into(),
+                provider: ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 5,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: Some(now),
+                queued_prompts: Vec::new(),
+                read_seq: 5,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+            },
+        );
+    }
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: agent_id.into(),
+            has_more: false,
+            has_older_history: false,
+            outline_prompts: Vec::new(),
+            events: vec![TimelineEvent {
+                seq: 5,
+                epoch: 1,
+                agent_id: agent_id.into(),
+                turn_id: Some("t1".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m5".into(),
+                    text: "previous reply".into(),
+                    streaming: false,
+                },
+            }],
+        },
+    );
+
+    // 1. User sends "继续" -> fails shim spawn (`RpcError { code: "send_prompt_failed" }`).
+    core.send_prompt(&host_id, agent_id, "继续");
+    let failed_req_id = core
+        .store
+        .list_pending_outbox(&host_id)
+        .expect("list outbox")
+        .into_iter()
+        .find_map(
+            |row| match serde_json::from_str::<WireMessage>(&row.payload_json).ok()? {
+                WireMessage::SendPrompt(req) if req.prompt == "继续" => Some(req.request_id),
+                _ => None,
+            },
+        )
+        .expect("queued SendPrompt for 继续");
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::RpcError {
+            request_id: Some(failed_req_id),
+            code: "send_prompt_failed".into(),
+            message: "failed to spawn agy shim: pty error: shim exited early".into(),
+        },
+    );
+
+    let after_err = core.agent_timeline(&host_id, agent_id);
+    assert!(
+        !after_err.items.iter().any(|it| matches!(
+            it,
+            TimelineItemView::UserPrompt { text, .. } if text == "继续"
+        )),
+        "failed optimistic prompt must be rolled back on send_prompt RpcError"
+    );
+    assert!(
+        after_err.items.iter().any(|it| matches!(
+            it,
+            TimelineItemView::Notice { level, message, .. }
+                if level == "error" && message.contains("[send_prompt_failed]")
+        )),
+        "send_prompt_failed notice should still be visible until a recovery prompt commits"
+    );
+
+    // 2. User recovers by sending "重试" -> daemon commits UserPrompt (seq 6) and reply (seq 7).
+    core.send_prompt(&host_id, agent_id, "重试");
+    let (retry_req_id, retry_msg_id) = core
+        .store
+        .list_pending_outbox(&host_id)
+        .expect("list outbox 2")
+        .into_iter()
+        .find_map(
+            |row| match serde_json::from_str::<WireMessage>(&row.payload_json).ok()? {
+                WireMessage::SendPrompt(req) if req.prompt == "重试" => {
+                    Some((req.request_id, req.message_id.expect("stable message id")))
+                }
+                _ => None,
+            },
+        )
+        .expect("queued SendPrompt for 重试");
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::Ack {
+            request_id: retry_req_id,
+        },
+    );
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 6,
+                epoch: 1,
+                agent_id: agent_id.into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: retry_msg_id,
+                    text: "重试".into(),
+                    badges: Vec::new(),
+                },
+            }),
+        },
+    );
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::TimelineLive {
+            event: Box::new(TimelineEvent {
+                seq: 7,
+                epoch: 1,
+                agent_id: agent_id.into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "m7".into(),
+                    text: "recovery reply".into(),
+                    streaming: false,
+                },
+            }),
+        },
+    );
+
+    let final_tl = core.agent_timeline(&host_id, agent_id);
+    assert_eq!(final_tl.items.len(), 3);
+    assert!(matches!(
+        &final_tl.items[0],
+        TimelineItemView::AssistantMessage { text, .. } if text == "previous reply"
+    ));
+    assert!(matches!(
+        &final_tl.items[1],
+        TimelineItemView::UserPrompt { text, seq: 6, .. } if text == "重试"
+    ));
+    assert!(matches!(
+        &final_tl.items[2],
+        TimelineItemView::AssistantMessage { text, seq: 7, .. } if text == "recovery reply"
+    ));
+
+    let stage = core.agent_stage(&host_id, agent_id);
+    let last_turn = stage.turns.last().expect("recovery turn in stage");
+    assert!(matches!(
+        &last_turn.user_prompt,
+        Some(TimelineItemView::UserPrompt { text, .. }) if text == "重试"
+    ));
+    assert!(matches!(
+        &last_turn.terminal_reply,
+        Some(TimelineItemView::AssistantMessage { text, .. }) if text == "recovery reply"
+    ));
+    assert!(last_turn.notices.is_empty());
+}
+
+#[test]
+fn coalesce_timeline_out_of_order_optimistic_commit_preserves_seq_order() {
+    let now = Utc::now();
+    let mut list = Vec::new();
+    coalesce_or_push_timeline(
+        &mut list,
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "reply1".into(),
+                streaming: false,
+            },
+        },
+    );
+    coalesce_or_push_timeline(
+        &mut list,
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "opt_p1".into(),
+                text: "orphan".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    coalesce_or_push_timeline(
+        &mut list,
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "opt_p2".into(),
+                text: "second".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+
+    // Commit P2 out-of-order ahead of orphaned P1, then stream P2's assistant reply.
+    coalesce_or_push_timeline(
+        &mut list,
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag".into(),
+            turn_id: Some("t2".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "opt_p2".into(),
+                text: "second".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    coalesce_or_push_timeline(
+        &mut list,
+        TimelineEvent {
+            seq: 3,
+            epoch: 1,
+            agent_id: "ag".into(),
+            turn_id: Some("t2".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m3".into(),
+                text: "reply2".into(),
+                streaming: false,
+            },
+        },
+    );
+
+    let seqs: Vec<u64> = list.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 0]);
+}

@@ -4,6 +4,7 @@ import type {
   HostCardView,
   HostDetailView,
   OrbitTransportBackend,
+  SessionTelemetrySnapshot,
 } from "./orbit-ipc";
 import { WebProfileStore } from "./web-profile-store";
 
@@ -88,6 +89,7 @@ interface Host {
   model: HostModel;
   subscriptions: Set<string>;
   workspaceFiles: Map<string, string[]>;
+  sessionTelemetry: Map<string, SessionTelemetrySnapshot>;
   pending: Map<string, Reply>;
   pendingSideStreams: Map<string, SideStreamSink>;
   socket?: WebSocket;
@@ -179,6 +181,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       active: true,
       subscriptions: new Set(),
       workspaceFiles: new Map(),
+      sessionTelemetry: new Map(),
       pending: new Map(),
       pendingSideStreams: new Map(),
       writes: Promise.resolve(),
@@ -621,6 +624,21 @@ export class WasmWebBackend implements OrbitTransportBackend {
                 revision: ++this.revision,
                 host_id: h.profile.host_id,
                 agent_id: parentAgentId,
+              });
+            }
+          }
+          if (msg.op === "agent_deleted" && typeof msg.agent_id === "string") {
+            h.sessionTelemetry.delete(msg.agent_id);
+          }
+          if (msg.op === "session_telemetry_updated" && msg.telemetry && typeof msg.telemetry === "object") {
+            const tel = msg.telemetry as SessionTelemetrySnapshot;
+            if (typeof tel.agent_id === "string") {
+              h.sessionTelemetry.set(tel.agent_id, tel);
+              this.handler?.({
+                kind: "timeline_changed",
+                revision: ++this.revision,
+                host_id: h.profile.host_id,
+                agent_id: tel.agent_id,
               });
             }
           }
@@ -1390,6 +1408,55 @@ export class WasmWebBackend implements OrbitTransportBackend {
         }
         return (await this.rpc(h, cmd, { agent_id: agent }, 15000)).breakdown;
       }
+      case "get_cached_session_telemetry":
+        return h.sessionTelemetry.get(agent) ?? null;
+      case "get_session_telemetry": {
+        const emptySnapshot: SessionTelemetrySnapshot = {
+          agent_id: agent,
+          last_turn: null,
+          session_usage: {
+            agent_id: agent,
+            turns: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_cost_usd: 0,
+            cache_savings_usd: 0,
+          },
+          session_stats: {
+            turns: 0,
+            steps: 0,
+            model_duration_ms: 0,
+            tool_duration_ms: 0,
+            active_generation_ms: 0,
+            ttft_sum_ms: 0,
+            ttft_samples: 0,
+            output_tps: null,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0,
+            cache_savings_usd: 0,
+            cost_is_official: false,
+          },
+        };
+        if (!agent || agent.startsWith("opt_")) {
+          return emptySnapshot;
+        }
+        try {
+          const reply = await this.rpc(h, cmd, { agent_id: agent }, 10000);
+          const tel = reply.telemetry as SessionTelemetrySnapshot | undefined;
+          if (tel && tel.agent_id) {
+            h.sessionTelemetry.set(agent, tel);
+            return tel;
+          }
+        } catch {
+          // Legacy daemons without get_session_telemetry fall back gracefully.
+        }
+        return h.sessionTelemetry.get(agent) ?? emptySnapshot;
+      }
       case "list_personal_agent_activity":
         return (await this.rpc(h, cmd, {
           limit: Number(a.limit ?? 50), since_ms: a.sinceMs ?? null,
@@ -1403,6 +1470,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
         try {
           this.send(h, {
             op: cmd, request_id: reqId, agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+            thread_key: a.threadKey ?? null,
             provider: String(a.provider ?? "claude_code"), acp_agent_id: a.acpAgentId ?? null,
             model: a.model ?? null, effort: a.effort ?? null, fast_mode: a.fastMode ?? null,
             question: String(a.question ?? ""), context_summary: String(a.contextSummary ?? ""),
@@ -1419,13 +1487,15 @@ export class WasmWebBackend implements OrbitTransportBackend {
       }
       case "warm_side_session": {
         if (!this.supportsRichSide(h)) {
+          const base = a.agentId ? `agent:${String(a.agentId)}` : `draft:${String(a.cwd ?? "~")}`;
+          const tk = typeof a.threadKey === "string" ? a.threadKey.trim() : "";
           return {
-            scope_key: a.agentId ? `agent:${String(a.agentId)}` : `draft:${String(a.cwd ?? "~")}`,
+            scope_key: tk ? `${base}::${tk}` : base,
             strategy: "context_snapshot", synced_parent_seq: 0, warm: false,
           };
         }
         const reply = await this.rpc(h, cmd, {
-          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), thread_key: a.threadKey ?? null,
           provider: String(a.provider ?? "claude_code"), acp_agent_id: a.acpAgentId ?? null,
           model: a.model ?? null, effort: a.effort ?? null, fast_mode: a.fastMode ?? null,
         });
@@ -1442,7 +1512,9 @@ export class WasmWebBackend implements OrbitTransportBackend {
       }
       case "get_side_question_thread": {
         if (!this.supportsRichSide(h)) return null;
-        const reply = await this.rpc(h, cmd, { agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~") });
+        const reply = await this.rpc(h, cmd, {
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), thread_key: a.threadKey ?? null,
+        });
         const thread = reply.thread as (Record<string, unknown> & { entries?: Array<Record<string, unknown>> }) | null | undefined;
         if (!thread) return null;
         return {
@@ -1458,14 +1530,55 @@ export class WasmWebBackend implements OrbitTransportBackend {
       }
       case "reset_side_question_thread":
         if (!this.supportsRichSide(h)) return;
-        await this.rpc(h, cmd, { agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), clear_history: Boolean(a.clearHistory) });
+        await this.rpc(h, cmd, {
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+          thread_key: a.threadKey ?? null, clear_history: Boolean(a.clearHistory),
+        });
         return;
+      case "git_list_branches": {
+        const reply = await this.rpc(h, cmd, { cwd: String(a.cwd ?? "") });
+        const payload = reply.payload as { data?: unknown } | undefined;
+        return payload?.data ?? {
+          current_branch: null,
+          detached_head: false,
+          is_worktree: false,
+          branches: [],
+        };
+      }
+      case "git_checkout_branch": {
+        const cwdStr = String(a.cwd ?? "");
+        const reply = await this.rpc(
+          h,
+          cmd,
+          {
+            cwd: cwdStr,
+            branch: String(a.branch ?? ""),
+            create: Boolean(a.create),
+            start_point: a.startPoint ?? null,
+          },
+          20000,
+        );
+        this.requestRefresh(h, "get_git_status", { cwd: cwdStr });
+        this.handler?.({
+          kind: "git_changed",
+          revision: ++this.revision,
+          host_id: h.profile.host_id,
+          cwd: cwdStr,
+        });
+        this.handler?.({
+          kind: "host_changed",
+          revision: ++this.revision,
+          host_id: h.profile.host_id,
+        });
+        return reply.result;
+      }
       case "promote_side_question_to_session": {
         const target = a.worktree || a.branch || a.baseRef
           ? { kind: "new_worktree", branch: a.branch ?? null, base_ref: a.baseRef ?? null }
           : { kind: "same_directory" };
         const reply = await this.rpc(h, cmd, {
-          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"), target,
+          agent_id: a.agentId ?? null, cwd: String(a.cwd ?? "~"),
+          thread_key: a.threadKey ?? null, target,
           title: a.title ?? null, initial_prompt: a.initialPrompt ?? null,
         });
         return { agent: reply.agent, workspace: reply.workspace ?? null };

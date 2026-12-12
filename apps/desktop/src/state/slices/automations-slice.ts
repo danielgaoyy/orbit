@@ -30,6 +30,76 @@ const DEF_BROWSER: BrowserHostState = {
   activeSessionId: null, elementsBySession: {}, textExcerptBySession: {}, busy: false, error: null,
 };
 
+function turnTelemetryEqual(a: T.TurnTelemetry | null | undefined, b: T.TurnTelemetry | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.output_tps === b.output_tps &&
+    a.ttft_ms === b.ttft_ms &&
+    a.active_generation_ms === b.active_generation_ms &&
+    a.total_duration_ms === b.total_duration_ms &&
+    (a.steps ?? 0) === (b.steps ?? 0) &&
+    (a.model_duration_ms ?? 0) === (b.model_duration_ms ?? 0) &&
+    (a.tool_duration_ms ?? 0) === (b.tool_duration_ms ?? 0) &&
+    (a.ttft_sum_ms ?? 0) === (b.ttft_sum_ms ?? 0) &&
+    (a.ttft_samples ?? 0) === (b.ttft_samples ?? 0) &&
+    a.input_tokens === b.input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.cache_read_tokens === b.cache_read_tokens &&
+    a.cache_write_tokens === b.cache_write_tokens &&
+    a.estimated_cost_usd === b.estimated_cost_usd &&
+    Boolean(a.cost_is_official) === Boolean(b.cost_is_official) &&
+    a.is_streaming === b.is_streaming &&
+    a.is_estimated === b.is_estimated &&
+    (a.model ?? null) === (b.model ?? null) &&
+    a.updated_at_ms === b.updated_at_ms
+  );
+}
+
+function sessionStatsEqual(
+  a: T.SessionTelemetryStats | undefined,
+  b: T.SessionTelemetryStats | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.turns === b.turns &&
+    a.steps === b.steps &&
+    a.model_duration_ms === b.model_duration_ms &&
+    a.tool_duration_ms === b.tool_duration_ms &&
+    a.active_generation_ms === b.active_generation_ms &&
+    a.ttft_sum_ms === b.ttft_sum_ms &&
+    a.ttft_samples === b.ttft_samples &&
+    (a.output_tps ?? null) === (b.output_tps ?? null) &&
+    a.input_tokens === b.input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.cache_read_tokens === b.cache_read_tokens &&
+    a.cache_write_tokens === b.cache_write_tokens &&
+    a.cost_usd === b.cost_usd &&
+    a.cache_savings_usd === b.cache_savings_usd &&
+    a.cost_is_official === b.cost_is_official
+  );
+}
+
+function telemetrySnapshotEqual(
+  a: T.SessionTelemetrySnapshot | undefined,
+  b: T.SessionTelemetrySnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.agent_id === b.agent_id &&
+    turnTelemetryEqual(a.last_turn, b.last_turn) &&
+    sessionStatsEqual(a.session_stats, b.session_stats) &&
+    a.session_usage.turns === b.session_usage.turns &&
+    a.session_usage.input_tokens === b.session_usage.input_tokens &&
+    a.session_usage.output_tokens === b.session_usage.output_tokens &&
+    a.session_usage.cache_read_tokens === b.session_usage.cache_read_tokens &&
+    a.session_usage.cache_write_tokens === b.session_usage.cache_write_tokens &&
+    a.session_usage.estimated_cost_usd === b.session_usage.estimated_cost_usd &&
+    a.session_usage.cache_savings_usd === b.session_usage.cache_savings_usd
+  );
+}
+
 function compareConditionalTimers(a: T.ConditionalTimerRecord, b: T.ConditionalTimerRecord): number {
   const aArmed = a.state === "armed";
   const bArmed = b.state === "armed";
@@ -424,6 +494,57 @@ export function createAutomationsSlice(ctx: OrbitStoreContext) {
 
     getUsageInsights: (hostId: string, days = 7): Promise<T.UsageInsightsSnapshot> => orbitIpc.getUsageInsights(hostId, days),
     getContextOccupancy: (hostId: string, agentId: string): Promise<T.ContextOccupancyBreakdown> => orbitIpc.getContextOccupancy(hostId, agentId),
+
+    async refreshSessionTelemetry(hostId: string, agentId: string): Promise<T.SessionTelemetrySnapshot | null> {
+      if (!hostId || !agentId || agentId.startsWith("opt_")) return null;
+      try {
+        const snap = await orbitIpc.getSessionTelemetry(hostId, agentId);
+        if (ctx.isDisposed() || snap.agent_id !== agentId) return null;
+        const key = `${hostId}::${agentId}`;
+        setState((s) => {
+          const prev = s.sessionTelemetryByScope[key];
+          if (
+            prev &&
+            prev.session_usage.turns >= snap.session_usage.turns &&
+            prev.last_turn &&
+            (!snap.last_turn || prev.last_turn.updated_at_ms > snap.last_turn.updated_at_ms)
+          ) {
+            return s;
+          }
+          return telemetrySnapshotEqual(prev, snap)
+            ? s
+            : { ...s, sessionTelemetryByScope: { ...s.sessionTelemetryByScope, [key]: snap } };
+        });
+        return snap;
+      } catch {
+        return null;
+      }
+    },
+
+    async syncCachedSessionTelemetry(hostId: string, agentId: string): Promise<void> {
+      if (!hostId || !agentId || agentId.startsWith("opt_")) return;
+      try {
+        const snap = await orbitIpc.getCachedSessionTelemetry(hostId, agentId);
+        if (!snap || ctx.isDisposed() || snap.agent_id !== agentId) return;
+        const key = `${hostId}::${agentId}`;
+        setState((s) => {
+          const prev = s.sessionTelemetryByScope[key];
+          if (
+            prev &&
+            prev.session_usage.turns >= snap.session_usage.turns &&
+            prev.last_turn &&
+            (!snap.last_turn || prev.last_turn.updated_at_ms > snap.last_turn.updated_at_ms)
+          ) {
+            return s;
+          }
+          return telemetrySnapshotEqual(prev, snap)
+            ? s
+            : { ...s, sessionTelemetryByScope: { ...s.sessionTelemetryByScope, [key]: snap } };
+        });
+      } catch {
+        // Ignore legacy daemons
+      }
+    },
 
     // Lifecycle Hooks & Event Triggers
     loadLifecycleHooks(hostId: string, cwd: string | null): Promise<T.LifecycleHooksSnapshotView | null> {

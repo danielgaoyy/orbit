@@ -671,6 +671,7 @@ pub(super) struct HostMemoryState {
     pub(super) cancelled_optimistic_req_ids: HashSet<Uuid>,
     pub(super) cancelled_optimistic_agents: HashSet<String>,
     pub(super) agent_req_by_req_id: HashMap<Uuid, String>,
+    pub(super) pending_optimistic_prompt_by_req_id: HashMap<Uuid, (String, String)>,
     pub(super) replaced_optimistic_agents: HashMap<String, String>,
     pub(super) last_created_agent_id: Option<String>,
     pub(super) initial_agents_hydrated: bool,
@@ -783,6 +784,7 @@ pub(super) struct HostMemoryState {
     pub(super) account_failover_policy: AccountFailoverPolicy,
     pub(super) active_failovers: Vec<ConversationFailoverState>,
     pub(super) active_account_logins: Vec<AccountLoginSession>,
+    pub(super) session_telemetry: HashMap<String, SessionTelemetrySnapshot>,
 }
 
 /// Recompute transient `mesh_label` fallbacks across all paired hosts using only `connected_hosts`
@@ -1022,6 +1024,7 @@ impl HostMemoryState {
             cancelled_optimistic_req_ids: HashSet::new(),
             cancelled_optimistic_agents: HashSet::new(),
             agent_req_by_req_id: HashMap::new(),
+            pending_optimistic_prompt_by_req_id: HashMap::new(),
             replaced_optimistic_agents: HashMap::new(),
             last_created_agent_id: None,
             initial_agents_hydrated: false,
@@ -1129,6 +1132,7 @@ impl HostMemoryState {
             account_failover_policy: AccountFailoverPolicy::default(),
             active_failovers: Vec::new(),
             active_account_logins: Vec::new(),
+            session_telemetry: HashMap::new(),
         }
     }
 

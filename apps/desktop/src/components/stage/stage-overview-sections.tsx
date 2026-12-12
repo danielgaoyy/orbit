@@ -546,9 +546,11 @@ export const OverviewPullRequestRow = memo(function OverviewPullRequestRow({
 
 export const OverviewSideQuestionRow = memo(function OverviewSideQuestionRow({
   entry,
+  threadKey = null,
   selected,
 }: {
   entry: SideQuestionEntry;
+  threadKey?: string | null;
   selected: boolean;
 }) {
   return (
@@ -556,7 +558,13 @@ export const OverviewSideQuestionRow = memo(function OverviewSideQuestionRow({
       density="compact"
       selected={selected}
       title={entry.question}
-      onClick={() => orbitActions.openSideQuestionTab({ entryId: entry.id })}
+      onClick={() =>
+        orbitActions.openSideQuestionTab({
+          entryId: entry.id,
+          threadKey,
+          source: "user",
+        })
+      }
       leading={
         entry.status === "streaming" ? (
           <OrbitSpinner size={12} className="text-ink-secondary" />

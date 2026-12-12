@@ -115,7 +115,7 @@ interface UsageForecastRowVm {
   key: string;
   title: string;
   burnRateText: string;
-  remainingText: string;
+  remainingPercentRounded: number;
   likelyExhaust: boolean;
 }
 
@@ -140,9 +140,9 @@ interface QuotaWindowVm {
   key: string;
   label: string;
   countdownText: string;
-  usedPercent: number;
-  usedPercentClamped: number;
-  usedPercentText: string;
+  remainingPercent: number;
+  remainingPercentClamped: number;
+  remainingPercentRounded: number;
 }
 
 interface ProviderQuotaVm {
@@ -3159,11 +3159,11 @@ export struct OrbitSettingsUsageQuotasPage {
     );
   }
 
-  private quotaSemanticColor(usedPercent: number): ResourceColor {
-    if (usedPercent > 90) {
+  private quotaSemanticColor(remainingPercent: number): ResourceColor {
+    if (remainingPercent < 10) {
       return ORBIT_COLOR.statusDanger;
     }
-    if (usedPercent >= 70) {
+    if (remainingPercent <= 30) {
       return ORBIT_COLOR.statusWarning;
     }
     return ORBIT_COLOR.statusDirect;
@@ -3232,7 +3232,7 @@ export struct OrbitSettingsUsageQuotasPage {
         key: `fc_${fc.provider}_${fc.window_label}`,
         title: `${formatProviderLabel(fc.provider)} · ${fc.window_label}`,
         burnRateText: `${fc.burn_rate_pct_per_hour.toFixed(1)}%/h`,
-        remainingText: `${Math.round(fc.remaining_percent)}%`,
+        remainingPercentRounded: Math.round(Math.min(100, Math.max(0, fc.remaining_percent))),
         likelyExhaust: fc.likely_to_exhaust_before_reset
       });
     }
@@ -3274,14 +3274,18 @@ export struct OrbitSettingsUsageQuotasPage {
       const wins: QuotaWindowVm[] = [];
       for (let j = 0; j < q.windows.length; j++) {
         const win: QuotaWindowDto = q.windows[j];
-        const rounded = Math.round(win.used_percent);
+        const remaining = Math.min(100, Math.max(0, 100 - win.used_percent));
+        const clamped = Math.round(remaining);
+        const displayLabel = win.label
+          .replace(' Limit Remaining', '')
+          .replace(' Remaining', '');
         wins.push({
           key: `qw_${q.provider}_${win.label}`,
-          label: win.label,
+          label: displayLabel,
           countdownText: formatQuotaResetCountdown(win.resets_at),
-          usedPercent: win.used_percent,
-          usedPercentClamped: Math.min(100, Math.max(0, rounded)),
-          usedPercentText: `${rounded}%`
+          remainingPercent: remaining,
+          remainingPercentClamped: clamped,
+          remainingPercentRounded: clamped
         });
       }
       out.push({
@@ -3641,7 +3645,7 @@ export struct OrbitSettingsUsageQuotasPage {
                             .alignItems(HorizontalAlign.Start)
                             .layoutWeight(1)
 
-                            Text(ri.item.remainingText)
+                            Text($r('app.string.settings_usage_left_pct', ri.item.remainingPercentRounded))
                               .attributeModifier(
                                 orbitTextMono(
                                   ri.item.likelyExhaust
@@ -3811,9 +3815,9 @@ export struct OrbitSettingsUsageQuotasPage {
                                         .maxLines(1)
                                         .flexShrink(0)
                                     }
-                                    Text(wRi.item.usedPercentText)
+                                    Text($r('app.string.settings_usage_left_pct', wRi.item.remainingPercentRounded))
                                       .attributeModifier(
-                                        orbitTextMono(this.quotaSemanticColor(wRi.item.usedPercent), FontWeight.Medium)
+                                        orbitTextMono(this.quotaSemanticColor(wRi.item.remainingPercent), FontWeight.Medium)
                                       )
                                       .fontFeature('"tnum" 1')
                                       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -3824,12 +3828,12 @@ export struct OrbitSettingsUsageQuotasPage {
                                   .alignItems(VerticalAlign.Center)
 
                                   Progress({
-                                    value: wRi.item.usedPercentClamped,
+                                    value: wRi.item.remainingPercentClamped,
                                     total: 100,
                                     type: ProgressType.Linear
                                   })
                                     .width('100%')
-                                    .color(this.quotaSemanticColor(wRi.item.usedPercent))
+                                    .color(this.quotaSemanticColor(wRi.item.remainingPercent))
                                     .backgroundColor(ORBIT_COLOR.subtleSurface)
                                     .style({ strokeWidth: 4, enableSmoothEffect: !this.store.shellStore.reducedMotion })
                                 }

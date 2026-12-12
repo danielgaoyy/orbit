@@ -21,7 +21,13 @@ import { DiffStat } from "@/components/ui/diff-stat";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { orbitActions, sideQuestionScopeKey, useOrbitSelector } from "@/state/orbit-store";
+import {
+  doesSideQuestionScopeBelongToBase,
+  formatSideQuestionTabTitle,
+  orbitActions,
+  sideQuestionScopeKey,
+  useOrbitSelector,
+} from "@/state/orbit-store";
 import type { DiffFileView, SessionInsightsView } from "@/lib/orbit-ipc";
 import { cn, splitDisplayPath } from "@/lib/utils";
 
@@ -232,8 +238,14 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
     return count;
   });
   const sideQuestionCount = useOrbitSelector((s) => {
-    const scope = sideQuestionScopeKey({ selectedHostId, selectedAgentId, isDraftNewSession });
-    return (s.sideQuestionsByScope[scope] ?? EMPTY_FILES).length;
+    const baseScope = sideQuestionScopeKey({ selectedHostId, selectedAgentId, isDraftNewSession });
+    let total = 0;
+    for (const [k, list] of Object.entries(s.sideQuestionsByScope)) {
+      if (list && doesSideQuestionScopeBelongToBase(k, baseScope)) {
+        total += list.length;
+      }
+    }
+    return total;
   });
   const artifactCount = useOrbitSelector((s) => {
     if (!selectedHostId) return 0;
@@ -411,8 +423,25 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
         kind: "side_question_ask",
         question: sideQuestionText,
         onSelect: () => {
-          orbitActions.openSideQuestionTab();
-          void orbitActions.submitSideQuestion(sideQuestionText);
+          const opened = orbitActions.openSideQuestionTab({
+            newThread: true,
+            title: formatSideQuestionTabTitle(sideQuestionText),
+            skipWarm: true,
+            source: "user",
+          });
+          if (selectedHostId) {
+            void orbitActions.submitSideQuestion(sideQuestionText, {
+              hostId: selectedHostId,
+              scopeKey: opened.scopeKey,
+              threadKey: opened.threadKey,
+              isDraftNewSession: isDraftNewSession || !selectedAgentId,
+              agentId: isDraftNewSession ? null : selectedAgentId,
+              workspaceCwd: cwd,
+              forceFreshFork: true,
+            });
+          } else {
+            void orbitActions.submitSideQuestion(sideQuestionText);
+          }
         },
       });
     }
@@ -454,7 +483,18 @@ export const SidePanelLaunchpad = memo(function SidePanelLaunchpad({
     }
 
     return entries;
-  }, [detectedUrl, isSearching, matchedFiles, primaryActions, sideQuestionText, trimmedQuery]);
+  }, [
+    cwd,
+    detectedUrl,
+    isDraftNewSession,
+    isSearching,
+    matchedFiles,
+    primaryActions,
+    selectedAgentId,
+    selectedHostId,
+    sideQuestionText,
+    trimmedQuery,
+  ]);
 
   // Reset keyboard selection cleanly when switching between empty and query modes
   useEffect(() => {

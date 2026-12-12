@@ -74,7 +74,9 @@ import {
 } from "@/state/selectors/session-selectors";
 import {
   type SideQuestionEntry,
+  collectSideQuestionsForBaseScope,
   orbitActions,
+  sideQuestionTabId,
   useOrbitSelector,
 } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
@@ -83,7 +85,12 @@ const EMPTY_HOST_DETAILS: Record<string, HostDetailView> = Object.freeze({});
 const EMPTY_FLEET_HOSTS: readonly HostCardView[] = Object.freeze([]);
 const EMPTY_TIMERS: readonly ConditionalTimerRecord[] = Object.freeze([]);
 const EMPTY_ARTIFACTS: readonly ArtifactSummary[] = Object.freeze([]);
-const EMPTY_SIDE_QUESTIONS: readonly SideQuestionEntry[] = Object.freeze([]);
+interface StageOverviewSideQuestionItem {
+  entry: SideQuestionEntry;
+  threadKey: string | null;
+  stateScope: string;
+}
+const EMPTY_SIDE_QUESTIONS: readonly StageOverviewSideQuestionItem[] = Object.freeze([]);
 const EMPTY_PRS: readonly SessionPullRequestView[] = Object.freeze([]);
 
 const DEFAULT_VISIBLE_TOUCHED_FILES = 8;
@@ -135,9 +142,32 @@ const StageOverviewBody = memo(function StageOverviewBody({
     const list = s.hostDetails[hostId]?.artifacts;
     return list && list.length > 0 ? list : EMPTY_ARTIFACTS;
   });
-  const sideQuestions = useOrbitSelector(
-    (s) => s.sideQuestionsByScope[sessionScopeKey] ?? EMPTY_SIDE_QUESTIONS,
-  );
+  const sideQuestionsRef = useRef<readonly StageOverviewSideQuestionItem[]>(EMPTY_SIDE_QUESTIONS);
+  const orderedSideQuestions = useOrbitSelector((s) => {
+    const next = collectSideQuestionsForBaseScope(s.sideQuestionsByScope, sessionScopeKey);
+    if (next.length === 0) {
+      sideQuestionsRef.current = EMPTY_SIDE_QUESTIONS;
+      return EMPTY_SIDE_QUESTIONS;
+    }
+    const prev = sideQuestionsRef.current;
+    if (
+      prev.length === next.length &&
+      prev.every((p, i) => {
+        const n = next[i];
+        return (
+          p.threadKey === n.threadKey &&
+          p.entry.id === n.entry.id &&
+          p.entry.status === n.entry.status &&
+          p.entry.question === n.entry.question &&
+          p.entry.createdAtMs === n.entry.createdAtMs
+        );
+      })
+    ) {
+      return prev;
+    }
+    sideQuestionsRef.current = next;
+    return next;
+  });
   const createdPrs = useOrbitSelector(
     (s) => s.sessionCreatedPrs[sessionScopeKey] ?? EMPTY_PRS,
   );
@@ -316,15 +346,8 @@ const StageOverviewBody = memo(function StageOverviewBody({
   );
   const prsPage = paginate("prs", pullRequests, DEFAULT_VISIBLE_LIST_ITEMS);
 
-  const orderedSideQuestions = useMemo(
-    () =>
-      sideQuestions.length <= 1
-        ? sideQuestions
-        : [...sideQuestions].sort((a, b) => b.createdAtMs - a.createdAtMs),
-    [sideQuestions],
-  );
   const hasStreamingSideQuestion = useMemo(
-    () => orderedSideQuestions.some((q) => q.status === "streaming"),
+    () => orderedSideQuestions.some((item) => item.entry.status === "streaming"),
     [orderedSideQuestions],
   );
   const sideQuestionsPage = paginate("sideQuestions", orderedSideQuestions, DEFAULT_VISIBLE_LIST_ITEMS);
@@ -746,12 +769,15 @@ const StageOverviewBody = memo(function StageOverviewBody({
               footer={sideQuestionsPage.footer}
             >
               <div className="flex flex-col gap-0.5 pb-1">
-                {sideQuestionsPage.visible.map((entry) => (
+                {sideQuestionsPage.visible.map((item) => (
                   <OverviewSideQuestionRow
-                    key={entry.id}
-                    entry={entry}
+                    key={item.entry.id}
+                    entry={item.entry}
+                    threadKey={item.threadKey}
                     selected={
-                      isSideQuestionActive && activeSideTab?.sideQuestionEntryId === entry.id
+                      isSideQuestionActive &&
+                      activeSideTab?.id === sideQuestionTabId(item.threadKey) &&
+                      activeSideTab?.sideQuestionEntryId === item.entry.id
                     }
                   />
                 ))}

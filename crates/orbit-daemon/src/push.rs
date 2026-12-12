@@ -1759,6 +1759,13 @@ pub fn build_gateway_request_body(
         && host == "fcm.googleapis.com"
         && path.ends_with("/messages:send")
     {
+        let channel_id = match payload.event_kind {
+            PushEventKind::PermissionRequired => "orbit_approvals",
+            PushEventKind::AgentError => "orbit_errors",
+            PushEventKind::TurnCompleted
+            | PushEventKind::GoalFinished
+            | PushEventKind::TimerFired => "orbit_completions",
+        };
         return json!({
             "message": {
                 "token": device.device_token,
@@ -1774,6 +1781,10 @@ pub fn build_gateway_request_body(
                 },
                 "android": {
                     "priority": "HIGH",
+                    "notification": {
+                        "icon": "ic_orbit_notification",
+                        "channel_id": channel_id,
+                    }
                 }
             }
         });
@@ -2194,6 +2205,14 @@ mod tests {
         let fcm_body = build_gateway_request_body(&fcm_url, &fcm_dev, &payload);
         assert_eq!(fcm_body["message"]["token"], "fcm_tok_abcdef123456");
         assert_eq!(fcm_body["message"]["data"]["host_id"], "host_1");
+        assert_eq!(
+            fcm_body["message"]["android"]["notification"]["icon"],
+            "ic_orbit_notification"
+        );
+        assert_eq!(
+            fcm_body["message"]["android"]["notification"]["channel_id"],
+            "orbit_completions"
+        );
         assert_eq!(
             fcm_body["message"]["data"]["deep_link"],
             "orbit://open?host=host_1&agent=ag_99"

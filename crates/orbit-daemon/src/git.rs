@@ -1131,16 +1131,69 @@ async fn resolve_registered_root_file_if_allowed(
     None
 }
 
+/// Additional read-only authorization scopes permitted when resolving workspace file reads.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkspaceFileReadScope<'a> {
+    pub extra_attachments_dir: Option<&'a Path>,
+    pub extra_allowed_roots: &'a [PathBuf],
+    /// Exact canonicalized system-temp regular files authorized read-only because an agent
+    /// session on this host explicitly referenced them in structured timeline metadata.
+    pub extra_allowed_temp_files: &'a [PathBuf],
+}
+
+async fn resolve_allowed_temp_file_if_authorized(
+    trimmed: &str,
+    allow_managed_artifacts: bool,
+    extra_allowed_temp_files: &[PathBuf],
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if !allow_managed_artifacts || extra_allowed_temp_files.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let lmeta_cand = tokio::fs::symlink_metadata(candidate).await.ok()?;
+    if lmeta_cand.file_type().is_symlink() || !lmeta_cand.is_file() {
+        return None;
+    }
+    let canonical = crate::platform::canonicalize_clean_async(candidate)
+        .await
+        .ok()?;
+    if !orbit_store::temp_refs::is_path_strictly_inside_system_temp(&canonical) {
+        return None;
+    }
+    if is_sensitive_read_only_path(&canonical, home) {
+        return None;
+    }
+    let lmeta_canon = tokio::fs::symlink_metadata(&canonical).await.ok()?;
+    if lmeta_canon.file_type().is_symlink() || !lmeta_canon.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    if !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&lmeta_canon) {
+        return None;
+    }
+    extra_allowed_temp_files
+        .iter()
+        .any(|allowed| allowed == &canonical)
+        .then_some(canonical)
+}
+
 /// Resolve a canonical file path strictly contained inside `cwd` (or an explicitly allowed
-/// read-only agent artifact/log root, same-repository managed worktree/primary checkout, or
-/// registered project root on this host when `allow_managed_artifacts` is true), blocking
-/// path-traversal, credential stores, and symlink escapes.
+/// read-only agent artifact/log root, same-repository managed worktree/primary checkout,
+/// registered project root, or agent-referenced temp file when `allow_managed_artifacts` is
+/// true), blocking path-traversal, credential stores, and symlink escapes.
 async fn resolve_contained_file_path(
     cwd: &Path,
     raw_path: &str,
     allow_managed_artifacts: bool,
-    extra_attachments_dir: Option<&Path>,
-    extra_allowed_roots: &[PathBuf],
+    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
     let home = crate::platform::resolve_user_home_dir();
     let worktree_roots = ManagedWorktreeRoots::from_env(home.as_deref());
@@ -1148,9 +1201,8 @@ async fn resolve_contained_file_path(
         cwd,
         raw_path,
         allow_managed_artifacts,
-        extra_attachments_dir,
         &worktree_roots,
-        extra_allowed_roots,
+        scope,
     )
     .await
 }
@@ -1159,9 +1211,8 @@ async fn resolve_contained_file_path_with_roots(
     cwd: &Path,
     raw_path: &str,
     allow_managed_artifacts: bool,
-    extra_attachments_dir: Option<&Path>,
     worktree_roots: &ManagedWorktreeRoots,
-    extra_allowed_roots: &[PathBuf],
+    scope: WorkspaceFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -1171,7 +1222,7 @@ async fn resolve_contained_file_path_with_roots(
     if let Some(artifact_path) = resolve_managed_artifact_file_if_allowed(
         trimmed,
         allow_managed_artifacts,
-        extra_attachments_dir,
+        scope.extra_attachments_dir,
     )
     .await
     {
@@ -1185,12 +1236,22 @@ async fn resolve_contained_file_path_with_roots(
             if let Some(reg_path) = resolve_registered_root_file_if_allowed(
                 trimmed,
                 allow_managed_artifacts,
-                extra_allowed_roots,
+                scope.extra_allowed_roots,
                 home.as_deref(),
             )
             .await
             {
                 return Ok(reg_path);
+            }
+            if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
+                trimmed,
+                allow_managed_artifacts,
+                scope.extra_allowed_temp_files,
+                home.as_deref(),
+            )
+            .await
+            {
+                return Ok(temp_path);
             }
             return Err(format!("Workspace directory unavailable: {e}"));
         }
@@ -1238,7 +1299,7 @@ async fn resolve_contained_file_path_with_roots(
     }
 
     if allow_managed_artifacts {
-        for root in managed_artifact_roots(extra_attachments_dir) {
+        for root in managed_artifact_roots(scope.extra_attachments_dir) {
             if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
                 && canonical.starts_with(&canon_root)
             {
@@ -1251,12 +1312,22 @@ async fn resolve_contained_file_path_with_roots(
         if let Some(reg_path) = resolve_registered_root_file_if_allowed(
             trimmed,
             allow_managed_artifacts,
-            extra_allowed_roots,
+            scope.extra_allowed_roots,
             home.as_deref(),
         )
         .await
         {
             return Ok(reg_path);
+        }
+        if let Some(temp_path) = resolve_allowed_temp_file_if_authorized(
+            trimmed,
+            allow_managed_artifacts,
+            scope.extra_allowed_temp_files,
+            home.as_deref(),
+        )
+        .await
+        {
+            return Ok(temp_path);
         }
     }
 
@@ -1395,16 +1466,46 @@ pub async fn read_workspace_file_chunk_with_roots(
     extra_attachments_dir: Option<&Path>,
     extra_allowed_roots: &[PathBuf],
 ) -> Result<WorkspaceFilePayload, String> {
-    let trimmed = raw_path.trim();
-    let canonical = resolve_contained_file_path(
+    read_workspace_file_chunk_with_scope(
         cwd,
-        trimmed,
-        true,
-        extra_attachments_dir,
-        extra_allowed_roots,
+        raw_path,
+        offset_bytes,
+        max_bytes,
+        expected_etag,
+        WorkspaceFileReadScope {
+            extra_attachments_dir,
+            extra_allowed_roots,
+            extra_allowed_temp_files: &[],
+        },
     )
-    .await?;
+    .await
+}
+
+/// Read a single workspace file or bounded UTF-8 text chunk safely on the host using an explicit
+/// [`WorkspaceFileReadScope`], permitting read-only access into agent-referenced temporary files
+/// alongside workspace, attachment, worktree, and registered host roots.
+pub async fn read_workspace_file_chunk_with_scope(
+    cwd: &Path,
+    raw_path: &str,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    expected_etag: Option<&str>,
+    scope: WorkspaceFileReadScope<'_>,
+) -> Result<WorkspaceFilePayload, String> {
+    let trimmed = raw_path.trim();
+    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
     let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
+    #[cfg(unix)]
+    if scope
+        .extra_allowed_temp_files
+        .iter()
+        .any(|p| p == &canonical)
+        && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta)
+    {
+        return Err(format!(
+            "Access denied: `{trimmed}` is not owned by the current user"
+        ));
+    }
 
     let size_bytes = meta.len();
     let mtime_unix_ms = metadata_mtime_unix_ms(&meta);
@@ -3180,10 +3281,15 @@ mod tests {
 
         // (a) Same-repo live Antigravity and Orbit worktree files are allowed and strictly read-only
         let agy_raw = agy_live_file.to_string_lossy().to_string();
-        let resolved_agy =
-            resolve_contained_file_path_with_roots(&ws, &agy_raw, true, None, &roots, &[])
-                .await
-                .expect("same-repo live agy worktree file must resolve");
+        let resolved_agy = resolve_contained_file_path_with_roots(
+            &ws,
+            &agy_raw,
+            true,
+            &roots,
+            WorkspaceFileReadScope::default(),
+        )
+        .await
+        .expect("same-repo live agy worktree file must resolve");
         assert_eq!(resolved_agy, canon_agy_live);
         let agy_meta = tokio::fs::metadata(&resolved_agy).await.expect("meta");
         assert!(
@@ -3192,10 +3298,15 @@ mod tests {
         );
 
         let orbit_raw = orbit_live_file.to_string_lossy().to_string();
-        let resolved_orbit =
-            resolve_contained_file_path_with_roots(&ws, &orbit_raw, true, None, &roots, &[])
-                .await
-                .expect("same-repo live orbit worktree file must resolve");
+        let resolved_orbit = resolve_contained_file_path_with_roots(
+            &ws,
+            &orbit_raw,
+            true,
+            &roots,
+            WorkspaceFileReadScope::default(),
+        )
+        .await
+        .expect("same-repo live orbit worktree file must resolve");
         assert_eq!(resolved_orbit, canon_orbit_live);
         let orbit_meta = tokio::fs::metadata(&resolved_orbit).await.expect("meta");
         assert!(
@@ -3209,9 +3320,8 @@ mod tests {
                 &ws,
                 &agy_other_repo_file.to_string_lossy(),
                 true,
-                None,
                 &roots,
-                &[],
+                WorkspaceFileReadScope::default(),
             )
             .await
             .is_err(),
@@ -3222,9 +3332,8 @@ mod tests {
                 &ws,
                 &orbit_other_repo_file.to_string_lossy(),
                 true,
-                None,
                 &roots,
-                &[],
+                WorkspaceFileReadScope::default(),
             )
             .await
             .is_err(),
@@ -3238,10 +3347,15 @@ mod tests {
             .join("src")
             .join("lib.rs");
         let deleted_agy_raw = deleted_agy_path.to_string_lossy().to_string();
-        let fallback_agy =
-            resolve_contained_file_path_with_roots(&ws, &deleted_agy_raw, true, None, &roots, &[])
-                .await
-                .expect("deleted agy worktree must fall back to primary cwd");
+        let fallback_agy = resolve_contained_file_path_with_roots(
+            &ws,
+            &deleted_agy_raw,
+            true,
+            &roots,
+            WorkspaceFileReadScope::default(),
+        )
+        .await
+        .expect("deleted agy worktree must fall back to primary cwd");
         assert_eq!(fallback_agy, canon_primary);
         let fb_meta = tokio::fs::metadata(&fallback_agy).await.expect("meta");
         assert!(
@@ -3258,9 +3372,8 @@ mod tests {
             &ws,
             &deleted_orbit_raw,
             true,
-            None,
             &roots,
-            &[],
+            WorkspaceFileReadScope::default(),
         )
         .await
         .expect("deleted orbit worktree must fall back to primary cwd");
@@ -3272,9 +3385,15 @@ mod tests {
             agy_wt_root.display()
         );
         assert!(
-            resolve_contained_file_path_with_roots(&ws, &traversal_agy, true, None, &roots, &[])
-                .await
-                .is_err(),
+            resolve_contained_file_path_with_roots(
+                &ws,
+                &traversal_agy,
+                true,
+                &roots,
+                WorkspaceFileReadScope::default(),
+            )
+            .await
+            .is_err(),
             "parent-dir traversal inside worktree path must be denied"
         );
         assert!(
@@ -3282,18 +3401,23 @@ mod tests {
                 &ws,
                 outside_file.to_str().unwrap_or(""),
                 true,
-                None,
                 &roots,
-                &[],
+                WorkspaceFileReadScope::default(),
             )
             .await
             .is_err(),
             "outside secret file must remain denied"
         );
         assert!(
-            resolve_contained_file_path_with_roots(&ws, &agy_raw, false, None, &roots, &[])
-                .await
-                .is_err(),
+            resolve_contained_file_path_with_roots(
+                &ws,
+                &agy_raw,
+                false,
+                &roots,
+                WorkspaceFileReadScope::default(),
+            )
+            .await
+            .is_err(),
             "worktree read must be denied when allow_managed_artifacts is false"
         );
 
@@ -4484,6 +4608,145 @@ mod tests {
                 .is_err(),
                 "sensitive or unregistered path {} must be denied",
                 denied_path.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_workspace_file_chunk_with_scope_authorizes_temp_files_readonly_and_blocks_escapes()
+     {
+        let root = std::env::temp_dir().join(format!("orbit_tmp_scope_{}", uuid::Uuid::new_v4()));
+        let ws = root.join("workspace");
+        let tmp_sub = root.join("logs");
+        tokio::fs::create_dir_all(&ws).await.expect("mkdir ws");
+        tokio::fs::create_dir_all(&tmp_sub)
+            .await
+            .expect("mkdir logs");
+
+        let allowed_log = tmp_sub.join("final_make_check.log");
+        let sibling_log = tmp_sub.join("unreferenced.log");
+        let sensitive_env = tmp_sub.join(".env");
+        let sensitive_key = tmp_sub.join("server.key");
+        let sensitive_creds = tmp_sub.join("credentials.json");
+
+        tokio::fs::write(&allowed_log, "make: ok\n")
+            .await
+            .expect("write allowed");
+        tokio::fs::write(&sibling_log, "secret temp\n")
+            .await
+            .expect("write sibling");
+        tokio::fs::write(&sensitive_env, "API_KEY=bad\n")
+            .await
+            .expect("write env");
+        tokio::fs::write(&sensitive_key, "PRIVATE KEY\n")
+            .await
+            .expect("write key");
+        tokio::fs::write(&sensitive_creds, "{}\n")
+            .await
+            .expect("write creds");
+
+        let canon_allowed = crate::platform::canonicalize_clean_async(&allowed_log)
+            .await
+            .expect("canon allowed");
+        let canon_env = crate::platform::canonicalize_clean_async(&sensitive_env)
+            .await
+            .expect("canon env");
+        let canon_key = crate::platform::canonicalize_clean_async(&sensitive_key)
+            .await
+            .expect("canon key");
+        let canon_creds = crate::platform::canonicalize_clean_async(&sensitive_creds)
+            .await
+            .expect("canon creds");
+
+        let allow_list = vec![canon_allowed.clone(), canon_env, canon_key, canon_creds];
+        let scope = WorkspaceFileReadScope {
+            extra_attachments_dir: None,
+            extra_allowed_roots: &[],
+            extra_allowed_temp_files: &allow_list,
+        };
+
+        // 1. Authorized temp file reads succeed read-only for normal workspace cwd
+        let payload = read_workspace_file_chunk_with_scope(
+            &ws,
+            &allowed_log.to_string_lossy(),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("authorized temp file read must succeed");
+        assert_eq!(payload.content, "make: ok\n");
+        assert!(
+            !payload.writable,
+            "temp file read must be strictly read-only"
+        );
+
+        // 2. Authorized temp file also works when cwd is missing / unavailable
+        let missing_cwd = root.join("deleted_workspace");
+        let missing_payload = read_workspace_file_chunk_with_scope(
+            &missing_cwd,
+            &allowed_log.to_string_lossy(),
+            None,
+            None,
+            None,
+            scope,
+        )
+        .await
+        .expect("authorized temp file read must succeed when cwd is unavailable");
+        assert_eq!(missing_payload.content, "make: ok\n");
+        assert!(!missing_payload.writable);
+
+        // 3. Unreferenced sibling and sensitive temp filenames must remain denied
+        for denied in [
+            &sibling_log,
+            &sensitive_env,
+            &sensitive_key,
+            &sensitive_creds,
+        ] {
+            assert!(
+                read_workspace_file_chunk_with_scope(
+                    &ws,
+                    &denied.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    scope,
+                )
+                .await
+                .is_err(),
+                "path {} must be denied",
+                denied.display()
+            );
+        }
+
+        // 4. allow_managed_artifacts = false must deny even authorized temp files
+        assert!(
+            resolve_contained_file_path(&ws, &allowed_log.to_string_lossy(), false, scope)
+                .await
+                .is_err(),
+            "allow_managed_artifacts=false must deny temp file reads"
+        );
+
+        // 5. Symlink pointing to an authorized temp file must be rejected
+        #[cfg(unix)]
+        {
+            let link_log = tmp_sub.join("link_make.log");
+            std::os::unix::fs::symlink(&allowed_log, &link_log).expect("create symlink");
+            assert!(
+                read_workspace_file_chunk_with_scope(
+                    &ws,
+                    &link_log.to_string_lossy(),
+                    None,
+                    None,
+                    None,
+                    scope,
+                )
+                .await
+                .is_err(),
+                "symlink to authorized temp file must be rejected"
             );
         }
 

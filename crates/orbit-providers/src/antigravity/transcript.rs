@@ -3325,6 +3325,7 @@ pub(super) struct AgyTranscriptMonitor {
     pub(super) observed_model: Option<String>,
     pub(super) pending_usage: AgyTurnUsageAccumulator,
     pub(super) pending_live_context_update: Option<Option<u64>>,
+    pub(super) pending_live_usage_dirty: bool,
     pub(super) notified_live_checkpoint_steps: HashSet<u64>,
     #[cfg(test)]
     pub(super) json_parse_count: u64,
@@ -3377,6 +3378,7 @@ impl AgyTranscriptMonitor {
             observed_model: None,
             pending_usage: AgyTurnUsageAccumulator::default(),
             pending_live_context_update: None,
+            pending_live_usage_dirty: false,
             notified_live_checkpoint_steps: HashSet::new(),
             #[cfg(test)]
             json_parse_count: 0,
@@ -3501,6 +3503,7 @@ impl AgyTranscriptMonitor {
 
     pub(super) fn discard_historical_usage(&mut self) {
         self.pending_usage = AgyTurnUsageAccumulator::default();
+        self.pending_live_usage_dirty = false;
     }
 
     pub(super) fn take_live_context_update(&mut self) -> Option<Option<u64>> {
@@ -3512,19 +3515,43 @@ impl AgyTranscriptMonitor {
         fallback_model: Option<&str>,
         evt_tx: &mpsc::Sender<DriverEvent>,
     ) {
-        let Some(update) = self.take_live_context_update() else {
-            return;
-        };
+        let live_ctx = self.take_live_context_update();
+        let usage_dirty = std::mem::take(&mut self.pending_live_usage_dirty);
         let eff_model = self.observed_model.as_deref().or(fallback_model);
-        let _ = evt_tx
-            .send(DriverEvent::ContextTelemetry {
-                prompt_tokens: update.unwrap_or(0),
-                context_window_tokens: agy_context_window_for_model(eff_model),
-            })
-            .await;
+        if let Some(update) = live_ctx {
+            let _ = evt_tx
+                .send(DriverEvent::ContextTelemetry {
+                    prompt_tokens: update.unwrap_or(0),
+                    context_window_tokens: agy_context_window_for_model(eff_model),
+                })
+                .await;
+        }
+        if usage_dirty
+            && (self.pending_usage.input_tokens > 0
+                || self.pending_usage.output_tokens > 0
+                || self.pending_usage.cache_read_tokens > 0
+                || self.pending_usage.cache_write_tokens > 0)
+        {
+            let model = self
+                .pending_usage
+                .model
+                .clone()
+                .or_else(|| eff_model.map(ToOwned::to_owned));
+            let _ = evt_tx
+                .send(DriverEvent::TurnUsageProgress {
+                    input_tokens: self.pending_usage.input_tokens,
+                    output_tokens: self.pending_usage.output_tokens,
+                    cache_read_tokens: self.pending_usage.cache_read_tokens,
+                    cache_write_tokens: self.pending_usage.cache_write_tokens,
+                    reported_cost_usd: None,
+                    model,
+                })
+                .await;
+        }
     }
 
     pub(super) fn take_turn_usage(&mut self) -> Option<DriverEvent> {
+        self.pending_live_usage_dirty = false;
         let usage = std::mem::take(&mut self.pending_usage);
         if usage.input_tokens == 0
             && usage.output_tokens == 0
@@ -3542,6 +3569,7 @@ impl AgyTranscriptMonitor {
             cache_write_tokens: usage.cache_write_tokens,
             last_call_prompt_tokens: usage.last_call_prompt_tokens,
             context_window_tokens,
+            reported_cost_usd: None,
             model,
         })
     }
@@ -3569,6 +3597,7 @@ impl AgyTranscriptMonitor {
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             last_call_prompt_tokens: usage.last_call_prompt_tokens,
+            reported_cost_usd: None,
             model,
         })
     }
@@ -4443,6 +4472,7 @@ impl AgyTranscriptMonitor {
                     if let Some(ref m) = self.observed_model {
                         self.pending_usage.model = Some(m.clone());
                     }
+                    self.pending_live_usage_dirty = true;
                 }
                 if !content.trim().is_empty() && self.committed_planner_texts.len() < 128 {
                     self.committed_planner_texts.push(content.to_string());
@@ -4911,6 +4941,7 @@ impl AgyTranscriptMonitor {
                     if let Some(ref m) = self.observed_model {
                         self.pending_usage.model = Some(m.clone());
                     }
+                    self.pending_live_usage_dirty = true;
                 }
             }
             self.pending_usage.last_call_prompt_tokens = None;

@@ -20,11 +20,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use orbit_protocol::{
-    GitCiCheckState, GitConflictBlock, GitConflictFile, GitConflictListResult,
-    GitConflictResolution, GitGeneratedCommitMessage, GitPrAvailability, GitPrCheckItem,
-    GitPrReviewComment, GitPrStatus, GitRebaseActionResult, GitRebaseKind, GitRebaseStatus,
-    GitResolveConflictResult, GitStashEntry, GitStashListResult, GitStashMutationResult,
-    is_valid_github_repo,
+    GitBranchInfo, GitBranchListResult, GitCheckoutBranchResult, GitCiCheckState, GitConflictBlock,
+    GitConflictFile, GitConflictListResult, GitConflictResolution, GitGeneratedCommitMessage,
+    GitPrAvailability, GitPrCheckItem, GitPrReviewComment, GitPrStatus, GitRebaseActionResult,
+    GitRebaseKind, GitRebaseStatus, GitResolveConflictResult, GitStashEntry, GitStashListResult,
+    GitStashMutationResult, is_valid_github_repo,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,8 +35,8 @@ use uuid::Uuid;
 use crate::git_write::{
     GitRepoContext, GitWriteError, LOCAL_GIT_TIMEOUT, MAX_OUTPUT_BYTES, MAX_REF_NAME_BYTES,
     drive_child_with_stdin_timeout, format_process_failure, parse_nul_delimited_paths,
-    resolve_git_repo_context, run_git_output, truncate_utf8, validate_git_rel_path,
-    verify_no_symlink_escape,
+    resolve_git_repo_context, run_git_output, truncate_utf8, validate_branch_name,
+    validate_git_rel_path, verify_no_symlink_escape,
 };
 use crate::workspace_files::sha256_hex;
 
@@ -378,6 +378,244 @@ pub async fn git_stash_list(cwd: &Path) -> Result<GitStashListResult, GitWriteEr
     }
 
     Ok(GitStashListResult { entries })
+}
+
+const MAX_LISTED_BRANCHES: usize = 200;
+
+async fn read_current_symbolic_branch(repo_root: &Path) -> Result<Option<String>, GitWriteError> {
+    let out = run_git_output(
+        repo_root,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        LOCAL_GIT_TIMEOUT,
+        "symbolic-ref HEAD",
+    )
+    .await?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!trimmed.is_empty()).then_some(trimmed))
+}
+
+async fn resolve_git_dir_is_worktree(repo_root: &Path) -> Result<bool, GitWriteError> {
+    let out = run_git_output(
+        repo_root,
+        &["rev-parse", "--git-dir", "--git-common-dir"],
+        LOCAL_GIT_TIMEOUT,
+        "rev-parse git-dir",
+    )
+    .await?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(raw_git_dir) = lines.next() else {
+        return Ok(false);
+    };
+    let Some(raw_common_dir) = lines.next() else {
+        return Ok(false);
+    };
+    let resolve = |raw: &str| {
+        let p = Path::new(raw);
+        if p.is_relative() {
+            repo_root.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let git_dir_path = resolve(raw_git_dir);
+    let common_dir_path = resolve(raw_common_dir);
+    let canon_git = crate::platform::canonicalize_clean_async(&git_dir_path)
+        .await
+        .unwrap_or(git_dir_path);
+    let canon_common = crate::platform::canonicalize_clean_async(&common_dir_path)
+        .await
+        .unwrap_or(common_dir_path);
+    Ok(canon_git != canon_common)
+}
+
+/// List local branches sorted by recent committer activity (current branch pinned first).
+pub async fn git_list_branches(cwd: &Path) -> Result<GitBranchListResult, GitWriteError> {
+    let ctx = resolve_git_repo_context(cwd).await?;
+    let is_worktree = resolve_git_dir_is_worktree(&ctx.repo_root).await?;
+    let current_branch = read_current_symbolic_branch(&ctx.repo_root).await?;
+    let detached_head = current_branch.is_none();
+
+    let out = run_git_output(
+        &ctx.repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(objectname:short)%00%(committerdate:iso-strict)%00%(worktreepath)",
+            "refs/heads",
+        ],
+        LOCAL_GIT_TIMEOUT,
+        "for-each-ref branches",
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(GitWriteError::GitFailed {
+            command: "for-each-ref".to_string(),
+            stderr: format_process_failure(&out),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut branches = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\0');
+        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let head_marker = parts.next().map(str::trim).unwrap_or("");
+        let upstream = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let commit_sha = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let committer_date = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let wt_raw = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+        let is_current = head_marker == "*" || current_branch.as_deref() == Some(name);
+        let checked_out_worktree_path = if !is_current && let Some(wt) = wt_raw {
+            let wt_canon = crate::platform::canonicalize_clean_async(Path::new(wt))
+                .await
+                .unwrap_or_else(|_| PathBuf::from(wt));
+            if head_marker == "+" || wt_canon != ctx.repo_root {
+                Some(wt.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        branches.push(GitBranchInfo {
+            name: name.to_string(),
+            is_current,
+            is_remote: false,
+            upstream,
+            commit_sha,
+            committer_date,
+            checked_out_worktree_path,
+        });
+    }
+
+    branches.sort_by_key(|b| !b.is_current);
+    branches.truncate(MAX_LISTED_BRANCHES);
+
+    Ok(GitBranchListResult {
+        current_branch,
+        detached_head,
+        is_worktree,
+        branches,
+    })
+}
+
+/// Safely switch to an existing local branch (`create == false`) or create and switch to a new
+/// local branch (`create == true`) without `--force` or `--discard-changes`.
+pub async fn git_checkout_branch(
+    cwd: &Path,
+    branch: &str,
+    create: bool,
+    start_point: Option<&str>,
+) -> Result<GitCheckoutBranchResult, GitWriteError> {
+    let ctx = resolve_git_repo_context(cwd).await?;
+    let lock = worktree_mutation_lock(&ctx.repo_root);
+    let _guard = lock.lock().await;
+
+    let valid_branch = validate_branch_name(&ctx.repo_root, branch, "branch").await?;
+    let previous_branch = read_current_symbolic_branch(&ctx.repo_root).await?;
+    let full_ref = format!("refs/heads/{valid_branch}");
+    let exists_out = run_git_output(
+        &ctx.repo_root,
+        &["show-ref", "--verify", "--quiet", &full_ref],
+        LOCAL_GIT_TIMEOUT,
+        "show-ref branch",
+    )
+    .await?;
+    let exists_locally = exists_out.status.success();
+
+    if !create {
+        if !exists_locally {
+            return Err(GitWriteError::InvalidInput(format!(
+                "local branch `{valid_branch}` does not exist"
+            )));
+        }
+        if previous_branch.as_deref() == Some(valid_branch.as_str()) {
+            return Ok(GitCheckoutBranchResult {
+                branch: valid_branch,
+                created: false,
+                previous_branch,
+            });
+        }
+        let out = run_git_output(
+            &ctx.repo_root,
+            &["switch", &valid_branch],
+            LOCAL_GIT_TIMEOUT,
+            "switch branch",
+        )
+        .await?;
+        if !out.status.success() {
+            return Err(GitWriteError::GitFailed {
+                command: "switch".to_string(),
+                stderr: format_process_failure(&out),
+            });
+        }
+    } else {
+        if exists_locally {
+            return Err(GitWriteError::InvalidInput(format!(
+                "branch `{valid_branch}` already exists"
+            )));
+        }
+        let pinned_start = if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(validate_rebase_onto_ref(&ctx.repo_root, sp).await?)
+        } else {
+            None
+        };
+        let out = if let Some(ref start_oid) = pinned_start {
+            run_git_output(
+                &ctx.repo_root,
+                &["switch", "-c", &valid_branch, start_oid],
+                LOCAL_GIT_TIMEOUT,
+                "switch -c branch",
+            )
+            .await?
+        } else {
+            run_git_output(
+                &ctx.repo_root,
+                &["switch", "-c", &valid_branch],
+                LOCAL_GIT_TIMEOUT,
+                "switch -c branch",
+            )
+            .await?
+        };
+        if !out.status.success() {
+            return Err(GitWriteError::GitFailed {
+                command: "switch".to_string(),
+                stderr: format_process_failure(&out),
+            });
+        }
+    }
+
+    Ok(GitCheckoutBranchResult {
+        branch: valid_branch,
+        created: create,
+        previous_branch,
+    })
 }
 
 /// Push current working-tree changes onto the Git stash stack.
@@ -3533,5 +3771,121 @@ mod tests {
         let on_disk = std::fs::read(tmp.path().join("asset.bin")).expect("read resolved bin");
         assert_eq!(on_disk.len(), feat_blob.len());
         assert_eq!(on_disk[0], 0xAA);
+    }
+
+    #[tokio::test]
+    async fn git_list_and_checkout_branch_enforces_validation_worktree_and_dirty_safety() {
+        let tmp = TempDirGuard::new("git-branch-checkout");
+        init_test_repo(tmp.path()).await;
+
+        std::fs::write(tmp.path().join("README.md"), "base\n").expect("write readme");
+        stage_files(tmp.path(), &["README.md".into()], false)
+            .await
+            .expect("stage");
+        commit_changes(tmp.path(), "chore: init", false)
+            .await
+            .expect("commit");
+
+        // 1. Create and switch to a new branch
+        let created = git_checkout_branch(tmp.path(), "feat/branch-ui", true, None)
+            .await
+            .expect("create branch");
+        assert!(created.created);
+        assert_eq!(created.branch, "feat/branch-ui");
+        assert_eq!(created.previous_branch.as_deref(), Some("main"));
+
+        std::fs::write(tmp.path().join("README.md"), "feat\n").expect("write feat");
+        stage_files(tmp.path(), &["README.md".into()], false)
+            .await
+            .expect("stage feat");
+        commit_changes(tmp.path(), "feat: change readme", false)
+            .await
+            .expect("commit feat");
+
+        // 2. Duplicate create fails cleanly
+        assert!(
+            git_checkout_branch(tmp.path(), "feat/branch-ui", true, None)
+                .await
+                .is_err(),
+            "duplicate branch creation must fail"
+        );
+
+        // 3. Invalid / option-injection branch names rejected
+        for invalid in ["-evil", "--orphan", "+bad", "bad..ref", "with space"] {
+            assert!(
+                git_checkout_branch(tmp.path(), invalid, true, None)
+                    .await
+                    .is_err(),
+                "invalid branch name `{invalid}` must be rejected"
+            );
+        }
+
+        // 4. Nonexistent branch checkout fails
+        assert!(
+            git_checkout_branch(tmp.path(), "does/not-exist", false, None)
+                .await
+                .is_err(),
+            "checkout of nonexistent branch must fail"
+        );
+
+        // 5. Dirty conflicting modification blocks switch without forcing/discarding
+        std::fs::write(tmp.path().join("README.md"), "dirty conflict\n").expect("dirty");
+        assert!(
+            git_checkout_branch(tmp.path(), "main", false, None)
+                .await
+                .is_err(),
+            "conflicting dirty change must refuse checkout"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("README.md")).expect("read dirty"),
+            "dirty conflict\n",
+            "dirty working tree file must remain untouched"
+        );
+
+        // Reset clean, then switch back to main
+        run_git_ok(tmp.path(), &["checkout", "--", "README.md"]).await;
+        let switched = git_checkout_branch(tmp.path(), "main", false, None)
+            .await
+            .expect("switch to main");
+        assert!(!switched.created);
+        assert_eq!(switched.branch, "main");
+        assert_eq!(switched.previous_branch.as_deref(), Some("feat/branch-ui"));
+
+        // 6. Linked worktree branch marks checked_out_worktree_path from primary repo listing
+        let wt_dir = TempDirGuard::new("git-branch-wt");
+        let wt_path = wt_dir.path().join("linked");
+        run_git_ok(
+            tmp.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt-only",
+                wt_path.to_str().unwrap_or(""),
+                "main",
+            ],
+        )
+        .await;
+
+        let listed = git_list_branches(tmp.path()).await.expect("list branches");
+        assert_eq!(listed.current_branch.as_deref(), Some("main"));
+        assert!(!listed.detached_head);
+        assert!(!listed.is_worktree);
+        assert!(listed.branches[0].is_current);
+        assert_eq!(listed.branches[0].name, "main");
+        let wt_entry = listed
+            .branches
+            .iter()
+            .find(|b| b.name == "feat/wt-only")
+            .expect("linked worktree branch present");
+        assert!(wt_entry.checked_out_worktree_path.is_some());
+
+        let listed_inside_wt = git_list_branches(&wt_path).await.expect("list from wt");
+        assert!(listed_inside_wt.is_worktree);
+        assert_eq!(
+            listed_inside_wt.current_branch.as_deref(),
+            Some("feat/wt-only")
+        );
+        assert_eq!(listed_inside_wt.branches[0].name, "feat/wt-only");
     }
 }

@@ -342,6 +342,8 @@ pub struct AskSideQuestionRequest {
     pub force_fresh_fork: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_key: Option<String>,
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub rich_events: bool,
 }
@@ -899,6 +901,26 @@ pub enum WireMessage {
     GitGenerateCommitMessage {
         request_id: Uuid,
         cwd: String,
+    },
+    GitListBranches {
+        request_id: Uuid,
+        cwd: String,
+    },
+    GitCheckoutBranch {
+        request_id: Uuid,
+        cwd: String,
+        branch: String,
+        #[serde(default)]
+        create: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_point: Option<String>,
+    },
+    GitBranchCheckedOut {
+        request_id: Uuid,
+        cwd: String,
+        result: Box<GitCheckoutBranchResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<Box<GitStatusSnapshot>>,
     },
     GitCollabResponse {
         request_id: Uuid,
@@ -1748,6 +1770,8 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_key: Option<String>,
         provider: ProviderKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_agent_id: Option<String>,
@@ -1774,6 +1798,8 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_key: Option<String>,
     },
     SideQuestionThreadLoaded {
         request_id: Uuid,
@@ -1785,6 +1811,8 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_key: Option<String>,
         #[serde(default)]
         clear_history: bool,
     },
@@ -1793,6 +1821,8 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_key: Option<String>,
         #[serde(default)]
         target: Box<ForkTarget>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2575,6 +2605,17 @@ pub enum WireMessage {
         request_id: Uuid,
         breakdown: ContextOccupancyBreakdown,
     },
+    GetSessionTelemetry {
+        request_id: Uuid,
+        agent_id: String,
+    },
+    SessionTelemetryResponse {
+        request_id: Uuid,
+        telemetry: Box<SessionTelemetrySnapshot>,
+    },
+    SessionTelemetryUpdated {
+        telemetry: Box<SessionTelemetrySnapshot>,
+    },
     /// Authenticated read-only reconciliation query for a runtime control operation `op_id`
     /// (`ctrl_...`) returned in control timeout/reconciliation errors (`R38-05`).
     GetControlOperationStatus {
@@ -3327,6 +3368,7 @@ impl WireMessage {
             | Self::GitReposResponse { request_id, .. }
             | Self::GitDiffResponse { request_id, .. }
             | Self::GitMutationResult { request_id, .. }
+            | Self::GitBranchCheckedOut { request_id, .. }
             | Self::GitCollabResponse { request_id, .. }
             | Self::WorkspaceFilesResponse { request_id, .. }
             | Self::WorkspaceSymbolsResponse { request_id, .. }
@@ -3412,6 +3454,7 @@ impl WireMessage {
             | Self::SessionUsageResponse { request_id, .. }
             | Self::UsageInsightsResponse { request_id, .. }
             | Self::ContextOccupancyResponse { request_id, .. }
+            | Self::SessionTelemetryResponse { request_id, .. }
             | Self::ControlOperationStatus { request_id, .. }
             | Self::LifecycleHooksSnapshot { request_id, .. }
             | Self::HookTestResultResponse { request_id, .. }
@@ -3520,6 +3563,8 @@ impl WireMessage {
             | Self::GitResolveConflict { .. }
             | Self::GitPrStatus { .. }
             | Self::GitGenerateCommitMessage { .. }
+            | Self::GitListBranches { .. }
+            | Self::GitCheckoutBranch { .. }
             | Self::ListWorkspaceFiles { .. }
             | Self::SearchWorkspaceSymbols { .. }
             | Self::SearchMessages { .. }
@@ -3706,6 +3751,8 @@ impl WireMessage {
             | Self::GetSessionUsage { .. }
             | Self::GetUsageInsights { .. }
             | Self::GetContextOccupancy { .. }
+            | Self::GetSessionTelemetry { .. }
+            | Self::SessionTelemetryUpdated { .. }
             | Self::GetControlOperationStatus { .. }
             | Self::ListLifecycleHooks { .. }
             | Self::UpsertLifecycleHook { .. }

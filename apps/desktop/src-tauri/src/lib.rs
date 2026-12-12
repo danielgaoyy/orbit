@@ -338,6 +338,8 @@ pub fn run() {
             stage::resolve_permissions_batch,
             stage::answer_question,
             stage::get_context_occupancy,
+            stage::get_cached_session_telemetry,
+            stage::get_session_telemetry,
             stage::ask_side_question,
             stage::warm_side_session,
             stage::cancel_side_question,
@@ -424,6 +426,8 @@ pub fn run() {
             git::git_resolve_conflict,
             git::git_pr_status,
             git::git_generate_commit_message,
+            git::git_list_branches,
+            git::git_checkout_branch,
             git::run_pr_patrol,
             // --- Terminals ---
             terminal::subscribe_terminal_binary,

@@ -2549,6 +2549,29 @@ export interface GitGeneratedCommitMessage {
   generator: string;
 }
 
+export interface GitBranchInfo {
+  name: string;
+  is_current: boolean;
+  is_remote: boolean;
+  upstream?: string | null;
+  commit_sha?: string | null;
+  committer_date?: string | null;
+  checked_out_worktree_path?: string | null;
+}
+
+export interface GitBranchListResult {
+  current_branch?: string | null;
+  detached_head: boolean;
+  is_worktree: boolean;
+  branches: GitBranchInfo[];
+}
+
+export interface GitCheckoutBranchResult {
+  branch: string;
+  created: boolean;
+  previous_branch?: string | null;
+}
+
 export type GitMutationOutcome =
   | { kind: "files_staged"; paths: string[]; all: boolean }
   | { kind: "files_unstaged"; paths: string[]; all: boolean }
@@ -3611,6 +3634,64 @@ export interface ContextOccupancyBreakdown {
   occupancy_percent: number;
   level?: ContextOccupancyLevel;
   segments: ContextSegment[];
+}
+
+export interface SessionUsage {
+  agent_id: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  estimated_cost_usd: number;
+  cache_savings_usd: number;
+}
+
+export interface TurnTelemetry {
+  output_tps?: number | null;
+  ttft_ms?: number | null;
+  active_generation_ms: number;
+  total_duration_ms: number;
+  steps?: number;
+  model_duration_ms?: number;
+  tool_duration_ms?: number;
+  ttft_sum_ms?: number;
+  ttft_samples?: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  estimated_cost_usd: number;
+  cost_is_official?: boolean;
+  is_streaming: boolean;
+  is_estimated: boolean;
+  model?: string | null;
+  updated_at_ms: number;
+}
+
+export interface SessionTelemetryStats {
+  turns: number;
+  steps: number;
+  model_duration_ms: number;
+  tool_duration_ms: number;
+  active_generation_ms: number;
+  ttft_sum_ms: number;
+  ttft_samples: number;
+  output_tps?: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost_usd: number;
+  cache_savings_usd: number;
+  cost_is_official: boolean;
+}
+
+export interface SessionTelemetrySnapshot {
+  agent_id: string;
+  last_turn?: TurnTelemetry | null;
+  session_usage: SessionUsage;
+  session_stats?: SessionTelemetryStats;
 }
 
 export interface UsageInsightsSnapshot {

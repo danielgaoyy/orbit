@@ -3254,6 +3254,11 @@
     "zh-CN": "配额消耗预测",
     "ja": "クォータ消費予測"
   },
+  "settings_usage_left_pct": {
+    "en": "%d%% left",
+    "zh-CN": "剩余 %d%%",
+    "ja": "残り %d%%"
+  },
   "settings_usage_live_quotas": {
     "en": "Live Provider Quotas",
     "zh-CN": "实时提供商配额",

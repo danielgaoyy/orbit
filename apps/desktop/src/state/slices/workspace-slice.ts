@@ -40,11 +40,18 @@ import {
   EMPTY_SIDE_PANEL_UNSEEN_IDS,
   applyOpenSidePanelTab,
   applyReopenClosedSidePanelTab,
+  collectSideQuestionsForBaseScope,
+  createSideQuestionThreadKey,
+  formatSideQuestionTabTitle,
   normalizeSidePanelSplit,
+  parseSideQuestionStateScopeKey,
   pushClosedSidePanelTab,
   resolveActiveFileTargetScope,
   resolveCurrentTabScope,
   resolveSidebarYieldForSidePanel,
+  sideQuestionStateScopeKey,
+  sideQuestionTabId,
+  sideQuestionTabStateKey,
 } from "../side-panel-scope";
 import {
   MAX_FILE_CACHE_BYTES,
@@ -135,6 +142,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       agentId?: string | null;
       cwd?: string;
       isDraftNewSession?: boolean;
+      threadKey?: string | null;
     },
   ) {
     const snap = getState();
@@ -163,17 +171,31 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       targetOverride?.cwd ||
       snap.selectedWorkspaceCwd ||
       "~";
-    const scope =
-      scopeOverride ??
+    const parsedOverride = scopeOverride ? parseSideQuestionStateScopeKey(scopeOverride) : null;
+    const baseScope =
+      parsedOverride?.baseScope ??
       (hostId
         ? isDraft || !agentId
           ? `draft::${hostId}`
           : `${hostId}::${agentId}`
         : sideQuestionScopeKey(snap));
+    const threadKey =
+      targetOverride?.threadKey !== undefined
+        ? (targetOverride.threadKey?.trim() || null)
+        : (parsedOverride?.threadKey ?? null);
+    const scope = sideQuestionStateScopeKey(baseScope, threadKey);
     const hostCard = hostId
       ? snap.fleet.hosts.find((h) => h.host_id === hostId) ?? detail?.host ?? null
       : null;
-    return { snap, hostId, isDraft, agentId, cwd, scope, detail, currentAgent, hostCard };
+    return { snap, hostId, isDraft, agentId, cwd, baseScope, threadKey, scope, detail, currentAgent, hostCard };
+  }
+
+  function resolveDefaultSideQuestionStateScope(snap: OrbitUiState): string {
+    const activeTab = snap.sidePanelTabs.find((t) => t.id === snap.activeSidePanelTabId);
+    if (activeTab?.kind === "side_question") {
+      return sideQuestionTabStateKey(activeTab);
+    }
+    return sideQuestionScopeKey(snap);
   }
 
   function sideEntryViewToEntry(v: SideQuestionEntryView): SideQuestionEntry {
@@ -2051,49 +2073,140 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
     openSideQuestionTab(opts?: {
       entryId?: string;
+      threadKey?: string | null;
+      newThread?: boolean;
+      title?: string;
+      skipWarm?: boolean;
       source?: SidePanelOpenSource;
       activate?: boolean;
-    }): void {
-      const tabId = "tab:side_question";
+    }): { tabId: string; threadKey: string | null; scopeKey: string } {
+      const snap = getState();
+      const resolvedBase = resolveSideTarget();
+      const baseScope = resolvedBase.baseScope;
+      let threadKey: string | null = null;
+      let matchedEntryQuestion: string | null = null;
+
+      if (opts?.newThread) {
+        threadKey = opts.threadKey?.trim() || createSideQuestionThreadKey();
+      } else {
+        if (opts?.threadKey !== undefined) {
+          threadKey = opts.threadKey?.trim() || null;
+        }
+        if (opts?.entryId) {
+          const match = collectSideQuestionsForBaseScope(snap.sideQuestionsByScope, baseScope).find(
+            (item) => item.entry.id === opts.entryId,
+          );
+          if (opts?.threadKey === undefined) {
+            threadKey = match?.threadKey ?? null;
+          }
+          matchedEntryQuestion = match?.entry.question ?? null;
+        } else if (opts?.threadKey === undefined) {
+          const activeTab = snap.sidePanelTabs.find((t) => t.id === snap.activeSidePanelTabId);
+          const existingSqTab =
+            activeTab?.kind === "side_question"
+              ? activeTab
+              : [...snap.sidePanelTabs].reverse().find((t) => t.kind === "side_question") ?? null;
+          threadKey = existingSqTab?.sideQuestionThreadKey ?? null;
+        }
+      }
+
+      const tabId = sideQuestionTabId(threadKey);
+      const stateScope = sideQuestionStateScopeKey(baseScope, threadKey);
+      const title =
+        opts?.title?.trim() ||
+        (matchedEntryQuestion ? formatSideQuestionTabTitle(matchedEntryQuestion) : "Side Question");
+
       setState((s) => {
         const next = applyOpenSidePanelTab(
           s,
           {
             id: tabId,
             kind: "side_question",
-            title: "Side Question",
+            title,
+            ...(threadKey ? { sideQuestionThreadKey: threadKey } : {}),
             sideQuestionEntryId: opts?.entryId,
           },
           {
-            source: opts?.source,
+            source: opts?.source ?? "user",
             activate: opts?.activate,
-            updateExisting: (existing) =>
-              opts?.entryId !== undefined
-                ? { ...existing, sideQuestionEntryId: opts.entryId }
-                : existing,
+            updateExisting: (existing) => {
+              const nextTitle =
+                existing.title === "Side Question" && title !== "Side Question"
+                  ? title
+                  : existing.title;
+              if (
+                nextTitle === existing.title &&
+                (opts?.entryId === undefined || existing.sideQuestionEntryId === opts.entryId)
+              ) {
+                return existing;
+              }
+              return {
+                ...existing,
+                title: nextTitle,
+                ...(opts?.entryId !== undefined ? { sideQuestionEntryId: opts.entryId } : {}),
+              };
+            },
           },
         );
+        const seededMeta =
+          opts?.newThread && !next.sideQuestionMetaByScope[stateScope]
+            ? {
+                ...next.sideQuestionMetaByScope,
+                [stateScope]: {
+                  sideThreadId: null,
+                  strategy: resolvedBase.agentId
+                    ? ("context_snapshot" as const)
+                    : ("workspace_only" as const),
+                  syncedParentSeq: 0,
+                  parentLatestSeq: 0,
+                  warm: false,
+                  cacheEligible: false,
+                  provider: null,
+                  acpAgentId: null,
+                  model: null,
+                  effort: null,
+                  hydrated: true,
+                },
+              }
+            : null;
         if (next.sidePanelOpen && next.activeSidePanelTabId === tabId) {
           return {
             ...next,
+            ...(seededMeta ? { sideQuestionMetaByScope: seededMeta } : {}),
             sideQuestionFocusNonce: s.sideQuestionFocusNonce + 1,
           };
         }
-        return next;
+        return seededMeta ? { ...next, sideQuestionMetaByScope: seededMeta } : next;
       });
-      void ctx.actions.hydrateSideQuestionThread();
-      void ctx.actions.warmSideQuestionSession();
+      if (!opts?.newThread) {
+        void ctx.actions.hydrateSideQuestionThread(stateScope, {
+          hostId: resolvedBase.hostId ?? "",
+          agentId: resolvedBase.agentId,
+          cwd: resolvedBase.cwd,
+          threadKey,
+        });
+      }
+      if (resolvedBase.hostId && !opts?.skipWarm) {
+        void ctx.actions.warmSideQuestionSession(stateScope, {
+          hostId: resolvedBase.hostId,
+          agentId: resolvedBase.agentId,
+          cwd: resolvedBase.cwd,
+          threadKey,
+        });
+      }
+      return { tabId, threadKey, scopeKey: stateScope };
     },
 
 
     toggleSideQuestionTab(openOverride?: boolean): void {
-      const tabId = "tab:side_question";
-      const isCurrentlyActive = getState().sidePanelOpen && getState().activeSidePanelTabId === tabId;
+      const snap = getState();
+      const activeTab = snap.sidePanelTabs.find((t) => t.id === snap.activeSidePanelTabId);
+      const isCurrentlyActive = snap.sidePanelOpen && activeTab?.kind === "side_question";
       if (openOverride === false || (openOverride === undefined && isCurrentlyActive)) {
         ctx.actions.toggleSidePanel(false);
         return;
       }
-      ctx.actions.openSideQuestionTab();
+      ctx.actions.openSideQuestionTab({ source: "user" });
     },
 
 
@@ -2103,6 +2216,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         hostId: string;
         agentId: string | null;
         cwd: string;
+        threadKey?: string | null;
       },
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
@@ -2118,15 +2232,24 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           resolved.hostId,
           resolved.agentId,
           resolved.cwd,
+          resolved.threadKey,
         );
+        // Legacy daemon safety: an older daemon ignores `thread_key` and returns the shared
+        // single-thread scope (`agent:<aid>` without `::<threadKey>`). Never overwrite an
+        // isolated tab with entries from an un-keyed legacy thread.
+        const matchesRequestedThread =
+          !thread ||
+          !resolved.threadKey ||
+          thread.scope_key.endsWith(`::${resolved.threadKey}`);
+        const effectiveThread = matchesRequestedThread ? thread : null;
         setState((s) => {
           const existingEntries = s.sideQuestionsByScope[resolved.scope] ?? [];
           const localOnlyEntries = existingEntries.filter(
             (e) => e.status === "streaming" || e.status === "error",
           );
           let mergedEntries = existingEntries;
-          if (thread) {
-            const serverEntries = thread.entries.map(sideEntryViewToEntry);
+          if (effectiveThread) {
+            const serverEntries = effectiveThread.entries.map(sideEntryViewToEntry);
             const serverIds = new Set(serverEntries.map((e) => e.id));
             mergedEntries = [
               ...serverEntries,
@@ -2136,7 +2259,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           const prevMeta = s.sideQuestionMetaByScope[resolved.scope];
           return {
             ...s,
-            ...(thread
+            ...(effectiveThread
               ? {
                   sideQuestionsByScope: {
                     ...s.sideQuestionsByScope,
@@ -2146,18 +2269,18 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
               : {}),
             sideQuestionMetaByScope: {
               ...s.sideQuestionMetaByScope,
-              [resolved.scope]: thread
+              [resolved.scope]: effectiveThread
                 ? {
-                    sideThreadId: thread.side_thread_id,
-                    strategy: thread.strategy,
-                    syncedParentSeq: thread.synced_parent_seq,
-                    parentLatestSeq: thread.parent_latest_seq,
-                    warm: thread.warm,
-                    cacheEligible: thread.strategy === "native_fork",
-                    provider: thread.provider,
-                    acpAgentId: thread.acp_agent_id ?? null,
-                    model: thread.model ?? null,
-                    effort: thread.effort ?? null,
+                    sideThreadId: effectiveThread.side_thread_id,
+                    strategy: effectiveThread.strategy,
+                    syncedParentSeq: effectiveThread.synced_parent_seq,
+                    parentLatestSeq: effectiveThread.parent_latest_seq,
+                    warm: effectiveThread.warm,
+                    cacheEligible: effectiveThread.strategy === "native_fork",
+                    provider: effectiveThread.provider,
+                    acpAgentId: effectiveThread.acp_agent_id ?? null,
+                    model: effectiveThread.model ?? null,
+                    effort: effectiveThread.effort ?? null,
                     hydrated: true,
                   }
                 : {
@@ -2190,6 +2313,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         hostId: string;
         agentId: string | null;
         cwd: string;
+        threadKey?: string | null;
         provider?: ProviderKind;
         acpAgentId?: string | null;
         model?: string | null;
@@ -2244,6 +2368,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           hostId: resolved.hostId,
           agentId: resolved.agentId,
           cwd: resolved.cwd,
+          threadKey: resolved.threadKey,
           provider,
           acpAgentId,
           model,
@@ -2365,11 +2490,19 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
 
     askSideQuestionWithQuote(quote: SideQuestionQuote, prompt?: string): void {
-      const scope = sideQuestionScopeKey(getState());
-      ctx.actions.addSideQuestionQuote(quote, scope);
-      ctx.actions.openSideQuestionTab({ source: "user" });
+      const opened = ctx.actions.openSideQuestionTab({ source: "user" });
+      ctx.actions.addSideQuestionQuote(quote, opened.scopeKey);
       if (prompt?.trim()) {
-        void ctx.actions.submitSideQuestion(prompt.trim());
+        const snap = getState();
+        const isDraft = snap.isDraftNewSession || !snap.selectedAgentId;
+        void ctx.actions.submitSideQuestion(prompt.trim(), {
+          hostId: snap.selectedHostId ?? "",
+          scopeKey: opened.scopeKey,
+          threadKey: opened.threadKey,
+          isDraftNewSession: isDraft,
+          agentId: isDraft ? null : snap.selectedAgentId,
+          workspaceCwd: snap.selectedWorkspaceCwd,
+        });
       }
     },
 
@@ -2381,6 +2514,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         hostId: string;
         agentId: string | null;
         cwd: string;
+        threadKey?: string | null;
       },
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
@@ -2407,9 +2541,11 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             resolved.agentId,
             resolved.cwd,
             clearHistory,
+            resolved.threadKey,
           )
           .catch(() => {});
       }
+      const resetTabId = sideQuestionTabId(resolved.threadKey);
       setState((s) => {
         const nextEntries = { ...s.sideQuestionsByScope };
         if (clearHistory) {
@@ -2427,8 +2563,26 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             parentLatestSeq: resolved.currentAgent?.latest_seq ?? prevMeta.parentLatestSeq,
           };
         }
+        let nextTabs = s.sidePanelTabs;
+        if (clearHistory) {
+          let changedTab = false;
+          nextTabs = s.sidePanelTabs.map((tab) => {
+            if (tab.id !== resetTabId || tab.kind !== "side_question") return tab;
+            if (tab.title === "Side Question" && tab.sideQuestionEntryId === undefined) return tab;
+            changedTab = true;
+            return {
+              ...tab,
+              title: "Side Question",
+              sideQuestionEntryId: undefined,
+            };
+          });
+          if (!changedTab) {
+            nextTabs = s.sidePanelTabs;
+          }
+        }
         return {
           ...s,
+          ...(nextTabs !== s.sidePanelTabs ? { sidePanelTabs: nextTabs } : {}),
           sideQuestionsByScope: nextEntries,
           sideQuestionMetaByScope: nextMeta,
         };
@@ -2450,7 +2604,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
 
     cancelSideQuestion(scopeOverride?: string): void {
-      const scope = scopeOverride ?? sideQuestionScopeKey(getState());
+      const scope = scopeOverride ?? resolveDefaultSideQuestionStateScope(getState());
       const list = getState().sideQuestionsByScope[scope];
       if (!list) return;
       const streamingEntries = list.filter((e) => e.status === "streaming");
@@ -2495,7 +2649,10 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const trimmed = text.trim();
       if (!trimmed) return;
       const activeComposerKey = composerScopeKey(getState());
-      const key = opts?.scopeOverride ?? activeComposerKey;
+      const normalizedOverride = opts?.scopeOverride
+        ? parseSideQuestionStateScopeKey(opts.scopeOverride).baseScope
+        : undefined;
+      const key = normalizedOverride ?? activeComposerKey;
       const existing = (getState().composerDrafts[key] ?? "").trim();
       const nextDraft = existing ? `${existing}\n\n${trimmed}` : trimmed;
       setState((s) => ({
@@ -2525,6 +2682,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       hostId?: string;
       agentId?: string | null;
       cwd?: string;
+      threadKey?: string | null;
       worktree?: boolean;
       branch?: string | null;
       baseRef?: string | null;
@@ -2535,6 +2693,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         hostId: opts?.hostId,
         agentId: opts?.agentId,
         cwd: opts?.cwd,
+        threadKey: opts?.threadKey,
       });
       if (!resolved.hostId) {
         notifyToast(t("sideQuestion.connectHostFirst"));
@@ -2545,6 +2704,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           hostId: resolved.hostId,
           agentId: resolved.agentId,
           cwd: resolved.cwd,
+          threadKey: resolved.threadKey,
           worktree: Boolean(opts?.worktree),
           branch: opts?.branch ?? null,
           baseRef: opts?.baseRef ?? null,
@@ -2572,6 +2732,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       targetOverride?: {
         hostId: string;
         scopeKey?: string;
+        threadKey?: string | null;
         isDraftNewSession: boolean;
         agentId: string | null;
         workspaceCwd: string;
@@ -2589,9 +2750,19 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
       const isDraft = targetOverride ? targetOverride.isDraftNewSession : getState().isDraftNewSession;
       const targetAgentId = targetOverride ? targetOverride.agentId : getState().selectedAgentId;
-      const scope =
-        targetOverride?.scopeKey ??
-        (isDraft || !targetAgentId ? `draft::${hostId}` : `${hostId}::${targetAgentId}`);
+      const baseScope =
+        targetOverride?.scopeKey
+          ? parseSideQuestionStateScopeKey(targetOverride.scopeKey).baseScope
+          : isDraft || !targetAgentId
+            ? `draft::${hostId}`
+            : `${hostId}::${targetAgentId}`;
+      const threadKey =
+        targetOverride?.threadKey !== undefined
+          ? (targetOverride.threadKey?.trim() || null)
+          : targetOverride?.scopeKey
+            ? parseSideQuestionStateScopeKey(targetOverride.scopeKey).threadKey
+            : null;
+      const scope = targetOverride?.scopeKey ?? sideQuestionStateScopeKey(baseScope, threadKey);
       const pendingQuotes = getState().sideQuestionQuotesByScope[scope] ?? [];
       const pendingAttachments = getState().sideQuestionAttachmentsByScope[scope] ?? [];
       const rawDraftText = (rawQuestion ?? getState().sideQuestionDrafts[scope] ?? "").trim();
@@ -2603,6 +2774,10 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             ? t("sideQuestion.inspectAttachedFiles")
             : "");
       if (!question) return;
+
+      const isFirstTurnInThread = (getState().sideQuestionsByScope[scope]?.length ?? 0) === 0;
+      const forceFreshFork =
+        targetOverride?.forceFreshFork ?? Boolean(threadKey && isFirstTurnInThread);
 
       const detail = getState().hostDetails[hostId];
       const hostCard =
@@ -2700,23 +2875,44 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         model,
       };
 
+      const targetTabId = sideQuestionTabId(threadKey);
+      const tabTitle = formatSideQuestionTabTitle(question);
       const stillViewingTarget =
         getState().selectedHostId === hostId &&
         (getState().isDraftNewSession || !getState().selectedAgentId) === (isDraft || !targetAgentId) &&
         (isDraft || !targetAgentId || getState().selectedAgentId === targetAgentId);
       if (!targetOverride || stillViewingTarget) {
-        ctx.actions.openSideQuestionTab({ source: "auto" });
+        const snapBefore = getState();
+        const alreadyActive =
+          snapBefore.sidePanelOpen && snapBefore.activeSidePanelTabId === targetTabId;
+        if (!alreadyActive) {
+          ctx.actions.openSideQuestionTab({
+            source: "user",
+            threadKey,
+            title: tabTitle,
+            skipWarm: true,
+          });
+        }
       }
-      setState((s) => ({
-        ...s,
-        sideQuestionDrafts: { ...s.sideQuestionDrafts, [scope]: "" },
-        sideQuestionQuotesByScope: { ...s.sideQuestionQuotesByScope, [scope]: [] },
-        sideQuestionAttachmentsByScope: { ...s.sideQuestionAttachmentsByScope, [scope]: [] },
-        sideQuestionsByScope: {
-          ...s.sideQuestionsByScope,
-          [scope]: [...(s.sideQuestionsByScope[scope] ?? []), newEntry],
-        },
-      }));
+      setState((s) => {
+        const tabIdx = s.sidePanelTabs.findIndex((t) => t.id === targetTabId);
+        let nextTabs = s.sidePanelTabs;
+        if (tabIdx >= 0 && s.sidePanelTabs[tabIdx].title === "Side Question" && tabTitle !== "Side Question") {
+          nextTabs = s.sidePanelTabs.slice();
+          nextTabs[tabIdx] = { ...s.sidePanelTabs[tabIdx], title: tabTitle };
+        }
+        return {
+          ...s,
+          ...(nextTabs !== s.sidePanelTabs ? { sidePanelTabs: nextTabs } : {}),
+          sideQuestionDrafts: { ...s.sideQuestionDrafts, [scope]: "" },
+          sideQuestionQuotesByScope: { ...s.sideQuestionQuotesByScope, [scope]: [] },
+          sideQuestionAttachmentsByScope: { ...s.sideQuestionAttachmentsByScope, [scope]: [] },
+          sideQuestionsByScope: {
+            ...s.sideQuestionsByScope,
+            [scope]: [...(s.sideQuestionsByScope[scope] ?? []), newEntry],
+          },
+        };
+      });
       draftPersistence.flushNow();
 
       let accumText = "";
@@ -2725,9 +2921,27 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       let parseTimer: ReturnType<typeof setTimeout> | null = null;
       let parseRevision = 0;
 
+      let activeScope = scope;
+      const findEntryScopeKey = (
+        map: Readonly<Record<string, readonly SideQuestionEntry[]>>,
+      ): string | null => {
+        if (map[activeScope]?.some((item) => item.id === entryId)) {
+          return activeScope;
+        }
+        for (const [candidateScope, list] of Object.entries(map)) {
+          if (list.some((item) => item.id === entryId)) {
+            return candidateScope;
+          }
+        }
+        return null;
+      };
+
       const patchEntry = (mutator: (entry: SideQuestionEntry) => SideQuestionEntry) => {
         setState((s) => {
-          const list = s.sideQuestionsByScope[scope];
+          const targetScope = findEntryScopeKey(s.sideQuestionsByScope);
+          if (!targetScope) return s;
+          activeScope = targetScope;
+          const list = s.sideQuestionsByScope[targetScope];
           if (!list) return s;
           const idx = list.findIndex((item) => item.id === entryId);
           if (idx < 0) return s;
@@ -2737,7 +2951,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             ...s,
             sideQuestionsByScope: {
               ...s.sideQuestionsByScope,
-              [scope]: nextList,
+              [targetScope]: nextList,
             },
           };
         });
@@ -2773,6 +2987,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             hostId,
             agentId: currentAgent?.agent_id ?? null,
             cwd,
+            threadKey,
             provider,
             acpAgentId,
             model,
@@ -2782,7 +2997,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             contextSummary,
             attachments: pendingAttachments,
             quotes: pendingQuotes,
-            forceFreshFork: Boolean(targetOverride?.forceFreshFork),
+            forceFreshFork,
             entryId,
           },
           (ev) => {
@@ -2803,25 +3018,30 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
                   acpAgentId: ev.effective_acp_agent_id ?? e.acpAgentId,
                   model: ev.effective_model ?? e.model,
                 }));
-                setState((s) => ({
-                  ...s,
-                  sideQuestionMetaByScope: {
-                    ...s.sideQuestionMetaByScope,
-                    [scope]: {
-                      sideThreadId: ev.side_thread_id,
-                      strategy: ev.strategy,
-                      syncedParentSeq: ev.synced_parent_seq,
-                      parentLatestSeq: ev.parent_latest_seq,
-                      warm: true,
-                      cacheEligible: ev.cache_eligible,
-                      provider: ev.effective_provider,
-                      acpAgentId: ev.effective_acp_agent_id ?? null,
-                      model: ev.effective_model ?? null,
-                      effort,
-                      hydrated: true,
+                setState((s) => {
+                  const targetScope = findEntryScopeKey(s.sideQuestionsByScope);
+                  if (!targetScope) return s;
+                  activeScope = targetScope;
+                  return {
+                    ...s,
+                    sideQuestionMetaByScope: {
+                      ...s.sideQuestionMetaByScope,
+                      [targetScope]: {
+                        sideThreadId: ev.side_thread_id,
+                        strategy: ev.strategy,
+                        syncedParentSeq: ev.synced_parent_seq,
+                        parentLatestSeq: ev.parent_latest_seq,
+                        warm: true,
+                        cacheEligible: ev.cache_eligible,
+                        provider: ev.effective_provider,
+                        acpAgentId: ev.effective_acp_agent_id ?? null,
+                        model: ev.effective_model ?? null,
+                        effort,
+                        hydrated: true,
+                      },
                     },
-                  },
-                }));
+                  };
+                });
                 break;
               }
               case "thinking_delta": {

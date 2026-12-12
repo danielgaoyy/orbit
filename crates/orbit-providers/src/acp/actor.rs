@@ -26,14 +26,15 @@ use crate::driver::{
 
 use super::handlers::{
     AcpSettingEffect, emit_post_permission_status, handle_acp_permission_request,
-    handle_acp_session_update, start_acp_runtime_settings,
+    handle_acp_session_update, handle_acp_usage_session_update, parse_acp_usage_value,
+    start_acp_runtime_settings,
 };
 use super::protocol::{
-    AcpConfigOptionMeta, AcpDialect, AcpStreamSegmentState, PendingAcpPerm,
-    PendingAcpPlanModeSwitch, SuspendedAcpLiveTurn, dispatch_acp_prompt, dispatch_acp_prompt_inner,
-    is_missing_session_error, kill_and_wait_shim, open_acp_session, prepend_handoff_context,
-    reply_method_not_found, send_acp_initialize, send_runtime_acp_control_rpc,
-    should_retry_gemini_acp_flag,
+    AcpConfigOptionMeta, AcpDialect, AcpStreamSegmentState, AcpTurnUsageAccumulator,
+    PendingAcpPerm, PendingAcpPlanModeSwitch, SuspendedAcpLiveTurn, dispatch_acp_prompt,
+    dispatch_acp_prompt_inner, is_missing_session_error, kill_and_wait_shim, open_acp_session,
+    prepend_handoff_context, reply_method_not_found, send_acp_initialize,
+    send_runtime_acp_control_rpc, should_retry_gemini_acp_flag,
 };
 
 /// Result of attempting to dispatch a queued prompt from `AcpActorState`.
@@ -76,6 +77,7 @@ struct AcpActorState {
     cancelling_active_turn: bool,
     cancel_deadline: Option<tokio::time::Instant>,
     seg_state: AcpStreamSegmentState,
+    turn_usage: AcpTurnUsageAccumulator,
     pending_perms: HashMap<String, PendingAcpPerm>,
     pending_perm_order: VecDeque<String>,
     suspended_live_turn: Option<SuspendedAcpLiveTurn>,
@@ -164,6 +166,7 @@ impl AcpActorState {
         self.active_turn_id = Some(suspended.turn_id.clone());
         self.core.active_turn_message_ids = suspended.message_ids;
         self.seg_state = suspended.seg_state;
+        self.turn_usage = suspended.turn_usage;
         emit_turn_activated(&self.evt_tx, &suspended.turn_id, None).await;
     }
 
@@ -210,6 +213,7 @@ impl AcpActorState {
         });
         self.seg_state.reset_for_turn(&u.turn_id);
         self.seg_state.current_frame_seq = cur_frame_seq;
+        self.turn_usage = AcpTurnUsageAccumulator::default();
         emit_turn_running_dispatched(
             &self.evt_tx,
             &u.turn_id,
@@ -242,6 +246,7 @@ impl AcpActorState {
                 already.message_ids
             };
             self.seg_state = suspended.seg_state;
+            self.turn_usage = suspended.turn_usage;
         } else {
             self.reattached_turn_in_flight = true;
             self.active_turn_id = Some(already.turn_id.clone());
@@ -256,6 +261,7 @@ impl AcpActorState {
                 .unwrap_or(0);
             self.seg_state
                 .reset_for_turn_with_step(&already.turn_id, step_seq);
+            self.turn_usage = AcpTurnUsageAccumulator::default();
             self.seg_state.hydrate_turn_open_segments(
                 self.dialect.slug(),
                 &already.turn_id,
@@ -831,6 +837,7 @@ pub(crate) async fn run_acp_actor_with_readiness(
         cancelling_active_turn: false,
         cancel_deadline: None,
         seg_state,
+        turn_usage: AcpTurnUsageAccumulator::default(),
         pending_perms,
         pending_perm_order,
         suspended_live_turn: None,
@@ -1232,6 +1239,7 @@ async fn handle_acp_driver_command(state: &mut AcpActorState, cmd: DriverCommand
                 return true;
             }
             state.core.seen_prompt_ids.record(message_id.as_deref());
+            state.turn_usage = AcpTurnUsageAccumulator::default();
             emit_prompt_delivery(
                 &state.evt_tx,
                 &turn_id,
@@ -1777,6 +1785,7 @@ async fn handle_acp_stdout_line(
                     reattached_turn_in_flight: state.reattached_turn_in_flight,
                     active_prompt_rpc_key: state.active_prompt_rpc_key.take(),
                     seg_state: std::mem::take(&mut state.seg_state),
+                    turn_usage: std::mem::take(&mut state.turn_usage),
                 });
             } else {
                 if let Some(prev_tid) = state.active_turn_id.as_ref() {
@@ -1844,6 +1853,14 @@ async fn handle_acp_stdout_line(
         if !state.cancelling_active_turn
             && let Some(update) = val.pointer("/params/update")
         {
+            handle_acp_usage_session_update(
+                update,
+                &mut state.turn_usage,
+                state.current_model.as_deref(),
+                state.core.active_turn_is_historical_recovery,
+                &state.evt_tx,
+            )
+            .await;
             handle_acp_session_update(
                 state.dialect.slug(),
                 state.dialect.is_generic_acp(),
@@ -2192,6 +2209,46 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
     }
 
     state.last_dispatched_prompt = None;
+    let settled_usage = std::mem::take(&mut state.turn_usage);
+    if !state.core.active_turn_is_historical_recovery
+        && val.get("error").filter(|v| !v.is_null()).is_none()
+    {
+        if let Some(parsed) = val.pointer("/result/usage").and_then(parse_acp_usage_value) {
+            let _ = state
+                .evt_tx
+                .send(DriverEvent::TurnUsage {
+                    input_tokens: parsed.input_tokens,
+                    output_tokens: parsed.output_tokens,
+                    cache_read_tokens: parsed.cache_read_tokens,
+                    cache_write_tokens: parsed.cache_write_tokens,
+                    last_call_prompt_tokens: parsed
+                        .last_call_prompt_tokens
+                        .or(settled_usage.last_call_prompt_tokens),
+                    context_window_tokens: settled_usage.context_window_tokens,
+                    reported_cost_usd: parsed.reported_cost_usd.or(settled_usage.reported_cost_usd),
+                    model: settled_usage.model.or_else(|| state.current_model.clone()),
+                })
+                .await;
+        } else if settled_usage.input_tokens > 0
+            || settled_usage.output_tokens > 0
+            || settled_usage.cache_read_tokens > 0
+            || settled_usage.cache_write_tokens > 0
+        {
+            let _ = state
+                .evt_tx
+                .send(DriverEvent::TurnUsage {
+                    input_tokens: settled_usage.input_tokens,
+                    output_tokens: settled_usage.output_tokens,
+                    cache_read_tokens: settled_usage.cache_read_tokens,
+                    cache_write_tokens: settled_usage.cache_write_tokens,
+                    last_call_prompt_tokens: settled_usage.last_call_prompt_tokens,
+                    context_window_tokens: settled_usage.context_window_tokens,
+                    reported_cost_usd: settled_usage.reported_cost_usd,
+                    model: settled_usage.model.or_else(|| state.current_model.clone()),
+                })
+                .await;
+        }
+    }
     state
         .core
         .emit_settled_active_turn(finished_turn_id.as_deref(), &state.evt_tx)

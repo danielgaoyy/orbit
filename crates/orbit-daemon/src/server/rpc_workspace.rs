@@ -333,6 +333,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             GitListConflicts => |d| crate::git_collab::git_list_conflicts(&d) => ConflictList;
             GitPrStatus => |d| crate::git_collab::git_pr_status(&d) => PrStatus;
             GitGenerateCommitMessage => |d| crate::git_collab::git_generate_commit_message(&d) => CommitMessage;
+            GitListBranches => |d| crate::git_collab::git_list_branches(&d) => Branches;
         ];
         ws_entry: [
             CreateWorkspaceEntry { path, is_dir, initial_content } => ("create_entry_denied", "create_entry_failed") => |d| create_workspace_entry(&d, &path, is_dir, initial_content.as_deref());
@@ -676,23 +677,35 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                     let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
                         || trimmed_path.starts_with("~/")
                         || trimmed_path.starts_with(r"~\");
-                    let extra_allowed_roots = if needs_host_roots {
+                    let (extra_allowed_roots, extra_allowed_temp_files) = if needs_host_roots {
+                        let path_for_check = path.clone();
                         tokio::task::spawn_blocking(move || {
-                            crate::server::upgrade::collect_authorized_host_roots_sync(&store)
+                            let roots =
+                                crate::server::upgrade::collect_authorized_host_roots_sync(&store);
+                            let temp_files = orbit_store::temp_refs::validate_temp_file_candidate(
+                                &path_for_check,
+                            )
+                            .filter(|canon| store.host_references_temp_file(canon).unwrap_or(false))
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                            (roots, temp_files)
                         })
                         .await
                         .unwrap_or_default()
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
-                    let res = git::read_workspace_file_chunk_with_roots(
+                    let res = git::read_workspace_file_chunk_with_scope(
                         &expand_host_path(&cwd),
                         &path,
                         offset_bytes,
                         max_bytes,
                         expected_etag.as_deref(),
-                        Some(&attachments_dir),
-                        &extra_allowed_roots,
+                        git::WorkspaceFileReadScope {
+                            extra_attachments_dir: Some(&attachments_dir),
+                            extra_allowed_roots: &extra_allowed_roots,
+                            extra_allowed_temp_files: &extra_allowed_temp_files,
+                        },
                     )
                     .await;
                     if let Err(ref err) = res {
@@ -766,6 +779,84 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                         }
                     }
                     Err(e) => rpc_err(request_id, "write_file_failed", e),
+                }
+            })
+        }
+        WireMessage::GitCheckoutBranch {
+            request_id,
+            cwd,
+            branch,
+            create,
+            start_point,
+        } => {
+            let (store, symbol_index, bcast_tx) = (
+                Arc::clone(&runtime.store),
+                runtime.symbol_index.clone(),
+                runtime.orchestrator.broadcast_tx.clone(),
+            );
+            ctx.spawn_wire(async move {
+                let resolved = expand_host_path(&cwd);
+                let root = match authorize_git_repo_root_mutation(&store, &resolved).await {
+                    Ok(root) => root,
+                    Err((msg, code)) => return rpc_err(request_id, code, msg),
+                };
+                match crate::git_collab::git_checkout_branch(
+                    &resolved,
+                    &branch,
+                    create,
+                    start_point.as_deref(),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        symbol_index.invalidate(&root);
+                        let status =
+                            inspect_git_status_for_request_cwd(&resolved, &root, &cwd).await;
+                        let new_branch = status.branch.clone();
+                        let canon_resolved = crate::platform::canonicalize_clean_async(&resolved)
+                            .await
+                            .unwrap_or_else(|_| resolved.clone());
+                        let canon_root = crate::platform::canonicalize_clean_async(&root)
+                            .await
+                            .unwrap_or_else(|_| root.clone());
+                        let store_for_ws = Arc::clone(&store);
+                        let updated_workspaces = tokio::task::spawn_blocking(move || {
+                            let mut out = Vec::new();
+                            if let Ok(all_ws) = store_for_ws.list_workspaces() {
+                                for mut ws in all_ws {
+                                    if ws.archived_at.is_some() {
+                                        continue;
+                                    }
+                                    let ws_path = expand_host_path(&ws.cwd);
+                                    let canon_ws = crate::platform::canonicalize_clean(&ws_path)
+                                        .unwrap_or(ws_path);
+                                    if (canon_ws == canon_resolved || canon_ws == canon_root)
+                                        && ws.git_branch != new_branch
+                                    {
+                                        ws.git_branch = new_branch.clone();
+                                        ws.updated_at = chrono::Utc::now();
+                                        if store_for_ws.upsert_workspace(&ws).is_ok() {
+                                            out.push(ws);
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for ws in updated_workspaces {
+                            let _ = bcast_tx
+                                .send(crate::manager::DaemonBroadcast::WorkspaceUpdated(ws));
+                        }
+                        WireMessage::GitBranchCheckedOut {
+                            request_id,
+                            cwd,
+                            result: Box::new(res),
+                            status: Some(Box::new(status)),
+                        }
+                    }
+                    Err(e) => rpc_err(request_id, e.code(), e),
                 }
             })
         }

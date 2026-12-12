@@ -438,6 +438,7 @@ mod tests {
         ProviderKind, SideQuestionContextStrategy, SideQuestionEntryRecord,
         SideQuestionEntryStatus, SideQuestionStepKind, SideQuestionStepRecord,
         SideQuestionStepStatus, canonical_side_question_scope_key,
+        canonical_side_question_scope_key_with_thread,
     };
 
     use super::*;
@@ -520,5 +521,94 @@ mod tests {
                 .expect("load after delete")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn side_question_multiple_threads_under_same_parent_stay_isolated() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let scope_a = canonical_side_question_scope_key_with_thread(
+            Some("ag_parent_1"),
+            "/tmp/repo",
+            Some("sq_a"),
+        );
+        let scope_b = canonical_side_question_scope_key_with_thread(
+            Some("ag_parent_1"),
+            "/tmp/repo",
+            Some("sq_b"),
+        );
+
+        let tid_a = store
+            .upsert_side_question_thread(UpsertSideQuestionThreadInput {
+                side_thread_id: "sqt_a",
+                scope_key: &scope_a,
+                parent_agent_id: Some("ag_parent_1"),
+                cwd: "/tmp/repo",
+                provider: ProviderKind::ClaudeCode,
+                acp_agent_id: None,
+                model: Some("claude-sonnet-4-6"),
+                effort: None,
+                strategy: SideQuestionContextStrategy::NativeFork,
+                synced_parent_seq: 10,
+                updated_at_ms: 1_700_000_000_000,
+            })
+            .expect("upsert thread A");
+        let tid_b = store
+            .upsert_side_question_thread(UpsertSideQuestionThreadInput {
+                side_thread_id: "sqt_b",
+                scope_key: &scope_b,
+                parent_agent_id: Some("ag_parent_1"),
+                cwd: "/tmp/repo",
+                provider: ProviderKind::ClaudeCode,
+                acp_agent_id: None,
+                model: Some("claude-sonnet-4-6"),
+                effort: None,
+                strategy: SideQuestionContextStrategy::NativeFork,
+                synced_parent_seq: 12,
+                updated_at_ms: 1_700_000_000_100,
+            })
+            .expect("upsert thread B");
+
+        let make_entry = |id: &str, q: &str| SideQuestionEntryRecord {
+            entry_id: id.into(),
+            seq: 0,
+            question: q.into(),
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            answer: format!("Answer to {q}"),
+            thinking: None,
+            steps: Vec::new(),
+            write_blocks: Vec::new(),
+            status: SideQuestionEntryStatus::Done,
+            error: None,
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            provider_label: "Claude Code".into(),
+            model: None,
+            strategy: SideQuestionContextStrategy::NativeFork,
+            synced_parent_seq: 10,
+            usage: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_500,
+        };
+        store
+            .upsert_side_question_entry(&tid_a, &make_entry("sqe_a1", "Question A"))
+            .expect("entry A");
+        store
+            .upsert_side_question_entry(&tid_b, &make_entry("sqe_b1", "Question B"))
+            .expect("entry B");
+
+        let loaded_a = store
+            .get_side_question_thread_by_scope(&scope_a, 15, false)
+            .expect("load A")
+            .expect("thread A exists");
+        let loaded_b = store
+            .get_side_question_thread_by_scope(&scope_b, 15, false)
+            .expect("load B")
+            .expect("thread B exists");
+
+        assert_eq!(loaded_a.entries.len(), 1);
+        assert_eq!(loaded_a.entries[0].question, "Question A");
+        assert_eq!(loaded_b.entries.len(), 1);
+        assert_eq!(loaded_b.entries[0].question, "Question B");
     }
 }

@@ -3,10 +3,10 @@
 use orbit_client_core::app_core::GitReviewView;
 use orbit_client_core::contract::GitReposInspectionView;
 use orbit_protocol::{
-    GitCommitResult, GitConflictListResult, GitConflictResolution, GitCreatePrResult,
-    GitGeneratedCommitMessage, GitMutationOutcome, GitPrStatus, GitPushResult,
-    GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult, GitStashListResult,
-    GitStashMutationResult, PrPatrolReport,
+    GitBranchListResult, GitCheckoutBranchResult, GitCommitResult, GitConflictListResult,
+    GitConflictResolution, GitCreatePrResult, GitGeneratedCommitMessage, GitMutationOutcome,
+    GitPrStatus, GitPushResult, GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult,
+    GitStashListResult, GitStashMutationResult, PrPatrolReport,
 };
 
 use crate::commands::{core_async, core_blocking, core_passthrough};
@@ -82,6 +82,22 @@ core_async! {
         => |c| c.git_pr_status_on_host(&host_id, &cwd);
     git_generate_commit_message(host_id: String, cwd: String) -> GitGeneratedCommitMessage
         => |c| c.git_generate_commit_message_on_host(&host_id, &cwd);
+    git_list_branches(host_id: String, cwd: String) -> GitBranchListResult
+        => |c| c.git_list_branches_on_host(&host_id, &cwd);
+    git_checkout_branch(
+        host_id: String,
+        cwd: String,
+        branch: String,
+        create: Option<bool>,
+        start_point: Option<String>,
+    ) -> GitCheckoutBranchResult
+        => |c| c.git_checkout_branch_on_host(
+            &host_id,
+            &cwd,
+            &branch,
+            create.unwrap_or(false),
+            start_point.as_deref(),
+        );
     run_pr_patrol(
         host_id: String,
         cwd: String,

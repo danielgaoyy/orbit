@@ -49,11 +49,11 @@ const MENTION_MENU_LISTBOX_ID = "orbit-composer-mention-menu";
 const SLASH_MENU_LISTBOX_ID = "orbit-composer-slash-menu";
 const mentionOptionId = (index: number) => `orbit-mention-opt-${index}`;
 const slashOptionId = (index: number) => `orbit-slash-opt-${index}`;
-import { ComposerAccountPicker } from "@/components/composer/composer-account-picker";
+import { ComposerFooterBar } from "@/components/composer/composer-footer-bar";
+import { resolveFooterDensityTier } from "@/lib/composer-footer-prefs";
 import { ComposerModePicker } from "@/components/composer/composer-mode-picker";
 import { ComposerModelPicker } from "@/components/composer/composer-model-picker";
 import { ComposerQueueStrip } from "@/components/composer/composer-queue-strip";
-import { ContextOccupancyPill } from "@/components/composer/context-occupancy-pill";
 import { ContextTray } from "@/components/composer/context-tray";
 import { useElementWidthObserver } from "@/components/composer/use-composer-helpers";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
@@ -119,6 +119,7 @@ import {
   type OrbitUiState,
   type PastedAttachment,
   composerScopeKey,
+  formatSideQuestionTabTitle,
   orbitActions,
   useComposerDraft,
   useOrbitSelector,
@@ -574,7 +575,6 @@ export const OmniComposer = memo(function OmniComposer({
   const mirrorTextareaRef = useRef<HTMLDivElement | null>(null);
   const lastMeasuredHeightRef = useRef<number>(40);
   const [composerWidthPx, setComposerWidthPx] = useState(0);
-  const [isCompactBar, setIsCompactBar] = useState(false);
   const draftTextRef = useRef<string>(draftText);
   draftTextRef.current = draftText;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -649,7 +649,6 @@ export const OmniComposer = memo(function OmniComposer({
     textareaRef,
     (nextW) => {
       setComposerWidthPx(nextW);
-      setIsCompactBar(nextW < 440);
     },
     { box: "border-box", depKey: selectedHostId },
   );
@@ -987,7 +986,10 @@ export const OmniComposer = memo(function OmniComposer({
     [isDraft, hasCurrentAgent, selectedHostId, selectedAgentId, t],
   );
 
-  const executeSlashCommand = (cmd: SlashCommandView) => {
+  const executeSlashCommand = (
+    cmd: SlashCommandView,
+    commitSource: "enter" | "tab" | "space" | "click" = "click",
+  ) => {
     const joined = slashTrigger
       ? collapseStrippedToken(
           draftText.slice(0, slashTrigger.slashIndex),
@@ -995,6 +997,58 @@ export const OmniComposer = memo(function OmniComposer({
         )
       : { text: draftText, cursor: draftText.length };
     const stripped = joined.text;
+    const trimmedRest = stripped.trim();
+
+    if (cmd.id === "btw") {
+      setDismissedToken(null);
+      setMenuHighlightIdx(0);
+      if (commitSource === "space" || commitSource === "tab") {
+        orbitActions.setComposerDraft(stripped);
+        setCursorOffset(joined.cursor, joined.text);
+        orbitActions.setSlashDirective("btw");
+      } else if (commitSource === "enter" || !trimmedRest) {
+        orbitActions.setComposerDraft("");
+        orbitActions.setSlashDirective(null);
+        setCursorOffset(0, "");
+        const opened = orbitActions.openSideQuestionTab({
+          newThread: true,
+          title: formatSideQuestionTabTitle(trimmedRest),
+          skipWarm: Boolean(trimmedRest),
+          source: "user",
+        });
+        if (trimmedRest) {
+          if (selectedHostId) {
+            void orbitActions.submitSideQuestion(trimmedRest, {
+              hostId: selectedHostId,
+              scopeKey: opened.scopeKey,
+              threadKey: opened.threadKey,
+              isDraftNewSession: isDraft || !selectedAgentId,
+              agentId: isDraft ? null : selectedAgentId,
+              workspaceCwd: selectedCwd || "~",
+              draftProvider,
+              draftModels,
+              forceFreshFork: true,
+            });
+          } else {
+            void orbitActions.submitSideQuestion(trimmedRest);
+          }
+        }
+        return;
+      } else {
+        orbitActions.setComposerDraft(stripped);
+        setCursorOffset(joined.cursor, joined.text);
+        orbitActions.setSlashDirective("btw");
+      }
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(0, 0);
+        }
+      });
+      return;
+    }
+
     orbitActions.setComposerDraft(stripped);
     setCursorOffset(joined.cursor, joined.text);
     setDismissedToken(null);
@@ -1425,7 +1479,7 @@ export const OmniComposer = memo(function OmniComposer({
     const handlePopupMenuNav = (
       len: number,
       tokenKey: string,
-      onCommit: (idx: number) => void,
+      onCommit: (idx: number, key: "Enter" | "Tab") => void,
     ): boolean => {
       const safeIdx = Math.min(menuHighlightIdx, len - 1);
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -1435,7 +1489,7 @@ export const OmniComposer = memo(function OmniComposer({
       }
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        onCommit(safeIdx);
+        onCommit(safeIdx, e.key);
         return true;
       }
       if (e.key === "Escape") {
@@ -1459,13 +1513,13 @@ export const OmniComposer = memo(function OmniComposer({
         );
         if (exactCmd) {
           e.preventDefault();
-          executeSlashCommand(exactCmd);
+          executeSlashCommand(exactCmd, "space");
           return;
         }
       }
       if (
-        handlePopupMenuNav(slashTrigger.items.length, slashTrigger.tokenKey, (idx) =>
-          executeSlashCommand(slashTrigger.items[idx]),
+        handlePopupMenuNav(slashTrigger.items.length, slashTrigger.tokenKey, (idx, key) =>
+          executeSlashCommand(slashTrigger.items[idx], key === "Enter" ? "enter" : "tab"),
         )
       ) {
         return;
@@ -2059,6 +2113,7 @@ export const OmniComposer = memo(function OmniComposer({
           ? t(turnPresentation.tooltipKey, { shortcut: alternateSendShortcut })
           : t(turnPresentation.tooltipKey);
   const submitShortcut = submitBusy ? undefined : enterToSend ? "↵" : `${mod}↵`;
+  const isCompactBar = composerWidthPx > 0 && composerWidthPx < 440;
 
   const directivePlaceholderKeys = {
     btw: "composer.placeholderBtw",
@@ -2085,7 +2140,7 @@ export const OmniComposer = memo(function OmniComposer({
     <div
       className={cn(
         "w-full",
-        variant === "docked" ? "shrink-0 px-[24px] pt-0 pb-4" : "px-0",
+        variant === "docked" ? "shrink-0 px-[24px] pt-0 pb-2.5" : "px-0",
       )}
     >
       <div className="mx-auto flex w-full max-w-[var(--orbit-stage-max-w,740px)] flex-col gap-2">
@@ -2118,7 +2173,7 @@ export const OmniComposer = memo(function OmniComposer({
                 activeMode={activeMode}
                 fastModeActive={fastModeActive}
                 onHoverIndex={setMenuHighlightIdx}
-                onSelect={executeSlashCommand}
+                onSelect={(cmd) => executeSlashCommand(cmd, "click")}
               />
             </Suspense>
           )}
@@ -2316,8 +2371,8 @@ export const OmniComposer = memo(function OmniComposer({
               activeMode={activeMode}
               effectiveProvider={effectiveProvider}
               isCompactBar={isCompactBar}
-              selectedHostId={selectedHostId}
-              selectedAgentId={selectedAgentId}
+              selectedHostId={selectedHostId ?? ""}
+              selectedAgentId={isDraft ? null : selectedAgentId}
               onAttach={handleAttach}
               onMention={triggerAtMentionFromButton}
               onSlash={triggerSlashActionsFromButton}
@@ -2327,6 +2382,15 @@ export const OmniComposer = memo(function OmniComposer({
               onStopVoice={handleStopVoice}
             />
           </div>
+
+          <ComposerFooterBar
+            variant={variant}
+            densityTier={resolveFooterDensityTier(composerWidthPx)}
+            effectiveProvider={effectiveProvider}
+            selectedHostId={selectedHostId ?? ""}
+            selectedAgentId={isDraft ? null : selectedAgentId}
+            isPersonalAgentSession={isPersonalAgentSession}
+          />
         </div>
       </div>
     </div>
@@ -2438,22 +2502,14 @@ const ComposerBottomBar = memo(function ComposerBottomBar({
 
         {/* 2. Isolated Agent + Model + Thinking / Fast Selector */}
         <ComposerModelPicker />
-
-        {/* 3. One-Click Account Switcher & Multi-Account Sign-In */}
-        {!isPersonalAgentSession && (
-          <ComposerAccountPicker
-            hostId={selectedHostId}
-            agentId={selectedAgentId}
-            provider={effectiveProvider}
-            compact={isCompactBar}
-          />
-        )}
       </div>
 
-      {/* Right Cluster: Minimalist PA status or Ambient Context Ring + Access Permissions + Stationary Action Circle */}
+      {/* Right Cluster: Minimalist PA status or Access Permissions + Stationary Action Circle */}
       <div className="flex shrink-0 items-center gap-1">
         {isPersonalAgentSession ? (
-          isTurnBusy && !voiceRecording && Boolean(selectedAgentId) && (
+          isTurnBusy &&
+          !voiceRecording &&
+          Boolean(selectedAgentId) && (
             <SimpleTooltip label={t("composer.stopGeneration")} shortcut="Esc Esc" side="top">
               <button
                 type="button"
@@ -2471,15 +2527,12 @@ const ComposerBottomBar = memo(function ComposerBottomBar({
             </SimpleTooltip>
           )
         ) : (
-          <>
-            <ContextOccupancyPill />
-            <ComposerModePicker
-              mode={activeMode}
-              onSelectMode={onSelectMode}
-              provider={effectiveProvider}
-              iconOnly={isCompactBar}
-            />
-          </>
+          <ComposerModePicker
+            mode={activeMode}
+            onSelectMode={onSelectMode}
+            provider={effectiveProvider}
+            iconOnly={isCompactBar}
+          />
         )}
 
         <SimpleTooltip

@@ -1,3 +1,4 @@
+import type { ComposerFooterMetricsPref } from "@/lib/composer-footer-prefs";
 import type { ComposerInlineDirective } from "@/lib/slash-commands";
 import type {
   HostSettingsTab,
@@ -47,6 +48,7 @@ import type {
   RichBlockView,
   SessionMode,
   SessionPullRequestView,
+  SessionTelemetrySnapshot,
   SideQuestionAttachment,
   SideQuestionContextStrategy,
   SideQuestionQuote,
@@ -343,6 +345,7 @@ export interface SidePanelTab {
   workspaceId?: string;
   peerAgentId?: string;
   artifactId?: string;
+  sideQuestionThreadKey?: string;
   sideQuestionEntryId?: string;
 }
 
@@ -587,6 +590,7 @@ export interface OrbitUiState {
 
   // Incremental stage projections keyed by `hostId::agentId` + Rust sidebar tree + slash commands
   stages: Record<string, WindowedAgentStageView>;
+  sessionTelemetryByScope: Record<string, SessionTelemetrySnapshot>;
   sidebarView: FleetSidebarView | null;
   stageRunningSubagentMeta: Record<string, readonly StageRunningSubagentRef[]>;
   slashCommands: SlashCommandView[];
@@ -814,6 +818,7 @@ export interface OrbitUiState {
   notifyQuietEndHour: number;
   stepDisplayMode: StepDisplayMode;
   coalesceExploration: boolean;
+  composerFooterMetrics: ComposerFooterMetricsPref;
   worktreeBranchPrefix: string;
   preferredEditor: ExternalEditorKind | null;
   voiceInputDeviceId: string | null;
@@ -850,6 +855,7 @@ export interface PersistedPrefs {
   notifyQuietEndHour?: number;
   stepDisplayMode?: StepDisplayMode;
   coalesceExploration?: boolean;
+  composerFooterMetrics?: Partial<ComposerFooterMetricsPref>;
   worktreeBranchPrefix?: string;
   preferredEditor?: ExternalEditorKind | null;
   voiceInputDeviceId?: string | null;

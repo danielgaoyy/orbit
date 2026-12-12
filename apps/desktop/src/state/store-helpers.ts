@@ -1,4 +1,5 @@
 import { preferenceDefaults } from "./preference-defaults";
+import { normalizeComposerFooterMetrics } from "@/lib/composer-footer-prefs";
 import {
   type SettingsSection,
   type SettingsSectionTarget,
@@ -31,6 +32,10 @@ import {
   SIDE_PANEL_DEFAULT_WIDTH_PX,
   clampSidebarPrefWidth,
 } from "@/lib/workspace-layout";
+import {
+  doesSideQuestionScopeBelongToBase,
+  parseSideQuestionStateScopeKey,
+} from "./side-panel-scope";
 import type {
   FileViewCacheEntry,
   OrbitUiState,
@@ -172,6 +177,7 @@ export function buildPersistedPrefsPayload(snap: OrbitUiState): PersistedPrefs {
     notifyQuietEndHour: snap.notifyQuietEndHour,
     stepDisplayMode: snap.stepDisplayMode,
     coalesceExploration: snap.coalesceExploration,
+    composerFooterMetrics: snap.composerFooterMetrics,
     worktreeBranchPrefix: snap.worktreeBranchPrefix,
     preferredEditor: snap.preferredEditor,
     voiceInputDeviceId: snap.voiceInputDeviceId,
@@ -496,6 +502,21 @@ export function omitRecordKeys<T>(
  * (`composerDrafts`, `slashDirectives`, `inlineMentions`, `contextItems`,
  * `pastedAttachments`, `diffQuotes`) plus optional `sideQuestionDrafts`.
  */
+export function omitSideQuestionScopeKeys<T>(
+  record: Record<string, T>,
+  baseKeys: ReadonlySet<string>,
+): Record<string, T> {
+  if (baseKeys.size === 0) return record;
+  let next: Record<string, T> | null = null;
+  for (const key of Object.keys(record)) {
+    if (baseKeys.has(key) || baseKeys.has(parseSideQuestionStateScopeKey(key).baseScope)) {
+      if (!next) next = { ...record };
+      delete next[key];
+    }
+  }
+  return next ?? record;
+}
+
 export function omitComposerScopeMaps(
   s: Pick<
     OrbitUiState,
@@ -516,7 +537,7 @@ export function omitComposerScopeMaps(
     contextItems: omitRecordKeys(s.contextItems, keysToRemove),
     pastedAttachments: omitRecordKeys(s.pastedAttachments, keysToRemove),
     diffQuotes: omitRecordKeys(s.diffQuotes, keysToRemove),
-    sideQuestionDrafts: omitRecordKeys(s.sideQuestionDrafts, keysToRemove),
+    sideQuestionDrafts: omitSideQuestionScopeKeys(s.sideQuestionDrafts, keysToRemove),
   };
 }
 
@@ -560,19 +581,23 @@ export function purgeThreadScopeMaps(
     archivedThreads: omitRecordKeys(s.archivedThreads, keys),
     threadCustomTitles: omitRecordKeys(s.threadCustomTitles, keys),
     stages: omitRecordKeys(s.stages, keys),
+    sessionTelemetryByScope: omitRecordKeys(s.sessionTelemetryByScope, keys),
     stageRunningSubagentMeta: omitRecordKeys(s.stageRunningSubagentMeta, keys),
     ...omitComposerScopeMaps(s, keys),
     queuedPrompts: omitRecordKeys(s.queuedPrompts, keys),
     ...(opts?.includeSideQuestions
       ? {
-          sideQuestionsByScope: omitRecordKeys(s.sideQuestionsByScope, keys),
-          sideQuestionMetaByScope: omitRecordKeys(s.sideQuestionMetaByScope, keys),
-          sideQuestionModelOverrideByScope: omitRecordKeys(
+          sideQuestionsByScope: omitSideQuestionScopeKeys(s.sideQuestionsByScope, keys),
+          sideQuestionMetaByScope: omitSideQuestionScopeKeys(s.sideQuestionMetaByScope, keys),
+          sideQuestionModelOverrideByScope: omitSideQuestionScopeKeys(
             s.sideQuestionModelOverrideByScope,
             keys,
           ),
-          sideQuestionQuotesByScope: omitRecordKeys(s.sideQuestionQuotesByScope, keys),
-          sideQuestionAttachmentsByScope: omitRecordKeys(s.sideQuestionAttachmentsByScope, keys),
+          sideQuestionQuotesByScope: omitSideQuestionScopeKeys(s.sideQuestionQuotesByScope, keys),
+          sideQuestionAttachmentsByScope: omitSideQuestionScopeKeys(
+            s.sideQuestionAttachmentsByScope,
+            keys,
+          ),
           sessionCreatedPrs: omitRecordKeys(s.sessionCreatedPrs, keys),
           rewoundSessions: omitRecordKeys(s.rewoundSessions, keys),
         }
@@ -647,12 +672,15 @@ export function collectRemotelyArchivedDraftScopes(
       if (!ag.archived_at_rfc3339 || isAgentForegroundRunning(ag)) continue;
       const scopeKey = threadScopeKey(hostId, ag.agent_id);
       if (scopeKey === activeScopeKey) continue;
+      const hasSideDraft = Object.keys(s.sideQuestionDrafts).some((k) =>
+        doesSideQuestionScopeBelongToBase(k, scopeKey),
+      );
       if (
         scopeKey in s.composerDrafts ||
         scopeKey in s.slashDirectives ||
         scopeKey in s.pastedAttachments ||
         scopeKey in s.diffQuotes ||
-        scopeKey in s.sideQuestionDrafts
+        hasSideDraft
       ) {
         keysToPrune.add(scopeKey);
       }
@@ -828,6 +856,7 @@ export function createDefaultInitialState(
     promptHistory: initialPrefs.promptHistory ?? [],
 
     stages: {},
+    sessionTelemetryByScope: {},
     sidebarView: null,
     stageRunningSubagentMeta: {},
     slashCommands: [],
@@ -1004,6 +1033,7 @@ export function createDefaultInitialState(
       preferenceDefaults.stepDisplayMode,
       preferenceDefaults.coalesceExploration,
     ),
+    composerFooterMetrics: normalizeComposerFooterMetrics(initialPrefs.composerFooterMetrics),
     worktreeBranchPrefix: initialPrefs.worktreeBranchPrefix ?? preferenceDefaults.worktreeBranchPrefix,
     preferredEditor: initialPrefs.preferredEditor ?? preferenceDefaults.preferredEditor,
     voiceInputDeviceId:

@@ -481,6 +481,7 @@ fn workspace_file_and_side_question_wire_roundtrip() {
         quotes: Vec::new(),
         force_fresh_fork: false,
         entry_id: Some("sqe_1".into()),
+        thread_key: Some("sq_1".into()),
         rich_events: true,
     }));
     let encoded2 = side_req.encode_zstd(3).expect("encode side question");
@@ -489,6 +490,7 @@ fn workspace_file_and_side_question_wire_roundtrip() {
             assert_eq!(req.request_id, req_id);
             assert_eq!(req.provider, ProviderKind::ClaudeCode);
             assert_eq!(req.question, "Why did we use RwLock here?");
+            assert_eq!(req.thread_key.as_deref(), Some("sq_1"));
             assert!(req.rich_events);
         }
         other => panic!("unexpected variant: {other:?}"),
@@ -505,7 +507,8 @@ fn workspace_file_and_side_question_wire_roundtrip() {
     .expect("decode legacy ask_side_question");
     assert!(matches!(
         legacy_side_req,
-        WireMessage::AskSideQuestion(ref req) if !req.rich_events && !req.force_fresh_fork
+        WireMessage::AskSideQuestion(ref req)
+            if !req.rich_events && !req.force_fresh_fork && req.thread_key.is_none()
     ));
 
     let side_ev = WireMessage::SideQuestionEvent {
@@ -1660,6 +1663,105 @@ fn usage_insights_and_context_occupancy_wire_roundtrip() {
                 ],
             },
         },
+        WireMessage::GetSessionTelemetry {
+            request_id: req_id,
+            agent_id: "ag_tel".into(),
+        },
+        WireMessage::SessionTelemetryResponse {
+            request_id: req_id,
+            telemetry: Box::new(SessionTelemetrySnapshot {
+                agent_id: "ag_tel".into(),
+                last_turn: Some(TurnTelemetry {
+                    output_tps: Some(74.2),
+                    ttft_ms: Some(610),
+                    active_generation_ms: 3_500,
+                    total_duration_ms: 9_800,
+                    steps: 5,
+                    model_duration_ms: 5_100,
+                    tool_duration_ms: 4_700,
+                    ttft_sum_ms: 3_050,
+                    ttft_samples: 5,
+                    input_tokens: 8_400,
+                    output_tokens: 260,
+                    cache_read_tokens: 6_200,
+                    cache_write_tokens: 400,
+                    estimated_cost_usd: 0.025,
+                    cost_is_official: true,
+                    is_streaming: false,
+                    is_estimated: false,
+                    model: Some("claude-opus-4-6".into()),
+                    updated_at_ms: 1_760_000_123_000,
+                }),
+                session_usage: SessionUsage {
+                    agent_id: "ag_tel".into(),
+                    turns: 4,
+                    input_tokens: 24_000,
+                    output_tokens: 1_100,
+                    cache_read_tokens: 18_000,
+                    cache_write_tokens: 900,
+                    estimated_cost_usd: 0.11,
+                    cache_savings_usd: 0.045,
+                },
+                session_stats: SessionTelemetryStats {
+                    turns: 4,
+                    steps: 14,
+                    model_duration_ms: 18_000,
+                    tool_duration_ms: 24_000,
+                    active_generation_ms: 14_000,
+                    ttft_sum_ms: 8_400,
+                    ttft_samples: 14,
+                    output_tps: Some(78.6),
+                    input_tokens: 24_000,
+                    output_tokens: 1_100,
+                    cache_read_tokens: 18_000,
+                    cache_write_tokens: 900,
+                    cost_usd: 0.11,
+                    cache_savings_usd: 0.045,
+                    cost_is_official: true,
+                },
+            }),
+        },
+        WireMessage::SessionTelemetryUpdated {
+            telemetry: Box::new(SessionTelemetrySnapshot {
+                agent_id: "ag_tel".into(),
+                last_turn: Some(TurnTelemetry {
+                    output_tps: Some(81.0),
+                    ttft_ms: Some(450),
+                    active_generation_ms: 1_200,
+                    total_duration_ms: 1_650,
+                    steps: 2,
+                    model_duration_ms: 1_650,
+                    tool_duration_ms: 0,
+                    ttft_sum_ms: 900,
+                    ttft_samples: 2,
+                    input_tokens: 0,
+                    output_tokens: 97,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    cost_is_official: false,
+                    is_streaming: true,
+                    is_estimated: true,
+                    model: Some("claude-opus-4-6".into()),
+                    updated_at_ms: 1_760_000_200_000,
+                }),
+                session_usage: SessionUsage {
+                    agent_id: "ag_tel".into(),
+                    ..Default::default()
+                },
+                session_stats: SessionTelemetryStats {
+                    turns: 1,
+                    steps: 2,
+                    model_duration_ms: 1_650,
+                    active_generation_ms: 1_200,
+                    ttft_sum_ms: 900,
+                    ttft_samples: 2,
+                    output_tps: Some(81.0),
+                    output_tokens: 97,
+                    ..Default::default()
+                },
+            }),
+        },
     ];
 
     for msg in messages {
@@ -2707,6 +2809,45 @@ fn git_collab_wire_messages_roundtrip_and_preserve_json_shapes() {
         WireMessage::GitGenerateCommitMessage {
             request_id: req_id,
             cwd: "/repo".into(),
+        },
+        WireMessage::GitListBranches {
+            request_id: req_id,
+            cwd: "/repo".into(),
+        },
+        WireMessage::GitCheckoutBranch {
+            request_id: req_id,
+            cwd: "/repo".into(),
+            branch: "feat/branch-picker".into(),
+            create: true,
+            start_point: Some("main".into()),
+        },
+        WireMessage::GitBranchCheckedOut {
+            request_id: req_id,
+            cwd: "/repo".into(),
+            result: Box::new(GitCheckoutBranchResult {
+                branch: "feat/branch-picker".into(),
+                created: true,
+                previous_branch: Some("main".into()),
+            }),
+            status: None,
+        },
+        WireMessage::GitCollabResponse {
+            request_id: req_id,
+            cwd: "/repo".into(),
+            payload: Box::new(GitCollabQueryResult::Branches(GitBranchListResult {
+                current_branch: Some("main".into()),
+                detached_head: false,
+                is_worktree: false,
+                branches: vec![GitBranchInfo {
+                    name: "main".into(),
+                    is_current: true,
+                    is_remote: false,
+                    upstream: Some("origin/main".into()),
+                    commit_sha: Some("abc1234".into()),
+                    committer_date: Some("2026-12-11T12:00:00Z".into()),
+                    checked_out_worktree_path: None,
+                }],
+            })),
         },
         WireMessage::GitCollabResponse {
             request_id: req_id,

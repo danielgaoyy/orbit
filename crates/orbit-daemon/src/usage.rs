@@ -423,14 +423,15 @@ pub fn estimate_at(
     (cost.max(0.0), savings.max(0.0))
 }
 
-pub(crate) fn record_cost(
+pub(crate) fn record_cost_with_metrics(
     store: &OrbitStore,
     home: &Path,
     entry: &orbit_protocol::UsageLedgerEntry,
+    metrics: Option<&orbit_store::TurnTimingMetrics>,
     tx: &tokio::sync::broadcast::Sender<crate::manager::DaemonBroadcast>,
 ) -> Result<(), StoreError> {
     use chrono::Datelike;
-    store.record_usage_entry(entry)?;
+    store.record_usage_entry_with_metrics(entry, metrics)?;
     let cfg = crate::DaemonPersistedConfig::load(home);
     let Some(now) = DateTime::from_timestamp_millis(entry.recorded_at_ms) else {
         return Ok(());

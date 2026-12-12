@@ -651,6 +651,8 @@ pub struct AskSideQuestionRequest {
     pub force_fresh_fork: bool,
     #[serde(default)]
     pub entry_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +670,8 @@ pub struct WarmSideSessionRequest {
     pub effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub fast_mode: Option<bool>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +694,8 @@ pub struct PromoteSideQuestionRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1193,29 +1199,44 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
             ..
         } => {
             if incoming.seq > 0 {
-                // Replace optimistic `seq == 0` UserPrompt with matching message_id first, then text
-                if !inc_mid.is_empty()
-                    && let Some((idx, opt_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
-                        let ev = ev.as_event();
-                        ev.seq == 0
-                            && matches!(
-                                &ev.payload,
-                                TimelinePayload::UserPrompt { message_id, .. } if message_id == inc_mid
-                            )
+                // Replace optimistic `seq == 0` UserPrompt with matching message_id first, then text,
+                // keeping strictly monotonic `seq` ordering (never leaving a committed prompt after
+                // an earlier orphaned `seq == 0` local entry or higher-seq events).
+                let matched_idx = (!inc_mid.is_empty())
+                    .then(|| {
+                        list.iter().position(|ev| {
+                            let ev = ev.as_event();
+                            ev.seq == 0
+                                && matches!(
+                                    &ev.payload,
+                                    TimelinePayload::UserPrompt { message_id, .. } if message_id == inc_mid
+                                )
+                        })
                     })
-                {
-                    *opt_slot = T::from_event(incoming);
-                    return idx;
-                }
-                if let Some((idx, opt_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
-                    let ev = ev.as_event();
-                    ev.seq == 0
-                        && matches!(
-                            &ev.payload,
-                            TimelinePayload::UserPrompt { text, .. } if text.trim() == inc_text.trim()
-                        )
-                }) {
-                    *opt_slot = T::from_event(incoming);
+                    .flatten()
+                    .or_else(|| {
+                        list.iter().position(|ev| {
+                            let ev = ev.as_event();
+                            ev.seq == 0
+                                && matches!(
+                                    &ev.payload,
+                                    TimelinePayload::UserPrompt { text, .. } if text.trim() == inc_text.trim()
+                                )
+                        })
+                    });
+                if let Some(idx) = matched_idx {
+                    let preceding_needs_reorder =
+                        list[..idx].iter().any(|ev| ev.as_event().seq == 0);
+                    if preceding_needs_reorder {
+                        list.remove(idx);
+                        let insert_idx = list
+                            .iter()
+                            .position(|ev| ev.as_event().seq == 0)
+                            .unwrap_or(list.len());
+                        list.insert(insert_idx, T::from_event(incoming));
+                        return insert_idx;
+                    }
+                    list[idx] = T::from_event(incoming);
                     return idx;
                 }
             }
@@ -1396,12 +1417,9 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
             *same_seq = T::from_event(incoming);
             return idx;
         }
-        if let Some(first_opt_idx) = list
-            .iter()
-            .position(|ev| is_pending_optimistic_prompt(ev.as_event()))
-        {
-            list.insert(first_opt_idx, T::from_event(incoming));
-            return first_opt_idx;
+        if let Some(insert_idx) = list.iter().position(|ev| ev.as_event().seq == 0) {
+            list.insert(insert_idx, T::from_event(incoming));
+            return insert_idx;
         }
     }
     list.push(T::from_event(incoming));

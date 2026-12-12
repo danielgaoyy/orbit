@@ -433,6 +433,7 @@ impl OrbitMobileCore {
                     quotes: Vec::new(),
                     force_fresh_fork: req.force_fresh_fork,
                     entry_id: req.entry_id,
+                    thread_key: None,
                 },
                 move |ev| listener.on_side_question_event(ev.into()),
             )

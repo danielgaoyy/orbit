@@ -490,6 +490,14 @@ export const orbitIpc = {
     }), p),
   gitGenerateCommitMessage: (p: HostCwd): Promise<T.GitGeneratedCommitMessage> =>
     invokeRequired("git_generate_commit_message", p, "Desktop runtime required to generate commit message."),
+  gitListBranches: (p: HostCwd): Promise<T.GitBranchListResult> =>
+    invokeRequired("git_list_branches", p, "Desktop runtime required to list Git branches."),
+  gitCheckoutBranch: (p: HostCwd & { branch: string; create?: boolean; startPoint?: string | null }): Promise<T.GitCheckoutBranchResult> =>
+    invokeRequired(
+      "git_checkout_branch",
+      { hostId: p.hostId, cwd: p.cwd, branch: p.branch, create: p.create, startPoint: p.startPoint ?? null },
+      "Desktop runtime required to switch Git branches.",
+    ),
 
   // Terminals & Local Desktop
   startTerminal: (hostId: string, cwd: string, cols: number, rows: number): Promise<void> => invokeVoid("start_terminal", { hostId, cwd, cols, rows }),
@@ -644,7 +652,7 @@ export const orbitIpc = {
       tokens: [{ text: line, fg_hex: "#E2E8F0", light_fg_hex: "#24292F", bold: false, italic: false }],
     })), { language, content, maxLines }),
   askSideQuestion: async (params: {
-    hostId: string; agentId: string | null; cwd: string; provider: T.ProviderKind; acpAgentId?: string | null;
+    hostId: string; agentId: string | null; cwd: string; threadKey?: string | null; provider: T.ProviderKind; acpAgentId?: string | null;
     model: string | null; effort?: T.ReasoningEffort | null; fastMode?: boolean | null; question: string;
     contextSummary?: string; attachments?: T.SideQuestionAttachment[]; quotes?: T.SideQuestionQuote[];
     forceFreshFork?: boolean; entryId?: string | null;
@@ -656,28 +664,35 @@ export const orbitIpc = {
     }
     const ch = isTauriRuntime() ? Object.assign(new Channel<T.SideQuestionStreamEvent>(), { onmessage: onEvent }) : { onmessage: onEvent };
     return invoke<string>("ask_side_question", {
-      ...withDefaults(params, { acpAgentId: null, effort: null, fastMode: null, contextSummary: "", attachments: [], quotes: [], entryId: null }),
+      ...withDefaults(params, { threadKey: null, acpAgentId: null, effort: null, fastMode: null, contextSummary: "", attachments: [], quotes: [], entryId: null }),
       forceFreshFork: Boolean(params.forceFreshFork), onEvent: ch,
     });
   },
   warmSideSession: (p: {
-    hostId: string; agentId: string | null; cwd: string; provider: T.ProviderKind; acpAgentId?: string | null;
+    hostId: string; agentId: string | null; cwd: string; threadKey?: string | null; provider: T.ProviderKind; acpAgentId?: string | null;
     model?: string | null; effort?: T.ReasoningEffort | null; fastMode?: boolean | null;
   }): Promise<T.WarmSideSessionResultView> =>
-    invokeOrFallback("warm_side_session", () => ({
-      scope_key: p.agentId ? `agent:${p.agentId}` : `draft:${p.cwd}`, strategy: "context_snapshot", synced_parent_seq: 0, warm: false,
-    }), withDefaults(p, { acpAgentId: null, model: null, effort: null, fastMode: null })),
+    invokeOrFallback("warm_side_session", () => {
+      const base = p.agentId ? `agent:${p.agentId}` : `draft:${p.cwd}`;
+      const tk = p.threadKey?.trim();
+      return {
+        scope_key: tk ? `${base}::${tk}` : base,
+        strategy: "context_snapshot",
+        synced_parent_seq: 0,
+        warm: false,
+      };
+    }, withDefaults(p, { threadKey: null, acpAgentId: null, model: null, effort: null, fastMode: null })),
   cancelSideQuestion: (hostId: string, requestId: string): Promise<void> => invokeVoid("cancel_side_question", { hostId, requestId }),
-  getSideQuestionThread: (hostId: string, agentId: string | null, cwd: string): Promise<T.SideQuestionThreadView | null> =>
-    invokeNullable("get_side_question_thread", { hostId, agentId, cwd }),
-  resetSideQuestionThread: (hostId: string, agentId: string | null, cwd: string, clearHistory: boolean): Promise<void> =>
-    invokeVoid("reset_side_question_thread", { hostId, agentId, cwd, clearHistory }),
+  getSideQuestionThread: (hostId: string, agentId: string | null, cwd: string, threadKey?: string | null): Promise<T.SideQuestionThreadView | null> =>
+    invokeNullable("get_side_question_thread", { hostId, agentId, cwd, threadKey: threadKey ?? null }),
+  resetSideQuestionThread: (hostId: string, agentId: string | null, cwd: string, clearHistory: boolean, threadKey?: string | null): Promise<void> =>
+    invokeVoid("reset_side_question_thread", { hostId, agentId, cwd, clearHistory, threadKey: threadKey ?? null }),
   promoteSideQuestionToSession: (p: {
-    hostId: string; agentId: string | null; cwd: string; worktree?: boolean; branch?: string | null;
+    hostId: string; agentId: string | null; cwd: string; threadKey?: string | null; worktree?: boolean; branch?: string | null;
     baseRef?: string | null; title?: string | null; initialPrompt?: string | null;
   }): Promise<T.ForkAgentResultView> =>
     invokeRequired("promote_side_question_to_session", {
-      ...withDefaults(p, { branch: null, baseRef: null, title: null, initialPrompt: null }),
+      ...withDefaults(p, { threadKey: null, branch: null, baseRef: null, title: null, initialPrompt: null }),
       worktree: Boolean(p.worktree),
     }, "Promote requires an active Orbit runtime."),
   parseMarkdownPreview: (markdown: string, streaming: boolean): Promise<T.RichBlockView[]> =>
@@ -809,6 +824,40 @@ export const orbitIpc = {
       agent_id: agentId, model: "default", context_window_tokens: 200_000, total_used_tokens: 0, occupancy_percent: 0,
       segments: [{ category: "free", label: "Free", tokens: 200_000, percent: 100 }],
     }), { hostId, agentId }),
+  getSessionTelemetry: (hostId: string, agentId: string): Promise<T.SessionTelemetrySnapshot> =>
+    invokeOrFallback("get_session_telemetry", () => ({
+      agent_id: agentId,
+      last_turn: null,
+      session_usage: {
+        agent_id: agentId,
+        turns: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        estimated_cost_usd: 0,
+        cache_savings_usd: 0,
+      },
+      session_stats: {
+        turns: 0,
+        steps: 0,
+        model_duration_ms: 0,
+        tool_duration_ms: 0,
+        active_generation_ms: 0,
+        ttft_sum_ms: 0,
+        ttft_samples: 0,
+        output_tps: null,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_usd: 0,
+        cache_savings_usd: 0,
+        cost_is_official: false,
+      },
+    }), { hostId, agentId }),
+  getCachedSessionTelemetry: (hostId: string, agentId: string): Promise<T.SessionTelemetrySnapshot | null> =>
+    invokeOrFallback<T.SessionTelemetrySnapshot | null>("get_cached_session_telemetry", () => null, { hostId, agentId }),
 
   // Lifecycle Hooks, Goals, Monitors, Triggers, Browser & Workflows
   listLifecycleHooks: (hostId: string, cwd: string | null): Promise<T.LifecycleHooksSnapshotView> =>

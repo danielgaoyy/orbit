@@ -10,6 +10,7 @@
 //! - 100% strict XML/HTML entity escaping on every text/identifier/operator payload; only
 //!   static allowlisted MathML Core tags and attributes are ever emitted (XSS-proof).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -36,14 +37,23 @@ pub enum MathDisplay {
 /// should be rendered as a display math block rather than a syntax-highlighted code listing.
 /// Full LaTeX document sources (`\documentclass` / `\begin{document}`) remain code blocks.
 pub fn is_math_code_fence_lang(language: &str, raw_code: &str) -> bool {
-    let lang = language.trim().to_ascii_lowercase();
-    match lang.as_str() {
-        "math" | "katex" => true,
-        "latex" | "tex" => {
-            !raw_code.contains("\\documentclass") && !raw_code.contains("\\begin{document}")
-        }
-        _ => false,
+    let lang = language.trim();
+    if lang.eq_ignore_ascii_case("math") || lang.eq_ignore_ascii_case("katex") {
+        true
+    } else if lang.eq_ignore_ascii_case("latex") || lang.eq_ignore_ascii_case("tex") {
+        !raw_code.contains("\\documentclass") && !raw_code.contains("\\begin{document}")
+    } else {
+        false
     }
+}
+
+/// Zero-copy fast-path variant of [`preprocess_markdown_math`] that borrows `markdown` directly
+/// when no `\(` or `\[` LaTeX delimiters are present.
+pub(crate) fn preprocess_markdown_math_cow(markdown: &str) -> Cow<'_, str> {
+    if !markdown.contains("\\(") && !markdown.contains("\\[") {
+        return Cow::Borrowed(markdown);
+    }
+    Cow::Owned(preprocess_markdown_math_owned(markdown))
 }
 
 /// Normalize standard LaTeX math delimiters `\( ... \)` → `$...$` and `\[ ... \]` → `$$...$$`
@@ -55,10 +65,10 @@ pub fn is_math_code_fence_lang(language: &str, raw_code: &str) -> bool {
 /// - Existing `$...$` and `$$...$$` spans
 /// - Escaped `\$`, `\\(`, `\\[` sequences
 pub fn preprocess_markdown_math(markdown: &str) -> String {
-    if !markdown.contains("\\(") && !markdown.contains("\\[") {
-        return markdown.to_string();
-    }
+    preprocess_markdown_math_cow(markdown).into_owned()
+}
 
+fn preprocess_markdown_math_owned(markdown: &str) -> String {
     let bytes = markdown.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 32);

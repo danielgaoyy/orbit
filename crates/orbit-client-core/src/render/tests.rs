@@ -959,7 +959,7 @@ fn rich_blocks_emit_deterministic_content_hash_and_detect_streaming_highlight_tr
 fn code_highlight_lru_cache_promotes_hot_entries_past_eviction_and_returns_shared_arc() {
     let mut lru = CodeHighlightLruCache::with_capacity(3);
     let mk_key = |idx: u64| CodeHighlightCacheKey {
-        lang_token: "rs".into(),
+        lang_hash: fnv1a_64(b"rs"),
         content_hash: idx,
         content_len: 10,
         max_highlighted_lines: 250,
@@ -977,28 +977,31 @@ fn code_highlight_lru_cache_promotes_hot_entries_past_eviction_and_returns_share
         }])
     };
 
-    lru.insert(mk_key(1), "code_1", mk_lines(1));
-    lru.insert(mk_key(2), "code_2", mk_lines(2));
-    lru.insert(mk_key(3), "code_3", mk_lines(3));
+    lru.insert(mk_key(1), "rs", "code_1", mk_lines(1));
+    lru.insert(mk_key(2), "rs", "code_2", mk_lines(2));
+    lru.insert(mk_key(3), "rs", "code_3", mk_lines(3));
     assert_eq!(lru.total_entries, 3);
+
+    // Same hash bucket with a different language token must miss instead of colliding.
+    assert!(lru.get(mk_key(1), "ts", "code_1").is_none());
 
     // Promote key 1 to MRU via `get()`. Under FIFO it would have been evicted next;
     // under true LRU, untouched key 2 MUST be evicted instead!
-    let hit_1 = lru.get(&mk_key(1), "code_1").expect("key 1 hit");
+    let hit_1 = lru.get(mk_key(1), "rs", "code_1").expect("key 1 hit");
     assert_eq!(hit_1[0].line_number, 1);
 
-    lru.insert(mk_key(4), "code_4", mk_lines(4));
+    lru.insert(mk_key(4), "rs", "code_4", mk_lines(4));
     assert_eq!(lru.total_entries, 3);
     assert!(
-        lru.get(&mk_key(1), "code_1").is_some(),
+        lru.get(mk_key(1), "rs", "code_1").is_some(),
         "hot entry promoted by get() must survive LRU eviction"
     );
     assert!(
-        lru.get(&mk_key(2), "code_2").is_none(),
+        lru.get(mk_key(2), "rs", "code_2").is_none(),
         "least-recently-used entry must be evicted first"
     );
-    assert!(lru.get(&mk_key(3), "code_3").is_some());
-    assert!(lru.get(&mk_key(4), "code_4").is_some());
+    assert!(lru.get(mk_key(3), "rs", "code_3").is_some());
+    assert!(lru.get(mk_key(4), "rs", "code_4").is_some());
 
     // Global highlight cache returns the exact same `Arc` pointer on repeated hits (zero Vec clone).
     let sample = "fn add(a: i32, b: i32) -> i32 { a + b }\n";
@@ -1057,4 +1060,64 @@ fn parses_markdown_and_html_images_videos_and_audio_into_media_blocks() {
             ("voice/note.mp3", "Voice note", "audio"),
         ]
     );
+}
+
+#[test]
+fn terminal_incremental_scrollback_matches_bulk_reference_across_overflow_alt_screen_and_deltas() {
+    let mut incremental = TerminalGridEmulator::new(80, 24);
+    let mut bulk = TerminalGridEmulator::new(80, 24);
+    let mut all_bytes = Vec::new();
+
+    // Exceed 2000-line scrollback capacity using mixed single-line and multi-line chunks
+    for i in 1..=2150usize {
+        let line = format!("\x1b[32mline-{i:04}\x1b[0m payload\r\n");
+        all_bytes.extend_from_slice(line.as_bytes());
+        incremental.process(line.as_bytes());
+    }
+    bulk.process(&all_bytes);
+
+    assert_eq!(incremental.scrollback_lines().len(), 2000);
+    assert_eq!(incremental.scrollback_lines(), bulk.scrollback_lines());
+    assert_eq!(incremental.snapshot(), bulk.snapshot());
+
+    // In-place row update without scrolling must omit scrollback_lines in delta
+    let rev_before_inplace = incremental.revision();
+    incremental.process(b"\x1b[1;1H\x1b[1;31mSTATUS-OK\x1b[0m");
+    let inplace_delta = incremental.snapshot_with_delta_for_slot(1, rev_before_inplace);
+    assert!(!inplace_delta.reset);
+    assert_eq!(inplace_delta.changed_rows.len(), 1);
+    assert_eq!(inplace_delta.changed_rows[0].row_index, 0);
+    assert!(
+        inplace_delta.scrollback_lines.is_none(),
+        "in-place viewport edit without scroll must omit scrollback_lines"
+    );
+
+    // Scrolling 1 new line off top must include updated scrollback_lines in delta
+    let rev_before_scroll = incremental.revision();
+    incremental.process(b"\x1b[24;1H\r\nscrolled-tail-2151\r\n");
+    let scroll_delta = incremental.snapshot_with_delta_for_slot(1, rev_before_scroll);
+    assert!(!scroll_delta.reset);
+    assert!(scroll_delta.scrollback_lines.is_some());
+    assert_eq!(incremental.scrollback_lines().len(), 2000);
+
+    // Alternate screen enter + scroll + exit must preserve primary scrollback cleanly
+    let saved_sb = incremental.scrollback_lines().to_vec();
+    incremental.process(b"\x1b[?1049h\x1b[2Jalt-screen-line\r\n");
+    assert!(incremental.scrollback_lines().is_empty());
+    incremental.process(b"\x1b[?1049l");
+    assert_eq!(incremental.scrollback_lines(), saved_sb.as_slice());
+
+    // CSI 3 J (clear scrollback) followed immediately by new lines in the same chunk
+    let mut mixed_clear = b"\x1b[3J\x1b[2J\x1b[H".to_vec();
+    for i in 1..=35 {
+        mixed_clear.extend_from_slice(format!("fresh-{i}\r\n").as_bytes());
+    }
+    incremental.process(&mixed_clear);
+    let mut ref_after_clear = TerminalGridEmulator::new(80, 24);
+    ref_after_clear.process(&mixed_clear);
+    assert_eq!(
+        incremental.scrollback_lines(),
+        ref_after_clear.scrollback_lines()
+    );
+    assert_eq!(incremental.snapshot(), ref_after_clear.snapshot());
 }

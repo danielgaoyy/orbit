@@ -143,10 +143,7 @@ export function sideQuestionScopeKey(
 }
 
 export function composerScopeKey(s: OrbitUiState): string {
-  if (s.isDraftNewSession || !s.selectedAgentId) {
-    return `draft::${s.selectedHostId ?? "none"}`;
-  }
-  return `${s.selectedHostId ?? "none"}::${s.selectedAgentId}`;
+  return sideQuestionScopeKey(s);
 }
 
 export function loadPrefs(): PersistedPrefs {

@@ -3319,6 +3319,20 @@ fn host_agent_has_running_subagents(state: &HostMemoryState, parent_agent_id: &s
         .contains(&(host_id.clone(), parent_agent_id.to_string()))
 }
 
+fn agent_has_armed_timer(state: &HostMemoryState, agent_id: &str) -> bool {
+    if state
+        .agents
+        .get(agent_id)
+        .is_some_and(|ag| ag.archived_at.is_some() || matches!(ag.status, AgentStatus::Closed))
+    {
+        return false;
+    }
+    state
+        .conditional_timers
+        .iter()
+        .any(|t| t.agent_id == agent_id && t.state.is_armed())
+}
+
 fn collect_agents_with_armed_timers(state: &HostMemoryState) -> HashSet<String> {
     state
         .conditional_timers
@@ -3353,6 +3367,23 @@ fn annotate_agent_card_queue_state(card: &mut AgentCardView, h: &HostMemoryState
     {
         card.rejected_queue_ids = rejs.clone();
     }
+}
+
+fn agent_has_active_goal(state: &HostMemoryState, agent_id: &str) -> bool {
+    let eligible = state.agents.get(agent_id).is_some_and(|ag| {
+        ag.archived_at.is_none()
+            && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+    });
+    if !eligible {
+        return false;
+    }
+    state.goal_runs.iter().any(|g| {
+        g.agent_id == agent_id
+            && matches!(
+                g.status,
+                orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
+            )
+    })
 }
 
 fn collect_agents_with_active_goals(state: &HostMemoryState) -> HashSet<String> {

@@ -98,6 +98,8 @@ import {
 } from "../side-panel-scope";
 import { selectPersonalAgentRef } from "../selectors/personal-agent-selectors";
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
 function deepEqualJson(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
@@ -108,23 +110,29 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
   if (aIsArray) {
     const arrA = a as unknown[];
     const arrB = b as unknown[];
-    if (arrA.length !== arrB.length) return false;
-    for (let i = 0; i < arrA.length; i += 1) {
+    const len = arrA.length;
+    if (len !== arrB.length) return false;
+    for (let i = 0; i < len; i += 1) {
       if (!deepEqualJson(arrA[i], arrB[i])) return false;
     }
     return true;
   }
   const recA = a as Record<string, unknown>;
   const recB = b as Record<string, unknown>;
-  const keysA = Object.keys(recA);
-  const keysB = Object.keys(recB);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i += 1) {
-    const k = keysA[i];
-    if (!Object.prototype.hasOwnProperty.call(recB, k)) return false;
+  let countA = 0;
+  for (const k in recA) {
+    if (!hasOwn.call(recA, k)) continue;
+    countA += 1;
+    if (!hasOwn.call(recB, k)) return false;
     if (!deepEqualJson(recA[k], recB[k])) return false;
   }
-  return true;
+  let countB = 0;
+  for (const k in recB) {
+    if (!hasOwn.call(recB, k)) continue;
+    countB += 1;
+    if (countB > countA) return false;
+  }
+  return countA === countB;
 }
 
 function stabilizeRecord<T>(
@@ -133,23 +141,50 @@ function stabilizeRecord<T>(
 ): Record<string, T> | undefined {
   if (prev === next) return prev;
   if (!prev || !next) return next;
-  const nextKeys = Object.keys(next);
-  const prevKeys = Object.keys(prev);
-  let allSame = nextKeys.length === prevKeys.length;
+  let prevKeyCount = 0;
+  for (const k in prev) {
+    if (hasOwn.call(prev, k)) prevKeyCount += 1;
+  }
+  let nextKeyCount = 0;
+  let allSame = true;
   let reusedAny = false;
-  const merged: Record<string, T> = {};
-  for (let i = 0; i < nextKeys.length; i += 1) {
-    const k = nextKeys[i];
-    if (Object.prototype.hasOwnProperty.call(prev, k) && deepEqualJson(prev[k], next[k])) {
-      merged[k] = prev[k];
+  let merged: Record<string, T> | null = null;
+  for (const k in next) {
+    if (!hasOwn.call(next, k)) continue;
+    nextKeyCount += 1;
+    const nextVal = next[k];
+    if (hasOwn.call(prev, k) && deepEqualJson(prev[k], nextVal)) {
       reusedAny = true;
+      if (merged !== null) {
+        merged[k] = prev[k];
+      }
     } else {
-      merged[k] = next[k];
+      if (merged === null) {
+        merged = {};
+        if (reusedAny) {
+          for (const pk in next) {
+            if (pk === k) break;
+            if (hasOwn.call(next, pk) && hasOwn.call(prev, pk)) {
+              merged[pk] = prev[pk];
+            }
+          }
+        }
+      }
+      merged[k] = nextVal;
       allSame = false;
     }
   }
-  if (allSame) return prev;
-  return reusedAny ? merged : next;
+  if (allSame && nextKeyCount === prevKeyCount) return prev;
+  if (!reusedAny) return next;
+  if (merged !== null) return merged;
+  // Every surviving key in `next` matched `prev`, but `prev` had extra removed keys.
+  const narrowed: Record<string, T> = {};
+  for (const k in next) {
+    if (hasOwn.call(next, k)) {
+      narrowed[k] = prev[k];
+    }
+  }
+  return narrowed;
 }
 
 function stabilizeArrayByKey<T>(
@@ -158,31 +193,73 @@ function stabilizeArrayByKey<T>(
   keyOf: (item: T) => string,
 ): T[] {
   if (prev === next) return prev as T[];
-  if (prev.length === 0 || next.length === 0) {
-    return prev.length === next.length ? (prev as T[]) : (next as T[]);
+  const prevLen = prev.length;
+  const nextLen = next.length;
+  if (prevLen === 0 || nextLen === 0) {
+    return prevLen === nextLen ? (prev as T[]) : (next as T[]);
   }
+
+  // Fast in-order path: avoids allocating `Map` and `merged` on steady-state or in-place heartbeats.
+  if (prevLen === nextLen) {
+    let merged: T[] | null = null;
+    let reusedAny = false;
+    let orderMismatchIdx = -1;
+    for (let i = 0; i < nextLen; i += 1) {
+      const prevItem = prev[i];
+      const nextItem = next[i];
+      if (keyOf(prevItem) !== keyOf(nextItem)) {
+        orderMismatchIdx = i;
+        break;
+      }
+      if (deepEqualJson(prevItem, nextItem)) {
+        reusedAny = true;
+        if (merged !== null) merged[i] = prevItem;
+      } else {
+        if (merged === null) {
+          merged = prev.slice(0, nextLen);
+        }
+        merged[i] = nextItem;
+      }
+    }
+    if (orderMismatchIdx === -1) {
+      if (merged === null) return prev as T[];
+      return reusedAny ? merged : (next as T[]);
+    }
+    // Fall through to keyed lookup from `orderMismatchIdx` while keeping earlier matches.
+    const prevByKey = new Map<string, T>();
+    for (let i = 0; i < prevLen; i += 1) {
+      prevByKey.set(keyOf(prev[i]), prev[i]);
+    }
+    const out = merged ?? prev.slice(0, nextLen);
+    for (let i = orderMismatchIdx; i < nextLen; i += 1) {
+      const item = next[i];
+      const prevItem = prevByKey.get(keyOf(item));
+      if (prevItem !== undefined && deepEqualJson(prevItem, item)) {
+        out[i] = prevItem;
+        reusedAny = true;
+      } else {
+        out[i] = item;
+      }
+    }
+    return reusedAny ? out : (next as T[]);
+  }
+
   const prevByKey = new Map<string, T>();
-  for (let i = 0; i < prev.length; i += 1) {
+  for (let i = 0; i < prevLen; i += 1) {
     prevByKey.set(keyOf(prev[i]), prev[i]);
   }
-  let allSameOrderAndRef = prev.length === next.length;
   let reusedAny = false;
-  const merged = new Array<T>(next.length);
-  for (let i = 0; i < next.length; i += 1) {
+  const merged = new Array<T>(nextLen);
+  for (let i = 0; i < nextLen; i += 1) {
     const item = next[i];
     const prevItem = prevByKey.get(keyOf(item));
     if (prevItem !== undefined && deepEqualJson(prevItem, item)) {
       merged[i] = prevItem;
       reusedAny = true;
-      if (prev[i] !== prevItem) {
-        allSameOrderAndRef = false;
-      }
     } else {
       merged[i] = item;
-      allSameOrderAndRef = false;
     }
   }
-  if (allSameOrderAndRef) return prev as T[];
   return reusedAny ? merged : (next as T[]);
 }
 

@@ -3871,11 +3871,20 @@ impl WireMessage {
         }
     }
 
+    /// Single-monomorphization JSON writer (`#[inline(never)]`) so downstream crates do not
+    /// duplicate `WireMessage::serialize` across every crate and codegen unit.
+    #[inline(never)]
+    fn write_json_to_vec(&self, buf: &mut Vec<u8>) -> Result<(), serde_json::Error> {
+        serde_json::to_writer(buf, self)
+    }
+
     /// Single-monomorphization JSON byte encoder (`#[inline(never)]`) so downstream crates do not
     /// duplicate `WireMessage::serialize` across every crate and codegen unit.
     #[inline(never)]
     pub fn to_json_vec(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+        let mut buf = Vec::with_capacity(128);
+        self.write_json_to_vec(&mut buf)?;
+        Ok(buf)
     }
 
     /// Single-monomorphization JSON string encoder built on [`Self::to_json_vec`].
@@ -3900,21 +3909,17 @@ impl WireMessage {
     }
 
     pub fn encode_e2ee(&self, compressed: bool) -> Result<Vec<u8>, ProtocolError> {
-        let mut frame = Vec::new();
         if compressed {
             #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
             {
-                frame.push(E2EE_FRAME_WIRE);
-                frame.extend(self.encode_zstd(3)?);
-                return Ok(frame);
+                return zstd_codec::encode_wire_message(self, 3, Some(E2EE_FRAME_WIRE));
             }
             #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
             return Err(ProtocolError::UnsupportedWireFrame(E2EE_FRAME_WIRE));
         }
-        let json = self.to_json_vec()?;
-        frame.reserve(1 + json.len());
+        let mut frame = Vec::with_capacity(128);
         frame.push(E2EE_FRAME_WIRE_JSON);
-        frame.extend_from_slice(&json);
+        self.write_json_to_vec(&mut frame)?;
         Ok(frame)
     }
 
@@ -3934,29 +3939,230 @@ impl WireMessage {
     /// Encode message as Zstd-compressed JSON bytes for cross-border / mobile bandwidth efficiency.
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
     pub fn encode_zstd(&self, level: i32) -> Result<Vec<u8>, ProtocolError> {
-        let json = self.to_json_vec()?;
-        Ok(zstd::encode_all(json.as_slice(), level)?)
+        zstd_codec::encode_wire_message(self, level, None)
     }
 
-    /// Decode a Zstd-compressed WireMessage (with a 32 MiB anti-bomb cap).
+    /// Decode a Zstd-compressed WireMessage (with a 40 MiB anti-bomb cap).
     #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
     pub fn decode_zstd(compressed: &[u8]) -> Result<Self, ProtocolError> {
-        use std::io::Read;
-        let decoder = zstd::Decoder::new(compressed)?;
-        let mut decompressed = Vec::new();
-        decoder
-            .take((MAX_ZSTD_WIRE_DECODE_BYTES as u64) + 1)
-            .read_to_end(&mut decompressed)?;
-        if decompressed.len() > MAX_ZSTD_WIRE_DECODE_BYTES {
-            return Err(ProtocolError::Compression(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "zstd wire payload exceeds {} MiB limit",
-                    MAX_ZSTD_WIRE_DECODE_BYTES / (1024 * 1024)
-                ),
-            )));
+        zstd_codec::decode_wire_message(compressed)
+    }
+}
+
+#[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+mod zstd_codec {
+    use std::cell::RefCell;
+    use std::io;
+
+    use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
+
+    use super::{MAX_ZSTD_WIRE_DECODE_BYTES, ProtocolError, WireMessage};
+
+    /// Cap retained thread-local scratch capacity so rare multi-megabyte bursts never pin RAM.
+    const MAX_RETAINED_SCRATCH_BYTES: usize = 256 * 1024;
+    const MIN_DECODE_STEP_BYTES: usize = 4 * 1024;
+    const MAX_DECODE_STEP_BYTES: usize = 256 * 1024;
+
+    struct ThreadLocalZstd {
+        compressor: Option<(i32, zstd::bulk::Compressor<'static>)>,
+        decoder: Option<Decoder<'static>>,
+        encode_scratch: Vec<u8>,
+        decode_scratch: Vec<u8>,
+    }
+
+    impl ThreadLocalZstd {
+        fn new() -> Self {
+            Self {
+                compressor: None,
+                decoder: None,
+                encode_scratch: Vec::new(),
+                decode_scratch: Vec::new(),
+            }
         }
-        Ok(Self::from_json_slice(&decompressed)?)
+
+        fn compress_with_slot(
+            compressor: &mut Option<(i32, zstd::bulk::Compressor<'static>)>,
+            src: &[u8],
+            level: i32,
+            prefix: Option<u8>,
+        ) -> Result<Vec<u8>, ProtocolError> {
+            let comp = match compressor {
+                Some((cached_level, comp)) => {
+                    if *cached_level != level {
+                        comp.set_compression_level(level)?;
+                        *cached_level = level;
+                    }
+                    comp
+                }
+                None => {
+                    let comp = zstd::bulk::Compressor::new(level)?;
+                    &mut compressor.insert((level, comp)).1
+                }
+            };
+            match prefix {
+                None => Ok(comp.compress(src)?),
+                Some(tag) => {
+                    let bound = zstd::zstd_safe::compress_bound(src.len());
+                    let mut frame = Vec::with_capacity(1usize.saturating_add(bound));
+                    frame.push(tag);
+                    let mut cursor = io::Cursor::new(frame);
+                    cursor.set_position(1);
+                    comp.compress_to_buffer(src, &mut cursor)?;
+                    Ok(cursor.into_inner())
+                }
+            }
+        }
+
+        fn decompress_into_scratch(&mut self, compressed: &[u8]) -> Result<(), ProtocolError> {
+            self.decode_scratch.clear();
+            if compressed.is_empty() {
+                return Ok(());
+            }
+            let decoder = match self.decoder {
+                Some(ref mut dec) => {
+                    dec.reinit()?;
+                    dec
+                }
+                None => {
+                    let dec = Decoder::new()?;
+                    self.decoder.insert(dec)
+                }
+            };
+
+            let max_allowed = MAX_ZSTD_WIRE_DECODE_BYTES;
+            let hard_cap = max_allowed + 1;
+            let mut in_pos = 0usize;
+            let mut last_hint = 0usize;
+
+            while in_pos < compressed.len() || last_hint > 0 {
+                let remaining_budget = hard_cap.saturating_sub(self.decode_scratch.len());
+                if remaining_budget == 0 {
+                    return Err(payload_too_large_error());
+                }
+
+                let prev_len = self.decode_scratch.len();
+                if self.decode_scratch.capacity() == prev_len {
+                    let guess = if prev_len == 0 {
+                        compressed.len().saturating_mul(4)
+                    } else {
+                        prev_len
+                    };
+                    let step = remaining_budget
+                        .min(guess.clamp(MIN_DECODE_STEP_BYTES, MAX_DECODE_STEP_BYTES));
+                    self.decode_scratch.reserve_exact(step);
+                }
+
+                let mut in_buf = InBuffer::around(&compressed[in_pos..]);
+                let hint = if self.decode_scratch.capacity() <= hard_cap {
+                    let mut out_buf = OutBuffer::around_pos(&mut self.decode_scratch, prev_len);
+                    decoder.run(&mut in_buf, &mut out_buf)?
+                } else {
+                    // Guard against allocator over-allocation right at the anti-bomb boundary.
+                    let mut tail = [0u8; MIN_DECODE_STEP_BYTES];
+                    let take = remaining_budget.min(tail.len());
+                    let mut out_buf = OutBuffer::around(&mut tail[..take]);
+                    let h = decoder.run(&mut in_buf, &mut out_buf)?;
+                    let written = out_buf.pos();
+                    self.decode_scratch.extend_from_slice(&tail[..written]);
+                    h
+                };
+
+                let consumed = in_buf.pos;
+                in_pos += consumed;
+                let produced = self.decode_scratch.len() - prev_len;
+                last_hint = hint;
+
+                if self.decode_scratch.len() > max_allowed {
+                    return Err(payload_too_large_error());
+                }
+                if hint == 0 {
+                    if in_pos >= compressed.len() {
+                        break;
+                    }
+                } else if consumed == 0 && produced == 0 {
+                    return Err(ProtocolError::Compression(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated zstd wire frame",
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn payload_too_large_error() -> ProtocolError {
+        ProtocolError::Compression(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "zstd wire payload exceeds {} MiB limit",
+                MAX_ZSTD_WIRE_DECODE_BYTES / (1024 * 1024)
+            ),
+        ))
+    }
+
+    fn trim_scratch(buf: &mut Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+        }
+    }
+
+    thread_local! {
+        static ZSTD_TLS: RefCell<ThreadLocalZstd> = RefCell::new(ThreadLocalZstd::new());
+    }
+
+    pub(super) fn encode_wire_message(
+        msg: &WireMessage,
+        level: i32,
+        prefix: Option<u8>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        ZSTD_TLS.with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                tls.encode_scratch.clear();
+                let write_res = msg.write_json_to_vec(&mut tls.encode_scratch);
+                if let Err(err) = write_res {
+                    trim_scratch(&mut tls.encode_scratch);
+                    return Err(err.into());
+                }
+                // Split borrow: serialize buffer vs compressor inside `tls`.
+                let ThreadLocalZstd {
+                    ref mut compressor,
+                    ref encode_scratch,
+                    ..
+                } = *tls;
+                let res =
+                    ThreadLocalZstd::compress_with_slot(compressor, encode_scratch, level, prefix);
+                trim_scratch(&mut tls.encode_scratch);
+                res
+            } else {
+                let mut fallback = ThreadLocalZstd::new();
+                msg.write_json_to_vec(&mut fallback.encode_scratch)?;
+                ThreadLocalZstd::compress_with_slot(
+                    &mut fallback.compressor,
+                    &fallback.encode_scratch,
+                    level,
+                    prefix,
+                )
+            }
+        })
+    }
+
+    pub(super) fn decode_wire_message(compressed: &[u8]) -> Result<WireMessage, ProtocolError> {
+        ZSTD_TLS.with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                let decomp_res = tls.decompress_into_scratch(compressed);
+                let res = match decomp_res {
+                    Ok(()) => WireMessage::from_json_slice(&tls.decode_scratch).map_err(Into::into),
+                    Err(err) => Err(err),
+                };
+                trim_scratch(&mut tls.decode_scratch);
+                res
+            } else {
+                let mut fallback = ThreadLocalZstd::new();
+                fallback.decompress_into_scratch(compressed)?;
+                Ok(WireMessage::from_json_slice(&fallback.decode_scratch)?)
+            }
+        })
     }
 }
 

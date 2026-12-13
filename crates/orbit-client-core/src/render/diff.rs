@@ -64,8 +64,7 @@ pub struct DiffFileView {
 pub(super) const MAX_RENDERED_DIFF_LINES_PER_FILE: usize = 400;
 
 fn is_generated_or_lockfile_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let base = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
     matches!(
         base,
         "Cargo.lock"
@@ -85,8 +84,10 @@ fn is_generated_or_lockfile_path(path: &str) -> bool {
         || base.ends_with(".min.js")
         || base.ends_with(".min.css")
         || base.starts_with("orbit_ffi_uniffi.")
-        || norm.contains("/Generated/")
-        || norm.starts_with("Generated/")
+        || path.contains("/Generated/")
+        || path.contains("\\Generated\\")
+        || path.starts_with("Generated/")
+        || path.starts_with("Generated\\")
 }
 
 fn flush_omitted_diff_notice(files: &mut [DiffFileView], omitted_lines: &mut usize) {
@@ -557,7 +558,13 @@ fn enrich_diff_file_highlights_and_intraline(
     let lang = detect_language_for_path(&file.path);
     if !lang.is_empty() && lang != "text" && *remaining_highlight_budget > 0 {
         let mut code_indices: Vec<usize> = Vec::with_capacity(file.lines.len());
-        let mut joined = String::new();
+        let estimated_bytes: usize = file
+            .lines
+            .iter()
+            .take(*remaining_highlight_budget)
+            .map(|l| l.content.len().saturating_add(1))
+            .sum();
+        let mut joined = String::with_capacity(estimated_bytes);
         for (idx, line) in file.lines.iter().enumerate() {
             if code_indices.len() >= *remaining_highlight_budget {
                 break;
@@ -629,7 +636,12 @@ fn compute_intraline_word_spans(
     let mut new_pos = 0usize;
 
     for change in diff.iter_all_changes() {
-        let len_utf16 = change.value().encode_utf16().count();
+        let val = change.value();
+        let len_utf16 = if val.is_ascii() {
+            val.len()
+        } else {
+            val.encode_utf16().count()
+        };
         match change.tag() {
             ChangeTag::Equal => {
                 old_pos += len_utf16;

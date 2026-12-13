@@ -4,6 +4,7 @@
 //! - Unified & inline Git diff structural model (`similar`)
 //! - Run-length coalesced VT100/ANSI terminal grid (`vt100`) for native mobile/desktop canvases
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -198,7 +199,7 @@ pub fn default_plain_fg_hex(kind: SyntaxThemeKind) -> &'static str {
 /// Heal an unclosed fenced code block or trailing unclosed display math block (`$$` / `\[`)
 /// while assistant tokens are still streaming so the UI never flickers.
 /// Returns `(healed_markdown, had_unclosed_code_fence)`.
-fn heal_streaming_fences(markdown: &str) -> (String, bool) {
+fn heal_streaming_fences(markdown: &str) -> (Cow<'_, str>, bool) {
     let mut open_fence: Option<&str> = None;
     let mut open_dollar_block = false;
     let mut open_bracket_block = false;
@@ -253,13 +254,13 @@ fn heal_streaming_fences(markdown: &str) -> (String, bool) {
     }
 
     if let Some(unclosed) = open_fence {
-        (format!("{markdown}\n{unclosed}"), true)
+        (Cow::Owned(format!("{markdown}\n{unclosed}")), true)
     } else if open_dollar_block {
-        (format!("{markdown}\n$$"), false)
+        (Cow::Owned(format!("{markdown}\n$$")), false)
     } else if open_bracket_block {
-        (format!("{markdown}\n\\]"), false)
+        (Cow::Owned(format!("{markdown}\n\\]")), false)
     } else {
-        (markdown.to_string(), false)
+        (Cow::Borrowed(markdown), false)
     }
 }
 
@@ -296,21 +297,38 @@ fn plain_code_lines(code: &str) -> Vec<HighlightedLineView> {
 
 /// Map a file path or filename to a canonical syntax highlighting token for `syntect`.
 pub fn detect_language_for_path(path: &str) -> &'static str {
-    let norm = path.replace('\\', "/");
-    let basename = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    let lower_base = basename.to_ascii_lowercase();
-    match lower_base.as_str() {
-        "dockerfile" => return "dockerfile",
-        "makefile" | "gnumakefile" => return "makefile",
-        "cargo.toml" | "pyproject.toml" => return "toml",
-        "cargo.lock" => return "toml",
-        ".gitignore" | ".env" | ".env.local" | ".env.example" => return "sh",
-        _ => {}
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if basename.eq_ignore_ascii_case("dockerfile") {
+        return "dockerfile";
+    }
+    if basename.eq_ignore_ascii_case("makefile") || basename.eq_ignore_ascii_case("gnumakefile") {
+        return "makefile";
+    }
+    if basename.eq_ignore_ascii_case("cargo.toml")
+        || basename.eq_ignore_ascii_case("pyproject.toml")
+        || basename.eq_ignore_ascii_case("cargo.lock")
+    {
+        return "toml";
+    }
+    if basename.eq_ignore_ascii_case(".gitignore")
+        || basename.eq_ignore_ascii_case(".env")
+        || basename.eq_ignore_ascii_case(".env.local")
+        || basename.eq_ignore_ascii_case(".env.example")
+    {
+        return "sh";
     }
     let Some((_, ext)) = basename.rsplit_once('.') else {
         return "text";
     };
-    match ext.to_ascii_lowercase().as_str() {
+    if ext.len() > 10 || !ext.is_ascii() {
+        return "text";
+    }
+    let mut lower_buf = [0u8; 10];
+    for (dst, &b) in lower_buf.iter_mut().zip(ext.as_bytes().iter()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower_ext = std::str::from_utf8(&lower_buf[..ext.len()]).unwrap_or("");
+    match lower_ext {
         "rs" => "rs",
         "ts" | "mts" | "cts" => "ts",
         "tsx" => "tsx",
@@ -355,9 +373,9 @@ pub fn highlight_code_lines(language: &str, code: &str) -> Vec<HighlightedLineVi
 const CODE_HIGHLIGHT_CACHE_CAP: usize = 512;
 const CODE_HIGHLIGHT_MAX_CACHE_BYTES: usize = 128 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CodeHighlightCacheKey {
-    lang_token: String,
+    lang_hash: u64,
     content_hash: u64,
     content_len: usize,
     max_highlighted_lines: usize,
@@ -366,6 +384,7 @@ struct CodeHighlightCacheKey {
 struct CodeHighlightBucketEntry {
     id: u64,
     last_used_gen: u64,
+    lang_token: Box<str>,
     raw_code: Arc<str>,
     lines: Arc<Vec<HighlightedLineView>>,
 }
@@ -421,19 +440,20 @@ impl CodeHighlightLruCache {
 
     fn get(
         &mut self,
-        key: &CodeHighlightCacheKey,
+        key: CodeHighlightCacheKey,
+        lang_token: &str,
         code: &str,
     ) -> Option<Arc<Vec<HighlightedLineView>>> {
         let new_gen = self.next_gen();
         let (entry_id, lines) = {
-            let bucket = self.entries.get_mut(key)?;
-            let hit = bucket
-                .iter_mut()
-                .find(|entry| entry.raw_code.as_ref() == code)?;
+            let bucket = self.entries.get_mut(&key)?;
+            let hit = bucket.iter_mut().find(|entry| {
+                entry.lang_token.as_ref() == lang_token && entry.raw_code.as_ref() == code
+            })?;
             hit.last_used_gen = new_gen;
             (hit.id, Arc::clone(&hit.lines))
         };
-        self.order.push_back((key.clone(), entry_id, new_gen));
+        self.order.push_back((key, entry_id, new_gen));
         self.compact_order_if_needed();
         Some(lines)
     }
@@ -441,12 +461,16 @@ impl CodeHighlightLruCache {
     fn insert(
         &mut self,
         key: CodeHighlightCacheKey,
+        lang_token: &str,
         code: &str,
         lines: Arc<Vec<HighlightedLineView>>,
     ) {
         let new_gen = self.next_gen();
         if let Some(bucket) = self.entries.get_mut(&key) {
-            if let Some(existing) = bucket.iter_mut().find(|e| e.raw_code.as_ref() == code) {
+            if let Some(existing) = bucket
+                .iter_mut()
+                .find(|e| e.lang_token.as_ref() == lang_token && e.raw_code.as_ref() == code)
+            {
                 existing.lines = lines;
                 existing.last_used_gen = new_gen;
                 let entry_id = existing.id;
@@ -459,6 +483,7 @@ impl CodeHighlightLruCache {
             bucket.push(CodeHighlightBucketEntry {
                 id: entry_id,
                 last_used_gen: new_gen,
+                lang_token: Box::from(lang_token),
                 raw_code: Arc::from(code),
                 lines,
             });
@@ -468,10 +493,11 @@ impl CodeHighlightLruCache {
             let entry_id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
             self.entries.insert(
-                key.clone(),
+                key,
                 vec![CodeHighlightBucketEntry {
                     id: entry_id,
                     last_used_gen: new_gen,
+                    lang_token: Box::from(lang_token),
                     raw_code: Arc::from(code),
                     lines,
                 }],
@@ -502,19 +528,24 @@ impl CodeHighlightLruCache {
     }
 }
 
-struct Fnv1a64Hasher(u64);
+pub(super) struct Fnv1a64Hasher(u64);
 
 impl Fnv1a64Hasher {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self(0xcbf29ce484222325)
     }
 
     #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) {
+    pub(super) fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.0 ^= u64::from(b);
             self.0 = self.0.wrapping_mul(0x100000001b3);
         }
+    }
+
+    #[inline]
+    pub(super) fn finish(self) -> u64 {
+        self.0
     }
 
     #[inline]
@@ -563,7 +594,13 @@ impl Fnv1a64Hasher {
     }
 
     fn finish_hex(self) -> String {
-        format!("{:016x}", self.0)
+        const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; 16];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let shift = 60 - (i * 4);
+            *slot = LOWER_HEX[((self.0 >> shift) & 0x0F) as usize];
+        }
+        std::str::from_utf8(&out).unwrap_or("").to_string()
     }
 }
 
@@ -731,16 +768,19 @@ pub(crate) fn code_highlight_cache_len() -> usize {
 
 #[cfg(test)]
 pub(crate) fn code_highlight_cache_contains(lang: &str, code: &str) -> bool {
+    let lang_token = lang.trim();
     let key = CodeHighlightCacheKey {
-        lang_token: lang.trim().to_string(),
+        lang_hash: fnv1a_64(lang_token.as_bytes()),
         content_hash: fnv1a_64(code.as_bytes()),
         content_len: code.len(),
         max_highlighted_lines: usize::MAX,
     };
     code_highlight_cache().lock().ok().is_some_and(|g| {
-        g.entries
-            .get(&key)
-            .is_some_and(|bucket| bucket.iter().any(|e| e.raw_code.as_ref() == code))
+        g.entries.get(&key).is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|e| e.lang_token.as_ref() == lang_token && e.raw_code.as_ref() == code)
+        })
     })
 }
 
@@ -858,7 +898,7 @@ pub struct HighlightedCodeView {
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
 #[inline]
-fn rgb_to_hex(r: u8, g: u8, b: u8, fallback: &str) -> String {
+pub(super) fn rgb_to_hex(r: u8, g: u8, b: u8, fallback: &str) -> String {
     let bytes = [
         b'#',
         HEX_DIGITS[(r >> 4) as usize],
@@ -868,7 +908,7 @@ fn rgb_to_hex(r: u8, g: u8, b: u8, fallback: &str) -> String {
         HEX_DIGITS[(b >> 4) as usize],
         HEX_DIGITS[(b & 0x0F) as usize],
     ];
-    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| fallback.to_string())
+    std::str::from_utf8(&bytes).unwrap_or(fallback).to_string()
 }
 
 #[inline]
@@ -901,34 +941,31 @@ fn resolve_syntax_for_lang<'a>(
 
 type DualThemeStyleKey = ((u8, u8, u8), (u8, u8, u8), bool, bool);
 
-/// Merge dual-theme `syntect` token runs into coalesced [`HighlightedTokenView`] spans.
-/// Compares `(dark_rgb, light_rgb, bold, italic)` tuples BEFORE formatting hex strings so
-/// adjacent identical-style runs perform zero heap allocations for color strings.
-fn merge_dual_theme_spans(
-    dark_ranges: &[(Style, &str)],
-    light_ranges: &[(Style, &str)],
+/// Stream-merge dual-theme `syntect` token iterators into coalesced [`HighlightedTokenView`] spans
+/// with zero intermediate `Vec<(Style, &str)>` allocations. Compares `(dark_rgb, light_rgb, bold, italic)`
+/// tuples BEFORE formatting hex strings so adjacent identical-style runs perform zero hex allocations.
+fn merge_dual_theme_iters<'a>(
+    mut dark_iter: impl Iterator<Item = (Style, &'a str)>,
+    mut light_iter: impl Iterator<Item = (Style, &'a str)>,
 ) -> Vec<HighlightedTokenView> {
-    let mut coalesced: Vec<HighlightedTokenView> =
-        Vec::with_capacity(dark_ranges.len().max(light_ranges.len()));
+    let mut coalesced: Vec<HighlightedTokenView> = Vec::with_capacity(8);
     let mut prev_style: Option<DualThemeStyleKey> = None;
-    let mut di = 0usize;
+    let mut cur_dark = dark_iter.next();
     let mut doff = 0usize;
-    let mut li = 0usize;
+    let mut cur_light = light_iter.next();
     let mut loff = 0usize;
 
-    while di < dark_ranges.len() && li < light_ranges.len() {
-        let (d_style, d_str) = dark_ranges[di];
-        let (l_style, l_str) = light_ranges[li];
+    while let (Some((d_style, d_str)), Some((l_style, l_str))) = (cur_dark, cur_light) {
         let d_rem = d_str.get(doff..).unwrap_or("");
         let l_rem = l_str.get(loff..).unwrap_or("");
 
         if d_rem.is_empty() {
-            di += 1;
+            cur_dark = dark_iter.next();
             doff = 0;
             continue;
         }
         if l_rem.is_empty() {
-            li += 1;
+            cur_light = light_iter.next();
             loff = 0;
             continue;
         }
@@ -970,12 +1007,12 @@ fn merge_dual_theme_spans(
 
         doff += take;
         if doff >= d_str.len() {
-            di += 1;
+            cur_dark = dark_iter.next();
             doff = 0;
         }
         loff += take;
         if loff >= l_str.len() {
-            li += 1;
+            cur_light = light_iter.next();
             loff = 0;
         }
     }
@@ -1014,13 +1051,11 @@ impl<'a> DualThemeLineHighlighter<'a> {
     fn highlight_line(&mut self, raw_line: &str, trimmed_line: &str) -> Vec<HighlightedTokenView> {
         match self.parse_state.parse_line(raw_line, self.ps) {
             Ok(ops) => {
-                let dark_ranges: Vec<(Style, &str)> =
-                    HighlightIterator::new(&mut self.dark_state, &ops, raw_line, &self.dark_hl)
-                        .collect();
-                let light_ranges: Vec<(Style, &str)> =
-                    HighlightIterator::new(&mut self.light_state, &ops, raw_line, &self.light_hl)
-                        .collect();
-                merge_dual_theme_spans(&dark_ranges, &light_ranges)
+                let dark_iter =
+                    HighlightIterator::new(&mut self.dark_state, &ops, raw_line, &self.dark_hl);
+                let light_iter =
+                    HighlightIterator::new(&mut self.light_state, &ops, raw_line, &self.light_hl);
+                merge_dual_theme_iters(dark_iter, light_iter)
             }
             Err(_) => plain_line_tokens(trimmed_line),
         }
@@ -1202,11 +1237,7 @@ pub(crate) fn highlight_code_lines_capped_arc(
 ) -> Arc<Vec<HighlightedLineView>> {
     let lang_token = language.trim();
     let cacheable = code.len() <= CODE_HIGHLIGHT_MAX_CACHE_BYTES;
-    let total_lines = code
-        .bytes()
-        .filter(|&b| b == b'\n')
-        .count()
-        .saturating_add(1);
+    let total_lines = count_newlines(code.as_bytes()).saturating_add(1);
     let cache_cap = if total_lines <= max_highlighted_lines {
         usize::MAX
     } else {
@@ -1214,13 +1245,13 @@ pub(crate) fn highlight_code_lines_capped_arc(
     };
     let cache_key = if cacheable {
         let key = CodeHighlightCacheKey {
-            lang_token: lang_token.to_string(),
+            lang_hash: fnv1a_64(lang_token.as_bytes()),
             content_hash: fnv1a_64(code.as_bytes()),
             content_len: code.len(),
             max_highlighted_lines: cache_cap,
         };
         if let Ok(mut guard) = code_highlight_cache().lock()
-            && let Some(cached) = guard.get(&key, code)
+            && let Some(cached) = guard.get(key, lang_token, code)
         {
             return cached;
         }
@@ -1241,12 +1272,7 @@ pub(crate) fn highlight_code_lines_capped_arc(
         return Arc::new(plain);
     };
 
-    let mut out = Vec::with_capacity(
-        code.bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            .saturating_add(1),
-    );
+    let mut out = Vec::with_capacity(total_lines);
 
     let mut highlighted_bytes: usize = 0;
     for (idx, line) in LinesWithEndings::from(code).enumerate() {
@@ -1278,7 +1304,7 @@ pub(crate) fn highlight_code_lines_capped_arc(
     if let Some(key) = cache_key
         && let Ok(mut guard) = code_highlight_cache().lock()
     {
-        guard.insert(key, code, Arc::clone(&arc));
+        guard.insert(key, lang_token, code, Arc::clone(&arc));
     }
     arc
 }
@@ -1505,9 +1531,9 @@ fn trim_edge_breaks(spans: &mut Vec<InlineSpanView>) {
         if last.math_ml.is_some() || last.inline_code {
             break;
         }
-        let trimmed = last.text.trim_end_matches('\n');
-        if trimmed.len() != last.text.len() {
-            last.text = trimmed.to_string();
+        let trimmed_len = last.text.trim_end_matches('\n').len();
+        if trimmed_len != last.text.len() {
+            last.text.truncate(trimmed_len);
         }
         if last.text.is_empty() {
             spans.pop();
@@ -1589,10 +1615,10 @@ pub fn parse_markdown_blocks_with_options(
     let (normalized, had_unclosed_fence) = if streaming {
         heal_streaming_fences(markdown)
     } else {
-        (markdown.to_string(), false)
+        (Cow::Borrowed(markdown), false)
     };
-    let preprocessed = if enable_math {
-        crate::math::preprocess_markdown_math(&normalized)
+    let preprocessed: Cow<'_, str> = if enable_math {
+        crate::math::preprocess_markdown_math_cow(&normalized)
     } else {
         normalized
     };

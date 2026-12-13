@@ -229,7 +229,7 @@ pub fn merge_external_symbols(
     };
     let mut seen: HashSet<(String, String, u32)> = HashSet::new();
     let mut scored: Vec<(i32, WorkspaceSymbolEntry)> = Vec::new();
-    let q_clean = query.trim();
+    let prepared_q = PreparedSymbolQuery::new(query.trim());
 
     // External (LSP) symbols receive a small tie-break boost when equally relevant.
     for entry in external {
@@ -238,7 +238,7 @@ pub fn merge_external_symbols(
             continue;
         }
         let indexed = IndexedSymbol::from_entry(entry);
-        let score = score_symbol_match(&indexed, q_clean);
+        let score = score_symbol_match_prepared(&indexed, &prepared_q);
         if score >= 0 {
             scored.push((score + 25, indexed.entry));
         }
@@ -250,7 +250,7 @@ pub fn merge_external_symbols(
             continue;
         }
         let indexed = IndexedSymbol::from_entry(entry);
-        let score = score_symbol_match(&indexed, q_clean);
+        let score = score_symbol_match_prepared(&indexed, &prepared_q);
         if score >= 0 {
             scored.push((score, indexed.entry));
         }
@@ -398,27 +398,58 @@ impl IndexedSymbol {
     }
 }
 
+struct PreparedSymbolQuery<'a> {
+    raw: &'a str,
+    lower: String,
+    normalized_qualified: Option<String>,
+}
+
+impl<'a> PreparedSymbolQuery<'a> {
+    fn new(raw: &'a str) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        let has_sep = lower.contains("::") || lower.contains('.') || lower.contains('/');
+        let normalized_qualified = has_sep.then(|| lower.replace('.', "::"));
+        Self {
+            raw,
+            lower,
+            normalized_qualified,
+        }
+    }
+}
+
 fn rank_indexed_symbols(
     symbols: &[IndexedSymbol],
     query: &str,
     limit: usize,
 ) -> Vec<WorkspaceSymbolEntry> {
-    let q = query.trim();
-    let mut scored: Vec<(i32, &IndexedSymbol)> = Vec::new();
-    for sym in symbols {
-        let score = score_symbol_match(sym, q);
+    if limit == 0 || symbols.is_empty() {
+        return Vec::new();
+    }
+    let prepared = PreparedSymbolQuery::new(query.trim());
+    let mut scored: Vec<(i32, usize, &IndexedSymbol)> = Vec::new();
+    for (idx, sym) in symbols.iter().enumerate() {
+        let score = score_symbol_match_prepared(sym, &prepared);
         if score >= 0 {
-            scored.push((score, sym));
+            scored.push((score, idx, sym));
         }
     }
-    scored.sort_by(|(sa, a), (sb, b)| {
+    let cmp = |(sa, ia, a): &(i32, usize, &IndexedSymbol),
+               (sb, ib, b): &(i32, usize, &IndexedSymbol)| {
         sb.cmp(sa)
             .then_with(|| a.entry.name.len().cmp(&b.entry.name.len()))
             .then_with(|| a.entry.path.cmp(&b.entry.path))
             .then_with(|| a.entry.start_line.cmp(&b.entry.start_line))
-    });
-    scored.truncate(limit);
-    scored.into_iter().map(|(_, s)| s.entry.clone()).collect()
+            .then_with(|| ia.cmp(ib))
+    };
+    if scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
+    scored
+        .into_iter()
+        .map(|(_, _, s)| s.entry.clone())
+        .collect()
 }
 
 fn kind_priority_bonus(kind: &str) -> i32 {
@@ -432,36 +463,35 @@ fn kind_priority_bonus(kind: &str) -> i32 {
     }
 }
 
-/// Score a single indexed symbol against `query`. Returns `-1` when non-matching.
-fn score_symbol_match(sym: &IndexedSymbol, raw_query: &str) -> i32 {
+/// Score a single indexed symbol against a pre-normalized query. Returns `-1` when non-matching.
+fn score_symbol_match_prepared(sym: &IndexedSymbol, q: &PreparedSymbolQuery<'_>) -> i32 {
     let kind_bonus = kind_priority_bonus(&sym.entry.kind);
-    if raw_query.is_empty() {
+    if q.raw.is_empty() {
         return 100 + kind_bonus;
     }
 
-    let q_lower = raw_query.to_ascii_lowercase();
-    let name_score = score_identifier(&sym.entry.name, &sym.name_lower, raw_query, &q_lower);
+    let name_score = score_identifier(&sym.entry.name, &sym.name_lower, q.raw, &q.lower);
     if name_score >= 0 {
         return name_score + kind_bonus;
     }
 
     // Support qualified queries like `Foo::bar`, `Foo.bar`, or path-qualified queries
-    if q_lower.contains("::") || q_lower.contains('.') || q_lower.contains('/') {
-        let normalized_q = q_lower.replace('.', "::");
-        if sym.qualified_lower == normalized_q {
+    if let Some(ref normalized_q) = q.normalized_qualified {
+        if sym.qualified_lower == *normalized_q {
             return 920 + kind_bonus;
         }
-        if sym.qualified_lower.starts_with(&normalized_q) {
+        if sym.qualified_lower.starts_with(normalized_q.as_str()) {
             return 760 + kind_bonus;
         }
-        if sym.qualified_lower.contains(&normalized_q) {
+        if sym.qualified_lower.contains(normalized_q.as_str()) {
             return 600 + kind_bonus;
         }
-        if let Some(sub) = fuzzy_subsequence_score(&sym.qualified_lower, &normalized_q) {
+        if let Some(sub) = fuzzy_subsequence_score(&sym.qualified_lower, normalized_q) {
             return 340 + sub.min(200) + kind_bonus;
         }
-        let combined = format!("{}:{}", sym.path_lower, sym.name_lower);
-        if let Some(sub) = fuzzy_subsequence_score(&combined, &q_lower) {
+        if let Some(sub) =
+            fuzzy_subsequence_score_pair(&sym.path_lower, b':', &sym.name_lower, &q.lower)
+        {
             return 220 + sub.min(180) + kind_bonus;
         }
         return -1;
@@ -469,10 +499,10 @@ fn score_symbol_match(sym: &IndexedSymbol, raw_query: &str) -> i32 {
 
     // Fallback: match against container::name when container carries the query
     if sym.qualified_lower != sym.name_lower {
-        if sym.qualified_lower.contains(&q_lower) {
+        if sym.qualified_lower.contains(q.lower.as_str()) {
             return 420 + kind_bonus;
         }
-        if let Some(sub) = fuzzy_subsequence_score(&sym.qualified_lower, &q_lower) {
+        if let Some(sub) = fuzzy_subsequence_score(&sym.qualified_lower, &q.lower) {
             return 240 + sub.min(160) + kind_bonus;
         }
     }
@@ -498,9 +528,8 @@ fn score_identifier(orig: &str, lower: &str, raw_q: &str, q_lower: &str) -> i32 
     }
 
     // Word-boundary / camelCase / snake_case acronym prefix match (e.g. `sws` -> `search_workspace_symbols`, `OC` -> `OmniComposer`)
-    let initials = extract_word_initials_lower(orig);
-    if !initials.is_empty() && initials.starts_with(q_lower) {
-        let exact_acronym = if initials == q_lower { 40 } else { 0 };
+    if let Some(is_exact) = match_word_initials_prefix(orig, q_lower) {
+        let exact_acronym = if is_exact { 40 } else { 0 };
         return 720 + exact_acronym;
     }
 
@@ -539,18 +568,37 @@ fn is_word_boundary(orig: &str, byte_idx: usize) -> bool {
         || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
 }
 
-fn extract_word_initials_lower(ident: &str) -> String {
+/// Zero-allocation streaming check for whether `extract_word_initials_lower(ident)` starts with
+/// `q_lower`, returning `Some(true)` on exact acronym match and `Some(false)` on prefix match.
+fn match_word_initials_prefix(ident: &str, q_lower: &str) -> Option<bool> {
+    let qb = q_lower.as_bytes();
+    if qb.is_empty() {
+        return None;
+    }
     let bytes = ident.as_bytes();
-    let mut out = String::new();
+    let mut qi = 0usize;
+    let mut has_extra_initial = false;
     for (i, &b) in bytes.iter().enumerate() {
         if !b.is_ascii_alphanumeric() {
             continue;
         }
         if i == 0 || is_word_boundary(ident, i) {
-            out.push((b as char).to_ascii_lowercase());
+            if qi < qb.len() {
+                if b.to_ascii_lowercase() != qb[qi] {
+                    return None;
+                }
+                qi += 1;
+            } else {
+                has_extra_initial = true;
+                break;
+            }
         }
     }
-    out
+    if qi == qb.len() {
+        Some(!has_extra_initial)
+    } else {
+        None
+    }
 }
 
 fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
@@ -559,10 +607,54 @@ fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
     if n.is_empty() {
         return Some(0);
     }
+    if n.len() > h.len() {
+        return None;
+    }
     let mut ni = 0usize;
     let mut score = 0i32;
     let mut prev_match: Option<usize> = None;
     for (hi, &hb) in h.iter().enumerate() {
+        if ni < n.len() && hb == n[ni] {
+            if let Some(pm) = prev_match {
+                if hi == pm + 1 {
+                    score += 18;
+                } else {
+                    score -= ((hi - pm - 1) as i32).min(6);
+                }
+            } else {
+                score += 20 - (hi as i32).min(20);
+            }
+            prev_match = Some(hi);
+            ni += 1;
+        }
+    }
+    if ni == n.len() {
+        Some(score.max(0))
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation equivalent of `fuzzy_subsequence_score(&format!("{first}:{second}"), needle)`.
+fn fuzzy_subsequence_score_pair(first: &str, sep: u8, second: &str, needle: &str) -> Option<i32> {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    let total_len = first.len() + 1 + second.len();
+    if n.len() > total_len {
+        return None;
+    }
+    let mut ni = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+    let bytes_iter = first
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain(std::iter::once(sep))
+        .chain(second.as_bytes().iter().copied());
+    for (hi, hb) in bytes_iter.enumerate() {
         if ni < n.len() && hb == n[ni] {
             if let Some(pm) = prev_match {
                 if hi == pm + 1 {
@@ -2972,5 +3064,35 @@ class SocketManager {
 
         let _ = fs::remove_dir_all(&git_common);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn streaming_initials_and_pair_subsequence_match_reference_semantics() {
+        assert_eq!(
+            match_word_initials_prefix("search_workspace_symbols", "sws"),
+            Some(true)
+        );
+        assert_eq!(
+            match_word_initials_prefix("search_workspace_symbols", "sw"),
+            Some(false)
+        );
+        assert_eq!(match_word_initials_prefix("OmniComposer", "oc"), Some(true));
+        assert_eq!(match_word_initials_prefix("OmniComposer", "o"), Some(false));
+        assert_eq!(match_word_initials_prefix("OmniComposer", "ox"), None);
+        assert_eq!(match_word_initials_prefix("OmniComposer", ""), None);
+
+        for (first, second, needle) in [
+            ("src/symbols.rs", "handle_query", "sym:hq"),
+            ("crates/orbit-daemon/src/main.rs", "run_daemon", "main:run"),
+            ("a/b.ts", "foo", "zzzz"),
+            ("a/b.ts", "foo", ""),
+        ] {
+            let combined = format!("{first}:{second}");
+            assert_eq!(
+                fuzzy_subsequence_score_pair(first, b':', second, needle),
+                fuzzy_subsequence_score(&combined, needle),
+                "pair mismatch for ({first}, {second}, {needle})"
+            );
+        }
     }
 }

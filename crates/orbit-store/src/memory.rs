@@ -1,7 +1,8 @@
 //! Rebuildable project-memory index. Portable Markdown IDs are scoped to a checkout,
 //! including when two worktrees contain copies of the same document.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::MutexGuard;
 
 use chrono::Utc;
@@ -69,27 +70,47 @@ pub fn embedding_text(item: &ProjectMemoryItem) -> String {
 /// Signed feature hashing with log-scaled term frequencies. Character features also
 /// work on unsegmented Chinese text and on fragments of identifiers or error codes.
 pub fn builtin_embedding(text: &str) -> Vec<f32> {
-    let mut features = BTreeMap::<(u8, String), usize>::new();
-    let mut add = |kind, term: String| *features.entry((kind, term)).or_default() += 1;
-    for word in text
-        .to_lowercase()
+    let lower: Cow<'_, str> = if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    };
+    let mut features: Vec<(u8, &str)> = Vec::with_capacity(lower.len().min(2048));
+    for word in lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
     {
-        add(0, word.to_owned());
-        let chars: Vec<_> = word.chars().collect();
-        for gram in chars.windows(3) {
-            add(1, gram.iter().collect());
-        }
-        for gram in chars
-            .windows(2)
-            .filter(|g| g.iter().all(|c| crate::search::is_cjk_char(*c)))
-        {
-            add(2, gram.iter().collect());
+        features.push((0, word));
+        // Emit 3-char and CJK 2-char windows as zero-allocation slices of `word`.
+        let mut prev2: Option<(usize, char)> = None;
+        let mut prev1: Option<(usize, char)> = None;
+        for (idx, ch) in word.char_indices() {
+            let end = idx + ch.len_utf8();
+            if let Some((start2, _)) = prev2 {
+                features.push((1, &word[start2..end]));
+            }
+            if let Some((start1, ch1)) = prev1
+                && crate::search::is_cjk_char(ch1)
+                && crate::search::is_cjk_char(ch)
+            {
+                features.push((2, &word[start1..end]));
+            }
+            prev2 = prev1;
+            prev1 = Some((idx, ch));
         }
     }
-    let mut vector = vec![0.0; DIMS];
-    for ((kind, term), count) in features {
+    // Sort in exact `(kind, term)` lexicographical order and run-length count duplicates so
+    // accumulation order matches `BTreeMap<(u8, String), usize>` bit-for-bit with zero String allocs.
+    features.sort_unstable();
+    let mut vector = vec![0.0f32; DIMS];
+    let mut i = 0usize;
+    while i < features.len() {
+        let (kind, term) = features[i];
+        let mut j = i + 1;
+        while j < features.len() && features[j] == (kind, term) {
+            j += 1;
+        }
+        let count = j - i;
         let mut hash = 2166136261u32 ^ u32::from(kind);
         for byte in term.bytes() {
             hash = (hash ^ u32::from(byte)).wrapping_mul(16777619);
@@ -101,6 +122,7 @@ pub fn builtin_embedding(text: &str) -> Vec<f32> {
         } else {
             -weight
         };
+        i = j;
     }
     normalize(&mut vector);
     vector
@@ -731,5 +753,61 @@ mod tests {
                 .is_empty()
         );
         Ok(())
+    }
+
+    #[test]
+    fn builtin_embedding_matches_btreemap_reference_bit_for_bit() {
+        fn reference_embedding(text: &str) -> Vec<f32> {
+            let mut features = std::collections::BTreeMap::<(u8, String), usize>::new();
+            let mut add = |kind, term: String| *features.entry((kind, term)).or_default() += 1;
+            for word in text
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                add(0, word.to_owned());
+                let chars: Vec<_> = word.chars().collect();
+                for gram in chars.windows(3) {
+                    add(1, gram.iter().collect());
+                }
+                for gram in chars
+                    .windows(2)
+                    .filter(|g| g.iter().all(|c| crate::search::is_cjk_char(*c)))
+                {
+                    add(2, gram.iter().collect());
+                }
+            }
+            let mut vector = vec![0.0; DIMS];
+            for ((kind, term), count) in features {
+                let mut hash = 2166136261u32 ^ u32::from(kind);
+                for byte in term.bytes() {
+                    hash = (hash ^ u32::from(byte)).wrapping_mul(16777619);
+                }
+                hash ^= hash >> 16;
+                let weight = (1.0 + (count as f32).ln()) * if kind == 0 { 2.0 } else { 1.0 };
+                vector[hash as usize % DIMS] += if hash & 0x80000000 == 0 {
+                    weight
+                } else {
+                    -weight
+                };
+            }
+            normalize(&mut vector);
+            vector
+        }
+
+        for sample in [
+            "",
+            "   !!! ---   ",
+            "lowercase ascii words repeated words words",
+            "MixedCase HTTP2_Client::retry_with_backoff() & error_429",
+            "架构约定：禁止 unsafe 与生产 unwrap，增量流式投影避免全量重渲染！Rust性能优化",
+            "Café résumé naïve — 日本語カタカナテスト & 한국어테스트",
+        ] {
+            let actual = builtin_embedding(sample);
+            let expected = reference_embedding(sample);
+            let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits, "bit mismatch for {sample:?}");
+        }
     }
 }

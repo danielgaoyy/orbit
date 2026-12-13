@@ -1877,59 +1877,92 @@ pub fn rank_mention_candidates_with_peers_and_rules(
 
     // Explicit `@folder:<subquery>` directory picker mode
     if let Some(folder_q) = q.strip_prefix("folder:") {
-        let mut dir_counts: HashMap<String, usize> = HashMap::new();
+        let mut dir_counts: HashMap<std::borrow::Cow<'_, str>, usize> = HashMap::new();
         for raw_path in workspace_files
             .iter()
             .chain(git_files.iter().map(|(p, _)| p))
         {
-            let clean = raw_path.trim().replace('\\', "/");
-            let mut cursor = clean.as_str();
-            while let Some((parent, _)) = cursor.rsplit_once('/') {
-                if parent.is_empty() {
-                    break;
+            let trimmed = raw_path.trim();
+            if trimmed.contains('\\') {
+                let clean = trimmed.replace('\\', "/");
+                let mut cursor = clean.as_str();
+                while let Some((parent, _)) = cursor.rsplit_once('/') {
+                    if parent.is_empty() {
+                        break;
+                    }
+                    if let Some(count) = dir_counts.get_mut(parent) {
+                        *count += 1;
+                    } else {
+                        dir_counts.insert(std::borrow::Cow::Owned(parent.to_string()), 1);
+                    }
+                    cursor = parent;
                 }
-                *dir_counts.entry(parent.to_string()).or_insert(0) += 1;
-                cursor = parent;
+            } else {
+                let mut cursor = trimmed;
+                while let Some((parent, _)) = cursor.rsplit_once('/') {
+                    if parent.is_empty() {
+                        break;
+                    }
+                    *dir_counts
+                        .entry(std::borrow::Cow::Borrowed(parent))
+                        .or_insert(0) += 1;
+                    cursor = parent;
+                }
             }
         }
         let fq = folder_q.trim().trim_end_matches('/');
-        let mut dir_candidates: Vec<MentionCandidateView> = Vec::new();
+        let mut dir_lower_buf = String::new();
+        let mut scored_dirs: Vec<(i32, std::borrow::Cow<'_, str>, usize)> =
+            Vec::with_capacity(dir_counts.len());
         for (dir, count) in dir_counts {
-            let dir_lower = dir.to_ascii_lowercase();
-            let base_lower = dir_lower.rsplit('/').next().unwrap_or(dir_lower.as_str());
-            let depth_penalty = (dir.matches('/').count() as i32) * 3;
+            let depth_penalty = (dir.bytes().filter(|&b| b == b'/').count() as i32) * 3;
             let base_score = if fq.is_empty() {
                 100 - depth_penalty
             } else {
-                let s = score_file_match(&dir_lower, base_lower, fq);
+                dir_lower_buf.clear();
+                dir_lower_buf.push_str(dir.as_ref());
+                dir_lower_buf.make_ascii_lowercase();
+                let base_lower = dir_lower_buf
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(dir_lower_buf.as_str());
+                let s = score_file_match(&dir_lower_buf, base_lower, fq);
                 if s < 0 { -1 } else { s + 900 - depth_penalty }
             };
-            if base_score < 0 {
-                continue;
+            if base_score >= 0 {
+                scored_dirs.push((base_score, dir, count));
             }
-            let file_label = if count == 1 {
-                "1 file".to_string()
-            } else {
-                format!("{count} files")
-            };
-            dir_candidates.push(MentionCandidateView {
-                key: format!("folder::{dir}"),
-                kind: "folder".into(),
-                token_label: format!("@folder:{dir}"),
-                title: format!("{dir}/"),
-                subtitle: file_label,
-                file_path: dir,
-                git_status: String::new(),
-                score: base_score,
-            });
         }
-        dir_candidates.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.file_path.cmp(&b.file_path))
-        });
-        dir_candidates.truncate(max_items);
-        return dir_candidates;
+        let dir_cmp = |a: &(i32, std::borrow::Cow<'_, str>, usize),
+                       b: &(i32, std::borrow::Cow<'_, str>, usize)| {
+            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if scored_dirs.len() > max_items {
+            scored_dirs.select_nth_unstable_by(max_items, dir_cmp);
+            scored_dirs.truncate(max_items);
+        }
+        scored_dirs.sort_by(dir_cmp);
+        return scored_dirs
+            .into_iter()
+            .map(|(score, dir, count)| {
+                let dir_owned = dir.into_owned();
+                let file_label = if count == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{count} files")
+                };
+                MentionCandidateView {
+                    key: format!("folder::{dir_owned}"),
+                    kind: "folder".into(),
+                    token_label: format!("@folder:{dir_owned}"),
+                    title: format!("{dir_owned}/"),
+                    subtitle: file_label,
+                    file_path: dir_owned,
+                    git_status: String::new(),
+                    score,
+                }
+            })
+            .collect();
     }
 
     // Explicit `@web:https://...` or `@https://...` external HTTPS URL reference chip (zero SSRF)
@@ -2150,13 +2183,21 @@ pub fn rank_mention_candidates_with_peers_and_rules(
         }
     }
 
+    let remaining_slots = max_items.saturating_sub(out.len());
+    if remaining_slots == 0 {
+        out.truncate(max_items);
+        return out;
+    }
+
     let git_status_map: HashMap<&str, &str> = git_files
         .iter()
         .map(|(p, st)| (p.as_str(), st.as_str()))
         .collect();
 
-    let mut seen_paths: HashSet<&str> = HashSet::new();
-    let mut scored_files: Vec<MentionCandidateView> = Vec::new();
+    let total_input_files = workspace_files.len().saturating_add(git_files.len());
+    let mut seen_paths: HashSet<&str> = HashSet::with_capacity(total_input_files);
+    let mut scored_files: Vec<(i32, &str, &str)> = Vec::new();
+    let mut lower_buf = String::new();
 
     for raw_path in workspace_files
         .iter()
@@ -2166,10 +2207,19 @@ pub fn rank_mention_candidates_with_peers_and_rules(
         if clean.is_empty() || !seen_paths.insert(clean) {
             continue;
         }
-        let base = basename_of_path(clean);
-        let full_lower = clean.to_ascii_lowercase();
-        let base_lower = base.to_ascii_lowercase();
-        let mut score = score_file_match(&full_lower, &base_lower, &q);
+        let mut score = if q.is_empty() {
+            10
+        } else {
+            lower_buf.clear();
+            lower_buf.push_str(clean);
+            lower_buf.make_ascii_lowercase();
+            let trimmed_lower = lower_buf.trim_end_matches(['/', '\\']);
+            let base_lower = trimmed_lower
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(trimmed_lower);
+            score_file_match(&lower_buf, base_lower, &q)
+        };
         if score < 0 {
             continue;
         }
@@ -2177,11 +2227,24 @@ pub fn rank_mention_candidates_with_peers_and_rules(
         if !git_status.is_empty() {
             score += 12;
         }
+        scored_files.push((score, clean, git_status));
+    }
+
+    let file_cmp =
+        |a: &(i32, &str, &str), b: &(i32, &str, &str)| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1));
+    if scored_files.len() > remaining_slots {
+        scored_files.select_nth_unstable_by(remaining_slots, file_cmp);
+        scored_files.truncate(remaining_slots);
+    }
+    scored_files.sort_by(file_cmp);
+
+    out.extend(scored_files.into_iter().map(|(score, clean, git_status)| {
+        let base = basename_of_path(clean);
         let subtitle = clean
             .rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
             .unwrap_or_default();
-        scored_files.push(MentionCandidateView {
+        MentionCandidateView {
             key: format!("file::{clean}"),
             kind: "file".into(),
             token_label: format!("@{base}"),
@@ -2190,15 +2253,8 @@ pub fn rank_mention_candidates_with_peers_and_rules(
             file_path: clean.to_string(),
             git_status: git_status.to_string(),
             score,
-        });
-    }
-
-    scored_files.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.file_path.cmp(&b.file_path))
-    });
-    out.extend(scored_files);
+        }
+    }));
     out.truncate(max_items);
     out
 }

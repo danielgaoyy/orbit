@@ -629,8 +629,7 @@ pub(super) fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummar
             .iter()
             .zip(next.queued_prompts.iter())
             .all(|(a, b)| a.queue_id == b.queue_id && a.display_text == b.display_text)
-        && serde_json::to_string(&prev.cluster_suggestion).ok()
-            == serde_json::to_string(&next.cluster_suggestion).ok()
+        && prev.cluster_suggestion == next.cluster_suggestion
 }
 
 impl OrbitAppCore {
@@ -809,20 +808,20 @@ impl OrbitAppCore {
             }
             let cached = Arc::clone(host_state.stage_cache.get(agent_id)?);
             let prefs_guard = self.thread_prefs.read().ok();
-            let armed_timer_agents = collect_agents_with_armed_timers(host_state);
-            let active_goal_agents = collect_agents_with_active_goals(host_state);
             let card = host_state.agents.get(agent_id).map(|ag| {
                 let pref = prefs_guard
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
                 let has_running_subagents =
                     agent_has_running_subagents(&read_guard, host_id, &ag.agent_id);
+                let has_armed_timers = agent_has_armed_timer(host_state, &ag.agent_id);
+                let has_active_goal = agent_has_active_goal(host_state, &ag.agent_id);
                 agent_to_card_view_with_async_state(
                     ag,
                     pref,
                     has_running_subagents,
-                    armed_timer_agents.contains(&ag.agent_id),
-                    active_goal_agents.contains(&ag.agent_id),
+                    has_armed_timers,
+                    has_active_goal,
                 )
             });
             Some((card, cached))
@@ -865,8 +864,6 @@ impl OrbitAppCore {
                     return reader(None, None);
                 };
                 let prefs_snapshot = self.thread_prefs.read().ok();
-                let armed_timer_agents = collect_agents_with_armed_timers(host_state);
-                let active_goal_agents = collect_agents_with_active_goals(host_state);
                 let dirty_opt = host_state.stage_dirty.get(agent_id).cloned();
                 let prev_cached_opt = host_state.stage_cache.get(agent_id).cloned();
 
@@ -879,12 +876,14 @@ impl OrbitAppCore {
                             .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
                         let has_running_subagents =
                             agent_has_running_subagents(&read_guard, host_id, &ag.agent_id);
+                        let has_armed_timers = agent_has_armed_timer(host_state, &ag.agent_id);
+                        let has_active_goal = agent_has_active_goal(host_state, &ag.agent_id);
                         agent_to_card_view_with_async_state(
                             ag,
                             pref,
                             has_running_subagents,
-                            armed_timer_agents.contains(&ag.agent_id),
-                            active_goal_agents.contains(&ag.agent_id),
+                            has_armed_timers,
+                            has_active_goal,
                         )
                     });
                     StageReadSnapshot::Ready(current_agent_card, cached)
@@ -900,6 +899,8 @@ impl OrbitAppCore {
                             .is_some_and(|c| raw_events_len < c.rendered_by_event.len());
 
                     let (current_agent_card, host_agent_cards, fleet_nodes) = if needs_aux_or_meta {
+                        let armed_timer_agents = collect_agents_with_armed_timers(host_state);
+                        let active_goal_agents = collect_agents_with_active_goals(host_state);
                         let active_subagent_parents =
                             collect_parents_with_running_subagents(&read_guard);
                         let card_for = |ag: &AgentSummary| -> AgentCardView {
@@ -951,19 +952,21 @@ impl OrbitAppCore {
                         (current_card, host_cards, fleet)
                     } else {
                         // Delta fast path: `!aux_dirty && !meta_dirty` — skip O(Fleet) cloning of
-                        // `fleet_nodes` and `host_agent_cards` completely!
+                        // `fleet_nodes` and `host_agent_cards` and HashSet allocations completely!
                         let current_card = host_state.agents.get(agent_id).map(|ag| {
                             let pref = prefs_snapshot
                                 .as_ref()
                                 .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
                             let has_running_subagents =
                                 agent_has_running_subagents(&read_guard, host_id, &ag.agent_id);
+                            let has_armed_timers = agent_has_armed_timer(host_state, &ag.agent_id);
+                            let has_active_goal = agent_has_active_goal(host_state, &ag.agent_id);
                             agent_to_card_view_with_async_state(
                                 ag,
                                 pref,
                                 has_running_subagents,
-                                armed_timer_agents.contains(&ag.agent_id),
-                                active_goal_agents.contains(&ag.agent_id),
+                                has_armed_timers,
+                                has_active_goal,
                             )
                         });
                         (current_card, Vec::new(), Vec::new())
@@ -1077,15 +1080,45 @@ impl OrbitAppCore {
                 meta_dirty: true,
                 aux_dirty: true,
             });
-            let (all_resolved_perms, all_resolved_questions) = collect_resolved_gates(&raw_events);
-            let delivery_updates = collect_delivery_updates(&raw_events);
-
             let force_full = prev_cached.is_none()
                 || dirty_state.force_full
                 || (dirty_state.aux_dirty && dirty_state.dirty_from_event_idx == Some(0))
                 || prev_cached
                     .as_ref()
                     .is_some_and(|c| raw_events.len() < c.rendered_by_event.len());
+
+            // Only scan `raw_events` for gate resolutions / delivery updates when the slice of
+            // events being rendered actually contains gate requests or agent messages.
+            let render_slice: &[Arc<TimelineEvent>] = if force_full {
+                &raw_events
+            } else if let Some(dirty_idx) = dirty_state.dirty_from_event_idx {
+                let clamped = prev_cached
+                    .as_ref()
+                    .map_or(0, |c| dirty_idx.min(c.rendered_by_event.len()));
+                raw_events.get(clamped..).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let need_gate_maps = render_slice.iter().any(|ev| {
+                matches!(
+                    ev.payload,
+                    TimelinePayload::PermissionRequest { .. }
+                        | TimelinePayload::QuestionRequest { .. }
+                )
+            });
+            let need_delivery_map = render_slice
+                .iter()
+                .any(|ev| matches!(ev.payload, TimelinePayload::AgentMessage { .. }));
+            let (all_resolved_perms, all_resolved_questions) = if need_gate_maps {
+                collect_resolved_gates(&raw_events)
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
+            let delivery_updates = if need_delivery_map {
+                collect_delivery_updates(&raw_events)
+            } else {
+                HashMap::new()
+            };
 
             let built_stage: Arc<CachedAgentStage> = if force_full || prev_cached.is_none() {
                 let (prev_rev, prev_aux_rev) = prev_cached

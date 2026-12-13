@@ -340,18 +340,18 @@ impl OrbitStore {
         }
         let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut host_cache: HashMap<String, String> = HashMap::new();
-        for ev in events {
-            let resolved_host = if !host_id.is_empty() {
-                host_id.to_string()
-            } else if let Some(cached) = host_cache.get(&ev.agent_id) {
-                cached.clone()
-            } else {
-                let resolved = search::resolve_replica_host_id(&tx, "", &ev.agent_id);
-                host_cache.insert(ev.agent_id.clone(), resolved.clone());
-                resolved
-            };
-            Self::upsert_replica_timeline_event_in_tx(&tx, &resolved_host, ev)?;
+        if !host_id.is_empty() {
+            for ev in events {
+                Self::upsert_replica_timeline_event_in_tx(&tx, host_id, ev)?;
+            }
+        } else {
+            let mut host_cache: HashMap<&str, String> = HashMap::new();
+            for ev in events {
+                let resolved_host = host_cache
+                    .entry(ev.agent_id.as_str())
+                    .or_insert_with(|| search::resolve_replica_host_id(&tx, "", &ev.agent_id));
+                Self::upsert_replica_timeline_event_in_tx(&tx, resolved_host, ev)?;
+            }
         }
         tx.commit()?;
         Ok(())

@@ -126,6 +126,50 @@ describe("stabilizeHostDetail structural sharing", () => {
     assert.notStrictEqual(stabilized.workspace_boards!["ws-1"], prev.workspace_boards!["ws-1"]);
     assert.strictEqual(stabilized.workspace_boards!["ws-2"], prev.workspace_boards!["ws-2"]);
   });
+
+  it("handles array reordering, insertion, deletion, and record key deletion while preserving untouched refs", async () => {
+    const { stabilizeHostDetail } = await server.ssrLoadModule("/src/state/slices/fleet-slice.ts");
+    const ag2 = {
+      agent_id: "ag-2",
+      workspace_id: "ws-1",
+      title: "Session 2",
+      cwd: "/repo",
+      provider: "codex",
+      provider_label: "Codex",
+      status_label: "Idle",
+      is_running: false,
+      is_awaiting_permission: false,
+      latest_seq: 20,
+      updated_at_rfc3339: "2026-11-25T00:01:00Z",
+    } as HostDetailView["agents"][number];
+    const prev = makeHostDetail({
+      agents: [makeHostDetail().agents[0], ag2],
+    });
+
+    // 1. Reorder same-length array: must return new array, reusing both untouched agent objects
+    const reordered: HostDetailView = JSON.parse(JSON.stringify(prev));
+    reordered.agents.reverse();
+    const stabReordered = stabilizeHostDetail(prev, reordered);
+    assert.notStrictEqual(stabReordered.agents, prev.agents);
+    assert.strictEqual(stabReordered.agents[0], prev.agents[1]);
+    assert.strictEqual(stabReordered.agents[1], prev.agents[0]);
+
+    // 2. Delete one key from workspace_boards: must return new record preserving surviving key ref
+    const keyRemoved: HostDetailView = JSON.parse(JSON.stringify(prev));
+    delete keyRemoved.workspace_boards!["ws-1"];
+    const stabRemoved = stabilizeHostDetail(prev, keyRemoved);
+    assert.notStrictEqual(stabRemoved.workspace_boards, prev.workspace_boards);
+    assert.deepEqual(Object.keys(stabRemoved.workspace_boards!), ["ws-2"]);
+    assert.strictEqual(stabRemoved.workspace_boards!["ws-2"], prev.workspace_boards!["ws-2"]);
+
+    // 3. Length change (agent appended): existing agents preserve references
+    const appended: HostDetailView = JSON.parse(JSON.stringify(prev));
+    appended.agents.push({ ...ag2, agent_id: "ag-3", title: "Session 3" });
+    const stabAppended = stabilizeHostDetail(prev, appended);
+    assert.strictEqual(stabAppended.agents.length, 3);
+    assert.strictEqual(stabAppended.agents[0], prev.agents[0]);
+    assert.strictEqual(stabAppended.agents[1], prev.agents[1]);
+  });
 });
 
 describe("Non-settings bug fix & DOM cleanliness guardrails", () => {

@@ -2,6 +2,8 @@
 //! incremental non-blocking backfill, BM25 ranking, and highlighted snippet extraction
 //! for both the local client replica (`client_timeline_fts`) and daemon store (`timeline_events_fts`).
 
+use std::borrow::Cow;
+
 use chrono::Utc;
 use orbit_protocol::{TimelinePayload, ToolCallDetail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -236,7 +238,7 @@ fn normalize_whitespace_limited(raw: &str, max_bytes: usize) -> String {
 /// CJK character and across CJK/Latin boundaries so both exact CJK substring phrase queries
 /// (`"连 接 超 时"`) and unspaced mixed queries (`"修复Rust超时"`) match in O(log N).
 pub(crate) fn build_cjk_tokens(body: &str) -> String {
-    if !body.chars().any(is_cjk_char) {
+    if body.is_ascii() || !body.chars().any(is_cjk_char) {
         return String::new();
     }
     let mut out = String::with_capacity(body.len() + body.len() / 2);
@@ -497,12 +499,15 @@ pub fn build_fts5_match_query(raw: &str) -> Option<String> {
     }
 }
 
-fn strip_literal_mark_tags(text: &str) -> String {
+fn strip_literal_mark_tags(text: &str) -> Cow<'_, str> {
+    if !text.contains("<mark>") && !text.contains("</mark>") {
+        return Cow::Borrowed(text);
+    }
     let mut out = text.to_string();
     loop {
         let next = out.replace("<mark>", "").replace("</mark>", "");
         if next.len() == out.len() {
-            return out;
+            return Cow::Owned(out);
         }
         out = next;
     }
@@ -784,16 +789,14 @@ pub(crate) fn delete_replica_fts_and_events_for_host(
     Ok(())
 }
 
-pub(crate) fn sync_daemon_fts_upsert(
+/// Insert a freshly created (or already-cleared) daemon timeline row into `timeline_events_fts`
+/// without paying an extra `DELETE FROM timeline_events_fts WHERE rowid = ?1` probe.
+pub(crate) fn sync_daemon_fts_insert(
     tx: &Transaction<'_>,
     seq: i64,
     agent_id: &str,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
-    {
-        let mut del_stmt = tx.prepare_cached("DELETE FROM timeline_events_fts WHERE rowid = ?1")?;
-        del_stmt.execute(params![seq])?;
-    }
     let Some((role, body)) = extract_indexable_content(payload) else {
         return Ok(());
     };
@@ -804,6 +807,19 @@ pub(crate) fn sync_daemon_fts_upsert(
     )?;
     ins_stmt.execute(params![seq, agent_id, seq, role, body, cjk_tokens])?;
     Ok(())
+}
+
+pub(crate) fn sync_daemon_fts_upsert(
+    tx: &Transaction<'_>,
+    seq: i64,
+    agent_id: &str,
+    payload: &TimelinePayload,
+) -> Result<(), StoreError> {
+    {
+        let mut del_stmt = tx.prepare_cached("DELETE FROM timeline_events_fts WHERE rowid = ?1")?;
+        del_stmt.execute(params![seq])?;
+    }
+    sync_daemon_fts_insert(tx, seq, agent_id, payload)
 }
 
 pub(crate) fn delete_daemon_fts_by_seqs(

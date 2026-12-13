@@ -296,16 +296,16 @@ impl OrbitStore {
             && !*streaming
             && let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty())
         {
-            let has_gap: bool = tx
-                .query_row(
+            let has_gap: bool = {
+                let mut stmt = tx.prepare_cached(
                     "SELECT 1 FROM unrecovered_turn_frame_gaps
                      WHERE agent_id = ?1 AND turn_id = ?2
                      LIMIT 1",
-                    params![agent_id, tid],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
+                )?;
+                stmt.query_row(params![agent_id, tid], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false)
+            };
             if has_gap {
                 *streaming = true;
             }
@@ -330,17 +330,19 @@ impl OrbitStore {
         if matches!(payload, TimelinePayload::AssistantThinking { .. })
             && let Some(ref key_val) = ckey
         {
-            let latest_row: Option<(i64, Option<String>, String, String)> = tx
-                .query_row(
+            let latest_row: Option<(i64, Option<String>, String, String)> = {
+                let mut stmt = tx.prepare_cached(
                     "SELECT seq, coalesce_key, payload_json, timestamp
                      FROM timeline_events
                      WHERE agent_id = ?1
                      ORDER BY seq DESC
                      LIMIT 1",
-                    params![agent_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
+                )?;
+                stmt.query_row(params![agent_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?
+            };
             if let Some((latest_seq, latest_ckey, latest_json, latest_ts)) = latest_row
                 && latest_ckey.as_deref() == Some(key_val.as_str())
                 && latest_json == payload_json
@@ -375,11 +377,13 @@ impl OrbitStore {
                 let mut stmt = tx.prepare_cached(
                     "SELECT seq, epoch, turn_id, timestamp, payload_json
                      FROM timeline_events
-                     WHERE agent_id = ?1 AND event_type = 'permission_request'
-                     ORDER BY seq DESC",
+                     WHERE agent_id = ?1
+                       AND event_type = 'permission_request'
+                       AND json_extract(payload_json, '$.request_id') = ?2
+                     ORDER BY seq DESC
+                     LIMIT 1",
                 )?;
-                let mut found = None;
-                let rows = stmt.query_map(params![agent_id], |r| {
+                stmt.query_row(params![agent_id, incoming_req_id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)? as u32,
@@ -387,19 +391,8 @@ impl OrbitStore {
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                     ))
-                })?;
-                for row in rows.flatten() {
-                    if let Ok(TimelinePayload::PermissionRequest {
-                        request_id: ref existing_req_id,
-                        ..
-                    }) = serde_json::from_str::<TimelinePayload>(&row.4)
-                        && existing_req_id == incoming_req_id
-                    {
-                        found = Some(row);
-                        break;
-                    }
-                }
-                found
+                })
+                .optional()?
             };
             if let Some((ex_seq, ex_epoch, ex_tid, ex_ts, ex_json)) = existing_perm {
                 let ex_payload =
@@ -430,11 +423,13 @@ impl OrbitStore {
                 let mut stmt = tx.prepare_cached(
                     "SELECT seq, epoch, turn_id, timestamp, payload_json
                      FROM timeline_events
-                     WHERE agent_id = ?1 AND event_type = 'permission_resolved'
-                     ORDER BY seq DESC",
+                     WHERE agent_id = ?1
+                       AND event_type = 'permission_resolved'
+                       AND json_extract(payload_json, '$.request_id') = ?2
+                     ORDER BY seq DESC
+                     LIMIT 1",
                 )?;
-                let mut found = None;
-                let rows = stmt.query_map(params![agent_id], |r| {
+                stmt.query_row(params![agent_id, incoming_req_id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, i64>(1)? as u32,
@@ -442,19 +437,8 @@ impl OrbitStore {
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                     ))
-                })?;
-                for row in rows.flatten() {
-                    if let Ok(TimelinePayload::PermissionResolved {
-                        request_id: ref existing_req_id,
-                        ..
-                    }) = serde_json::from_str::<TimelinePayload>(&row.4)
-                        && existing_req_id == incoming_req_id
-                    {
-                        found = Some(row);
-                        break;
-                    }
-                }
-                found
+                })
+                .optional()?
             };
             if let Some((ex_seq, ex_epoch, ex_tid, ex_ts, ex_json)) = existing_res {
                 let ex_payload =
@@ -493,27 +477,27 @@ impl OrbitStore {
                     source_shim_seq: i64,
                     payload_json: String,
                 }
-                let latest_status = tx
-                    .query_row(
+                let latest_status = {
+                    let mut stmt = tx.prepare_cached(
                         "SELECT seq, epoch, turn_id, timestamp, source_shim_gen, source_shim_seq, payload_json
                          FROM timeline_events
                          WHERE agent_id = ?1 AND event_type = 'status_changed'
                          ORDER BY seq DESC
                          LIMIT 1",
-                        params![agent_id],
-                        |r| {
-                            Ok(LatestStatusRow {
-                                seq: r.get::<_, i64>(0)?,
-                                epoch: r.get::<_, i64>(1)? as u32,
-                                turn_id: r.get::<_, Option<String>>(2)?,
-                                timestamp: r.get::<_, String>(3)?,
-                                source_shim_gen: r.get::<_, String>(4)?,
-                                source_shim_seq: r.get::<_, i64>(5)?,
-                                payload_json: r.get::<_, String>(6)?,
-                            })
-                        },
-                    )
-                    .optional()?;
+                    )?;
+                    stmt.query_row(params![agent_id], |r| {
+                        Ok(LatestStatusRow {
+                            seq: r.get::<_, i64>(0)?,
+                            epoch: r.get::<_, i64>(1)? as u32,
+                            turn_id: r.get::<_, Option<String>>(2)?,
+                            timestamp: r.get::<_, String>(3)?,
+                            source_shim_gen: r.get::<_, String>(4)?,
+                            source_shim_seq: r.get::<_, i64>(5)?,
+                            payload_json: r.get::<_, String>(6)?,
+                        })
+                    })
+                    .optional()?
+                };
                 if let Some(ex) = latest_status
                     && ex.source_shim_gen == effective_shim_gen
                     && ex.source_shim_seq == effective_shim_seq as i64
@@ -751,26 +735,26 @@ impl OrbitStore {
                 ));
             }
             if is_turn_scoped_late_finalization && boundary_seq > 0 && superseded_seqs.is_empty() {
-                let existing_pre_boundary: Option<(i64, u32, Option<String>, String, String, u64)> =
-                    tx.query_row(
+                let existing_pre_boundary: Option<(i64, u32, Option<String>, String, String, u64)> = {
+                    let mut stmt = tx.prepare_cached(
                         "SELECT seq, epoch, turn_id, timestamp, payload_json, source_shim_seq
                          FROM timeline_events
                          WHERE agent_id = ?1 AND seq <= ?2 AND coalesce_key = ?3 AND event_type = ?4
                          ORDER BY seq DESC
                          LIMIT 1",
-                        params![agent_id, boundary_seq, key_val, event_type],
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, i64>(1)? as u32,
-                                r.get::<_, Option<String>>(2)?,
-                                r.get::<_, String>(3)?,
-                                r.get::<_, String>(4)?,
-                                r.get::<_, i64>(5)?.max(0) as u64,
-                            ))
-                        },
-                    )
-                    .optional()?;
+                    )?;
+                    stmt.query_row(params![agent_id, boundary_seq, key_val, event_type], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)? as u32,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?.max(0) as u64,
+                        ))
+                    })
+                    .optional()?
+                };
                 if let Some((
                     existing_seq,
                     existing_epoch,
@@ -852,7 +836,7 @@ impl OrbitStore {
                             ],
                         )?;
                         search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
-                        search::sync_daemon_fts_upsert(tx, existing_seq, agent_id, &payload)?;
+                        search::sync_daemon_fts_insert(tx, existing_seq, agent_id, &payload)?;
                         sync_provider_bg_task_for_tool_call_in_tx(
                             tx,
                             agent_id,
@@ -979,7 +963,7 @@ impl OrbitStore {
                     ],
                 )?;
                 search::delete_daemon_fts_by_seqs(tx, &[ex_seq])?;
-                search::sync_daemon_fts_upsert(tx, ex_seq, agent_id, &payload)?;
+                search::sync_daemon_fts_insert(tx, ex_seq, agent_id, &payload)?;
                 tx.execute(
                     "UPDATE agents
                      SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
@@ -1036,7 +1020,7 @@ impl OrbitStore {
             ])?;
         }
         let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_upsert(tx, seq as i64, agent_id, &payload)?;
+        search::sync_daemon_fts_insert(tx, seq as i64, agent_id, &payload)?;
         sync_provider_bg_task_for_tool_call_in_tx(
             tx,
             agent_id,

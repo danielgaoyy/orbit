@@ -4000,3 +4000,85 @@ fn media_binary_frame_and_read_media_range_wire_roundtrip() {
     assert!(decoded.is_eof());
     assert!(!decoded.is_etag_mismatch());
 }
+
+#[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+#[test]
+fn zstd_reusable_codec_preserves_interop_levels_e2ee_and_anti_bomb_limits() {
+    let msg = WireMessage::ReadMediaRange {
+        request_id: uuid::Uuid::nil(),
+        cwd: "/repo/workspace".into(),
+        path: format!("clips/{}.mp4", "segment_".repeat(48)),
+        offset_bytes: 65_536,
+        max_bytes: 524_288,
+        expected_etag: Some("etag-zstd-reusable-codec".into()),
+    };
+
+    // 1. Multi-level encode + standard zstd::decode_all interoperability + decode_zstd interop
+    for level in [1, 3, 6, 3] {
+        let compressed = msg.encode_zstd(level).expect("encode_zstd");
+        let raw_json = zstd::decode_all(compressed.as_slice()).expect("zstd::decode_all interop");
+        let via_json = WireMessage::from_json_slice(&raw_json).expect("valid json");
+        assert_eq!(
+            via_json.to_json_vec().expect("json"),
+            msg.to_json_vec().expect("json")
+        );
+
+        let via_decoder = WireMessage::decode_zstd(&compressed).expect("decode_zstd");
+        assert_eq!(
+            via_decoder.to_json_vec().expect("json"),
+            msg.to_json_vec().expect("json")
+        );
+    }
+
+    // 2. Streaming zstd::encode_all (no pledged content size) decodes cleanly
+    let legacy_stream = zstd::encode_all(msg.to_json_vec().expect("json").as_slice(), 3)
+        .expect("legacy encode_all");
+    let decoded_legacy = WireMessage::decode_zstd(&legacy_stream).expect("decode legacy stream");
+    assert_eq!(
+        decoded_legacy.to_json_vec().expect("json"),
+        msg.to_json_vec().expect("json")
+    );
+
+    // 3. Concatenated multi-frame zstd stream decodes cleanly
+    let json_bytes = msg.to_json_vec().expect("json");
+    let split = json_bytes.len() / 2;
+    let mut multi_frame = zstd::encode_all(&json_bytes[..split], 3).expect("frame 1");
+    multi_frame.extend(zstd::encode_all(&json_bytes[split..], 3).expect("frame 2"));
+    let decoded_multi = WireMessage::decode_zstd(&multi_frame).expect("decode multi-frame");
+    assert_eq!(decoded_multi.to_json_vec().expect("json"), json_bytes);
+
+    // 4. E2EE compressed + uncompressed framing round-trip
+    for compressed in [true, false] {
+        let frame = msg.encode_e2ee(compressed).expect("encode_e2ee");
+        let decoded = WireMessage::decode_e2ee(&frame).expect("decode_e2ee");
+        assert_eq!(decoded.to_json_vec().expect("json"), json_bytes);
+    }
+
+    // 5. Truncated frame and empty payload must fail cleanly
+    let full = msg.encode_zstd(3).expect("encode");
+    assert!(matches!(
+        WireMessage::decode_zstd(&full[..full.len().saturating_sub(2)]),
+        Err(ProtocolError::Compression(_))
+    ));
+    assert!(WireMessage::decode_zstd(&[]).is_err());
+
+    // 6. Anti-bomb cap strictly rejects > MAX_ZSTD_WIRE_DECODE_BYTES without poisoning thread-local decoder
+    let mut bomb = Vec::new();
+    {
+        let mut enc = zstd::Encoder::new(&mut bomb, 1).expect("bomb encoder");
+        let zeros = vec![b' '; 1024 * 1024];
+        for _ in 0..((MAX_ZSTD_WIRE_DECODE_BYTES / (1024 * 1024)) + 1) {
+            std::io::Write::write_all(&mut enc, &zeros).expect("write bomb");
+        }
+        enc.finish().expect("finish bomb");
+    }
+    let err = WireMessage::decode_zstd(&bomb).expect_err("must reject zstd bomb");
+    assert!(
+        matches!(err, ProtocolError::Compression(_)),
+        "expected Compression error, got {err:?}"
+    );
+
+    // 7. Subsequent valid frame on the same thread still decodes cleanly after error
+    let recovered = WireMessage::decode_zstd(&full).expect("decoder recovers after bomb");
+    assert_eq!(recovered.to_json_vec().expect("json"), json_bytes);
+}

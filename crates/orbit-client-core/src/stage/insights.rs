@@ -1,6 +1,7 @@
 //! Session insights derivation, URL/PR extraction, background task summarization, plan projection,
 //! and side-question context construction.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use orbit_protocol::{
@@ -183,7 +184,10 @@ fn is_static_asset_url_path(path_lower: &str) -> bool {
 
 /// Strips Markdown fenced code blocks (``` / ~~~) and inline backtick code spans so external
 /// link extraction only surfaces URLs genuinely referenced in prose, not code snippets or logs.
-fn strip_markdown_code_regions(text: &str) -> String {
+fn strip_markdown_code_regions(text: &str) -> Cow<'_, str> {
+    if !text.contains('`') && !text.contains("~~~") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut in_fence: Option<char> = None;
 
@@ -252,7 +256,7 @@ fn strip_markdown_code_regions(text: &str) -> String {
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn extract_markdown_link_label(text: &str, url_start: usize) -> Option<String> {
@@ -559,9 +563,19 @@ fn collect_prose_urls(
         return;
     }
     let prose = strip_markdown_code_regions(text);
-    collect_session_urls_from_text(&prose, seq, pr_map, Some(link_map));
+    let stripped_code = matches!(prose, Cow::Owned(_));
+    if !stripped_code || prose.contains("://") {
+        collect_session_urls_from_text(&prose, seq, pr_map, Some(link_map));
+    }
     // Also scan full raw text for PR URLs alone in case a PR URL was pasted inside inline backticks.
-    collect_session_urls_from_text(text, seq, pr_map, None);
+    if stripped_code
+        && (contains_ascii_case_insensitive(text, "/pull/")
+            || contains_ascii_case_insensitive(text, "/pulls/")
+            || contains_ascii_case_insensitive(text, "/merge_requests/")
+            || contains_ascii_case_insensitive(text, "/pull-requests/"))
+    {
+        collect_session_urls_from_text(text, seq, pr_map, None);
+    }
 }
 
 fn extract_legacy_log_path_from_line(line: &str) -> Option<String> {

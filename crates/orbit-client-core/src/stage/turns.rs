@@ -171,23 +171,18 @@ pub(crate) fn process_timeline_turns_slice_borrowed<T: std::borrow::Borrow<Timel
 
     for (abs_idx, raw_item_entry) in items.iter().enumerate().skip(start_item_idx) {
         let raw_item = raw_item_entry.borrow();
-        let item = enrich_item_descriptor(raw_item, cwd);
         if let TimelineItemView::PermissionRequest {
-            ref resolved_decision,
+            resolved_decision: None,
             ..
-        } = item
-            && resolved_decision.is_none()
+        }
+        | TimelineItemView::QuestionRequest {
+            resolved_answers: None,
+            ..
+        } = raw_item
         {
             continue;
         }
-        if let TimelineItemView::QuestionRequest {
-            ref resolved_answers,
-            ..
-        } = item
-            && resolved_answers.is_none()
-        {
-            continue;
-        }
+        let item = enrich_item_descriptor(raw_item, cwd);
 
         let current_turn_has_settled_assistant =
             builders.last().is_some_and(|b| b.has_settled_assistant);
@@ -554,7 +549,7 @@ fn finalize_turn(
     };
 
     let raw_body_max_seq = body_items.iter().map(timeline_item_seq).max().unwrap_or(0);
-    let body_items = coalesce_turn_retry_notices(&body_items);
+    let body_items = coalesce_turn_retry_notices(body_items);
 
     let is_compaction_command = match &user_prompt {
         Some(TimelineItemView::UserPrompt { text, badges, .. }) => {
@@ -563,17 +558,45 @@ fn finalize_turn(
         _ => false,
     };
 
+    let started_at_ms = anchor_opener
+        .and_then(timeline_item_timestamp_ms)
+        .or_else(|| body_items.iter().find_map(timeline_item_timestamp_ms));
+    let last_body_ts_ms = body_items.iter().rev().find_map(timeline_item_timestamp_ms);
+
+    let mut latest_activity_ms = started_at_ms;
+    let mut latest_visible_progress_ms = anchor_opener
+        .and_then(timeline_item_timestamp_ms)
+        .or(started_at_ms);
+    if let Some(ts) = anchor_opener.and_then(timeline_item_timestamp_ms) {
+        latest_activity_ms = Some(latest_activity_ms.map_or(ts, |prev| prev.max(ts)));
+    }
+
+    // Build live segments while borrowing `body_items`, then consume `body_items` by move below
+    // so items are not cloned redundantly into `non_notice_body`, `folded_steps`, and `terminal_reply`.
+    let live_segments = build_live_segments(&body_items, started_at_ms, is_compaction_command);
+    let display_segments = build_coalesced_display_segments(&live_segments);
+
     let mut notices: Vec<TimelineItemView> = Vec::new();
     let mut compactions: Vec<TurnCompactionItemView> = Vec::new();
-    let mut non_notice_body: Vec<TimelineItemView> = Vec::new();
+    let mut non_notice_body: Vec<TimelineItemView> = Vec::with_capacity(body_items.len());
     let mut has_error = false;
     let mut has_active_item = false;
 
     let mut diff_paths_order: Vec<String> = Vec::new();
     let mut diff_by_path: HashMap<String, TurnFileDiffSummaryView> = HashMap::new();
 
-    for it in &body_items {
-        match it {
+    for it in body_items {
+        if let Some(ts) = timeline_item_timestamp_ms(&it) {
+            latest_activity_ms = Some(latest_activity_ms.map_or(ts, |prev| prev.max(ts)));
+            if matches!(
+                it,
+                TimelineItemView::ToolCall { .. } | TimelineItemView::AssistantMessage { .. }
+            ) {
+                latest_visible_progress_ms =
+                    Some(latest_visible_progress_ms.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+        match &it {
             TimelineItemView::ToolCall {
                 status,
                 detail,
@@ -650,7 +673,7 @@ fn finalize_turn(
             ref level,
             ref message,
             ..
-        } = *it
+        } = it
         {
             if is_compaction_notice(level, message) {
                 if !is_live_compaction_notice(level, message) {
@@ -666,7 +689,7 @@ fn finalize_turn(
                     }
                 }
             } else {
-                notices.push(it.clone());
+                notices.push(it);
             }
             continue;
         }
@@ -675,7 +698,7 @@ fn finalize_turn(
             continue;
         }
 
-        non_notice_body.push(it.clone());
+        non_notice_body.push(it);
     }
 
     let mut terminal_reply_index: Option<usize> = None;
@@ -713,77 +736,6 @@ fn finalize_turn(
         )
     });
 
-    let terminal_reply = match terminal_reply_index {
-        Some(idx) if !folded_has_running_tool => Some(non_notice_body[idx].clone()),
-        _ => None,
-    };
-
-    let folded_steps: Vec<TimelineItemView> =
-        if let (Some(_), Some(idx)) = (&terminal_reply, terminal_reply_index) {
-            non_notice_body[..idx].to_vec()
-        } else if terminal_reply_index.is_none() {
-            non_notice_body.clone()
-        } else {
-            Vec::new()
-        };
-
-    let thought_duration_ms = compute_thought_duration_ms(&folded_steps, terminal_reply.as_ref());
-    let summary = summarize_work_items(&folded_steps, thought_duration_ms);
-    let full_turn_tool_summary = summarize_work_items(&non_notice_body, thought_duration_ms);
-
-    let started_at_ms = anchor_opener
-        .and_then(timeline_item_timestamp_ms)
-        .or_else(|| body_items.iter().find_map(timeline_item_timestamp_ms));
-
-    let work_start_ms = folded_steps
-        .iter()
-        .find_map(timeline_item_timestamp_ms)
-        .or_else(|| anchor_opener.and_then(timeline_item_timestamp_ms));
-    let work_end_ms = terminal_reply
-        .as_ref()
-        .and_then(timeline_item_timestamp_ms)
-        .or_else(|| {
-            folded_steps
-                .iter()
-                .rev()
-                .find_map(timeline_item_timestamp_ms)
-        });
-    let work_duration_ms = match (work_start_ms, work_end_ms) {
-        (Some(start), Some(end)) if end - start >= 1000 => Some(end - start),
-        _ => None,
-    };
-
-    let completed_at_ms = terminal_reply
-        .as_ref()
-        .and_then(timeline_item_timestamp_ms)
-        .or_else(|| body_items.iter().rev().find_map(timeline_item_timestamp_ms))
-        .or(started_at_ms);
-
-    let turn_duration_ms = match (started_at_ms, completed_at_ms) {
-        (Some(start), Some(end)) if end > start => Some(end - start),
-        _ => None,
-    };
-
-    let mut latest_activity_ms = started_at_ms;
-    let mut latest_visible_progress_ms = anchor_opener
-        .and_then(timeline_item_timestamp_ms)
-        .or(started_at_ms);
-    if let Some(ts) = anchor_opener.and_then(timeline_item_timestamp_ms) {
-        latest_activity_ms = Some(latest_activity_ms.map_or(ts, |prev| prev.max(ts)));
-    }
-    for it in &body_items {
-        if let Some(ts) = timeline_item_timestamp_ms(it) {
-            latest_activity_ms = Some(latest_activity_ms.map_or(ts, |prev| prev.max(ts)));
-            if matches!(
-                it,
-                TimelineItemView::ToolCall { .. } | TimelineItemView::AssistantMessage { .. }
-            ) {
-                latest_visible_progress_ms =
-                    Some(latest_visible_progress_ms.map_or(ts, |prev| prev.max(ts)));
-            }
-        }
-    }
-
     let last_assistant_reply = non_notice_body
         .iter()
         .rev()
@@ -808,13 +760,63 @@ fn finalize_turn(
             other => other.clone(),
         });
 
+    let (folded_slice, terminal_reply_ref): (&[TimelineItemView], Option<&TimelineItemView>) =
+        match terminal_reply_index {
+            Some(idx) if !folded_has_running_tool => {
+                (&non_notice_body[..idx], Some(&non_notice_body[idx]))
+            }
+            None => (&non_notice_body[..], None),
+            Some(_) => (&[], None),
+        };
+
+    let thought_duration_ms = compute_thought_duration_ms(folded_slice, terminal_reply_ref);
+    let summary = summarize_work_items(folded_slice, thought_duration_ms);
+    let full_turn_tool_summary = summarize_work_items(&non_notice_body, thought_duration_ms);
+
+    let (folded_steps, terminal_reply) = match terminal_reply_index {
+        Some(idx) if !folded_has_running_tool => {
+            non_notice_body.truncate(idx + 1);
+            let reply = non_notice_body.pop();
+            (non_notice_body, reply)
+        }
+        None => (non_notice_body, None),
+        Some(_) => (Vec::new(), None),
+    };
+
+    let work_start_ms = folded_steps
+        .iter()
+        .find_map(timeline_item_timestamp_ms)
+        .or_else(|| anchor_opener.and_then(timeline_item_timestamp_ms));
+    let work_end_ms = terminal_reply
+        .as_ref()
+        .and_then(timeline_item_timestamp_ms)
+        .or_else(|| {
+            folded_steps
+                .iter()
+                .rev()
+                .find_map(timeline_item_timestamp_ms)
+        });
+    let work_duration_ms = match (work_start_ms, work_end_ms) {
+        (Some(start), Some(end)) if end - start >= 1000 => Some(end - start),
+        _ => None,
+    };
+
+    let completed_at_ms = terminal_reply
+        .as_ref()
+        .and_then(timeline_item_timestamp_ms)
+        .or(last_body_ts_ms)
+        .or(started_at_ms);
+
+    let turn_duration_ms = match (started_at_ms, completed_at_ms) {
+        (Some(start), Some(end)) if end > start => Some(end - start),
+        _ => None,
+    };
+
     let turn_diffs: Vec<TurnFileDiffSummaryView> = diff_paths_order
         .into_iter()
         .filter_map(|p| diff_by_path.remove(&p))
         .collect();
 
-    let live_segments = build_live_segments(&body_items, started_at_ms, is_compaction_command);
-    let display_segments = build_coalesced_display_segments(&live_segments);
     let effective_segments = display_segments.as_deref().unwrap_or(&live_segments);
     let fold_hint = Some(compute_turn_fold_hint(effective_segments, has_active_item));
 
@@ -1122,29 +1124,19 @@ pub(crate) fn resolve_active_turn_key_borrowed<T: std::borrow::Borrow<StageTurnV
 /// when every failed/denied tool call was recovered by a later completed call (or none failed).
 /// Mirrors `findTrailingUnrecoveredFailureStartIndex` in `stage-step-group.tsx:136-153`.
 pub fn find_trailing_unrecovered_failure_start(items: &[TimelineItemView]) -> Option<u32> {
-    let mut trailing_start: Option<u32> = None;
-    for (idx, item) in items.iter().enumerate() {
-        if let TimelineItemView::ToolCall { status, .. } = item {
-            match status {
-                ToolCallStatus::Failed | ToolCallStatus::Denied => {
-                    if trailing_start.is_none() {
-                        trailing_start = u32::try_from(idx).ok();
-                    }
-                }
-                ToolCallStatus::Completed => {
-                    trailing_start = None;
-                }
-                ToolCallStatus::Running => {}
-            }
-        }
-    }
-    trailing_start
+    find_trailing_unrecovered_failure_start_borrowed(items)
 }
 
 fn find_trailing_unrecovered_failure_start_refs(items: &[&TimelineItemView]) -> Option<u32> {
+    find_trailing_unrecovered_failure_start_borrowed(items)
+}
+
+fn find_trailing_unrecovered_failure_start_borrowed<T: std::borrow::Borrow<TimelineItemView>>(
+    items: &[T],
+) -> Option<u32> {
     let mut trailing_start: Option<u32> = None;
     for (idx, item) in items.iter().enumerate() {
-        if let TimelineItemView::ToolCall { status, .. } = item {
+        if let TimelineItemView::ToolCall { status, .. } = item.borrow() {
             match status {
                 ToolCallStatus::Failed | ToolCallStatus::Denied => {
                     if trailing_start.is_none() {
@@ -1707,10 +1699,13 @@ pub(super) fn build_live_segments(
 /// 3. Once forward progress occurs later in the turn, the burst marks `recovered = true` and
 ///    downgrades `"error"` to `"warning"`, while separate bursts divided by real work stay distinct.
 pub(super) fn coalesce_turn_retry_notices(
-    body_items: &[TimelineItemView],
+    body_items: Vec<TimelineItemView>,
 ) -> Vec<TimelineItemView> {
-    if body_items.is_empty() {
-        return Vec::new();
+    if !body_items
+        .iter()
+        .any(|it| as_retry_notice_item(it).is_some())
+    {
+        return body_items;
     }
 
     let mut out = Vec::with_capacity(body_items.len());

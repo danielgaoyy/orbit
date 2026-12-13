@@ -273,20 +273,38 @@ pub fn is_bare_home_dir(raw: &str) -> bool {
 
 pub fn matches_project_directory(directories: &[String], cwd: &str) -> bool {
     let clean_cwd = normalize_project_path(cwd);
+    let has_worktrees = clean_cwd.contains("/worktrees/");
     for dir in directories {
         let clean_dir = normalize_project_path(dir);
         if clean_dir == clean_cwd || cwd_paths_equivalent(&clean_dir, &clean_cwd) {
             return true;
         }
-        let repo_base = basename_of_project_path(&clean_dir);
-        if !repo_base.is_empty()
-            && repo_base != "~"
-            && clean_cwd.contains(&format!("/worktrees/{repo_base}-"))
-        {
-            return true;
+        if has_worktrees {
+            let repo_base = basename_of_normalized_project_path(&clean_dir);
+            if !repo_base.is_empty()
+                && repo_base != "~"
+                && clean_cwd.match_indices("/worktrees/").any(|(idx, _)| {
+                    clean_cwd[idx + "/worktrees/".len()..]
+                        .strip_prefix(repo_base)
+                        .is_some_and(|rest| rest.starts_with('-'))
+                })
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+fn basename_of_normalized_project_path(clean: &str) -> &str {
+    if clean == "~" || clean == "/" || clean == "//" || is_windows_drive_root(clean) {
+        return clean;
+    }
+    clean
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean)
 }
 
 fn path_is_inside_directory(dir: &str, candidate: &str) -> bool {
@@ -297,7 +315,9 @@ fn path_is_inside_directory(dir: &str, candidate: &str) -> bool {
     }
     clean_cand == clean_dir
         || cwd_paths_equivalent(&clean_dir, &clean_cand)
-        || clean_cand.starts_with(&format!("{clean_dir}/"))
+        || clean_cand
+            .strip_prefix(clean_dir.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Authoritative single-owner workspace-to-project-group matcher shared across `build_fleet_sidebar`
@@ -398,7 +418,10 @@ fn resolve_worktree_base_path(raw_path: &str, known_repo_bases: &[String]) -> St
     }
     if let Some(exact_parent) = known_repo_bases.iter().find(|base| {
         let norm_base = normalize_project_path(base);
-        clean == norm_base || clean.starts_with(&format!("{norm_base}/"))
+        clean == norm_base
+            || clean
+                .strip_prefix(norm_base.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
     }) {
         return normalize_project_path(exact_parent);
     }
@@ -408,7 +431,10 @@ fn resolve_worktree_base_path(raw_path: &str, known_repo_bases: &[String]) -> St
         if !seg.is_empty()
             && let Some(matched) = known_repo_bases.iter().find(|base| {
                 let repo_name = basename_of_project_path(base);
-                seg == repo_name || seg.starts_with(&format!("{repo_name}-"))
+                seg == repo_name
+                    || seg
+                        .strip_prefix(repo_name.as_str())
+                        .is_some_and(|rest| rest.starts_with('-'))
             })
         {
             return normalize_project_path(matched);
@@ -583,32 +609,43 @@ impl ParsedSidebarQuery {
         if self.host_filters.is_empty() {
             return true;
         }
-        let id_l = host_id.to_lowercase();
-        let name_l = host_name.to_lowercase();
-        self.host_filters
-            .iter()
-            .all(|f| name_l.contains(f) || id_l.contains(f))
+        self.host_filters.iter().all(|f| {
+            contains_case_insensitive(host_name, f) || contains_case_insensitive(host_id, f)
+        })
     }
 
     pub fn matches_provider(&self, agent: &AgentCardView) -> bool {
         if self.provider_filters.is_empty() {
             return true;
         }
-        let label_l = agent.provider_label.to_lowercase();
-        let slug_l = agent.provider.slug().to_lowercase();
-        let acp_l = agent
-            .acp_agent_id
-            .as_deref()
-            .map(str::to_lowercase)
-            .unwrap_or_default();
+        let slug = agent.provider.slug();
+        let acp = agent.acp_agent_id.as_deref().unwrap_or("");
         self.provider_filters.iter().all(|f| {
-            label_l.contains(f) || slug_l.contains(f) || (!acp_l.is_empty() && acp_l.contains(f))
+            contains_case_insensitive(&agent.provider_label, f)
+                || contains_case_insensitive(slug, f)
+                || (!acp.is_empty() && contains_case_insensitive(acp, f))
         })
     }
 }
 
+#[inline]
+fn contains_case_insensitive(haystack: &str, lower_needle: &str) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && lower_needle.is_ascii() {
+        let nb = lower_needle.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(lower_needle)
+}
+
+#[inline]
 fn opt_contains(opt: Option<&str>, needle: &str) -> bool {
-    opt.is_some_and(|s| s.to_lowercase().contains(needle))
+    opt.is_some_and(|s| contains_case_insensitive(s, needle))
 }
 
 struct SidebarAgentSearchTarget<'a> {
@@ -649,26 +686,19 @@ fn matches_agent_query_full(
     } else {
         agent.title.as_str()
     };
-    let title_l = title.to_lowercase();
-    let cwd_l = agent.cwd.to_lowercase();
-    let base_l = basename_of_project_path(&agent.cwd).to_lowercase();
-    let prov_label_l = agent.provider_label.to_lowercase();
-    let prov_slug_l = agent.provider.slug().to_lowercase();
-    let host_id_l = host_id.to_lowercase();
-    let host_name_l = host_name.to_lowercase();
+    let prov_slug = agent.provider.slug();
     let label_wt_branch = agent
         .labels
         .get("orbit.worktree_branch")
         .map(String::as_str);
 
     parsed.terms.iter().all(|term| {
-        title_l.contains(term)
-            || cwd_l.contains(term)
-            || base_l.contains(term)
-            || prov_label_l.contains(term)
-            || prov_slug_l.contains(term)
-            || host_name_l.contains(term)
-            || host_id_l.contains(term)
+        contains_case_insensitive(title, term)
+            || contains_case_insensitive(&agent.cwd, term)
+            || contains_case_insensitive(&agent.provider_label, term)
+            || contains_case_insensitive(prov_slug, term)
+            || contains_case_insensitive(host_name, term)
+            || contains_case_insensitive(host_id, term)
             || opt_contains(agent.acp_agent_id.as_deref(), term)
             || opt_contains(agent.handle.as_deref(), term)
             || opt_contains(agent.worktree_branch.as_deref(), term)
@@ -679,6 +709,7 @@ fn matches_agent_query_full(
             || opt_contains(project_name, term)
             || opt_contains(project_cwd, term)
             || opt_contains(project_branch, term)
+            || contains_case_insensitive(&basename_of_project_path(&agent.cwd), term)
     })
 }
 
@@ -698,18 +729,14 @@ fn matches_project_query(
     if parsed.terms.is_empty() {
         return true;
     }
-    let host_id_l = host_id.to_lowercase();
-    let host_name_l = host_name.to_lowercase();
-    let name_l = group.name.to_lowercase();
-    let cwd_l = group.primary_cwd.to_lowercase();
     parsed.terms.iter().all(|term| {
-        name_l.contains(term)
-            || cwd_l.contains(term)
-            || host_name_l.contains(term)
-            || host_id_l.contains(term)
+        contains_case_insensitive(&group.name, term)
+            || contains_case_insensitive(&group.primary_cwd, term)
+            || contains_case_insensitive(host_name, term)
+            || contains_case_insensitive(host_id, term)
             || opt_contains(group.git_branch.as_deref(), term)
             || curated_ws.iter().any(|w| {
-                w.title.to_lowercase().contains(term)
+                contains_case_insensitive(&w.title, term)
                     || opt_contains(w.mission_goal.as_deref(), term)
                     || opt_contains(w.git_branch.as_deref(), term)
             })
@@ -755,6 +782,117 @@ fn project_thread_scope_key(host_id: &str, primary_cwd: &str) -> String {
 
 fn workspace_thread_scope_key(host_id: &str, workspace_id: &str) -> String {
     format!("ws:{host_id}::{workspace_id}")
+}
+
+/// Insert or look up an auto-created `SidebarProjectGroupView` for `clean_path` on `host`.
+fn ensure_auto_project_group(
+    host: &SidebarHostInput<'_>,
+    active_cwd: Option<&str>,
+    host_groups: &mut Vec<SidebarProjectGroupView>,
+    group_idx_by_id: &mut HashMap<String, usize>,
+    clean_path: String,
+    initial_sort_weight_ms: i64,
+) -> usize {
+    let host_id = host.host_id;
+    let id = format!("{host_id}::{clean_path}");
+    if let Some(&existing_idx) = group_idx_by_id.get(&id) {
+        return existing_idx;
+    }
+    let branch = resolve_branch_for_path(
+        host.workspaces,
+        host.discovered_projects,
+        active_cwd,
+        host.active_git_branch.as_deref(),
+        &clean_path,
+    );
+    let (is_git_repo, nested_git_repos) = resolve_git_capability_for_path(
+        host.git_repos_by_cwd,
+        host.discovered_projects,
+        host.workspaces,
+        &clean_path,
+    );
+    let is_home = is_bare_home_dir(&clean_path);
+    let name = if is_home {
+        "Workspace (~)".to_string()
+    } else {
+        basename_of_project_path(&clean_path)
+    };
+    let idx = host_groups.len();
+    let scope_key = project_thread_scope_key(host_id, &clean_path);
+    group_idx_by_id.insert(id.clone(), idx);
+    host_groups.push(SidebarProjectGroupView {
+        id: id.clone(),
+        host_id: host_id.to_string(),
+        name,
+        is_home_workspace: is_home,
+        primary_cwd: clean_path.clone(),
+        directories: vec![clean_path],
+        git_branch: branch,
+        is_git_repo,
+        nested_git_repos,
+        pinned_project_id: None,
+        sort_weight_ms: initial_sort_weight_ms,
+        sort_order_key: id,
+        scope_key,
+        is_collapsed: false,
+        conversations: Vec::new(),
+        workspaces: Vec::new(),
+        workspace_ids: Vec::new(),
+        unclassified_conversations: Vec::new(),
+    });
+    idx
+}
+
+fn sort_sidebar_conversations(
+    conversations: &mut Vec<SidebarConversationView>,
+    sort: SidebarProjectSort,
+) {
+    if conversations.len() <= 1 {
+        return;
+    }
+    if sort == SidebarProjectSort::Alphabetical {
+        let mut keyed: Vec<(String, i64, i64, SidebarConversationView)> = conversations
+            .drain(..)
+            .map(|c| {
+                let title_l = c.agent.title.to_lowercase();
+                let sort_ms = effective_human_prompt_sort_ms(&c.agent);
+                let created_ms = c
+                    .agent
+                    .created_at_rfc3339
+                    .as_deref()
+                    .map(parse_rfc3339_ms)
+                    .unwrap_or(0);
+                (title_l, sort_ms, created_ms, c)
+            })
+            .collect();
+        keyed.sort_by(|(ta, sa, ca, a), (tb, sb, cb, b)| {
+            ta.cmp(tb)
+                .then_with(|| sb.cmp(sa))
+                .then_with(|| cb.cmp(ca))
+                .then_with(|| a.agent.agent_id.cmp(&b.agent.agent_id))
+        });
+        conversations.extend(keyed.into_iter().map(|(_, _, _, c)| c));
+    } else {
+        let mut keyed: Vec<(i64, i64, SidebarConversationView)> = conversations
+            .drain(..)
+            .map(|c| {
+                let sort_ms = effective_human_prompt_sort_ms(&c.agent);
+                let created_ms = c
+                    .agent
+                    .created_at_rfc3339
+                    .as_deref()
+                    .map(parse_rfc3339_ms)
+                    .unwrap_or(0);
+                (sort_ms, created_ms, c)
+            })
+            .collect();
+        keyed.sort_by(|(sa, ca, a), (sb, cb, b)| {
+            sb.cmp(sa)
+                .then_with(|| cb.cmp(ca))
+                .then_with(|| a.agent.agent_id.cmp(&b.agent.agent_id))
+        });
+        conversations.extend(keyed.into_iter().map(|(_, _, c)| c));
+    }
 }
 
 pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
@@ -1006,16 +1144,16 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                 is_unread: agent.is_unread,
                 seen_seq: agent.seen_seq,
                 is_worktree,
-                agent: agent.clone(),
+                agent,
             };
 
-            if agent.is_awaiting_permission
+            if conv.agent.is_awaiting_permission
                 && matches_agent_query_full(
                     &parsed_query,
                     &SidebarAgentSearchTarget {
                         host_id,
                         host_name,
-                        agent: &agent,
+                        agent: &conv.agent,
                         ws_meta,
                         project_name: None,
                         project_cwd: None,
@@ -1028,17 +1166,17 @@ pub fn build_fleet_sidebar_with_ui_prefs(
 
             // The Personal Agent has its own top-level sidebar entry, so its conversation is
             // never listed under Pinned or Projects (it still surfaces in Needs Attention).
-            if crate::personal_agent::is_personal_agent_card(&agent) {
+            if crate::personal_agent::is_personal_agent_card(&conv.agent) {
                 continue;
             }
-            if agent.is_pinned
+            if conv.agent.is_pinned
                 && matches_conversation_filter(&conv, params.filter)
                 && matches_agent_query_full(
                     &parsed_query,
                     &SidebarAgentSearchTarget {
                         host_id,
                         host_name,
-                        agent: &agent,
+                        agent: &conv.agent,
                         ws_meta,
                         project_name: None,
                         project_cwd: None,
@@ -1055,7 +1193,8 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                 .and_then(|w| w.project_root.as_deref())
                 .map(normalize_project_path)
                 .filter(|p| !p.is_empty() && !is_bare_home_dir(p));
-            let ws_source_cwd = agent
+            let ws_source_cwd = conv
+                .agent
                 .labels
                 .get("orbit.worktree_source_cwd")
                 .map(String::as_str)
@@ -1135,111 +1274,30 @@ pub fn build_fleet_sidebar_with_ui_prefs(
 
                 if let Some(raw_repo) = candidate_repo {
                     let clean_repo = normalize_project_path(&raw_repo);
-                    let id = format!("{host_id}::{clean_repo}");
-                    if let Some(&existing_idx) = group_idx_by_id.get(&id) {
-                        matched_idx = Some(existing_idx);
-                    } else {
-                        let branch = resolve_branch_for_path(
-                            host.workspaces,
-                            host.discovered_projects,
-                            params.active_cwd,
-                            host.active_git_branch.as_deref(),
-                            &clean_repo,
-                        );
-                        let (is_git_repo, nested_git_repos) = resolve_git_capability_for_path(
-                            host.git_repos_by_cwd,
-                            host.discovered_projects,
-                            host.workspaces,
-                            &clean_repo,
-                        );
-                        let is_home = is_bare_home_dir(&clean_repo);
-                        let name = if is_home {
-                            "Workspace (~)".to_string()
-                        } else {
-                            basename_of_project_path(&clean_repo)
-                        };
-                        let idx = host_groups.len();
-                        let scope_key = project_thread_scope_key(host_id, &clean_repo);
-                        group_idx_by_id.insert(id.clone(), idx);
-                        host_groups.push(SidebarProjectGroupView {
-                            id: id.clone(),
-                            host_id: host_id.to_string(),
-                            name,
-                            is_home_workspace: is_home,
-                            primary_cwd: clean_repo.clone(),
-                            directories: vec![clean_repo],
-                            git_branch: branch,
-                            is_git_repo,
-                            nested_git_repos,
-                            pinned_project_id: None,
-                            sort_weight_ms: 0,
-                            sort_order_key: id,
-                            scope_key,
-                            is_collapsed: false,
-                            conversations: Vec::new(),
-                            workspaces: Vec::new(),
-                            workspace_ids: Vec::new(),
-                            unclassified_conversations: Vec::new(),
-                        });
-                        matched_idx = Some(idx);
-                    }
+                    matched_idx = Some(ensure_auto_project_group(
+                        host,
+                        params.active_cwd,
+                        &mut host_groups,
+                        &mut group_idx_by_id,
+                        clean_repo,
+                        0,
+                    ));
                 }
             }
 
-            let target_idx = if let Some(idx) = matched_idx {
-                idx
-            } else {
-                let id = format!("{host_id}::{clean_cwd}");
-                if let Some(&existing_idx) = group_idx_by_id.get(&id) {
-                    existing_idx
-                } else {
-                    let branch = resolve_branch_for_path(
-                        host.workspaces,
-                        host.discovered_projects,
-                        params.active_cwd,
-                        host.active_git_branch.as_deref(),
-                        &clean_cwd,
-                    );
-                    let (is_git_repo, nested_git_repos) = resolve_git_capability_for_path(
-                        host.git_repos_by_cwd,
-                        host.discovered_projects,
-                        host.workspaces,
-                        &clean_cwd,
-                    );
-                    let is_home = is_bare_home_dir(&clean_cwd);
-                    let name = if is_home {
-                        "Workspace (~)".to_string()
-                    } else {
-                        basename_of_project_path(&clean_cwd)
-                    };
-                    let idx = host_groups.len();
-                    let scope_key = project_thread_scope_key(host_id, &clean_cwd);
-                    group_idx_by_id.insert(id.clone(), idx);
-                    host_groups.push(SidebarProjectGroupView {
-                        id: id.clone(),
-                        host_id: host_id.to_string(),
-                        name,
-                        is_home_workspace: is_home,
-                        primary_cwd: clean_cwd.clone(),
-                        directories: vec![clean_cwd],
-                        git_branch: branch,
-                        is_git_repo,
-                        nested_git_repos,
-                        pinned_project_id: None,
-                        sort_weight_ms: 0,
-                        sort_order_key: id,
-                        scope_key,
-                        is_collapsed: false,
-                        conversations: Vec::new(),
-                        workspaces: Vec::new(),
-                        workspace_ids: Vec::new(),
-                        unclassified_conversations: Vec::new(),
-                    });
-                    idx
-                }
+            let target_idx = match matched_idx {
+                Some(idx) => idx,
+                None => ensure_auto_project_group(
+                    host,
+                    params.active_cwd,
+                    &mut host_groups,
+                    &mut group_idx_by_id,
+                    clean_cwd,
+                    0,
+                ),
             };
 
-            let ts_ms = parse_rfc3339_ms(&agent.updated_at_rfc3339);
+            let ts_ms = parse_rfc3339_ms(&conv.agent.updated_at_rfc3339);
             let group = &mut host_groups[target_idx];
             if ts_ms > group.sort_weight_ms {
                 group.sort_weight_ms = ts_ms;
@@ -1263,60 +1321,19 @@ pub fn build_fleet_sidebar_with_ui_prefs(
 
             let matched_idx = resolve_workspace_project_group_index(&host_groups, ws);
 
-            let target_idx = if let Some(idx) = matched_idx {
-                idx
-            } else {
-                let id = format!("{host_id}::{clean_root}");
-                if let Some(&existing_idx) = group_idx_by_id.get(&id) {
-                    existing_idx
-                } else {
-                    let branch = resolve_branch_for_path(
-                        host.workspaces,
-                        host.discovered_projects,
-                        params.active_cwd,
-                        host.active_git_branch.as_deref(),
-                        &clean_root,
-                    );
-                    let (is_git_repo, nested_git_repos) = resolve_git_capability_for_path(
-                        host.git_repos_by_cwd,
-                        host.discovered_projects,
-                        host.workspaces,
-                        &clean_root,
-                    );
-                    let is_home = is_bare_home_dir(&clean_root);
-                    let name = if is_home {
-                        "Workspace (~)".to_string()
-                    } else {
-                        basename_of_project_path(&clean_root)
-                    };
-                    let idx = host_groups.len();
-                    let scope_key = project_thread_scope_key(host_id, &clean_root);
-                    group_idx_by_id.insert(id.clone(), idx);
-                    host_groups.push(SidebarProjectGroupView {
-                        id: id.clone(),
-                        host_id: host_id.to_string(),
-                        name,
-                        is_home_workspace: is_home,
-                        primary_cwd: clean_root.clone(),
-                        directories: vec![clean_root],
-                        git_branch: branch,
-                        is_git_repo,
-                        nested_git_repos,
-                        pinned_project_id: None,
-                        sort_weight_ms: ws.updated_at.timestamp_millis(),
-                        sort_order_key: id,
-                        scope_key,
-                        is_collapsed: false,
-                        conversations: Vec::new(),
-                        workspaces: Vec::new(),
-                        workspace_ids: Vec::new(),
-                        unclassified_conversations: Vec::new(),
-                    });
-                    idx
-                }
+            let ws_ts = ws.updated_at.timestamp_millis();
+            let target_idx = match matched_idx {
+                Some(idx) => idx,
+                None => ensure_auto_project_group(
+                    host,
+                    params.active_cwd,
+                    &mut host_groups,
+                    &mut group_idx_by_id,
+                    clean_root,
+                    ws_ts,
+                ),
             };
 
-            let ws_ts = ws.updated_at.timestamp_millis();
             if ws_ts > host_groups[target_idx].sort_weight_ms {
                 host_groups[target_idx].sort_weight_ms = ws_ts;
             }
@@ -1404,19 +1421,7 @@ pub fn build_fleet_sidebar_with_ui_prefs(
             group
                 .conversations
                 .retain(|c| matches_conversation_filter(c, params.filter));
-            group.conversations.sort_by(|a, b| {
-                if params.sort == SidebarProjectSort::Alphabetical {
-                    a.agent
-                        .title
-                        .to_lowercase()
-                        .cmp(&b.agent.title.to_lowercase())
-                        .then_with(|| {
-                            compare_agent_cards_by_recent_human_prompt(&a.agent, &b.agent)
-                        })
-                } else {
-                    compare_agent_cards_by_recent_human_prompt(&a.agent, &b.agent)
-                }
-            });
+            sort_sidebar_conversations(&mut group.conversations, params.sort);
 
             let project_curated_ws = curated_ws_by_group_idx
                 .remove(&group_idx)
@@ -1433,31 +1438,25 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                     &group,
                     &project_curated_ws,
                 );
-                let thread_matches: Vec<SidebarConversationView> = group
-                    .conversations
-                    .iter()
-                    .filter(|c| {
-                        matches_agent_query_full(
-                            &parsed_query,
-                            &SidebarAgentSearchTarget {
-                                host_id,
-                                host_name,
-                                agent: &c.agent,
-                                ws_meta: ws_by_id.get(c.agent.workspace_id.as_str()).copied(),
-                                project_name: Some(&group.name),
-                                project_cwd: Some(&group.primary_cwd),
-                                project_branch: group.git_branch.as_deref(),
-                            },
-                        )
-                    })
-                    .cloned()
-                    .collect();
-                if !thread_matches.is_empty() {
-                    group.conversations = thread_matches;
-                } else if !proj_match {
+                let project_name = Some(group.name.as_str());
+                let project_cwd = Some(group.primary_cwd.as_str());
+                let project_branch = group.git_branch.as_deref();
+                group.conversations.retain(|c| {
+                    matches_agent_query_full(
+                        &parsed_query,
+                        &SidebarAgentSearchTarget {
+                            host_id,
+                            host_name,
+                            agent: &c.agent,
+                            ws_meta: ws_by_id.get(c.agent.workspace_id.as_str()).copied(),
+                            project_name,
+                            project_cwd,
+                            project_branch,
+                        },
+                    )
+                });
+                if group.conversations.is_empty() && !proj_match {
                     continue;
-                } else {
-                    group.conversations = Vec::new();
                 }
             }
 
@@ -1480,7 +1479,7 @@ pub fn build_fleet_sidebar_with_ui_prefs(
             let mut curated_ws_buckets: HashMap<String, Vec<SidebarConversationView>> =
                 HashMap::new();
             let mut curated_ws_seen: HashSet<String> = HashSet::new();
-            let mut curated_ws_list: Vec<(i64, SidebarWorkspaceGroupView)> = Vec::new();
+            let mut curated_ws_list: Vec<(i64, String, SidebarWorkspaceGroupView)> = Vec::new();
             let mut unclassified: Vec<SidebarConversationView> = Vec::new();
 
             for conv in &group.conversations {
@@ -1577,8 +1576,10 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                     && overlay
                         .collapsed_workspace_ids
                         .is_some_and(|set| set.contains(ws_id.as_str()));
+                let title_lower = title.to_lowercase();
                 curated_ws_list.push((
                     sort_ts,
+                    title_lower,
                     SidebarWorkspaceGroupView {
                         workspace_id: ws_id,
                         title,
@@ -1603,20 +1604,18 @@ pub fn build_fleet_sidebar_with_ui_prefs(
                     },
                 ));
             }
-            curated_ws_list.sort_by(|(ta, wa), (tb, wb)| {
+            curated_ws_list.sort_by(|(ta, la, wa), (tb, lb, wb)| {
                 if params.sort == SidebarProjectSort::Alphabetical {
-                    wa.title
-                        .to_lowercase()
-                        .cmp(&wb.title.to_lowercase())
+                    la.cmp(lb)
                         .then_with(|| tb.cmp(ta))
                         .then_with(|| wa.workspace_id.cmp(&wb.workspace_id))
                 } else {
                     tb.cmp(ta)
-                        .then_with(|| wa.title.to_lowercase().cmp(&wb.title.to_lowercase()))
+                        .then_with(|| la.cmp(lb))
                         .then_with(|| wa.workspace_id.cmp(&wb.workspace_id))
                 }
             });
-            group.workspaces = curated_ws_list.into_iter().map(|(_, w)| w).collect();
+            group.workspaces = curated_ws_list.into_iter().map(|(_, _, w)| w).collect();
 
             let is_active_target = params.active_host_id == Some(host_id)
                 && params

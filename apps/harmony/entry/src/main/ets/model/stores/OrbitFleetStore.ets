@@ -1189,6 +1189,26 @@ export class OrbitFleetStore {
     return total;
   }
 
+  /**
+   * Drops cached `HostDetailDto` snapshots and raw JSON baselines for non-active hosts under
+   * critical memory pressure without marking those hosts removed (they re-hydrate lazily on switch).
+   */
+  public trimBackgroundHosts(keepHostId: string): number {
+    const cleanKeep = keepHostId.trim();
+    const toDrop: string[] = [];
+    this.hostDetailById.forEach((_detail: HostDetailDto, hostId: string): void => {
+      if (hostId !== cleanKeep) {
+        toDrop.push(hostId);
+      }
+    });
+    for (let i = 0; i < toDrop.length; i += 1) {
+      const id = toDrop[i];
+      this.hostDetailById.delete(id);
+      this.lastHostDetailRawJsonById.delete(id);
+    }
+    return toDrop.length;
+  }
+
   public removeCachedHost(hostId: string): void {
     const clean = hostId.trim();
     if (clean.length === 0) {

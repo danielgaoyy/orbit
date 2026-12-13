@@ -134,11 +134,29 @@ export struct OrbitCrewArchiveDoneButton {
       .flexShrink(0)
       .onClick((): void => {
         const list = readCrewSubagentsForTab(this.store, this.tab);
-        this.store.archiveSettledSubagentsForSession(
-          resolveCrewBoundHostId(this.tab),
-          resolveCrewBoundRootAgentId(this.tab),
-          list
-        );
+        const settledCount = countSettledCrewSubagents(this.store, this.tab);
+        if (settledCount <= 0) {
+          return;
+        }
+        const hostId = resolveCrewBoundHostId(this.tab);
+        const rootAgentId = resolveCrewBoundRootAgentId(this.tab);
+        this.getUIContext().showAlertDialog({
+          title: $r('app.string.subagent_archive_done_confirm_title', settledCount),
+          message: $r('app.string.subagent_archive_done_confirm_message'),
+          autoCancel: true,
+          primaryButton: {
+            value: $r('app.string.action_cancel'),
+            fontColor: ORBIT_COLOR.fgSecondary,
+            action: (): void => {}
+          },
+          secondaryButton: {
+            value: $r('app.string.subagent_archive_done'),
+            fontColor: ORBIT_COLOR.accentPrimary,
+            action: (): void => {
+              this.store.archiveSettledSubagentsForSession(hostId, rootAgentId, list);
+            }
+          }
+        });
       })
   }
 }

@@ -173,6 +173,39 @@ export struct WorktreeHandoffSheet {
     }
   }
 
+  private confirmOrRunExecute(): void {
+    if (!this.canExecute) {
+      return;
+    }
+    const isMove = this.handoffMode === 'move';
+    const isThreeWay = this.guardState.canOfferThreeWay && this.allowThreeWay;
+    if (!isMove && !isThreeWay) {
+      void this.runExecute();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: isMove
+        ? $r('app.string.handoff_confirm_move_title')
+        : $r('app.string.handoff_confirm_three_way_title'),
+      message: isMove
+        ? $r('app.string.handoff_confirm_move_message')
+        : $r('app.string.handoff_confirm_three_way_message'),
+      autoCancel: true,
+      primaryButton: {
+        value: $r('app.string.action_cancel'),
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.handoff_execute'),
+        fontColor: isMove ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.accentPrimary,
+        action: (): void => {
+          void this.runExecute();
+        }
+      }
+    });
+  }
+
   private async runExecute(): Promise<void> {
     if (!this.canExecute) {
       return;
@@ -751,7 +784,7 @@ export struct WorktreeHandoffSheet {
           .layoutWeight(2)
           .enabled(this.canExecute)
           .onClick((): void => {
-            void this.runExecute();
+            this.confirmOrRunExecute();
           })
       }
       .width('100%')

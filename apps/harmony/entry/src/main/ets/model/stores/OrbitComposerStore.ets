@@ -8,6 +8,7 @@ import {
 } from '../OrbitTypes';
 import { OrbitComposerDraftBridge } from '../OrbitCoreBridge';
 import { orbitLogWarn } from '../OrbitLogger';
+import { evictMapByHost, isScopeKeyForHost } from './OrbitStoreCacheEviction';
 
 export const ORBIT_DRAFTS_STORAGE_KEY: string = 'orbit.drafts.v1';
 export const ORBIT_DRAFT_SCHEMA_VERSION: number = 1;
@@ -863,6 +864,30 @@ export class OrbitComposerStore {
       this.notifyWriteFailureOnce('Failed to save composer draft');
       return false;
     }
+  }
+
+  /**
+   * Evicts all composer drafts belonging to a removed host and flushes SQLite persistence.
+   */
+  public evictHost(hostId: string): number {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return 0;
+    }
+    const evicted = evictMapByHost(this.draftsByScope, cleanHost);
+    let activeCleared = false;
+    if (isScopeKeyForHost(this.activeScopeKey, cleanHost)) {
+      this.activeScopeKey = '';
+      this.activeScopeDirty = false;
+      this.truncatedNotifiedForActive = false;
+      this.resetInMemoryFields();
+      activeCleared = true;
+    }
+    if (evicted > 0 || activeCleared) {
+      this.dirty = true;
+      this.flushNow();
+    }
+    return evicted + (activeCleared ? 1 : 0);
   }
 
   public dispose(): void {

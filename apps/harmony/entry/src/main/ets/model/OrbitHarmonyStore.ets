@@ -94,7 +94,6 @@ import {
   OrbitWorkspaceBoardDraft,
   PendingPlanApprovalDto,
   PendingPermissionSummaryDto,
-  PermissionBatchItemDto,
   PermissionRuleRecordDto,
   PersistedContextItemDto,
   PersistedDiffQuoteDto,
@@ -108,7 +107,6 @@ import {
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
   ProviderSubagentDescriptorDto,
-  ProviderSubagentTimelineDto,
   PushPreferencesDto,
   QueuedPromptDto,
   QueuedPromptItem,
@@ -202,6 +200,12 @@ import {
   resolveUniqueCrossHostFileTarget,
   stepDisplayModeCoalesces
 } from './OrbitTypes';
+import {
+  evictInactiveSideQuestions,
+  evictMapByHost,
+  evictSetByHost,
+  trimMapRetainingKey
+} from './stores/OrbitStoreCacheEviction';
 import {
   LIGHT_PALETTE,
   OrbitThemePalette,
@@ -1239,6 +1243,12 @@ export class OrbitHarmonyStore {
   private toastTimerId: number = -1;
   private applyingRemoteComposerDraft: boolean = false;
   private remoteSyncedComposerScopesByHost: Map<string, Set<string>> = new Map<string, Set<string>>();
+  private sessionUsageReqSeq: number = 0;
+  private inspectedFileReqSeq: number = 0;
+  private workspaceImagePreviewReqSeq: number = 0;
+  private routerStatusReqSeq: number = 0;
+  private hostRemovalEpochByHost: Map<string, number> = new Map<string, number>();
+  private inFlightAutomationOps: Set<string> = new Set<string>();
 
   constructor() {
     this.eventScheduler = new OrbitEventFrameScheduler(new OrbitStoreEventFlushAdapter(this));
@@ -3401,11 +3411,32 @@ export class OrbitHarmonyStore {
     this.markdownPreviewCache.clear();
     this.diagramRenderCache.clear();
     this.diagramRenderOrder = [];
+    trimMapRetainingKey(this.slashCommandsByScope, this.sidePanelStore.activeScopeKey);
+    evictInactiveSideQuestions(this.sideQuestionByScope, this.sidePanelStore.activeScopeKey);
+    this.evictInactiveGitDiffTrackersOnMemoryPressure();
+    if (isCritical) {
+      this.fleetStore.trimBackgroundHosts(this.selectedHostId);
+    }
     if (!this.showGitDiffSheet && !this.showInlineDiffInspector) {
       this.gitDiffFiles = [];
     }
     if (!this.showPtySheet) {
       this.terminalRows = [];
+    }
+  }
+
+  private evictInactiveGitDiffTrackersOnMemoryPressure(): void {
+    const toDelete: string[] = [];
+    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker, key: string): void => {
+      if (!this.isTrackerCurrentlyVisibleReviewTab(tracker)) {
+        this.clearGitDiffSettleTimer(tracker);
+        tracker.cachedSnapshot = null;
+        tracker.lastStatus = null;
+        toDelete.push(key);
+      }
+    });
+    for (let i = 0; i < toDelete.length; i++) {
+      this.gitDiffModeTrackers.delete(toDelete[i]);
     }
   }
 
@@ -4342,8 +4373,11 @@ export class OrbitHarmonyStore {
     presId: number,
     fallbackToSidePanelOnNonImage: boolean
   ): void {
+    this.workspaceImagePreviewReqSeq += 1;
+    const reqSeq = this.workspaceImagePreviewReqSeq;
     void loadPromptImage(hostId, cwd, filePath).then((entry: OrbitPromptImageEntry): void => {
       if (
+        reqSeq !== this.workspaceImagePreviewReqSeq ||
         !this.shellStore.isLightboxPresented ||
         this.shellStore.activeLightboxPresentationId !== presId
       ) {
@@ -6464,15 +6498,25 @@ export class OrbitHarmonyStore {
     }
     try {
       this.bridge.removeHost(hostId);
+      this.hostRemovalEpochByHost.set(hostId, (this.hostRemovalEpochByHost.get(hostId) ?? 0) + 1);
+      this.routerStatusReqSeq += 1;
       this.revokeSideQuestionsForHost(hostId);
       this.releaseGitDiffTrackersForHost(hostId);
       this.clearOptimisticAgentKeysForHost(hostId);
       this.clearResolvingPermissionsForHost(hostId);
       this.stageStore.dropSessionsForHost(hostId);
+      this.sidePanelStore.evictHost(hostId);
+      this.personalAgentStore.evictHost(hostId);
+      this.composerStore.evictHost(hostId);
       clearStyledTextCaches();
       this.fleetStore.removeCachedHost(hostId);
       this.disposeAllDraftExtrasForHost(hostId);
+      this.evictStoreScopedCachesForHost(hostId);
       if (this.selectedHostId === hostId) {
+        this.sessionUsageReqSeq += 1;
+        this.inspectedFileReqSeq += 1;
+        this.activeSessionUsage = null;
+        this.inspectedFileView = null;
         this.invalidateComposerTransientState(false);
         this.fleetStore.setSelectedHostId('');
         this.selectedAgentId = '';
@@ -6483,11 +6527,36 @@ export class OrbitHarmonyStore {
         this.loadDraftExtrasForScope('', '');
         this.pendingServerGoalByKey.clear();
       }
+      if (this.primaryRouterHostId === hostId) {
+        this.primaryRouterHostId = '';
+        this.activeRouterStatus = null;
+      }
       this.syncLiveClockState();
       this.reloadFleet();
     } catch (e) {
       this.showToast((e as Error).message, true);
     }
+  }
+
+  private evictStoreScopedCachesForHost(hostId: string): void {
+    const clean = hostId.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    this.hostActiveCwdMap.delete(clean);
+    this.hostDefaultPrefsByHost.delete(clean);
+    this.remoteSyncedComposerScopesByHost.delete(clean);
+    this.lastAppliedGoalListReadSeqByHost.delete(clean);
+    evictMapByHost(this.slashCommandsByScope, clean);
+    evictMapByHost(this.scopedSubagentsCache, clean);
+    evictMapByHost(this.workspaceBoardDrafts, clean);
+    evictMapByHost(this.fileEditDrafts, clean);
+    evictMapByHost(this.gitCommitMessageDrafts, clean);
+    evictMapByHost(this.terminalLineInputDrafts, clean);
+    evictMapByHost(this.filesSearchQueryByScope, clean);
+    evictMapByHost(this.filesCurrentDirByScope, clean);
+    evictMapByHost(this.pendingServerGoalByKey, clean);
+    evictSetByHost(this.inFlightAutomationOps, clean);
   }
 
   public pinDirectoryAsProject(dirPath: string, hostId?: string): void {
@@ -12920,15 +12989,32 @@ export class OrbitHarmonyStore {
   }
 
   public async refreshSessionUsage(): Promise<void> {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+    this.sessionUsageReqSeq += 1;
+    const reqSeq = this.sessionUsageReqSeq;
+    const targetHost = this.selectedHostId;
+    const targetAgent = this.selectedAgentId;
+    if (this.bridge === null || targetHost.length === 0 || targetAgent.length === 0) {
       this.activeSessionUsage = null;
       return;
     }
     try {
-      const json = await this.bridge.getSessionUsageJson(this.selectedHostId, this.selectedAgentId);
+      const json = await this.bridge.getSessionUsageJson(targetHost, targetAgent);
+      if (
+        reqSeq !== this.sessionUsageReqSeq ||
+        targetHost !== this.selectedHostId ||
+        targetAgent !== this.selectedAgentId
+      ) {
+        return;
+      }
       this.activeSessionUsage = JSON.parse(json) as SessionUsageDto;
     } catch (_err) {
-      this.activeSessionUsage = null;
+      if (
+        reqSeq === this.sessionUsageReqSeq &&
+        targetHost === this.selectedHostId &&
+        targetAgent === this.selectedAgentId
+      ) {
+        this.activeSessionUsage = null;
+      }
     }
   }
 
@@ -13161,13 +13247,26 @@ export class OrbitHarmonyStore {
   }
 
   public async openWorkspaceFileInViewer(path: string): Promise<void> {
+    this.inspectedFileReqSeq += 1;
+    const reqSeq = this.inspectedFileReqSeq;
+    const targetHost = this.selectedHostId;
+    const targetCwd = this.activeCwd;
     this.inspectedFilePath = path;
     this.fileExplorerBusy = true;
     try {
       const view = await this.readWorkspaceFile(path);
+      if (
+        reqSeq !== this.inspectedFileReqSeq ||
+        targetHost !== this.selectedHostId ||
+        targetCwd !== this.activeCwd
+      ) {
+        return;
+      }
       this.inspectedFileView = view;
     } finally {
-      this.fileExplorerBusy = false;
+      if (reqSeq === this.inspectedFileReqSeq) {
+        this.fileExplorerBusy = false;
+      }
     }
   }
 
@@ -13826,18 +13925,28 @@ export class OrbitHarmonyStore {
   }
 
   public async loadRouterStatusForHost(hostId: string): Promise<void> {
-    if (this.bridge === null || hostId.length === 0) {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
       return;
     }
+    this.routerStatusReqSeq += 1;
+    const reqSeq = this.routerStatusReqSeq;
+    const removalEpoch = this.hostRemovalEpochByHost.get(cleanHost) ?? 0;
     try {
-      const json = await this.bridge.getRouterConfigJson(hostId);
+      const json = await this.bridge.getRouterConfigJson(cleanHost);
+      if (
+        reqSeq !== this.routerStatusReqSeq ||
+        (this.hostRemovalEpochByHost.get(cleanHost) ?? 0) !== removalEpoch
+      ) {
+        return;
+      }
       const snap = JSON.parse(json) as RouterStatusSnapshotDto;
       this.activeRouterStatus = snap;
-      this.primaryRouterHostId = hostId;
-      this.prefsStore.setPrimaryRouterHostId(hostId);
-      this.persistPrimaryRouterSelection(hostId, snap.config?.router_agent_id ?? null);
+      this.primaryRouterHostId = cleanHost;
+      this.prefsStore.setPrimaryRouterHostId(cleanHost);
+      this.persistPrimaryRouterSelection(cleanHost, snap.config?.router_agent_id ?? null);
     } catch (err) {
-      orbitLogWarn('OrbitStore', `getRouterConfigJson failed for ${hostId}`, err as Object);
+      orbitLogWarn('OrbitStore', `getRouterConfigJson failed for ${cleanHost}`, err as Object);
     }
   }
 
@@ -13849,6 +13958,8 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || hostId.length === 0) {
       return false;
     }
+    this.routerStatusReqSeq += 1;
+    const reqSeq = this.routerStatusReqSeq;
     this.routerMeshBusy = true;
     try {
       const json = await this.bridge.updateRouterConfigJson(
@@ -13857,6 +13968,9 @@ export class OrbitHarmonyStore {
         null,
         activate
       );
+      if (reqSeq !== this.routerStatusReqSeq) {
+        return true;
+      }
       const snap = JSON.parse(json) as RouterStatusSnapshotDto;
       this.activeRouterStatus = snap;
       this.primaryRouterHostId = hostId;
@@ -14070,12 +14184,19 @@ export class OrbitHarmonyStore {
       this.showToast('Select an active session to arm a timer', true);
       return false;
     }
+    const targetHost = this.selectedHostId;
+    const targetAgent = this.selectedAgentId;
+    const opKey = `${targetHost}::timer_create::${targetAgent}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const condObj: TimerConditionDto = { kind: conditionKind };
       const condJson = JSON.stringify(condObj);
       await this.bridge.createTimerJson(
-        this.selectedHostId,
-        this.selectedAgentId,
+        targetHost,
+        targetAgent,
         Math.max(10, Math.round(durationSeconds)),
         cleanPrompt,
         condJson
@@ -14088,6 +14209,8 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'createTimerJson failed', err as Object);
       this.showToast((err as Error).message || 'Failed to arm timer', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14107,10 +14230,17 @@ export class OrbitHarmonyStore {
       this.showToast('Select an active session to start a goal', true);
       return false;
     }
+    const targetHost = this.selectedHostId;
+    const targetAgent = this.selectedAgentId;
+    const opKey = `${targetHost}::goal_start::${targetAgent}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const req: StartGoalRunRequestDto = {
-        host_id: this.selectedHostId,
-        agent_id: this.selectedAgentId,
+        host_id: targetHost,
+        agent_id: targetAgent,
         objective: cleanObj,
         criteria: criteriaLines,
         verify_command: verifyCmd !== null && verifyCmd.trim().length > 0 ? verifyCmd.trim() : null,
@@ -14126,6 +14256,8 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'startGoalJson failed', err as Object);
       this.showToast((err as Error).message || 'Failed to start goal', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14147,10 +14279,17 @@ export class OrbitHarmonyStore {
       this.showToast('Select an active session and provide a target', true);
       return false;
     }
+    const targetHost = this.selectedHostId;
+    const targetAgent = this.selectedAgentId;
+    const opKey = `${targetHost}::monitor_create::${targetAgent}::${cleanName}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const req: StartMonitorWatchRequestDto = {
-        host_id: this.selectedHostId,
-        agent_id: this.selectedAgentId,
+        host_id: targetHost,
+        agent_id: targetAgent,
         name: cleanName,
         kind: kind === 'http_health'
           ? { kind: 'http_health', url: cleanTarget }
@@ -14168,6 +14307,8 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'createMonitorJson failed', err as Object);
       this.showToast((err as Error).message || 'Failed to start monitor', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14182,6 +14323,12 @@ export class OrbitHarmonyStore {
     ) {
       return false;
     }
+    const targetHost = this.selectedHostId;
+    const opKey = `${targetHost}::workflow_start::${cleanName}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const step: DagStepSpecDto = {
         step_id: 'step_1',
@@ -14190,7 +14337,7 @@ export class OrbitHarmonyStore {
         depends_on: []
       };
       const req: StartDagWorkflowRequestDto = {
-        host_id: this.selectedHostId,
+        host_id: targetHost,
         name: cleanName,
         cwd: this.activeCwd,
         steps: [step],
@@ -14207,6 +14354,8 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'startWorkflowJson failed', err as Object);
       this.showToast((err as Error).message || 'Failed to start workflow', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -17811,10 +17960,22 @@ export class OrbitHarmonyStore {
     const effectiveCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~';
     const bridgeRef = this.bridge;
     const modelSnap = this.resolveModelSnapshotForScope(cleanHost, cleanAgent);
+    const removalEpoch = this.hostRemovalEpochByHost.get(cleanHost) ?? 0;
+    const initialSnap = this.sideQuestionByScope.get(effectiveScopeKey);
+    const expectedGen = initialSnap !== undefined ? initialSnap.generation : 0;
 
     bridgeRef.getSideQuestionThreadJson(cleanHost, cleanAgent, effectiveCwd)
       .then((raw: string | null): void => {
-        if (raw === null || raw.length === 0) {
+        if (
+          raw === null ||
+          raw.length === 0 ||
+          this.bridge !== bridgeRef ||
+          (this.hostRemovalEpochByHost.get(cleanHost) ?? 0) !== removalEpoch
+        ) {
+          return;
+        }
+        const latestSnap = this.sideQuestionByScope.get(effectiveScopeKey);
+        if (latestSnap !== undefined && latestSnap.generation !== expectedGen) {
           return;
         }
         try {
@@ -20115,6 +20276,11 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.automations_toast_timer_required'), true);
       return false;
     }
+    const opKey = `${cleanHost}::scoped_timer::${cleanAgent}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const condObj: TimerConditionDto = { kind: conditionKind };
       await this.bridge.createTimerJson(
@@ -20130,6 +20296,8 @@ export class OrbitHarmonyStore {
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to arm timer', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -20179,6 +20347,11 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.automations_toast_goal_required'), true);
       return false;
     }
+    const opKey = `${cleanHost}::scoped_goal::${cleanAgent}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const req: StartGoalRunRequestDto = {
         host_id: cleanHost,
@@ -20196,6 +20369,8 @@ export class OrbitHarmonyStore {
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to start goal', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -20204,6 +20379,11 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || cleanHost.length === 0 || goalId.length === 0) {
       return false;
     }
+    const opKey = `${cleanHost}::scoped_goal_ctrl::${goalId}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const req: ControlGoalRunRequestDto = {
         host_id: cleanHost,
@@ -20224,6 +20404,8 @@ export class OrbitHarmonyStore {
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to update goal', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -20249,6 +20431,11 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.automations_toast_monitor_required'), true);
       return false;
     }
+    const opKey = `${cleanHost}::scoped_monitor::${cleanAgent}::${cleanName}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const req: StartMonitorWatchRequestDto = {
         host_id: cleanHost,
@@ -20268,6 +20455,8 @@ export class OrbitHarmonyStore {
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to start monitor', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -20304,6 +20493,11 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.automations_toast_workflow_required'), true);
       return false;
     }
+    const opKey = `${cleanHost}::scoped_workflow::${cleanName}`;
+    if (this.inFlightAutomationOps.has(opKey)) {
+      return false;
+    }
+    this.inFlightAutomationOps.add(opKey);
     try {
       const modelSnap = this.resolveModelSnapshotForScope(cleanHost, null);
       const step: DagStepSpecDto = {
@@ -20328,6 +20522,8 @@ export class OrbitHarmonyStore {
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to start workflow', true);
       return false;
+    } finally {
+      this.inFlightAutomationOps.delete(opKey);
     }
   }
 

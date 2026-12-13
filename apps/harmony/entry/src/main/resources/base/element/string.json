@@ -401,6 +401,22 @@
       "value": "Stop"
     },
     {
+      "name": "automations_cancel_timer_message",
+      "value": "This armed timer will be cancelled and will not trigger its scheduled prompt."
+    },
+    {
+      "name": "automations_cancel_timer_title",
+      "value": "Cancel timer?"
+    },
+    {
+      "name": "automations_cancel_workflow_message",
+      "value": "All pending workflow steps will be aborted and will not execute."
+    },
+    {
+      "name": "automations_cancel_workflow_title",
+      "value": "Cancel workflow \"%s\"?"
+    },
+    {
       "name": "automations_create_schedule",
       "value": "Create Schedule"
     },
@@ -875,6 +891,22 @@
     {
       "name": "automations_steps_progress",
       "value": "%d/%d steps"
+    },
+    {
+      "name": "automations_stop_goal_message",
+      "value": "The autonomous goal loop will stop immediately and will not run further verification rounds."
+    },
+    {
+      "name": "automations_stop_goal_title",
+      "value": "Stop goal loop?"
+    },
+    {
+      "name": "automations_stop_monitor_message",
+      "value": "This monitor watch will stop observing events and will no longer wake the agent."
+    },
+    {
+      "name": "automations_stop_monitor_title",
+      "value": "Stop \"%s\"?"
     },
     {
       "name": "automations_summary_counts",
@@ -2969,6 +3001,22 @@
       "value": "Ready to apply cleanly (%d file(s))"
     },
     {
+      "name": "handoff_confirm_move_message",
+      "value": "Move mode applies your changes to the destination and resets them from the source worktree. A backup ref is created automatically."
+    },
+    {
+      "name": "handoff_confirm_move_title",
+      "value": "Move changes across worktrees?"
+    },
+    {
+      "name": "handoff_confirm_three_way_message",
+      "value": "3-way merge may write conflict markers into destination files. A backup ref is created automatically before applying."
+    },
+    {
+      "name": "handoff_confirm_three_way_title",
+      "value": "Apply with 3-way merge?"
+    },
+    {
       "name": "handoff_conflicts_warning",
       "value": "%d file conflict(s) detected"
     },
@@ -3667,6 +3715,14 @@
     {
       "name": "settings_acp_cmd_placeholder",
       "value": "Executable command (e.g. npx)"
+    },
+    {
+      "name": "settings_acp_delete_confirm_message",
+      "value": "This custom ACP agent configuration will be removed from this host."
+    },
+    {
+      "name": "settings_acp_delete_confirm_title",
+      "value": "Delete \"%s\"?"
     },
     {
       "name": "settings_acp_deleted_toast",
@@ -4599,6 +4655,14 @@
     {
       "name": "settings_upgrade_daemon",
       "value": "Upgrade Daemon Over Wire"
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_message",
+      "value": "The remote host daemon will download the latest release and restart seamlessly while keeping active sessions alive."
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_title",
+      "value": "Upgrade daemon on %s?"
     },
     {
       "name": "settings_usage_30d",
@@ -5575,6 +5639,14 @@
     {
       "name": "subagent_archive_done",
       "value": "Archive done"
+    },
+    {
+      "name": "subagent_archive_done_confirm_message",
+      "value": "Completed subagents will be hidden from this crew drawer. Running subagents stay active."
+    },
+    {
+      "name": "subagent_archive_done_confirm_title",
+      "value": "Archive %d completed subagents?"
     },
     {
       "name": "subagent_crew_counts",

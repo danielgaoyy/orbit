@@ -401,6 +401,22 @@
       "value": "停止"
     },
     {
+      "name": "automations_cancel_timer_message",
+      "value": "该已就绪的定时器将被取消，不会触发预设指令。"
+    },
+    {
+      "name": "automations_cancel_timer_title",
+      "value": "取消条件定时器？"
+    },
+    {
+      "name": "automations_cancel_workflow_message",
+      "value": "所有待执行的工作流步骤将被中止且不再运行。"
+    },
+    {
+      "name": "automations_cancel_workflow_title",
+      "value": "取消工作流“%s”？"
+    },
+    {
       "name": "automations_create_schedule",
       "value": "创建定时任务"
     },
@@ -875,6 +891,22 @@
     {
       "name": "automations_steps_progress",
       "value": "%d/%d 步骤"
+    },
+    {
+      "name": "automations_stop_goal_message",
+      "value": "该自治目标循环将立即停止，不再继续后续验证轮次。"
+    },
+    {
+      "name": "automations_stop_goal_title",
+      "value": "停止目标循环？"
+    },
+    {
+      "name": "automations_stop_monitor_message",
+      "value": "该监控将停止监听事件，且不再唤醒会话。"
+    },
+    {
+      "name": "automations_stop_monitor_title",
+      "value": "停止监控“%s”？"
     },
     {
       "name": "automations_summary_counts",
@@ -2969,6 +3001,22 @@
       "value": "可无冲突应用（共 %d 个文件）"
     },
     {
+      "name": "handoff_confirm_move_message",
+      "value": "移动模式会将变更应用到目标并从源工作树重置移除，系统将自动创建备份引用。"
+    },
+    {
+      "name": "handoff_confirm_move_title",
+      "value": "在工作树之间移动变更？"
+    },
+    {
+      "name": "handoff_confirm_three_way_message",
+      "value": "三方合并可能会在目标文件中写入冲突标记，应用前系统将自动创建备份引用。"
+    },
+    {
+      "name": "handoff_confirm_three_way_title",
+      "value": "使用三方合并应用变更？"
+    },
+    {
       "name": "handoff_conflicts_warning",
       "value": "检测到 %d 个文件冲突"
     },
@@ -3667,6 +3715,14 @@
     {
       "name": "settings_acp_cmd_placeholder",
       "value": "可执行命令（例如 npx）"
+    },
+    {
+      "name": "settings_acp_delete_confirm_message",
+      "value": "该自定义 ACP 代理配置将从此主机移除。"
+    },
+    {
+      "name": "settings_acp_delete_confirm_title",
+      "value": "删除“%s”？"
     },
     {
       "name": "settings_acp_deleted_toast",
@@ -4599,6 +4655,14 @@
     {
       "name": "settings_upgrade_daemon",
       "value": "远程热升级守护进程"
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_message",
+      "value": "远端主机守护进程将下载最新版本并平滑重启，运行中的会话将保持不中断。"
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_title",
+      "value": "升级 %s 上的守护进程？"
     },
     {
       "name": "settings_usage_30d",
@@ -5575,6 +5639,14 @@
     {
       "name": "subagent_archive_done",
       "value": "归档已完成"
+    },
+    {
+      "name": "subagent_archive_done_confirm_message",
+      "value": "已完成的子会话将从此列表隐藏，仍在运行的子会话不受影响。"
+    },
+    {
+      "name": "subagent_archive_done_confirm_title",
+      "value": "归档 %d 个已完成的子会话？"
     },
     {
       "name": "subagent_crew_counts",

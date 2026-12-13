@@ -6518,5 +6518,95 @@
     "en": "Play",
     "zh-CN": "播放",
     "ja": "再生"
+  },
+  "settings_acp_delete_confirm_title": {
+    "en": "Delete \"%s\"?",
+    "zh-CN": "删除“%s”？",
+    "ja": "「%s」を削除しますか？"
+  },
+  "settings_acp_delete_confirm_message": {
+    "en": "This custom ACP agent configuration will be removed from this host.",
+    "zh-CN": "该自定义 ACP 代理配置将从此主机移除。",
+    "ja": "このカスタム ACP エージェント設定はこのホストから削除されます。"
+  },
+  "automations_stop_goal_title": {
+    "en": "Stop goal loop?",
+    "zh-CN": "停止目标循环？",
+    "ja": "ゴールループを停止しますか？"
+  },
+  "automations_stop_goal_message": {
+    "en": "The autonomous goal loop will stop immediately and will not run further verification rounds.",
+    "zh-CN": "该自治目标循环将立即停止，不再继续后续验证轮次。",
+    "ja": "自律ゴールループは直ちに停止し、以降の検証ラウンドは実行されません。"
+  },
+  "automations_cancel_timer_title": {
+    "en": "Cancel timer?",
+    "zh-CN": "取消条件定时器？",
+    "ja": "タイマーをキャンセルしますか？"
+  },
+  "automations_cancel_timer_message": {
+    "en": "This armed timer will be cancelled and will not trigger its scheduled prompt.",
+    "zh-CN": "该已就绪的定时器将被取消，不会触发预设指令。",
+    "ja": "待機中のタイマーはキャンセルされ、予定されたプロンプトは実行されません。"
+  },
+  "automations_stop_monitor_title": {
+    "en": "Stop \"%s\"?",
+    "zh-CN": "停止监控“%s”？",
+    "ja": "「%s」を停止しますか？"
+  },
+  "automations_stop_monitor_message": {
+    "en": "This monitor watch will stop observing events and will no longer wake the agent.",
+    "zh-CN": "该监控将停止监听事件，且不再唤醒会话。",
+    "ja": "この監視はイベントの観測を終了し、エージェントを起動しなくなります。"
+  },
+  "automations_cancel_workflow_title": {
+    "en": "Cancel workflow \"%s\"?",
+    "zh-CN": "取消工作流“%s”？",
+    "ja": "ワークフロー「%s」をキャンセルしますか？"
+  },
+  "automations_cancel_workflow_message": {
+    "en": "All pending workflow steps will be aborted and will not execute.",
+    "zh-CN": "所有待执行的工作流步骤将被中止且不再运行。",
+    "ja": "待機中のワークフローステップはすべて中止され、実行されません。"
+  },
+  "settings_upgrade_daemon_confirm_title": {
+    "en": "Upgrade daemon on %s?",
+    "zh-CN": "升级 %s 上的守护进程？",
+    "ja": "%s のデーモンをアップグレードしますか？"
+  },
+  "settings_upgrade_daemon_confirm_message": {
+    "en": "The remote host daemon will download the latest release and restart seamlessly while keeping active sessions alive.",
+    "zh-CN": "远端主机守护进程将下载最新版本并平滑重启，运行中的会话将保持不中断。",
+    "ja": "リモートホストのデーモンが最新リリースをダウンロードし、アクティブなセッションを保持したまま再起動します。"
+  },
+  "handoff_confirm_move_title": {
+    "en": "Move changes across worktrees?",
+    "zh-CN": "在工作树之间移动变更？",
+    "ja": "ワークツリー間で変更を移動しますか？"
+  },
+  "handoff_confirm_move_message": {
+    "en": "Move mode applies your changes to the destination and resets them from the source worktree. A backup ref is created automatically.",
+    "zh-CN": "移动模式会将变更应用到目标并从源工作树重置移除，系统将自动创建备份引用。",
+    "ja": "移動モードでは変更を移動先に適用し、移動元ワークツリーからリセットします。バックアップ参照は自動で作成されます。"
+  },
+  "handoff_confirm_three_way_title": {
+    "en": "Apply with 3-way merge?",
+    "zh-CN": "使用三方合并应用变更？",
+    "ja": "3-way マージで適用しますか？"
+  },
+  "handoff_confirm_three_way_message": {
+    "en": "3-way merge may write conflict markers into destination files. A backup ref is created automatically before applying.",
+    "zh-CN": "三方合并可能会在目标文件中写入冲突标记，应用前系统将自动创建备份引用。",
+    "ja": "3-way マージは移動先ファイルに競合マーカーを書き込む場合があります。適用前にバックアップ参照が自動で作成されます。"
+  },
+  "subagent_archive_done_confirm_title": {
+    "en": "Archive %d completed subagents?",
+    "zh-CN": "归档 %d 个已完成的子会话？",
+    "ja": "完了した %d 件のサブエージェントをアーカイブしますか？"
+  },
+  "subagent_archive_done_confirm_message": {
+    "en": "Completed subagents will be hidden from this crew drawer. Running subagents stay active.",
+    "zh-CN": "已完成的子会话将从此列表隐藏，仍在运行的子会话不受影响。",
+    "ja": "完了したサブエージェントはこの一覧から非表示になりますが、実行中のものはそのまま継続されます。"
   }
 }

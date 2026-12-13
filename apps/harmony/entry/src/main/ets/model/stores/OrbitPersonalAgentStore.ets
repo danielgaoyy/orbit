@@ -12,6 +12,7 @@ import {
 } from '../OrbitTypes';
 import { OrbitPersonalAgentBridge } from '../OrbitCoreBridge';
 import { orbitLogWarn } from '../OrbitLogger';
+import { evictMapByHost } from './OrbitStoreCacheEviction';
 
 const BRIEFING_THROTTLE_MS: number = 160;
 const ACTIVITY_THROTTLE_MS: number = 750;
@@ -744,6 +745,38 @@ export class OrbitPersonalAgentStore {
     this.inFlightActivityScopeKey = scopeKey;
     this.inFlightActivityPromise = promise;
     return promise;
+  }
+
+  /**
+   * Evicts all cached Personal Agent router/activity state associated with a removed host and
+   * invalidates any in-flight async briefing/activity responses.
+   */
+  public evictHost(hostId: string): void {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return;
+    }
+    this.routerHostById.delete(cleanHost);
+    evictMapByHost(this.lastActivityFetchMsByScope, cleanHost);
+    this.briefingAsyncGen += 1;
+    this.briefingInvalidated = true;
+    this.lastBriefingRawJson = null;
+    this.clearScopedBriefingCache();
+    if (this.primaryRouterHostId.trim() === cleanHost) {
+      this.primaryRouterHostId = '';
+      this.lastBriefingHostArg = null;
+    }
+    if (
+      this.lastActivityScopeKey === cleanHost ||
+      this.lastActivityScopeKey.startsWith(`${cleanHost}::`)
+    ) {
+      this.activityGen += 1;
+      this.activity = [];
+      this.lastActivityRawJson = null;
+      this.lastActivityScopeKey = '';
+      this.inFlightActivityPromise = null;
+      this.inFlightActivityScopeKey = '';
+    }
   }
 
   public dispose(): void {

@@ -1,4 +1,5 @@
 import { orbitLogWarn } from '../OrbitLogger';
+import { evictMapByHost, isScopeKeyForHost } from './OrbitStoreCacheEviction';
 import { nonBlankPath } from '../OrbitTypes';
 
 export const ORBIT_SIDE_PANEL_STORAGE_KEY: string = 'orbit.harmony.v2.sidePanel';
@@ -2424,6 +2425,31 @@ export class OrbitSidePanelStore {
       this.persistTimerId = -1;
       this.flushNow();
     }, this.debounceMs);
+  }
+
+  /**
+   * Evicts all persisted & in-memory side-panel scopes belonging to a removed host so stale tabs
+   * can never resurface if the same host ID is later re-paired.
+   */
+  public evictHost(hostId: string): number {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return 0;
+    }
+    const evicted = evictMapByHost(this.snapshotsByScope, cleanHost);
+    let activeCleared = false;
+    if (isScopeKeyForHost(this.activeScopeKey, cleanHost)) {
+      const prevOpen = this.activeSnapshot.open;
+      this.activeScopeKey = '';
+      this.activeSnapshot = new OrbitSidePanelSnapshot();
+      this.activeSnapshot.open = false;
+      this.notifyVisibilityChangeIfNeeded(prevOpen, false);
+      activeCleared = true;
+    }
+    if (evicted > 0 || activeCleared) {
+      this.schedulePersist();
+    }
+    return evicted + (activeCleared ? 1 : 0);
   }
 
   private notifyVisibilityChangeIfNeeded(prevOpen: boolean, nextOpen: boolean): void {

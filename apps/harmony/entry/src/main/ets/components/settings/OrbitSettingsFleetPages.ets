@@ -796,6 +796,35 @@ export struct OrbitSettingsHostDetailPage {
     }
   }
 
+  private confirmUpgradeHostDaemon(host: HostCardDto, binding: OrbitSettingsControlBinding): void {
+    if (!this.isHostDetailControlActive(binding) || host.host_id !== binding.hostId) {
+      return;
+    }
+    const capturedHostId = binding.hostId;
+    const hostLabel = host.display_name.trim().length > 0 ? host.display_name.trim() : host.host_id;
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.settings_upgrade_daemon_confirm_title', hostLabel),
+      message: $r('app.string.settings_upgrade_daemon_confirm_message'),
+      autoCancel: true,
+      primaryButton: {
+        value: $r('app.string.action_cancel'),
+        fontColor: ORBIT_COLOR.fgSecondary,
+        action: (): void => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.settings_upgrade_daemon'),
+        fontColor: ORBIT_COLOR.accentPrimary,
+        action: (): void => {
+          if (!this.isHostDetailControlActive(binding)) {
+            return;
+          }
+          this.store.triggerHapticPreset('action');
+          this.store.upgradeHostDaemon(capturedHostId);
+        }
+      }
+    });
+  }
+
   private confirmRemoveHost(host: HostCardDto, binding: OrbitSettingsControlBinding): void {
     if (!this.isHostDetailControlActive(binding) || host.host_id !== binding.hostId) {
       return;
@@ -1058,11 +1087,10 @@ export struct OrbitSettingsHostDetailPage {
                     .accessibilityGroup(true)
                     .accessibilityRole(AccessibilityRoleType.BUTTON)
                     .onClick((): void => {
-                      if (!this.isHostDetailControlActive(ctrl) || ctrl.hostId.length === 0) {
+                      if (!this.isHostDetailControlActive(ctrl) || ctrl.hostId.length === 0 || this.host === null) {
                         return;
                       }
-                      this.store.triggerHapticPreset('action');
-                      this.store.upgradeHostDaemon(ctrl.hostId);
+                      this.confirmUpgradeHostDaemon(this.host, ctrl);
                     })
                   }
                 },

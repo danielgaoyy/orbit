@@ -401,6 +401,22 @@
       "value": "停止"
     },
     {
+      "name": "automations_cancel_timer_message",
+      "value": "待機中のタイマーはキャンセルされ、予定されたプロンプトは実行されません。"
+    },
+    {
+      "name": "automations_cancel_timer_title",
+      "value": "タイマーをキャンセルしますか？"
+    },
+    {
+      "name": "automations_cancel_workflow_message",
+      "value": "待機中のワークフローステップはすべて中止され、実行されません。"
+    },
+    {
+      "name": "automations_cancel_workflow_title",
+      "value": "ワークフロー「%s」をキャンセルしますか？"
+    },
+    {
       "name": "automations_create_schedule",
       "value": "スケジュールを作成"
     },
@@ -875,6 +891,22 @@
     {
       "name": "automations_steps_progress",
       "value": "%d/%d ステップ"
+    },
+    {
+      "name": "automations_stop_goal_message",
+      "value": "自律ゴールループは直ちに停止し、以降の検証ラウンドは実行されません。"
+    },
+    {
+      "name": "automations_stop_goal_title",
+      "value": "ゴールループを停止しますか？"
+    },
+    {
+      "name": "automations_stop_monitor_message",
+      "value": "この監視はイベントの観測を終了し、エージェントを起動しなくなります。"
+    },
+    {
+      "name": "automations_stop_monitor_title",
+      "value": "「%s」を停止しますか？"
     },
     {
       "name": "automations_summary_counts",
@@ -2969,6 +3001,22 @@
       "value": "競合なしで適用可能（%d ファイル）"
     },
     {
+      "name": "handoff_confirm_move_message",
+      "value": "移動モードでは変更を移動先に適用し、移動元ワークツリーからリセットします。バックアップ参照は自動で作成されます。"
+    },
+    {
+      "name": "handoff_confirm_move_title",
+      "value": "ワークツリー間で変更を移動しますか？"
+    },
+    {
+      "name": "handoff_confirm_three_way_message",
+      "value": "3-way マージは移動先ファイルに競合マーカーを書き込む場合があります。適用前にバックアップ参照が自動で作成されます。"
+    },
+    {
+      "name": "handoff_confirm_three_way_title",
+      "value": "3-way マージで適用しますか？"
+    },
+    {
       "name": "handoff_conflicts_warning",
       "value": "%d 件のファイル競合を検出"
     },
@@ -3667,6 +3715,14 @@
     {
       "name": "settings_acp_cmd_placeholder",
       "value": "実行コマンド（例：npx）"
+    },
+    {
+      "name": "settings_acp_delete_confirm_message",
+      "value": "このカスタム ACP エージェント設定はこのホストから削除されます。"
+    },
+    {
+      "name": "settings_acp_delete_confirm_title",
+      "value": "「%s」を削除しますか？"
     },
     {
       "name": "settings_acp_deleted_toast",
@@ -4599,6 +4655,14 @@
     {
       "name": "settings_upgrade_daemon",
       "value": "デーモンをリモート更新"
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_message",
+      "value": "リモートホストのデーモンが最新リリースをダウンロードし、アクティブなセッションを保持したまま再起動します。"
+    },
+    {
+      "name": "settings_upgrade_daemon_confirm_title",
+      "value": "%s のデーモンをアップグレードしますか？"
     },
     {
       "name": "settings_usage_30d",
@@ -5575,6 +5639,14 @@
     {
       "name": "subagent_archive_done",
       "value": "完了済みをアーカイブ"
+    },
+    {
+      "name": "subagent_archive_done_confirm_message",
+      "value": "完了したサブエージェントはこの一覧から非表示になりますが、実行中のものはそのまま継続されます。"
+    },
+    {
+      "name": "subagent_archive_done_confirm_title",
+      "value": "完了した %d 件のサブエージェントをアーカイブしますか？"
     },
     {
       "name": "subagent_crew_counts",

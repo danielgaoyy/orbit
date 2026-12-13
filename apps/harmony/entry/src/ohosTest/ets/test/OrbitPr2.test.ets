@@ -49,6 +49,14 @@ import {
   isFullScreenPageModalKind
 } from '../../../main/ets/model/stores/OrbitShellStore';
 import { OrbitSidePanelStore } from '../../../main/ets/model/stores/OrbitSidePanelStore';
+import {
+  OrbitEvictableSideQuestion,
+  evictInactiveSideQuestions,
+  evictMapByHost,
+  evictSetByHost,
+  isScopeKeyForHost,
+  trimMapRetainingKey
+} from '../../../main/ets/model/stores/OrbitStoreCacheEviction';
 import { OrbitScopedAutomationsData } from '../../../main/ets/model/OrbitHarmonyStore';
 import {
   parseOrbitOpenDeepLink,
@@ -4041,6 +4049,73 @@ export default function orbitPr2Test(): void {
 
       // Pending decision yields temporarily without losing identity
       expect(evaluatePlanShelfState(settledSteps, 10, false, '', true).visible).assertFalse();
+    });
+
+    it('hostAndMemoryCacheEviction_preservesActiveAndStreamingWhileClearingRemovedHosts', 0, (): void => {
+      // 1. Key matching covers bare host, host::agent, draft::host, and JSON tuple keys without prefix collisions.
+      expect(isScopeKeyForHost('host-1', 'host-1')).assertTrue();
+      expect(isScopeKeyForHost('host-1::ag-1', 'host-1')).assertTrue();
+      expect(isScopeKeyForHost('draft::host-1', 'host-1')).assertTrue();
+      expect(isScopeKeyForHost('["pty_slot","host-1::ag-1","1"]', 'host-1')).assertTrue();
+      expect(isScopeKeyForHost('host-10::ag-1', 'host-1')).assertFalse();
+      expect(isScopeKeyForHost('draft::host-10', 'host-1')).assertFalse();
+
+      // 2. Map & Set eviction removes only the target host's entries.
+      const cache = new Map<string, number>();
+      cache.set('host-1::ag-a', 1);
+      cache.set('draft::host-1', 2);
+      cache.set('["file","host-1","/a.ts"]', 3);
+      cache.set('host-2::ag-b', 4);
+      expect(evictMapByHost(cache, 'host-1')).assertEqual(3);
+      expect(cache.size).assertEqual(1);
+      expect(cache.has('host-2::ag-b')).assertTrue();
+
+      const ops = new Set<string>(['host-1::scoped_goal::ag-a', 'host-2::scoped_goal::ag-b']);
+      expect(evictSetByHost(ops, 'host-1')).assertEqual(1);
+      expect(ops.size).assertEqual(1);
+      expect(ops.has('host-2::scoped_goal::ag-b')).assertTrue();
+
+      // 3. Memory pressure retains active key & active/streaming side questions.
+      const slash = new Map<string, string>();
+      slash.set('host-2::ag-b', 'active');
+      slash.set('host-2::ag-old', 'stale');
+      expect(trimMapRetainingKey(slash, 'host-2::ag-b')).assertEqual(1);
+      expect(slash.size).assertEqual(1);
+      expect(slash.has('host-2::ag-b')).assertTrue();
+
+      const sideMap = new Map<string, OrbitEvictableSideQuestion>();
+      sideMap.set('host-2::ag-active', { scopeKey: 'host-2::ag-active', hostId: 'host-2', streaming: false });
+      sideMap.set('host-2::ag-stream', { scopeKey: 'host-2::ag-stream', hostId: 'host-2', streaming: true });
+      sideMap.set('host-2::ag-idle', { scopeKey: 'host-2::ag-idle', hostId: 'host-2', streaming: false });
+      expect(evictInactiveSideQuestions(sideMap, 'host-2::ag-active')).assertEqual(1);
+      expect(sideMap.has('host-2::ag-active')).assertTrue();
+      expect(sideMap.has('host-2::ag-stream')).assertTrue();
+      expect(sideMap.has('host-2::ag-idle')).assertFalse();
+
+      // 4. SidePanelStore.evictHost drops removed host tabs without affecting remaining hosts.
+      const panelStore = new OrbitSidePanelStore();
+      panelStore.switchScopeByKey('host-1::ag-1');
+      panelStore.openOrFocusTab({
+        tabId: 'git:h1',
+        kind: 'git',
+        title: 'Git',
+        hostId: 'host-1',
+        agentId: 'ag-1',
+        cwd: '/repo'
+      });
+      panelStore.switchScopeByKey('host-2::ag-2');
+      panelStore.openOrFocusTab({
+        tabId: 'git:h2',
+        kind: 'git',
+        title: 'Git',
+        hostId: 'host-2',
+        agentId: 'ag-2',
+        cwd: '/repo2'
+      });
+      expect(panelStore.evictHost('host-1')).assertEqual(1);
+      expect(panelStore.getSnapshotForScope('host-1::ag-1') === null).assertTrue();
+      expect(panelStore.activeScopeKey).assertEqual('host-2::ag-2');
+      panelStore.dispose();
     });
   });
 }

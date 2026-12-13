@@ -417,4 +417,20 @@
     <string name="w2_auto_field_target_http">URL</string>
     <string name="w2_auto_field_pattern">正規表現（任意）</string>
     <string name="w2_auto_create_cta">作成</string>
+    <string name="w2_archived_summary_empty">アーカイブ済みのセッションはありません</string>
+    <string name="w2_archived_summary_one">1 件のアーカイブ済みセッション</string>
+    <string name="w2_archived_summary_many">%1$d 件のアーカイブ済みセッション</string>
+    <string name="w2_archived_filtered_count">%1$d / %2$d 件を表示中</string>
+    <string name="w2_archived_bucket_today">今日</string>
+    <string name="w2_archived_bucket_this_week">今週</string>
+    <string name="w2_archived_bucket_earlier">それ以前</string>
+    <string name="w2_archived_filter_all_hosts">すべてのホスト</string>
+    <string name="w2_archived_filter_all_projects">すべてのプロジェクト</string>
+    <string name="w2_archived_clear_filters">フィルターをクリア</string>
+    <string name="w2_archived_empty_action">アーカイブを空にする</string>
+    <string name="w2_archived_delete_filtered_action">%1$d 件を削除</string>
+    <string name="w2_archived_empty_confirm_title">全ホストのアーカイブを空にしますか？</string>
+    <string name="w2_archived_delete_filtered_confirm_title">絞り込んだ %1$d 件のアーカイブ済み会話を削除しますか？</string>
+    <string name="w2_archived_batch_confirm_body">これにより、%1$d 件のアーカイブ済み会話履歴が完全に削除され、元に戻せません。</string>
+    <string name="w2_archived_restore_open_a11y">復元して開く</string>
 </resources>

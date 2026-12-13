@@ -18,6 +18,7 @@ enum OrbitSettingsDestination: Hashable {
     case hostDetail(hostId: String, focusKey: String? = nil)
     case pairHost(focusKey: String? = nil)
     case cloudSync(focusKey: String? = nil)
+    case archivedSessions(focusKey: String? = nil)
     case agentsModels(focusKey: String? = nil)
     case permissionsGuardian(focusKey: String? = nil)
     case usageQuotas(focusKey: String? = nil)
@@ -56,6 +57,7 @@ struct OrbitSettingsSearchEntry: Identifiable, Hashable {
             return .hosts(focusKey: "hosts")
         case "pair_host": return .pairHost(focusKey: focusKey)
         case "cloud_sync": return .cloudSync(focusKey: focusKey)
+        case "archived_sessions": return .archivedSessions(focusKey: focusKey)
         case "agents_models": return .agentsModels(focusKey: focusKey)
         case "permissions_guardian": return .permissionsGuardian(focusKey: focusKey)
         case "usage_quotas": return .usageQuotas(focusKey: focusKey)
@@ -270,6 +272,21 @@ enum OrbitSettingsSearchCatalog {
             groupJa: "フリートと同期",
             keywords: "cloud sync github gist e2ee vault device link qr passphrase auto sync token 云同步 密钥 口令 设备关联 クラウド同期 パスフレーズ",
             systemImage: "icloud"
+        ),
+        OrbitSettingsSearchEntry(
+            id: "fleet_archived_sessions",
+            group: .fleetSync,
+            destinationKind: "archived_sessions",
+            focusKey: "archived_sessions",
+            requiresHost: false,
+            titleEn: "Archived Sessions",
+            titleZh: "归档会话",
+            titleJa: "アーカイブ済みセッション",
+            groupEn: "Fleet & Sync",
+            groupZh: "主机与同步",
+            groupJa: "フリートと同期",
+            keywords: "archived sessions conversations threads restore recover delete permanently empty archive 归档 已归档 会话 对话 恢复 永久删除 清空 アーカイブ 復元 完全削除",
+            systemImage: "archivebox"
         ),
 
         // Group 3: Agents & Safety
@@ -1107,8 +1124,12 @@ struct SettingsAndQuotasSheet: View {
             }
             if let pendingSection = store.pendingSettingsInitialSection {
                 store.pendingSettingsInitialSection = nil
-                if pendingSection == "hosts" && navPath.isEmpty {
-                    navPath = [.hosts()]
+                if navPath.isEmpty {
+                    if pendingSection == "hosts" {
+                        navPath = [.hosts()]
+                    } else if pendingSection == "archived_sessions" || pendingSection == "archived" {
+                        navPath = [.archivedSessions()]
+                    }
                 }
             }
         }
@@ -1284,6 +1305,17 @@ struct SettingsAndQuotasSheet: View {
         }
     }
 
+    private var archivedSessionsSummary: String {
+        let count = store.archivedAgentsCount
+        if count <= 0 {
+            return OrbitL10n.tr("No archived sessions")
+        }
+        if count == 1 {
+            return OrbitL10n.tr("1 archived session")
+        }
+        return OrbitL10n.fmt("%d archived sessions", count)
+    }
+
     private var fleetSyncGroup: some View {
         Section {
             OrbitSettingsNavRow(
@@ -1299,6 +1331,12 @@ struct SettingsAndQuotasSheet: View {
                 title: OrbitL10n.tr("Cloud Sync"),
                 subtitle: cloudSyncSummary,
                 destination: .cloudSync()
+            )
+            OrbitSettingsNavRow(
+                icon: "archivebox",
+                title: OrbitL10n.tr("Archived Sessions"),
+                subtitle: archivedSessionsSummary,
+                destination: .archivedSessions()
             )
         } header: {
             listSectionHeader(OrbitL10n.tr("Fleet & Sync"))
@@ -1481,6 +1519,12 @@ struct SettingsAndQuotasSheet: View {
             )
         case let .cloudSync(focusKey):
             OrbitSettingsCloudSyncPage(store: store, focusKey: focusKey)
+        case let .archivedSessions(focusKey):
+            OrbitSettingsArchivedSessionsPage(
+                store: store,
+                focusKey: focusKey,
+                onCloseAll: { dismiss() }
+            )
         case let .agentsModels(focusKey):
             OrbitSettingsAgentsModelsPage(
                 store: store,

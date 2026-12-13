@@ -417,4 +417,20 @@
     <string name="w2_auto_field_target_http">URL</string>
     <string name="w2_auto_field_pattern">Regex Pattern (optional)</string>
     <string name="w2_auto_create_cta">Create</string>
+    <string name="w2_archived_summary_empty">No archived sessions</string>
+    <string name="w2_archived_summary_one">1 archived session</string>
+    <string name="w2_archived_summary_many">%1$d archived sessions</string>
+    <string name="w2_archived_filtered_count">%1$d of %2$d archived</string>
+    <string name="w2_archived_bucket_today">Today</string>
+    <string name="w2_archived_bucket_this_week">This Week</string>
+    <string name="w2_archived_bucket_earlier">Earlier</string>
+    <string name="w2_archived_filter_all_hosts">All Hosts</string>
+    <string name="w2_archived_filter_all_projects">All Projects</string>
+    <string name="w2_archived_clear_filters">Clear filters</string>
+    <string name="w2_archived_empty_action">Empty Archive</string>
+    <string name="w2_archived_delete_filtered_action">Delete %1$d</string>
+    <string name="w2_archived_empty_confirm_title">Empty archive across all hosts?</string>
+    <string name="w2_archived_delete_filtered_confirm_title">Delete %1$d archived conversations?</string>
+    <string name="w2_archived_batch_confirm_body">This permanently removes %1$d archived session histories and cannot be undone.</string>
+    <string name="w2_archived_restore_open_a11y">Restore and open</string>
 </resources>

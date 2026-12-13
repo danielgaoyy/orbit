@@ -12,7 +12,11 @@ import dev.orbit.android.ui.composer.modelSupportsFastMode
 import dev.orbit.android.ui.sheets.MobileQuotaErrorCategory
 import dev.orbit.android.ui.sheets.MobileQuotaWindowKind
 import dev.orbit.android.ui.sheets.MobileUsageBreakdownKind
+import dev.orbit.android.ui.sheets.ArchivedSessionProjectionInput
+import dev.orbit.android.ui.sheets.ArchivedTimeBucket
 import dev.orbit.android.ui.sheets.SettingsDestination
+import dev.orbit.android.ui.sheets.classifyArchivedTimeBucket
+import dev.orbit.android.ui.sheets.projectArchivedSessions
 import dev.orbit.android.ui.sheets.activeWorkspaceConflicts
 import dev.orbit.android.ui.sheets.buildMobileBreakdownRows
 import dev.orbit.android.ui.sheets.buildMobileSpendOverview
@@ -254,9 +258,129 @@ class HarmonyParityLogicTest {
         val mcpHits = searchOrbitSettings("mcp")
         assertTrue(mcpHits.any { it.entry.destination == SettingsDestination.MCP })
 
+        assertTrue(searchOrbitSettings("archived").any { it.entry.destination == SettingsDestination.ARCHIVED_SESSIONS })
+        assertTrue(searchOrbitSettings("归档").any { it.entry.destination == SettingsDestination.ARCHIVED_SESSIONS })
+        assertTrue(searchOrbitSettings("アーカイブ").any { it.entry.destination == SettingsDestination.ARCHIVED_SESSIONS })
+
         // Verify Personal Agent standalone settings page was pruned (H-54)
         val destinations = SettingsDestination.entries.map { it.name }
         assertFalse(destinations.any { it.contains("PERSONAL_AGENT") || it.contains("ROUTER") })
+    }
+
+    @Test
+    fun archivedSessionsProjectionClassifiesTimeBucketsAndScopesFilters() {
+        val utc = java.time.ZoneOffset.UTC
+        val nowMs = java.time.Instant.parse("2025-04-14T12:00:00Z").toEpochMilli()
+
+        assertEquals(
+            ArchivedTimeBucket.TODAY,
+            classifyArchivedTimeBucket(
+                java.time.Instant.parse("2025-04-14T00:00:01Z").toEpochMilli(),
+                nowMs = nowMs,
+                zoneId = utc,
+            ),
+        )
+        assertEquals(
+            ArchivedTimeBucket.THIS_WEEK,
+            classifyArchivedTimeBucket(
+                java.time.Instant.parse("2025-04-08T00:00:00Z").toEpochMilli(),
+                nowMs = nowMs,
+                zoneId = utc,
+            ),
+        )
+        assertEquals(
+            ArchivedTimeBucket.EARLIER,
+            classifyArchivedTimeBucket(
+                java.time.Instant.parse("2025-04-07T23:59:59Z").toEpochMilli(),
+                nowMs = nowMs,
+                zoneId = utc,
+            ),
+        )
+        assertEquals(ArchivedTimeBucket.EARLIER, classifyArchivedTimeBucket(null, nowMs = nowMs, zoneId = utc))
+
+        val items = listOf(
+            ArchivedSessionProjectionInput(
+                id = "h1::a1",
+                hostId = "h1",
+                hostCompactLabel = "MacBook",
+                hostDisplayName = "MacBook Pro",
+                hostname = "mbp.local",
+                agentId = "a1",
+                title = "Refactor auth flow",
+                cwd = "/Users/dev/Code/orbit",
+                providerLabel = "Claude Code",
+                timestampMs = java.time.Instant.parse("2025-04-14T10:00:00Z").toEpochMilli(),
+            ),
+            ArchivedSessionProjectionInput(
+                id = "h1::a2",
+                hostId = "h1",
+                hostCompactLabel = "MacBook",
+                hostDisplayName = "MacBook Pro",
+                hostname = "mbp.local",
+                agentId = "a2",
+                title = "Fix mobile drawer",
+                cwd = "/Users/dev/Code/alpha",
+                providerLabel = "Codex",
+                timestampMs = java.time.Instant.parse("2025-04-10T09:00:00Z").toEpochMilli(),
+            ),
+            ArchivedSessionProjectionInput(
+                id = "h2::a3",
+                hostId = "h2",
+                hostCompactLabel = "Linux",
+                hostDisplayName = "Linux Box",
+                hostname = "linux.internal",
+                agentId = "a3",
+                title = "Benchmark relay",
+                cwd = "/home/dev/relay-lab",
+                providerLabel = "Codex",
+                timestampMs = java.time.Instant.parse("2025-03-20T08:00:00Z").toEpochMilli(),
+            ),
+        )
+
+        val allProj = projectArchivedSessions(
+            items = items,
+            query = "",
+            hostFilterId = "",
+            projectFilter = "",
+            validHostIds = setOf("h1", "h2"),
+            nowMs = nowMs,
+            zoneId = utc,
+        )
+        assertEquals(3, allProj.totalCount)
+        assertEquals(3, allProj.filteredCount)
+        assertEquals(listOf("alpha", "orbit", "relay-lab"), allProj.projectOptions)
+        assertEquals(
+            listOf(ArchivedTimeBucket.TODAY, ArchivedTimeBucket.THIS_WEEK, ArchivedTimeBucket.EARLIER),
+            allProj.sections.map { it.bucket },
+        )
+
+        // Switching to h1 drops stale project filter "relay-lab"
+        val hostScoped = projectArchivedSessions(
+            items = items,
+            query = "",
+            hostFilterId = "h1",
+            projectFilter = "relay-lab",
+            validHostIds = setOf("h1", "h2"),
+            nowMs = nowMs,
+            zoneId = utc,
+        )
+        assertEquals("h1", hostScoped.effectiveHostFilterId)
+        assertEquals("", hostScoped.effectiveProjectFilter)
+        assertEquals(listOf("alpha", "orbit"), hostScoped.projectOptions)
+        assertEquals(listOf("h1::a1", "h1::a2"), hostScoped.filteredIds)
+
+        // Combined query + project filter
+        val queried = projectArchivedSessions(
+            items = items,
+            query = "codex",
+            hostFilterId = "",
+            projectFilter = "alpha",
+            validHostIds = setOf("h1", "h2"),
+            nowMs = nowMs,
+            zoneId = utc,
+        )
+        assertEquals(listOf("h1::a2"), queried.filteredIds)
+        assertEquals(listOf(ArchivedTimeBucket.THIS_WEEK), queried.sections.map { it.bucket })
     }
 
     @Test

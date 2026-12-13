@@ -486,6 +486,28 @@ struct FleetDrawerView: View, Equatable {
                         }
                     }
                 }
+
+                Section {
+                    Button {
+                        pendingFooterTask?.cancel()
+                        pendingFooterTask = nil
+                        OrbitHaptics.trigger(.selection)
+                        if isCompactOverlay {
+                            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                                store.isDrawerOpen = false
+                            }
+                        }
+                        store.presentSheetSafely(.archivedThreads)
+                    } label: {
+                        let archivedCount = chrome.state.archivedCount
+                        Label(
+                            archivedCount > 0
+                                ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
+                                : OrbitL10n.tr("Archived Conversations"),
+                            systemImage: "archivebox"
+                        )
+                    }
+                }
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
@@ -1869,7 +1891,6 @@ struct FleetDrawerView: View, Equatable {
 
     private var drawerFooterBar: some View {
         let health = chrome.state.fleetHealth
-        let archivedCount = chrome.state.archivedCount
         let healthA11yValue: String = {
             if health.total > 1 {
                 return OrbitL10n.fmt("%d of %d hosts online", health.online, health.total)
@@ -2037,43 +2058,6 @@ struct FleetDrawerView: View, Equatable {
                         .accessibilityLabel(OrbitL10n.tr("Manage Hosts"))
                         .accessibilityValue(healthA11yValue)
                     }
-
-                    // Archived Threads Circle Button (full count exposed via VoiceOver without ambient dot noise)
-                    Button {
-                        pendingFooterTask?.cancel()
-                        pendingFooterTask = nil
-                        OrbitHaptics.trigger(.selection)
-                        if isCompactOverlay {
-                            OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
-                                store.isDrawerOpen = false
-                            }
-                        }
-                        store.presentSheetSafely(.archivedThreads)
-                    } label: {
-                        Image(systemName: "archivebox")
-                            .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .frame(width: OrbitSpacing.chromeCircleSize, height: OrbitSpacing.chromeCircleSize)
-                            .orbitGlassSurface(
-                                in: Circle(),
-                                interactive: true,
-                                fallbackFill: softSurfaceFill,
-                                fallbackBorder: palette.hairline
-                            )
-                            .contentShape(.hoverEffect, Circle())
-                            .hoverEffect(.highlight)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(OrbitChromePressButtonStyle(usesNativeGlass: true))
-                    .padding(.leading, -2)
-                    .padding(.trailing, -2)
-                    .accessibilityIdentifier("orbit.drawer.archivedButton")
-                    .accessibilityLabel(
-                        archivedCount > 0
-                            ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
-                            : OrbitL10n.tr("Archived Conversations")
-                    )
                 }
             }
         }

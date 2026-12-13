@@ -164,6 +164,7 @@ enum class SettingsDestination {
     HOST_DETAIL,
     PAIR_HOST,
     CLOUD_SYNC,
+    ARCHIVED_SESSIONS,
     AGENTS_MODELS,
     PERMISSIONS_GUARDIAN,
     USAGE_QUOTAS,
@@ -357,6 +358,20 @@ internal val ORBIT_SETTINGS_SEARCH_CATALOG: List<SettingsSearchEntry> = listOf(
         groupZh = "主机与同步",
         groupJa = "フリートと同期",
         keywords = "cloud sync github gist e2ee vault device link qr passphrase auto sync token 云同步 密钥 口令 设备关联 クラウド同期 パスフレーズ",
+    ),
+    SettingsSearchEntry(
+        id = "fleet_archived_sessions",
+        group = SettingsGroupId.FLEET_SYNC,
+        destination = SettingsDestination.ARCHIVED_SESSIONS,
+        focusKey = "archived_sessions",
+        requiresHost = false,
+        titleEn = "Archived Sessions",
+        titleZh = "归档会话",
+        titleJa = "アーカイブ済みセッション",
+        groupEn = "Fleet & Sync",
+        groupZh = "主机与同步",
+        groupJa = "フリートと同期",
+        keywords = "archived sessions conversations threads restore recover delete permanently empty archive 归档 已归档 会话 对话 恢复 永久删除 清空 アーカイブ 復元 完全削除",
     ),
     // Group 3: Agents & Safety
     SettingsSearchEntry(
@@ -1068,6 +1083,16 @@ fun SettingsSheet(
                     )
                 }
 
+                SettingsDestination.ARCHIVED_SESSIONS -> {
+                    SettingsArchivedSessionsSubpage(
+                        store = store,
+                        liveUi = liveUi,
+                        hosts = effectiveHosts,
+                        onRestoreAndOpenComplete = { onDismiss() },
+                        onBack = { popOrClose() },
+                    )
+                }
+
                 SettingsDestination.AGENTS_MODELS -> {
                     SettingsAgentsModelsSubpage(
                         store = store,
@@ -1467,6 +1492,12 @@ private fun SettingsRootScreen(
 
                         // Group 2: Fleet & Sync
                         item(key = "group_fleet_sync") {
+                            val archivedCount = liveUi?.totalArchivedAgentsCount ?: 0
+                            val archivedSummary = when (archivedCount) {
+                                0 -> stringResource(R.string.w2_archived_summary_empty)
+                                1 -> stringResource(R.string.w2_archived_summary_one)
+                                else -> stringResource(R.string.w2_archived_summary_many, archivedCount)
+                            }
                             Column(
                                 modifier = Modifier.padding(top = OrbitSpacing.md),
                                 verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
@@ -1488,6 +1519,13 @@ private fun SettingsRootScreen(
                                         title = stringResource(R.string.w2_settings_item_cloud_sync),
                                         subtitle = cloudSyncSummary,
                                         onClick = { onNavigate(SettingsDestination.CLOUD_SYNC, "cloud_sync") },
+                                    )
+                                    OrbitSettingsInsetDivider()
+                                    OrbitSettingsNavRow(
+                                        iconRes = OrbitLucideIcons.Archive,
+                                        title = stringResource(R.string.nav_archived),
+                                        subtitle = archivedSummary,
+                                        onClick = { onNavigate(SettingsDestination.ARCHIVED_SESSIONS, "archived_sessions") },
                                     )
                                 }
                             }

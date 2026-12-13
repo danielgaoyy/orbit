@@ -127,7 +127,7 @@ import dev.orbit.android.ui.composer.ContextOccupancyDetailSheet
 import dev.orbit.android.ui.composer.ModelSelectorSheet
 import dev.orbit.android.ui.composer.OrbitContextOccupancyMenuRow
 import dev.orbit.android.ui.sheets.ArchivedSessionEntry
-import dev.orbit.android.ui.sheets.ArchivedSessionsSheet
+import dev.orbit.android.ui.sheets.ArchivedSessionsPage
 import dev.orbit.android.ui.sheets.AutomationsSheet
 import dev.orbit.android.ui.sheets.CloudSyncSheet
 import dev.orbit.android.ui.sheets.CreateWorkspaceV2Sheet
@@ -1833,17 +1833,28 @@ fun OrbitAppShell(
                                 )
                             }
                         }
-                        ArchivedSessionsSheet(
-                            archivedEntries = archivedEntries,
-                            showHostBadge = ui.hosts.size > 1,
-                            onUnarchive = { targetHostId, agentId ->
-                                store.unarchiveAgent(agentId, hostId = targetHostId)
-                            },
-                            onDeletePermanently = { targetHostId, agentId ->
-                                store.deleteAgentPermanently(agentId, hostId = targetHostId)
-                            },
-                            onDismiss = { dismissModal(currentPresentationId) },
-                        )
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            ArchivedSessionsPage(
+                                archivedEntries = archivedEntries,
+                                hosts = ui.hosts,
+                                onRestoreInPlace = { targetHostId, agentId ->
+                                    store.unarchiveAgent(agentId, hostId = targetHostId, openAfterRestore = false)
+                                },
+                                onRestoreAndOpen = { targetHostId, agentId ->
+                                    store.unarchiveAgent(agentId, hostId = targetHostId, openAfterRestore = true)
+                                },
+                                onDeletePermanently = { targetHostId, agentId ->
+                                    store.deleteAgentPermanently(agentId, hostId = targetHostId)
+                                },
+                                onDeleteBatch = { targets ->
+                                    store.deleteArchivedAgentsBatch(targets)
+                                },
+                                onRefresh = {
+                                    store.refreshAllHostsForArchived()
+                                },
+                                onDismiss = { dismissModal(currentPresentationId) },
+                            )
+                        }
                     }
 
                     ActiveModalSheet.CLOUD_SYNC -> {

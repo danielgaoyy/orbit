@@ -417,4 +417,20 @@
     <string name="w2_auto_field_target_http">URL 地址</string>
     <string name="w2_auto_field_pattern">正则过滤（可选）</string>
     <string name="w2_auto_create_cta">创建</string>
+    <string name="w2_archived_summary_empty">暂无归档会话</string>
+    <string name="w2_archived_summary_one">1 个归档会话</string>
+    <string name="w2_archived_summary_many">%1$d 个归档会话</string>
+    <string name="w2_archived_filtered_count">已筛选 %1$d / %2$d 项</string>
+    <string name="w2_archived_bucket_today">今天</string>
+    <string name="w2_archived_bucket_this_week">本周</string>
+    <string name="w2_archived_bucket_earlier">更早</string>
+    <string name="w2_archived_filter_all_hosts">全部主机</string>
+    <string name="w2_archived_filter_all_projects">全部项目</string>
+    <string name="w2_archived_clear_filters">清除筛选</string>
+    <string name="w2_archived_empty_action">清空归档</string>
+    <string name="w2_archived_delete_filtered_action">删除 %1$d 项</string>
+    <string name="w2_archived_empty_confirm_title">清空所有主机上的归档？</string>
+    <string name="w2_archived_delete_filtered_confirm_title">删除筛选出的 %1$d 个归档会话？</string>
+    <string name="w2_archived_batch_confirm_body">此操作将永久删除这 %1$d 个已归档的会话历史记录，且无法撤销。</string>
+    <string name="w2_archived_restore_open_a11y">恢复并打开</string>
 </resources>

@@ -3768,6 +3768,125 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(byProv.map(\.label), ["Claude Code", "Codex"])
         try checkEqual(byProv.map(\.shareText), ["80%", "20%"])
     }
+
+    func testArchivedSessionsLogicTimeBucketsAndScopedFiltering() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: 1_744_632_000) // 2025-04-14T12:00:00Z
+
+        try checkEqual(
+            OrbitArchivedSessionsLogic.classifyTimeBucket(
+                epochSeconds: OrbitDateLogic.parseRfc3339EpochSeconds("2025-04-14T00:00:01Z"),
+                now: now,
+                calendar: utc
+            ),
+            .today
+        )
+        try checkEqual(
+            OrbitArchivedSessionsLogic.classifyTimeBucket(
+                epochSeconds: OrbitDateLogic.parseRfc3339EpochSeconds("2025-04-08T00:00:00Z"),
+                now: now,
+                calendar: utc
+            ),
+            .thisWeek
+        )
+        try checkEqual(
+            OrbitArchivedSessionsLogic.classifyTimeBucket(
+                epochSeconds: OrbitDateLogic.parseRfc3339EpochSeconds("2025-04-07T23:59:59Z"),
+                now: now,
+                calendar: utc
+            ),
+            .earlier
+        )
+        try checkEqual(
+            OrbitArchivedSessionsLogic.classifyTimeBucket(epochSeconds: nil, now: now, calendar: utc),
+            .earlier
+        )
+
+        let items: [OrbitArchivedSessionInput] = [
+            OrbitArchivedSessionInput(
+                id: "h1::a1",
+                hostId: "h1",
+                hostCompactLabel: "MacBook",
+                hostDisplayName: "MacBook Pro",
+                hostname: "mbp.local",
+                agentId: "a1",
+                title: "Refactor auth flow",
+                cwd: "/Users/dev/Code/orbit",
+                providerLabel: "Claude Code",
+                timestampRfc3339: "2025-04-14T10:00:00Z"
+            ),
+            OrbitArchivedSessionInput(
+                id: "h1::a2",
+                hostId: "h1",
+                hostCompactLabel: "MacBook",
+                hostDisplayName: "MacBook Pro",
+                hostname: "mbp.local",
+                agentId: "a2",
+                title: "Fix mobile drawer",
+                cwd: "/Users/dev/Code/alpha",
+                providerLabel: "Codex",
+                timestampRfc3339: "2025-04-10T09:00:00Z"
+            ),
+            OrbitArchivedSessionInput(
+                id: "h2::a3",
+                hostId: "h2",
+                hostCompactLabel: "Linux",
+                hostDisplayName: "Linux Box",
+                hostname: "linux.internal",
+                agentId: "a3",
+                title: "Benchmark relay",
+                cwd: "/home/dev/relay-lab",
+                providerLabel: "Codex",
+                timestampRfc3339: "2025-03-20T08:00:00Z"
+            ),
+        ]
+
+        let allProj = OrbitArchivedSessionsLogic.project(
+            items: items,
+            query: "",
+            hostFilterId: "",
+            projectFilter: "",
+            validHostIds: Set(["h1", "h2"]),
+            now: now,
+            calendar: utc
+        )
+        try checkEqual(allProj.totalCount, 3)
+        try checkEqual(allProj.filteredCount, 3)
+        try checkEqual(allProj.projectOptions, ["alpha", "orbit", "relay-lab"])
+        try checkEqual(allProj.sections.map(\.bucket), [.today, .thisWeek, .earlier])
+        try checkEqual(allProj.sections[0].ids, ["h1::a1"])
+        try checkEqual(allProj.sections[1].ids, ["h1::a2"])
+        try checkEqual(allProj.sections[2].ids, ["h2::a3"])
+
+        // Switching to h1 drops stale project filter "relay-lab" that only exists on h2
+        let hostScoped = OrbitArchivedSessionsLogic.project(
+            items: items,
+            query: "",
+            hostFilterId: "h1",
+            projectFilter: "relay-lab",
+            validHostIds: Set(["h1", "h2"]),
+            now: now,
+            calendar: utc
+        )
+        try checkEqual(hostScoped.effectiveHostFilterId, "h1")
+        try checkEqual(hostScoped.effectiveProjectFilter, "")
+        try checkEqual(hostScoped.projectOptions, ["alpha", "orbit"])
+        try checkEqual(hostScoped.filteredIds, ["h1::a1", "h1::a2"])
+
+        // Query + project filter narrow cleanly
+        let queried = OrbitArchivedSessionsLogic.project(
+            items: items,
+            query: "codex",
+            hostFilterId: "",
+            projectFilter: "alpha",
+            validHostIds: Set(["h1", "h2"]),
+            now: now,
+            calendar: utc
+        )
+        try checkEqual(queried.filteredIds, ["h1::a2"])
+        try checkEqual(queried.sections.map(\.bucket), [.thisWeek])
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3875,6 +3994,7 @@ enum OrbitLogicCliMain {
             ("testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState", suite.testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState),
             ("testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped", suite.testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped),
             ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
+            ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
         ]
 
         var passed = 0

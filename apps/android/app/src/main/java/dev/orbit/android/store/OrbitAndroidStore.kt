@@ -2540,6 +2540,20 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    suspend fun refreshAllHostsForArchived() {
+        withContext(Dispatchers.IO) {
+            val hostIds = _state.value.hosts.map { it.hostId }
+            hostIds.forEach { hid ->
+                if (_state.value.selectedHostId == hid) {
+                    reloadHostDetailInternal(hid)
+                } else {
+                    refreshCachedHostDetailInternal(hid)
+                }
+            }
+            refreshSidebarInternal()
+        }
+    }
+
     private fun checkHostNotifications(hostId: String) {
         val detail = refreshCachedHostDetailInternal(hostId) ?: return
         dispatchAgentNotificationsAndQueues(
@@ -6337,16 +6351,26 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Archived Sessions ---
 
-    fun unarchiveAgent(agentId: String, hostId: String? = null) {
+    fun unarchiveAgent(
+        agentId: String,
+        hostId: String? = null,
+        openAfterRestore: Boolean = true,
+    ) {
         val resolvedHostId = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: _state.value.selectedHostId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
                 activeCore.unarchiveAgent(resolvedHostId, agentId)
             }.onSuccess {
-                reloadHostDetailIfSelected(resolvedHostId)
+                if (_state.value.selectedHostId == resolvedHostId) {
+                    reloadHostDetailInternal(resolvedHostId)
+                } else {
+                    refreshCachedHostDetailInternal(resolvedHostId)
+                }
                 refreshSidebarInternal()
-                selectHostAndAgent(resolvedHostId, agentId)
+                if (openAfterRestore) {
+                    selectHostAndAgent(resolvedHostId, agentId)
+                }
                 postToast("Session restored")
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to restore session"))
@@ -6388,11 +6412,106 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
-                reloadHostDetailIfSelected(resolvedHostId)
+                if (_state.value.selectedHostId == resolvedHostId) {
+                    reloadHostDetailInternal(resolvedHostId)
+                } else {
+                    refreshCachedHostDetailInternal(resolvedHostId)
+                }
                 refreshSidebarInternal()
                 postToast("Session deleted")
             }.onFailure { t ->
                 postToast(extractErrorMessage(t, "Failed to delete session"))
+            }
+        }
+    }
+
+    fun deleteArchivedAgentsBatch(targets: List<Pair<String, String>>) {
+        val uniqueTargets = targets
+            .mapNotNull { (rawHost, rawAgent) ->
+                val hid = rawHost.trim()
+                val aid = rawAgent.trim()
+                if (hid.isEmpty() || aid.isEmpty()) null else (hid to aid)
+            }
+            .distinctBy { (hid, aid) -> "$hid::$aid" }
+        if (uniqueTargets.isEmpty()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeCore = core ?: run {
+                postToast("Orbit core not ready")
+                return@launch
+            }
+            var deletedCount = 0
+            var firstFailure: Throwable? = null
+            val affectedHosts = LinkedHashSet<String>()
+            val deletedQueueKeys = HashSet<String>()
+            val deletedScopes = HashSet<String>()
+
+            for ((hid, aid) in uniqueTargets) {
+                runCatching {
+                    activeCore.deleteAgent(hid, aid)
+                }.onSuccess {
+                    deletedCount += 1
+                    affectedHosts.add(hid)
+                    val qKey = agentQueueKey(hid, aid)
+                    deletedQueueKeys.add(qKey)
+                    runningAgentKeys.remove(qKey)
+                    notifiedApprovalAgentKeys.remove(qKey)
+                    drainingAgentKeys.remove(qKey)
+                    OrbitNotificationHelper.cancelAgentNotifications(getApplication(), hid, aid)
+                    val scope = "$hid::$aid"
+                    deletedScopes.add(scope)
+                    composerDraftsByScope.remove(scope)
+                }.onFailure { t ->
+                    if (firstFailure == null) {
+                        firstFailure = t
+                    }
+                }
+            }
+
+            if (deletedScopes.isNotEmpty()) {
+                _state.update { prev ->
+                    val cleanedQueues = prev.queuedPromptsByAgent - deletedQueueKeys
+                    val cleanedExtras = prev.composerExtrasByScope - deletedScopes
+                    val selectedKey = prev.selectedHostId?.let { sh ->
+                        prev.selectedAgentId?.let { sa -> "$sh::$sa" }
+                    }
+                    if (selectedKey != null && selectedKey in deletedScopes) {
+                        resetContextOccupancyTracking(clearObservedScope = true)
+                        prev.copy(
+                            selectedAgentId = null,
+                            isNewSessionMode = true,
+                            agentStage = null,
+                            contextOccupancy = null,
+                            queuedPromptsByAgent = cleanedQueues,
+                            composerExtrasByScope = cleanedExtras,
+                        )
+                    } else {
+                        prev.copy(
+                            queuedPromptsByAgent = cleanedQueues,
+                            composerExtrasByScope = cleanedExtras,
+                        )
+                    }
+                }
+                for (hid in affectedHosts) {
+                    if (_state.value.selectedHostId == hid) {
+                        reloadHostDetailInternal(hid)
+                    } else {
+                        refreshCachedHostDetailInternal(hid)
+                    }
+                }
+                refreshSidebarInternal()
+            }
+
+            if (deletedCount > 0) {
+                postToast(
+                    if (deletedCount == 1) {
+                        "Emptied 1 archived conversation"
+                    } else {
+                        "Emptied $deletedCount archived conversations"
+                    },
+                )
+            } else if (firstFailure != null) {
+                postToast(extractErrorMessage(firstFailure!!, "Failed to delete archived sessions"))
             }
         }
     }

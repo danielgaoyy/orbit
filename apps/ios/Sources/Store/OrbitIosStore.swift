@@ -5569,19 +5569,61 @@ public final class OrbitIosStore: ObservableObject {
             if let hostId, item.host.hostId != hostId { return nil }
             return (item.host.hostId, item.agent.agentId)
         }
-        guard !targets.isEmpty else { return }
+        deleteArchivedAgentsBatch(targets)
+    }
+
+    public func deleteArchivedAgentsBatch(_ targets: [(hostId: String, agentId: String)]) {
+        guard let core, !targets.isEmpty else { return }
+        var seen: Set<String> = []
+        var uniqueTargets: [(hostId: String, agentId: String)] = []
+        uniqueTargets.reserveCapacity(targets.count)
         for target in targets {
-            core?.deleteAgent(hostId: target.hostId, agentId: target.agentId)
+            let key = "\(target.hostId)::\(target.agentId)"
+            if seen.insert(key).inserted {
+                uniqueTargets.append(target)
+            }
         }
-        for hid in Set(targets.map(\.hostId)) {
-            reloadHostDetail(hid)
+        guard !uniqueTargets.isEmpty else { return }
+
+        for target in uniqueTargets {
+            if let scope = OrbitAgentLogic.stageScopeKey(hostId: target.hostId, agentId: target.agentId) {
+                stageState.evictCachedSession(scopeKey: scope)
+            }
+            if selectedAgentId == target.agentId && selectedHostId == target.hostId {
+                selectedAgentId = nil
+                agentStage = nil
+                agentStageHostId = nil
+                agentStageScopeKey = nil
+            }
         }
-        refreshSidebar()
+
+        let affectedHostIds = Array(Set(uniqueTargets.map(\.hostId)))
+        let count = uniqueTargets.count
+        coreWriteQueue.async { [weak self] in
+            for target in uniqueTargets {
+                core.deleteAgent(hostId: target.hostId, agentId: target.agentId)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for hid in affectedHostIds {
+                    self.reloadHostDetail(hid)
+                }
+                self.refreshSidebar()
+            }
+        }
         hapticMedium()
         showToast(OrbitL10n.fmt(
-            targets.count == 1 ? "Emptied %d archived conversation" : "Emptied %d archived conversations",
-            targets.count
+            count == 1 ? "Emptied %d archived conversation" : "Emptied %d archived conversations",
+            count
         ))
+    }
+
+    public func refreshAllHostsForArchived() {
+        reloadFleet()
+        for host in hosts {
+            reloadHostDetail(host.hostId)
+        }
+        refreshSidebar()
     }
 
     // MARK: - Projects & Remote Directory Browser

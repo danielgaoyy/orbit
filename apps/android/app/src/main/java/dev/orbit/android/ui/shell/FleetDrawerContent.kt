@@ -1020,6 +1020,29 @@ fun FleetDrawerContent(
                                         },
                                     )
                                 }
+                                OrbitMenuDivider()
+                                OrbitMenuActionRow(
+                                    title = stringResource(R.string.nav_archived),
+                                    lucideIconRes = OrbitLucideIcons.Archive,
+                                    trailingBadge = if (archivedCount > 0) {
+                                        {
+                                            Text(
+                                                text = archivedCount.toString(),
+                                                style = typography.metaSemiBold.copy(fontFeatureSettings = "tnum"),
+                                                color = colors.fgSecondary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        filterMenuExpanded = false
+                                        dismissSearchIme()
+                                        haptics.perform(OrbitHapticTier.SELECTION)
+                                        onOpenArchived()
+                                    },
+                                )
                             }
                         }
 
@@ -1297,7 +1320,6 @@ fun FleetDrawerContent(
         FleetDrawerFooterDock(
             hasHosts = hasHosts,
             fleetHealth = fleetHealth,
-            archivedCount = archivedCount,
             onOpenPairHost = {
                 dismissSearchIme()
                 haptics.perform(OrbitHapticTier.ACTION)
@@ -1312,11 +1334,6 @@ fun FleetDrawerContent(
                 dismissSearchIme()
                 haptics.perform(OrbitHapticTier.SELECTION)
                 onOpenHostsSettings()
-            },
-            onOpenArchived = {
-                dismissSearchIme()
-                haptics.perform(OrbitHapticTier.SELECTION)
-                onOpenArchived()
             },
         )
     }
@@ -1578,11 +1595,9 @@ private fun SidebarTopSearchBar(
 private fun FleetDrawerFooterDock(
     hasHosts: Boolean,
     fleetHealth: FleetHealthSummary,
-    archivedCount: Int,
     onOpenPairHost: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenHostsSettings: () -> Unit,
-    onOpenArchived: () -> Unit,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1701,8 +1716,8 @@ private fun FleetDrawerFooterDock(
                             }
                         }.joinToString(", ")
 
-                        val ratioFraction = if (fleetHealth.total > 1) 0.42f else 0.38f
-                        val remainingForHealth = (dockWidth - OrbitSpacing.touchTarget * 2 - 8.dp)
+                        val ratioFraction = if (fleetHealth.total > 1) 0.44f else 0.40f
+                        val remainingForHealth = (dockWidth - OrbitSpacing.touchTarget - 8.dp)
                             .coerceAtLeast(0.dp)
                         val maxHealthWidth = (dockWidth * ratioFraction)
                             .coerceAtMost(remainingForHealth)
@@ -1737,19 +1752,6 @@ private fun FleetDrawerFooterDock(
                             }
                         }
                     }
-
-                    val archivedLabel = stringResource(R.string.nav_archived)
-                    val archivedA11y = if (archivedCount > 0) {
-                        "$archivedLabel, ${stringResource(R.string.wave1_shell_archived_subtitle_count, archivedCount)}"
-                    } else {
-                        archivedLabel
-                    }
-                    DrawerFooterCircleButton(
-                        iconRes = OrbitLucideIcons.Archive,
-                        contentDescription = archivedA11y,
-                        badgeDotColor = if (archivedCount > 0) colors.fgSecondary else null,
-                        onClick = onOpenArchived,
-                    )
                 }
             }
         }

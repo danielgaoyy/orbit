@@ -7425,3 +7425,200 @@ public enum OrbitUsageQuotasLogic {
         }
     }
 }
+
+// MARK: - Archived Sessions Time Bucketing & Scoped Filtering Logic
+
+public enum OrbitArchivedTimeBucket: String, CaseIterable, Equatable, Hashable, Sendable {
+    case today
+    case thisWeek = "this_week"
+    case earlier
+}
+
+public struct OrbitArchivedSessionInput: Equatable, Sendable {
+    public let id: String
+    public let hostId: String
+    public let hostCompactLabel: String
+    public let hostDisplayName: String
+    public let hostname: String
+    public let agentId: String
+    public let title: String
+    public let cwd: String
+    public let handle: String?
+    public let model: String?
+    public let providerLabel: String
+    public let timestampRfc3339: String
+
+    public init(
+        id: String,
+        hostId: String,
+        hostCompactLabel: String,
+        hostDisplayName: String,
+        hostname: String,
+        agentId: String,
+        title: String,
+        cwd: String,
+        handle: String? = nil,
+        model: String? = nil,
+        providerLabel: String,
+        timestampRfc3339: String
+    ) {
+        self.id = id
+        self.hostId = hostId
+        self.hostCompactLabel = hostCompactLabel
+        self.hostDisplayName = hostDisplayName
+        self.hostname = hostname
+        self.agentId = agentId
+        self.title = title
+        self.cwd = cwd
+        self.handle = handle
+        self.model = model
+        self.providerLabel = providerLabel
+        self.timestampRfc3339 = timestampRfc3339
+    }
+}
+
+public struct OrbitArchivedBucketSection: Equatable, Identifiable, Sendable {
+    public let bucket: OrbitArchivedTimeBucket
+    public let ids: [String]
+    public var id: String { bucket.rawValue }
+
+    public init(bucket: OrbitArchivedTimeBucket, ids: [String]) {
+        self.bucket = bucket
+        self.ids = ids
+    }
+}
+
+public struct OrbitArchivedSessionsProjection: Equatable, Sendable {
+    public let totalCount: Int
+    public let filteredCount: Int
+    public let effectiveHostFilterId: String
+    public let effectiveProjectFilter: String
+    public let projectOptions: [String]
+    public let filteredIds: [String]
+    public let sections: [OrbitArchivedBucketSection]
+}
+
+public enum OrbitArchivedSessionsLogic {
+    /// Classifies an epoch timestamp into Today / This Week (last 7 calendar days) / Earlier,
+    /// matching Desktop `archived-section.tsx` and HarmonyOS `OrbitArchivedSessionsModel.ets`.
+    public static func classifyTimeBucket(
+        epochSeconds: TimeInterval?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> OrbitArchivedTimeBucket {
+        guard let epochSeconds, epochSeconds.isFinite, epochSeconds > 0 else {
+            return .earlier
+        }
+        let todayStart = calendar.startOfDay(for: now)
+        let targetDate = Date(timeIntervalSince1970: epochSeconds)
+        if targetDate >= todayStart {
+            return .today
+        }
+        if let weekStart = calendar.date(byAdding: .day, value: -6, to: todayStart),
+           targetDate >= weekStart {
+            return .thisWeek
+        }
+        return .earlier
+    }
+
+    public static func project(
+        items: [OrbitArchivedSessionInput],
+        query: String,
+        hostFilterId: String,
+        projectFilter: String,
+        validHostIds: Set<String>? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> OrbitArchivedSessionsProjection {
+        let trimmedHost = hostFilterId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHost: String = {
+            guard !trimmedHost.isEmpty else { return "" }
+            if let validHostIds, !validHostIds.contains(trimmedHost) {
+                return ""
+            }
+            return trimmedHost
+        }()
+        let trimmedProject = projectFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var projectSet: Set<String> = []
+        var scoped: [(item: OrbitArchivedSessionInput, folder: String)] = []
+        scoped.reserveCapacity(items.count)
+
+        for item in items {
+            if !effectiveHost.isEmpty && item.hostId != effectiveHost {
+                continue
+            }
+            let folder = OrbitPathLogic.basename(item.cwd).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !folder.isEmpty {
+                projectSet.insert(folder)
+            }
+            scoped.append((item, folder))
+        }
+
+        let projectOptions = projectSet.sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+        let effectiveProject = (!trimmedProject.isEmpty && projectSet.contains(trimmedProject))
+            ? trimmedProject
+            : ""
+
+        var filteredIds: [String] = []
+        var todayIds: [String] = []
+        var weekIds: [String] = []
+        var earlierIds: [String] = []
+
+        for entry in scoped {
+            if !effectiveProject.isEmpty && entry.folder != effectiveProject {
+                continue
+            }
+            let item = entry.item
+            if !needle.isEmpty {
+                let matched = item.title.lowercased().contains(needle)
+                    || item.cwd.lowercased().contains(needle)
+                    || entry.folder.lowercased().contains(needle)
+                    || (item.handle?.lowercased().contains(needle) ?? false)
+                    || (item.model?.lowercased().contains(needle) ?? false)
+                    || item.providerLabel.lowercased().contains(needle)
+                    || item.hostCompactLabel.lowercased().contains(needle)
+                    || item.hostDisplayName.lowercased().contains(needle)
+                    || item.hostname.lowercased().contains(needle)
+                if !matched {
+                    continue
+                }
+            }
+
+            filteredIds.append(item.id)
+            let epoch = OrbitDateLogic.parseRfc3339EpochSeconds(item.timestampRfc3339)
+            switch classifyTimeBucket(epochSeconds: epoch, now: now, calendar: calendar) {
+            case .today:
+                todayIds.append(item.id)
+            case .thisWeek:
+                weekIds.append(item.id)
+            case .earlier:
+                earlierIds.append(item.id)
+            }
+        }
+
+        var sections: [OrbitArchivedBucketSection] = []
+        if !todayIds.isEmpty {
+            sections.append(OrbitArchivedBucketSection(bucket: .today, ids: todayIds))
+        }
+        if !weekIds.isEmpty {
+            sections.append(OrbitArchivedBucketSection(bucket: .thisWeek, ids: weekIds))
+        }
+        if !earlierIds.isEmpty {
+            sections.append(OrbitArchivedBucketSection(bucket: .earlier, ids: earlierIds))
+        }
+
+        return OrbitArchivedSessionsProjection(
+            totalCount: items.count,
+            filteredCount: filteredIds.count,
+            effectiveHostFilterId: effectiveHost,
+            effectiveProjectFilter: effectiveProject,
+            projectOptions: projectOptions,
+            filteredIds: filteredIds,
+            sections: sections
+        )
+    }
+}

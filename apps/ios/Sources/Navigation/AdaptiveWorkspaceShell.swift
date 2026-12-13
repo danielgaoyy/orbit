@@ -55,7 +55,7 @@ private enum ShellPresentedModal: Identifiable, Equatable {
 
     var isFullScreenCover: Bool {
         switch self {
-        case .destination(.settings, _), .destination(.automations, _):
+        case .destination(.settings, _), .destination(.automations, _), .destination(.archivedThreads, _):
             return true
         default:
             return false

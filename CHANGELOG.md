@@ -10,6 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.21] - 2026-12-14
+
+### Changed
+- Modularized the HarmonyOS client architecture into clean DTO, helper, domain store, panel, settings, and stage modules with zero UI visual regressions, and migrated all HarmonyOS N-API RPCs to the pooled Tokio blocking executor with non-blocking `/btw` side questions ([#248](https://github.com/danielgaoyy/orbit/pull/248)).
+- Optimized mobile performance, startup relay latency, and battery usage: Happy Eyeballs Direct-vs-Relay racing, shared `rustls` TLS 1.3 session resumption and IPv4/IPv6 Happy Eyeballs, parallel cold-start host dialing, immediate background suspend-delay cancellation after async SQLite WAL flush, background UI/ping/poller suppression with coalesced foreground resync, 60 s usage & silent quota refresh throttling, and one-shot unavailable haptic hardware latching ([#248](https://github.com/danielgaoyy/orbit/pull/248)).
+
+---
+
 ## [0.15.20] - 2026-12-14
 
 ### Fixed

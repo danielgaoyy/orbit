@@ -1,6 +1,6 @@
 //! Native Rust driver for OpenAI Codex (`codex app-server` JSON-RPC 2.0 + `~/.codex/auth.json` Wham Usage).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -28,6 +28,8 @@ use crate::driver::{
     UncertainPromptDispatch, UncertainWakeStep, deferred_priority_for, emit_prompt_delivery,
     emit_turn_activated, emit_turn_running_dispatched, handle_query_write_status, wait_deadline,
 };
+
+mod subagents;
 
 /// Resolve effective `CODEX_HOME` directory from process environment or `$HOME/.codex`.
 pub(crate) fn resolve_default_codex_home() -> PathBuf {
@@ -439,8 +441,9 @@ enum PendingCodexFallbackSettlement {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum CodexNotificationOutcome {
+    ReadSubagent(String),
     Continue,
     TurnCompleted,
     ThreadClosed,
@@ -448,24 +451,22 @@ enum CodexNotificationOutcome {
 
 #[derive(Debug, Default)]
 struct CodexCollabSubagentTracker {
-    item_to_subagents: HashMap<String, Vec<String>>,
+    live_replies: HashSet<String>,
     running_subagents: HashMap<String, ProviderSubagentDescriptor>,
+    settled: crate::driver::ToolCallCache<ProviderSubagentDescriptor>,
+    messages: crate::driver::ToolCallCache<String>,
+    pending_reads: crate::driver::ToolCallCache<String>,
 }
 
 impl CodexCollabSubagentTracker {
-    fn record_upsert(&mut self, item_id: &str, desc: &ProviderSubagentDescriptor) {
-        let entry = self
-            .item_to_subagents
-            .entry(item_id.to_string())
-            .or_default();
-        if !entry.iter().any(|id| id == &desc.subagent_id) {
-            entry.push(desc.subagent_id.clone());
-        }
+    fn track(&mut self, desc: &ProviderSubagentDescriptor) {
         if desc.status == ProviderSubagentStatus::Running {
+            self.settled.remove(&desc.subagent_id);
             self.running_subagents
                 .insert(desc.subagent_id.clone(), desc.clone());
         } else {
             self.running_subagents.remove(&desc.subagent_id);
+            self.settled.insert(desc.subagent_id.clone(), desc.clone());
         }
     }
 
@@ -476,19 +477,14 @@ impl CodexCollabSubagentTracker {
         terminal: ProviderSubagentStatus,
         evt_tx: &mpsc::Sender<DriverEvent>,
     ) {
-        let Some(prev_ids) = self.item_to_subagents.remove(item_id) else {
-            return;
-        };
-        let now = Utc::now();
-        for prev_id in prev_ids {
-            if resolved_ids.iter().any(|id| id == &prev_id) {
-                continue;
-            }
-            if let Some(mut desc) = self.running_subagents.remove(&prev_id) {
-                desc.status = terminal;
-                desc.updated_at = now;
-                let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-            }
+        // Only the item ID itself is a placeholder. A partial wait result
+        // must not settle real receivers missing from the final state map.
+        if !resolved_ids.iter().any(|id| id == item_id)
+            && let Some(mut desc) = self.running_subagents.remove(item_id)
+        {
+            desc.status = terminal;
+            desc.updated_at = Utc::now();
+            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
         }
     }
 
@@ -497,7 +493,8 @@ impl CodexCollabSubagentTracker {
         terminal: ProviderSubagentStatus,
         evt_tx: &mpsc::Sender<DriverEvent>,
     ) {
-        self.item_to_subagents.clear();
+        self.live_replies.clear();
+        self.messages.clear();
         if self.running_subagents.is_empty() {
             return;
         }
@@ -507,6 +504,7 @@ impl CodexCollabSubagentTracker {
         for mut desc in drained {
             desc.status = terminal;
             desc.updated_at = now;
+            self.track(&desc);
             let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
         }
     }
@@ -535,19 +533,19 @@ fn codex_rpc_id_key(rpc_id: &Value) -> String {
     }
 }
 
-fn codex_notification_matches_thread(params: &Value, expected_thread_id: &str) -> bool {
-    if expected_thread_id.is_empty() || expected_thread_id == "unknown" {
-        return true;
-    }
-    let Some(notif_tid) = params
+fn codex_notification_thread(params: &Value) -> Option<&str> {
+    params
         .get("threadId")
         .or_else(|| params.get("thread_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-    else {
+}
+
+fn codex_notification_matches_thread(params: &Value, expected_thread_id: &str) -> bool {
+    if expected_thread_id.is_empty() || expected_thread_id == "unknown" {
         return true;
-    };
-    notif_tid == expected_thread_id
+    }
+    codex_notification_thread(params).is_none_or(|id| id == expected_thread_id)
 }
 
 fn map_codex_collab_agent_status(raw: &str) -> ProviderSubagentStatus {
@@ -2265,7 +2263,8 @@ async fn handle_codex_stdout_line(
         let method_pre = val_pre.get("method").and_then(|v| v.as_str());
         let needs_frame_attr = (rpc_id_pre.is_some() && method_pre.is_some())
             || (rpc_id_pre.is_none()
-                && method_pre.is_some_and(|m| m.starts_with("turn/") || m.starts_with("item/")));
+                && method_pre.is_some_and(|m| m.starts_with("turn/") || m.starts_with("item/"))
+                && codex_notification_matches_thread(&val_pre["params"], &state.thread_id));
         if needs_frame_attr {
             match state
                 .core
@@ -2430,7 +2429,12 @@ async fn handle_codex_stdout_line(
             state.pending_interrupt_on_turn_started = false;
             state.send_turn_interrupt(&nat_tid).await;
         }
-        if notif_outcome == CodexNotificationOutcome::ThreadClosed {
+        if let CodexNotificationOutcome::ReadSubagent(child) = notif_outcome {
+            if !state.core.active_turn_is_historical_recovery && state.core.can_resume_control_now()
+            {
+                state.read_subagent_items(&child).await;
+            }
+        } else if notif_outcome == CodexNotificationOutcome::ThreadClosed {
             if !state.core.active_turn_is_historical_recovery {
                 state.cancel_pending_gates().await;
             }
@@ -2487,6 +2491,18 @@ async fn handle_codex_stdout_line(
     } else if let Some(rid) = rpc_id
         && method.is_none()
     {
+        if let Some(child) = state
+            .collab_subagents
+            .pending_reads
+            .complete(&rid.to_string())
+        {
+            // Optional history reads never affect turn delivery or surface as parent errors.
+            state
+                .collab_subagents
+                .receive_items(&child, &val, &state.evt_tx)
+                .await;
+            return true;
+        }
         let rpc_key = crate::driver::RpcId::Num(rid as i64).as_key();
         let is_known_control_resp = state
             .core
@@ -3206,7 +3222,23 @@ async fn handle_codex_notification(
     usage_tracker: &mut CodexTurnUsageTracker,
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) -> CodexNotificationOutcome {
+    if method == "thread/started" {
+        collab_subagents
+            .thread_started(
+                parent_agent_id,
+                expected_thread_id,
+                &params["thread"],
+                evt_tx,
+            )
+            .await;
+        return CodexNotificationOutcome::Continue;
+    }
     if !codex_notification_matches_thread(params, expected_thread_id) {
+        if let Some(child) = codex_notification_thread(params) {
+            collab_subagents
+                .child_notification(child, method, params, evt_tx)
+                .await;
+        }
         return CodexNotificationOutcome::Continue;
     }
     match method {
@@ -3423,31 +3455,13 @@ async fn handle_codex_notification(
                     }
                 }
                 "commandExecution" | "CommandExecution" => {
-                    let cmd_str = format_codex_cmd(&item["command"]);
-                    let cwd = item
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(ToOwned::to_owned);
-                    let exit_code = item
-                        .get("exitCode")
-                        .and_then(|v| v.as_i64())
-                        .map(|c| c as i32);
-                    let out_prev = item
-                        .get("aggregatedOutput")
-                        .and_then(|v| v.as_str())
-                        .map(|s| truncate_str(s, 800));
                     let status =
                         map_codex_item_status(item.get("status").and_then(|v| v.as_str()), is_done);
                     let _ = evt_tx
                         .send(DriverEvent::ToolCall {
                             call_id: item_id,
                             status,
-                            detail: ToolCallDetail::Shell {
-                                command: cmd_str,
-                                cwd,
-                                exit_code,
-                                output_preview: out_prev,
-                            },
+                            detail: codex_shell_detail(item),
                             background_task: None,
                         })
                         .await;
@@ -3528,6 +3542,11 @@ async fn handle_codex_notification(
                         })
                         .await;
                 }
+                "subAgentActivity" | "SubAgentActivity" => {
+                    return collab_subagents
+                        .activity(parent_agent_id, expected_thread_id, item, is_done, evt_tx)
+                        .await;
+                }
                 "collabAgentToolCall" | "CollabAgentToolCall" => {
                     let mut receiver_ids: Vec<String> = item
                         .get("receiverThreadIds")
@@ -3576,92 +3595,67 @@ async fn handle_codex_notification(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
-                    let now = Utc::now();
-                    let agents_states = item
-                        .get("agentsStates")
-                        .and_then(Value::as_object)
-                        .filter(|m| !m.is_empty());
-
-                    let mut resolved_ids: Vec<String> = Vec::new();
-                    if let Some(states_map) = agents_states {
-                        for (tid, state_val) in states_map {
-                            if tid.trim().is_empty() {
-                                continue;
-                            }
-                            resolved_ids.push(tid.clone());
-                            let pstatus = state_val
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .map(map_codex_collab_agent_status)
-                                .unwrap_or(default_pstatus);
-                            let desc = ProviderSubagentDescriptor {
-                                subagent_id: tid.clone(),
-                                parent_agent_id: parent_agent_id.to_string(),
-                                parent_subagent_id: None,
-                                title: title.clone(),
-                                subtitle: Some("Codex".into()),
-                                model: model_opt.clone(),
-                                status: pstatus,
-                                created_at: now,
-                                updated_at: now,
-                            };
-                            collab_subagents.record_upsert(&item_id, &desc);
-                            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-                            if let Some(msg) = state_val
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                let _ = evt_tx
-                                    .send(DriverEvent::ProviderSubagentTimeline {
-                                        subagent_id: tid.clone(),
-                                        payload: TimelinePayload::AssistantMessage {
-                                            item_id: format!("codex_sub_{item_id}_{tid}"),
-                                            text: msg.to_string(),
-                                            streaming: false,
-                                        },
-                                        dedupe_key: None,
-                                    })
-                                    .await;
+                    // Receiver IDs can arrive before their states. A successful spawn
+                    // completes the tool, not the new thread.
+                    let states = item.get("agentsStates").and_then(Value::as_object);
+                    let mut resolved_ids = receiver_ids;
+                    if let Some(states) = states {
+                        for id in states.keys() {
+                            if !id.trim().is_empty() && !resolved_ids.contains(id) {
+                                resolved_ids.push(id.clone());
                             }
                         }
-                    } else {
-                        let target_ids = if receiver_ids.is_empty() {
-                            vec![item_id.clone()]
-                        } else {
-                            receiver_ids.clone()
-                        };
-                        for sub_id in &target_ids {
-                            resolved_ids.push(sub_id.clone());
-                            let desc = ProviderSubagentDescriptor {
-                                subagent_id: sub_id.clone(),
-                                parent_agent_id: parent_agent_id.to_string(),
-                                parent_subagent_id: None,
-                                title: title.clone(),
-                                subtitle: Some("Codex".into()),
-                                model: model_opt.clone(),
-                                status: default_pstatus,
-                                created_at: now,
-                                updated_at: now,
-                            };
-                            collab_subagents.record_upsert(&item_id, &desc);
-                            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-                            if is_done
-                                && let Some(out) = item.get("result").and_then(|v| v.as_str())
-                                && !out.trim().is_empty()
-                            {
-                                let _ = evt_tx
-                                    .send(DriverEvent::ProviderSubagentTimeline {
-                                        subagent_id: sub_id.clone(),
-                                        payload: TimelinePayload::AssistantMessage {
-                                            item_id: format!("codex_sub_{item_id}"),
-                                            text: out.to_string(),
-                                            streaming: false,
-                                        },
-                                        dedupe_key: None,
-                                    })
-                                    .await;
+                    }
+                    resolved_ids.retain(|id| id != expected_thread_id);
+                    if resolved_ids.is_empty() {
+                        resolved_ids.push(item_id.clone());
+                    }
+                    for tid in &resolved_ids {
+                        let state = states.and_then(|map| map.get(tid));
+                        let mut desc = collab_subagents.descriptor(parent_agent_id, tid);
+                        if desc.title == "Codex Subagent" || item["tool"] == "spawnAgent" {
+                            desc.title = title.clone();
+                        }
+                        if model_opt.is_some() {
+                            desc.model.clone_from(&model_opt);
+                        }
+                        desc.status = state
+                            .and_then(|s| s["status"].as_str())
+                            .map(map_codex_collab_agent_status)
+                            .unwrap_or(
+                                if item["tool"] == "spawnAgent"
+                                    && tid != &item_id
+                                    && st == ToolCallStatus::Completed
+                                {
+                                    desc.status
+                                } else {
+                                    default_pstatus
+                                },
+                            );
+                        collab_subagents.publish(desc, evt_tx).await;
+                        let message = match state {
+                            Some(state) => state["message"]
+                                .as_str()
+                                .map(|msg| (format!("codex_sub_{item_id}_{tid}"), msg)),
+                            None if is_done && states.is_none_or(|m| m.is_empty()) => {
+                                item["result"]
+                                    .as_str()
+                                    .map(|msg| (format!("codex_sub_{item_id}"), msg))
                             }
+                            _ => None,
+                        };
+                        if let Some((id, msg)) = message.filter(|(_, msg)| !msg.trim().is_empty()) {
+                            let _ = evt_tx
+                                .send(DriverEvent::ProviderSubagentTimeline {
+                                    subagent_id: tid.clone(),
+                                    payload: TimelinePayload::AssistantMessage {
+                                        item_id: id,
+                                        text: msg.to_owned(),
+                                        streaming: false,
+                                    },
+                                    dedupe_key: None,
+                                })
+                                .await;
                         }
                     }
 
@@ -3682,10 +3676,8 @@ async fn handle_codex_notification(
                             .await;
                     }
 
-                    let primary_child_id = receiver_ids
-                        .first()
-                        .cloned()
-                        .or_else(|| resolved_ids.first().filter(|id| *id != &item_id).cloned());
+                    let primary_child_id =
+                        resolved_ids.first().filter(|id| *id != &item_id).cloned();
                     let _ = evt_tx
                         .send(DriverEvent::ToolCall {
                             call_id: item_id,
@@ -4455,6 +4447,28 @@ fn codex_file_change_single_concrete_path(detail: &ToolCallDetail) -> bool {
         }
     }
     distinct.len() == 1
+}
+
+fn codex_shell_detail(item: &Value) -> ToolCallDetail {
+    let cmd_str = format_codex_cmd(&item["command"]);
+    let cwd = item
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let exit_code = item
+        .get("exitCode")
+        .and_then(|v| v.as_i64())
+        .map(|c| c as i32);
+    let out_prev = item
+        .get("aggregatedOutput")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_str(s, 800));
+    ToolCallDetail::Shell {
+        command: cmd_str,
+        cwd,
+        exit_code,
+        output_preview: out_prev,
+    }
 }
 
 fn format_codex_cmd(v: &Value) -> String {

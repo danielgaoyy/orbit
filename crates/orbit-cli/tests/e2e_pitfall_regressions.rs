@@ -314,6 +314,98 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
     drop(rt);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pitfall_02_codex_native_subagent_visible_during_and_after_parent_turn() {
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("p2_sub");
+    let work = new_temp_dir("p2_work");
+    let (_addr, _rt, core, host) = start_daemon_and_core(&home, "client.db").await;
+    core.create_agent(
+        &host,
+        &work.to_string_lossy(),
+        ProviderKind::Codex,
+        SessionMode::AcceptEdits,
+        "ECHO=PARENT NATIVE_REVIEW=1",
+        None,
+    );
+    let parent = wait_real_agent_by_provider(
+        &core,
+        &host,
+        ProviderKind::Codex,
+        false,
+        true,
+        Duration::from_secs(12),
+        "Codex parent",
+    )
+    .await;
+    let child = "native_review";
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            let stage = core.agent_stage(&host, &parent);
+            matches!(stage.insights.subagents.as_slice(), [entry]
+                if entry.provider_subagent_id.as_deref() == Some(child)
+                    && entry.child_agent_id.is_none()
+                    && entry.status == ToolCallStatus::Running)
+        },
+        "Codex activity must open a single native card while the parent is running",
+    )
+    .await;
+    core.open_provider_subagent_timeline(&host, &parent, child);
+    std::fs::write(work.join("finish-review"), "").expect("release review");
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            stage_settled_with_text(&core, &host, &parent, "REPLY=PARENT")
+                && matches!(core.agent_stage(&host, &parent).insights.subagents.as_slice(), [entry]
+                    if entry.provider_subagent_id.as_deref() == Some(child)
+                        && entry.status == ToolCallStatus::Completed)
+                && core
+                    .provider_subagent_turns(&host, &parent, child, None)
+                    .iter()
+                    .any(|turn| {
+                        turn_user_prompt_text(turn) == "Review the patch"
+                            && turn_reply_texts(turn) == ["REVIEW_RESULT"]
+                    })
+        },
+        "Codex must expose the activity-only child's result in its own timeline",
+    )
+    .await;
+    assert!(!stage_has_text(&core, &host, &parent, "REVIEW_RESULT"));
+
+    // V2 can also announce a thread by ancestry alone. A child failure must
+    // leave the parent running even if both threads use the same message ID.
+    core.send_prompt(&host, &parent, "ECHO=AFTER_CHILD NATIVE_STREAM=1");
+    core.open_provider_subagent_timeline(&host, &parent, "native_stream");
+    assert_wait_sync(
+        Duration::from_secs(8),
+        || {
+            find_agent_card(&core, &host, &parent).is_some_and(|a| a.is_running)
+                && core.agent_stage(&host, &parent).insights.subagents.iter().any(|s|
+                    s.provider_subagent_id.as_deref() == Some("native_stream")
+                        && s.status == ToolCallStatus::Failed)
+                && matches!(core.provider_subagent_timeline(&host, &parent, "native_stream").as_slice(),
+                    [ev] if matches!(&ev.payload, TimelinePayload::AssistantMessage {
+                        text, streaming: false, ..
+                    } if text == "CHILD_ONLY"))
+        },
+        "a failed child should have one finalized message while its parent is still running",
+    ).await;
+    std::fs::write(work.join("finish-parent"), "").expect("release parent");
+    wait_stage_settled(
+        &core,
+        &host,
+        &parent,
+        "REPLY=AFTER_CHILD",
+        Duration::from_secs(8),
+        "parent reply",
+    )
+    .await;
+    assert!(!stage_has_text(&core, &host, &parent, "CHILD_ONLY"));
+    drop_core(core).await;
+}
+
 // ============================================================================
 // PITFALL 3: Tail-First Stage Pagination + FetchTimelineBefore + Lazy Diff
 // ============================================================================

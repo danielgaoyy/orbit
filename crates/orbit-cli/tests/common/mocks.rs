@@ -651,6 +651,11 @@ while True:
     elif method == "thread/resume":
         tid = params.get("threadId") or params.get("thread_id") or "thr_resumed"
         emit({"id": rpc_id, "result": {"thread": {"id": tid}}})
+    elif method == "thread/turns/list" and params == {"threadId": "native_review", "limit": 1, "sortDirection": "desc", "itemsView": "full"}:
+        emit({"id": rpc_id, "result": {"data": [{"id": "review_turn", "status": "completed", "items": [
+            {"type": "userMessage", "id": "task", "content": [{"type": "text", "text": "Review the patch"}]},
+            {"type": "agentMessage", "id": "answer", "text": "REVIEW_RESULT"},
+        ]}]}})
     elif method == "turn/start":
         turn_seq += 1
         tid = params.get("threadId") or "thr_1"
@@ -661,6 +666,36 @@ while True:
 
         emit({"id": rpc_id, "result": {"turn": {"id": nt}}})
         emit({"method": "turn/started", "params": {"turn": {"id": nt}}})
+
+        if kv.get("NATIVE_REVIEW") == "1":
+            def activity(kind, model=None):
+                item = {"type": "subAgentActivity", "kind": kind, "id": f"activity_{kind}",
+                        "agentThreadId": "native_review", "agentPath": "/root/review", "model": model}
+                emit({"method": "item/completed", "params": {"threadId": tid, "turnId": nt, "item": item}})
+            activity("started", "review-model")
+            deadline = time.monotonic() + 12
+            while not os.path.exists("finish-review") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            activity("completed")
+
+        if kv.get("NATIVE_STREAM") == "1":
+            child = "native_stream"
+            spawn = {"parent_thread_id": tid, "agent_path": "/root/stream", "depth": 1}
+            emit({"method": "thread/started", "params": {"thread": {
+                "id": child, "parentThreadId": None, "source": {"subAgent": {"thread_spawn": spawn}},
+            }}})
+            emit({"method": "item/agentMessage/delta", "params": {
+                "threadId": child, "itemId": item_id, "delta": "CHILD_ONLY",
+            }})
+            emit({"method": "item/completed", "params": {
+                "threadId": child, "item": {"id": item_id, "type": "agentMessage", "text": "CHILD_ONLY"},
+            }})
+            emit({"method": "turn/completed", "params": {
+                "threadId": child, "turn": {"id": "child_turn", "status": "failed"},
+            }})
+            deadline = time.monotonic() + 12
+            while not os.path.exists("finish-parent") and time.monotonic() < deadline:
+                time.sleep(0.02)
 
         if "[MOCK:QUOTA_EXHAUSTED]" in text and CODEX_HOME and "slot_1" in CODEX_HOME:
             emit({

@@ -39,12 +39,13 @@ This document describes Orbit's local verification suite, end-to-end regression 
 
 ## 2. E2E Pitfall Regression Suite (`e2e_pitfall_regressions`)
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) locks historical production failures behind automated E2E regressions (18 Unix-gated scenarios + 4 cross-platform scenarios running on Linux, macOS, and Windows):
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) locks historical production failures behind automated E2E regressions (19 Unix-gated scenarios + 4 cross-platform scenarios running on Linux, macOS, and Windows):
 
 | Test | Platform | Production Invariant Covered |
 | --- | --- | --- |
 | `pitfall_01_claude_no_off_by_one_on_multi_turn_interrupt_and_queue_flush` | Unix | Claude turn alignment across multi-turn interrupts and queue flush |
 | `pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt` | Unix | Codex turn alignment across multi-turn steer and interrupts |
+| `pitfall_02_codex_native_subagent_visible_during_and_after_parent_turn` | Unix | Codex native subagent visibility, child timeline recovery, and isolation of child failures from the parent turn |
 | `pitfall_03_tail_first_pagination_fetch_before_and_lazy_tool_diff` | All | Tail-first timeline pagination (`SubscribeTimeline` / `FetchTimelineBefore`) and lazy large tool diffs |
 | `pitfall_04_off_lan_relay_propagation_and_fleet_configure_host_relay` | All | Off-LAN fleet relay propagation via `ConfigureHostRelay` / `apply_relay_to_fleet` |
 | `pitfall_05_mission_workspace_parallel_worktree_isolation_and_handle_alias` | Unix | Parallel worktree isolation and historical `@handle` alias resolution after renames |

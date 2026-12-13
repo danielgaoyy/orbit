@@ -16,6 +16,12 @@ All 5 shim-backed drivers share `crates/orbit-providers/src/driver/actor_common:
 | `pi.rs` | `pi --mode rpc` | Private MCP config in `$ORBIT_HOME/runtime/mcp-pi-*.json` (`0600`), isolated via `PI_CODING_AGENT_DIR` + `--session-dir` |
 | `acp/` (`acp_registry.rs`, `acp_callbacks.rs`) | Universal ACP stdio (34+ agents) | Unified engine via `AcpCallbackHost` exposing workspace-isolated `fs/read_text_file`, `fs/write_text_file`, and PGID-isolated `terminal/*` callbacks |
 
+### Codex native subagents
+
+The Codex driver uses the child thread ID to merge `subAgentActivity`, `collabAgentToolCall`, and `thread/started` notifications with explicit parent lineage. A completed launch item can describe a running child. Orbit displays the child in the parent's Subagents view and routes its messages and tool updates to a separate read-only timeline. Child turn completion never settles the parent turn.
+
+For a terminal activity marker, the driver can request the child's latest turn with `thread/turns/list` to fill in missing output. This optional read neither resumes the child nor blocks parent completion. Servers without this method still provide the activity card and any live events.
+
 ### Auth Fingerprinting, Tool Discovery & Schema Gates
 
 - **Credential change detection (`auth_fingerprint`)**: Computes stable SHA-256 identity fingerprints across `agy`, Codex, and Claude credentials (ignoring routine access-token refreshes). External account switches or logouts immediately invalidate quota/model caches, reset stale `quota_samples`, and broadcast `QuotasUpdated` / `ProviderModelsUpdated`.

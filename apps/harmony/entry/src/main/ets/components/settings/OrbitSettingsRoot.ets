@@ -82,16 +82,57 @@ export struct OrbitSettingsRoot {
   @Local private targetHostId: string = '';
   @Local private inspectedHostId: string = '';
   @Local private rootScopeEpoch: number = 0;
+  @Local private activeDestinationName: string = '';
   private pageMounted: boolean = false;
   private initialDestinationApplied: boolean = false;
   private readonly subpageBackHandler: () => boolean = (): boolean => {
-    if (this.navPathStack.size() > 0) {
+    const minStackSize = this.isSplitMode ? 1 : 0;
+    if (this.navPathStack.size() > minStackSize) {
       dismissHarmonyKeyboard(this.getUIContext());
       this.navPathStack.pop();
+      this.syncActiveDestinationFromStack();
       return true;
     }
     return false;
   };
+
+  @Computed
+  get isSplitMode(): boolean {
+    return this.store.shellStore.breakpoint !== 'sm';
+  }
+
+  private syncActiveDestinationFromStack(): void {
+    const names = this.navPathStack.getAllPathName();
+    this.activeDestinationName = names.length > 0 ? names[names.length - 1] : '';
+  }
+
+  private isMasterDestinationSelected(dest: OrbitSettingsDestinationId): boolean {
+    if (!this.isSplitMode) {
+      return false;
+    }
+    if (this.activeDestinationName === dest) {
+      return true;
+    }
+    return dest === 'hosts' &&
+      (this.activeDestinationName === 'host_detail' || this.activeDestinationName === 'pair_host');
+  }
+
+  @Monitor('store.shellStore.breakpoint')
+  onBreakpointChanged(_mon: IMonitor): void {
+    if (!this.pageMounted) {
+      return;
+    }
+    if (this.isSplitMode && this.navPathStack.size() === 0) {
+      const param: OrbitSettingsNavParam = {
+        hostId: this.resolvedHostId,
+        focusKey: 'general'
+      };
+      this.navPathStack.pushPath({ name: 'general', param: param }, false);
+      this.activeDestinationName = 'general';
+    } else {
+      this.syncActiveDestinationFromStack();
+    }
+  }
 
   aboutToAppear(): void {
     this.pageMounted = true;
@@ -118,6 +159,14 @@ export struct OrbitSettingsRoot {
         focusKey: initial
       };
       this.navPathStack.pushPath({ name: initial, param: param }, false);
+      this.activeDestinationName = initial;
+    } else if (this.isSplitMode) {
+      const param: OrbitSettingsNavParam = {
+        hostId: this.resolvedHostId,
+        focusKey: 'general'
+      };
+      this.navPathStack.pushPath({ name: 'general', param: param }, false);
+      this.activeDestinationName = 'general';
     }
   }
 
@@ -198,12 +247,31 @@ export struct OrbitSettingsRoot {
     return out;
   }
 
-  private pushDestination(dest: OrbitSettingsDestinationId, focusKey: string = ''): void {
+  private pushDestination(
+    dest: OrbitSettingsDestinationId,
+    focusKey: string = '',
+    replaceInSplit: boolean = false
+  ): void {
     const param: OrbitSettingsNavParam = {
       hostId: this.resolvedHostId,
       focusKey: focusKey
     };
-    this.navPathStack.pushPath({ name: dest, param: param });
+    if (this.isSplitMode && replaceInSplit) {
+      if (this.activeDestinationName === dest && this.navPathStack.size() === 1) {
+        return;
+      }
+      if (this.navPathStack.size() > 1) {
+        this.navPathStack.clear(false);
+        this.navPathStack.pushPath({ name: dest, param: param }, false);
+      } else if (this.navPathStack.size() === 1) {
+        this.navPathStack.replacePath({ name: dest, param: param }, false);
+      } else {
+        this.navPathStack.pushPath({ name: dest, param: param }, false);
+      }
+    } else {
+      this.navPathStack.pushPath({ name: dest, param: param });
+    }
+    this.activeDestinationName = dest;
     this.store.triggerHapticPreset('selection');
   }
 
@@ -214,6 +282,7 @@ export struct OrbitSettingsRoot {
       focusKey: 'host_detail'
     };
     this.navPathStack.pushPath({ name: 'host_detail', param: param });
+    this.activeDestinationName = 'host_detail';
     this.store.triggerHapticPreset('selection');
   }
 
@@ -292,7 +361,11 @@ export struct OrbitSettingsRoot {
             .fontSize(OrbitTokens.SIDEBAR_SYMBOL_SIZE)
             .minFontScale(1)
             .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.iconPrimary])
+            .fontColor([
+              this.isMasterDestinationSelected(dest)
+                ? ORBIT_COLOR.accentPrimary
+                : ORBIT_COLOR.iconPrimary
+            ])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .accessibilityLevel('no')
         }
@@ -302,7 +375,14 @@ export struct OrbitSettingsRoot {
 
         Column({ space: 2 }) {
           Text(title)
-            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+            .attributeModifier(
+              orbitTextSubhead(
+                this.isMasterDestinationSelected(dest)
+                  ? ORBIT_COLOR.accentPrimary
+                  : ORBIT_COLOR.fgPrimary,
+                FontWeight.Medium
+              )
+            )
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -315,14 +395,16 @@ export struct OrbitSettingsRoot {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(14)
-          .minFontScale(1)
-          .maxFontScale(1)
-          .fontColor([ORBIT_COLOR.fgMuted])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .accessibilityLevel('no')
-          .flexShrink(0)
+        if (!this.isSplitMode) {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(14)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.fgMuted])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .accessibilityLevel('no')
+            .flexShrink(0)
+        }
       }
       .width('100%')
       .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
@@ -334,16 +416,24 @@ export struct OrbitSettingsRoot {
       })
       .alignItems(VerticalAlign.Center)
       .focusable(true)
-      .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+      .attributeModifier(
+        orbitInteractiveRowBg(
+          this.isMasterDestinationSelected(dest)
+            ? ORBIT_COLOR.surfaceSelected
+            : Color.Transparent,
+          ORBIT_COLOR.headerBtnPressed
+        )
+      )
       .hoverEffect(HoverEffect.Highlight)
       .accessibilityGroup(true)
       .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .accessibilitySelected(this.isMasterDestinationSelected(dest))
       .onClick((): void => {
         if (!this.pageMounted) {
           return;
         }
         dismissHarmonyKeyboard(this.getUIContext());
-        this.pushDestination(dest, dest);
+        this.pushDestination(dest, dest, true);
       })
     }
   }
@@ -462,7 +552,7 @@ export struct OrbitSettingsRoot {
       })
       .padding({
         left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
-        right: OrbitTokens.SPACE_LG + this.store.safeRightVp
+        right: OrbitTokens.SPACE_LG + (this.isSplitMode ? 0 : this.store.safeRightVp)
       })
       .alignItems(VerticalAlign.Center)
     }
@@ -571,10 +661,10 @@ export struct OrbitSettingsRoot {
                       if (this.resolvedHostId.length > 0) {
                         this.pushHostDetail(this.resolvedHostId);
                       } else {
-                        this.pushDestination('hosts', 'hosts');
+                        this.pushDestination('hosts', 'hosts', true);
                       }
                     } else {
-                      this.pushDestination(hit.destination, hit.focusKey);
+                      this.pushDestination(hit.destination, hit.focusKey, true);
                     }
                   })
                 }
@@ -750,7 +840,7 @@ export struct OrbitSettingsRoot {
       .layoutWeight(1)
       .padding({
         left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
-        right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+        right: OrbitTokens.SPACE_LG + (this.isSplitMode ? 0 : this.store.safeRightVp),
         top: OrbitTokens.SPACE_XS,
         bottom: this.store.keyboardHeightVp > 0
           ? OrbitTokens.SPACE_MD
@@ -804,12 +894,14 @@ export struct OrbitSettingsRoot {
           : this.inspectedHostId,
         onPopBack: () => {
           this.navPathStack.pop();
+          this.syncActiveDestinationFromStack();
         }
       })
     } else if (name === 'pair_host') {
       OrbitSettingsPairHostPage({
         onPopBack: () => {
           this.navPathStack.pop();
+          this.syncActiveDestinationFromStack();
         }
       })
     } else if (name === 'cloud_sync') {
@@ -869,7 +961,10 @@ export struct OrbitSettingsRoot {
         this.renderRootSettings()
       }
       .hideTitleBar(true)
-      .mode(NavigationMode.Stack)
+      .mode(this.isSplitMode ? NavigationMode.Split : NavigationMode.Stack)
+      .navBarWidth(340)
+      .navBarWidthRange([280, 400])
+      .minContentWidth(360)
       .navDestination(this.buildNavDestination)
       .width('100%')
       .layoutWeight(1)

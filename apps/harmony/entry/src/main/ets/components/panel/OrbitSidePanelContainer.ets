@@ -10,6 +10,7 @@ import {
   clampSidePanelWidthForBreakpoint,
   syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import {
@@ -425,19 +426,33 @@ export struct OrbitSidePanelContainer {
         })
     } else if (this.store.sidePanelStore.isOpen && this.sidePanelInline) {
       Row({ space: 0 }) {
-        // 6vp interactive resize sash with crisp monochrome hairline indicator
+        // Interactive resize sash with hairline + tactile HarmonyOS pill grabber & generous hit target
         Stack({ alignContent: Alignment.Center }) {
           Column()
             .width(this.isDraggingWidth ? 2 : OrbitTokens.HAIRLINE)
             .height('100%')
             .backgroundColor(
               this.isDraggingWidth
-                ? this.store.palette.borderStrong
+                ? this.store.palette.accentPrimary
                 : this.store.palette.hairline
+            )
+
+          Column()
+            .width(this.isDraggingWidth ? 4 : 3)
+            .height(32)
+            .borderRadius(2)
+            .backgroundColor(
+              this.isDraggingWidth
+                ? this.store.palette.accentPrimary
+                : this.store.palette.borderDefault
+            )
+            .animation(
+              OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.store.shellStore.reducedMotion)
             )
         }
         .width(OrbitTokens.SPACE_SM)
         .height('100%')
+        .responseRegion({ x: -8, y: 0, width: 24, height: '100%' })
         .backgroundColor(Color.Transparent)
         .accessibilityText($r('app.string.side_panel_resize_a11y'))
         .gesture(
@@ -446,6 +461,7 @@ export struct OrbitSidePanelContainer {
               this.isDraggingWidth = true;
               this.dragStartWidthVp = this.inlineWidthVp;
               this.dragPreviewWidthVp = this.inlineWidthVp;
+              this.store.triggerHapticPreset('selection');
             })
             .onActionUpdate((event: GestureEvent): void => {
               // Dragging left (negative offsetX) expands the right panel.

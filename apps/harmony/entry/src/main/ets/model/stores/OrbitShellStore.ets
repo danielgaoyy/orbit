@@ -575,6 +575,8 @@ export class OrbitShellStore {
   @Trace public safeRightVp: number = 0;
   @Trace public isFoldableDevice: boolean = false;
   @Trace public foldPosture: string = 'unknown';
+  @Trace public foldCreaseHeightVp: number = 0;
+  @Trace public windowStatusSlug: string = 'default';
   @Trace public breakpoint: OrbitBreakpoint = 'sm';
   @Trace public reducedMotion: boolean = false;
   @Trace public fontSizeScale: number = 1.0;
@@ -1103,6 +1105,20 @@ export class OrbitShellStore {
       }
     } else if (prevBp !== nextBp) {
       this.reconcileBreakpointTransition(prevBp, nextBp, sidePanelOpen);
+    }
+  }
+
+  public updateFoldCreaseHeight(heightVp: number): void {
+    const clean = Number.isFinite(heightVp) && heightVp > 0 ? Math.round(heightVp) : 0;
+    if (this.foldCreaseHeightVp !== clean) {
+      this.foldCreaseHeightVp = clean;
+    }
+  }
+
+  public updateWindowStatus(slug: string): void {
+    const clean = slug.trim().length > 0 ? slug.trim() : 'default';
+    if (this.windowStatusSlug !== clean) {
+      this.windowStatusSlug = clean;
     }
   }
 

@@ -219,6 +219,25 @@ function mapFoldStatusToSlug(status: display.FoldStatus): string {
   return 'unknown';
 }
 
+function mapWindowStatusToSlug(status: window.WindowStatusType): string {
+  if (status === window.WindowStatusType.FULL_SCREEN) {
+    return 'fullscreen';
+  }
+  if (status === window.WindowStatusType.MAXIMIZE) {
+    return 'maximize';
+  }
+  if (status === window.WindowStatusType.SPLIT_SCREEN) {
+    return 'split_screen';
+  }
+  if (status === window.WindowStatusType.FLOATING) {
+    return 'floating';
+  }
+  if (status === window.WindowStatusType.MINIMIZE) {
+    return 'minimize';
+  }
+  return 'default';
+}
+
 function readParamString(params: Record<string, Object> | undefined, key: string): string {
   if (params === undefined) {
     return '';
@@ -246,6 +265,7 @@ export default class EntryAbility extends UIAbility {
   private keyboardWillShowHandler: ((info: window.KeyboardInfo) => void) | null = null;
   private keyboardWillHideHandler: ((info: window.KeyboardInfo) => void) | null = null;
   private windowSizeHandler: ((size: window.Size) => void) | null = null;
+  private windowStatusHandler: ((status: window.WindowStatusType) => void) | null = null;
   private titleButtonRectHandler: ((rect: window.TitleButtonRect) => void) | null = null;
   private foldStatusHandler: ((status: display.FoldStatus) => void) | null = null;
   private animationReduceHandler: ((state: boolean) => void) | null = null;
@@ -669,6 +689,13 @@ export default class EntryAbility extends UIAbility {
       orbitLogWarn('OrbitEntry', 'Failed to unregister windowSizeChange', err as Object);
     }
     try {
+      if (this.windowStatusHandler !== null && canIUse('SystemCapability.Window.SessionManager')) {
+        win.off('windowStatusChange', this.windowStatusHandler);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister windowStatusChange', err as Object);
+    }
+    try {
       if (this.titleButtonRectHandler !== null && canIUse('SystemCapability.Window.SessionManager')) {
         win.off('windowTitleButtonRectChange', this.titleButtonRectHandler);
       }
@@ -679,6 +706,7 @@ export default class EntryAbility extends UIAbility {
     this.keyboardWillShowHandler = null;
     this.keyboardWillHideHandler = null;
     this.windowSizeHandler = null;
+    this.windowStatusHandler = null;
     this.titleButtonRectHandler = null;
     this.mainWin = null;
     orbitBindThemeWindow(null);
@@ -727,6 +755,36 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private publishFoldCreaseRegion(uiCtx: UIContext | null): void {
+    if (
+      !canIUse('SystemCapability.Window.SessionManager') ||
+      !canIUse('SystemCapability.WindowManager.WindowManager.Core')
+    ) {
+      return;
+    }
+    try {
+      if (!display.isFoldable()) {
+        OrbitHarmonyStore.getInstance().updateFoldCreaseHeight(0);
+        return;
+      }
+      const region = display.getCurrentFoldCreaseRegion();
+      let maxCreasePx = 0;
+      const rects = region.creaseRects;
+      for (let i = 0; i < rects.length; i += 1) {
+        const h = rects[i].height;
+        if (Number.isFinite(h) && h > maxCreasePx) {
+          maxCreasePx = h;
+        }
+      }
+      const creaseVp = maxCreasePx > 0
+        ? (uiCtx !== null ? uiCtx.px2vp(maxCreasePx) : maxCreasePx)
+        : 0;
+      OrbitHarmonyStore.getInstance().updateFoldCreaseHeight(creaseVp);
+    } catch (_err) {
+      // Non-foldable or restricted build without fold crease metrics.
+    }
+  }
+
   private registerFoldableObserver(): void {
     if (!canIUse('SystemCapability.Window.SessionManager')) {
       return;
@@ -746,6 +804,7 @@ export default class EntryAbility extends UIAbility {
             try {
               const uiCtx = this.mainWin.getUIContext();
               this.queryAndPublishAllAvoidAreas(this.mainWin, uiCtx);
+              this.publishFoldCreaseRegion(uiCtx);
             } catch (err) {
               orbitLogWarn('OrbitEntry', 'Avoid area refresh on foldStatusChange failed', err as Object);
             }
@@ -1041,11 +1100,32 @@ export default class EntryAbility extends UIAbility {
             uiCtx.px2vp(size.height)
           );
           this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
+          this.publishFoldCreaseRegion(uiCtx);
         } catch (err) {
           orbitLogWarn('OrbitEntry', 'windowSizeChange handling failed', err as Object);
         }
       };
       mainWin.on('windowSizeChange', this.windowSizeHandler);
+
+      if (canIUse('SystemCapability.Window.SessionManager')) {
+        try {
+          const initialStatus = mainWin.getWindowStatus();
+          OrbitHarmonyStore.getInstance().updateWindowStatus(mapWindowStatusToSlug(initialStatus));
+        } catch (_statusErr) {
+          // Non-free-window or restricted build without getWindowStatus.
+        }
+        try {
+          this.windowStatusHandler = (nextStatus: window.WindowStatusType): void => {
+            OrbitHarmonyStore.getInstance().updateWindowStatus(mapWindowStatusToSlug(nextStatus));
+          };
+          mainWin.on('windowStatusChange', this.windowStatusHandler);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'windowStatusChange observer unavailable', err as Object);
+          this.windowStatusHandler = null;
+        }
+      }
+
+      this.publishFoldCreaseRegion(uiCtx);
 
       if (deviceInfo.deviceType !== '2in1') {
         try {

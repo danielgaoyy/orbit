@@ -2228,6 +2228,27 @@ export default function orbitPr2Test(): void {
       expect(parsed?.requestId).assertEqual('req_2');
       expect(parsed?.targetSeq).assertEqual(42);
 
+      // HarmonyOS HTTPS App Linking routes (/open and /orbit/open) parse cleanly; unrelated HTTPS paths reject.
+      const httpsOpen = parseOrbitOpenDeepLink(
+        'https://orbit.example.com/open?host=h1&agent=a2&event_kind=agent_error&seq=9'
+      );
+      expect(httpsOpen !== null).assertTrue();
+      expect(httpsOpen?.hostId).assertEqual('h1');
+      expect(httpsOpen?.agentId).assertEqual('a2');
+      expect(httpsOpen?.eventKind).assertEqual('agent_error');
+      expect(httpsOpen?.targetSeq).assertEqual(9);
+
+      const httpsOrbitOpen = parseOrbitOpenDeepLink(
+        'https://orbit.example.com/orbit/open?host_id=h2&agent_id=a3'
+      );
+      expect(httpsOrbitOpen !== null).assertTrue();
+      expect(httpsOrbitOpen?.hostId).assertEqual('h2');
+      expect(httpsOrbitOpen?.agentId).assertEqual('a3');
+
+      expect(parseOrbitOpenDeepLink('https://orbit.example.com/docs?host=h1') === null).assertTrue();
+      expect(parseOrbitOpenDeepLink('http://orbit.example.com/open?host=h1') === null).assertTrue();
+      expect(parseOrbitOpenDeepLink('https://evil.com\\@orbit.example.com/open?host=h1') === null).assertTrue();
+
       // Host-only permission deep-link MUST NOT create an empty-agent focus target!
       const hostOnlyParsed = parseOrbitOpenDeepLink('orbit://open?host=L&event_kind=permission_required&seq=17');
       expect(hostOnlyParsed !== null).assertTrue();
@@ -3843,6 +3864,15 @@ export default function orbitPr2Test(): void {
       expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
       arbiter.onHostTouchEnd();
       expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+
+      // 9. HarmonyOS left system edge-back zone (< 24vp) yields to OS back gesture instead of opening drawer
+      arbiter.onHostTouchDown(8000, 1, 12);
+      expect(arbiter.shouldBlockDrawerOpen()).assertTrue();
+      arbiter.onHostTouchEnd();
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHostTouchDown(8100, 1, 24);
+      expect(arbiter.shouldBlockDrawerOpen()).assertFalse();
+      arbiter.onHostTouchEnd();
     });
 
     it('suppresses collapsible and row clicks during drawer swipe and release cooldown', 0, () => {

@@ -1,6 +1,6 @@
 import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { common } from '@kit.AbilityKit';
-import { LengthMetrics, UIUtils, curves } from '@kit.ArkUI';
+import { LengthMetrics, UIUtils, curves, promptAction } from '@kit.ArkUI';
 import {
   ContextOccupancyBreakdownDto,
   HostCardDto,
@@ -303,22 +303,31 @@ export struct AdaptiveWorkspace {
     // ζ≈1.00, ~420–450ms silky glide with zero bounce and velocity-continuous interruption).
     // Bound via declarative `.animation(this.compactDrawerAnimParam)` so ArkUI V2's async
     // microtask flush ALWAYS triggers 120Hz GPU Render Service interpolation (never snapping).
-    this.compactDrawerAnimParam = {
-      curve: curves.interpolatingSpring(releaseVelocity, 1, 155, 25)
-    };
     this.renderedSidebarVisible = targetOpen;
     if (targetOpen) {
+      this.compactDrawerAnimParam = {
+        curve: curves.interpolatingSpring(releaseVelocity, 1, 155, 25)
+      };
       this.compactDrawerScrimBlocking = true;
     } else {
       // Keep scrim blocking hits briefly during the close glide so rapid taps do not
       // bleed through onto Stage controls underneath while the drawer is still sliding out.
       this.compactDrawerScrimBlocking = true;
+      this.compactDrawerAnimParam = {
+        curve: curves.interpolatingSpring(releaseVelocity, 1, 155, 25),
+        onFinish: (): void => {
+          this.clearCompactDrawerScrimTimer();
+          if (!this.renderedSidebarVisible && !this.isSwipingCompactDrawer) {
+            this.compactDrawerScrimBlocking = false;
+          }
+        }
+      };
       this.compactDrawerScrimTimerId = setTimeout(() => {
         this.compactDrawerScrimTimerId = -1;
         if (!this.renderedSidebarVisible && !this.isSwipingCompactDrawer) {
           this.compactDrawerScrimBlocking = false;
         }
-      }, 280);
+      }, 420);
     }
     this.compactDrawerTranslateX = targetX;
     this.drawerScrimOpacity = targetAlpha;
@@ -621,7 +630,8 @@ export struct AdaptiveWorkspace {
     try {
       this.getUIContext().getPromptAction().openToast({
         message: msg,
-        duration: 2000
+        duration: 2000,
+        showMode: promptAction.ToastShowMode.TOP_MOST
       }).catch((err: Object) => {
         orbitLogWarn('OrbitToast', 'openToast failed', err);
       });
@@ -1265,6 +1275,24 @@ export struct AdaptiveWorkspace {
     );
   }
 
+  private lightboxCoverTransition(): TransitionEffect {
+    if (this.shellStore.reducedMotion) {
+      return TransitionEffect.IDENTITY;
+    }
+    const springParam: AnimateParam = OrbitTheme.MOTION_SPRING_STANDARD;
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
+      .animation(springParam);
+  }
+
+  private lightboxCoverBgColor(): ResourceColor {
+    const kind = this.store.shellStore.modalRoute?.kind;
+    if (kind === 'image_viewer' || kind === 'media_viewer') {
+      return this.store.palette.terminalBg;
+    }
+    return this.store.palette.canvas;
+  }
+
   private closeCurrentPanelTabShortcut(): void {
     if (!this.store.isSidePanelActuallyVisible()) {
       return;
@@ -1472,6 +1500,35 @@ export struct AdaptiveWorkspace {
   private externalBrowserPresentationIds(): number[] {
     const id = this.shellStore.externalBrowserPresentationId;
     return this.shellStore.isExternalBrowserPresented && id > 0 ? [id] : [];
+  }
+
+  @Builder
+  private buildLightboxCover() {
+    Column() {
+      ForEach(
+        this.lightboxPresentationIds(),
+        (lbId: number) => {
+          OrbitModalContentRouter({
+            route: this.store.shellStore.modalRoute,
+            presentationId: lbId,
+            onClose: (id: number) => {
+              this.shellStore.closeModalByPresentationId(id);
+            },
+            onNativeDisappear: (id: number) => {
+              this.shellStore.closeModalByPresentationId(id);
+            }
+          })
+        },
+        (lbId: number): string => `lb_${lbId}`
+      )
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.lightboxCoverBgColor())
+    .expandSafeArea(
+      [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
+    )
   }
 
   @Builder
@@ -2892,10 +2949,11 @@ export struct AdaptiveWorkspace {
     }
     const width = Math.max(240, this.shellLayout.sidebarWidthVp);
     const closedX = this.compactDrawerClosedX();
-    const clamped = Math.max(closedX, Math.min(0, closedX + offsetX));
-    this.compactDrawerDragOffsetVp = clamped;
-    this.compactDrawerTranslateX = clamped;
-    this.drawerScrimOpacity = Math.max(0, Math.min(1, 1 + clamped / width));
+    const rawX = closedX + offsetX;
+    const damped = rawX > 0 ? Math.min(24, rawX * 0.16) : Math.max(closedX, rawX);
+    this.compactDrawerDragOffsetVp = Math.min(0, damped);
+    this.compactDrawerTranslateX = damped;
+    this.drawerScrimOpacity = Math.max(0, Math.min(1, 1 + Math.min(0, damped) / width));
   }
 
   private handleStageSwipeOpenEnd(velocityX: number): void {
@@ -2975,10 +3033,11 @@ export struct AdaptiveWorkspace {
     }
     const width = Math.max(240, this.shellLayout.sidebarWidthVp);
     const closedX = this.compactDrawerClosedX();
-    const clamped = Math.max(closedX, Math.min(0, this.compactDrawerDragStartX + offsetX));
-    this.compactDrawerDragOffsetVp = clamped;
-    this.compactDrawerTranslateX = clamped;
-    this.drawerScrimOpacity = Math.max(0, Math.min(1, 1 + clamped / width));
+    const rawX = this.compactDrawerDragStartX + offsetX;
+    const damped = rawX > 0 ? Math.min(24, rawX * 0.16) : Math.max(closedX, rawX);
+    this.compactDrawerDragOffsetVp = Math.min(0, damped);
+    this.compactDrawerTranslateX = damped;
+    this.drawerScrimOpacity = Math.max(0, Math.min(1, 1 + Math.min(0, damped) / width));
   }
 
   private handleCompactDrawerPanEnd(velocityX: number): void {
@@ -3122,6 +3181,11 @@ export struct AdaptiveWorkspace {
           )
           .translate({ x: this.compactDrawerTranslateX })
           .animation(this.compactDrawerAnimParam)
+          .visibility(
+            this.renderedSidebarVisible || this.isSwipingCompactDrawer || this.compactDrawerScrimBlocking
+              ? Visibility.Visible
+              : Visibility.Hidden
+          )
           .hitTestBehavior(this.renderedSidebarVisible ? HitTestMode.Default : HitTestMode.None)
           .accessibilityLevel(this.renderedSidebarVisible ? 'auto' : 'no-hide-descendants')
           .onGestureRecognizerJudgeBegin(
@@ -3170,12 +3234,26 @@ export struct AdaptiveWorkspace {
                   .height('100%')
                   .backgroundColor(
                     this.isDraggingSidebarWidth
-                      ? this.store.palette.borderStrong
+                      ? this.store.palette.accentPrimary
                       : this.store.palette.hairline
+                  )
+
+                Column()
+                  .width(this.isDraggingSidebarWidth ? 4 : 3)
+                  .height(32)
+                  .borderRadius(2)
+                  .backgroundColor(
+                    this.isDraggingSidebarWidth
+                      ? this.store.palette.accentPrimary
+                      : this.store.palette.borderDefault
+                  )
+                  .animation(
+                    OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
                   )
               }
               .width(OrbitTokens.SPACE_SM)
               .height('100%')
+              .responseRegion({ x: -8, y: 0, width: 24, height: '100%' })
               .backgroundColor(Color.Transparent)
               .accessibilityText($r('app.string.sidebar_expandSidebarAria'))
               .gesture(
@@ -3183,6 +3261,7 @@ export struct AdaptiveWorkspace {
                   .onActionStart(() => {
                     this.isDraggingSidebarWidth = true;
                     this.sidebarDragStartWidthVp = this.store.shellStore.sidebarWidthLgVp;
+                    this.store.triggerHapticPreset('selection');
                   })
                   .onActionUpdate((event: GestureEvent) => {
                     this.store.shellStore.setSidebarWidthLgVp(
@@ -3246,7 +3325,9 @@ export struct AdaptiveWorkspace {
           width: this.modalSheetWidth(),
           dragBar: true,
           showClose: false,
-          radius: { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
+          radius: this.modalSheetPreferType() === SheetType.CENTER
+            ? 20
+            : { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
           keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
           backgroundColor: this.modalSheetBgColor(),
           onWillDismiss: (action: DismissSheetAction): void => {
@@ -3286,9 +3367,36 @@ export struct AdaptiveWorkspace {
           }
         )
 
+      // True Full-Screen Edge-to-Edge Lightbox Cover Host for `image_viewer`, `media_viewer` &
+      // `diagram_viewer` (diagrams + math) (P1-9 + R3-P1-8 + PM-01).
+      // Mounted via native `bindContentCover` before `ExternalBrowserCover` so Lightbox gets
+      // system modal window layering, native Back interception, and spring scale+fade transitions,
+      // while external links opened from a Lightbox still stack cleanly above it.
+      Column()
+        .width(0)
+        .height(0)
+        .hitTestBehavior(HitTestMode.None)
+        .bindContentCover(
+          $$this.store.shellStore.isLightboxPresented,
+          this.buildLightboxCover(),
+          {
+            backgroundColor: this.lightboxCoverBgColor(),
+            enableSafeArea: false,
+            transition: this.lightboxCoverTransition(),
+            onWillDismiss: (action: DismissContentCoverAction): void => {
+              dismissHarmonyKeyboard(this.getUIContext());
+              const activeId = this.shellStore.activeLightboxPresentationId;
+              if (activeId > 0) {
+                this.shellStore.closeModalByPresentationId(activeId);
+              }
+              action.dismiss();
+            }
+          }
+        )
+
       // Independent Non-Dismissing External Link In-App Browser Cover.
-      // Stacks above any open sheet (`bindSheet`) or full-screen page (`bindContentCover`) without
-      // touching `shellStore.modalRoute` so Board / `/btw` / Files / Scripts stay intact underneath.
+      // Stacks above any open sheet (`bindSheet`), full-screen page, or lightbox (`bindContentCover`)
+      // without touching `shellStore.modalRoute` so Board / `/btw` / Files / Scripts stay intact underneath.
       // Exit cleanup is routed EXCLUSIVELY through the mounted overlay's immutable `presentationId`
       // (`aboutToDisappear` / `onClose`) so a late exit from A can NEVER close a newer browser B.
       Column()
@@ -3313,43 +3421,6 @@ export struct AdaptiveWorkspace {
             }
           }
         )
-
-      // True Full-Screen Edge-to-Edge Lightbox Host for `image_viewer` & `diagram_viewer` (diagrams + math) (P1-9 + R3-P1-8 + PM-01).
-      // Keyed by `activeLightboxPresentationId` via `ForEach` so consecutive image->diagram->math swaps
-      // mount a fresh `OrbitModalContentRouter` capturing the new immutable `presentationId`.
-      if (this.store.shellStore.isLightboxPresented && this.store.shellStore.modalRoute !== null) {
-        Column() {
-          ForEach(
-            this.lightboxPresentationIds(),
-            (lbId: number) => {
-              OrbitModalContentRouter({
-                route: this.store.shellStore.modalRoute,
-                presentationId: lbId,
-                onClose: (id: number) => {
-                  this.shellStore.closeModalByPresentationId(id);
-                },
-                onNativeDisappear: (id: number) => {
-                  this.shellStore.closeModalByPresentationId(id);
-                }
-              })
-            },
-            (lbId: number): string => `lb_${lbId}`
-          )
-        }
-        .width('100%')
-        .height('100%')
-        .zIndex(999)
-        .backgroundColor(
-          (this.store.shellStore.modalRoute.kind === 'image_viewer' ||
-            this.store.shellStore.modalRoute.kind === 'media_viewer')
-            ? this.store.palette.terminalBg
-            : this.store.palette.canvas
-        )
-        .expandSafeArea(
-          [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-          [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
-        )
-      }
     }
     .width('100%')
     .height('100%')

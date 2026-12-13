@@ -28,6 +28,7 @@ export const ORBIT_HSCROLL_BEGIN_EPSILON_VP: number = 0.5;
 export const ORBIT_HSCROLL_DELTA_EPSILON_VP: number = 0.25;
 export const ORBIT_CLICK_DISTANCE_THRESHOLD_VP: number = 10;
 export const ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS: number = 260;
+export const ORBIT_SYSTEM_BACK_EDGE_EXCLUSION_VP: number = 24;
 
 export type OrbitDrawerSwipeKind = 'open_right' | 'close_left';
 
@@ -217,6 +218,7 @@ export class OrbitDrawerHorizontalScrollArbiter {
   private activeTouchStartedOnAnyHScroll: boolean = false;
   private activeTouchBlocksOpen: boolean = false;
   private activeTouchScrolledHorizontally: boolean = false;
+  private activeTouchStartedInSystemBackEdge: boolean = false;
   private drawerSwipeActive: boolean = false;
   private suppressClickUntilMs: number = 0;
   private readonly activeHScrollFingerIds: Set<number> = new Set<number>();
@@ -300,12 +302,20 @@ export class OrbitDrawerHorizontalScrollArbiter {
     }
   }
 
-  public onHostTouchDown(timestampNs: number, activeTouchCount: number): void {
+  public onHostTouchDown(
+    timestampNs: number,
+    activeTouchCount: number,
+    startWindowX: number = -1
+  ): void {
     if (activeTouchCount > 1 && this.activeTouchDownTs !== -1) {
       return;
     }
     this.activeTouchDownTs = timestampNs;
     this.activeTouchScrolledHorizontally = false;
+    this.activeTouchStartedInSystemBackEdge =
+      Number.isFinite(startWindowX) &&
+      startWindowX >= 0 &&
+      startWindowX < ORBIT_SYSTEM_BACK_EDGE_EXCLUSION_VP;
     if (this.lastHScrollTouchDownTs === timestampNs) {
       this.activeTouchStartedOnAnyHScroll = true;
       this.activeTouchBlocksOpen = this.lastHScrollDownBlocksOpen;
@@ -382,6 +392,7 @@ export class OrbitDrawerHorizontalScrollArbiter {
     this.activeTouchStartedOnAnyHScroll = false;
     this.activeTouchBlocksOpen = false;
     this.activeTouchScrolledHorizontally = false;
+    this.activeTouchStartedInSystemBackEdge = false;
     this.activeHScrollFingerIds.clear();
     this.blockingFingerIds.clear();
     this.hasUntrackedHScrollTouch = false;
@@ -399,7 +410,11 @@ export class OrbitDrawerHorizontalScrollArbiter {
   }
 
   public shouldBlockDrawerOpen(): boolean {
-    return this.activeTouchBlocksOpen || this.activeTouchScrolledHorizontally;
+    return (
+      this.activeTouchStartedInSystemBackEdge ||
+      this.activeTouchBlocksOpen ||
+      this.activeTouchScrolledHorizontally
+    );
   }
 
   public isActiveTouchInsideHorizontalScroll(): boolean {
@@ -595,10 +610,28 @@ export function handleOrbitHorizontalDidScroll(
   );
 }
 
+function readPrimaryTouchStartWindowX(event: TouchEvent): number {
+  const source: TouchObject[] = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
+  for (let i = 0; i < source.length; i++) {
+    if (source[i].type === TouchType.Down && Number.isFinite(source[i].windowX)) {
+      return source[i].windowX;
+    }
+  }
+  if (event.touches.length > 0 && Number.isFinite(event.touches[0].windowX)) {
+    return event.touches[0].windowX;
+  }
+  return -1;
+}
+
 export function handleOrbitCompactDrawerHostTouch(event: TouchEvent): void {
   if (event.type === TouchType.Down) {
     const activeCount: number = Math.max(1, countActiveTouchPoints(event.touches));
-    orbitDrawerHorizontalScrollArbiter.onHostTouchDown(readTouchEventTimestampNs(event), activeCount);
+    const startWindowX: number = readPrimaryTouchStartWindowX(event);
+    orbitDrawerHorizontalScrollArbiter.onHostTouchDown(
+      readTouchEventTimestampNs(event),
+      activeCount,
+      startWindowX
+    );
     return;
   }
   if (event.type === TouchType.Up || event.type === TouchType.Cancel) {

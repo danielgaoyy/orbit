@@ -587,6 +587,7 @@ export class OrbitInputModifier implements AttributeModifier<TextInputAttribute>
     instance.placeholderFont({ size: this.sizeFp });
     instance.backgroundColor(this.bgColor);
     instance.maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME);
+    instance.keyboardAppearance(KeyboardAppearance.IMMERSIVE);
     if (this.mono) {
       instance.fontFamily(OrbitTokens.FAMILY_MONO);
     }
@@ -609,6 +610,7 @@ export class OrbitComposerAreaModifier implements AttributeModifier<TextAreaAttr
     instance.placeholderFont({ size: OrbitTokens.FONT_BODY });
     instance.backgroundColor(Color.Transparent);
     instance.maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY);
+    instance.keyboardAppearance(KeyboardAppearance.IMMERSIVE);
   }
 }
 
@@ -889,6 +891,7 @@ export class OrbitSearchIconModifier implements AttributeModifier<SearchAttribut
       style: CancelButtonStyle.INPUT,
       icon: this.cancelGlyph
     });
+    instance.keyboardAppearance(KeyboardAppearance.IMMERSIVE);
   }
 }
 

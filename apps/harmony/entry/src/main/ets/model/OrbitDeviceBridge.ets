@@ -636,6 +636,20 @@ export function openExternalWebUrl(
           action: 'ohos.want.action.viewData',
           uri: trimmed
         };
+    if (!isWeb) {
+      // HarmonyOS NEXT recommends `openLink(..., { appLinkingOnly: false })` for non-web schemes
+      // (`mailto:`, `tel:`, custom app links), falling back to `startAbility(want)` if unavailable.
+      const nonWebOpts: OpenLinkOptions = { appLinkingOnly: false };
+      uiAbilityCtx.openLink(trimmed, nonWebOpts).catch((_openLinkErr: Object): void => {
+        uiAbilityCtx.startAbility(want).catch((err: Object): void => {
+          orbitLogWarn('OrbitLink', 'Failed to open external URL', err);
+          if (onFailure !== undefined) {
+            onFailure();
+          }
+        });
+      });
+      return true;
+    }
     uiAbilityCtx.startAbility(want).catch((err: Object): void => {
       orbitLogWarn('OrbitLink', 'Failed to open external URL', err);
       if (onFailure !== undefined) {
@@ -849,8 +863,21 @@ export async function publishOrbitDeepLinkNotification(
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     };
     const agentObj = await wantAgent.getWantAgent(agentInfo);
+    const isUrgent = cleanEvent === 'permission_required' || cleanEvent === 'agent_error';
+    const slotType = isUrgent
+      ? notificationManager.SlotType.SOCIAL_COMMUNICATION
+      : notificationManager.SlotType.SERVICE_INFORMATION;
+    try {
+      await notificationManager.addSlot(slotType);
+    } catch (_slotErr) {
+      // Best-effort slot registration; publish still proceeds with requested slotType.
+    }
+    const cleanHostGroup = hostId.trim().length > 0 ? `orbit_host_${hostId.trim()}` : 'orbit_default';
     const req: notificationManager.NotificationRequest = {
       id: notificationId,
+      notificationSlotType: slotType,
+      groupName: cleanHostGroup,
+      tapDismissed: true,
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {

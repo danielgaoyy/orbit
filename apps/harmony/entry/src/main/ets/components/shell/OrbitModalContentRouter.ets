@@ -1,7 +1,9 @@
+import { UIUtils } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { orbitApplyWindowSystemBars } from '../../model/OrbitWindowTheme';
 import { OrbitModalRoute } from '../../model/stores/OrbitShellStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
@@ -46,10 +48,12 @@ struct OrbitImageViewerContent {
   @Local private offsetX: number = 0;
   @Local private offsetY: number = 0;
   @Local private dismissDragY: number = 0;
+  @Local private gallerySwipeX: number = 0;
   private pinchBaseScale: number = 1;
   private panBaseX: number = 0;
   private panBaseY: number = 0;
   private isDismissDragging: boolean = false;
+  private isGallerySwiping: boolean = false;
   private isMounted: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -156,12 +160,33 @@ struct OrbitImageViewerContent {
     return this.store.palette.isDark ? 'secondary' : 'onAccent';
   }
 
-  private resetZoom(): void {
-    this.zoomScale = 1;
-    this.offsetX = 0;
-    this.offsetY = 0;
-    this.dismissDragY = 0;
-    this.isDismissDragging = false;
+  private resetZoom(animated: boolean = false): void {
+    const applyReset = (): void => {
+      this.zoomScale = 1;
+      this.offsetX = 0;
+      this.offsetY = 0;
+      this.dismissDragY = 0;
+      this.gallerySwipeX = 0;
+      this.isDismissDragging = false;
+      this.isGallerySwiping = false;
+    };
+    if (animated && !this.store.shellStore.reducedMotion) {
+      this.getUIContext().animateTo(OrbitTheme.MOTION_SPRING_STANDARD, (): void => {
+        UIUtils.applySync(applyReset);
+      });
+      return;
+    }
+    applyReset();
+  }
+
+  private animateSpringTransform(applyFn: () => void): void {
+    if (this.store.shellStore.reducedMotion) {
+      applyFn();
+      return;
+    }
+    this.getUIContext().animateTo(OrbitTheme.MOTION_SPRING_STANDARD, (): void => {
+      UIUtils.applySync(applyFn);
+    });
   }
 
   private backdropDismissOpacity(): number {
@@ -182,23 +207,27 @@ struct OrbitImageViewerContent {
               .layoutWeight(1)
               .accessibilityText(this.currentLabel)
               .scale({ x: this.zoomScale, y: this.zoomScale })
-              .translate({ x: this.offsetX, y: this.offsetY + this.dismissDragY })
+              .translate({ x: this.offsetX + this.gallerySwipeX, y: this.offsetY + this.dismissDragY })
               .onClick((): void => {})
               .gesture(
                 GestureGroup(
                   GestureMode.Parallel,
                   TapGesture({ count: 2 }).onAction((): void => {
                     if (this.zoomScale > 1.05) {
-                      this.resetZoom();
+                      this.resetZoom(true);
                     } else {
-                      this.zoomScale = 2.2;
+                      this.animateSpringTransform((): void => {
+                        this.zoomScale = 2.2;
+                      });
                     }
                   }),
                   PinchGesture({ fingers: 2 })
                     .onActionStart((): void => {
                       this.pinchBaseScale = this.zoomScale;
                       this.dismissDragY = 0;
+                      this.gallerySwipeX = 0;
                       this.isDismissDragging = false;
+                      this.isGallerySwiping = false;
                     })
                     .onActionUpdate((event: GestureEvent): void => {
                       const nextScale = this.clampZoom(this.pinchBaseScale * event.scale);
@@ -210,7 +239,7 @@ struct OrbitImageViewerContent {
                     })
                     .onActionEnd((): void => {
                       if (this.zoomScale <= 1.05) {
-                        this.resetZoom();
+                        this.resetZoom(true);
                       }
                     }),
                   PanGesture({ fingers: 1, distance: 4 })
@@ -218,18 +247,28 @@ struct OrbitImageViewerContent {
                       this.panBaseX = this.offsetX;
                       this.panBaseY = this.offsetY;
                       this.isDismissDragging = false;
+                      this.isGallerySwiping = false;
                     })
                     .onActionUpdate((event: GestureEvent): void => {
                       if (this.zoomScale <= 1.05) {
-                        if (
-                          !this.isDismissDragging &&
-                          event.offsetY > 6 &&
-                          Math.abs(event.offsetY) >= Math.abs(event.offsetX)
-                        ) {
-                          this.isDismissDragging = true;
+                        if (!this.isDismissDragging && !this.isGallerySwiping) {
+                          if (
+                            event.offsetY > 6 &&
+                            Math.abs(event.offsetY) >= Math.abs(event.offsetX)
+                          ) {
+                            this.isDismissDragging = true;
+                          } else if (
+                            this.galleryUris.length > 1 &&
+                            Math.abs(event.offsetX) > 10 &&
+                            Math.abs(event.offsetX) > Math.abs(event.offsetY) * 1.25
+                          ) {
+                            this.isGallerySwiping = true;
+                          }
                         }
                         if (this.isDismissDragging) {
                           this.dismissDragY = Math.max(0, event.offsetY);
+                        } else if (this.isGallerySwiping) {
+                          this.gallerySwipeX = Math.max(-180, Math.min(180, event.offsetX));
                         }
                         return;
                       }
@@ -244,21 +283,46 @@ struct OrbitImageViewerContent {
                         Math.max(480, this.store.windowHeightVp)
                       );
                     })
-                    .onActionEnd((): void => {
+                    .onActionEnd((event: GestureEvent): void => {
                       if (this.isDismissDragging) {
-                        const shouldDismiss = this.dismissDragY >= 96;
+                        const shouldDismiss = this.dismissDragY >= 96 || event.velocityY > 650;
                         this.isDismissDragging = false;
                         if (shouldDismiss) {
                           this.dismissDragY = 0;
                           this.onClose();
                         } else {
-                          this.dismissDragY = 0;
+                          this.animateSpringTransform((): void => {
+                            this.dismissDragY = 0;
+                          });
+                        }
+                        return;
+                      }
+                      if (this.isGallerySwiping) {
+                        const dx = this.gallerySwipeX;
+                        const vx = event.velocityX;
+                        this.isGallerySwiping = false;
+                        if (dx <= -64 || vx < -480) {
+                          this.gallerySwipeX = 0;
+                          this.stepGallery(1);
+                          this.store.triggerHapticPreset('selection');
+                        } else if (dx >= 64 || vx > 480) {
+                          this.gallerySwipeX = 0;
+                          this.stepGallery(-1);
+                          this.store.triggerHapticPreset('selection');
+                        } else {
+                          this.animateSpringTransform((): void => {
+                            this.gallerySwipeX = 0;
+                          });
                         }
                       }
                     })
                     .onActionCancel((): void => {
                       this.isDismissDragging = false;
-                      this.dismissDragY = 0;
+                      this.isGallerySwiping = false;
+                      this.animateSpringTransform((): void => {
+                        this.dismissDragY = 0;
+                        this.gallerySwipeX = 0;
+                      });
                     })
                 )
               )

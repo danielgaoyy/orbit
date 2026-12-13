@@ -69,8 +69,37 @@ function safeDecodeUriComponent(raw: string): string {
   }
 }
 
+function isHttpsAppLinkingOpenRoute(lowerClean: string): boolean {
+  if (!lowerClean.startsWith('https://')) {
+    return false;
+  }
+  const rest = lowerClean.substring('https://'.length);
+  if (rest.length === 0 || rest.indexOf('\\') >= 0) {
+    return false;
+  }
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx <= 0) {
+    return false;
+  }
+  const authority = rest.substring(0, slashIdx);
+  if (authority.length === 0 || authority.indexOf('@') >= 0 || authority.indexOf('?') >= 0) {
+    return false;
+  }
+  const pathAndQuery = rest.substring(slashIdx);
+  const qIdx = pathAndQuery.indexOf('?');
+  const path = qIdx >= 0 ? pathAndQuery.substring(0, qIdx) : pathAndQuery;
+  return (
+    path === '/open' ||
+    path === '/open/' ||
+    path === '/orbit/open' ||
+    path === '/orbit/open/'
+  );
+}
+
 /**
- * Parses `orbit://open?host=<enc>&agent=<enc>` (and optional `event_kind`, `request_id`, `seq`).
+ * Parses `orbit://open?host=<enc>&agent=<enc>` and HarmonyOS HTTPS App Linking URLs
+ * (`https://<host>/open?host=<enc>&agent=<enc>` or `https://<host>/orbit/open?...`)
+ * with optional `event_kind`, `request_id`, and `seq`.
  * Returns `null` for non-open URIs or URIs missing a non-empty `host`.
  */
 export function parseOrbitOpenDeepLink(
@@ -83,13 +112,20 @@ export function parseOrbitOpenDeepLink(
   if (trimmed.length === 0) {
     return null;
   }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return null;
+    }
+  }
   const hashIdx = trimmed.indexOf('#');
   const clean = hashIdx >= 0 ? trimmed.substring(0, hashIdx).trim() : trimmed;
   const lower = clean.toLowerCase();
   const isOpenRoute =
     lower === 'orbit://open' ||
     lower.startsWith('orbit://open?') ||
-    lower.startsWith('orbit://open/');
+    lower.startsWith('orbit://open/') ||
+    isHttpsAppLinkingOpenRoute(lower);
   if (!isOpenRoute) {
     return null;
   }

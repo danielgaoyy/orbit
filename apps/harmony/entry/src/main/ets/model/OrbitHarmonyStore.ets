@@ -3451,6 +3451,14 @@ export class OrbitHarmonyStore {
     this.sidePanelStore.setCompactViewport(this.shellStore.breakpoint === 'sm');
   }
 
+  public updateFoldCreaseHeight(heightVp: number): void {
+    this.shellStore.updateFoldCreaseHeight(heightVp);
+  }
+
+  public updateWindowStatus(slug: string): void {
+    this.shellStore.updateWindowStatus(slug);
+  }
+
   public updateTitleButtonAvoidWidth(rightAvoidVp: number, decorHidden: boolean): void {
     this.shellStore.updateTitleButtonAvoidWidth(rightAvoidVp, decorHidden);
   }
@@ -4497,6 +4505,26 @@ export class OrbitHarmonyStore {
     if (this.shellStore.breakpoint === 'sm' && this.shellStore.sidebarOpen) {
       this.shellStore.sidebarOpen = false;
       return true;
+    }
+    // Pop focused subagent session back to its parent session on Main Stage (matches `<` header button).
+    if (
+      !this.isNewSessionDraft &&
+      !this.showPersonalAgentSetup &&
+      this.currentAgent !== null &&
+      this.currentAgent.parent_agent_id !== null &&
+      this.currentAgent.parent_agent_id.trim().length > 0
+    ) {
+      const parentAgent = this.currentAgent.parent_agent_id.trim();
+      const rawParentHost =
+        this.currentAgent.parent_host_id !== undefined && this.currentAgent.parent_host_id !== null
+          ? this.currentAgent.parent_host_id.trim()
+          : '';
+      const parentHost = rawParentHost.length > 0 ? rawParentHost : this.selectedHostId.trim();
+      if (parentHost.length > 0 && parentAgent.length > 0) {
+        this.openSessionFromDeepLink(parentHost, parentAgent, '');
+        this.triggerHapticPreset('selection');
+        return true;
+      }
     }
     return false;
   }

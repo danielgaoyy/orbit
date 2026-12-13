@@ -557,6 +557,11 @@ export interface ArchivedSessionEntryDto {
   readonly agent: AgentCardDto;
 }
 
+export interface ArchivedSessionDeleteTarget {
+  readonly hostId: string;
+  readonly agentId: string;
+}
+
 export type OrbitGitDiffModeState = 'idle' | 'loading' | 'confirmed' | 'unverified';
 
 const ORBIT_MAX_GIT_DIFF_TRACKERS: number = 16;
@@ -11343,32 +11348,90 @@ export class OrbitHarmonyStore {
     return result;
   }
 
-  public unarchiveSession(agentId: string, hostIdOverride?: string): void {
+  public async refreshAllHostsForArchivedAsync(): Promise<void> {
+    if (this.bridge === null) {
+      return;
+    }
+    const hostIds: string[] = [];
+    for (let i = 0; i < this.hosts.length; i += 1) {
+      const id = this.hosts[i].host_id.trim();
+      if (id.length > 0 && hostIds.indexOf(id) < 0) {
+        hostIds.push(id);
+      }
+    }
+    if (hostIds.length === 0 && this.selectedHostId.trim().length > 0) {
+      hostIds.push(this.selectedHostId.trim());
+    }
+    if (hostIds.length === 0) {
+      return;
+    }
+    const jobs: Promise<HostDetailDto | null>[] = [];
+    for (let i = 0; i < hostIds.length; i += 1) {
+      jobs.push(this.fleetStore.reloadHostAsync(hostIds[i]));
+    }
+    await Promise.all(jobs);
+    this.syncLiveClockState();
+  }
+
+  public unarchiveSession(
+    agentId: string,
+    hostIdOverride?: string,
+    silentToast: boolean = false
+  ): boolean {
     const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
       ? hostIdOverride.trim()
       : this.selectedHostId;
     if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
-      return;
+      return false;
     }
     try {
       this.bridge.unarchiveAgent(targetHost, agentId);
       this.clearArchivedSubagentLocalMark(targetHost, agentId);
       this.reloadHost(targetHost);
       this.refreshSidebarAsync();
-      this.showToast('Session restored', false);
+      if (!silentToast) {
+        this.showToastResource($r('app.string.archived_toast_restored'), false);
+      }
       this.triggerHapticPreset('success');
+      return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'unarchiveSession failed', err as Object);
-      this.showToast('Failed to restore session', true);
+      this.showToastResource($r('app.string.archived_toast_restore_failed'), true);
+      return false;
     }
   }
 
-  public deleteSessionPermanently(agentId: string, hostIdOverride?: string): void {
+  public restoreAndOpenArchivedSession(agentId: string, hostIdOverride?: string): boolean {
+    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
+      ? hostIdOverride.trim()
+      : this.selectedHostId;
+    const ok = this.unarchiveSession(agentId, targetHost, false);
+    if (!ok) {
+      return false;
+    }
+    if (
+      this.shellStore.isModalKindOpen('archived') ||
+      this.shellStore.isModalKindOpen('host_settings')
+    ) {
+      this.shellStore.closeModal();
+    }
+    if (this.shellStore.breakpoint === 'sm') {
+      this.sidebarOpen = false;
+    }
+    this.selectAgentOnHost(targetHost, agentId, true);
+    return true;
+  }
+
+  public deleteSessionPermanently(
+    agentId: string,
+    hostIdOverride?: string,
+    silentToast: boolean = false
+  ): boolean {
     const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
       ? hostIdOverride.trim()
       : this.selectedHostId;
     if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
-      return;
+      return false;
     }
     try {
       this.bridge.deleteAgent(targetHost, agentId);
@@ -11381,12 +11444,65 @@ export class OrbitHarmonyStore {
       }
       this.reloadHost(targetHost);
       this.refreshSidebarAsync();
-      this.showToast('Session deleted', false);
+      if (!silentToast) {
+        this.showToastResource($r('app.string.archived_toast_deleted'), false);
+      }
       this.triggerHapticPreset('warning');
+      return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'deleteSessionPermanently failed', err as Object);
-      this.showToast('Failed to delete session', true);
+      this.showToastResource($r('app.string.archived_toast_delete_failed'), true);
+      return false;
     }
+  }
+
+  public deleteArchivedSessionsBatch(targets: ArchivedSessionDeleteTarget[]): number {
+    if (this.bridge === null || targets.length === 0) {
+      return 0;
+    }
+    let deletedCount = 0;
+    const touchedHosts: Set<string> = new Set<string>();
+    let resetActiveSession = false;
+    for (let i = 0; i < targets.length; i += 1) {
+      const targetHost = targets[i].hostId.trim();
+      const agentId = targets[i].agentId.trim();
+      if (targetHost.length === 0 || agentId.length === 0) {
+        continue;
+      }
+      try {
+        this.bridge.deleteAgent(targetHost, agentId);
+        this.disposeDraftExtrasForScope(targetHost, agentId);
+        const scopeKey = this.sidePanelStore.scopeKeyFor(targetHost, agentId);
+        this.dropScopeAndRevokeSideQuestion(scopeKey);
+        this.sidePanelStore.removeSubagentTabs(targetHost, agentId);
+        if (this.selectedHostId === targetHost && this.selectedAgentId === agentId) {
+          resetActiveSession = true;
+        }
+        touchedHosts.add(targetHost);
+        deletedCount += 1;
+      } catch (err) {
+        orbitLogWarn('OrbitStore', `deleteArchivedSessionsBatch failed for ${agentId}`, err as Object);
+      }
+    }
+    if (resetActiveSession) {
+      this.startNewSessionDraft();
+    }
+    touchedHosts.forEach((hId: string): void => {
+      this.reloadHost(hId);
+    });
+    if (deletedCount > 0) {
+      this.refreshSidebarAsync();
+      this.showToastResource(
+        deletedCount === 1
+          ? $r('app.string.archived_toast_deleted')
+          : $r('app.string.archived_toast_deleted_batch', deletedCount),
+        false
+      );
+      this.triggerHapticPreset('warning');
+    } else {
+      this.showToastResource($r('app.string.archived_toast_delete_failed'), true);
+    }
+    return deletedCount;
   }
 
   // 4. Mission Workspace Shared Board (`BOARD.md`) & Peers

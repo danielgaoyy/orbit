@@ -57,7 +57,14 @@ import {
   isScopeKeyForHost,
   trimMapRetainingKey
 } from '../../../main/ets/model/stores/OrbitStoreCacheEviction';
-import { OrbitScopedAutomationsData } from '../../../main/ets/model/OrbitHarmonyStore';
+import {
+  classifyArchivedTimeBucket,
+  projectArchivedSessions
+} from '../../../main/ets/components/archived/OrbitArchivedSessionsModel';
+import {
+  ArchivedSessionEntryDto,
+  OrbitScopedAutomationsData
+} from '../../../main/ets/model/OrbitHarmonyStore';
 import {
   parseOrbitOpenDeepLink,
   resolveDeepLinkPostNavigationAction,
@@ -3318,6 +3325,7 @@ export default function orbitPr2Test(): void {
     it('presents Automations as a standalone full-screen page like Settings and strips legacy Side Panel automations tabs', 0, () => {
       expect(isFullScreenPageModalKind('automations')).assertTrue();
       expect(isFullScreenPageModalKind('host_settings')).assertTrue();
+      expect(isFullScreenPageModalKind('archived')).assertTrue();
       expect(isFullScreenPageModalKind('global_search')).assertFalse();
 
       const shell = new OrbitShellStore();
@@ -4116,6 +4124,60 @@ export default function orbitPr2Test(): void {
       expect(panelStore.getSnapshotForScope('host-1::ag-1') === null).assertTrue();
       expect(panelStore.activeScopeKey).assertEqual('host-2::ag-2');
       panelStore.dispose();
+    });
+
+    it('archivedSessionsFullScreen_presentsAsFullScreenCoverAndBucketsByTimeHostAndProject', 0, (): void => {
+      // 1. Standalone archived modal opens as full-screen cover (never half-sheet).
+      const shell = new OrbitShellStore();
+      const presId = shell.openModal({ kind: 'archived', hostId: 'h1' });
+      expect(presId > 0).assertTrue();
+      expect(shell.isFullScreenPagePresented).assertTrue();
+      expect(shell.isStandardSheetPresented).assertFalse();
+      shell.closeModalByPresentationId(presId);
+      shell.onModalSheetDisappear(presId);
+
+      // 2. Time bucketing matches Today / This Week / Earlier boundaries.
+      const nowMs = Date.parse('2026-12-13T15:00:00Z');
+      expect(classifyArchivedTimeBucket(Date.parse('2026-12-13T10:00:00Z'), nowMs)).assertEqual('today');
+      expect(classifyArchivedTimeBucket(Date.parse('2026-12-10T10:00:00Z'), nowMs)).assertEqual('this_week');
+      expect(classifyArchivedTimeBucket(Date.parse('2026-11-20T10:00:00Z'), nowMs)).assertEqual('earlier');
+
+      // 3. Projection filters by host, project, and query while assigning grouped card bounds.
+      const agToday = makeAgent('ag-1', 'Fix login flow', '/repo/orbit');
+      agToday.archived_at_rfc3339 = '2026-12-13T12:00:00Z';
+      const agWeek = makeAgent('ag-2', 'Refactor sidebar', '/repo/orbit');
+      agWeek.archived_at_rfc3339 = '2026-12-10T09:00:00Z';
+      const agOld = makeAgent('ag-3', 'Deploy relay', '/repo/infra');
+      agOld.archived_at_rfc3339 = '2026-11-15T08:00:00Z';
+
+      const entries: ArchivedSessionEntryDto[] = [
+        { hostId: 'h1', hostName: 'Mac Studio', agent: agToday },
+        { hostId: 'h1', hostName: 'Mac Studio', agent: agWeek },
+        { hostId: 'h2', hostName: 'Linux Box', agent: agOld }
+      ];
+      const hostLabels = new Map<string, string>();
+      hostLabels.set('h1', 'Mac');
+      hostLabels.set('h2', 'Linux');
+      const catalogs = new Map<string, ProviderModelCatalogDto[]>();
+
+      const allProj = projectArchivedSessions(entries, '', '', '', true, hostLabels, catalogs, nowMs);
+      expect(allProj.totalCount).assertEqual(3);
+      expect(allProj.filteredCount).assertEqual(3);
+      expect(allProj.projectOptions.length).assertEqual(2);
+      // 3 bucket headers + 3 items = 6 flat rows
+      expect(allProj.flatRows.length).assertEqual(6);
+      expect(allProj.flatRows[0].kind).assertEqual('header');
+      expect(allProj.flatRows[0].bucket).assertEqual('today');
+      expect(allProj.flatRows[1].isFirstInGroup).assertTrue();
+      expect(allProj.flatRows[1].isLastInGroup).assertTrue();
+
+      const h1Only = projectArchivedSessions(entries, '', 'h1', '', true, hostLabels, catalogs, nowMs);
+      expect(h1Only.filteredCount).assertEqual(2);
+      expect(h1Only.projectOptions.length).assertEqual(1);
+
+      const queryHit = projectArchivedSessions(entries, 'relay', '', '', true, hostLabels, catalogs, nowMs);
+      expect(queryHit.filteredCount).assertEqual(1);
+      expect(queryHit.filteredItems[0].agentId).assertEqual('ag-3');
     });
   });
 }

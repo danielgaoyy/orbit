@@ -321,6 +321,22 @@
       "value": "会話をアーカイブしました"
     },
     {
+      "name": "archived_bucket_earlier",
+      "value": "以前"
+    },
+    {
+      "name": "archived_bucket_this_week",
+      "value": "今週"
+    },
+    {
+      "name": "archived_bucket_today",
+      "value": "今日"
+    },
+    {
+      "name": "archived_clear_filters",
+      "value": "フィルターをクリア"
+    },
+    {
       "name": "archived_delete_a11y",
       "value": "セッションを完全に削除"
     },
@@ -333,12 +349,44 @@
       "value": "「%s」を削除しますか？"
     },
     {
+      "name": "archived_empty_archive_action",
+      "value": "アーカイブを空にする"
+    },
+    {
+      "name": "archived_empty_confirm_message",
+      "value": "%d 件のアーカイブ済みセッションと履歴がホストから完全に削除され、元に戻せません。"
+    },
+    {
+      "name": "archived_empty_confirm_title",
+      "value": "アーカイブを空にしますか？"
+    },
+    {
+      "name": "archived_empty_filtered_action",
+      "value": "%d 件を削除"
+    },
+    {
+      "name": "archived_empty_filtered_confirm_title",
+      "value": "絞り込んだ %d 件を削除しますか？"
+    },
+    {
       "name": "archived_empty_hint",
       "value": "アーカイブされた会話がここに表示され、いつでも復元または削除できます。"
     },
     {
       "name": "archived_empty_title",
       "value": "アーカイブ済みセッションはありません"
+    },
+    {
+      "name": "archived_filter_all_hosts",
+      "value": "すべてのホスト"
+    },
+    {
+      "name": "archived_filter_all_projects",
+      "value": "すべてのプロジェクト"
+    },
+    {
+      "name": "archived_open_hint_a11y",
+      "value": "タップして復元して開く"
     },
     {
       "name": "archived_restore_action",
@@ -359,6 +407,26 @@
     {
       "name": "archived_title",
       "value": "アーカイブ済みセッション"
+    },
+    {
+      "name": "archived_toast_delete_failed",
+      "value": "セッションの削除に失敗しました"
+    },
+    {
+      "name": "archived_toast_deleted",
+      "value": "セッションを削除しました"
+    },
+    {
+      "name": "archived_toast_deleted_batch",
+      "value": "%d 件のアーカイブ済みセッションを削除しました"
+    },
+    {
+      "name": "archived_toast_restore_failed",
+      "value": "セッションの復元に失敗しました"
+    },
+    {
+      "name": "archived_toast_restored",
+      "value": "セッションを復元しました"
     },
     {
       "name": "automations_action_cancel_run",
@@ -3865,6 +3933,14 @@
       "value": "%d 台のホストのリレー設定を更新しました。"
     },
     {
+      "name": "settings_archived_count_summary",
+      "value": "%d 件アーカイブ済み"
+    },
+    {
+      "name": "settings_archived_empty_summary",
+      "value": "なし"
+    },
+    {
       "name": "settings_copy_pairing_uri",
       "value": "ペアリング URI をコピー"
     },
@@ -4035,6 +4111,10 @@
     {
       "name": "settings_item_appearance",
       "value": "外観"
+    },
+    {
+      "name": "settings_item_archived",
+      "value": "アーカイブ済みセッション"
     },
     {
       "name": "settings_item_cloud_sync",

@@ -481,8 +481,16 @@ export default function orbitPr6Test(): void {
       expect(resolveOrbitSettingsInitialDestination('router_mesh')).assertEqual('agents_models');
       expect(resolveOrbitSettingsInitialDestination('push_settings')).assertEqual('notifications');
       expect(resolveOrbitSettingsInitialDestination('add_host')).assertEqual('pair_host');
+      expect(resolveOrbitSettingsInitialDestination('archived')).assertEqual('archived_sessions');
       expect(resolveOrbitSettingsInitialDestination('sandbox')).assertEqual('sandbox');
       expect(resolveOrbitSettingsInitialDestination('unknown_route')).assertEqual('');
+      expect(ORBIT_SETTINGS_GROUPS[1].destinations.indexOf('archived_sessions') >= 0).assertTrue();
+      const zhArchivedHits = searchOrbitSettings('归档', true, true);
+      expect(zhArchivedHits.some((h) => h.entry.destination === 'archived_sessions')).assertTrue();
+      const enArchivedHits = searchOrbitSettings('archived', true, true);
+      expect(enArchivedHits.some((h) => h.entry.destination === 'archived_sessions')).assertTrue();
+      const jaArchivedHits = searchOrbitSettings('アーカイブ', true, true);
+      expect(jaArchivedHits.some((h) => h.entry.destination === 'archived_sessions')).assertTrue();
 
       const bridge = new FakePr6CoreBridge();
       const store = createPr6TestStore(bridge);

@@ -13,7 +13,7 @@ import {
 import { OrbitHeaderIconButton, OrbitSpinner, OrbitSpinnerTone } from '../common/OrbitCommonControls';
 import { ContextOccupancyDetailSheet } from '../composer/ContextOccupancyPill';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
-import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
+import { OrbitArchivedSessionsPage } from '../archived/OrbitArchivedSessionsPage';
 import { DirectoryBrowserSheet } from '../sheets/DirectoryBrowserSheet';
 import { ExportTranscriptSheet } from '../sheets/ExportTranscriptSheet';
 import { GlobalSearchSheet } from '../sheets/GlobalSearchSheet';
@@ -734,7 +734,7 @@ export struct OrbitModalContentRouter {
           }
         })
       } else if (this.activeRoute()!.kind === 'archived') {
-        ArchivedSessionsSheet({
+        OrbitArchivedSessionsPage({
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);

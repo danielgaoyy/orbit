@@ -52,6 +52,7 @@ import {
   OrbitSettingsSandboxPage,
   OrbitSettingsSkillsPage
 } from './OrbitSettingsExtensionsPages';
+import { OrbitSettingsArchivedSessionsPage } from '../archived/OrbitArchivedSessionsPage';
 
 const NAV_ICON_SLOT_VP: number = 24;
 const NAV_ROW_DIVIDER_START_VP: number =
@@ -345,6 +346,12 @@ export struct OrbitSettingsRoot {
     }
     if (dest === 'cloud_sync') {
       return this.cloudSyncSummaryResource();
+    }
+    if (dest === 'archived_sessions') {
+      const count = this.store.totalArchivedSessionsCount();
+      return count > 0
+        ? $r('app.string.settings_archived_count_summary', count)
+        : $r('app.string.settings_archived_empty_summary');
     }
     return fallback;
   }
@@ -743,6 +750,12 @@ export struct OrbitSettingsRoot {
             '',
             'cloud_sync'
           )
+          this.renderNavRow(
+            $r('sys.symbol.archivebox'),
+            $r('app.string.settings_item_archived'),
+            '',
+            'archived_sessions'
+          )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_XL)
@@ -908,6 +921,8 @@ export struct OrbitSettingsRoot {
       })
     } else if (name === 'cloud_sync') {
       OrbitSettingsCloudSyncPage()
+    } else if (name === 'archived_sessions') {
+      OrbitSettingsArchivedSessionsPage()
     } else if (name === 'agents_models') {
       OrbitSettingsAgentsModelsPage({
         hostId: this.resolvedHostId,

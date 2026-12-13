@@ -17,7 +17,7 @@ ENFORCED_ETS_PATHS=(
   "apps/harmony/entry/src/main/ets/components/composer/ContextPickerSheet.ets"
   "apps/harmony/entry/src/main/ets/components/composer/ModelPickerSheet.ets"
   "apps/harmony/entry/src/main/ets/components/composer/OmniComposer.ets"
-  "apps/harmony/entry/src/main/ets/components/sheets/ArchivedSessionsSheet.ets"
+  "apps/harmony/entry/src/main/ets/components/archived"
   "apps/harmony/entry/src/main/ets/components/sheets/CreateWorkspaceV2Sheet.ets"
   "apps/harmony/entry/src/main/ets/components/sheets/DirectoryBrowserSheet.ets"
   "apps/harmony/entry/src/main/ets/components/sheets/ExportTranscriptSheet.ets"

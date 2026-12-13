@@ -87,7 +87,7 @@ export function isLightboxModalKind(kind: OrbitModalRouteKind | undefined): bool
 }
 
 export function isFullScreenPageModalKind(kind: OrbitModalRouteKind | undefined): boolean {
-  return kind === 'host_settings' || kind === 'automations';
+  return kind === 'host_settings' || kind === 'automations' || kind === 'archived';
 }
 
 export function syncCompactSidePanelSheetHost(

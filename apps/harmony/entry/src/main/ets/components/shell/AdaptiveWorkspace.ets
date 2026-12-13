@@ -1175,7 +1175,6 @@ export struct AdaptiveWorkspace {
     }
     if (
       kind === 'work_picker' ||
-      kind === 'archived' ||
       kind === 'create_workspace_v2' ||
       kind === 'workspace_scripts' ||
       kind === 'worktree_handoff' ||

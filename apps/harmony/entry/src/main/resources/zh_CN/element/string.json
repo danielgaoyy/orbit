@@ -321,6 +321,22 @@
       "value": "已归档对话"
     },
     {
+      "name": "archived_bucket_earlier",
+      "value": "更早"
+    },
+    {
+      "name": "archived_bucket_this_week",
+      "value": "本周"
+    },
+    {
+      "name": "archived_bucket_today",
+      "value": "今天"
+    },
+    {
+      "name": "archived_clear_filters",
+      "value": "清除筛选"
+    },
+    {
       "name": "archived_delete_a11y",
       "value": "永久删除此会话"
     },
@@ -333,12 +349,44 @@
       "value": "删除「%s」？"
     },
     {
+      "name": "archived_empty_archive_action",
+      "value": "清空归档"
+    },
+    {
+      "name": "archived_empty_confirm_message",
+      "value": "此操作将永久删除 %d 条已归档会话及全部对话记录，无法恢复。"
+    },
+    {
+      "name": "archived_empty_confirm_title",
+      "value": "清空全部归档？"
+    },
+    {
+      "name": "archived_empty_filtered_action",
+      "value": "删除 %d 条"
+    },
+    {
+      "name": "archived_empty_filtered_confirm_title",
+      "value": "删除当前筛选的 %d 条归档？"
+    },
+    {
       "name": "archived_empty_hint",
       "value": "已归档的对话会显示在这里，你可以随时恢复或彻底删除。"
     },
     {
       "name": "archived_empty_title",
       "value": "暂无已归档会话"
+    },
+    {
+      "name": "archived_filter_all_hosts",
+      "value": "全部主机"
+    },
+    {
+      "name": "archived_filter_all_projects",
+      "value": "全部项目"
+    },
+    {
+      "name": "archived_open_hint_a11y",
+      "value": "轻点恢复并打开"
     },
     {
       "name": "archived_restore_action",
@@ -359,6 +407,26 @@
     {
       "name": "archived_title",
       "value": "已归档会话"
+    },
+    {
+      "name": "archived_toast_delete_failed",
+      "value": "删除会话失败"
+    },
+    {
+      "name": "archived_toast_deleted",
+      "value": "已永久删除会话"
+    },
+    {
+      "name": "archived_toast_deleted_batch",
+      "value": "已永久删除 %d 条归档会话"
+    },
+    {
+      "name": "archived_toast_restore_failed",
+      "value": "恢复会话失败"
+    },
+    {
+      "name": "archived_toast_restored",
+      "value": "已恢复会话"
     },
     {
       "name": "automations_action_cancel_run",
@@ -3865,6 +3933,14 @@
       "value": "已同步更新 %d 台主机的中继配置。"
     },
     {
+      "name": "settings_archived_count_summary",
+      "value": "%d 条已归档"
+    },
+    {
+      "name": "settings_archived_empty_summary",
+      "value": "暂无"
+    },
+    {
       "name": "settings_copy_pairing_uri",
       "value": "复制配对 URI"
     },
@@ -4035,6 +4111,10 @@
     {
       "name": "settings_item_appearance",
       "value": "外观"
+    },
+    {
+      "name": "settings_item_archived",
+      "value": "已归档会话"
     },
     {
       "name": "settings_item_cloud_sync",

@@ -1152,30 +1152,8 @@ export struct FleetSidebar {
   }
 
   @Computed
-  get hasArchivedSessions(): boolean {
-    const rev = this.fleetStore.hostDetailRevision;
-    const hosts = this.fleetStore.hosts;
-    if (rev < 0) {
-      return false;
-    }
-    for (let h = 0; h < hosts.length; h += 1) {
-      const detail = this.fleetStore.getCachedHostDetail(hosts[h].host_id);
-      if (detail === null) {
-        continue;
-      }
-      const agents = detail.agents;
-      for (let i = 0; i < agents.length; i += 1) {
-        const ag = agents[i];
-        const archivedTs = ag.archived_at_rfc3339;
-        if (
-          (archivedTs !== undefined && archivedTs !== null && archivedTs.length > 0) ||
-          ag.status.state === 'closed'
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
+  get archivedSessionCount(): number {
+    return this.store.totalArchivedSessionsCount();
   }
 
   @Computed
@@ -1374,6 +1352,24 @@ export struct FleetSidebar {
           .onClick((): void => {
             this.store.setSidebarThreadFilter('active_unread');
           })
+      }
+
+      if (this.store.hosts.length > 0) {
+        MenuItemGroup() {
+          MenuItem(() => {
+            this.renderMenuAction({
+              symbol: $r('sys.symbol.archivebox'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: $r('app.string.sidebar_archived'),
+              labelInfo: this.archivedSessionCount > 0 ? `${this.archivedSessionCount}` : undefined
+            });
+          })
+            .attributeModifier(orbitNativeHeaderMenuItem(false))
+            .onClick((): void => {
+              dismissHarmonyKeyboard(this.getUIContext());
+              this.store.openArchivedSessions();
+            })
+        }
       }
     }
     .attributeModifier(orbitNativeHeaderMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_SIDEBAR))
@@ -2100,8 +2096,7 @@ export struct FleetSidebar {
         })
       }
 
-      // 3. Thumb-Zone Bottom Bar (Desktop Parity + Retained Archived Button):
-      //    [ Settings ] [ Conditional Fleet Health Pill ] [ Archived ]
+      // 3. Thumb-Zone Bottom Bar (Desktop Parity: [ Settings ] [ Conditional Fleet Health Pill ]):
       Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
         Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: OrbitTokens.SPACE_SM }) {
@@ -2228,29 +2223,6 @@ export struct FleetSidebar {
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.openHostSettings('pair_host');
           }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-        }
-
-        if (this.store.hosts.length > 0) {
-          OrbitHeaderIconButton({
-            symbol: $r('sys.symbol.archivebox'),
-            iconSize: 19,
-            iconWeight: FontWeight.Normal,
-            iconColor: ORBIT_COLOR.iconPrimary,
-            triggerHaptic: false,
-            accessibilityLabel: $r('app.string.sidebar_archived'),
-            badgeColor: this.hasArchivedSessions
-              ? ORBIT_COLOR.accentPrimary
-              : null,
-            useImmersiveMaterial: false,
-            showFallbackBorder: false,
-            onAction: (): void => {
-              if (this.store.shellStore.shouldSuppressSidebarTap()) {
-                return;
-              }
-              dismissHarmonyKeyboard(this.getUIContext());
-              this.store.openArchivedSessions();
-            }
-          })
         }
       }
       .width('100%')

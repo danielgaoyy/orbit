@@ -21,6 +21,7 @@ export type OrbitSettingsDestinationId =
   | 'host_detail'
   | 'pair_host'
   | 'cloud_sync'
+  | 'archived_sessions'
   | 'agents_models'
   | 'permissions_guardian'
   | 'usage_quotas'
@@ -73,7 +74,7 @@ export const ORBIT_SETTINGS_GROUPS: OrbitSettingsGroupSpec[] = [
   },
   {
     id: 'fleet_sync',
-    destinations: ['hosts', 'cloud_sync']
+    destinations: ['hosts', 'cloud_sync', 'archived_sessions']
   },
   {
     id: 'agents_safety',
@@ -130,6 +131,9 @@ export function resolveOrbitSettingsInitialDestination(
   }
   if (key === 'cloud_sync' || key === 'sync') {
     return 'cloud_sync';
+  }
+  if (key === 'archived' || key === 'archived_sessions' || key === 'archived_threads') {
+    return 'archived_sessions';
   }
   if (
     key === 'personal_agent' ||
@@ -349,6 +353,20 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     groupZh: '主机与同步',
     groupJa: 'フリートと同期',
     keywords: 'cloud sync github gist e2ee vault device link qr passphrase auto sync token 云同步（端到端加密库） 密钥 口令 设备关联 クラウド同期（E2EEボールト） パスフレーズ'
+  },
+  {
+    id: 'fleet_archived_sessions',
+    group: 'fleet_sync',
+    destination: 'archived_sessions',
+    focusKey: 'archived_sessions',
+    requiresHost: false,
+    titleEn: 'Archived Sessions',
+    titleZh: '已归档会话',
+    titleJa: 'アーカイブ済みセッション',
+    groupEn: 'Fleet & Sync',
+    groupZh: '主机与同步',
+    groupJa: 'フリートと同期',
+    keywords: 'archived sessions threads conversations restore unarchive delete empty archive history 已归档 归档 会话 对话 恢复 清空 永久删除 アーカイブ 復元 削除 履歴'
   },
 
   // Group 3: Agents & Safety

@@ -6608,5 +6608,105 @@
     "en": "Completed subagents will be hidden from this crew drawer. Running subagents stay active.",
     "zh-CN": "已完成的子会话将从此列表隐藏，仍在运行的子会话不受影响。",
     "ja": "完了したサブエージェントはこの一覧から非表示になりますが、実行中のものはそのまま継続されます。"
+  },
+  "settings_item_archived": {
+    "en": "Archived Sessions",
+    "zh-CN": "已归档会话",
+    "ja": "アーカイブ済みセッション"
+  },
+  "settings_archived_empty_summary": {
+    "en": "None",
+    "zh-CN": "暂无",
+    "ja": "なし"
+  },
+  "settings_archived_count_summary": {
+    "en": "%d archived",
+    "zh-CN": "%d 条已归档",
+    "ja": "%d 件アーカイブ済み"
+  },
+  "archived_bucket_today": {
+    "en": "Today",
+    "zh-CN": "今天",
+    "ja": "今日"
+  },
+  "archived_bucket_this_week": {
+    "en": "This Week",
+    "zh-CN": "本周",
+    "ja": "今週"
+  },
+  "archived_bucket_earlier": {
+    "en": "Earlier",
+    "zh-CN": "更早",
+    "ja": "以前"
+  },
+  "archived_filter_all_hosts": {
+    "en": "All Hosts",
+    "zh-CN": "全部主机",
+    "ja": "すべてのホスト"
+  },
+  "archived_filter_all_projects": {
+    "en": "All Projects",
+    "zh-CN": "全部项目",
+    "ja": "すべてのプロジェクト"
+  },
+  "archived_clear_filters": {
+    "en": "Clear filters",
+    "zh-CN": "清除筛选",
+    "ja": "フィルターをクリア"
+  },
+  "archived_empty_archive_action": {
+    "en": "Empty Archive",
+    "zh-CN": "清空归档",
+    "ja": "アーカイブを空にする"
+  },
+  "archived_empty_filtered_action": {
+    "en": "Delete %d",
+    "zh-CN": "删除 %d 条",
+    "ja": "%d 件を削除"
+  },
+  "archived_empty_confirm_title": {
+    "en": "Empty archive?",
+    "zh-CN": "清空全部归档？",
+    "ja": "アーカイブを空にしますか？"
+  },
+  "archived_empty_filtered_confirm_title": {
+    "en": "Delete %d archived sessions?",
+    "zh-CN": "删除当前筛选的 %d 条归档？",
+    "ja": "絞り込んだ %d 件を削除しますか？"
+  },
+  "archived_empty_confirm_message": {
+    "en": "This permanently deletes %d archived sessions and their transcripts from the host. This cannot be undone.",
+    "zh-CN": "此操作将永久删除 %d 条已归档会话及全部对话记录，无法恢复。",
+    "ja": "%d 件のアーカイブ済みセッションと履歴がホストから完全に削除され、元に戻せません。"
+  },
+  "archived_toast_restored": {
+    "en": "Session restored",
+    "zh-CN": "已恢复会话",
+    "ja": "セッションを復元しました"
+  },
+  "archived_toast_restore_failed": {
+    "en": "Failed to restore session",
+    "zh-CN": "恢复会话失败",
+    "ja": "セッションの復元に失敗しました"
+  },
+  "archived_toast_deleted": {
+    "en": "Session deleted",
+    "zh-CN": "已永久删除会话",
+    "ja": "セッションを削除しました"
+  },
+  "archived_toast_deleted_batch": {
+    "en": "Deleted %d archived sessions",
+    "zh-CN": "已永久删除 %d 条归档会话",
+    "ja": "%d 件のアーカイブ済みセッションを削除しました"
+  },
+  "archived_toast_delete_failed": {
+    "en": "Failed to delete session",
+    "zh-CN": "删除会话失败",
+    "ja": "セッションの削除に失敗しました"
+  },
+  "archived_open_hint_a11y": {
+    "en": "Tap to restore and open",
+    "zh-CN": "轻点恢复并打开",
+    "ja": "タップして復元して開く"
   }
 }

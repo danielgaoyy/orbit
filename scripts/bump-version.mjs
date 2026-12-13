@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Atomically bump all 15 Orbit release version files (and lockfiles) to X.Y.Z,
+ * Atomically bump all 16 Orbit release version files (and lockfiles) to X.Y.Z,
  * then verify via `scripts/check-version-sync.mjs`.
  *
  * Usage:
@@ -56,9 +56,19 @@ replaceOne(
   `$1${nextVersion}$2`,
 );
 
-// 2. apps/desktop & apps/docs package.json (+ package-lock.json fast update)
+// 2. apps/desktop & apps/docs package.json (+ landing-copy.ts)
 updateJsonVersion("apps/desktop/package.json", false);
 updateJsonVersion("apps/docs/package.json", false);
+replaceOne(
+  "apps/docs/src/data/landing-copy.ts",
+  /^(export const ORBIT_VERSION = ")v[^"]+(";)$/m,
+  `$1v${nextVersion}$2`,
+);
+replaceOne(
+  "apps/docs/src/data/landing-copy.ts",
+  /^(export const ORBIT_VERSION_SHORT = ")v[^"]+(";)$/m,
+  `$1v${major}.${minor}$2`,
+);
 
 // 3. Tauri Cargo.toml & tauri.conf.json
 replaceOne(

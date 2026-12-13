@@ -320,14 +320,14 @@ jobs:
               echo "notarize=none" >> "$GITHUB_OUTPUT"
               echo "notarized=false" >> "$GITHUB_OUTPUT"
               echo "api_key_path=" >> "$GITHUB_OUTPUT"
-              echo "::warning::APPLE_CERTIFICATE is configured without Apple notarization secrets; macOS Gatekeeper will still block browser-downloaded builds until notarization secrets are added (see deploy/MACOS_SIGNING.md)."
+              echo "::warning::APPLE_CERTIFICATE is configured without Apple notarization secrets; macOS Gatekeeper will still block browser-downloaded builds until notarization secrets are added (see docs/engineering/release-signing.md)."
             fi
           else
             echo "mode=ad-hoc" >> "$GITHUB_OUTPUT"
             echo "notarize=none" >> "$GITHUB_OUTPUT"
             echo "notarized=false" >> "$GITHUB_OUTPUT"
             echo "api_key_path=" >> "$GITHUB_OUTPUT"
-            echo "::notice::APPLE_CERTIFICATE secret is not configured; building an ad-hoc signed macOS bundle. Configure Developer ID + notarization secrets (see deploy/MACOS_SIGNING.md) for zero-warning public releases."
+            echo "::notice::APPLE_CERTIFICATE secret is not configured; building an ad-hoc signed macOS bundle. Configure Developer ID + notarization secrets (see docs/engineering/release-signing.md) for zero-warning public releases."
           fi
       - name: Bundle & Sign Tauri v2 macOS App & DMG
         working-directory: apps/desktop
@@ -965,7 +965,7 @@ jobs:
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::HarmonyOS signing secrets are not configured; building an unsigned HAP. Configure HARMONY_SIGNING_* secrets (see deploy/HARMONY_SIGNING.md) for signed releases."
+            echo "::notice::HarmonyOS signing secrets are not configured; building an unsigned HAP. Configure HARMONY_SIGNING_* secrets (see docs/engineering/release-signing.md) for signed releases."
           fi
       - name: Prepare Clean CI Signing Config
         run: python3 apps/harmony/scripts/strip-signing.py apps/harmony/build-profile.json5
@@ -1096,7 +1096,7 @@ jobs:
             fi
             if [ "$HARMONY_SIGNED" != "true" ]; then
               cat <<'HNOTE'
-          > **HarmonyOS Sideload Note**: `Orbit-HarmonyOS.hap` is unsigned because HarmonyOS release signing secrets are not configured. Sign it with your DevEco Studio / AppGallery Connect certificate (see [`deploy/HARMONY_SIGNING.md`](deploy/HARMONY_SIGNING.md)) or build directly via DevEco Studio before installing via `hdc install`.
+          > **HarmonyOS Sideload Note**: `Orbit-HarmonyOS.hap` is unsigned because HarmonyOS release signing secrets are not configured. Sign it with your DevEco Studio / AppGallery Connect certificate (see [`docs/engineering/release-signing.md`](docs/engineering/release-signing.md)) or build directly via DevEco Studio before installing via `hdc install`.
           HNOTE
             fi
             echo "ORBIT_RELEASE_BODY_EOF"

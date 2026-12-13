@@ -97,7 +97,7 @@ pub async fn pick_project_folder(initial_dir: Option<String>) -> Result<Option<S
 
 /// Async command to avoid Windows WebView2 deadlocks when building a secondary window.
 /// Applies explicit window theme override and invokes `zoom::inherit` (which excludes
-/// `orbit-browser-*` windows from Orbit UI zoom sync per `.interface-design/system.md`).
+/// `orbit-browser-*` windows from Orbit UI zoom sync per `docs/design/desktop-design-system.md`).
 #[tauri::command]
 pub async fn open_browser_popout_window(
     app: AppHandle,

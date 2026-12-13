@@ -1,17 +1,22 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/orbit-mark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/orbit-mark-light.svg" />
+  <img alt="Orbit" src="docs/assets/brand/orbit-mark-light.svg" width="56" height="56" />
+</picture>
+
 # Orbit
 
-**一个 Personal Agent，调度你全部机器上的 AI 编码舰队。**
+**一个 Personal Agent，统筹你所有机器上的 AI 编程代理。**
 
-纯 Rust 构建的低延迟、多主机 AI 编码代理编排引擎与跨平台原生控制平面。
+纯 Rust 开源多主机控制平面，统一驱动 Claude Code、Codex、Antigravity 与 34+ 编码代理。
 
-[English](README.md) | **简体中文** · [双语官网与文档中心](https://danielgaoyy.github.io/orbit/zh-cn/)
+[English](README.md) | **简体中文** · [文档](https://danielgaoyy.github.io/orbit/zh-cn/) · [下载](https://danielgaoyy.github.io/orbit/zh-cn/download/) · [更新日志](CHANGELOG.md)
 
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-14161D.svg)](LICENSE)
-[![Pure Rust](https://img.shields.io/badge/core-Pure%20Rust-14161D.svg)](ARCHITECTURE.md)
-[![E2EE](https://img.shields.io/badge/E2EE-Noise__NKpsk0-0F7B55.svg)](SECURITY.md)
-[![Single Binary](https://img.shields.io/badge/runtime-Zero%20Node%20%2F%20Python-2563EB.svg)](docs/architecture/daemon-shim-providers.md)
+[![Release](https://img.shields.io/github/v/release/danielgaoyy/orbit?style=flat&label=release&labelColor=1F232B&color=0F7B55)](https://github.com/danielgaoyy/orbit/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/danielgaoyy/orbit/ci.yml?branch=main&style=flat&label=CI&labelColor=1F232B)](https://github.com/danielgaoyy/orbit/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-475569?style=flat&labelColor=1F232B)](LICENSE-MIT)
 
 </div>
 
@@ -19,30 +24,99 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/orbit-desktop-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/orbit-desktop-light.png" />
-    <img alt="Orbit Desktop 界面展示：多机舰队侧边栏、Personal Agent 跨机调度 3 个子代理、Plan 计划架与语法高亮 Git Review Diff" src="docs/assets/orbit-desktop-dark.png" width="100%" />
+    <img alt="Orbit Desktop 界面展示：多主机侧边栏、Personal Agent 跨机调度子代理、Plan 计划架与右侧 Tier-3 审批简报栏" src="docs/assets/orbit-desktop-dark.png" width="100%" />
   </picture>
 </p>
 
-> 可随时通过 `node apps/desktop/scripts/capture-showcase-screenshots.mjs` 一键复现 2× Retina 深浅双色截图。
+---
+
+## Orbit 是什么？
+
+Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套一层壳。它以单个静态 Rust 二进制运行在你自己的每一台机器上（Mac、Linux 构建机、云端 GPU），把你已有的 AI 编程 CLI 统一收敛到**唯一常驻的 Personal Agent** 与**五端原生客户端**之下。
+
+| | 单机 CLI / `tmux` | 云端 SaaS Agent | **Orbit** |
+| --- | --- | --- | --- |
+| **执行范围** | 单台机器上的单个终端标签 | 厂商远端容器 | **你自己的 Mac + Linux + GPU 全部主机** |
+| **引擎锁定** | 单一厂商 CLI | 单一封闭平台 | **Claude Code、Codex、Antigravity、Pi 与 34+ ACP** |
+| **会话韧性** | 重启或 SSH 断线即丢失 | 托管在云端 | **独立 `orbit shim` 托管，Daemon 热升级不中断** |
+| **隐私与网络** | 手工 SSH / 端口转发 | 代码上传第三方 | **默认回环 + `Noise_NKpsk0` E2EE + 自托管盲中继** |
+| **移动与 IM 协同** | 无 | 私有网页端 | **原生桌面、Web PWA、iOS、Android、HarmonyOS 与 IM 卡片** |
 
 ---
 
-## 为什么选择 Orbit？
+## 核心亮点
 
-绝大多数 AI 编程工具只是单机终端的一层外壳。**Orbit** 为你提供**唯一常驻的 Personal Agent（你的 AI 工程总参谋）**——通过零知识端到端加密网络，同时调度 Mac Studio 上的 Claude Code、Linux 构建机上的 Codex、云端 GPU 上的 Antigravity 以及独立 Git Worktree 中的 34+ ACP 代理，并仅在需要 **Tier-3 人类高危拍板** 时打扰你。
+- **单一静态 Rust 二进制** — 内聚 `daemon`、`shim`、`relay`、`pair`、`doctor`、`audit`、`migrate`、`plugin`、`voice` 全套能力，零 Node.js 与 Python 运行时依赖。
+- **常驻 Personal Agent 与零 Webhook IM** — 指定任意在线主机作为全局总控，在独立 Git Worktree 并行派发专家、经 CAS 保护的 `BOARD.md` 协同，并将高危 **Tier-3 审批**直推桌面、手机、飞书/Lark、Slack Socket Mode 或 Discord Gateway（内网 NAT 后无需公网端口）。
+- **零中断 Shim 进程隔离** — 所有有状态代理与 Raw PTY 运行在脱离会话组的 `orbit shim` 中，升级或重启 `orbit daemon` 绝不杀死运行中的会话。
+- **零知识多主机网格** — Happy-Eyeballs 自动竞速局域网直连、Tailscale/SSH、Peer-Bridge 多跳隧道与 `< 6 MB` 自托管盲中继（支持公网 TCP 或零入站端口 Cloudflare Tunnel），配套加密 GitHub Secret Gist 云同步。
+- **OS 内核沙箱与防篡改审计链** — 通过 macOS Seatbelt / Linux `bubblewrap` 约束代理工作负载（`/btw` 旁路问答默认开启写时复制/只读隔离），配套 DNS 钉选出站代理与 Ed25519 + SHA-256 安全审计链（`orbit audit verify`）。
+- **10 角色任务路由与多账号热切换** — 自动按 Orchestrator / Executor 角色匹配最优模型，每个引擎支持最多 3 个额外隔离账号槽位，配额耗尽一键原地切号续跑。
+- **完整代码闭环与离线语音** — CodeMirror 6 + 远端 LSP + FIM 幽灵预测、温热只读 `/btw` 问答、会话与文件时间回溯、三方 Git 冲突解决、两阶段 **Orbit Patrol** PR 巡检、可提交 Git 的 `.orbit/memory/` 跨引擎记忆（FTS5 + RRF）、`wasmi` 沙箱 WASM 插件及端侧 Whisper 离线语音。
+
+---
+
+## 快速开始
+
+### 1. 安装 Orbit
+
+- **桌面端与移动端安装包**：前往 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 或 [下载页](https://danielgaoyy.github.io/orbit/zh-cn/download/) 下载 macOS（`.dmg`）、Linux（`.deb`）、Windows（`.msi` / `.exe`）、Android（`.apk`）与 HarmonyOS（`.hap`）。
+- **宿主 CLI / Daemon / Relay（macOS & Linux）**：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
+```
+
+- **Windows CLI**：从 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 下载 `orbit-windows-x86_64.exe`（核对 `SHA256SUMS.txt`），加入 `PATH` 后运行 `orbit daemon up`（或 `orbit daemon up --service` 安装为 Windows SCM 服务）。
+
+> Fork 或企业内网可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖发布源。
+
+### 2. 启动并配对第一台主机
+
+```bash
+orbit doctor        # 检查身份密钥、内核沙箱后端与已安装的 AI CLI
+orbit daemon up     # 启动持久化本地回环守护进程（127.0.0.1:6868）
+orbit pair          # 输出 orbit://pair/... 配对码与终端二维码
+```
+
+打开 **Orbit Desktop**（自动发现 `127.0.0.1:6868`），或用 **iOS**、**Android**、**HarmonyOS**、**Web WASM PWA** 扫码即可配对。
+
+### 3. 日常高频用法与可选离网中继
+
+```bash
+# 在独立 Git Worktree 启动代理并实时流式查看输出
+orbit run -p claude --worktree "审计认证密钥轮换路径并补充回归测试"
+
+# 运行两阶段 Orbit Patrol PR 巡检，或校验本机签名审计链
+orbit review-pr
+orbit audit verify
+
+# 可选：部署零公网入站端口盲中继（或用 `orbit relay up --port 7878` 开放 TCP）
+orbit relay tunnel --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
+orbit use-relay <YOUR_RELAY_URL>
+
+# 可选：通过私有加密 GitHub Secret Gist 跨设备同步全舰队
+orbit login --mesh
+```
+
+更多中继与防火墙配置见 [deploy/README.md](deploy/README.md)，Personal Agent 与 IM 配置见 [五分钟上手指南](https://danielgaoyy.github.io/orbit/zh-cn/getting-started/quickstart/)。
+
+---
+
+## 工作原理
 
 ```mermaid
 flowchart TB
-  Human["你 · 飞书 / Slack / Discord（零公网 Webhook）· 桌面端 · 移动端 · 离线语音"]
-  PA["Personal Agent（常驻分工总控）\n跨机舰队上下文 · 条件唤醒定时器 · Tier-2 预审"]
-  E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs 局域网/SSH/Tailscale 直连 或 <6MB 盲中继"]
+  Human["你 · 桌面端 · Web PWA · iOS / Android / HarmonyOS · 飞书 / Slack / Discord"]
+  PA["Personal Agent（全局总控）\n跨机舰队上下文 · 条件定时器 · 三级 Guardian 审批"]
+  E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs 局域网/Tailscale/SSH 直连 或 <6 MB 盲中继"]
 
-  H1["Mac Studio\nClaude Code · 本地直连 1ms\norbit shim (setsid)"]
-  H2["linux-build-01\nCodex · 独立 Git Worktree\norbit shim (setsid)"]
-  H3["gpu-h100-cloud\nAntigravity · SSH+Relay\norbit shim (setsid)"]
-  H4["ACP 子代理集群（34+ 注册表）\n共享 BOARD.md · 并行 Worktree\norbit shim (setsid)"]
+  H1["Mac Studio\nClaude Code · 1 ms 局域网\norbit shim（独立隔离）"]
+  H2["linux-build-01\nCodex · 独立 Git Worktree\norbit shim（独立隔离）"]
+  H3["gpu-h100-cloud\nAntigravity · SSH + Relay\norbit shim（独立隔离）"]
+  H4["34+ ACP 代理集群\n共享 BOARD.md · 并行 Worktree\norbit shim（独立隔离）"]
 
-  Human <-->|"下达目标 & Tier-3 交互审批"| PA
+  Human <-->|"目标下达 & Tier-3 审批"| PA
   PA <--> E2EE
   E2EE <--> H1
   E2EE <--> H2
@@ -52,132 +126,62 @@ flowchart TB
 
 ---
 
-## 一套纯 Rust ViewModel，五端极致原生体验
+## 客户端与支持平台
 
-多主机连接池、端到端加密、SQLite WAL 离线缓存、流式 CommonMark/GFM 解析、浅/深色语法高亮、结构化 Git Diff、Mermaid/DOT 图表渲染与 VT100 终端网格全部下沉在 `crates/orbit-client-core`：
+多主机连接池、端到端加密、SQLite WAL 缓存、Markdown/GFM 解析、语法着色、结构化 Git Diff、Mermaid/DOT 图表渲染、二进制 Range 流式媒体与 VT100 终端网格全部收敛在 [`crates/orbit-client-core`](crates/orbit-client-core)。
 
-- **Desktop（macOS / Linux / Windows）**：Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 + Base UI + CodeMirror 6 + `@xterm/xterm` WebGL（`apps/desktop`），内置引导式配置、实时引擎探测、纯 Rust 二维码配对、系统托盘与 `en` / `zh-CN` / `ja` 三语界面。
-- **Web WASM PWA**：基于编译为 WebAssembly 的 `orbit-client-core`，打开浏览器即可零安装使用并在端侧直接完成 `Noise_NKpsk0` 加密握手。
-- **iOS（`16.4+`）**：原生 Swift + SwiftUI + Live Activity 灵动岛实时进度（`apps/ios`），经由 Mozilla UniFFI 直连 Rust 内核。
-- **Android（`API 29–36`）**：原生 Kotlin 2.1 + Jetpack Compose Material 3（`apps/android`），经由 Mozilla UniFFI 直连 Rust 内核。
-- **HarmonyOS（`7.0+ / API 26`）**：原生 Stage 模型 + ArkTS + ArkUI V2（`apps/harmony`），经由 `ohos-rs` N-API 直连 Rust 内核。
-- **CLI**：单一静态 `orbit` 二进制（`crates/orbit-cli`），零 Node.js 与 Python 运行时依赖。
-
----
-
-## 核心差异化特性
-
-### Personal Agent 全局调度与零 Webhook IM 闭环
-- 在线舰队中任意指定一台常驻机器作为全局 **Personal Agent**（`AgentRole::PersonalRouter`）：持续聚合全舰队 `<orbit-fleet-state>` / `<orbit-fleet-delta>`，免 SSH 通过 `orbit_control` 探测远端仓库上下文，在独立 Git Worktree 并行分派专家（支持 `BOARD.md` CAS 乐观锁与历史 `@handle` 别名），并以非打断排队与空闲条件定时器协同推进。
-- 内置纯 Rust 主动出站长连接，无需公网域名或暴露端口即可在 NAT 后直连 **飞书 / Lark WebSocket**、**Slack Socket Mode** 与 **Discord Gateway v10**，将协议硬阻断的 Tier-3 风险审批以交互卡片直推手机。
-
-### 单一静态二进制与零中断 Shim 热升级隔离
-- 单个静态 `orbit` 文件内聚 `daemon`、`shim`、`relay`、`pair`、`doctor`、`audit`、`migrate` 与完整编排命令。
-- 所有有状态代理（`Claude Code`、`Codex`、`Antigravity`、`Pi` 与 `34+` ACP 生态代理）及独立 Raw PTY 均运行于 `setsid` 脱离会话组的 `orbit shim` 中，通过 `$ORBIT_HOME/shims/*.sock` 通信——升级或重启 `orbit daemon` 绝不杀死运行中的 Agent。
-
-### 多主机舰队与零知识纵深安全边界
-- **默认回环与端到端加密**：Daemon 默认仅监听 `127.0.0.1:6868` 并强制 `pairing_secret` 与反 CSWSH `Origin` 校验；远程流量经 `Noise_NKpsk0_25519_ChaChaPoly_SHA256`（`orbit-relay-e2ee/2`）双向加密、支持 `Noise_NK` 控制信道 PoP、防 SSRF 的 Peer-Bridge 多跳隧道，以及基于 `Argon2id` + `AES-256-GCM` 的 GitHub Secret Gist 零知识云同步。
-- **OS 内核沙箱与防篡改审计链**：通过 macOS Seatbelt / Linux `bubblewrap` 命名空间限制工作负载（`workspace_write` / `strict_read_only`），默认屏蔽 SSH/AWS/GnuPG/Kube/Orbit 凭据读取，配套 DNS 钉选防 SSRF 出站代理、三级 Guardian + 持久化权限规则，以及 Ed25519 + SHA-256 签名的 `security_audit_chain`（`orbit audit verify`）。详见 [SECURITY.md](SECURITY.md)。
-
-### 跨引擎记忆、WASM 插件、代码审阅与离线语音
-- **跨 Provider 项目记忆**：以可提交 Git 的 `.orbit/memory/*.md` 落盘，默认离线由 SQLite FTS5 + 256 维余弦相似度 RRF（`k = 60`）混合召回，源码变动自动标脏并经 `orbit_memory` 工具跨引擎共享。
-- **`wasmi` 沙箱 WASM 插件**：无原生权限的 WebAssembly 插件运行时（`orbit_plugin`），提供跨端声明式 UI 与 SEP-1865 MCP Apps（`ui://`）支持。
-- **完整代码闭环与离线语音**：CodeMirror 6 + 远端 LSP + FIM 幽灵文本预测、交互式会话与文件回溯（`rewind_agent`）、Stash / Rebase / 三方冲突解决器、两阶段 **Orbit Patrol** PR 巡检，以及 Codex 风格端侧 Whisper **离线语音输入**。
-
----
-
-## 快速开始
-
-### 1. 安装 `orbit` 单二进制（Linux & macOS）
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
-```
-
-> Fork 或企业内网可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖下载与升级仓库源。
-
-### 2. 检查环境并启动守护进程
-
-```bash
-orbit doctor        # 检查身份密钥、内核沙箱后端与本机已安装的 AI CLI
-orbit daemon up     # 安装并启动持久化本地守护进程（127.0.0.1:6868）
-orbit pair          # 输出 orbit://pair/... 配对码与终端二维码
-```
-
-### 3. 可选：自托管零知识中继（BYOR）与加密云同步
-
-```bash
-# 在轻量云主机或跳板机启动盲中继
-orbit relay up --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
-
-# 在每台工作站 / Devbox / Mac Studio 挂载中继
-orbit use-relay <YOUR_RELAY_HOST>:7878
-
-# 通过私有加密 GitHub Gist 同步多机目录与 Mesh 拓扑
-orbit login --mesh
-```
-
-完整中继部署与防火墙说明见 [deploy/README.md](deploy/README.md)。
+| 平台 | 支持基线 | 技术栈与桥接方式 | 目录 |
+| --- | --- | --- | --- |
+| **Desktop** | macOS（Apple Silicon）、Linux（`x64`/`arm64`）、Windows（`x64`） | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **Web PWA** | 主流桌面与移动浏览器 | React 19 + `orbit-client-wasm`（浏览器内 `Noise_NKpsk0` E2EE） | [`apps/web`](apps/web) |
+| **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
+| **Android** | Android 10+（`API 29–36`） | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
+| **HarmonyOS** | HarmonyOS `7.0+`（`API 26`） | Stage 模型 + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
+| **Host CLI** | macOS、Linux（`x64`/`arm64`）、Windows（`x64`） | 单一静态 Rust 二进制（`daemon` / `shim` / `relay` / CLI） | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 
 ## 从源码构建
 
-### Rust Workspace
+需要 Rust 稳定版（Edition 2024）与 Node.js 22+（Desktop / Web / Docs）。移动端 SDK 依赖见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+<details>
+<summary>展开查看 Rust Workspace、Desktop、Web PWA、文档站与移动端构建命令</summary>
 
 ```bash
+# Rust Workspace（格式化、严格 Clippy 与全量单测）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 TMPDIR=/tmp cargo test --workspace -- --test-threads=4
-```
 
-### 桌面端（macOS / Linux / Windows — Tauri v2）
+# 桌面端（Tauri v2）
+cd apps/desktop && npm ci && npm test
+npm run tauri dev      # 本地开发（自动发现 127.0.0.1:6868）
+npm run tauri build    # 打包原生安装器（.dmg / .deb / .msi / .exe）
 
-```bash
-cd apps/desktop
-npm ci
-node --experimental-strip-types --test "src/**/*.test.ts"
-npm run tauri dev     # 启动桌面端（自动发现本机 127.0.0.1:6868 守护进程）
-npm run tauri build   # 打包原生安装器（.dmg / .deb / .msi / .exe）
-```
+# Web WASM PWA
+rustup target add wasm32-unknown-unknown
+(cd apps/web && npm ci && npm run build)
 
-### 双语门面站与文档中心（`apps/docs`）
+# 双语官网与文档中心（Astro Starlight + Pagefind）
+(cd apps/docs && npm ci && npm run dev)
 
-```bash
-cd apps/docs
-npm install
-npm run dev           # 本地预览（英文 / · 简体中文 /zh-cn/）
-npm run build         # 静态构建并生成支持中文分词的 Pagefind 索引
-```
-
-### 原生移动端
-
-```bash
-# iOS（16.4+，SwiftUI + UniFFI）
-./apps/ios/scripts/build-rust-xcframework.sh
-cd apps/ios && xcodegen generate && open OrbitMobile.xcodeproj
-
-# Android（API 29–36，Jetpack Compose + UniFFI）
-./apps/android/scripts/build-rust-android.sh
-cd apps/android && gradle assembleDebug --no-daemon
-
-# HarmonyOS 7+（API 26+，ArkTS + ArkUI V2 + N-API）
+# 原生移动端
+./apps/ios/scripts/build-rust-xcframework.sh && (cd apps/ios && xcodegen generate)
+./apps/android/scripts/build-rust-android.sh && (cd apps/android && gradle assembleDebug --no-daemon)
 ./apps/harmony/scripts/build-rust-ohos.sh
 ```
+
+</details>
 
 ---
 
 ## 文档与社区
 
-- [README.md](README.md) — English Project Overview
-- [apps/docs/README.md](apps/docs/README.md) — 双语 Astro Starlight 门面站与完整用户文档
-- [docs/INDEX.md](docs/INDEX.md) — 全仓权威文档注册表与按任务先读路由索引
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 系统架构、进程隔离与全栈 Crate 拓扑
-- [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境依赖、工程红线与 PR 检查清单
-- [SECURITY.md](SECURITY.md) — 威胁模型、密码学基线与安全漏洞私密披露流程
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — 开源社区行为准则（Contributor Covenant v2.1）
-- [deploy/README.md](deploy/README.md) — 自托管零知识中继与服务守护指南
+- **用户文档**：[Orbit 双语官网与使用指南](https://danielgaoyy.github.io/orbit/zh-cn/) · [自托管中继指南](deploy/README.md) · [获取支持与提问](.github/SUPPORT.md)
+- **架构与安全**：[ARCHITECTURE.md](ARCHITECTURE.md) · [SECURITY.md](SECURITY.md) · [全仓文档索引](docs/README.md)
+- **参与贡献**：[CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## 开源协议
 
-采用 [MIT](LICENSE) 与 [Apache-2.0](LICENSE-APACHE) 双协议开源。
+采用 [MIT](LICENSE-MIT) 与 [Apache-2.0](LICENSE-APACHE) 双协议开源，可任选其一。

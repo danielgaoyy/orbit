@@ -5,7 +5,7 @@ import androidx.compose.ui.graphics.Color
 
 /**
  * Canonical OKLCH 258° neutral axis translated faithfully to sRGB for
- * **Orbital Quiet Precision** (aligned 1:1 with `.interface-design/system.md`):
+ * **Orbital Quiet Precision** (aligned 1:1 with `docs/design/desktop-design-system.md`):
  *
  * - Light: *Alabaster Paper* (`#F5F6F8` recessed -> `#FCFCFE` base -> `#FFFFFF` raised/overlay)
  * - Dark:  *Obsidian Graphite* (`#121318` recessed -> `#17181E` base -> `#20222B` raised -> `#272A35` overlay)

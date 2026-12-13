@@ -1,58 +1,62 @@
 ---
 title: 多主机舰队与零知识中继
-description: 通过 Happy-Eyeballs 智能路由、自托管零知识 Relay、Peer-Bridge 多跳隧道与加密 GitHub Gist 云同步，将 Mac、Linux 与云端 GPU 融为统一舰队。
+description: 同时连接 Mac、Linux 与云端 GPU 守护进程，支持 Happy-Eyeballs 竞速、自托管零知识中继（TCP 或 Cloudflare Tunnel）、Peer-Bridge 多跳隧道与加密 GitHub Gist 云同步。
 ---
 
-Orbit 从第一行协议设计起即坚持**多主机一等公民（Multi-Host Fleet First）**。每台物理工作站、Mac mini、Linux 构建机或云端 GPU 实例都拥有独立的 `HostId` 与静态 X25519 公钥；`orbit-client-core` 并发维护多机连接池与相互独立的 `(HostId, CursorSeq)` 单调序列游标。
+Orbit 将**多主机舰队视为一等架构不变量**。每台物理工作站、Mac mini、Linux 构建机或云端 GPU 都拥有独立主机 ID 与静态 X25519 身份密钥对；Orbit 纯 Rust 客户端核心并发维护所有主机的连接池与独立单调序列游标。
 
-## Happy-Eyeballs 智能竞速路由
+## Happy-Eyeballs 智能路由竞速
 
-当客户端连接任意已配对主机时，`orbit-client-core` 自动在可用链路间竞速并无缝切换至最低延迟通道：
+客户端连接已配对主机时自动竞速全部可用链路，稳定收敛到最低延迟健康通道：
 
-1. **本地回环 / 局域网直连（`127.0.0.1:6868` 或 LAN IP）**：亚毫秒级直连 WebSocket。
-2. **Tailscale / WireGuard / SSH 隧道（`ssh+relay`）**：加密私网直连，SSH 通道强制执行 Host Key 指纹校验。
-3. **自托管零知识中继（BYOR）**：当你离开办公室或移动端切到 5G 蜂窝网时，自动无感切至 E2EE Relay。
+1. **本地回环 / 局域网直连（`127.0.0.1:6868` 或 LAN IP）**：亚毫秒级本地或同网段 WebSocket 直连。
+2. **Tailscale / WireGuard / SSH 隧道（`ssh+relay`）**：加密私网直连或强制校验主机密钥的 SSH 转发隧道。
+3. **自托管零知识中继（BYOR）**：离开办公室或手机切到蜂窝网络时无缝切换至盲中继。
 
-## 自托管 `< 6 MB` 零知识中继（BYOR）
+## 自托管零知识中继（`< 6 MB`）
 
-`orbit relay` 与守护进程编译在同一个静态二进制中。在任意最小规格云主机或跳板机上执行一条命令即可上线你的私有中继：
+`orbit relay` 直接内置在单一静态 `orbit` 二进制中，一条命令即可在云主机开放 TCP 端口，或在零公网入站端口的内网主机启用 Cloudflare Tunnel：
 
 ```bash
-# 仅允许你自己的 Daemon 公钥接入
+# 方案 A：零公网入站端口（Cloudflare Quick Tunnel 或 Named Tunnel）
+orbit relay tunnel --port 7878 --allow-pubkey <HOST_1_PUBKEY>
+
+# 方案 B：公网云主机 / 跳板机直开 TCP 端口
 orbit relay up --port 7878 --allow-pubkey <HOST_1_PUBKEY> --allow-pubkey <HOST_2_PUBKEY>
 ```
 
-在每台工作站或 Devbox 上挂载：
+在舰队内各主机一键挂载：
 
 ```bash
-# 支持直接填地址，或传 ~/.ssh/config 别名一键通过 SSH 部署零端口中继
+# 支持 hostname:port、Tunnel URL 或 ~/.ssh/config 别名自动部署
 orbit use-relay relay.example.com:7878
 ```
 
-### 零知识密码学保障
+### 为什么 Relay 是真正的零知识盲转发
 
-- **端到端 Noise 双向加密**：穿透中继的客户端到守护进程流量采用 `Noise_NKpsk0_25519_ChaChaPoly_SHA256`（域隔离序言 `orbit-relay-e2ee/2`），32 字节 PSK 派生自宿主 `pairing_secret`，并严格拒绝低阶 X25519 曲线点以防御弱密钥攻击。
-- **控制通道所有权证明（PoP）**：守护进程通过 1-RTT `Noise_NK` 所有权证明（`orbit-relay-pop/1`）完成控制通道鉴权，并以 HMAC-SHA256 挂载数据隧道，杜绝伪造注册。
-- **可选 `fleet_token` 准入**：在 WebSocket 升级前执行常量时间（constant-time）Bearer Token 校验（`--fleet-token-stdin`，以 `0600` 持久化并在日志与 UI 中自动脱敏）。
-- **盲转发**：中继仅透传经过 Zstd 压缩的不透明密文帧，永远无法解密你的提示词、代码 Diff、终端流或凭据。
+- **端到端 Noise 加密**：经中继传输的所有流量均使用 `Noise_NKpsk0_25519_ChaChaPoly_SHA256`（序言 `orbit-relay-e2ee/2`）端到端加密，32 字节 PSK 派生自宿主配对密钥并校验 X25519 贡献性。
+- **控制信道 PoP 防劫持**：守护进程使用 1-RTT `Noise_NK` Proof-of-Possession（`orbit-relay-pop/1`）认证控制信道，并以 HMAC-SHA256 挂载隧道，杜绝伪造注册。
+- **可选 `fleet_token` 准入**：在 WebSocket 升级前执行常量时间 Bearer Token 校验（`--fleet-token-stdin`，`0600` 持久化且在日志与 UI 中自动脱敏）。
+- **严格盲转发**：中继只转发不透明密文帧，无法窥探提示词、代码 Diff、终端流或任何凭据。
 
 ## Peer-Bridge 多跳 E2EE 隧道
 
-对于身处企业隔离内网、既无法直连也无法直出 Relay 的构建机或实验室 GPU，Orbit 提供 **Peer-Bridge 多跳穿透**：
+部分构建机或实验室 GPU 位于隔离内网，既无公网入站，也无法直接出站访问外部中继。Orbit 通过 **Peer-Bridge 多跳端到端加密隧道**解决这一场景：
 
-- 可达的跳板机 Daemon 暴露受 `Origin` 校验与并发信号量限流的 `/ws/e2ee` 端点。
-- 作为中继桥（`PeerBridgeOpen` / `PeerBridgeData`）时，中间节点**仅**允许转发至 `connected_hosts` 表中明确登记的白名单目标主机，彻底阻断 SSRF。
-- 客户端直接与最内层的目标 Daemon 完成 `Noise_NKpsk0` 双向握手；中间跳板机只转发密文字节流，不持有目标主机的 `pairing_secret` 或任何明文。
+- 任意可达的 Orbit Daemon 暴露带 `Origin` 校验与并发上限的 `/ws/e2ee` 端点。
+- 充当桥接节点的中间主机**仅允许**连接其已配对 Mesh 目录内显式登记的目标主机（彻底阻断任意 SSRF）。
+- 客户端直接与目标内网守护进程完成 `Noise_NKpsk0` 双向握手，中间桥接节点仅透传密文字节，永不持有目标配对密钥或明文。
 
-## 零知识 GitHub Gist 云同步与移动端非局域网重连
+## 零知识云同步与自动隔离 Fleet Mesh
 
-无需搭建中心数据库，即可在桌面端与多台移动端之间同步主机目录、中继路由与 Personal Agent 偏好：
+无需自建中心数据库或 SaaS 后端，即可在桌面、Web 与移动端自动同步主机目录、中继路由、置顶项目与跨端 UI 偏好：
 
 ```bash
-orbit login --mesh    # GitHub Device Flow 登录 + 设置本地 Sync Passphrase
-orbit sync --mesh     # 拉取合并加密 Vault，并自动建立本机 connected_hosts 互联拓扑
+orbit login --mesh    # 通过 GitHub Device Flow 登录（或扫描 Device Link 二维码）
+orbit sync --mesh     # 拉取/合并加密 Vault 并收敛跨机 Mesh 成员
 ```
 
-- **纯本地端到端加密**：客户端在上传私有 GitHub Secret Gist 之前，先使用 **Argon2id + AES-256-GCM**（`orbit-cloud-vault/v1`）加密完整 Vault。
-- **全舰队中继配置传播**：通过 `WireMessage::ConfigureHostRelay` 与 `apply_relay_to_fleet` 同步各主机的中继地址并写入 Vault，让脱离局域网的手机端无需回到电脑旁即可恢复全舰队连接。
-- **自适应心跳与鉴权自愈**：20s / 65s 心跳探测窗口配合非阻塞切网钩子（`on_network_changed`），在 Wi-Fi/5G 切换及 `401` 密钥轮换时平滑恢复。
+- **端侧本地加密**：Vault 在本地经 Zstd 压缩与 **AES-256-GCM** 加密后存入你的私有 GitHub Secret Gist；默认启用双 Gist 零口令秒解（Dual-Gist Instant Unlock），高安全偏好用户随时可切换为纯手动 **Argon2id** 同步口令模式。
+- **一扫即登 Device Link 二维码**：已登录设备可导出自包含 `orbit://sync-login` 二维码/URI，新设备一步登录并恢复全舰队且不额外消耗 GitHub OAuth Token 配额。
+- **共享主机 Auto-Scoped Fleet Mesh**：多人共享的开发机按独立 `mesh_id` 逻辑隔离各自网格，并使用可随时吊销的最小权限 **Scoped Mesh Token** 互联，绝不将宿主主配对密钥复制到共享机器。
+- **自适应心跳与弱网秒切**：客户端内置入向保活看门狗，在 Wi-Fi 与蜂窝切换时立即抢占半开握手并重连，确保离网移动体验流畅不断流。

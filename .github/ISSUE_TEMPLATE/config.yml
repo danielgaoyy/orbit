@@ -1,8 +1,14 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Documentation & Quickstart
+    url: https://danielgaoyy.github.io/orbit/
+    about: Read the bilingual Orbit guides, relay setup, and CLI reference before opening an issue.
+  - name: Questions & Ideas (GitHub Discussions)
+    url: https://github.com/danielgaoyy/orbit/discussions
+    about: Ask usage or setup questions, share workflows, or discuss large feature proposals first.
   - name: Security Vulnerability Report
     url: https://github.com/danielgaoyy/orbit/security/advisories/new
     about: Please report security issues privately through GitHub Security Advisories (see SECURITY.md).
   - name: Architecture & Contributing Guide
     url: https://github.com/danielgaoyy/orbit/blob/main/CONTRIBUTING.md
-    about: Review local development commands, architecture redlines, and PR guidelines before opening a proposal.
+    about: Review architecture invariants, local dev commands, and PR expectations.

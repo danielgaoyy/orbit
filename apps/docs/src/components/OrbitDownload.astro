@@ -50,11 +50,11 @@ const cliTabs = [
   },
   {
     id: "web",
-    label: isZh ? "开启 Web WASM PWA" : "Serve Web WASM PWA",
-    cmd: "orbit daemon up --serve-web",
+    label: isZh ? "托管 Web WASM PWA" : "Serve Web WASM PWA",
+    cmd: "orbit daemon --serve-web apps/web/dist",
     hint: isZh
-      ? "零安装浏览器客户端，Noise_NKpsk0 握手全程在浏览器 WASM 内完成。"
-      : "Zero-install browser PWA with mutual Noise_NKpsk0 E2EE running entirely inside WebAssembly.",
+      ? "在前台模式托管构建好的 Web PWA，浏览器内直接完成 Noise_NKpsk0 端到端加密握手。"
+      : "Serves a built Web PWA bundle in foreground mode with mutual Noise_NKpsk0 E2EE running inside WebAssembly.",
   },
 ];
 
@@ -80,7 +80,7 @@ const copy = isZh
       linuxNote: "Debian / Ubuntu · x64 & arm64",
       linuxAlt: "同时支持 ARM64 Debian 包与纯静态 musl CLI。",
       cliTitle: "宿主 CLI 与 Daemon（单静态 Rust 二进制）",
-      cliSub: "在任何 Mac Studio、Linux 构建机或裸 GPU 服务器上三秒就绪，集成 daemon、setsid shim、blind relay 与 doctor。",
+      cliSub: "在任何 Mac Studio、Linux 构建机或裸 GPU 服务器上一条命令即可就绪，内聚 daemon、setsid shim、blind relay 与 doctor。",
       copyIdle: "复制",
       copyDone: "已复制",
       copyFallback: "按 ⌘C 复制",
@@ -121,7 +121,7 @@ const copy = isZh
       linuxNote: "Debian / Ubuntu · x64 & arm64",
       linuxAlt: "Native .deb packages plus zero-glibc musl static CLI for any distro.",
       cliTitle: "Host CLI & Daemon (Single Static Binary)",
-      cliSub: "Drop onto any Mac Studio, Linux build server, or bare GPU box in 3 seconds — bundles daemon, setsid shim, blind relay, and doctor.",
+      cliSub: "Ready on any Mac Studio, Linux build server, or bare GPU box in one command — bundles daemon, setsid shim, blind relay, and doctor.",
       copyIdle: "Copy",
       copyDone: "Copied",
       copyFallback: "Press ⌘C",
@@ -365,7 +365,7 @@ const copy = isZh
 
         <article class="orbit-dl-mini-card">
           <div class="orbit-dl-mini-tag">ArkTS V2 · Foldables</div>
-          <h3>HarmonyOS NEXT</h3>
+          <h3>HarmonyOS 7+ (API 26)</h3>
           <p>{copy.harmonyDesc}</p>
           <a class="orbit-dl-link" href={harmonyHap}>
             <span>{copy.harmonyCta}</span>

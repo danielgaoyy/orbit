@@ -36,7 +36,7 @@ jobs:
         run: |
           if [ -z "$APP_STORE_CONNECT_ISSUER_ID" ] || [ -z "$APP_STORE_CONNECT_KEY_IDENTIFIER" ] || [ -z "$APP_STORE_CONNECT_PRIVATE_KEY" ] || [ -z "$CERTIFICATE_PRIVATE_KEY" ]; then
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "::error::Missing Apple TestFlight secrets! Follow deploy/TESTFLIGHT.md."
+              echo "::error::Missing Apple TestFlight secrets! Follow docs/engineering/release-signing.md."
               exit 1
             else
               echo "::notice::TestFlight secrets not configured yet; skipping automatic TestFlight upload."

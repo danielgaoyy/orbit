@@ -10,8 +10,7 @@
  * Outputs (1440x900 @ 2x DPR = 2880x1800 PNG):
  *   - docs/assets/orbit-desktop-dark.png
  *   - docs/assets/orbit-desktop-light.png
- *   - apps/docs/public/images/orbit-desktop-dark.png
- *   - apps/docs/public/images/orbit-desktop-light.png
+ * (`apps/docs` copies these automatically via `apps/docs/scripts/sync-assets.mjs`.)
  */
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,11 +24,22 @@ const DESKTOP_DIR = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(DESKTOP_DIR, "..", "..");
 const DIST_DIR = path.join(DESKTOP_DIR, "dist");
 const DOCS_ASSETS_DIR = path.join(REPO_ROOT, "docs", "assets");
-const DOCS_SITE_IMAGES_DIR = path.join(REPO_ROOT, "apps", "docs", "public", "images");
 
 const VIEWPORT_WIDTH = 1440;
 const VIEWPORT_HEIGHT = 900;
 const DEVICE_SCALE_FACTOR = 2;
+
+function readWorkspaceVersion() {
+  try {
+    const cargoToml = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
+    const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+    if (match?.[1]) return match[1];
+  } catch {}
+  return "0.15.16";
+}
+
+const WORKSPACE_VERSION = readWorkspaceVersion();
+const SHOWCASE_VERSION = `v${WORKSPACE_VERSION}`;
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -100,7 +110,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     custom_direct_endpoint: null,
     via_ssh_tunnel: false,
     last_ping_ms: 1,
-    daemon_version: "0.11.0",
+    daemon_version: WORKSPACE_VERSION,
     os_arch: "darwin/aarch64",
     daemon_pubkey_b64: "mK8v2xQ4pL9rN7tW1yZ3bC5dE6fG8hJ0kM2nP4qR6sU=",
     direct_endpoints: ["127.0.0.1:6868"],
@@ -126,7 +136,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     custom_direct_endpoint: null,
     via_ssh_tunnel: false,
     last_ping_ms: 14,
-    daemon_version: "0.11.0",
+    daemon_version: WORKSPACE_VERSION,
     os_arch: "linux/x86_64",
     daemon_pubkey_b64: "bN4pQ8rS2tU6vW0xY4zA8bC2dE6fG0hI4jK8lM2nO6p=",
     direct_endpoints: ["10.42.0.18:6868"],
@@ -152,7 +162,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     custom_direct_endpoint: null,
     via_ssh_tunnel: true,
     last_ping_ms: 28,
-    daemon_version: "0.11.0",
+    daemon_version: WORKSPACE_VERSION,
     os_arch: "linux/x86_64",
     daemon_pubkey_b64: "qR8sT2uV6wX0yZ4aB8cD2eF6gH0iJ4kL8mN2oP6qR0s=",
     direct_endpoints: [],
@@ -178,7 +188,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
   const wsLinuxWorktree = {
     workspace_id: "ws_linux_wt",
     cwd: "/srv/builds/orbit-wt-e2ee",
-    title: "orbit-core",
+    title: "relay",
     is_worktree: true,
     git_branch: "feat/e2ee-rotation",
     archived_at: null,
@@ -187,7 +197,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
   const wsGpuBench = {
     workspace_id: "ws_gpu_wasm",
     cwd: "/workspace/orbit-web",
-    title: "orbit-wasm-pwa",
+    title: "web",
     is_worktree: false,
     git_branch: "main",
     archived_at: null,
@@ -404,7 +414,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     read_seq: 42,
     handle: "chief-of-staff",
     worktree_branch: "feat/e2ee-rotation",
-    task_summary: "Coordinating v0.11.0 across 3 fleet hosts",
+    task_summary: `Coordinating ${SHOWCASE_VERSION} across 3 fleet hosts`,
     created_at_rfc3339: isoAgo(1800),
     updated_at_rfc3339: isoAgo(12),
     is_pinned: true,
@@ -492,7 +502,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     agent_id: "ag_linux_deploy",
     workspace_id: "ws_linux_wt",
     cwd: "/srv/builds/orbit-wt-e2ee",
-    title: "Rotate Relay Pubkey & Deploy",
+    title: "Rotate Relay Pubkey",
     provider: "codex",
     provider_label: "Codex",
     model: "gpt-6.2-astra",
@@ -517,7 +527,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     agent_id: "ag_linux_ci_watch",
     workspace_id: "ws_linux_wt",
     cwd: "/srv/builds/orbit-wt-e2ee",
-    title: "PR #68 CI & Patrol Monitor",
+    title: "PR #225 CI & Patrol Monitor",
     provider: "claude_code",
     provider_label: "Claude Code",
     model: "claude-sonnet-5-5",
@@ -883,7 +893,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
       child_agent_id: "ag_sub_wasm_gpu",
       role: "WASM & Patrol Audit · gpu-h100-cloud (Antigravity)",
       prompt_preview:
-        "Verify orbit-client-core WASM bundle handshake and run Two-Stage Orbit Patrol on PR #68.",
+        "Verify orbit-client-core WASM bundle handshake and run Two-Stage Orbit Patrol on PR #225.",
     },
     diff_files: [],
     timestamp_ms: now - 375_000,
@@ -1013,8 +1023,8 @@ export function buildShowcaseFixture(theme, opts = {}) {
   };
 
   const turn1PromptText = interactiveDemo
-    ? "Ship v0.11.0 across the fleet: Codex builds & runs Cargo E2E on linux-build-01, Claude Code audits Noise_NKpsk0 on Mac Studio, and Antigravity verifies WASM on gpu-h100. Ping me on Slack only for high-risk actions."
-    : "Coordinate the v0.11.0 security release across the fleet: run Codex on linux-build-01 to implement and execute cargo E2E, hand off to Claude Code on Mac Studio for Noise_NKpsk0 crypto review, and verify the WASM client on gpu-h100-cloud. Only ping me on Slack for Tier-3 approvals.";
+    ? `Ship ${SHOWCASE_VERSION} across the fleet: Codex runs Cargo E2E on linux-build-01, Claude Code audits Noise_NKpsk0 on Mac Studio, and Antigravity verifies WASM on gpu-h100. Ping me on Slack only for Tier-3 approvals.`
+    : `Coordinate ${SHOWCASE_VERSION} across the fleet: Codex runs Cargo E2E on linux-build-01, Claude Code audits Noise_NKpsk0 on Mac Studio, and Antigravity verifies WASM on gpu-h100-cloud. Only ping me on Slack for Tier-3 approvals.`;
 
   const turn1 = {
     key: "turn-0",
@@ -1077,7 +1087,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
 
   const insights = {
     outline_prompts: [
-      { seq: 20, preview: "Coordinate the v0.11.0 security release across the fleet" },
+      { seq: 20, preview: `Coordinate ${SHOWCASE_VERSION} across the fleet` },
     ],
     plan_steps: [
       {
@@ -1101,7 +1111,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
       },
       {
         id: "plan_4",
-        title: "Approve Tier-3 relay key rotation & tag v0.11.0",
+        title: `Approve Tier-3 relay key rotation & tag ${SHOWCASE_VERSION}`,
         status: "pending",
         updated_seq: 36,
       },
@@ -1156,7 +1166,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
       {
         id: "call_sub_gpu",
         role: "WASM & Patrol Audit · gpu-h100-cloud",
-        prompt_preview: "Verify WASM client bundle & Orbit Patrol PR #68",
+        prompt_preview: "Verify WASM client bundle & Orbit Patrol PR #225",
         status: "completed",
         child_agent_id: "ag_sub_wasm_gpu",
         last_seq: 33,
@@ -1165,8 +1175,8 @@ export function buildShowcaseFixture(theme, opts = {}) {
     detected_local_urls: [],
     pull_requests: [
       {
-        url: "https://github.com/danielgaoyy/orbit/pull/68",
-        number: 68,
+        url: "https://github.com/danielgaoyy/orbit/pull/225",
+        number: 225,
         repo: "danielgaoyy/orbit",
         title: "feat(security): Noise_NKpsk0 rotation & Tier-3 IM escalation",
         last_seq: 34,
@@ -1215,7 +1225,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
       {
         id: "proj_linux_orbit",
         host_id: "host_linux_build",
-        name: "orbit-core",
+        name: "relay",
         primary_cwd: "/srv/builds/orbit-wt-e2ee",
         directories: ["/srv/builds/orbit-wt-e2ee"],
         git_branch: "feat/e2ee-rotation",
@@ -1237,7 +1247,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
       {
         id: "proj_gpu_wasm",
         host_id: "host_gpu_cloud",
-        name: "orbit-wasm-pwa",
+        name: "web",
         primary_cwd: "/workspace/orbit-web",
         directories: ["/workspace/orbit-web"],
         git_branch: "main",
@@ -1418,12 +1428,12 @@ export function buildShowcaseFixture(theme, opts = {}) {
 
   const pendingRelayPerm = {
     agent_id: "ag_linux_deploy",
-    agent_title: "Rotate Relay Pubkey & Deploy",
-    request_id: "perm_relay_rekey_v011",
-    title: "Tier-3 Approval: Rotate production Noise_NKpsk0 relay pubkey & tag v0.11.0",
+    agent_title: "Rotate Relay Pubkey",
+    request_id: "perm_relay_rekey",
+    title: `Tier-3 Approval: Rotate production Noise_NKpsk0 pairing secret & tag ${SHOWCASE_VERSION}`,
     detail: {
       kind: "command",
-      command: "orbit relay rekey --host linux-build-01 && git push origin v0.11.0",
+      command: `orbit pair --rotate-secret && git push origin ${SHOWCASE_VERSION}`,
       cwd: "/srv/builds/orbit-wt-e2ee",
     },
     allowed_decisions: ["allow_once", "deny"],
@@ -1454,10 +1464,10 @@ export function buildShowcaseFixture(theme, opts = {}) {
         makeSimpleTurn(
           "turn-deploy",
           10,
-          "Rotate the Noise_NKpsk0 blind-relay pubkey on linux-build-01 after Claude Code's crypto audit passes, and push v0.11.0.",
+          `Rotate the Noise_NKpsk0 pairing secret on linux-build-01 after Claude Code's crypto audit passes, and push ${SHOWCASE_VERSION}.`,
           [
             "Codex finished the isolated worktree build (1,061 tests passed) and Claude Code signed off on the Curve25519 contributory check.",
-            "Pushing annotated tag v0.11.0 and rotating the live relay pubkey triggered Guardian Tier-3 policy — confirm below or tap Approve in Slack.",
+            `Pushing annotated tag ${SHOWCASE_VERSION} and rotating the pairing secret triggered Guardian Tier-3 policy — confirm below or tap Approve in Slack.`,
           ],
         ),
       ],
@@ -1490,7 +1500,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
         makeSimpleTurn(
           "turn-patrol",
           7,
-          "Watch PR #68 CI checks with a zero-burn conditional timer and run Two-Stage Orbit Patrol on the immutable Git blob.",
+          "Watch PR #225 CI checks with a zero-burn conditional timer and run Two-Stage Orbit Patrol on the immutable Git blob.",
           [
             "Stage 1 Static Scan completed in 18ms across 42 changed files (0 leaked secrets, 0 unsafe blocks).",
             "Stage 2 Adversarial Audit verified all Noise_NKpsk0 rekeying paths and armed a conditional wakeup timer (0 idle tokens while waiting for CI).",
@@ -1525,7 +1535,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     locale: "en",
     theme,
     sidebarOpen: true,
-    sidebarWidth: 252,
+    sidebarWidth: 264,
     sidePanelWidth: 440,
     overviewDesktopOpenPref: interactiveDemo,
     diffLayout: "unified",
@@ -1669,9 +1679,9 @@ export function buildShowcaseFixture(theme, opts = {}) {
             return null;
           }
           case "get_bridge_info":
-            return { protocol_version: 2, core_version: "0.11.0", capabilities: [] };
+            return { protocol_version: 2, core_version: ${JSON.stringify(WORKSPACE_VERSION)}, capabilities: [] };
           case "get_app_version":
-            return "0.11.0";
+            return ${JSON.stringify(WORKSPACE_VERSION)};
           case "get_local_machine_info":
             return {
               hostname: "mac-studio.local",
@@ -1757,7 +1767,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
                   kind: "timer",
                   host_id: "host_linux_build",
                   agent_id: "ag_linux_ci_watch",
-                  title: "Watch PR #68 CI checks",
+                  title: "Watch PR #225 CI checks",
                   detail: "Wake when CI finishes",
                   due_at_ms: now + 180_000,
                 },
@@ -2488,6 +2498,17 @@ async function captureTheme({ port, serverUrl, theme, outputPaths }) {
           document.body.appendChild(dots);
         }
 
+        // Frame Turn 1 cleanly from the top so the user prompt bubble is never clipped.
+        const stageEl = document.querySelector('[data-orbit-stage="true"]');
+        if (stageEl) {
+          const scroller =
+            stageEl.querySelector('[data-slot="scroll-area-viewport"]') ||
+            Array.from(stageEl.querySelectorAll("div")).find(
+              (el) => el.scrollHeight > el.clientHeight + 4 && getComputedStyle(el).overflowY !== "hidden",
+            );
+          if (scroller) scroller.scrollTop = 0;
+        }
+
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const bodyText = document.body?.innerText || "";
         return {
@@ -2571,7 +2592,6 @@ async function main() {
       theme: "dark",
       outputPaths: [
         path.join(DOCS_ASSETS_DIR, "orbit-desktop-dark.png"),
-        path.join(DOCS_SITE_IMAGES_DIR, "orbit-desktop-dark.png"),
       ],
     });
 
@@ -2581,7 +2601,6 @@ async function main() {
       theme: "light",
       outputPaths: [
         path.join(DOCS_ASSETS_DIR, "orbit-desktop-light.png"),
-        path.join(DOCS_SITE_IMAGES_DIR, "orbit-desktop-light.png"),
       ],
     });
   } finally {

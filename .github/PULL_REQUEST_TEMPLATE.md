@@ -5,30 +5,34 @@
 ## Areas Affected
 
 - [ ] Rust workspace (`crates/*`)
-- [ ] Desktop frontend (`apps/desktop/src`)
-- [ ] Desktop Tauri Rust backend (`apps/desktop/src-tauri`)
+- [ ] Desktop app (`apps/desktop`)
+- [ ] Web WASM PWA (`apps/web`)
 - [ ] Mobile client (`apps/ios`, `apps/android`, or `apps/harmony`)
-- [ ] Deploy scripts / CI / Documentation
+- [ ] Documentation / Website (`docs/`, `apps/docs/`)
+- [ ] Deploy scripts / CI (`.github/`, `deploy/`, `scripts/`)
 
-## Architecture & Safety Checklist
+## Architecture, Safety & AI Disclosure
 
-- [ ] Pre-read the required authoritative domain documentation / Skill per `AGENTS.md` and `docs/INDEX.md` before editing.
-- [ ] Synced affected docs and `docs/INDEX.md` in this PR if architecture, wire/FFI/store contracts, design rules, or CI jobs changed (and verified `bash scripts/check-docs-index.sh`).
-- [ ] Respects `AGENTS.md` redlines: single static binary, shim process isolation, multi-host fleet compatibility, and zero-knowledge E2EE boundaries.
+- [ ] Preserves core invariants in `AGENTS.md` (single static binary, shim process isolation, multi-host fleet compatibility, zero-knowledge E2EE boundaries).
 - [ ] No `unsafe` code (`unsafe_code = "deny"`) and no new `.unwrap()` calls in production Rust paths.
 - [ ] No secrets or credentials passed via process `argv` or logged in plaintext.
+- [ ] Updated affected docs in `docs/` (and `docs/README.md` if adding/renaming docs) when contracts, design rules, or CI jobs changed.
 - [ ] If Desktop UI copy changed, kept `en`, `zh-CN`, and `ja` i18n catalogs in sync.
-- [ ] If this is a release PR (`chore(release): prepare vX.Y.Z`), followed `docs/engineering/git-pr-release-workflow.md` (PR merges to `main` cleanly before any `v*` tag is created).
+- [ ] **AI assistance**: If non-trivial code or tests were AI-assisted, I have disclosed the tools used above, understand every line changed, and verified the behavior locally (see `CONTRIBUTING.md`).
+- [ ] If this is a release PR (`chore(release): prepare vX.Y.Z`), followed `docs/engineering/release-workflow.md`.
 
 ## Verification
 
-<!-- Check all verifications run locally and summarize any platform-specific notes. -->
+<!-- Check all verifications relevant to your changes. Platform-specific builds are only needed when touching that platform. -->
 
-- [ ] `cargo fmt --all -- --check` and `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check`
-- [ ] `node scripts/check-version-sync.mjs && node scripts/check-desktop-guards.mjs && node scripts/check-mobile-guards.mjs`
-- [ ] `bash scripts/check-ohos-dts-sync.sh` and `bash scripts/sync-bindings.sh --check` (when FFI/Core/DTO changed)
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace` (or targeted crate tests for scoped changes)
-- [ ] Desktop: `npm test` (covers all `src/**/*.test.ts`), `npm run build`, `npm run test:smoke`
-- [ ] Tauri Rust: `cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings` & `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`
-- [ ] Installer & release verification scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh`
+### Core Checks (run what applies)
+- [ ] `bash scripts/check-docs-index.sh`
+- [ ] `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] `TMPDIR=/tmp cargo test --workspace -- --test-threads=4` (or targeted crate tests)
+- [ ] Desktop: `(cd apps/desktop && npm test && npm run build && npm run test:smoke)`
+
+### Platform / Contract Checks (only if modifying those areas)
+- [ ] Tauri Rust: `cargo fmt / clippy / test --manifest-path apps/desktop/src-tauri/Cargo.toml`
+- [ ] FFI / Bindings: `bash scripts/sync-bindings.sh --check` and `bash scripts/check-ohos-dts-sync.sh`
+- [ ] Guardrails / Version Sync: `node scripts/check-version-sync.mjs && node scripts/check-desktop-guards.mjs && node scripts/check-mobile-guards.mjs`
+- [ ] Installer scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh`

@@ -1,17 +1,22 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/orbit-mark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand/orbit-mark-light.svg" />
+  <img alt="Orbit" src="docs/assets/brand/orbit-mark-light.svg" width="56" height="56" />
+</picture>
+
 # Orbit
 
 **One Personal Agent. Every machine in your fleet.**
 
-A pure-Rust, low-latency, multi-host orchestration engine and cross-platform native control plane for AI coding agents.
+Pure-Rust multi-host control plane for Claude Code, Codex, Antigravity, and 34+ coding agents.
 
-**English** | [简体中文](README.zh-CN.md) · [Documentation & Showcase](https://danielgaoyy.github.io/orbit/)
+**English** | [简体中文](README.zh-CN.md) · [Docs](https://danielgaoyy.github.io/orbit/) · [Download](https://danielgaoyy.github.io/orbit/download/) · [Changelog](CHANGELOG.md)
 
-[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-14161D.svg)](LICENSE)
-[![Pure Rust](https://img.shields.io/badge/core-Pure%20Rust-14161D.svg)](ARCHITECTURE.md)
-[![E2EE](https://img.shields.io/badge/E2EE-Noise__NKpsk0-0F7B55.svg)](SECURITY.md)
-[![Single Binary](https://img.shields.io/badge/runtime-Zero%20Node%20%2F%20Python-2563EB.svg)](docs/architecture/daemon-shim-providers.md)
+[![Release](https://img.shields.io/github/v/release/danielgaoyy/orbit?style=flat&label=release&labelColor=1F232B&color=0F7B55)](https://github.com/danielgaoyy/orbit/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/danielgaoyy/orbit/ci.yml?branch=main&style=flat&label=CI&labelColor=1F232B)](https://github.com/danielgaoyy/orbit/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-475569?style=flat&labelColor=1F232B)](LICENSE-MIT)
 
 </div>
 
@@ -19,28 +24,97 @@ A pure-Rust, low-latency, multi-host orchestration engine and cross-platform nat
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/orbit-desktop-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/orbit-desktop-light.png" />
-    <img alt="Orbit Desktop showing multi-host fleet sidebar, Personal Agent orchestrating 3 cross-host subagents, Plan shelf, and syntax-highlighted Git Review Diff" src="docs/assets/orbit-desktop-dark.png" width="100%" />
+    <img alt="Orbit Desktop showing multi-host fleet sidebar, Personal Agent orchestrating cross-host subagents, Plan shelf, and Tier-3 Briefing approval rail" src="docs/assets/orbit-desktop-dark.png" width="100%" />
   </picture>
 </p>
 
-> Capture both themes reproducibly at 2× Retina via `node apps/desktop/scripts/capture-showcase-screenshots.mjs`.
+---
+
+## What Is Orbit?
+
+Orbit does **not** lock you into one LLM vendor or wrap a single local terminal tab. It runs as a single static Rust binary on every machine you own — your Mac, Linux build servers, and cloud GPUs — and unifies your existing coding-agent CLIs under **one persistent Personal Agent** and **five native clients**.
+
+| | Single-Host CLI / `tmux` | Cloud SaaS Agent | **Orbit** |
+| --- | --- | --- | --- |
+| **Execution scope** | One terminal tab on one machine | Remote vendor sandbox | **Your own Mac + Linux + GPU fleet** |
+| **Provider lock-in** | Single vendor CLI | Single platform | **Claude Code, Codex, Antigravity, Pi & 34+ ACP** |
+| **Session resilience** | Dies on restart or SSH drop | Cloud-hosted | **Detached `orbit shim` survives daemon upgrades** |
+| **Privacy & network** | Manual SSH / port forwarding | Code uploaded to third party | **Loopback-default + `Noise_NKpsk0` E2EE + BYO Relay** |
+| **Mobile & IM control** | None | Proprietary web app | **Native Desktop, Web PWA, iOS, Android, HarmonyOS & IM cards** |
 
 ---
 
-## Why Orbit?
+## Highlights
 
-Most AI coding tools wrap a single local terminal tab. **Orbit** gives you **one persistent Personal Agent** (your AI chief of staff) that dispatches Claude Code, Codex, Antigravity, and 34+ ACP coding agents across your Mac Studio, Linux build servers, and cloud GPUs simultaneously—over zero-knowledge end-to-end encrypted links—and interrupts you only when a **Tier-3 human decision** is required.
+- **Single static Rust binary** — Bundles `daemon`, `shim`, `relay`, `pair`, `doctor`, `audit`, `migrate`, `plugin`, and `voice` with zero Node.js or Python runtime dependencies.
+- **Persistent Personal Agent & zero-webhook IM** — Elect any online host as your global coordinator to dispatch parallel workers in isolated Git worktrees, coordinate via CAS-protected `BOARD.md`, and escalate irreversible **Tier-3 approvals** to Desktop, Mobile, Slack Socket Mode, Discord Gateway, or Feishu/Lark behind NATs.
+- **Zero-downtime shim isolation** — Every agent session and raw PTY runs inside a detached `orbit shim` process. Upgrading or restarting `orbit daemon` never kills live sessions.
+- **Zero-knowledge multi-host mesh** — Happy-Eyeballs racing across direct LAN, Tailscale/SSH, Peer-Bridge multi-hop tunnels, and a `< 6 MB` blind relay (TCP or zero-inbound-port Cloudflare Tunnel), plus encrypted GitHub Secret Gist Cloud Sync.
+- **Kernel sandboxes & tamper-evident audit chain** — Confines agent workloads via macOS Seatbelt and Linux `bubblewrap` (with default-on copy-on-write/read-only isolation for `/btw` side questions), pins DNS in a session Egress Proxy, and signs every security event with Ed25519 + SHA-256 (`orbit audit verify`).
+- **10-role routing & multi-account failover** — Routes subtasks across Orchestrator/Executor roles and supports up to 3 isolated account slots per provider with in-place failover when quotas exhaust.
+- **Full engineering loop & offline voice** — CodeMirror 6 + remote LSP + FIM ghost text, warm `/btw` side questions, conversation & file rewind, 3-way Git conflict resolution, Two-Stage **Orbit Patrol** PR review, Git-friendly `.orbit/memory/` (FTS5 + RRF), sandboxed `wasmi` WASM plugins, and on-device Whisper voice input.
+
+---
+
+## Quick Start
+
+### 1. Install Orbit
+
+- **Desktop & Mobile Apps**: Download prebuilt installers for macOS (`.dmg`), Linux (`.deb`), Windows (`.msi` / `.exe`), Android (`.apk`), and HarmonyOS (`.hap`) from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) or the [Download page](https://danielgaoyy.github.io/orbit/download/).
+- **Host CLI / Daemon / Relay (macOS & Linux)**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
+```
+
+- **Windows CLI**: Download `orbit-windows-x86_64.exe` from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases), verify against `SHA256SUMS.txt`, add it to `PATH`, and run `orbit daemon up` (or `orbit daemon up --service` for Windows SCM).
+
+> Forks and organizations can override the release repository via `ORBIT_GITHUB_REPO=owner/repo`.
+
+### 2. Start & Pair Your First Host
+
+```bash
+orbit doctor        # Verify host keys, sandbox backend, and installed AI CLIs
+orbit daemon up     # Start the persistent loopback daemon on 127.0.0.1:6868
+orbit pair          # Print an orbit://pair/... URI and scannable terminal QR code
+```
+
+Launch **Orbit Desktop** (auto-discovers `127.0.0.1:6868`) or scan the QR code from **iOS**, **Android**, **HarmonyOS**, or the **Web WASM PWA**.
+
+### 3. Everyday Workflows & Optional Off-LAN Relay
+
+```bash
+# Run an agent in an isolated Git worktree and stream output
+orbit run -p claude --worktree "Audit auth token rotation and add regression tests"
+
+# Run Two-Stage Orbit Patrol PR review or verify the signed host audit chain
+orbit review-pr
+orbit audit verify
+
+# Optional: Expose a zero-inbound-port blind relay (or use `orbit relay up --port 7878`)
+orbit relay tunnel --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
+orbit use-relay <YOUR_RELAY_URL>
+
+# Optional: Sync your encrypted host fleet across devices via GitHub Secret Gist
+orbit login --mesh
+```
+
+See [deploy/README.md](deploy/README.md) for full self-hosted relay and firewall setup, or the [5-Minute Quickstart Guide](https://danielgaoyy.github.io/orbit/getting-started/quickstart/) for Personal Agent and IM setup.
+
+---
+
+## How It Works
 
 ```mermaid
 flowchart TB
-  Human["You · Feishu / Slack / Discord (Zero-Webhook) · Desktop · Mobile · Offline Voice"]
-  PA["Personal Agent (Chief of Staff)\nGlobal Fleet Context · Conditional Wakeup Timers · Tier-2 Pre-Review"]
-  E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs Direct LAN / SSH / Tailscale or Blind <6MB Relay"]
+  Human["You · Desktop · Web PWA · iOS / Android / HarmonyOS · Slack / Discord / Feishu"]
+  PA["Personal Agent (Global Coordinator)\nLive Fleet Context · Conditional Timers · 3-Tier Guardian"]
+  E2EE["Noise_NKpsk0_25519_ChaChaPoly_SHA256\nHappy-Eyeballs Direct LAN / Tailscale / SSH or <6 MB Blind Relay"]
 
-  H1["Mac Studio\nClaude Code · Direct 1ms\norbit shim (setsid)"]
-  H2["linux-build-01\nCodex · Isolated Worktree\norbit shim (setsid)"]
-  H3["gpu-h100-cloud\nAntigravity · SSH+Relay\norbit shim (setsid)"]
-  H4["ACP Subagents (34+ Registry)\nParallel BOARD.md · Worktrees\norbit shim (setsid)"]
+  H1["Mac Studio\nClaude Code · 1 ms LAN\norbit shim (detached)"]
+  H2["linux-build-01\nCodex · Git Worktree\norbit shim (detached)"]
+  H3["gpu-h100-cloud\nAntigravity · SSH + Relay\norbit shim (detached)"]
+  H4["34+ ACP Agents\nShared BOARD.md · Worktrees\norbit shim (detached)"]
 
   Human <-->|"Intent & Tier-3 Approvals"| PA
   PA <--> E2EE
@@ -52,132 +126,62 @@ flowchart TB
 
 ---
 
-## Five Native Clients, One Rust ViewModel
+## Clients & Supported Platforms
 
-All connection pooling, encryption, SQLite WAL persistence, Markdown/GFM AST parsing, light/dark syntax highlighting, structured Git diffs, Mermaid/DOT diagram rendering, and VT100 terminal emulation live once in `crates/orbit-client-core`:
+All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, syntax highlighting, structured Git diffs, Mermaid/DOT diagram rendering, binary media streaming, and VT100 terminal grids live once in [`crates/orbit-client-core`](crates/orbit-client-core).
 
-- **Desktop (macOS / Linux / Windows)**: Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 + Base UI + CodeMirror 6 + `@xterm/xterm` WebGL (`apps/desktop`) with guided onboarding, live provider probing, pure-Rust QR pairing, system tray, and `en` / `zh-CN` / `ja` localization.
-- **Web WASM PWA**: Browser and installable PWA powered by `orbit-client-core` compiled to WebAssembly with in-browser `Noise_NKpsk0` E2EE.
-- **iOS (`16.4+`)**: Native Swift + SwiftUI + Live Activity (`apps/ios`), linked via Mozilla UniFFI.
-- **Android (`API 29–36`)**: Native Kotlin 2.1 + Jetpack Compose Material 3 (`apps/android`), linked via Mozilla UniFFI.
-- **HarmonyOS (`7.0+ / API 26`)**: Native Stage Model + ArkTS + ArkUI V2 (`apps/harmony`), linked via `ohos-rs` N-API.
-- **CLI**: Single static `orbit` binary (`crates/orbit-cli`) with zero Node.js or Python runtime dependencies.
-
----
-
-## Core Differentiators
-
-### Personal Agent & Zero-Webhook IM Orchestration
-- Elect any always-on machine as your global **Personal Agent** (`AgentRole::PersonalRouter`). It aggregates live `<orbit-fleet-state>` / `<orbit-fleet-delta>` across all online hosts, inspects remote repo context via `orbit_control` without SSH, forks parallel workers into isolated Git worktrees (`BOARD.md` CAS + historical `@handle` aliases), and arms non-blocking conditional wakeup timers.
-- Pure-Rust outbound long connections wire **Feishu / Lark WebSocket**, **Slack Socket Mode**, and **Discord Gateway v10** behind NATs with **zero public webhooks**—delivering interactive cards for protocol-hard-blocked Tier-3 human decisions.
-
-### Single Static Binary & Zero-Downtime Shim Isolation
-- One static `orbit` executable bundles `daemon`, `shim`, `relay`, `pair`, `doctor`, `audit`, `migrate`, and full orchestration CLI commands.
-- Stateful agent sessions (`Claude Code`, `Codex`, `Antigravity`, `Pi`, and `34+` ACP Registry agents) and detached raw PTYs run inside `setsid` `orbit shim` processes over `$ORBIT_HOME/shims/*.sock`. Upgrading or restarting `orbit daemon` keeps active sessions running uninterrupted.
-
-### Multi-Host Fleet & Zero-Knowledge Defense in Depth
-- **Loopback-by-default & E2EE**: Daemon binds `127.0.0.1:6868` with persisted `pairing_secret` and anti-CSWSH `Origin` validation. Remote traffic uses `Noise_NKpsk0_25519_ChaChaPoly_SHA256` (`orbit-relay-e2ee/2`) with contributory X25519 checks, `Noise_NK` PoP control channels, Peer-Bridge multi-hop SSRF-guarded tunnels, and `Argon2id` + `AES-256-GCM` GitHub Secret Gist Cloud Sync.
-- **OS Kernel Sandbox & Audit Chain**: Confines agent workloads via macOS Seatbelt / Linux `bubblewrap` namespaces (`workspace_write` / `strict_read_only`), protects SSH/AWS/GnuPG/Kube/Orbit credentials, pins DNS in a session-local Egress Proxy, enforces 3-Tier Guardian + persistent permission rules, and signs every security event into an Ed25519 + SHA-256 `security_audit_chain` (`orbit audit verify`). See [SECURITY.md](SECURITY.md).
-
-### Cross-Provider Memory, WASM Plugins, Code Loop & Offline Voice
-- **Markdown-First Project Memory**: Stores team-editable `.orbit/memory/*.md` indexed offline via SQLite FTS5 + 256-dim cosine RRF (`k = 60`), auto-invalidated on bound file changes and shared across every provider via `orbit_memory`.
-- **Sandboxed `wasmi` WASM Plugins**: Capability-scoped WebAssembly extensions (`orbit_plugin`) with declarative cross-platform UI and SEP-1865 MCP Apps (`ui://`).
-- **Full Engineering Loop**: CodeMirror 6 + remote LSP + FIM ghost text prediction, interactive Conversation & File Rewind (`rewind_agent`), Stash / Rebase / 3-Way Git Conflict Resolver, Two-Stage **Orbit Patrol** PR review, and Codex-style on-device Whisper **Offline Voice**.
-
----
-
-## Quick Start
-
-### 1. Install the `orbit` CLI / Daemon / Relay (Linux & macOS)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
-```
-
-> Forks and organizations can override the release repository with `ORBIT_GITHUB_REPO=owner/repo` (for both installer scripts and compiled binaries).
-
-### 2. Inspect Host Readiness & Start the Daemon
-
-```bash
-orbit doctor        # Inspect identity keys, sandbox backend, and detected coding-agent CLIs
-orbit daemon up     # Install and start the persistent loopback daemon (127.0.0.1:6868)
-orbit pair          # Print an orbit://pair/... URI (or scan the QR code in Orbit Desktop/Mobile)
-```
-
-### 3. Optional: Self-Hosted Zero-Knowledge Relay (BYOR) & Cloud Sync
-
-```bash
-# On a cloud VM or bastion host
-orbit relay up --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
-
-# On each workstation / Devbox / Mac Studio
-orbit use-relay <YOUR_RELAY_HOST>:7878
-
-# Sync encrypted host directory & mesh across devices via GitHub Secret Gist
-orbit login --mesh
-```
-
-See [deploy/README.md](deploy/README.md) for full relay and firewall setup instructions.
+| Platform | Target Baseline | Stack & Bridge | Directory |
+| --- | --- | --- | --- |
+| **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **Web PWA** | Modern desktop & mobile browsers | React 19 + `orbit-client-wasm` (`Noise_NKpsk0` in WASM) | [`apps/web`](apps/web) |
+| **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
+| **Android** | Android 10+ (`API 29–36`) | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
+| **HarmonyOS** | HarmonyOS `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
+| **Host CLI** | macOS, Linux (`x64`/`arm64`), Windows (`x64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 
 ## Building from Source
 
-### Rust Workspace
+Requires Rust stable (Edition 2024) and Node.js 22+ (for Desktop / Web / Docs). See [CONTRIBUTING.md](CONTRIBUTING.md) for platform SDK prerequisites.
+
+<details>
+<summary>Show build commands for Rust Workspace, Desktop, Web PWA, Docs, and Mobile</summary>
 
 ```bash
+# Rust workspace (format, strict clippy, full tests)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 TMPDIR=/tmp cargo test --workspace -- --test-threads=4
-```
 
-### Desktop App (macOS / Linux / Windows — Tauri v2)
+# Desktop app (Tauri v2)
+cd apps/desktop && npm ci && npm test
+npm run tauri dev      # Local dev (auto-discovers 127.0.0.1:6868)
+npm run tauri build    # Native installer (.dmg / .deb / .msi / .exe)
 
-```bash
-cd apps/desktop
-npm ci
-node --experimental-strip-types --test "src/**/*.test.ts"
-npm run tauri dev     # Launch desktop app (auto-discovers local 127.0.0.1:6868 daemon)
-npm run tauri build   # Build native installer (.dmg / .deb / .msi / .exe)
-```
+# Web WASM PWA
+rustup target add wasm32-unknown-unknown
+(cd apps/web && npm ci && npm run build)
 
-### Bilingual Showcase & Documentation Site (`apps/docs`)
+# Bilingual documentation site (Astro Starlight + Pagefind)
+(cd apps/docs && npm ci && npm run dev)
 
-```bash
-cd apps/docs
-npm install
-npm run dev           # Local preview (EN at / · 简体中文 at /zh-cn/)
-npm run build         # Production static build + Pagefind CJK search index
-```
-
-### Mobile Clients
-
-```bash
-# iOS (16.4+, SwiftUI + UniFFI)
-./apps/ios/scripts/build-rust-xcframework.sh
-cd apps/ios && xcodegen generate && open OrbitMobile.xcodeproj
-
-# Android (API 29-36, Jetpack Compose + UniFFI)
-./apps/android/scripts/build-rust-android.sh
-cd apps/android && gradle assembleDebug --no-daemon
-
-# HarmonyOS 7+ (API 26+, ArkTS + ArkUI V2 + N-API)
+# Native mobile clients
+./apps/ios/scripts/build-rust-xcframework.sh && (cd apps/ios && xcodegen generate)
+./apps/android/scripts/build-rust-android.sh && (cd apps/android && gradle assembleDebug --no-daemon)
 ./apps/harmony/scripts/build-rust-ohos.sh
 ```
+
+</details>
 
 ---
 
 ## Documentation & Community
 
-- [README.zh-CN.md](README.zh-CN.md) — 简体中文项目总览
-- [apps/docs/README.md](apps/docs/README.md) — Bilingual Astro Starlight Showcase & Documentation Site (EN + zh-CN)
-- [docs/INDEX.md](docs/INDEX.md) — Authoritative registry & task routing index for all Orbit specs, skills, and scoped `AGENTS.md`
-- [ARCHITECTURE.md](ARCHITECTURE.md) — System design, process isolation, and crate topology
-- [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, architecture redlines, and PR checklist
-- [SECURITY.md](SECURITY.md) — Threat model, cryptographic design, and private vulnerability reporting
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community standards (Contributor Covenant v2.1)
-- [deploy/README.md](deploy/README.md) — Self-hosted Relay & service supervision guide
+- **User Guides**: [Orbit Documentation Site (EN / 中文)](https://danielgaoyy.github.io/orbit/) · [Self-Hosted Relay Guide](deploy/README.md) · [Getting Help](.github/SUPPORT.md)
+- **Engineering & Security**: [ARCHITECTURE.md](ARCHITECTURE.md) · [SECURITY.md](SECURITY.md) · [Documentation Index](docs/README.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## License
 
-Dual-licensed under [MIT](LICENSE) or [Apache-2.0](LICENSE-APACHE).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

@@ -21,6 +21,7 @@ VERSION_BUMP_FILES = {
     "apps/desktop/package-lock.json",
     "apps/docs/package.json",
     "apps/docs/package-lock.json",
+    "apps/docs/src/data/landing-copy.ts",
     "apps/desktop/src-tauri/Cargo.toml",
     "apps/desktop/src-tauri/Cargo.lock",
     "apps/desktop/src-tauri/tauri.conf.json",
@@ -39,13 +40,15 @@ SENSITIVE_VERSION_FILES = {
     "apps/desktop/src/components/settings/general-section.tsx",
     "apps/desktop/src/lib/ipc/client.ts",
     "apps/desktop/scripts/smoke-render.mjs",
+    "apps/docs/src/data/landing-copy.ts",
     "apps/ios/Sources/Store/OrbitIosStore.swift",
 }
 
 VERSION_LINE_RE = re.compile(
     r'(version\s*=\s*"\d+\.\d+\.\d+"|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
     r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
-    r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+")'
+    r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
+    r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
 
 

@@ -1682,7 +1682,7 @@ body:has(.orbit-landing) .sl-markdown-content { margin-top: 0; }
 }
 
 /* ============================================================================
- * 4. iPhone 18 Pro Titanium Hardware Frames + Dynamic Island
+ * 4. iPhone Pro Titanium Hardware Frames + Dynamic Island
  * ============================================================================ */
 .orbit-hw-trio {
   margin-top: 42px !important;
@@ -1706,7 +1706,7 @@ body:has(.orbit-landing) .sl-markdown-content { margin-top: 0; }
   padding-bottom: 16px;
 }
 
-/* Ultra-thin Grade-5 Black Titanium iPhone 18 Pro Chassis */
+/* Ultra-thin Grade-5 Black Titanium iPhone Pro Chassis */
 .hw-iphone18 {
   position: relative;
   width: 100%;
@@ -1774,7 +1774,7 @@ body:has(.orbit-landing) .sl-markdown-content { margin-top: 0; }
   object-fit: cover;
 }
 
-/* Authentic iPhone 18 Pro Dynamic Island Hardware Cutout + FaceTime Optical Lens */
+/* Authentic iPhone Pro Dynamic Island Hardware Cutout + FaceTime Optical Lens */
 .hw-island-pill {
   position: absolute;
   top: 1.48%;

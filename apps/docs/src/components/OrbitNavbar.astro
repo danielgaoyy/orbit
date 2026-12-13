@@ -18,7 +18,7 @@ const copy = getLandingCopy(lang, base, prefix);
 const cleanSlug = pageSlug.replace(/^\/+/, "");
 const enRoute = `${base}/${cleanSlug}`;
 const zhRoute = `${base}/zh-cn/${cleanSlug}`;
-const allReleasesUrl = "https://github.com/danielgaoyy/orbit/releases";
+const changelogUrl = "https://github.com/danielgaoyy/orbit/blob/main/CHANGELOG.md";
 const repoUrl = "https://github.com/danielgaoyy/orbit";
 ---
 
@@ -32,7 +32,7 @@ const repoUrl = "https://github.com/danielgaoyy/orbit";
     <div class="orbit-nav-right">
       <div class="orbit-nav-links">
         <a href={`${prefix}/getting-started/quickstart/`}>{copy.nav.docs}</a>
-        <a href={allReleasesUrl} target="_blank" rel="noopener noreferrer">{copy.nav.changelog}</a>
+        <a href={changelogUrl} target="_blank" rel="noopener noreferrer">{copy.nav.changelog}</a>
 
         <div class="orbit-nav-menu" data-nav-menu="community">
           <button

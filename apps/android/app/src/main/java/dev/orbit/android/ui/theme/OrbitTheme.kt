@@ -115,7 +115,7 @@ enum class OrbitAppearanceMode(
 }
 
 /**
- * STRICT INTEGER TYPOGRAPHY SCALE aligned with `.interface-design/system.md`:
+ * STRICT INTEGER TYPOGRAPHY SCALE aligned with `docs/design/desktop-design-system.md`:
  * - hero:    24sp / 30sp (-0.45sp tracking) — calm overview / empty-state hero
  * - title:   18sp / 24sp (-0.30sp tracking) — sheet headers & section anchors
  * - body:    15sp / 24sp                    — T1 Reading prose & composer input

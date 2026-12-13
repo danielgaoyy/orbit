@@ -28,7 +28,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /**
- * Canonical *Orbital Quiet Precision* motion tokens matching `.interface-design/system.md`
+ * Canonical *Orbital Quiet Precision* motion tokens matching `docs/design/desktop-design-system.md`
  * and `docs/design/README.md` (fast ease-out, compositor-only, reduced-motion compliant).
  */
 object OrbitMotion {

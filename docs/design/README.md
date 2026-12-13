@@ -27,7 +27,7 @@ Audit by **state change**, never by component list. For every transition—**app
 
 ### Seven Motion Standards
 1. **Explain, never decorate** — Motion clarifies origin, destination, and spatial relationship; never animate for ornament.
-2. **One unified language** — Use one shared set of curves, durations, and choreography across the entire app (defined in `.interface-design/system.md` / platform equivalents). Never invent one-off timings.
+2. **One unified language** — Use one shared set of curves, durations, and choreography across the entire app (defined in [`docs/design/desktop-design-system.md`](desktop-design-system.md) / platform equivalents). Never invent one-off timings.
 3. **Restraint** — Keep transitions fast, light, and out of the way. Repeated actions should be even faster; stillness beats unnecessary movement.
 4. **Direct and interruptible** — Drags and resizes track the pointer 1:1 with zero lag; new input mid-flight smoothly retargets the running animation.
 5. **Zero performance tax** — Animate compositor-only properties (`transform`, `opacity`) so long timelines stay locked at 60/120fps. Measure before shipping.
@@ -40,10 +40,10 @@ Audit by **state change**, never by component list. For every transition—**app
 
 Before modifying any UI, layout, token, or animation under `apps/`:
 
-1. Read [`.agents/skills/interface-design/SKILL.md`](../../.agents/skills/interface-design/SKILL.md) (craft methodology) and `.interface-design/system.md` (Desktop tokens, typography, motion tokens, and spatial contracts).
-2. On **Desktop (`apps/desktop`)**, read [`.agents/skills/shadcn/SKILL.md`](../../.agents/skills/shadcn/SKILL.md) and compose existing primitives in `src/components/ui/` (React 19 + Tailwind v4 + Base UI `@base-ui/react` + Lucide + `@xterm/xterm`). Default copy uses restrained English (`en.ts`) with strict 100% key/placeholder parity in `zh-CN.ts` and `ja.ts` (`i18n.test.ts`).
+1. Read [`docs/design/desktop-design-system.md`](desktop-design-system.md) (Desktop tokens, typography, motion tokens, and spatial contracts).
+2. On **Desktop (`apps/desktop`)**, compose existing primitives in `src/components/ui/` (React 19 + Tailwind v4 + Base UI `@base-ui/react` + Lucide + `@xterm/xterm`). Default copy uses restrained English (`en.ts`) with strict 100% key/placeholder parity in `zh-CN.ts` and `ja.ts` (`i18n.test.ts`).
 3. On **Mobile (`apps/ios`, `apps/android`, `apps/harmony`)**, follow native platform ergonomics (SwiftUI / Compose M3 / ArkUI V2) while preserving the same information architecture and principles above.
-4. Keep business logic out of views—follow [`docs/CLIENT_BRIDGE_ARCHITECTURE.md`](../CLIENT_BRIDGE_ARCHITECTURE.md) so `orbit-client-core` remains the single source of truth.
+4. Keep business logic out of views—follow [`docs/architecture/client-bridge.md`](../architecture/client-bridge.md) so `orbit-client-core` remains the single source of truth.
 
 ### Pre-Submit Verification
 - **Desktop**: `cd apps/desktop && npx tsc -p tsconfig.app.json --noEmit && node --experimental-strip-types --test "src/**/*.test.ts" && npm run build && npm run test:smoke` (`consoleErrors=0`).

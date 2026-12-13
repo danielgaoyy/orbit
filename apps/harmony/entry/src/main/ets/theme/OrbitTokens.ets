@@ -198,7 +198,7 @@ export class OrbitTokens {
   public static readonly SPACE_XL: number = 24;
   public static readonly SPACE_XXL: number = 32;
 
-  // Canonical Motion & Gesture Durations (ms) aligned with .interface-design/system.md
+  // Canonical Motion & Gesture Durations (ms) aligned with docs/design/desktop-design-system.md
   public static readonly DUR_FAST: number = 110;
   public static readonly DUR_UI: number = 150;
   public static readonly DUR_DISCLOSURE: number = 180;

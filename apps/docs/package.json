@@ -4,6 +4,10 @@
   "version": "0.15.16",
   "private": true,
   "scripts": {
+    "sync-assets": "node scripts/sync-assets.mjs",
+    "predev": "node scripts/sync-assets.mjs",
+    "prestart": "node scripts/sync-assets.mjs",
+    "prebuild": "node scripts/sync-assets.mjs",
     "dev": "astro dev",
     "start": "astro dev",
     "build": "astro build",

@@ -1933,7 +1933,7 @@ internal fun PersonalAgentBriefingRail(
                         }
                     }
 
-                    // Section 6: Hosts (strictly when > 1 host per `.interface-design/system.md`)
+                    // Section 6: Hosts (strictly when > 1 host per `docs/design/desktop-design-system.md`)
                     if (briefingHosts.size > 1) {
                         item(key = "rail_hdr_hosts", contentType = "header") {
                             BriefingSectionHeader(

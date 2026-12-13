@@ -16,6 +16,7 @@ body:
         - Orbit CLI / Daemon
         - Orbit Relay / E2EE Transport
         - Desktop App (macOS / Linux / Windows)
+        - Web WASM PWA
         - iOS App
         - Android App
         - HarmonyOS App
@@ -30,7 +31,7 @@ body:
     attributes:
       label: Orbit Version
       description: Output of `orbit --version` or the version shown in Desktop/Mobile Settings.
-      placeholder: "e.g. 0.9.5"
+      placeholder: "e.g. 0.15.16"
     validations:
       required: true
 

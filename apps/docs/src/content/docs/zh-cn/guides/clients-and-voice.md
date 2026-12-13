@@ -1,38 +1,40 @@
 ---
 title: 五端原生客户端与离线语音
-description: 一套纯 Rust orbit-client-core ViewModel 驱动 Desktop、Web WASM PWA、iOS（含 Live Activity）、Android 与 HarmonyOS 7+，并内置热升级保活 PTY 与端侧离线语音。
+description: 一套纯 Rust 内核驱动 Desktop、Web WASM PWA、iOS（含灵动岛）、Android 与 HarmonyOS 7+，支持二进制 Range 流式媒体、不死 PTY 终端与本地离线语音输入。
 ---
 
-Orbit 拒绝在各端客户端重复编写状态机、协议解析器与 Diff 引擎。**所有领域逻辑、本地缓存与投影计算在纯 Rust（`crates/orbit-client-core` + `crates/orbit-store`）中只写一次**，五套极薄原生 UI 专注各自平台的人机交互与 120Hz 渲染质感。
+Orbit 拒绝在五套客户端里重复维护状态机、协议解析和 Diff 引擎。**所有领域逻辑唯一收敛于纯 Rust（`orbit-client-core` + `orbit-store`）**，五套薄原生界面专注于平台交互质感与 120 Hz 丝滑渲染。
 
-## 一套 Rust ViewModel，五套原生界面
+## 一套纯 Rust 内核，五端极致原生体验
 
-| 客户端 | 原生界面栈 | 与 `orbit-client-core` 的桥接 | 平台亮点 |
+| 客户端 | 界面技术栈 | 与 Rust 内核桥接方式 | 平台亮点 |
 | --- | --- | --- | --- |
-| **Desktop**（macOS / Linux / Windows） | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | 进程内 Tauri IPC + 强类型 `Channel` 流 | GPU 三栏平滑布局、CodeMirror 6 + LSP + FIM、系统托盘、纯 Rust 二维码配对、中/英/日三语 |
-| **Web WASM PWA** | 现代浏览器 / 可安装 PWA | `orbit-client-core` 编译为 WebAssembly | 零安装打开即用，在浏览器 WASM 沙箱内直接完成 `Noise_NKpsk0` 端到端加密握手 |
-| **iOS（`16.4+`）** | 原生 Swift + SwiftUI | Mozilla UniFFI（`OrbitCoreFFI.xcframework`） | 原生导航与触感反馈、**Live Activity / 灵动岛**实时呈现舰队与子代理进度 |
-| **Android（`API 29–36`）** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA 绑定 | 全面屏 Material 3、切网无阻塞重连、Tier-3 审批即时推送 |
-| **HarmonyOS（`7.0+ / API 26`）** | Stage 模型 + ArkTS + ArkUI V2（`@ComponentV2` / `@Trace`） | `ohos-rs`（`napi-ohos`）`liborbit_ohos.so` | `Repeat().virtualScroll()` 虚拟滚动、原生 ArkWeb 图表渲染、完整 Contract v2 对齐 |
+| **Desktop**（macOS / Linux / Windows） | Tauri v2 + React 19 + Tailwind v4 + Base UI + `@xterm/xterm` WebGL | 进程内 Tauri IPC + 强类型 Channel 流 | GPU 三栏布局、CodeMirror 6 + LSP + FIM、系统托盘、二维码配对、`en`/`zh-CN`/`ja` 三语 |
+| **Web WASM PWA** | 浏览器 / 可安装 PWA | `orbit-client-core` 编译为 WebAssembly | 零安装即开即用，在浏览器内直接完成 `Noise_NKpsk0` 端到端加密握手 |
+| **iOS（`16.4+`）** | 原生 Swift + SwiftUI | Mozilla UniFFI（`OrbitCoreFFI.xcframework`） | 全机群多主机侧栏、**Live Activity 灵动岛**实时进度、原生触觉与音视频预览 |
+| **Android（`API 29–36`）** | Kotlin 2.1 + Jetpack Compose Material 3 | Mozilla UniFFI JNI/JNA 强类型绑定 | Material 3 沉浸式布局、全机群侧栏、Chrome Custom Tabs 外部链接路由与即时审批通知 |
+| **HarmonyOS（`7.0+ / API 26`）** | Stage 模型 + ArkTS + ArkUI V2 | `ohos-rs`（`napi-ohos`）`liborbit_ohos.so` | 120 Hz 虚拟化列表、原生缓存 SVG 图表、原生流式媒体与完整 Contract v2 对齐 |
 
-## 面向千轮大会话的响应式数据流
+## 高性能响应式数据流
 
-- **Pull-on-Notify 增量拉取**：高频流式 Token 与终端输出不会反复序列化全量快照。`OrbitClientCore` 在 SQLite WAL 中合批投影，仅推送轻量级 `CoreNotification` 变更通知，由各端通过 `agent_stage_delta` 增量拉取变更轮次。
-- **尾部分页与全历史大纲导航**：`SubscribeTimeline` 首次仅下发尾部窗口并返回 `has_older_history`，上滚按需触发 `FetchTimelineBefore`；**全历史大纲轨**利用 SQLite `(agent_id, seq)` 索引直接投影全量 `outline_prompts`，跳转未加载历史时自动翻页定位。
-- **纯 Rust 渲染管线**：流式 CommonMark/GFM AST（`pulldown-cmark`）、零 C 依赖浅/深色语法高亮（`syntect`）、结构化 Diff（`similar`）以及纯 Rust Mermaid（`mermaid-rs-renderer`）+ Graphviz DOT（`layout-rs`）防 XSS SVG 渲染全部下沉在 Rust Core。
-- **跨端一致的线程偏好**：置顶与已读游标持久化在 `client_thread_prefs` 表中，确保 Worktree 未读聚合与唤醒分割线在五端表现完全一致。
+- **Pull-on-Notify 增量拉取**：Rust 内核在 SQLite WAL 合并高频流式事件并仅推送轻量失效信号，客户端按版本号拉取变更回合，避免每个 token 都全量序列化。
+- **O(K) 尾部分页与全历史大纲导轨**：千轮长会话首屏秒开尾部窗口，向上滚动以 O(K) 增量前插历史页；右侧 **大纲导轨（Outline Rail）** 直接基于 SQLite 索引呈现全会话每一条人类提示，无需加载历史大包体。
+- **零 Base64 二进制多模态 Range 流式播放**：图片、视频、音频与 PDF（最高 2 GiB）经由二进制线协议帧与本机鉴权 HTTP/1.1 `206 Partial Content` 媒体服务直出，支持桌面端与三端移动端即点即播与流畅拖拽定位。
+- **原生 Rust Markdown、高亮与图表渲染**：GFM AST、零 C 依赖 `syntect` 深浅色语法着色、结构化 Diff 及纯 Rust Mermaid / Graphviz DOT SVG 渲染（含 XSS 清洗）全部在 Rust 内核完成。
+- **双通道跨端偏好与实时草稿同步**：置顶会话、未读游标、侧栏排序筛选与输入草稿可在已连设备间实时同步。
 
-## 热升级保活的原生 PTY 终端
+## 独立隔离的 Raw PTY 终端
 
-Orbit 将远程交互式终端视为与 AI Agent 平等的一等公民：
+Orbit 将远程交互式 Shell 与 AI 代理置于同等地位：
 
-- 由 `orbit shim` 通过 `portable-pty` 托管，在 `orbit-client-core` 内以 `vt100` 网格建模（`terminal_screen_slot`）。
-- 桌面端将原始二进制帧直推 `@xterm/xterm` WebGL，支持 OSC 133 命令边界、搜索与独立浮动终端窗口。
-- 移动端提供流畅终端网格与快捷功能键；由于 PTY 运行在独立的 `orbit shim` 中，重启 Daemon 或在 Wi-Fi/5G 间切换永不中断正在运行的编译或 `tmux` 会话。
+- 由 `orbit shim` 通过 `portable-pty` 托管，并在 Rust 内核以 VT100 屏幕网格与脏行增量建模。
+- 桌面端将原始二进制帧直通 `@xterm/xterm` WebGL，支持 OSC 133 命令锚点、搜索、多槽位标签页与独立悬浮终端窗。
+- 移动端提供清晰的同步终端缓冲区与快捷按键栏。由于所有 PTY 运行于独立 `orbit shim`，重启 `orbit daemon` 或手机从 Wi-Fi 切换至 5G 均不会打断正在跑的构建或 `tmux` 会话。
 
-## 端侧离线语音输入
+## 本地离线语音输入
 
-无需把麦克风录音上传任何第三方语音云，即可在桌面端或移动端直接用语音驱动编码代理与 Personal Agent：
+在桌面端或 CLI 中直接用自然语言向编码代理或 Personal Agent 下达指令，**全程无需将麦克风音频上传第三方云端语音服务**：
 
-- **端侧语音活动检测（VAD）+ 本地 Whisper 转写**：全流程离线运行，将口语自然转化为清晰、带标点的工程指令。
-- 支持按住说话（Push-to-Talk）与连续语音输入，直接填充当前 `OmniComposer` 或直达 **Personal Agent**，让你在离开键盘时也能发起跨主机派单、追问构建进度或回复澄清问题。
+- **端侧语音活动检测（VAD）+ 本地 Whisper / SenseVoice 离线转写**将语音转为清晰标点的工程提示词（可选配本地 Kokoro TTS 或宿主授权的 OpenAI 兼容音频端点）。
+- 可在桌面端 **设置 → 语音** 或 CLI 直接管理模型（`orbit voice status`、`orbit voice models`、`orbit voice download whisper-base-q5`、`orbit voice transcribe recording.wav`）。
+- 高危操作、计划审批与 `human_only` 闸门始终强制视觉确认；语音审批仅面向已评估的低/中危请求并要求显式复述确认。

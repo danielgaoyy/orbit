@@ -1,0 +1,113 @@
+# Release Signing & Distribution Guide
+
+Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
+
+---
+
+## 1. macOS Developer ID Signing & Apple Notarization
+
+The `build-macos-desktop` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrates Tauri v2 signing with Hardened Runtime, Apple Notarization, and `.app` / `.dmg` stapling (`apps/desktop/src-tauri/tauri.conf.json`).
+
+### Required Certificate Secrets
+
+> Distributing `.dmg` outside the Mac App Store requires an active **Apple Developer Program** account and a **Developer ID Application** certificate.
+
+1. Issue or import a **Developer ID Application** certificate in Keychain Access (`Developer ID Application: <Name> (<TEAM_ID>)`).
+2. Export the certificate and its private key as a `.p12` file with an export password.
+3. Base64-encode the `.p12` and store the GitHub Actions secrets:
+
+```bash
+base64 -i ~/Desktop/DeveloperID.p12 | tr -d '\n' | gh secret set APPLE_CERTIFICATE --repo <OWNER>/orbit
+gh secret set APPLE_CERTIFICATE_PASSWORD --repo <OWNER>/orbit --body "<P12_EXPORT_PASSWORD>"
+
+# Optional: required only if the .p12 contains multiple identities
+gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit --body "Developer ID Application: <Name> (<TEAM_ID>)"
+```
+
+### Notarization Credentials (Choose One)
+
+- **Option A — App Store Connect API Key (recommended)**:
+  If you already configured `APP_STORE_CONNECT_KEY_IDENTIFIER`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY` for TestFlight below, `release.yml` reuses them automatically. To configure a dedicated desktop key instead, create a `.p8` key (Admin / Developer / App Manager role) in App Store Connect and set:
+
+  ```bash
+  gh secret set APPLE_API_KEY --repo <OWNER>/orbit --body "<KEY_ID>"
+  gh secret set APPLE_API_ISSUER --repo <OWNER>/orbit --body "<ISSUER_ID>"
+  gh secret set APPLE_API_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
+  ```
+
+- **Option B — Apple ID + App-Specific Password**:
+
+  ```bash
+  gh secret set APPLE_ID --repo <OWNER>/orbit --body "<APPLE_ID_EMAIL>"
+  gh secret set APPLE_PASSWORD --repo <OWNER>/orbit --body "<APP_SPECIFIC_PASSWORD>"
+  gh secret set APPLE_TEAM_ID --repo <OWNER>/orbit --body "<10_CHAR_TEAM_ID>"
+  ```
+
+### Verification & Fallback Behavior
+
+- When credentials are present, CI verifies `codesign --verify --deep --strict`, `spctl --assess --type execute`, and `xcrun notarytool submit --wait` + `xcrun stapler staple/validate` before uploading assets.
+- When `APPLE_CERTIFICATE` is unset, CI performs an ad-hoc bundle seal (`APPLE_SIGNING_IDENTITY="-"`). Users installing an unnotarized `.app` locally can clear the browser quarantine attribute with:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Orbit.app
+```
+
+---
+
+## 2. iOS TestFlight Distribution
+
+[`.github/workflows/testflight.yml`](../../.github/workflows/testflight.yml) handles cloud-side signing and TestFlight upload via the App Store Connect API — no local `.p12` or provisioning profile export is required.
+
+1. Register a unique **App ID** (for example `com.yourname.orbit`) in Apple Developer Identifiers and create the matching iOS app in App Store Connect.
+2. Create an **App Store Connect API** `.p8` key (Admin or App Manager role) and note its **Issuer ID** and **Key ID**.
+3. Configure repository secrets and variables, then trigger a build:
+
+```bash
+# Generate an RSA-2048 private key for cloud-side certificate issuance
+openssl genrsa 2048 2>/dev/null | gh secret set CERTIFICATE_PRIVATE_KEY --repo <OWNER>/orbit
+
+# Store App Store Connect API credentials
+gh secret set APP_STORE_CONNECT_ISSUER_ID --repo <OWNER>/orbit --body "<ISSUER_ID>"
+gh secret set APP_STORE_CONNECT_KEY_IDENTIFIER --repo <OWNER>/orbit --body "<KEY_ID>"
+gh secret set APP_STORE_CONNECT_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
+
+# Save Bundle ID and trigger an initial upload
+gh variable set IOS_BUNDLE_ID --repo <OWNER>/orbit --body "com.yourname.orbit"
+gh workflow run testflight.yml --repo <OWNER>/orbit -f bundle_id="com.yourname.orbit"
+```
+
+Subsequent `v*` release tags trigger TestFlight uploads automatically whenever these secrets are configured.
+
+---
+
+## 3. HarmonyOS HAP Signing
+
+The `build-harmony-hap` job in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) builds `Orbit-HarmonyOS.hap` for HarmonyOS 7+ (API 26):
+
+1. Before building, CI runs [`apps/harmony/scripts/strip-signing.py`](../../apps/harmony/scripts/strip-signing.py) to strip any local machine signing paths from `build-profile.json5`.
+2. When signing secrets are absent, CI publishes an unsigned `Orbit-HarmonyOS.hap`.
+3. When all 6 secrets below are configured, CI signs the HAP with `hap-sign-tool.jar` (`SHA256withECDSA`) using credentials from AppGallery Connect (or `~/.ohos/config/`):
+
+```bash
+base64 -i path/to/app.cer | tr -d '\n' | gh secret set HARMONY_SIGNING_CERT --repo <OWNER>/orbit
+base64 -i path/to/profile.p7b | tr -d '\n' | gh secret set HARMONY_SIGNING_PROFILE --repo <OWNER>/orbit
+base64 -i path/to/keystore.p12 | tr -d '\n' | gh secret set HARMONY_SIGNING_KEYSTORE --repo <OWNER>/orbit
+
+gh secret set HARMONY_SIGNING_KEY_ALIAS --repo <OWNER>/orbit --body "<KEY_ALIAS>"
+gh secret set HARMONY_SIGNING_KEY_PASSWORD --repo <OWNER>/orbit --body "<KEY_PASSWORD>"
+gh secret set HARMONY_SIGNING_STORE_PASSWORD --repo <OWNER>/orbit --body "<KEYSTORE_PASSWORD>"
+```
+
+### Local Signing for Unsigned HAPs
+
+To sign and install an unsigned release HAP locally, either build/run via DevEco Studio or sign with `hap-sign-tool.jar`:
+
+```bash
+java -jar "$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar" sign-app \
+  -mode localSign -signAlg SHA256withECDSA \
+  -keyAlias <KEY_ALIAS> \
+  -appCertFile <CERT.cer> -profileFile <PROFILE.p7b> -keystoreFile <KEYSTORE.p12> \
+  -keyPwd <KEY_PWD> -keystorePwd <STORE_PWD> \
+  -inFile Orbit-HarmonyOS.hap -outFile Orbit-HarmonyOS-signed.hap -signCode 1
+hdc install Orbit-HarmonyOS-signed.hap
+```

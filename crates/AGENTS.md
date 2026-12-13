@@ -1,16 +1,21 @@
-# `crates/` 局部工程规范（Rust Workspace）
+# `crates/` Engineering Guidelines (Rust Workspace)
 
-本文件管辖 `crates/*` 下全部 Rust crate 的共有工程要求。
+Applies to all Rust crates under `crates/*`.
 
-1. **编码与安全红线**：
-   - Workspace 已强制 `unsafe_code = "deny"` 与 `clippy::unwrap_used = "warn"`；生产代码严禁新增 `.unwrap()` / `.expect()` 裸崩或未校验敏感外泄，错误统一由 `thiserror` / `anyhow` 显式向上传递。
-2. **按职责先读权威文档**：
-   - **Daemon / Shim / Provider / 消息对齐 / 分页 / Relay**：先读 [`docs/architecture/daemon-shim-providers.md`](../docs/architecture/daemon-shim-providers.md)。
-   - **Mission Workspace / `BOARD.md` / Worktree / 定时器 / Handle 别名**：先读 [`docs/architecture/mission-workspace-collab.md`](../docs/architecture/mission-workspace-collab.md)（特别注意改 `handle` 的所有写入口都必须原子保留 `orbit.handle_aliases`）。
-   - **跨端 FFI / IPC / Client Core**：先读 [`docs/CLIENT_BRIDGE_ARCHITECTURE.md`](../docs/CLIENT_BRIDGE_ARCHITECTURE.md) 与 [`docs/cloud-sync.md`](../docs/cloud-sync.md)。
-   - **密码学 / 认证 / 自更新 / Relay 准入**：先读 [`SECURITY.md`](../SECURITY.md)。
-3. **协议与持久化向后兼容**：新增 `WireMessage` 枚举变体、字段或 SQLite 列需提供安全默认值 / 幂等迁移，确保新旧版本 Daemon 与多端客户端可渐进升级。
-4. **本地验证链**（参考 [`docs/engineering/testing-and-ci.md`](../docs/engineering/testing-and-ci.md)）：
+1. **Safety & Error Handling**:
+   - The workspace enforces `unsafe_code = "deny"` and `clippy::unwrap_used = "warn"`. Never introduce `.unwrap()`, `.expect()`, panicking indexing, or secret leaks in production paths; propagate errors explicitly with `thiserror` / `anyhow`.
+2. **Domain Pre-Read**:
+   - **Daemon / Shim / State SSOT / Pagination / Relay**: [`docs/architecture/daemon-and-shim.md`](../docs/architecture/daemon-and-shim.md)
+   - **Providers / Turn Steer / `/btw` / Task Routing / Multi-Account**: [`docs/architecture/providers-and-routing.md`](../docs/architecture/providers-and-routing.md)
+   - **Mission Workspace / `BOARD.md` / Worktrees / Timers / Handle Aliases**: [`docs/architecture/workspace-collab.md`](../docs/architecture/workspace-collab.md) (all write paths updating `handle` must atomically preserve `orbit.handle_aliases`).
+   - **Client Core / FFI / IPC / Cloud Sync**: [`docs/architecture/client-bridge.md`](../docs/architecture/client-bridge.md) and [`docs/architecture/cloud-sync.md`](../docs/architecture/cloud-sync.md).
+   - **Crypto / Auth / Sandbox / Supply Chain**: [`SECURITY.md`](../SECURITY.md) and [`docs/architecture/security-architecture.md`](../docs/architecture/security-architecture.md).
+3. **Compatibility, Cross-Platform & Contract Sync**:
+   - **Wire, Shim & Storage Compatibility**: Keep new `WireMessage` variants, Daemon↔Shim IPC changes, additive JSON fields (`#[serde(default)]`), CLI flags/output, and SQLite schema changes backward-compatible with safe defaults and idempotent migrations so live shims and rolling upgrades never break.
+   - **Cross-Platform Portability**: Shared crates compile and run on Linux, macOS, and Windows — gate OS-specific APIs cleanly with `#[cfg(...)]`, never hardcode Unix-only path separators or shell assumptions, and preserve lock ordering and async cancellation safety.
+   - **Downstream Binding Sync**: When changing `orbit-client-core`, `orbit-ffi-uniffi`, or `orbit-ffi-ohos` contracts, synchronize bindings and run the affected client contract guards (`sync-bindings.sh --check`, `check-desktop-guards.mjs`, `check-mobile-guards.mjs`, `check-ohos-dts-sync.sh`, `check-harmony-dto-contract.mjs`) in the same PR.
+4. **Regression Tests & Verification Chain** (see [`docs/engineering/testing-and-ci.md`](../docs/engineering/testing-and-ci.md)):
+   - Add targeted unit or E2E regression tests for every new feature, edge case, and bug fix; never weaken existing assertions to pass.
    ```bash
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings

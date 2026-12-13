@@ -23,6 +23,8 @@ apps/docs/node_modules/
 apps/docs/dist/
 apps/docs/.astro/
 apps/docs/public/desktop-demo/
+apps/docs/public/images/orbit-desktop-dark.png
+apps/docs/public/images/orbit-desktop-light.png
 
 # iOS Native (XcodeGen + XCFramework artifacts)
 apps/ios/build/

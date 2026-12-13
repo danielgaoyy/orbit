@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Verify all 15 release version files stay strictly synchronized across Rust,
+ * Verify all 16 release version files stay strictly synchronized across Rust,
  * Tauri Desktop, Docs, Android, HarmonyOS, and iOS — including the integer
  * versionCode / CURRENT_PROJECT_VERSION formula (MAJOR*1_000_000 + MINOR*1000 + PATCH).
  *
@@ -105,7 +105,7 @@ checkEqual(
   canonicalVersion,
 );
 
-// 3. apps/docs/package.json & package-lock.json
+// 3. apps/docs/package.json, package-lock.json & landing-copy.ts
 const docsPkg = JSON.parse(read("apps/docs/package.json"));
 checkEqual("apps/docs/package.json version", docsPkg.version, canonicalVersion);
 const docsLock = JSON.parse(read("apps/docs/package-lock.json"));
@@ -114,6 +114,20 @@ checkEqual(
   'apps/docs/package-lock.json packages[""].version',
   docsLock.packages?.[""]?.version ?? null,
   canonicalVersion,
+);
+const landingCopy = read("apps/docs/src/data/landing-copy.ts");
+const landingVerMatch = /^export const ORBIT_VERSION = "([^"]+)";$/m.exec(landingCopy);
+const landingShortMatch = /^export const ORBIT_VERSION_SHORT = "([^"]+)";$/m.exec(landingCopy);
+const [canonMajor, canonMinor] = canonicalVersion.split(".");
+checkEqual(
+  "apps/docs/src/data/landing-copy.ts ORBIT_VERSION",
+  landingVerMatch ? landingVerMatch[1] : null,
+  `v${canonicalVersion}`,
+);
+checkEqual(
+  "apps/docs/src/data/landing-copy.ts ORBIT_VERSION_SHORT",
+  landingShortMatch ? landingShortMatch[1] : null,
+  `v${canonMajor}.${canonMinor}`,
 );
 
 // 4. apps/desktop/src-tauri/Cargo.toml, Cargo.lock & tauri.conf.json
@@ -232,10 +246,10 @@ if (errors.length > 0) {
   for (const err of errors) {
     console.error(`  - ${err}`);
   }
-  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 15 release files.");
+  console.error("Run `node scripts/bump-version.mjs <X.Y.Z>` to synchronize all 16 release files.");
   process.exit(1);
 }
 
 console.log(
-  `[check-version-sync] PASS: all 15 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
+  `[check-version-sync] PASS: all 16 release files aligned at v${canonicalVersion} (code ${expectedCode})${expectedTag ? ` matching tag ${expectedTag}` : ""}.`,
 );

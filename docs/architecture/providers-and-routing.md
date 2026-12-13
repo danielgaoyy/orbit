@@ -1,0 +1,106 @@
+# Provider Drivers, Turn Ordering, `/btw` Engine & Task Routing
+
+Authoritative specification for `crates/orbit-providers` and the provider-facing orchestration modules in `crates/orbit-daemon`. Process isolation, shim ledgers, state SSOT, and fleet transport live in [`daemon-and-shim.md`](daemon-and-shim.md).
+
+---
+
+## 1. Provider Driver Matrix & Unified Runtime
+
+All 5 shim-backed drivers share `crates/orbit-providers/src/driver/actor_common::ActorRuntimeCore`, persistent `ActorDeadline` timers, `submit_planned_control_batch`, bounded `ToolCallCache`, and unified `ReattachSegmentGuard` hydration:
+
+| Driver | Protocol / Transport | Key Notes |
+| --- | --- | --- |
+| `claude.rs` | `claude` `stream-json` stdio | Private MCP config in `$ORBIT_HOME/runtime/claude-mcp-*.json` (`0600`); `/internal/pre-tool-use` enforces explicit `Deny` rules and `PreToolUse` hooks |
+| `codex.rs` | `codex app-server` JSON-RPC 2.0 | Per-`CODEX_HOME` startup mutex buckets; carries approval/sandbox policy across `thread/resume` |
+| `antigravity/` + `agy_watcher.rs` | `agy` ACP stdio + byte-offset `transcript_full.jsonl` | Dedicated single-instance `orbit-agy-watcher` control thread (non-recursive leaf watches, lock-free routing table preventing AB-BA deadlocks), `PostWakeupAcpReplayFilter` idempotent replay dedup, `AgyProbeGuard` mutex + file lock preventing OAuth token race logouts |
+| `pi.rs` | `pi --mode rpc` | Private MCP config in `$ORBIT_HOME/runtime/mcp-pi-*.json` (`0600`), isolated via `PI_CODING_AGENT_DIR` + `--session-dir` |
+| `acp/` (`acp_registry.rs`, `acp_callbacks.rs`) | Universal ACP stdio (34+ agents) | Unified engine via `AcpCallbackHost` exposing workspace-isolated `fs/read_text_file`, `fs/write_text_file`, and PGID-isolated `terminal/*` callbacks |
+
+### Auth Fingerprinting, Tool Discovery & Schema Gates
+
+- **Credential change detection (`auth_fingerprint`)**: Computes stable SHA-256 identity fingerprints across `agy`, Codex, and Claude credentials (ignoring routine access-token refreshes). External account switches or logouts immediately invalidate quota/model caches, reset stale `quota_samples`, and broadcast `QuotasUpdated` / `ProviderModelsUpdated`.
+- **Deferred tool discovery (`orbit_tool_search`)**: Sessions boot with a fixed compact `Core` pack (preserving prompt caches without mid-session `tools/list` churn; `orbit_goal` attaches automatically when a goal is active). Seven extension packs (`orbit_browser`, `orbit_schedule`, `orbit_workflow`, `orbit_goal`, `orbit_terminal`, `orbit_artifact`, `orbit_lsp`) load on demand via `orbit_tool_search(action="search" | "call")` while enforcing full `McpToolPolicy`, hooks, and permission checks.
+- **Strict MCP schema gate**: `all_mcp_tool_schemas_satisfy_strict_provider_validation` ensures every built-in MCP tool satisfies strict OpenAI / Gemini JSON Schema requirements (arrays require `items`, objects require non-empty `properties`, no typeless schemas).
+- **SEP-1865 MCP Apps**: `mcp_servers.rs` and `artifacts.rs` fetch `ui://` resources (`ReadMcpResource`) and dispatch server-bound tool calls (`CallArtifactMcpTool`).
+
+---
+
+## 2. Turn Ordering, Non-Destructive Steer & Permission Parity
+
+### Zero Off-By-One & Delivery Lifecycle
+
+- All 6 providers emit `PromptDeliveryUpdated` through `Queued -> Dispatched -> Settled / Dropped` (`Settled` strictly precedes `StatusChanged(Idle)`).
+- `DriverCommand::SendPrompt` distinguishes `PromptOrigin::Human` from `PromptOrigin::Agent`.
+- **Option A gate queueing**: When a session holds pending permissions, questions, or a Codex synthetic plan gate, `ActiveTurnBehavior::Steer` across all providers **never drops the prompt, never writes mid-gate frames, and never cancels approval cards** — it queues into high-priority `pending_human_steers` and drains automatically once all gates resolve.
+- **Multi-gate invariant**: Resolving one permission/question resumes `Running` / `Idle` only when all pending gates reach zero; otherwise status stays `AwaitingPermission` pointing to the next pending `request_id`.
+- **Non-destructive steer by provider**:
+  - `Antigravity`: Native concurrent `session/prompt` injection (zero `session/cancel`, zero background/subagent teardown; falls back to high-priority queue if rejected). Passive `Waiting` turns accept new prompts directly while preserving background tracking.
+  - `Claude Code`: Serializes human steers through `pending_human_steers` with a single `cancel_queued: false` turn interrupt to prevent `"result"` misalignment.
+  - `Codex` / `Pi`: Uses native non-destructive mid-turn steer when an active foreground turn is running with zero pending gates.
+  - `ACP`: Downgrades steer to high-priority non-destructive queueing (ahead of agent queues, zero `session/cancel`).
+  - **Agent-origin messages (`PromptOrigin::Agent`)**: Always use non-interrupting FIFO queueing (`Steer` downgrades to `Queue`).
+- **Preserve-queue interrupt (`DriverCommand::InterruptAndDrainQueue`)**: Stops a stalled turn while keeping queued prompts intact; hard `Interrupt` cancels the turn and clears queued items.
+- **Server auto-drain order**: On `Idle`/`Waiting`, daemon checks zero pending human gates and `!suppress_auto_drain`, evaluates `PrePromptSubmit` hooks, ensures driver liveness, pops SQLite queue rows atomically, and re-queues to front (`requeue_agent_prompt_front`) on transient failure.
+
+### Permission Mode Inheritance & `FullAccess` Multi-Layer Parity
+
+- Account-wide `OrchestrationConfig.default_session_mode` (synced via `WireMessage::SetAccountDefaultMode`) is inherited by `create_agent`, `dispatch_conversation`, `spawn_workspace_peer`, workflows, schedules, and `orbit run` whenever `mode` is omitted or `"inherit"`.
+- Spawn schemas accept `"inherit"` while runtime target schemas (`send_agent_prompt.session_mode`, `orbit_agent.mode`) reject `"inherit"`. `ProfileModeResolution::Exact` + `orbit.mode_exact` prevent profiles from silently overriding explicit `"ask"` or downgrading `FullAccess`.
+- Agent-originated delegation and mode-change tools enforce server-side caller ownership and permission ceilings using per-agent HMAC-SHA256 MCP Bearer tokens (`orbit_ag_<agent_id>.<mac>`).
+- `SessionMode::FullAccess` maintains multi-layer parity across harnesses (explicit native plan/accept-edits exit on Antigravity & canonical ACP mode mapping, `approval_policy="never"` + `danger-full-access` on Codex, defense-in-depth daemon auto-allow strictly *after* `PreToolUse` hooks, explicit `Deny` rules, and `plan_approval`/`human_only` gates).
+- Managed subagent scheduling (`SubagentScheduler`) enforces host-wide `max_concurrent_subagents` (default `8`, max `64`, `0` = unlimited), 3-permit cold-start burst smoothing, bounded transient startup backoff (`1s`/`3s`), RAII wait-slot yielding (`SubagentWaitSlotGuard`), and generation-scoped `max_duration_secs` watchdogs.
+
+---
+
+## 3. Autonomous Goal Engine (`/goal`)
+
+Implemented across `crates/orbit-daemon/src/goals.rs`, `crates/orbit-protocol/src/goals.rs`, and `crates/orbit-store/src/goals.rs`:
+
+- **Clean conversation UX**: `/goal <objective>` renders as a normal user bubble with a `/goal` badge while keeping `<GOAL_DIRECTIVE>` hidden for the model; autonomous follow-ups render as collapsed `Target` nodes.
+- **Recoverable `Paused` state machine**: Default `max_duration_secs = 0` (no forced 1-hour wall-clock kill; tracks `active_duration_secs`), default turn budget `25` (up to `200`). Exhausted budget, 3 consecutive verification failures, user interrupt, or `Error` transition to `GoalStatus::Paused`; resuming resets failures and extends budget.
+- **Dual-track completion gate**: Runs deterministic `verify_command` when configured, or falls back to an isolated zero-tool LLM evaluator (`HardenedCliGoalEvaluator` with random nonce anti-injection and strict `{ok, impossible, reason}` verdict). Supports live objective updates (`UpdateGoalRun`) and atomic replacement (`replace_existing`).
+
+---
+
+## 4. Warm OS-Sandboxed `/btw` Side-Session Engine
+
+Implemented in `crates/orbit-daemon/src/side_session.rs`, `side_context.rs`, `crates/orbit-providers/src/side_session.rs`, and `crates/orbit-shim/src/sandbox.rs`, completely isolated from parent `orbit-shim` sockets:
+
+- **Default-on OS isolation**:
+  - **Linux**: `bubblewrap` (`>= 0.8` / kernel `>= 5.11`) disk-backed copy-on-write overlays over `$HOME` and `<cwd>` (`KernelOverlay`, falling back to `KernelReadOnly` on `bwrap 0.6.x`), hiding `$ORBIT_HOME`, IPC sockets, and expanded credentials while preserving literal `--chdir <cwd>` for prompt-cache hits.
+  - **macOS**: Deny-default Seatbelt profile (`KernelReadOnly`) locking workspace writes, blocking config/hook poisoning, and restricting `mach-lookup`.
+  - **Fallback (`None`)**: Never writes `<cwd>/.orbit-scratch`; activates Smart Fallback read-only command/MCP policy. See [`security-architecture.md`](security-architecture.md).
+- **Scoped read-only MCP tokens**: Claude side workers receive ephemeral 256-bit tokens (`SideMcpTokenRegistry`, pinned to `caller_agent_id`, revoked on exit). `POST /mcp/agents` keeps `tools/list` identical to parent (preserving KV cache) while enforcing `is_read_only_mcp_invocation` server-side (`JSON-RPC -32001`).
+- **Provider wiring**:
+  - **Claude Code**: Warm `--resume=<parent_sid> --fork-session --no-session-persistence` wrapped in `SideSandboxCommand`.
+  - **Codex**: Shared resident `codex app-server --stdio` multiplexer (`SharedCodexSideServer`) using Codex's native `readOnly` sandbox (`networkAccess: false`, `approvalPolicy: "never"`).
+  - **Antigravity / ACP**: Persistent sandboxed ACP stdio workers with `AcpCallbackHost::set_side_sandbox` (`fs.writeTextFile: false`).
+  - **Pi**: `pi --mode rpc --no-session` under `SideSandboxCommand` (`bash` enabled only when kernel-enforced).
+- **Lifecycle & persistence**: Unified activity-aware `SideTurnClock` (`120 s` idle reset on deltas/tools/keepalives, `600 s` total ceiling; client watchdog `150 s` / `630 s`), non-deadlocking unsupported-request replies, SQLite `side_question_threads` / `side_question_entries` (7-day auto-prune, up to `MAX_WARM_SIDE_SESSIONS = 6` warm workers per parent via `thread_key`), zero-token pre-warming (`WarmSideSession`), PGID cancellation, and 1-click graduation (`PromoteSideQuestionToSession`).
+
+---
+
+## 5. 10-Role Task Routing & Same-Harness Multi-Account Failover
+
+### Zero-Config Task Router (`crates/orbit-daemon/src/task_router.rs`)
+
+- Persists `$ORBIT_HOME/task_routing.json` (`0600`, schema `v2` with automatic `v1 -> v2` migration preserving custom overrides and `project_pins`).
+- Supports 10 canonical `TaskRole` values grouped into two `TaskRoutingTier`s:
+  - **Orchestrator**: `architecture`, `research`, `qa_verify`, `proofread`, `frontier`
+  - **Executor**: `coding`, `debug`, `ui_design`, `writing`, `quick` (plus `Custom(String)`)
+- Precedence: explicit per-role `Custom` rule → tier override (`orchestrator_model` / `executor_model`) → calibrated v2 defaults with provider-scoped model matching (`preferred_model_applies_to_candidate`), bilingual intent classification, and 4-layer graceful degradation with distinct-family deduplication for `qa_verify` / `proofread` and 2-family `frontier` fan-out.
+
+### Same-Harness Multi-Account Slots & Failover (`account_slots.rs`, `account_login.rs`)
+
+- Persists `$ORBIT_HOME/accounts.json` (`0600`) and `$ORBIT_HOME/account_slots/<provider>/<slot_id>` (`0700`), supporting up to `MAX_ACCOUNT_SLOTS_PER_PROVIDER = 3` extra isolated slots per `(HostId, ProviderKind)` alongside auto-detected host default logins (`slot_id = "default"`), with zero credential paths or tokens serialized over wire/FFI.
+- `AccountLoginManager` runs interactive sign-in (`{Start,Submit,Cancel}AccountSlotLogin`) using a `0700` local browser-interceptor shim or remote `--no-browser` / `--device-auth`, rejecting duplicate accounts and cleaning up cancelled empty slots.
+- Quota exhaustion (`QuotaSignalKind::EntitlementExhausted` vs transient `BurstBackoff`) is intercepted uniformly across `AgentStatus::Error`, finalized assistant banners, and warning notices—preserving `blocked_prompt` and supporting in-place Tier-1 Codex/Claude transfer, `"default" -> "default"` credential reload, and Tier-2 tail-first handoff under the same `agent_id`.
+
+---
+
+## 6. Host UI Prefs Sync, Context Occupancy & Retry Coalescing
+
+- **Real-time UI preferences**: `HostSyncState.client_ui_prefs` + `WireMessage::MergeHostClientUiPrefs` + `WireMessage::ReorderPinnedAgents` converge field-level LWW UI preferences across devices connected to the same daemon (paired with Cloud Vault sync in [`cloud-sync.md`](cloud-sync.md)). `ActiveTurnSendBehavior` is standardized to `Queue | Steer`.
+- **Context occupancy levels**: `ContextOccupancyBreakdown` exposes canonical severity (`Normal < 70%`, `Warning 70..90%`, `Critical >= 90%`) across all clients.
+- **Transient API retry coalescing**: Consecutive transport/capacity retry notices within a turn coalesce in place into a single `TimelineItemView::Notice` carrying `RetryNoticeView` (`attempt`, `max_attempts`, `merged_count`, `recovered`), collapsing cleanly once progress resumes.
+- **Required regression coverage**: Changes to turn ordering, steer, reattach, settlement, or routing must pass `e2e_pitfall_regressions`, `e2e_orchestration`, and `e2e_routing_and_failover` (see [`../engineering/testing-and-ci.md`](../engineering/testing-and-ci.md)).

@@ -1,7 +1,7 @@
 export type LandingLang = "en" | "zh-CN";
 
-export const ORBIT_VERSION = "v0.11.0";
-export const ORBIT_VERSION_SHORT = "v0.11";
+export const ORBIT_VERSION = "v0.15.16";
+export const ORBIT_VERSION_SHORT = "v0.15";
 
 export interface AgentPill {
   name: string;
@@ -66,7 +66,7 @@ export interface LandingCopy {
     changelog: string;
     community: string;
     communityItems: {
-      id: "discord" | "x" | "reddit" | "feishu" | "xiaohongshu" | "wechat";
+      id: "discussions" | "issues" | "releases" | "contributing";
       label: string;
       href: string;
     }[];
@@ -194,7 +194,12 @@ const SHARED_AGENTS: AgentPill[] = [
   { name: "Rovo Dev", mark: "RD", row: 3 },
 ];
 
-const DISCUSSIONS_URL = "https://github.com/danielgaoyy/orbit/discussions";
+const REPO_URL = "https://github.com/danielgaoyy/orbit";
+const DISCUSSIONS_URL = `${REPO_URL}/discussions`;
+const ISSUES_URL = `${REPO_URL}/issues`;
+const RELEASES_URL = `${REPO_URL}/releases`;
+const CONTRIBUTING_URL = `${REPO_URL}/blob/main/CONTRIBUTING.md`;
+const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
 
 export function getLandingCopy(lang: LandingLang, base: string, prefix: string): LandingCopy {
   const isZh = lang === "zh-CN";
@@ -208,9 +213,10 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         changelog: "更新日志",
         community: "社区",
         communityItems: [
-          { id: "feishu", label: "飞书群", href: DISCUSSIONS_URL },
-          { id: "xiaohongshu", label: "小红书", href: DISCUSSIONS_URL },
-          { id: "wechat", label: "微信公众号", href: DISCUSSIONS_URL },
+          { id: "discussions", label: "GitHub Discussions", href: DISCUSSIONS_URL },
+          { id: "issues", label: "问题反馈 (Issues)", href: ISSUES_URL },
+          { id: "releases", label: "版本发布 (Releases)", href: RELEASES_URL },
+          { id: "contributing", label: "参与贡献指南", href: CONTRIBUTING_URL },
         ],
         download: "下载",
         langCurrentCode: "中文",
@@ -223,7 +229,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         pillText: "开源纯 Rust 多主机控制平面",
         title: "多主机 Agent 控制平面",
         subtitle:
-          "一个 Personal Agent 统一驱动你所有 Mac、Linux 与 GPU 服务器上的 Claude Code、Codex 与 Gemini CLI，高危操作在手机或 Slack 一键拍板。",
+          "一个 Personal Agent 统一驱动你所有 Mac、Linux 与 GPU 服务器上的 Claude Code、Codex、Antigravity、Pi 与 34+ 编程代理，高危操作在手机或 Slack 一键拍板。",
         dlNeutral: "下载 Orbit",
         dlMac: "下载 Mac 版",
         dlWin: "下载 Windows 版",
@@ -255,7 +261,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             id: "feature",
             label: "发版接力",
             channel: "来自 Slack DM",
-            userPrompt: "补齐 Noise 密钥轮换并跑完 Cargo E2E，做一轮安全审码后准备发 v0.11.0。",
+            userPrompt: `补齐 Noise 密钥轮换并跑完 Cargo E2E，做一轮安全审码后准备发 ${ORBIT_VERSION}。`,
             hubSteps: [
               "1. 拆解为编码测试、安全审码与产物验收三阶段",
               "2. 在独立 Worktree 串联 Codex → Claude Code → Antigravity",
@@ -289,7 +295,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             ],
             returnedSummary:
               "全部三阶段已完成，1,061 项测试全绿并加固 1 处边界校验。推送生产 Tag 等待你拍板：",
-            gateCmd: "git push origin v0.11.0  # linux-build-01",
+            gateCmd: `git push origin ${ORBIT_VERSION}  # linux-build-01`,
           },
           {
             id: "incident",
@@ -339,7 +345,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             hubSteps: [
               "1. Claude Code 重构共享 Rust 认证状态机",
               "2. Antigravity 同步升级 Swift / Kotlin / ArkTS / WASM",
-              "3. Codex 回放 v0.9–v0.11 加密帧验证零回归",
+              `3. Codex 回放 v0.12–${ORBIT_VERSION_SHORT} 加密帧验证零回归`,
             ],
             workers: [
               {
@@ -376,36 +382,36 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
       agents: {
         title: "自带你喜欢的任何 Agent 与订阅",
         subtitle:
-          "原生接入 Claude Code、Codex、Antigravity、Gemini CLI 与 30+ ACP 代理。沿用现有订阅，统一交由 Personal Agent 协同调度。",
+          "原生接入 Claude Code、Codex、Antigravity、Pi 与 34+ ACP 代理。沿用现有订阅，统一交由 Personal Agent 协同调度。",
         anyOther: "+ 任意 ACP / CLI 代理（Registry 内置 34+）",
         migrateHint: "支持从 Claude Code、Codex、Antigravity、Cursor 与 VS Code 一键导入配置",
         list: SHARED_AGENTS,
       },
       devices: {
         title: "在每一台设备上掌控你的 Agent",
-        subtitle: "一套纯 Rust ViewModel 驱动全端原生客户端，真实 iPhone 18 Pro 实机截图，Noise E2EE 实时同步。",
+        subtitle: "一套纯 Rust 核心驱动全端原生客户端，经由 Noise E2EE 实时同步对话、模型切换与远程终端。",
         cards: [
           {
             img: "/images/orbit-mobile-models.webp",
-            alt: "Orbit 移动端多引擎与思考深度选择器实机截图",
+            alt: "Orbit iOS 客户端多引擎与思考深度选择器界面",
             title: "多引擎与思考深度秒切",
             sub: "Claude Code · Codex · Antigravity 随时切换",
           },
           {
             img: "/images/orbit-mobile-stage.webp",
-            alt: "Orbit 移动端原生深色工作台实机截图",
-            title: "原生舰队工作台",
-            sub: "LAN 直连 · 实时 Diff 计数 · /plan 与一键审码",
+            alt: "Orbit iOS 客户端原生深色启动工作台界面",
+            title: "原生快捷启动台",
+            sub: "LAN 直连 · 实时 Diff 计数 · /plan 与快捷审码",
             center: true,
           },
           {
             img: "/images/orbit-mobile-pty.webp",
-            alt: "Orbit 移动端原生远程终端实机截图",
+            alt: "Orbit iOS 客户端原生远程终端界面",
             title: "全功能远程二进制终端",
             sub: "原生键盘扩展条（ESC / TAB / CTRL / ^C）",
           },
         ],
-        platformStrip: "统一原生体验覆盖 iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS NEXT (ArkTS V2)",
+        platformStrip: "统一原生体验覆盖 iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
         alsoLink: "同时提供 macOS · Windows · Linux 原生桌面端与零安装 Web WASM PWA",
       },
       bento: {
@@ -463,14 +469,14 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         ],
       },
       testimonials: {
-        title: "深受多主机工程师喜爱",
-        subtitle: "来自在 Mac Studio、Linux 构建机与云端 GPU 之间日常协同编码的真实工作流反馈。",
+        title: "为真实多主机研发场景而建",
+        subtitle: "覆盖 Mac Studio、Linux 构建机、内网开发机与云端 GPU 的典型工程拓扑与工作流。",
         items: [
           {
             quote:
-              "「再也不用同时盯四个 SSH 窗口看 Claude Code 和 Codex 了。给 Personal Agent 下一个目标，编码测试与审码接力完成后在 Slack 点一下就合完 PR。」",
-            role: "基础设施工程师",
-            setup: "Mac Studio + 3 台 Linux 构建机 · Rust / K8s",
+              "无需同时盯多个 SSH 窗口。向 Personal Agent 下达一个目标，自动在 Linux 构建机运行编码测试、在 Mac 上审码，完成后通过 Slack 审批卡片收口。",
+            role: "跨机编码与审码接力",
+            setup: "Mac Studio + Linux 构建机 · Rust / K8s",
             tag: "Slack",
             avatarBg: "#1b2838",
             avatarAccent: "#67c3ff",
@@ -479,9 +485,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「独立 setsid shim 隔离非常稳——升级本机 daemon 时，正在跑 20 分钟集成测试的三个 Agent 纹丝不动，PTY 输出一帧没丢。」",
-            role: "资深系统工程师",
-            setup: "Apple Silicon + 自建 CI 集群 · Systems",
+              "所有有状态代理与 PTY 运行在独立 setsid orbit shim 子进程中；热升级或重启本机 daemon 时，正在执行的长时间集成测试与终端输出零中断。",
+            role: "热升级不中断会话",
+            setup: "Apple Silicon + 自建 CI 节点 · Systems",
             tag: "Shim",
             avatarBg: "#162b24",
             avatarAccent: "#34d399",
@@ -490,9 +496,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「公司防火墙严禁开任何入站端口，Orbit 的纯 Rust Socket Mode 主动出站长连接三分钟配通，买杯咖啡都能在手机上批高危操作。」",
-            role: "全栈技术负责人",
-            setup: "企业内网 · 零公网 IP / 零 Webhook",
+              "在严禁开放公网入站端口的企业内网中，纯 Rust 主动出站长连接（Slack / Discord / 飞书）配合 Cloudflare Tunnel 零入站中继即可直接交互审批。",
+            role: "零入站端口企业内网",
+            setup: "企业 VPN / 防火墙后 · 零 Webhook",
             tag: "NAT",
             avatarBg: "#2c2238",
             avatarAccent: "#c084fc",
@@ -501,9 +507,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「iOS、Android 折叠屏和鸿蒙原生全部由同一套 Rust ViewModel 驱动，从 Wi-Fi 切到 5G 回来时间线秒开，完全是原生客户端的顺滑质感。」",
-            role: "移动端架构师",
-            setup: "iOS + Android 折叠屏 + HarmonyOS NEXT",
+              "iOS、Android 与 HarmonyOS 7+ 共享同一套 Rust Core，在 Wi-Fi 与蜂窝网络间切换时自动抢占重连，原生渲染长对话与流式媒体。",
+            role: "全平台原生移动掌控",
+            setup: "iOS + Android 折叠屏 + HarmonyOS 7+",
             tag: "Mobile",
             avatarBg: "#2e2418",
             avatarAccent: "#fbbf24",
@@ -512,9 +518,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「Orbit Patrol 基于不可变 Git Blob 做两阶段审查，直接帮我们拦掉一个 Android Deep-Link 越权漏洞，点一下 Fix with Agent 自动补齐单测。」",
-            role: "安全工程负责人",
-            setup: "多仓库 PR 审计 · 金融级安全边界",
+              "Orbit Patrol 基于 Merge Base 不可变 Git Blob 执行两阶段审查，结合仓内规则与 LSP 诊断筛选高危隐患，并支持一键交由专家子代理修复补测。",
+            role: "两阶段自动化 PR 巡检",
+            setup: "多仓库代码审计 · 不可变提交校验",
             tag: "Patrol",
             avatarBg: "#311c24",
             avatarAccent: "#fb7185",
@@ -523,9 +529,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「单静态 Rust 二进制，不装 Node 也不装 Python。扔进裸 Linux H100 服务器三秒配对上线，直接从 Discord 或 Mac 桌面派活。」",
-            role: "AI 基础设施工程师",
-            setup: "裸金属 Linux H100 节点 · 训练与评测",
+              "单一静态 Rust 二进制，零 Node.js 与 Python 运行时依赖。部署到裸金属 Linux GPU 服务器后即可通过 orbit pair 接入统一调度网格。",
+            role: "裸金属 GPU 节点接入",
+            setup: "Linux H100 / 构建服务器 · 零外部依赖",
             tag: "GPU",
             avatarBg: "#192930",
             avatarAccent: "#38bdf8",
@@ -534,9 +540,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「跨引擎共享 .orbit/memory 终于解决了 Claude Code 和 Codex 各自失忆的问题——踩过一次平台边界坑，全舰队所有 Agent 永远记得。」",
-            role: "分布式存储核心维护者",
-            setup: "macOS + Linux + Windows 跨平台构建",
+              "团队可编辑的 .orbit/memory/*.md 通过 SQLite FTS5 + RRF 在本地跨引擎共享，一次记录项目约定，Claude Code、Codex 与 ACP 代理同步遵循。",
+            role: "跨引擎项目记忆沉淀",
+            setup: "macOS + Linux + Windows 跨平台协作",
             tag: "Memory",
             avatarBg: "#1c2b20",
             avatarAccent: "#4ade80",
@@ -545,9 +551,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             quote:
-              "「自托管盲中继跑在 5 美元 VPS 上只占不到 6MB 内存，Noise_NKpsk0 全程端到端加密，安全团队看完架构文档直接全组放行。」",
-            role: "平台安全架构师",
-            setup: "自托管盲中继 · 零知识 E2EE 网格",
+              "自托管 <6 MB 盲中继仅转发 Noise_NKpsk0 密文帧，强制公钥白名单与可选 fleet_token 准入，全程零明文落盘或暴露于中继节点。",
+            role: "零知识自托管盲中继",
+            setup: "BYOR 轻量云主机 · 端到端加密网格",
             tag: "E2EE",
             avatarBg: "#252036",
             avatarAccent: "#a78bfa",
@@ -603,7 +609,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           },
           {
             q: "Orbit 免费且开源吗？支持哪些操作系统与移动端？",
-            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。宿主 CLI/Daemon 与桌面端支持 macOS（Apple Silicon）、Linux（x64/arm64）与 Windows；客户端同时覆盖 iOS、Android、HarmonyOS NEXT 以及零知识 Web WASM PWA。",
+            a: "Orbit 采用 MIT OR Apache-2.0 双协议完全开源免费。宿主 CLI/Daemon 与桌面端支持 macOS（Apple Silicon）、Linux（x64/arm64）与 Windows；客户端同时覆盖 iOS、Android、HarmonyOS 7+（API 26）以及零知识 Web WASM PWA。",
           },
         ],
       },
@@ -620,7 +626,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             title: "产品",
             links: [
               { label: "下载安装", href: `${prefix}/download/` },
-              { label: "更新日志", href: "https://github.com/danielgaoyy/orbit/releases", external: true },
+              { label: "更新日志", href: CHANGELOG_URL, external: true },
               { label: "插件与记忆", href: `${prefix}/guides/memory-and-plugins/` },
               { label: "安全与沙箱", href: `${prefix}/guides/security-sandbox/` },
               { label: "完整文档", href: `${prefix}/getting-started/quickstart/` },
@@ -629,10 +635,10 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           {
             title: "社区",
             links: [
-              { label: "GitHub", href: "https://github.com/danielgaoyy/orbit", external: true },
-              { label: "飞书群", href: DISCUSSIONS_URL, external: true },
-              { label: "小红书", href: DISCUSSIONS_URL, external: true },
-              { label: "微信公众号", href: DISCUSSIONS_URL, external: true },
+              { label: "GitHub", href: REPO_URL, external: true },
+              { label: "Discussions", href: DISCUSSIONS_URL, external: true },
+              { label: "Issues", href: ISSUES_URL, external: true },
+              { label: "参与贡献", href: CONTRIBUTING_URL, external: true },
             ],
           },
           {
@@ -657,9 +663,10 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
       changelog: "Changelog",
       community: "Community",
       communityItems: [
-        { id: "discord", label: "Discord", href: DISCUSSIONS_URL },
-        { id: "x", label: "X (Twitter)", href: DISCUSSIONS_URL },
-        { id: "reddit", label: "Reddit", href: DISCUSSIONS_URL },
+        { id: "discussions", label: "GitHub Discussions", href: DISCUSSIONS_URL },
+        { id: "issues", label: "GitHub Issues", href: ISSUES_URL },
+        { id: "releases", label: "Releases & Checksums", href: RELEASES_URL },
+        { id: "contributing", label: "Contributing Guide", href: CONTRIBUTING_URL },
       ],
       download: "Download",
       langCurrentCode: "EN",
@@ -672,7 +679,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
       pillText: "Open-source pure-Rust multi-host control plane",
       title: "Run your coding agents on every machine you own.",
       subtitle:
-        "One Personal Agent drives Claude Code, Codex, Gemini CLI, and 30+ others across your Mac, Linux servers, and cloud GPUs. Approve risky steps from your phone or Slack.",
+        "One Personal Agent drives Claude Code, Codex, Antigravity, Pi, and 34+ coding agents across your Mac, Linux servers, and cloud GPUs. Approve risky steps from your phone or Slack.",
       dlNeutral: "Download Orbit",
       dlMac: "Download for Mac",
       dlWin: "Download for Windows",
@@ -705,7 +712,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           label: "Release Handoff",
           channel: "via Slack DM",
           userPrompt:
-            "Finish Noise key rotation, pass Cargo E2E on Linux, run a security review, and prep v0.11.0.",
+            `Finish Noise key rotation, pass Cargo E2E on Linux, run a security review, and prep ${ORBIT_VERSION}.`,
           hubSteps: [
             "1. Split into build, adversarial review, and release check",
             "2. Chain Codex → Claude Code → Antigravity across 3 hosts",
@@ -738,8 +745,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
             },
           ],
           returnedSummary:
-            "All three stages passed — 1,061 Cargo tests green and one key edge case hardened. Tagging v0.11.0 awaits your approval:",
-          gateCmd: "git push origin v0.11.0  # linux-build-01",
+            `All three stages passed — 1,061 Cargo tests green and one key edge case hardened. Tagging ${ORBIT_VERSION} awaits your approval:`,
+          gateCmd: `git push origin ${ORBIT_VERSION}  # linux-build-01`,
         },
         {
           id: "incident",
@@ -791,7 +798,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           hubSteps: [
             "1. Claude Code refactors shared Rust auth state machine",
             "2. Antigravity updates Swift, Kotlin, ArkTS & WASM bindings",
-            "3. Codex replays v0.9–v0.11 encrypted frames for zero regression",
+            `3. Codex replays v0.12–${ORBIT_VERSION_SHORT} encrypted frames for zero regression`,
           ],
           workers: [
             {
@@ -828,36 +835,36 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
     agents: {
       title: "Bring your own agent and subscription",
       subtitle:
-        "Works with Claude Code, Codex, Antigravity, Gemini CLI, and 30+ ACP agents. Plug in the subscriptions you already pay for and let your Personal Agent chain them together.",
+        "Works with Claude Code, Codex, Antigravity, Pi, and 34+ ACP agents. Plug in the subscriptions you already pay for and let your Personal Agent chain them together.",
       anyOther: "+ any other ACP agent — 34 in the registry",
       migrateHint: "One-click config migration from Claude Code, Codex, Antigravity, Cursor & VS Code",
       list: SHARED_AGENTS,
     },
     devices: {
       title: "Run your agents on every device",
-      subtitle: "Real native mobile screens powered by one pure-Rust ViewModel with zero-knowledge Noise E2EE.",
+      subtitle: "Native mobile interfaces powered by one pure-Rust core with zero-knowledge Noise E2EE.",
       cards: [
         {
           img: "/images/orbit-mobile-models.webp",
-          alt: "Real Orbit iPhone 18 Pro screenshot showing multi-agent and thinking effort picker",
+          alt: "Orbit iOS screenshot showing multi-agent and thinking effort picker",
           title: "Switch Agents & Effort Live",
           sub: "Claude Code · Codex · Antigravity on the go",
         },
         {
           img: "/images/orbit-mobile-stage.webp",
-          alt: "Real Orbit iPhone 18 Pro screenshot showing native dark workspace launchpad",
-          title: "Native Fleet Workspace",
+          alt: "Orbit iOS screenshot showing native dark workspace launchpad",
+          title: "Native Quick Launchpad",
           sub: "LAN Direct · live diff badges · /plan & review",
           center: true,
         },
         {
           img: "/images/orbit-mobile-pty.webp",
-          alt: "Real Orbit iPhone 18 Pro screenshot showing live raw binary PTY terminal",
+          alt: "Orbit iOS screenshot showing live raw binary PTY terminal",
           title: "Live Raw Binary PTY",
           sub: "Full remote shell with native ESC / TAB / CTRL bar",
         },
       ],
-      platformStrip: "Shared native experience across iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS NEXT (ArkTS V2)",
+      platformStrip: "Shared native experience across iOS (SwiftUI) · Android (Jetpack Compose) · HarmonyOS 7+ (ArkTS V2)",
       alsoLink: "Also native on macOS · Windows · Linux (Tauri v2) and zero-install Web WASM PWA",
     },
     bento: {
@@ -915,14 +922,14 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
       ],
     },
     testimonials: {
-      title: "Loved by developers",
-      subtitle: "Built for multi-host workflows across Mac Studios, Linux build boxes, and cloud GPUs.",
+      title: "Built for real multi-host workflows",
+      subtitle: "Reference topologies across Mac Studios, Linux build boxes, firewalled intranets, and cloud GPUs.",
       items: [
         {
           quote:
-            "\"Stopped juggling four SSH terminals. One goal goes to Personal Agent — Codex builds and tests on Linux, Claude Code reviews, and I tap Approve in Slack on the commute.\"",
-          role: "Infrastructure Engineer",
-          setup: "Mac Studio + 3 Linux runners · Rust / K8s",
+            "Replace four SSH terminals with one Personal Agent thread — dispatch builds and tests on Linux, review on Mac Studio, and approve releases from Slack.",
+          role: "Cross-Host Build & Review",
+          setup: "Mac Studio + Linux runners · Rust / K8s",
           tag: "Slack",
           avatarBg: "#1b2838",
           avatarAccent: "#67c3ff",
@@ -931,8 +938,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"Detached shims are rock solid. Upgraded orbit daemon mid-sprint while three agents were running a 20-minute integration suite — zero dropped turns, zero lost PTY output.\"",
-          role: "Staff Systems Engineer",
+            "Every stateful agent and PTY runs inside a detached setsid orbit shim, letting you upgrade or restart orbit daemon mid-sprint with zero dropped turns.",
+          role: "Zero-Downtime Hot Upgrades",
           setup: "Apple Silicon + self-hosted CI fleet",
           tag: "Shim",
           avatarBg: "#162b24",
@@ -942,8 +949,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"Our corporate firewall blocks every inbound webhook. Orbit's pure-Rust Slack Socket Mode wired up in three minutes with zero public IP or ngrok tunnels.\"",
-          role: "Full-Stack Tech Lead",
+            "Pure-Rust outbound Slack Socket Mode, Discord Gateway, and Feishu/Lark connections plus Cloudflare Tunnel Relay work behind strict firewalls with zero inbound ports.",
+          role: "Firewalled Corporate Intranet",
           setup: "Corporate VPN · Zero inbound ports",
           tag: "NAT",
           avatarBg: "#2c2238",
@@ -953,9 +960,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"iOS, Android foldables, and HarmonyOS all driven by the exact same Rust ViewModel. Switching from Wi-Fi to 5G feels instant and genuinely native.\"",
-          role: "Mobile Systems Architect",
-          setup: "iOS + Android Foldable + HarmonyOS NEXT",
+            "iOS, Android foldables, and HarmonyOS 7+ share one Rust core with fast Wi-Fi to 5G handoff, native diff review, and zero-Base64 media streaming.",
+          role: "Multi-Device Mobile Control",
+          setup: "iOS + Android Foldable + HarmonyOS 7+",
           tag: "Mobile",
           avatarBg: "#2e2418",
           avatarAccent: "#fbbf24",
@@ -964,9 +971,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"Orbit Patrol audited immutable Git blobs on our PR and caught a subtle deep-link CSRF before merge. Clicking Fix with Agent patched it and added a regression test.\"",
-          role: "Security Engineering Lead",
-          setup: "Multi-repo PR audits · Strict trust boundary",
+            "Orbit Patrol audits immutable Git commits from merge base using static checks, LSP diagnostics, and repo rules before surfacing verified line-level findings.",
+          role: "Two-Stage PR Verification",
+          setup: "Multi-repo PR audits · Immutable commits",
           tag: "Patrol",
           avatarBg: "#311c24",
           avatarAccent: "#fb7185",
@@ -975,9 +982,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"One static Rust binary — no Node, no Python. Drop it onto a fresh H100 box, run orbit pair, and dispatch jobs straight from Discord or the native Mac app.\"",
-          role: "AI Infra Engineer",
-          setup: "Bare-metal Linux H100 cluster · Training",
+            "One static Rust binary with zero Node.js or Python runtime dependencies drops cleanly onto bare-metal Linux GPU nodes and pairs in one command.",
+          role: "Bare-Metal GPU Nodes",
+          setup: "Linux H100 cluster · Zero runtime deps",
           tag: "GPU",
           avatarBg: "#192930",
           avatarAccent: "#38bdf8",
@@ -986,8 +993,8 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"Shared .orbit/memory/*.md finally fixed agent amnesia across tools. Document a tricky build pitfall once and both Claude Code and Codex respect it automatically.\"",
-          role: "Distributed Storage Maintainer",
+            "Team-editable .orbit/memory/*.md files index locally with SQLite FTS5 + RRF so architectural rules persist across Claude Code, Codex, and ACP agents.",
+          role: "Cross-Engine Shared Memory",
           setup: "macOS + Linux + Windows cross-builds",
           tag: "Memory",
           avatarBg: "#1c2b20",
@@ -997,9 +1004,9 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           quote:
-            "\"Self-hosted blind relay uses under 6MB of RAM on a $5 VPS with mutual Noise_NKpsk0 E2EE. Security signed off after reading the architecture docs.\"",
-          role: "Principal Platform Architect",
-          setup: "Self-hosted relay · Zero-knowledge mesh",
+            "A self-hosted <6 MB blind relay forwards strictly opaque Noise_NKpsk0 ciphertext with --allow-pubkey and fleet_token checks — zero plaintext on relay servers.",
+          role: "Self-Hosted Blind Relay",
+          setup: "BYOR lightweight VM · Zero-knowledge mesh",
           tag: "E2EE",
           avatarBg: "#252036",
           avatarAccent: "#a78bfa",
@@ -1055,7 +1062,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         },
         {
           q: "Is Orbit free and open source? Which platforms are supported?",
-          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The static host binary and Tauri desktop app support macOS (Apple Silicon), Linux (x64/arm64), and Windows; native mobile & web clients cover iOS, Android, HarmonyOS NEXT, and Web WASM PWA.",
+          a: "Yes — Orbit is dual-licensed under MIT OR Apache-2.0. The static host binary and Tauri desktop app support macOS (Apple Silicon), Linux (x64/arm64), and Windows; native mobile & web clients cover iOS, Android, HarmonyOS 7+ (API 26), and Web WASM PWA.",
         },
       ],
     },
@@ -1072,7 +1079,7 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
           title: "Product",
           links: [
             { label: "Download", href: `${prefix}/download/` },
-            { label: "Changelog", href: "https://github.com/danielgaoyy/orbit/releases", external: true },
+            { label: "Changelog", href: CHANGELOG_URL, external: true },
             { label: "Plugins & Memory", href: `${prefix}/guides/memory-and-plugins/` },
             { label: "Security", href: `${prefix}/guides/security-sandbox/` },
             { label: "Docs", href: `${prefix}/getting-started/quickstart/` },
@@ -1081,10 +1088,10 @@ export function getLandingCopy(lang: LandingLang, base: string, prefix: string):
         {
           title: "Community",
           links: [
-            { label: "GitHub", href: "https://github.com/danielgaoyy/orbit", external: true },
-            { label: "Discord", href: DISCUSSIONS_URL, external: true },
-            { label: "X", href: DISCUSSIONS_URL, external: true },
-            { label: "Reddit", href: DISCUSSIONS_URL, external: true },
+            { label: "GitHub", href: REPO_URL, external: true },
+            { label: "Discussions", href: DISCUSSIONS_URL, external: true },
+            { label: "Issues", href: ISSUES_URL, external: true },
+            { label: "Contributing", href: CONTRIBUTING_URL, external: true },
           ],
         },
         {

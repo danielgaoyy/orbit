@@ -1,6 +1,6 @@
 ---
 import OrbitMark from "./OrbitMark.astro";
-import { getLandingCopy, type LandingLang } from "../data/landing-copy";
+import { ORBIT_VERSION, getLandingCopy, type LandingLang } from "../data/landing-copy";
 import OrbitNavbar from "./OrbitNavbar.astro";
 import OrbitFooter from "./OrbitFooter.astro";
 
@@ -312,7 +312,7 @@ const faqJsonLd = JSON.stringify({
   </section>
 
   <!-- ======================================================================= -->
-  <!-- 4. RUN ON EVERY DEVICE (iPhone 18 Pro Titanium Bezels + Dynamic Island) -->
+  <!-- 4. RUN ON EVERY DEVICE (Native Mobile Previews)                         -->
   <!-- ======================================================================= -->
   <section class="orbit-section orbit-devices-section">
     <div class="orbit-wrap">
@@ -333,7 +333,7 @@ const faqJsonLd = JSON.stringify({
               <span class="hw-btn hw-btn-cam" aria-hidden="true"></span>
 
               <div class="hw-screen-frame">
-                <!-- Precision iPhone 18 Pro Dynamic Island Overlay -->
+                <!-- Dynamic Island Overlay -->
                 <div class="hw-island-pill" aria-hidden="true">
                   <span class="hw-island-sensor"></span>
                   <span class="hw-island-lens"></span>
@@ -389,7 +389,7 @@ const faqJsonLd = JSON.stringify({
               {item.id === "shim" && (
                 <div class="b6-shim-art">
                   <div class="b6-shim-top">
-                    <span class="mv-chip is-cyan">orbit daemon · upgrading v0.10 → v0.11</span>
+                    <span class="mv-chip is-cyan">orbit daemon · upgrading → {ORBIT_VERSION}</span>
                     <span class="mv-chip is-ok">0 dropped turns</span>
                   </div>
                   <div class="b6-shim-lanes">
@@ -403,7 +403,7 @@ const faqJsonLd = JSON.stringify({
               {item.id === "im" && (
                 <div class="b6-im-art">
                   <div class="b6-im-head"><span>Slack Socket Mode</span><b>0 webhooks</b></div>
-                  <code>git push origin v0.11.0</code>
+                  <code>git push origin {ORBIT_VERSION}</code>
                   <div class="mv-btn-row"><span class="mv-ok">Approve</span><span class="mv-no">Deny</span></div>
                 </div>
               )}
@@ -477,7 +477,7 @@ const faqJsonLd = JSON.stringify({
   </section>
 
   <!-- ======================================================================= -->
-  <!-- 6. LOVED BY DEVELOPERS (Dual-Row Marquee with Crisp Intact Borders)     -->
+  <!-- 6. REAL-WORLD MULTI-HOST WORKFLOWS (Dual-Row Marquee)                   -->
   <!-- ======================================================================= -->
   <section class="orbit-section orbit-marquee-section">
     <div class="orbit-wrap">
@@ -500,18 +500,17 @@ const faqJsonLd = JSON.stringify({
                   <div class="oq-author">
                     <span class="oq-avatar-svg" style={`background:${t.avatarBg}`} aria-hidden="true">
                       <svg viewBox="0 0 36 36" fill="none">
-                        <circle cx="18" cy="13.2" r="5.4" fill={t.avatarAccent} fill-opacity="0.9" />
                         {t.avatarShape === 0 && (
-                          <path d="M7.5 31c1.8-6.4 6.2-9.6 10.5-9.6S26.7 24.6 28.5 31" fill={t.avatarAccent} fill-opacity="0.5" />
+                          <path d="M11 13h14M11 18h10M11 23h14" stroke={t.avatarAccent} stroke-width="2" stroke-linecap="round" />
                         )}
                         {t.avatarShape === 1 && (
-                          <rect x="8.5" y="21.5" width="19" height="10" rx="5" fill={t.avatarAccent} fill-opacity="0.5" />
+                          <path d="M18 10 26 14.5v7L18 26l-8-4.5v-7L18 10Z" stroke={t.avatarAccent} stroke-width="1.9" stroke-linejoin="round" />
                         )}
                         {t.avatarShape === 2 && (
-                          <path d="M9 31.5c1-5.8 4.8-9.5 9-9.5s8 3.7 9 9.5" stroke={t.avatarAccent} stroke-width="2.4" stroke-linecap="round" />
+                          <><circle cx="13" cy="13" r="2.6" stroke={t.avatarAccent} stroke-width="1.8" /><circle cx="23" cy="13" r="2.6" stroke={t.avatarAccent} stroke-width="1.8" /><circle cx="18" cy="23" r="2.6" stroke={t.avatarAccent} stroke-width="1.8" /><path d="M15.2 14.5 16.8 20.6M20.8 14.5 19.2 20.6" stroke={t.avatarAccent} stroke-width="1.5" /></>
                         )}
                         {t.avatarShape === 3 && (
-                          <path d="M8 31c2.2-5.5 6-8.6 10-8.6s7.8 3.1 10 8.6" fill={t.avatarAccent} fill-opacity="0.45" stroke={t.avatarAccent} stroke-width="1.3" />
+                          <path d="M18 10.5 24.5 13v5.4c0 3.7-2.6 6.4-6.5 7.6-3.9-1.2-6.5-3.9-6.5-7.6V13l6.5-2.5Z" stroke={t.avatarAccent} stroke-width="1.8" stroke-linejoin="round" />
                         )}
                       </svg>
                     </span>

@@ -1,0 +1,158 @@
+# Orbit Client Architecture & Client Bridge Protocol v2
+
+Desktop, Web WASM PWA, iOS, Android, and HarmonyOS share one pure-Rust presentation model in `crates/orbit-client-core`. Native clients pair it with SQLite WAL (`orbit-store`) and native transports; the browser pairs it with WebAssembly (`orbit-client-wasm`), WebSockets, and encrypted IndexedDB.
+
+---
+
+## 1. Architectural Principles
+
+1. **Single Authoritative Rust Core (`crates/orbit-client-core` + `crates/orbit-store`)**
+   All domain logic, persistence, projection, ranking, and rendering preparation live once in Rust:
+   - Multi-host connection pool, `Noise_NKpsk0` encrypted tunnels, SQLite WAL offline replica, and event stream coalescing.
+   - Unified sidebar tree (`Needs Attention`, `Pinned`, `Projects`, `Launchpad`), worktree folding, filter/sort/search, and persisted thread `pinned` + `seen_seq` state (`client_thread_prefs`).
+   - Incremental conversation stage projection (`AgentStageDelta`, `TurnLiveSegment`, `StepGroup`, `Wakeup`), session plan steps, and full-history prompt outlines.
+   - Provider fallback model catalogs, retired-slug migration, effort resolution, slash command catalogs, fuzzy `@` mention ranking, and prompt composition (`/plan`, `/goal`, `/review`, `/compact`, `/btw`, `\/` verbatim escape).
+   - Detached multi-slot VT100 terminal emulation (`terminal_screen_slot` + dirty-row deltas), structured Git diffs (`similar`), bounded 250-line `syntect` highlighting, pure-Rust Mermaid/DOT SVG rendering (`diagram.rs`), and loopback HTTP `206` Range media streaming (`media_server.rs`).
+2. **Thin Native Clients**
+   Clients own view rendering, platform lifecycle/permissions, native pickers/haptics/keybindings, GPU transitions, and transient UI state only. Never duplicate business logic in TypeScript, Swift, Kotlin, or ArkTS.
+3. **Standardized Contract v2 Across Four Bridges**
+   - **Desktop**: Tauri v2 IPC commands & typed `Channel` streams (`apps/desktop/src-tauri/src/commands/` -> `apps/desktop/src/lib/ipc/`).
+   - **Web PWA**: `crates/orbit-client-wasm` (`WasmWebBackend`) mounted under `apps/web/`.
+   - **iOS & Android**: UniFFI typed records/enums & `MobileCoreListener` (`crates/orbit-ffi-uniffi` -> `apps/ios/Generated/*` & `apps/android/.../uniffi/orbit_ffi_uniffi/`).
+   - **HarmonyOS**: `ohos-rs` N-API JSON DTOs & `subscribeEvents` (`crates/orbit-ffi-ohos/src/{facade,napi}/` -> `apps/harmony/entry/src/main/cpp/types/liborbit_ohos/index.d.ts`).
+
+---
+
+## 2. End-to-End Reactive Dataflow
+
+```mermaid
+flowchart TD
+  Hosts["Local & Remote Orbit Daemons"] -->|"Noise_NKpsk0 · Direct / Relay / Peer-Bridge"| Core["orbit-client-core (OrbitClientCore)"]
+  Core <-->|"Replica, Host Profiles, Projects, client_thread_prefs"| Store["orbit-store (SQLite WAL)"]
+  Core -->|"Coalesced CoreNotification"| Tauri["Tauri IPC + Channel (Desktop)"]
+  Core -->|"MobileCoreListener"| UniFFI["orbit-ffi-uniffi (iOS / Android)"]
+  Core -->|"OhosCoreNotification JSON"| NAPI["orbit-ffi-ohos (HarmonyOS N-API)"]
+
+  Tauri -->|"Delta Pull & Snapshot"| DesktopUI["Desktop React / Zustand Store"]
+  UniFFI -->|"Delta Pull & Snapshot"| AppleUI["iOS SwiftUI Store"]
+  UniFFI -->|"Delta Pull & Snapshot"| AndroidUI["Android Compose ViewModel"]
+  NAPI -->|"Delta Pull & Snapshot"| HarmonyUI["HarmonyOS ArkUI V2 Store"]
+```
+
+### Pull-on-Notify Delta Flow
+
+Bridges emit lightweight invalidations (`CoreNotification`) carrying only identifiers (`host_id`, `agent_id`, `cwd`, `slot`) rather than serializing full snapshots on every streamed token:
+
+1. Daemons stream wire events into `OrbitClientCore`.
+2. `OrbitClientCore` coalesces high-frequency streams and updates SQLite-backed projections via an async batched `ReplicaWriter`.
+3. Platform bridges emit typed notifications (`stage_updated`, `fleet_updated`, `host_updated`, `git_updated`, `files_updated`, `terminal_updated`, `composer_draft_changed`, `ui_preferences_changed`).
+4. Client stores pull incremental deltas (`agent_stage_delta`, `fleet_sidebar_request`, `git_review`, `terminal_screen_delta_slot`) keyed by `revision`.
+
+### Key Projection Contracts
+
+- **Deterministic Recency Ordering**: Default `Recent` ordering (sidebar unclassified threads, curated workspaces, top peer strip) sorts strictly by monotonic `last_human_prompt_at_rfc3339` descending with immutable `created_at_rfc3339` fallback and `agent_id` tie-break—assistant replies, streaming finalizations, worker callbacks, auto-naming, and board edits never reorder threads. `Needs Attention` continues to sort by `updated_at_rfc3339`.
+- **Session Plan Projection (`SessionInsightsView.plan_steps`)**: Ordered list of `{ id, title, status, active_form?, updated_seq }` (`pending`, `in_progress`, `completed`, `skipped`, `failed`) replayed from plan tool snapshots and ACP checklists. Reused across `aux_unchanged` deltas; malformed/failed tool calls preserve the prior plan.
+- **Full-History Outline Anchors (`outline_prompts`)**: Projects every non-compaction user prompt `(seq, preview)` across the entire session from SQLite's `(agent_id, seq)` index without loading off-page payloads. Desktop's `ChatOutlineRail` renders up to 17 ticks before folding and auto-paginates on jump.
+- **O(K) Upward History Pagination**: `CachedTimeline::prepend_older` and `stage_cache.rs` merge older history batches in O(K) by reusing unchanged suffix `Arc<StageTurnView>` slices with exact absolute `turn_index`. Historical code blocks cap `syntect` highlighting at 40 lines (`HISTORICAL_MARKDOWN_CODE_HIGHLIGHT_LINES`).
+- **Zero-Base64 Binary Multimodal Streaming (`RichBlockView::Media`)**: `resolve_media_url` (`MediaUrlView`) returns authenticated loopback HTTP/1.1 `206 Partial Content` URLs served by `media_server.rs`, enabling inline images, video, audio, and PDFs across Desktop, iOS (`AVPlayer` / `PDFKit`), Android (`VideoView` / `PdfRenderer`), and HarmonyOS (native ArkUI `Image` / `Video`).
+
+---
+
+## 3. Client Bridge Protocol v2 Surface
+
+Canonical DTOs live in `crates/orbit-client-core/src/contract.rs` (plus `sidebar.rs`, `stage/`, `composer.rs`, `catalog.rs`, `diagram.rs`, `render/`):
+
+| Capability | Rust Core (`orbit-client-core`) | Desktop Tauri (`src-tauri`) | UniFFI (`orbit-ffi-uniffi`) | HarmonyOS N-API (`orbit-ffi-ohos`) |
+| --- | --- | --- | --- | --- |
+| Bridge info & FTS5 search | `BridgeInfoView`, `search_messages{,_remote}` | `get_bridge_info`, `search_messages{,_remote}` | `bridge_info`, `search_messages{,_remote}` | `bridgeInfoJson`, `searchMessages{,Remote}Json` |
+| Sidebar tree & prefs | `fleet_sidebar` (`FleetSidebarRequest`) | `get_fleet_sidebar` | `fleet_sidebar_request` / `fleet_sidebar` | `fleetSidebarByRequestJson{Async,}` |
+| Incremental stage & history | `agent_stage_delta`, `agent_stage_prepend_delta`, `provider_subagent_turns`, `get_tool_call_diff`, `open_agent_timeline` / prewarm | `get_agent_stage{,_delta,_prepend_delta}`, `get_tool_call_diff`, `get_provider_subagent_turns` | `agent_stage_delta_request`, `agent_stage_prepend_delta`, `agent_stage_turns_slice`, `provider_subagent_turns` | `agentStageDeltaByRequestJsonAsync`, `agentStagePrependDeltaJson`, `agentStageTurnsSliceJsonAsync`, `openAgentTimelineAsync`, `prewarm*`, `providerSubagentTurnsJson` |
+| Delivery, stall & control ops | `interrupt_agent_and_continue`, `get_control_operation_status`, `update_agent` | `interrupt_agent_and_continue`, `update_agent` | `interrupt_agent_and_continue`, `get_control_operation_status`, `update_agent` | `interruptAgentAndContinue`, `getControlOperationStatusJson`, `updateAgentJson` |
+| Thread prefs & dual-path UI prefs | `mark_agent_{seen,read,unread}`, `toggle_pin_agent`, `reorder_pinned_agents`, `seed_thread_prefs`, `{,update_}ui_preferences` | 1:1 Tauri IPC | 1:1 UniFFI | `markAgent{Seen,Read,Unread}`, `togglePinAgent`, `reorderPinnedAgentsJson`, `seedThreadPrefsJson`, `{get,update}UiPreferencesJson` |
+| Composer, models & live drafts | `fallback_provider_catalogs`, `resolve_model_selection`, `slash_commands`, `rank_mention_candidates`, `compose_prompt`, `{get,set,delete}_composer_draft`, `sync_composer_draft` | 1:1 Tauri IPC + `WasmWebBackend` | 1:1 UniFFI + `send_prompt_with_behavior` | `fallbackProviderCatalogsJson`, `resolveModelSelectionJson`, `slashCommandsJson`, `rankMentionCandidatesJson`, `composePromptJson`, `*ComposerDraft*` |
+| Warm `/btw` side sessions | `build_side_question_context`, `ask_side_question`, `warm_side_session`, `cancel_side_question`, `{get,reset}_side_question_thread`, `promote_side_question_to_session` | 1:1 Tauri IPC + `WasmWebBackend` | `FfiSideQuestionEvent::Rich` + typed/JSON methods | `askSideQuestion`, `warmSideSessionJson`, `cancelSideQuestion`, `{get,reset}SideQuestionThread*`, `promoteSideQuestionToSessionJson` |
+| Goals, rewind & schedules | `{start,update,control}_goal_run_on_host`, `{preview_,}rewind_agent`, `fetch_schedule_runs_confirmed` | 1:1 Tauri IPC + `WasmWebBackend` | `start_goal`, `{update,control}_goal_run`, `{preview_,}rewind_agent`, `update_schedule`, `fetch_schedule_runs_confirmed` | `{start,update,control}GoalRunJson`, `{preview,}RewindAgentJson`, `updateScheduleJson`, `fetchScheduleRuns` |
+| Files, highlighting & media | `read_workspace_file` (chunked ETag), `highlight_workspace_code_capped_with_plain_lines`, `resolve_media_url`, `detect_diagram_kind`, `render_diagram` | `read_workspace_file`, `resolve_media_url`, `render_diagram` | `read_workspace_file_request`, `highlight_workspace_code`, `resolve_media_url`, `detect_diagram_kind`, `render_diagram` | `readWorkspaceFile{Request,}Json`, `highlightWorkspaceCodeJson`, `resolveMediaUrlJson`, `detectDiagramKind`, `renderDiagramJson` |
+| Git, Board CAS, Workspaces & Dev Scripts | `git_{push,discard_files}_on_host`, `git_review_for_mode`, `update_workspace_board_cas_on_host`, `resolve_workspace_conflict`, `create_workspace_v2`, `{archive,unarchive,rename}_workspace_confirmed`, `{list,start,stop}_workspace_script*` | 1:1 Tauri IPC + `WasmWebBackend` | Confirmed UniFFI RPCs (`git_*`, `update_workspace_board_cas`, `resolve_workspace_conflict`, workspace & scripts) | `gitPushJson`, `gitDiscardFilesJson`, `gitReviewJson`, `updateWorkspaceBoardCasJson`, `resolveWorkspaceConflict`, `*Workspace*`, `*WorkspaceScript*` |
+| Multi-slot terminal deltas | `terminal_screen_delta_slot`, `start_terminal_slot` | 1:1 Tauri IPC | 1:1 UniFFI | `terminalScreenDeltaSlotJson`, `startTerminalSlot` |
+| Personal Agent & routing | `discover_fleet_router_hosts`, `{get,set}_primary_router_selection`, `set_account_default_mode`, `personal_agent_briefing`, `list_personal_agent_activity` | 1:1 Tauri IPC + `WasmWebBackend` | 1:1 UniFFI | `discoverFleetRouterHostsJson`, `getRouterConfigJson`, `{get,set}PrimaryRouterSelectionJson`, `setAccountDefaultMode`, `personalAgentBriefingJson`, `listPersonalAgentActivityJson` |
+| Task routing & multi-account failover | `{get,update}_task_routing_policy`, `resolve_task_route`, `{list,create,delete,set_default}_account_slot*`, `set_account_failover_policy`, `{switch,reconcile}_conversation_*`, `{start,submit,cancel}_account_slot_login` | 1:1 Tauri IPC + `WasmWebBackend` | 10 routing & account failover RPCs | 10 N-API exports in `napi/routing_accounts.rs` |
+| Security, memory, plugins & usage | `{get,update}_sandbox_config`, `get_audit_chain_status`, `export_{audit_chain,diagnostic_bundle}`, `compact_agent_context`, `{inspect,execute}_external_ide_migration`, `*project_memor*`, `*plugin*`, `export_host_pairing_uri`, `get_usage_insights`, `{list,toggle}_external_mcp_server*`, `list_managed_skills` | 1:1 Tauri IPC + `WasmWebBackend` | Read-only sandbox, memory list/confirm/delete, plugins list/toggle, usage insights, external MCP/skills, pairing URI export | Matching N-API exports in `napi/pr6_settings.rs` |
+| Voice, FIM, PR Patrol & MCP Apps | `*_voice_*`, `{get,update}_fim_config`, `predict_inline_edit`, `run_pr_patrol`, `read_mcp_resource_async`, `call_artifact_mcp_tool_async` | 1:1 Tauri IPC + `WasmWebBackend` | Planned for mobile FFI | Planned for mobile FFI |
+
+---
+
+## 4. Cross-Client Parity & Shared Domain Primitives
+
+- **Unified Core Projections (`stage/`, `subagents.rs`, `composer.rs`, `personal_agent.rs`, `usage.rs`)**:
+  - `orbit-client-core` precomputes `RichBlockView.content_hash`, `StageTurnView.{fold_hint, display_segments, has_visible_body, fork_up_to_seq, footer_reply_text, effective_work_duration_ms, trailing_activity_started_at_ms}`, `AgentCardView.{activity_state, foreground_phase, waiting_on, foreground_started_at_ms, is_foreground_running, is_background_waiting, supports_fast_mode}`, hidden wakeup filtering, stall thresholds (`30 s` soft / `90 s` hard / `10 s` streaming tail silence), `GOAL_SUCCEEDED_AUTO_DISMISS_MS = 4000`, `ContextOccupancyLevel`, and deterministic 24-animal subagent portraits (`avatar_slug`).
+- **Live Cross-Device Composer Drafts**: `WireMessage::{SyncComposerDraft, ListComposerDrafts, ComposerDraftUpdated, ComposerDraftsSnapshot}` (capped at `64 KiB`, sentinel scope `"__draft__"`) run through daemon's lock-minimal ephemeral `LiveComposerDraftStore` (512-scope LRU, zero SQLite I/O on keystrokes, zero self-echo) and client `ComposerDraftCoalescer` (80 ms normal / 250 ms paste / 0 ms clear or config change), emitting `CoreNotification::ComposerDraftChanged` only.
+- **Unified Mobile Multi-Host UX (iOS / Android / HarmonyOS)**:
+  - All three mobile clients display all paired hosts in `orbit-client-core`'s exact order (deduplicating Pinned by `(host_id, agent_id)`, carrying explicit `host_id` on every action, and combining `[Settings]` + conditional Fleet Health Pill + `[Archived]` in the footer).
+  - External web links route through a vendor-agnostic two-step pipeline: block unsafe schemes (`javascript:`, `data:`, `file:`, etc.), probe OS native app ownership for public HTTP(S) URLs (Android API 30+ `FLAG_ACTIVITY_REQUIRE_NON_BROWSER`, iOS `universalLinksOnly: true`, HarmonyOS `appLinkingOnly: true`), and fall back to a persistent-cookie in-app browser (Chrome Custom Tabs, topmost-VC `SFSafariViewController`, or dedicated `OrbitExternalBrowserOverlay`) without dismissing underlying sheets (OAuth stays on the system browser).
+  - Managed and provider-native subagents reuse each platform's canonical main-Stage row renderer with strict `(host_id, agent_id, cwd)` isolation.
+  - Conversation Header v2 maintains a strict `1 Left + 1 Title + <= 2 Right` chrome (`[Overview + dot]` + `[•••]` with zero context-occupancy badge on `•••`), moving on-demand Context Occupancy into the `•••` menu.
+
+---
+
+## 5. Persistence, Outbox & Scoped Tool Contracts
+
+- **Thread Preferences & Drafts (`orbit-store`)**: `client_thread_prefs` (`seen_seq`, `is_pinned`, `pinned_order`, `updated_at_ms`) and `composer_drafts` persist in SQLite WAL with cascade cleanup and atomic `opt_* -> ag_*` optimistic-ID reconciliation. Legacy UI storage migrates once via `seed_thread_prefs`.
+- **Durable Mobile Outbox & Master Key Encryption**: `client_pending_outbox` stores durable host-scoped FIFO wire commands (capped at 100 entries) with at-least-once delivery across crashes. Mobile clients open keyed databases via `OrbitMobileCore.newWithMasterKey` / `OrbitHarmonyCore.newWithMasterKey` (32-byte platform-protected key); see [`cloud-sync.md`](cloud-sync.md).
+- **Scoped Git Review Consistency**: `orbit-client-core` tracks per-slot `(canonical_cwd, Option<path>, staged)` request epochs, physical `(repo_root, repo_prefix)` directory identity (`cwd_identity_epoch`), and worktree mutation watermarks (`status_reverify_pending`, `diff_revision`, `status_revision`, `diff_in_flight`, `last_diff_error_revision`). Paths use `--literal-pathspecs`, `-z` NUL separation, and non-blank validation (never `.trim()` on non-blank POSIX paths) to preserve trailing spaces and special characters end-to-end.
+- **Bounded File Highlighting & Chunked Reads**: `highlight_code_lines_prefix_bounded_with_plain_lines` enforces 250 lines, 1 KiB regex line budget, 4 KiB preview cap, and 64 KiB total `syntect` budget. Multi-megabyte files use ETag-verified continuation chunks (`readWorkspaceFileRequest`); binary tails or mismatches lock read-only permanently.
+- **Multi-Slot Terminal Deltas**: `TerminalGridEmulator::snapshot_with_delta_for_slot` uses cross-chunk `AnsiClearScanner` (checking only the first ED parameter so `CSI 0;2 J` never false-clears) and a monotonic `(request_id, bind_gen)` pending-bind barrier preventing input leakage across shell replacements.
+- **Capability-Negotiated Board CAS**: Clients check `HostInfo.board_cas_supported` and reject guarded writes (`Some(revision)`) locally against older daemons while still permitting explicit Force Overwrite (`None`).
+
+---
+
+## 6. HarmonyOS N-API Bridge (`crates/orbit-ffi-ohos`)
+
+- **Structure**: `facade/*` holds host-testable Rust logic (zero `napi_ohos` imports); `napi/*` binds exports to `OrbitHarmonyCore`; every `.rs` file stays `<= 600` lines.
+- **Contract surface**: Currently exposes **304** N-API methods verified by `bash scripts/check-ohos-dts-sync.sh --print-count`, and **29** Rust DTO fixtures verified against **28** ArkTS interfaces by `export_dto_fixtures --check` + `node scripts/check-harmony-dto-contract.mjs`.
+- **Async worker pool & caching**: Large snapshots (`fleetOverviewJsonAsync`, `hostDetailJsonAsync`, `fleetSidebarByRequestJsonAsync`, `agentStageDeltaByRequestJsonAsync`, `agentStageTurnsSliceJsonAsync`, `openAgentTimelineAsync`, `prewarm*`) run on the N-API worker pool. Memory mutations (`confirmProjectMemoryJson` / `deleteProjectMemoryJson`) accept an optional authoritative `cwd` and maintain strictly bounded 2048-entry LRU/ambiguity tables in `facade/memory_cwd_cache.rs` (failing closed on ambiguous multi-workspace collisions).
+- **Perf hooks**: Building with `--features perf-hooks` enables `debugReplayStageDeltasJson(hostId, agentId, framesJson)` (up to 8 MiB / 5000 frames at 40 fps); standard builds return `perf hooks disabled`.
+
+---
+
+## 7. WebAssembly & Browser Transport (`orbit-client-wasm` & `apps/web`)
+
+- `orbit-client-wasm` compiles the renderer, diagram, math, stage, sidebar, catalog, composer, and export modules from `orbit-client-core` (`default-features = false`) alongside `orbit-crypto` and pure-Rust Zstd for Cloud Vault parity.
+- `apps/web` installs `WasmWebBackend` in front of the shared Desktop React workspace. Browser sessions race direct WebSockets then configured relays, advertise `supports_zstd: false` on `Hello`, and verify `Welcome` against the pairing offer's host ID and static public key.
+- Inside Noise, wire discriminators are `0x00` (compressed JSON), `0x01` (terminal frames), `0x02` (uncompressed JSON), and `0x03` (binary media Range frames).
+- Build with `rustup target add wasm32-unknown-unknown` and `(cd apps/web && npm ci && npm run build)`. Serve `dist/` from a trusted HTTPS origin or loopback via `orbit daemon --serve-web apps/web/dist`.
+
+---
+
+## 8. Host-Scoped Voice, FIM & PR Patrol
+
+- **Voice RPCs**: All voice entry points take explicit `host_id` and correlate by UUID (`get/update_voice_config`, `download/delete_voice_model`, `transcribe_voice_audio`, `parse_voice_transcript`, `approve_voice_permission`, `synthesize_voice_speech`). `system_client_fallback` delegates capture to native/Web Speech; `voice_client_tts_required` delegates synthesis to client TTS; `requires_visual_confirmation` always routes plan, `human_only`, unassessed, or High/Critical requests to visual approval UI.
+- **FIM & Orbit Patrol**: `get_fim_config`, `update_fim_config`, `predict_inline_edit` (`InlineEditInput`), and `run_pr_patrol` take explicit `host_id` and return correlated daemon replies (see [`daemon-and-shim.md`](daemon-and-shim.md)).
+
+---
+
+## 9. Modular Client Core & Binding Verification Workflow
+
+- `orbit-client-core` is modularized under `src/{app_core/,stage/,render/}` with unified `PendingRpcTable` + `NativeWireRpcMux` (isolating PTY binary frames), batched `ReplicaWriter`, revision-keyed `SidebarViewCache`, true-LRU diff/highlight caches, and `enforce_memory_cache_bounds`.
+- `apps/desktop` code-splits Settings, Automations, Command Palette, modals, Side Panel tabs, `xterm.css`, and non-English locales (`zh-CN`/`ja`), modularizes IPC under `src/lib/ipc/{types,helpers,client}.ts`, and guards 100% Tauri handler parity via `node scripts/check-desktop-guards.mjs`.
+
+```bash
+# 1. Regenerate & verify iOS (Swift), Android (Kotlin), and HarmonyOS (.d.ts + DTOs)
+bash scripts/sync-bindings.sh
+bash scripts/sync-bindings.sh --check
+bash scripts/check-ohos-dts-sync.sh --print-count
+cargo run -p orbit-ffi-ohos --bin export_dto_fixtures -- --check
+node scripts/check-harmony-dto-contract.mjs
+
+# 2. Rust workspace checks
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+TMPDIR=/tmp cargo test --workspace -- --test-threads=4
+
+# 3. Desktop backend + frontend checks
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+(cd apps/desktop && npx tsc -p tsconfig.app.json --noEmit && npm test && npm run build)
+
+# 4. iOS Swift parse verification against generated bindings
+swiftc -parse apps/ios/Generated/orbit_ffi_uniffi.swift $(find apps/ios/Sources -name '*.swift' | sort)
+```

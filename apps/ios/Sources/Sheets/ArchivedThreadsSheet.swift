@@ -393,7 +393,7 @@ private struct OrbitArchivedSessionsContent: View {
                 .background(isSelected ? palette.primary : palette.elevated, in: Capsule())
                 .overlay(
                     Capsule()
-                        .stroke(isSelected ? Color.clear : palette.hairline, lineWidth: OrbitSpacing.hairline)
+                        .stroke(isSelected ? Color.clear : palette.hairline, lineWidth: 0.75)
                 )
                 .contentShape(Capsule())
         }

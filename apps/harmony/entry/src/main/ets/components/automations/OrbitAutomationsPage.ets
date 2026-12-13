@@ -46,7 +46,10 @@ import {
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 import { formatCompactSidebarHostLabel } from '../shell/TopBarDisplayModel';
-import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import {
   ORBIT_AUTOMATION_CRON_PRESETS,
   ORBIT_AUTOMATION_CUSTOM_CRON,
@@ -109,8 +112,6 @@ import {
 } from './OrbitAutomationListRows';
 
 const HISTORY_PAGE_SIZE: number = 20;
-const PULL_REFRESH_TIMEOUT_MS: number = 10_000;
-const MIN_PULL_REFRESH_MS: number = 260;
 const STRIP_FADING_EDGE_VP: number = 20;
 
 interface OrbitAutomationDraftSnapshot {
@@ -203,8 +204,8 @@ function emptyAutomationsData(): OrbitScopedAutomationsData {
  *   the multi-tab workspace Side Panel drawer so no unrelated session tabs appear above it.
  * - Unified "All" landing view: surfaces live/armed work first, Apple Shortcuts–style schedule rows with
  *   1-tap Toggle switches, quick templates, and virtualized folded history (`Repeat.virtualScroll`).
- * - Reliable pull-to-refresh via `OrbitPullRefreshController` decoupled from `HostDetailDto` push cache
- *   syncs (eliminating the `HostChanged` -> `hostDetailRevision` -> `loadScopedAutomations` infinite loop).
+ * - Automatic focus and periodic revalidation via `OrbitAutoRevalidateController` decoupled from
+ *   `HostDetailDto` push cache syncs (eliminating the `HostChanged` -> `hostDetailRevision` -> `loadScopedAutomations` infinite loop).
  * - Full-screen in-page navigation (`list` -> `detail` / `create`) with native System Back unwind
  *   via `shellStore.setFullScreenSubpageBackHandler`.
  */
@@ -221,7 +222,6 @@ export struct OrbitAutomationsPage {
   @Local private detailRef: OrbitAutomationDetailRef | null = null;
   @Local private createKind: OrbitAutomationFormKind = 'schedule';
   @Local private data: OrbitScopedAutomationsData = emptyAutomationsData();
-  @Local private pullRefreshing: boolean = false;
   @Local private historyExpanded: boolean = false;
   @Local private historyVisibleLimit: number = HISTORY_PAGE_SIZE;
   @Local private detailScheduleRuns: ScheduleRunRecordDto[] = [];
@@ -262,11 +262,7 @@ export struct OrbitAutomationsPage {
   @Local private submittingWorkflow: boolean = false;
   @Local private detailActionRevision: number = 0;
 
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
-  private pullRefreshSafetyTimerId: number = -1;
-  private pullRefreshMinTimerId: number = -1;
-  private pullRefreshCancelWait: (() => void) | null = null;
-  private pullRefreshRunSeq: number = 0;
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   private readonly activeDetailActions: Set<string> = new Set<string>();
   private boundWindow: window.Window | null = null;
   private readonly inputSubheadTransparent: OrbitInputModifier =
@@ -557,131 +553,56 @@ export struct OrbitAutomationsPage {
     }
   }
 
-  private clearPullRefreshTimers(): void {
-    if (this.pullRefreshSafetyTimerId !== -1) {
-      clearTimeout(this.pullRefreshSafetyTimerId);
-      this.pullRefreshSafetyTimerId = -1;
-    }
-    if (this.pullRefreshMinTimerId !== -1) {
-      clearTimeout(this.pullRefreshMinTimerId);
-      this.pullRefreshMinTimerId = -1;
-    }
-    if (this.pullRefreshCancelWait !== null) {
-      const cancel = this.pullRefreshCancelWait;
-      this.pullRefreshCancelWait = null;
-      cancel();
-    }
-  }
-
-  private cancelActivePullRefresh(nextScopeKey?: string): void {
-    this.pullRefreshRunSeq += 1;
-    this.clearPullRefreshTimers();
-    const scope = nextScopeKey !== undefined ? nextScopeKey : this.currentTargetKey();
-    this.pullRefreshCtrl.onScopeChanged(scope);
-    if (this.pullRefreshing) {
-      this.pullRefreshing = false;
-    }
-  }
-
-  private waitBoundedPullRefreshWork(work: Promise<void>): Promise<void> {
-    return new Promise<void>((resolve: () => void): void => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (this.pullRefreshSafetyTimerId !== -1) {
-          clearTimeout(this.pullRefreshSafetyTimerId);
-          this.pullRefreshSafetyTimerId = -1;
-        }
-        if (this.pullRefreshCancelWait === finish) {
-          this.pullRefreshCancelWait = null;
-        }
-        resolve();
-      };
-      this.pullRefreshCancelWait = finish;
-      this.pullRefreshSafetyTimerId = setTimeout((): void => {
-        this.pullRefreshSafetyTimerId = -1;
-        finish();
-      }, PULL_REFRESH_TIMEOUT_MS);
-      work.then(
-        (): void => {
-          finish();
-        },
-        (): void => {
-          finish();
-        }
-      );
-    });
-  }
-
-  private waitRemainingMinRefreshMs(startedAtMs: number): Promise<void> {
-    const elapsed = Date.now() - startedAtMs;
-    const remaining = MIN_PULL_REFRESH_MS - elapsed;
-    if (remaining <= 0 || this.disposed) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve: () => void): void => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (this.pullRefreshMinTimerId !== -1) {
-          clearTimeout(this.pullRefreshMinTimerId);
-          this.pullRefreshMinTimerId = -1;
-        }
-        if (this.pullRefreshCancelWait === finish) {
-          this.pullRefreshCancelWait = null;
-        }
-        resolve();
-      };
-      this.pullRefreshCancelWait = finish;
-      this.pullRefreshMinTimerId = setTimeout((): void => {
-        this.pullRefreshMinTimerId = -1;
-        finish();
-      }, remaining);
-    });
-  }
-
-  private handlePullRefresh(): void {
-    const host = this.resolvedHostId;
-    const targetKey = this.currentTargetKey();
-    this.store.triggerHapticPreset('selection');
-    if (this.pullRefreshCtrl.isRefreshing && targetKey === this.lastTargetKey) {
-      // Active run for this scope is already in flight and owns settling `pullRefreshing = false`.
-      return;
-    }
-    this.pullRefreshRunSeq += 1;
-    const runSeq = this.pullRefreshRunSeq;
-    const startedAtMs = Date.now();
-    void this.pullRefreshCtrl.run(
-      targetKey,
-      async (): Promise<void> => {
-        if (host.length === 0) {
-          this.applyAutomationsData(emptyAutomationsData());
-        } else {
-          // Trigger HostDetail reload in parallel so Schedules also refresh alongside the 4 RPC lists.
-          this.store.reloadHostAsync(host, false);
-          await this.waitBoundedPullRefreshWork(this.refreshFromRpc(true));
-        }
-        if (
-          !this.disposed &&
-          runSeq === this.pullRefreshRunSeq &&
-          this.pullRefreshCtrl.isRefreshing &&
-          targetKey === this.currentTargetKey()
-        ) {
-          await this.waitRemainingMinRefreshMs(startedAtMs);
-        }
-      },
-      (refreshing: boolean): void => {
-        if (!this.disposed) {
-          this.pullRefreshing = refreshing;
-        }
+  private hasActiveAutomations(): boolean {
+    for (let i = 0; i < this.data.timers.length; i++) {
+      if (isTimerArmed(this.data.timers[i])) {
+        return true;
       }
-    );
+    }
+    for (let i = 0; i < this.data.goals.length; i++) {
+      if (isGoalActiveStatus(this.data.goals[i].status)) {
+        return true;
+      }
+    }
+    for (let i = 0; i < this.data.monitors.length; i++) {
+      if (isMonitorActiveStatus(this.data.monitors[i].status)) {
+        return true;
+      }
+    }
+    for (let i = 0; i < this.data.workflows.length; i++) {
+      if (isWorkflowActiveStatus(this.data.workflows[i].status)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private automationsPollIntervalMs(): number {
+    return this.hasActiveAutomations() ? 8_000 : 20_000;
+  }
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: this.currentTargetKey(),
+        focusCooldownMs: 6_000,
+        pollIntervalMs: this.automationsPollIntervalMs(),
+        shouldSkip: (): boolean => this.disposed || this.viewMode === 'create',
+        onRevalidate: async (): Promise<void> => {
+          const host = this.resolvedHostId;
+          if (host.length === 0) {
+            this.applyAutomationsData(emptyAutomationsData());
+            return;
+          }
+          this.store.reloadHostAsync(host, false);
+          await this.refreshFromRpc(false);
+          this.autoRevalidate?.update({
+            pollIntervalMs: this.automationsPollIntervalMs()
+          });
+        }
+      });
+    }
+    return this.autoRevalidate;
   }
 
   private captureDraftSnapshot(): OrbitAutomationDraftSnapshot {
@@ -764,7 +685,6 @@ export struct OrbitAutomationsPage {
     this.pendingScheduleRunsSync = false;
     this.lastSyncedHostDetailRev = -1;
     this.lastDataFingerprint = '';
-    this.cancelActivePullRefresh(nextKey);
     this.data = emptyAutomationsData();
     this.viewMode = 'list';
     this.detailRef = null;
@@ -840,20 +760,18 @@ export struct OrbitAutomationsPage {
     this.syncSubmittingFlagsForCurrentTarget();
     this.store.shellStore.setFullScreenSubpageBackHandler(this.subpageBackHandler);
     this.hydrateFromHostDetailCache(this.resolvedHostId);
-    void this.refreshFromRpc(false);
+    this.ensureAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
-    this.pullRefreshRunSeq += 1;
     this.loadSeq += 1;
     this.rpcInFlightCount = 0;
     this.pendingScheduleRunsSync = false;
     this.detachWindowLifecycleObserver();
     orbitAutomationSecondClock.setPaused(false);
-    this.clearPullRefreshTimers();
-    this.pullRefreshCtrl.unmount();
-    this.pullRefreshing = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
     this.store.shellStore.clearFullScreenSubpageBackHandler(this.subpageBackHandler);
     this.scheduleEditVersion += 1;
     this.timerEditVersion += 1;
@@ -870,7 +788,7 @@ export struct OrbitAutomationsPage {
     }
     this.switchTargetState(this.lastTargetKey, nextKey);
     this.hydrateFromHostDetailCache(this.resolvedHostId);
-    void this.refreshFromRpc(false);
+    this.ensureAutoRevalidate().update({ scopeKey: nextKey });
   }
 
   @Monitor('store.automationSubmitRevision')
@@ -1158,7 +1076,6 @@ export struct OrbitAutomationsPage {
 
   private openDetail(kind: OrbitAutomationFormKind, id: string): void {
     dismissHarmonyKeyboard(this.getUIContext());
-    this.cancelActivePullRefresh();
     if (kind === 'schedule') {
       this.pendingScheduleRunsSync = true;
       this.detailScheduleRuns = this.store.loadScopedScheduleRuns(this.resolvedHostId, id);
@@ -1179,7 +1096,6 @@ export struct OrbitAutomationsPage {
 
   private openCreate(preferredKind?: OrbitAutomationFormKind): void {
     dismissHarmonyKeyboard(this.getUIContext());
-    this.cancelActivePullRefresh();
     const targetKind: OrbitAutomationFormKind = preferredKind !== undefined
       ? preferredKind
       : defaultFormKindForFilter(this.activeFilter);
@@ -1647,6 +1563,9 @@ export struct OrbitAutomationsPage {
       OrbitHeaderIconButton({
         symbol: $r('sys.symbol.chevron_backward'),
         accessibilityLabel: $r('app.string.automations_detail_back'),
+        useImmersiveMaterial: false,
+        showFallbackBorder: false,
+        fallbackBgColor: $r('sys.color.comp_background_tertiary'),
         onAction: (): void => {
           this.returnToList();
         }
@@ -1701,6 +1620,9 @@ export struct OrbitAutomationsPage {
       OrbitHeaderIconButton({
         symbol: $r('sys.symbol.chevron_backward'),
         accessibilityLabel: $r('app.string.action_close'),
+        useImmersiveMaterial: false,
+        showFallbackBorder: false,
+        fallbackBgColor: $r('sys.color.comp_background_tertiary'),
         onAction: (): void => {
           dismissHarmonyKeyboard(this.getUIContext());
           this.onClose();
@@ -1945,8 +1867,9 @@ export struct OrbitAutomationsPage {
     .padding({
       left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
       right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
-      bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp + OrbitTokens.SPACE_MD)
+      bottom: 0
     })
+    .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp + OrbitTokens.SPACE_MD))
     .scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
@@ -3628,13 +3551,9 @@ export struct OrbitAutomationsPage {
           this.renderFullScreenHeader()
           this.renderHostScopeSelector()
           this.renderFilterStrip()
-          Refresh({ refreshing: $$this.pullRefreshing }) {
+          Column({ space: 0 }) {
             this.renderListBody()
           }
-          .pullToRefresh(true)
-          .onRefreshing(() => {
-            this.handlePullRefresh();
-          })
           .width('100%')
           .layoutWeight(1)
         }

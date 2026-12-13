@@ -129,6 +129,7 @@ function resolveStageRevealTransition(animate: boolean): TransitionEffect {
 export struct StreamStage {
   @Param topHeaderInsetVp: number = 0;
   @Param bottomDockInsetVp: number = 0;
+  @Param keyboardAvoidHeightVp: number = 0;
   @Param listScroller: Scroller = new Scroller();
   @Event onScrolledFromTopChange: (scrolled: boolean, immediate?: boolean) => void = (
     _scrolled: boolean,
@@ -731,13 +732,13 @@ export struct StreamStage {
     const subs = this.store.getScopedSubagentsForSession(hostId, agentId);
     const bgTasks = this.store.getScopedBackgroundTasksForSession(hostId, agentId);
     const armedConditionalTimers = this.store.getScopedArmedConditionalTimerCount(hostId, agentId);
-    const hasStandaloneGoal = this.store.hasScopedStandaloneActiveGoal(hostId, agentId, true);
+    const hasActiveGoal = this.store.hasScopedStandaloneActiveGoal(hostId, agentId, false);
     return summarizeStageActivityWave({
       subagents: subs,
       backgroundTasks: bgTasks,
       armedConditionalTimersCount: armedConditionalTimers,
-      hasStandaloneActiveGoal: hasStandaloneGoal,
-      isForegroundRunning: this.isGeneratingActive,
+      hasStandaloneActiveGoal: hasActiveGoal,
+      isForegroundRunning: this.store.stageRows.length > 0 && this.isGeneratingActive,
       agentCard: activeCard
     });
   }
@@ -779,7 +780,7 @@ export struct StreamStage {
     const summary = this.activityWaveSummary;
     return (
       summary.hasContent &&
-      !summary.isWarning &&
+      summary.hasNormalPart &&
       !this.shellStore.reducedMotion &&
       this.shellStore.modalRoute === null &&
       !this.store.isInBackgroundMode()
@@ -849,8 +850,27 @@ export struct StreamStage {
     return UIUtils.getTarget<OrbitStageRow[]>(this.store.stageRows).length;
   }
 
+  @Monitor('keyboardAvoidHeightVp')
+  onKeyboardAvoidHeightChanged(mon: IMonitor): void {
+    const ch = mon.value<number>('keyboardAvoidHeightVp');
+    const prev = ch !== undefined && Number.isFinite(ch.before) ? ch.before : 0;
+    const next = ch !== undefined && Number.isFinite(ch.now) ? ch.now : this.keyboardAvoidHeightVp;
+    if (
+      next > prev + 8 &&
+      (this.atBottomEdge || this.isGeneratingActive) &&
+      !this.hasUserScrolledUp &&
+      !this.isUserDraggingUpward &&
+      this.pendingOlderAnchorKey.length === 0 &&
+      !this.isApplyingOlderAnchor &&
+      !this.pendingOlderRestoreActive &&
+      this.store.stageRows.length > 0
+    ) {
+      this.scrollToBottomSafely(!this.shellStore.reducedMotion);
+    }
+  }
+
   private effectiveFooterSpacerHeightVp(): number {
-    return resolveStageFooterSpacerHeightVp(this.bottomDockInsetVp);
+    return resolveStageFooterSpacerHeightVp(this.bottomDockInsetVp) + Math.max(0, this.keyboardAvoidHeightVp);
   }
 
   private scrollToBottomSafely(animated: boolean = false, explicitUserJump: boolean = false): void {
@@ -1701,20 +1721,6 @@ export struct StreamStage {
         .width('100%')
 
         Column({ space: OrbitTokens.SPACE_MD }) {
-          Button($r('app.string.settings_scan_qr_code'))
-            .attributeModifier(
-              orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
-            )
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .accessibilityText($r('app.string.settings_scan_qr_code'))
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.store.scanQrAndPair(this.getUIContext().getHostContext());
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-
           Row({ space: OrbitTokens.SPACE_SM }) {
             TextInput({ placeholder: $r('app.string.stage_pair_uri_placeholder'), text: this.manualPairUri })
               .attributeModifier(
@@ -1747,13 +1753,28 @@ export struct StreamStage {
                 guardClickAgainstDrawerSwipe((): void => {
                   dismissHarmonyKeyboard(this.getUIContext());
                   if (this.manualPairUri.trim().length > 0) {
-                    this.store.pairHost(this.manualPairUri.trim());
-                    this.manualPairUri = '';
+                    if (this.store.pairHost(this.manualPairUri.trim())) {
+                      this.manualPairUri = '';
+                    }
                   }
                 });
               }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
           .width('100%')
+
+          Button($r('app.string.settings_scan_qr_code'))
+            .attributeModifier(
+              orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+            )
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .accessibilityText($r('app.string.settings_scan_qr_code'))
+            .onClick((): void => {
+              guardClickAgainstDrawerSwipe((): void => {
+                this.store.scanQrAndPair(this.getUIContext().getHostContext());
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           Button($r('app.string.stage_discover_local_daemon'))
             .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.fgSecondary, Color.Transparent))
@@ -1914,11 +1935,8 @@ export struct StreamStage {
   private renderProjectPickerMenu() {
     Menu() {
       if (this.launchpadProjects.length > 0) {
-        MenuItemGroup({
-          header: (): void => {
-            this.renderMenuHeader($r('app.string.sidebar_projects'), true);
-          }
-        }) {
+        MenuItemGroup() {
+          this.renderMenuHeader($r('app.string.sidebar_projects'), true);
           ForEach(
             this.launchpadProjects,
             (proj: LaunchpadProjectDto): void => {
@@ -1976,11 +1994,8 @@ export struct StreamStage {
   @Builder
   private renderHostPickerMenu() {
     Menu() {
-      MenuItemGroup({
-        header: (): void => {
-          this.renderMenuHeader($r('app.string.briefing_hostsTitle'), true);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.briefing_hostsTitle'), true);
         ForEach(
           this.store.hosts,
           (host: HostCardDto): void => {
@@ -2008,11 +2023,8 @@ export struct StreamStage {
   @Builder
   private renderExecutionModeMenu() {
     Menu() {
-      MenuItemGroup({
-        header: (): void => {
-          this.renderMenuHeader($r('app.string.stage_exec_env_header'), true);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.stage_exec_env_header'), true);
         MenuItem((): void => {
           this.renderMenuAction({
             symbol: $r('sys.symbol.matebook'),
@@ -2429,34 +2441,11 @@ export struct StreamStage {
   private renderFloatingAwaitingSubagentPill(): void {
     if (this.activityWaveSummary.awaitingSubagentCount > 0 && this.activityWaveSummary.parts.length > 0) {
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
-            .fontSize(13)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.statusWarning])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .flexShrink(0)
-            .accessibilityLevel('no')
-
-          Text(resolveStageActivityWavePartResource(this.activityWaveSummary.parts[0]))
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
-            .fontFeature('"tnum" 1')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .flexShrink(1)
-
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(11)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.statusWarning])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .opacity(0.9)
-            .flexShrink(0)
-            .accessibilityLevel('no')
-        }
-        .alignItems(VerticalAlign.Center)
+        Text(resolveStageActivityWavePartResource(this.activityWaveSummary.parts[0]))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .constraintSize({
         minHeight: OrbitTokens.CONTROL_PILL_MD,
@@ -2470,7 +2459,7 @@ export struct StreamStage {
       })
       .padding({
         left: OrbitTokens.SPACE_MD,
-        right: OrbitTokens.SPACE_SM,
+        right: OrbitTokens.SPACE_MD,
         top: OrbitTokens.SPACE_XS,
         bottom: OrbitTokens.SPACE_XS
       })
@@ -2955,9 +2944,7 @@ export struct StreamStage {
           Column()
             .width('100%')
             .height(this.bottomFeatherHeightVp())
-            .animation(
-              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
-            )
+            .translate({ y: -Math.max(0, this.keyboardAvoidHeightVp) })
             .hitTestBehavior(HitTestMode.None)
             .linearGradient({
               direction: GradientDirection.Bottom,
@@ -3079,9 +3066,7 @@ export struct StreamStage {
           right: OrbitTokens.SPACE_XXL,
           bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_XS
         })
-        .animation(
-          OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.shellStore.reducedMotion)
-        )
+        .translate({ y: -Math.max(0, this.keyboardAvoidHeightVp) })
         .hitTestBehavior(
           !this.store.composerOverlayVisible &&
           (this.showJumpToLatestBtn ||

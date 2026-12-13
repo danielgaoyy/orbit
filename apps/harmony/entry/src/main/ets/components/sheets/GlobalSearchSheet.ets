@@ -475,6 +475,11 @@ export struct GlobalSearchSheet {
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .contentEndOffset(
+            this.store.keyboardHeightVp > 0
+              ? OrbitTokens.SPACE_MD
+              : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+          )
           .onWillScroll(
             (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
               if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
@@ -490,9 +495,7 @@ export struct GlobalSearchSheet {
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_SM,
-        bottom: this.store.keyboardHeightVp > 0
-          ? OrbitTokens.SPACE_MD
-          : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+        bottom: 0
       })
     }
     .width('100%')

@@ -108,8 +108,6 @@ struct OrbitSettingsSwitchRow {
 @ComponentV2
 export struct OrbitSettingsGeneralPage {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
-  @Local private statusText: string = '';
-  @Local private statusIsError: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
@@ -282,8 +280,6 @@ export struct OrbitSettingsGeneralPage {
                       return;
                     }
                     this.store.setAppLanguage(row.value);
-                    this.statusText = '';
-                    this.statusIsError = false;
                   })
                 }
               },
@@ -299,14 +295,6 @@ export struct OrbitSettingsGeneralPage {
             startMargin: OrbitTokens.SPACE_LG,
             endMargin: OrbitTokens.SPACE_LG
           })
-
-          ListItem() {
-            Text($r('app.string.settings_general_language_hint'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .width('100%')
-              .padding({ left: OrbitTokens.SPACE_XS, top: OrbitTokens.SPACE_XS })
-          }
 
           ListItem() {
             OrbitSectionHeader({ title: $r('app.string.settings_general_send_section') })
@@ -454,12 +442,14 @@ export struct OrbitSettingsGeneralPage {
                     }
                     if (res.ok) {
                       this.store.triggerHapticPreset('selection');
-                      this.statusText = '';
-                      this.statusIsError = false;
                     } else {
+                      const detail = res.errorDetail.trim();
+                      this.store.showActionErrorToast(
+                        detail,
+                        $r('app.string.settings_default_permission_failed'),
+                        detail.length > 0 ? $r('app.string.settings_default_permission_failed_detail', detail) : undefined
+                      );
                       this.store.triggerHapticPreset('warning');
-                      this.statusText = res.errorDetail;
-                      this.statusIsError = true;
                     }
                   })
                 }
@@ -476,19 +466,6 @@ export struct OrbitSettingsGeneralPage {
             startMargin: OrbitTokens.SPACE_LG,
             endMargin: OrbitTokens.SPACE_LG
           })
-
-          if (this.statusText.length > 0) {
-            ListItem() {
-              Text(this.statusText)
-                .attributeModifier(
-                  orbitTextMeta(
-                    this.statusIsError ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgSecondary
-                  )
-                )
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .padding({ left: OrbitTokens.SPACE_XS, top: OrbitTokens.SPACE_SM })
-            }
-          }
         }
         .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
@@ -497,8 +474,9 @@ export struct OrbitSettingsGeneralPage {
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
-          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+          bottom: 0
         })
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
@@ -748,14 +726,6 @@ export struct OrbitSettingsAppearancePage {
             startMargin: OrbitTokens.SPACE_LG,
             endMargin: OrbitTokens.SPACE_LG
           })
-
-          ListItem() {
-            Text($r('app.string.settings_stepDisplayDesc'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .width('100%')
-              .padding({ left: OrbitTokens.SPACE_XS, top: OrbitTokens.SPACE_XS })
-          }
         }
         .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
@@ -764,8 +734,9 @@ export struct OrbitSettingsAppearancePage {
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
-          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+          bottom: 0
         })
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
@@ -1013,8 +984,9 @@ export struct OrbitSettingsNotificationsPage {
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
-          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+          bottom: 0
         })
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)

@@ -2,8 +2,7 @@ import {
   AgentCardDto,
   AgentWaitingSummaryDto,
   SessionBackgroundTaskDto,
-  SessionSubagentEntryDto,
-  isSubagentActiveStatus
+  SessionSubagentEntryDto
 } from '../../model/OrbitTypes';
 import {
   isAgentBackgroundWaiting,
@@ -105,6 +104,7 @@ export interface StageActivityWaveModel {
   readonly hasContent: boolean;
   readonly signature: string;
   readonly isWarning: boolean;
+  readonly hasNormalPart: boolean;
   readonly openSubagents: boolean;
   readonly primarySection: StageActivityWavePrimarySection;
   readonly awaitingSubagentCount: number;
@@ -112,6 +112,8 @@ export interface StageActivityWaveModel {
   readonly backgroundTaskCount: number;
   readonly armedTimerCount: number;
   readonly hasGoal: boolean;
+  readonly soleActiveSubagent: SessionSubagentEntryDto | null;
+  readonly firstActiveSubagent: SessionSubagentEntryDto | null;
   readonly firstAwaitingSubagent: SessionSubagentEntryDto | null;
   readonly parts: StageActivityWavePartModel[];
   readonly secondaryHint: string | null;
@@ -126,10 +128,19 @@ export interface StageActivityWaveInput {
   readonly agentCard?: AgentCardDto | null;
 }
 
+export interface StageActiveSubagentSummary {
+  readonly runningCount: number;
+  readonly awaitingCount: number;
+  readonly soleActive: SessionSubagentEntryDto | null;
+  readonly firstAwaiting: SessionSubagentEntryDto | null;
+  readonly firstActive: SessionSubagentEntryDto | null;
+}
+
 export const EMPTY_STAGE_ACTIVITY_WAVE_MODEL: StageActivityWaveModel = {
   hasContent: false,
   signature: '',
   isWarning: false,
+  hasNormalPart: false,
   openSubagents: false,
   primarySection: 'goals',
   awaitingSubagentCount: 0,
@@ -137,6 +148,8 @@ export const EMPTY_STAGE_ACTIVITY_WAVE_MODEL: StageActivityWaveModel = {
   backgroundTaskCount: 0,
   armedTimerCount: 0,
   hasGoal: false,
+  soleActiveSubagent: null,
+  firstActiveSubagent: null,
   firstAwaitingSubagent: null,
   parts: [],
   secondaryHint: null
@@ -268,6 +281,46 @@ function parseSyntheticTimerWakeupCount(task: SessionBackgroundTaskDto): number 
 }
 
 /**
+ * Counts live (`running` / `awaiting_permission`) subagents in one pass, matching Desktop
+ * `summarizeActiveSubagents` (`apps/desktop/src/components/stage/stage-activity-wave-model.ts`).
+ */
+export function summarizeStageActiveSubagents(
+  subagents: SessionSubagentEntryDto[]
+): StageActiveSubagentSummary {
+  let runningCount = 0;
+  let awaitingCount = 0;
+  let soleActive: SessionSubagentEntryDto | null = null;
+  let firstAwaiting: SessionSubagentEntryDto | null = null;
+  let firstRunning: SessionSubagentEntryDto | null = null;
+
+  for (let i = 0; i < subagents.length; i += 1) {
+    const sub = subagents[i];
+    const st = sub.status.trim().toLowerCase();
+    if (st === 'awaiting_permission') {
+      awaitingCount += 1;
+      if (firstAwaiting === null) {
+        firstAwaiting = sub;
+      }
+      soleActive = runningCount + awaitingCount === 1 ? sub : null;
+    } else if (st === 'running') {
+      runningCount += 1;
+      if (firstRunning === null) {
+        firstRunning = sub;
+      }
+      soleActive = runningCount + awaitingCount === 1 ? sub : null;
+    }
+  }
+
+  return {
+    runningCount: runningCount,
+    awaitingCount: awaitingCount,
+    soleActive: soleActive,
+    firstAwaiting: firstAwaiting,
+    firstActive: firstAwaiting !== null ? firstAwaiting : firstRunning
+  };
+}
+
+/**
  * Pure projection of live async activity (`StageActivityWaveRow`) aligned 1:1 with Desktop
  * `summarizeStageLiveActivity` (`apps/desktop/src/components/stage/stage-activity-wave-model.ts`)
  * and iOS `OrbitStageActivityWaveLogic`:
@@ -277,45 +330,17 @@ function parseSyntheticTimerWakeupCount(task: SessionBackgroundTaskDto): number 
  * - Non-blocking background categories (`running_subagents`, `background_tasks`, `timers`,
  *   standalone `goal`) are suppressed while `isForegroundRunning` is true and combined in a
  *   single calm status line once the foreground turn settles into idle / waiting.
- * - Reads structured `insights.background_tasks` (`status === 'running'`), separating concrete
- *   provider timers (`kind === 'timer'`, deduplicated by `id`) and synthetic timer wakeups from
- *   non-timer background tasks, and reconciles cleanly against `agentCard.waiting_on` and boolean
- *   flags when insights or child host details lag behind the parent card.
+ * - Reads structured `subagents` (`running` / `awaiting_permission`) and `insights.background_tasks`
+ *   (`status === 'running'`), separating concrete provider timers (`kind === 'timer'`, deduplicated
+ *   by `id`) and synthetic timer wakeups (`kind === 'wakeup'` matching timer labels) from non-timer
+ *   background tasks, summed with Orbit `conditional_timers` (`armedConditionalTimersCount`) with
+ *   zero `waiting_on` double-counting or stale flag inflation.
  */
 export function summarizeStageActivityWave(input: StageActivityWaveInput): StageActivityWaveModel {
   const isForegroundRunning = input.isForegroundRunning;
-  const activeCard = input.agentCard ?? null;
-  const waitingOn = resolveEffectiveWaitingSummary(activeCard);
-
-  let awaitingSubagents = 0;
-  let firstAwaiting: SessionSubagentEntryDto | null = null;
-  let detectedRunningSubagents = 0;
-  for (let i = 0; i < input.subagents.length; i += 1) {
-    const sub = input.subagents[i];
-    const st = sub.status.trim().toLowerCase();
-    if (st === 'awaiting_permission') {
-      if (firstAwaiting === null) {
-        firstAwaiting = sub;
-      }
-      awaitingSubagents += 1;
-    } else if (isSubagentActiveStatus(st)) {
-      detectedRunningSubagents += 1;
-    }
-  }
-
-  let runningSubagents = 0;
-  if (!isForegroundRunning) {
-    const waitingNonAwaitingSubs = Math.max(0, waitingOn.subagents - awaitingSubagents);
-    runningSubagents = Math.max(detectedRunningSubagents, waitingNonAwaitingSubs);
-    if (
-      runningSubagents === 0 &&
-      awaitingSubagents === 0 &&
-      activeCard !== null &&
-      activeCard.has_running_subagents === true
-    ) {
-      runningSubagents = 1;
-    }
-  }
+  const subSummary = summarizeStageActiveSubagents(input.subagents);
+  const awaitingSubagents = subSummary.awaitingCount;
+  const runningSubagents = isForegroundRunning ? 0 : subSummary.runningCount;
 
   const seenConcreteTimerIds: Set<string> = new Set<string>();
   const concreteTimerTasks: SessionBackgroundTaskDto[] = [];
@@ -342,6 +367,10 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
     }
   }
 
+  const bgCount = nonTimerBgTasks.length;
+  const conditionalTimers = isForegroundRunning
+    ? 0
+    : Math.max(0, Math.floor(input.armedConditionalTimersCount));
   let providerTimerCount = 0;
   if (!isForegroundRunning) {
     if (concreteTimerTasks.length > 0) {
@@ -352,35 +381,7 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
       }
     }
   }
-
-  let bgCount = 0;
-  if (!isForegroundRunning) {
-    bgCount = Math.max(nonTimerBgTasks.length, waitingOn.background_tasks);
-    if (
-      bgCount === 0 &&
-      providerTimerCount === 0 &&
-      activeCard !== null &&
-      activeCard.has_background_tasks === true
-    ) {
-      bgCount = 1;
-    }
-  }
-
-  const conditionalTimers = isForegroundRunning
-    ? 0
-    : Math.max(0, Math.floor(input.armedConditionalTimersCount));
-  let armedTimers = 0;
-  if (!isForegroundRunning) {
-    const structuredTimers = conditionalTimers + providerTimerCount;
-    armedTimers = Math.max(structuredTimers, waitingOn.timers);
-    if (
-      armedTimers === 0 &&
-      activeCard !== null &&
-      activeCard.has_armed_timers === true
-    ) {
-      armedTimers = 1;
-    }
-  }
+  const armedTimers = conditionalTimers + providerTimerCount;
 
   const showGoal =
     !isForegroundRunning &&
@@ -446,7 +447,6 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
       : null;
   const secondaryHint: string | null =
     bgCount === 1 &&
-    nonTimerBgTasks.length === 1 &&
     runningSubagents === 0 &&
     awaitingSubagents === 0 &&
     armedTimers === 0
@@ -460,13 +460,17 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
         ? 'tasks'
         : conditionalTimers > 0
           ? 'goals'
-          : providerTimerCount > 0
+          : concreteTimerTasks.length > 0 || wakeupTimerTasks.length > 0
             ? 'tasks'
             : 'goals';
 
+  let hasNormalPart = false;
   const sigParts: string[] = [];
   for (let i = 0; i < parts.length; i += 1) {
     sigParts.push(parts[i].key);
+    if (!parts[i].isWarning) {
+      hasNormalPart = true;
+    }
   }
   const signature = `${sigParts.join('|')}#${secondaryHint ?? ''}`;
 
@@ -474,6 +478,7 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
     hasContent: true,
     signature: signature,
     isWarning: awaitingSubagents > 0,
+    hasNormalPart: hasNormalPart,
     openSubagents: awaitingSubagents > 0 || runningSubagents > 0,
     primarySection: primarySection,
     awaitingSubagentCount: awaitingSubagents,
@@ -481,7 +486,9 @@ export function summarizeStageActivityWave(input: StageActivityWaveInput): Stage
     backgroundTaskCount: bgCount,
     armedTimerCount: armedTimers,
     hasGoal: showGoal,
-    firstAwaitingSubagent: firstAwaiting,
+    soleActiveSubagent: subSummary.soleActive,
+    firstActiveSubagent: subSummary.firstActive,
+    firstAwaitingSubagent: subSummary.firstAwaiting,
     parts: parts,
     secondaryHint: secondaryHint
   };

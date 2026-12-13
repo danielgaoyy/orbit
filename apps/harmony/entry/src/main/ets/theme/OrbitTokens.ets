@@ -176,29 +176,30 @@ export class OrbitTokens {
 
   public static readonly FAMILY_MONO: string = 'monospace';
 
-  // Compact Popup / Menu / Popover Metrics (strictly on 4vp grid, proportional to 280vp sidebar)
-  public static readonly MENU_WIDTH_COMPACT: number = 184;
-  public static readonly MENU_WIDTH_SIDEBAR: number = 216;
-  public static readonly MENU_WIDTH_STANDARD: number = 256;
-  public static readonly MENU_ITEM_HEIGHT: number = 44;
-  public static readonly MENU_ITEM_MIN_HEIGHT: number = 44;
-  public static readonly MENU_ITEM_TWO_LINE_PAD_Y: number = 10;
+  // Compact Popup / Menu / Popover Metrics (aligned to ModelPickerSheet 34vp / 13fp density)
+  public static readonly MENU_WIDTH_COMPACT: number = 168;
+  public static readonly MENU_WIDTH_SIDEBAR: number = 200;
+  public static readonly MENU_WIDTH_STANDARD: number = 232;
+  public static readonly MENU_ITEM_HEIGHT: number = 34;
+  public static readonly MENU_ITEM_MIN_HEIGHT: number = 34;
+  public static readonly MENU_MAX_HEIGHT: number = 280;
+  public static readonly MENU_ITEM_TWO_LINE_PAD_Y: number = 6;
   public static readonly MENU_CONTAINER_PADDING: number = 6;
   // Calibrated for native HarmonyOS 7 `MenuItemGroup({ header })` slots (which automatically apply
   // `12vp` horizontal inset and vertically center headers inside a `48vp` minimum slot height).
-  public static readonly MENU_HEADER_TOP_FIRST_VP: number = 12;
-  public static readonly MENU_HEADER_TOP_VP: number = 20;
+  public static readonly MENU_HEADER_TOP_FIRST_VP: number = 10;
+  public static readonly MENU_HEADER_TOP_VP: number = 16;
   public static readonly MENU_HEADER_BOTTOM_VP: number = 4;
-  public static readonly MENU_TELEMETRY_PAD_Y: number = 10;
-  public static readonly MENU_ICON_SIZE: number = 15;
-  public static readonly MENU_SYMBOL_SIZE: number = 17;
-  public static readonly MENU_ICON_SLOT_SIZE: number = 18;
+  public static readonly MENU_TELEMETRY_PAD_Y: number = 8;
+  public static readonly MENU_ICON_SIZE: number = 14;
+  public static readonly MENU_SYMBOL_SIZE: number = 15;
+  public static readonly MENU_ICON_SLOT_SIZE: number = 16;
   public static readonly MENU_END_ICON_SIZE: number = 13;
   public static readonly SIDEBAR_SYMBOL_SIZE: number = 17;
   public static readonly SEARCH_SYMBOL_SIZE: number = 16;
   public static readonly SEARCH_CANCEL_SYMBOL_SIZE: number = 14;
   // Native HarmonyOS 7 floating header & popover menu metrics (4vp grid)
-  public static readonly HEADER_MENU_ITEM_HEIGHT: number = 44;
+  public static readonly HEADER_MENU_ITEM_HEIGHT: number = 34;
   public static readonly HEADER_MENU_RADIUS: number = 20;
   public static readonly HEADER_BUTTON_GAP: number = 8;
   public static readonly HEADER_SYMBOL_SIZE: number = 21;
@@ -550,6 +551,9 @@ export class OrbitButtonModifier implements AttributeModifier<ButtonAttribute> {
   }
 
   applyNormalAttribute(instance: ButtonAttribute): void {
+    if (this.sizeFp <= OrbitTokens.FONT_META) {
+      instance.controlSize(ControlSize.SMALL);
+    }
     instance.fontSize(this.sizeFp);
     instance.fontWeight(FontWeight.Medium);
     instance.fontColor(this.fgColor);
@@ -630,7 +634,7 @@ export class OrbitMenuModifier implements AttributeModifier<MenuAttribute> {
     instance.width(this.menuWidth);
     instance.radius({ topLeft: r, topRight: r, bottomLeft: r, bottomRight: r });
     instance.padding(OrbitTokens.MENU_CONTAINER_PADDING);
-    instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
+    instance.font({ size: 13, weight: FontWeight.Normal });
     instance.fontColor(this.fgColor);
     instance.menuItemGroupDivider({
       strokeWidth: LengthMetrics.vp(OrbitTokens.HAIRLINE),
@@ -676,7 +680,7 @@ export class OrbitNativeHeaderMenuModifier implements AttributeModifier<MenuAttr
     instance.width(this.menuWidth);
     instance.radius({ topLeft: r, topRight: r, bottomLeft: r, bottomRight: r });
     instance.padding(OrbitTokens.MENU_CONTAINER_PADDING);
-    instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
+    instance.font({ size: 13, weight: FontWeight.Normal });
     instance.fontColor(this.fgColor);
     instance.menuItemGroupDivider({
       strokeWidth: LengthMetrics.vp(OrbitTokens.HAIRLINE),
@@ -1276,6 +1280,21 @@ export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
   scrollForward: NestedScrollMode.PARENT_FIRST,
   scrollBackward: NestedScrollMode.SELF_FIRST
 };
+
+// Keeps vertical scrolling & overscroll strictly inside sheet-hosted lists (e.g. Subagent Crew
+// & transcript views) so scrolling to top or swiping a short list never accidentally dismisses
+// the parent single-detent `bindSheet`. Users can still drag the top drag bar / header to dismiss.
+export const ORBIT_SHEET_CONTAINED_SCROLL: NestedScrollOptions = {
+  scrollForward: NestedScrollMode.SELF_ONLY,
+  scrollBackward: NestedScrollMode.SELF_ONLY
+};
+
+// Keeps inline Settings & card capsule pills sleek (`28vp` / `32vp`) while expanding vertical
+// touch response up to `>= 40vp` (`HIT_COMPACT`).
+export const ORBIT_INLINE_PILL_HIT_REGIONS: Array<Rectangle> = [
+  { x: 0, y: 0, width: '100%', height: '100%' },
+  { x: 0, y: -OrbitTokens.SPACE_XS, width: '100%', height: OrbitTokens.HIT_COMPACT }
+];
 
 const SURFACE_MOD_CACHE: Map<string, OrbitSurfaceModifier> =
   new Map<string, OrbitSurfaceModifier>();

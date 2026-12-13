@@ -14,6 +14,10 @@ import {
   evaluateWorktreeHandoffGuards
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   ORBIT_COLOR,
@@ -85,6 +89,22 @@ export struct WorktreeHandoffSheet {
   private executeReqSeq: number = 0;
   private disposed: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `worktree_handoff:${this.targetSig()}`,
+        focusCooldownMs: 12_000,
+        pollIntervalMs: 30_000,
+        shouldSkip: (): boolean => this.disposed || this.executing || this.loadingPreview,
+        onRevalidate: async (): Promise<void> => {
+          await this.refreshPreview();
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
 
   private targetSig(): string {
     return `${this.hostId}|${this.workspaceId}|${this.sourceAgentId}`;
@@ -93,11 +113,13 @@ export struct WorktreeHandoffSheet {
   aboutToAppear(): void {
     this.disposed = false;
     this.lastTargetSig = this.targetSig();
-    void this.refreshPreview();
+    this.ensureAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
     this.previewReqSeq += 1;
     this.executeReqSeq += 1;
     this.store.shellStore.setTextInputFocused(false);
@@ -311,22 +333,6 @@ export struct WorktreeHandoffSheet {
     return out;
   }
 
-  @Builder
-  private renderHeaderRefreshAction(): void {
-    OrbitHeaderIconButton({
-      symbol: $r('sys.symbol.arrow_clockwise'),
-      iconSize: 18,
-      iconColor: ORBIT_COLOR.iconPrimary,
-      accessibilityLabel: $r('app.string.handoff_preview_refresh'),
-      buttonSize: OrbitTokens.HIT_COMPACT,
-      showFallbackBorder: false,
-      isEnabled: !this.executing && !this.loadingPreview,
-      onAction: (): void => {
-        void this.refreshPreview();
-      }
-    })
-  }
-
   private localizedOutcomeResource(outcome: WorktreeHandoffOutcomeDto): Resource {
     const fileCount = Math.max(0, Math.floor(outcome.applied_files));
     const isMove = outcome.mode === 'move';
@@ -355,9 +361,6 @@ export struct WorktreeHandoffSheet {
         title: $r('app.string.handoff_title'),
         subtitle: this.title.length > 0 ? this.title : basenameOfPath(this.cwd),
         subtitleMono: true,
-        trailingActions: (): void => {
-          this.renderHeaderRefreshAction();
-        },
         onClose: (): void => {
           this.closeSheet();
         }

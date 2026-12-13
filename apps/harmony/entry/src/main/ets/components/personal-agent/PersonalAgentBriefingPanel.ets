@@ -60,9 +60,9 @@ import {
   snapshotBatchApprovalTargets
 } from './PersonalAgentBriefingModel';
 import {
-  OrbitPullRefreshController,
-  settleSettingsPullRefreshWork
-} from '../settings/OrbitSettingsNavModel';
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 
 const DEFAULT_VISIBLE_WORKERS: number = 5;
 const DEFAULT_VISIBLE_WAITING: number = 3;
@@ -703,14 +703,44 @@ export struct PersonalAgentBriefingPanel {
   @Local private collapsedHandled: boolean = false;
   @Local private collapsedHosts: boolean = false;
   @Local private expandedActivityKeys: string[] = [];
-  @Local private isRefreshing: boolean = false;
   @Local private batchApproving: boolean = false;
   @Local private timeAnchorMs: number = Date.now();
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private personalAgentStore: OrbitPersonalAgentStore = orbitRuntime().personalAgentStore;
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
+
+  private currentRevalidateScope(): string {
+    return `${this.fleetStore.selectedHostId}::${this.personalAgentStore.primaryRouterHostId}`;
+  }
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: this.currentRevalidateScope(),
+        focusCooldownMs: 8_000,
+        pollIntervalMs: 15_000,
+        shouldSkip: (): boolean => this.batchApproving,
+        onRevalidate: async (): Promise<void> => {
+          const pa = this.personalAgentRef;
+          const activityHostId = pa !== null ? pa.hostId : this.personalAgentStore.primaryRouterHostId;
+          this.store.ensureFreshPersonalAgentBriefing();
+          const tasks: Promise<void>[] = [this.store.revalidateFleetAsync(false)];
+          if (activityHostId.length > 0) {
+            tasks.push(
+              this.store.refreshPersonalAgentActivity(activityHostId, 50, null, false)
+                .then((): void => {})
+                .catch((_err: Object): void => {})
+            );
+          }
+          await Promise.all<void>(tasks);
+          this.timeAnchorMs = Date.now();
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
 
   aboutToAppear(): void {
     this.timeAnchorMs = Date.now();
@@ -722,21 +752,21 @@ export struct PersonalAgentBriefingPanel {
     } else if (this.store.primaryRouterHostId.length > 0) {
       this.store.refreshPersonalAgentActivity(this.store.primaryRouterHostId, 50, null, false);
     }
+    const ctrl = this.ensureAutoRevalidate();
+    ctrl.markFresh();
+    ctrl.setVisible(true);
   }
 
   aboutToDisappear(): void {
     // Presentation container unmount (e.g., resizing 1023 <-> 1024 vp while staying in the same PA)
     // MUST ONLY clean up local component timers and NEVER overwrite `sinceLastVisitMs`.
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Monitor('fleetStore.selectedHostId', 'personalAgentStore.primaryRouterHostId')
   onBriefingScopeChanged(_mon: IMonitor): void {
-    const scope = `${this.fleetStore.selectedHostId}::${this.personalAgentStore.primaryRouterHostId}`;
-    if (this.pullRefreshCtrl.onScopeChanged(scope)) {
-      this.isRefreshing = false;
-    }
+    this.autoRevalidate?.update({ scopeKey: this.currentRevalidateScope() });
   }
 
   @Monitor('personalAgentStore.briefing', 'personalAgentStore.activity', 'fleetStore.hostDetailRevision')
@@ -1383,37 +1413,6 @@ export struct PersonalAgentBriefingPanel {
         this.showAllActivity = !this.showAllActivity;
       }
     });
-  }
-
-  private handleRefresh(): void {
-    const scope = `${this.fleetStore.selectedHostId}::${this.personalAgentStore.primaryRouterHostId}`;
-    const pa = this.personalAgentRef;
-    const activityHostId = pa !== null ? pa.hostId : this.personalAgentStore.primaryRouterHostId;
-    void this.pullRefreshCtrl.run(
-      scope,
-      async (): Promise<void> => {
-        await settleSettingsPullRefreshWork(
-          async (): Promise<void> => {
-            this.store.refreshPersonalAgentBriefing(true);
-            const tasks: Promise<void>[] = [this.store.pullRefreshFleetAsync()];
-            if (activityHostId.length > 0) {
-              tasks.push(
-                this.store.refreshPersonalAgentActivity(activityHostId, 50, null, true)
-                  .then((): void => {})
-                  .catch((_err: Object): void => {})
-              );
-            }
-            await Promise.all<void>(tasks);
-            this.timeAnchorMs = Date.now();
-          },
-          160,
-          10000
-        );
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
   }
 
   private confirmBatchApprove(): void {
@@ -2104,34 +2103,6 @@ export struct PersonalAgentBriefingPanel {
 
   @Builder
   private renderSheetTrailingActions() {
-    if (this.isRefreshing) {
-      Stack({ alignContent: Alignment.Center }) {
-        OrbitSpinner({
-          spinnerSize: 16,
-          tone: 'secondary'
-        })
-      }
-      .width(OrbitTokens.HIT_COMPACT)
-      .height(OrbitTokens.HIT_COMPACT)
-      .borderRadius(OrbitTokens.HIT_COMPACT / 2)
-      .backgroundColor(ORBIT_COLOR.subtleSurface)
-      .enabled(false)
-      .accessibilityText($r('app.string.action_refresh'))
-    } else {
-      OrbitHeaderIconButton({
-        symbol: $r('sys.symbol.arrow_clockwise'),
-        iconSize: 18,
-        iconColor: ORBIT_COLOR.iconSecondary,
-        accessibilityLabel: $r('app.string.action_refresh'),
-        buttonSize: OrbitTokens.HIT_COMPACT,
-        showFallbackBorder: false,
-        triggerHaptic: false,
-        onAction: (): void => {
-          this.handleRefresh();
-        }
-      })
-    }
-
     OrbitHeaderIconButton({
       symbol: $r('sys.symbol.slider_horizontal_2'),
       iconSize: 18,
@@ -2222,10 +2193,9 @@ export struct PersonalAgentBriefingPanel {
           .width('100%')
       }
 
-      // Six-section virtualized briefing body: only use pull-to-refresh when embedded so bottom-sheet drag doesn't conflict.
+      // Six-section virtualized briefing body with unified automatic revalidation.
       if (this.embedded) {
-        Refresh({ refreshing: $$this.isRefreshing }) {
-          List({ space: 0 }) {
+        List({ space: 0 }) {
             Repeat<BriefingFlatRow>(this.flatBriefingRows)
               .key((row: BriefingFlatRow): string => row.key)
               .templateId((row: BriefingFlatRow): string => resolveBriefingTemplateId(row))
@@ -2445,19 +2415,12 @@ export struct PersonalAgentBriefingPanel {
               .virtualScroll({ totalCount: this.flatBriefingRows.length })
           }
           .width('100%')
-          .height('100%')
+          .layoutWeight(1)
           .cachedCount(8)
           .contentStartOffset(OrbitTokens.SPACE_MD)
           .contentEndOffset(OrbitTokens.SPACE_XL)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-        }
-        .pullToRefresh(true)
-        .onRefreshing((): void => {
-          this.handleRefresh();
-        })
-        .width('100%')
-        .layoutWeight(1)
+          .edgeEffect(EdgeEffect.Spring)
       } else {
         List({ space: 0 }) {
           Repeat<BriefingFlatRow>(this.flatBriefingRows)

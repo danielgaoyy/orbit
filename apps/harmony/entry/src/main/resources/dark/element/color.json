@@ -241,6 +241,154 @@
       "value": "#2A2D3B"
     },
     {
+      "name": "orbit_effort_track_bg",
+      "value": "#1CF1F2F7"
+    },
+    {
+      "name": "orbit_effort_track_border",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "orbit_effort_tick_inactive",
+      "value": "#4DF1F2F7"
+    },
+    {
+      "name": "orbit_effort_tick_active",
+      "value": "#73FFFFFF"
+    },
+    {
+      "name": "orbit_effort_thumb_bg",
+      "value": "#FFFFFFFF"
+    },
+    {
+      "name": "orbit_effort_thumb_border",
+      "value": "#4DFFFFFF"
+    },
+    {
+      "name": "orbit_effort_thumb_shadow",
+      "value": "#7A000000"
+    },
+    {
+      "name": "orbit_effort_glow_transparent",
+      "value": "#00161821"
+    },
+    {
+      "name": "orbit_effort_sheen_top",
+      "value": "#2EFFFFFF"
+    },
+    {
+      "name": "orbit_effort_sheen_bottom",
+      "value": "#00FFFFFF"
+    },
+    {
+      "name": "orbit_effort_quiet_start",
+      "value": "#4D5A75"
+    },
+    {
+      "name": "orbit_effort_quiet_end",
+      "value": "#627294"
+    },
+    {
+      "name": "orbit_effort_quiet_glow",
+      "value": "#389197AB"
+    },
+    {
+      "name": "orbit_effort_quiet_fg",
+      "value": "#B2B6C7"
+    },
+    {
+      "name": "orbit_effort_balanced_start",
+      "value": "#1E6EF2"
+    },
+    {
+      "name": "orbit_effort_balanced_end",
+      "value": "#3399FF"
+    },
+    {
+      "name": "orbit_effort_balanced_glow",
+      "value": "#593399FF"
+    },
+    {
+      "name": "orbit_effort_balanced_fg",
+      "value": "#79BAFF"
+    },
+    {
+      "name": "orbit_effort_deep_start",
+      "value": "#1D7BFF"
+    },
+    {
+      "name": "orbit_effort_deep_end",
+      "value": "#765CF9"
+    },
+    {
+      "name": "orbit_effort_deep_glow",
+      "value": "#66765CF9"
+    },
+    {
+      "name": "orbit_effort_deep_fg",
+      "value": "#A5B4FC"
+    },
+    {
+      "name": "orbit_effort_intense_start",
+      "value": "#2F3BB8"
+    },
+    {
+      "name": "orbit_effort_intense_mid",
+      "value": "#724AF0"
+    },
+    {
+      "name": "orbit_effort_intense_end",
+      "value": "#9E66FA"
+    },
+    {
+      "name": "orbit_effort_intense_glow",
+      "value": "#78924FF7"
+    },
+    {
+      "name": "orbit_effort_intense_fg",
+      "value": "#C4B5FD"
+    },
+    {
+      "name": "orbit_effort_peak_start",
+      "value": "#352A9E"
+    },
+    {
+      "name": "orbit_effort_peak_mid",
+      "value": "#854DF4"
+    },
+    {
+      "name": "orbit_effort_peak_end",
+      "value": "#BE84FB"
+    },
+    {
+      "name": "orbit_effort_peak_glow",
+      "value": "#85A855F7"
+    },
+    {
+      "name": "orbit_effort_peak_fg",
+      "value": "#D4B5F3"
+    },
+    {
+      "name": "orbit_effort_aurora_start",
+      "value": "#2A1685"
+    },
+    {
+      "name": "orbit_effort_aurora_mid",
+      "value": "#924FF7"
+    },
+    {
+      "name": "orbit_effort_aurora_end",
+      "value": "#D488F2"
+    },
+    {
+      "name": "orbit_effort_aurora_glow",
+      "value": "#94C775E9"
+    },
+    {
+      "name": "orbit_effort_aurora_fg",
+      "value": "#E1B0FF"
+    },
+    {
       "name": "orbit_avatar_arctic_fox_bg",
       "value": "#222830"
     },

@@ -52,6 +52,9 @@ export interface OrbitArchivedProjection {
   filteredCount: number;
   projectOptions: string[];
   filteredItems: OrbitArchivedSessionRowVm[];
+  todayItems: OrbitArchivedSessionRowVm[];
+  weekItems: OrbitArchivedSessionRowVm[];
+  earlierItems: OrbitArchivedSessionRowVm[];
   flatRows: OrbitArchivedFlatRow[];
 }
 
@@ -98,8 +101,8 @@ export function resolveArchivedCardRadius(
   isFirstInGroup: boolean,
   isLastInGroup: boolean
 ): BorderRadiuses {
-  const topR = isFirstInGroup ? OrbitTokens.RADIUS_XL : 0;
-  const botR = isLastInGroup ? OrbitTokens.RADIUS_XL : 0;
+  const topR = isFirstInGroup ? OrbitTokens.RADIUS_LG : 0;
+  const botR = isLastInGroup ? OrbitTokens.RADIUS_LG : 0;
   return {
     topLeft: topR,
     topRight: topR,
@@ -282,6 +285,9 @@ export function projectArchivedSessions(
     filteredCount: filteredItems.length,
     projectOptions: projectOptions,
     filteredItems: filteredItems,
+    todayItems: todayItems,
+    weekItems: weekItems,
+    earlierItems: earlierItems,
     flatRows: flatRows
   };
 }

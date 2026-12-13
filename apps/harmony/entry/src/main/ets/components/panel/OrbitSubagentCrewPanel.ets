@@ -14,35 +14,33 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import {
   ORBIT_COLOR,
+  ORBIT_SHEET_CONTAINED_SCROLL,
   ORBIT_SHEET_NESTED_SCROLL,
-  OrbitInputModifier,
   OrbitTokens,
   orbitButtonMeta,
-  orbitInputSubhead,
+  orbitInteractiveRowBg,
   orbitTextBody,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
-  OrbitHeaderIconButton,
   dismissHarmonyKeyboard,
+  isListScrollerTrulyAtTop,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 import {
+  ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
+  shouldSuppressDrawerSwipeClick
+} from '../shell/DrawerGestureLogic';
+import {
   OrbitAgentListItem,
   buildProviderModelLabelIndex,
-  resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
   resolveCompactAgentModelLabelFromIndex,
+  resolveCompactModelLabelFromIndex,
   resolveCrewSubagentDepth,
-  resolveCrewSubagentRowStatus
+  resolveCrewSubagentRowStatus,
+  resolveSubagentEffortDisplay
 } from '../common/OrbitAgentListItem';
-
-const CREW_STEER_INPUT_MOD: OrbitInputModifier = orbitInputSubhead(
-  ORBIT_COLOR.fgPrimary,
-  ORBIT_COLOR.fgMuted,
-  ORBIT_COLOR.recessed
-);
 
 export function isCrewSubagentTab(tab: OrbitSidePanelTab | null): boolean {
   return tab !== null && tab.kind === 'subagent' && tab.tabId.startsWith('crew:');
@@ -176,154 +174,100 @@ interface OrbitCrewRowProjection {
   readonly depth: number;
   readonly indentLevel: number;
   readonly secondaryMeta: string;
-  readonly secondaryMetaEllipsisMode: EllipsisMode;
-  readonly canSteer: boolean;
 }
 
-/**
- * Isolated Crew row subcomponent backed by canonical `@ReusableV2 OrbitAgentListItem`
- * with an optional collapsible inline Steer drawer.
- */
+const CREW_CARD_BORDER_DEFAULT: BorderOptions = {
+  width: OrbitTokens.HAIRLINE,
+  color: ORBIT_COLOR.hairline
+};
+const CREW_CARD_BORDER_WARNING: BorderOptions = {
+  width: 1,
+  color: ORBIT_COLOR.statusWarning
+};
+const CREW_CARD_BORDER_DANGER: BorderOptions = {
+  width: 1,
+  color: ORBIT_COLOR.statusDanger
+};
+
 @ReusableV2
 @ComponentV2
-struct OrbitCrewMemberRow {
+struct OrbitCrewMemberCard {
   @Param @Require row: OrbitCrewRowProjection;
-  @Param isSteering: boolean = false;
-  @Param steerDraft: string = '';
   @Event onOpen: () => void = (): void => {};
-  @Event onToggleSteer: () => void = (): void => {};
-  @Event onSteerDraftChange: (val: string) => void = (_val: string): void => {};
-  @Event onSubmitSteer: () => void = (): void => {};
-  @Event onArchive: () => void = (): void => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToRecycle(): void {
-    // Stateless reusable shell; parent owns active steering state keyed by stableKey.
+    // Stateless reusable card shell.
+  }
+
+  private resolvedCardBg(): ResourceColor {
+    if (this.row.status === 'awaiting_permission') {
+      return ORBIT_COLOR.statusWarningSoft;
+    }
+    return ORBIT_COLOR.subtleSurface;
+  }
+
+  private resolvedCardBorder(): BorderOptions {
+    if (this.row.status === 'awaiting_permission') {
+      return CREW_CARD_BORDER_WARNING;
+    }
+    if (this.row.status === 'failed') {
+      return CREW_CARD_BORDER_DANGER;
+    }
+    return CREW_CARD_BORDER_DEFAULT;
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
-      Row({ space: OrbitTokens.SPACE_XS }) {
+    Row() {
+      Row() {
         OrbitAgentListItem({
           variant: 'row',
           compactHeader: true,
+          interactive: false,
           title: this.row.title,
           status: this.row.status,
           statusLabel: this.row.statusLabel,
+          showStatusText: false,
           characterId: this.row.characterId,
           avatarSeedKey: this.row.avatarSeedKey,
+          avatarSizeVp: this.row.indentLevel > 0 ? 24 : 28,
           provider: this.row.provider,
           modelLabel: this.row.modelLabel,
           effortLabel: this.row.effortLabel,
           agentLabel: this.row.agentLabel,
           depth: this.row.depth,
-          indentLevel: this.row.indentLevel,
+          indentLevel: 0,
           secondaryMeta: this.row.secondaryMeta,
-          secondaryMetaEllipsisMode: this.row.secondaryMetaEllipsisMode,
-          surfaceColor: ORBIT_COLOR.listCard,
-          triggerHaptic: true,
-          onItemClick: (): void => {
-            this.onOpen();
-          }
+          surfaceColor: this.resolvedCardBg()
         })
-          .layoutWeight(1)
-
-        if (this.row.canSteer) {
-          Button($r('app.string.subagent_steer_action'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-            )
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .hoverEffect(HoverEffect.Highlight)
-            .flexShrink(0)
-            .onClick((): void => {
-              this.onToggleSteer();
-            })
-        }
-
-        OrbitHeaderIconButton({
-          symbol: $r('sys.symbol.archivebox'),
-          iconSize: 16,
-          iconColor: ORBIT_COLOR.iconSecondary,
-          accessibilityLabel: $r('app.string.subagent_archive_a11y'),
-          buttonSize: OrbitTokens.HIT_COMPACT,
-          useImmersiveMaterial: false,
-          showFallbackBorder: false,
-          triggerHaptic: false,
-          onAction: (): void => {
-            this.onArchive();
-          }
-        })
-          .flexShrink(0)
+          .width('100%')
       }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.isSteering && this.row.canSteer) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          TextInput({ placeholder: $r('app.string.subagent_steer_guidance_placeholder'), text: this.steerDraft })
-            .attributeModifier(CREW_STEER_INPUT_MOD)
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .padding({
-              left: OrbitTokens.SPACE_SM,
-              right: OrbitTokens.SPACE_SM,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .layoutWeight(1)
-            .onFocus((): void => {
-              this.store.shellStore.setTextInputFocused(true);
-            })
-            .onBlur((): void => {
-              this.store.shellStore.setTextInputFocused(false);
-            })
-            .onChange((val: string): void => {
-              this.onSteerDraftChange(val);
-            })
-            .enterKeyType(EnterKeyType.Send)
-            .onSubmit((): void => {
-              this.onSubmitSteer();
-            })
-
-          Button($r('app.string.action_send'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .padding({
-              left: OrbitTokens.SPACE_LG,
-              right: OrbitTokens.SPACE_LG,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .enabled(this.steerDraft.trim().length > 0)
-            .flexShrink(0)
-            .onClick((): void => {
-              this.onSubmitSteer();
-            })
+      .layoutWeight(1)
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .borderRadius(OrbitTokens.RADIUS_LG)
+      .attributeModifier(
+        orbitInteractiveRowBg(this.resolvedCardBg(), ORBIT_COLOR.headerBtnPressed, true)
+      )
+      .border(this.resolvedCardBorder())
+      .hoverEffect(HoverEffect.Highlight)
+      .onClick((): void => {
+        if (shouldSuppressDrawerSwipeClick()) {
+          return;
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-        .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
-      }
+        this.store.triggerHapticPreset('selection');
+        this.onOpen();
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     }
     .width('100%')
-    .padding(OrbitTokens.SPACE_MD)
-    .borderRadius(OrbitTokens.RADIUS_LG)
-    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+    .padding({ left: this.row.indentLevel * 14 })
   }
 }
 
 /**
- * Right Side Panel Subagent Crew manager.
- * Strictly isolated to `tab.parentHostId`/`tab.hostId` and `tab.parentAgentId`/`tab.agentId`,
- * preserving every descendant's actual `host_id` for inspection, Steer, and fail-closed Archive.
+ * Right Side Panel Subagent Crew manager aligned 1:1 with Desktop `SubagentCrewList`.
+ * Strict 2-line `OrbitAgentListItem` rows (`[Avatar] Title` / `[Provider][Model Effort] · Status`),
+ * zero per-row archive/steer/chevron clutter, preserving batch "Archive Done" in the sheet header.
  */
 @ComponentV2
 export struct OrbitSubagentCrewPanel {
@@ -331,12 +275,23 @@ export struct OrbitSubagentCrewPanel {
   @Param scopeKey: string = '';
   @Param compactSheetMode: boolean = false;
 
-  @Local private steeringSubagentKey: string = '';
-  @Local private steerDraft: string = '';
+  @Local private allowSheetPullDismiss: boolean = true;
 
+  private readonly crewListScroller: Scroller = new Scroller();
+  private firstVisibleIndex: number = 0;
   private lastTargetKey: string = '';
   private lastPrewarmSig: string = '';
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  private syncSheetPullDismissState(): void {
+    const topPad = this.compactSheetMode ? OrbitTokens.SPACE_MD : OrbitTokens.SPACE_SM;
+    const next =
+      this.crewRows.length === 0 ||
+      isListScrollerTrulyAtTop(this.crewListScroller, this.firstVisibleIndex, topPad);
+    if (this.allowSheetPullDismiss !== next) {
+      this.allowSheetPullDismiss = next;
+    }
+  }
 
   aboutToAppear(): void {
     this.lastTargetKey = this.computeTargetKey();
@@ -346,21 +301,12 @@ export struct OrbitSubagentCrewPanel {
     this.scheduleProviderPrewarmIfNeeded();
   }
 
-  aboutToDisappear(): void {
-    this.store.shellStore.setTextInputFocused(false);
-  }
-
   @Monitor('tab', 'scopeKey')
   onTargetChanged(_mon: IMonitor): void {
     const nextKey = this.computeTargetKey();
     if (nextKey !== this.lastTargetKey) {
       this.lastTargetKey = nextKey;
       this.lastPrewarmSig = '';
-      if (this.steeringSubagentKey.length > 0) {
-        this.store.shellStore.setTextInputFocused(false);
-      }
-      this.steeringSubagentKey = '';
-      this.steerDraft = '';
       if (this.boundHostId.length > 0) {
         this.store.ensureScopedHostDetailAsync(this.boundHostId);
       }
@@ -413,6 +359,8 @@ export struct OrbitSubagentCrewPanel {
       return [];
     }
     const defaultRole = this.store.resolveResourceText($r('app.string.subagent_default_role'), 'Subagent');
+    const rootCard = this.store.findAgentCardOnHost(this.boundHostId, this.boundRootAgentId);
+    const parentProvider = rootCard !== null ? rootCard.provider.trim() : '';
     const modelIndexByHost = new Map<string, Map<string, Map<string, string>>>();
     const getModelIndex = (hostId: string): Map<string, Map<string, string>> => {
       const existing = modelIndexByHost.get(hostId);
@@ -433,8 +381,7 @@ export struct OrbitSubagentCrewPanel {
       const stableKey = this.subagentKey(sub);
       const actualHost = resolveSubagentActualHostId(sub, this.boundHostId);
       const childId = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
-      const canSteer = childId.length > 0;
-      const liveCard = canSteer && actualHost.length > 0
+      const liveCard = childId.length > 0 && actualHost.length > 0
         ? this.store.findAgentCardOnHost(actualHost, childId)
         : null;
       const depth = resolveCrewSubagentDepth(sub, this.boundRootAgentId, this.boundHostId, findAgent);
@@ -444,19 +391,14 @@ export struct OrbitSubagentCrewPanel {
           ? sub.host_name.trim()
           : actualHost)
         : '';
-      const preview = sub.prompt_preview.trim();
-      let secondaryMeta = '';
-      let ellipsisMode = EllipsisMode.END;
-      if (remoteHostTag.length > 0 && preview.length > 0) {
-        secondaryMeta = `${remoteHostTag} · ${preview}`;
-        ellipsisMode = EllipsisMode.END;
-      } else if (remoteHostTag.length > 0) {
-        secondaryMeta = remoteHostTag;
-        ellipsisMode = EllipsisMode.CENTER;
-      } else if (preview.length > 0) {
-        secondaryMeta = preview;
-        ellipsisMode = EllipsisMode.END;
-      }
+      const subProv = (sub.provider ?? '').trim();
+      const resolvedProvider = liveCard !== null
+        ? liveCard.provider
+        : (subProv.length > 0 ? subProv : parentProvider);
+      const resolvedModelLabel = liveCard !== null
+        ? resolveCompactAgentModelLabelFromIndex(liveCard, getModelIndex(actualHost))
+        : resolveCompactModelLabelFromIndex(resolvedProvider, sub.model, getModelIndex(actualHost));
+      const showModel = resolvedModelLabel.length > 0 && depth < 4;
       const wireLower = (sub.status ?? '').trim().toLowerCase();
       const roleTrim = sub.role.trim();
       const provId = (sub.provider_subagent_id !== undefined && sub.provider_subagent_id !== null)
@@ -470,17 +412,13 @@ export struct OrbitSubagentCrewPanel {
         statusLabel: wireLower === 'denied' ? $r('app.string.subagent_status_denied') : '',
         characterId: (sub.avatar_slug ?? '').trim(),
         avatarSeedKey: childId.length > 0 ? childId : (provId.length > 0 ? provId : sub.id),
-        provider: liveCard !== null ? liveCard.provider : (sub.provider ?? ''),
-        modelLabel: liveCard !== null
-          ? resolveCompactAgentModelLabelFromIndex(liveCard, getModelIndex(actualHost))
-          : (sub.model ?? ''),
-        effortLabel: resolveAgentEffortDisplay(liveCard),
+        provider: resolvedProvider,
+        modelLabel: resolvedModelLabel,
+        effortLabel: resolveSubagentEffortDisplay(liveCard, resolvedProvider, sub.model),
         agentLabel: resolveAgentFallbackLabel(liveCard),
         depth: depth,
         indentLevel: indentLevel,
-        secondaryMeta: secondaryMeta,
-        secondaryMetaEllipsisMode: ellipsisMode,
-        canSteer: canSteer
+        secondaryMeta: remoteHostTag.length > 0 && !showModel ? remoteHostTag : ''
       });
     }
     return out;
@@ -522,21 +460,6 @@ export struct OrbitSubagentCrewPanel {
       sub,
       this.tab.cwd
     );
-  }
-
-  private submitSteer(sub: SessionSubagentEntryDto): void {
-    const clean = this.steerDraft.trim();
-    if (clean.length === 0 || sub.child_agent_id === null || sub.child_agent_id.length === 0) {
-      return;
-    }
-    dismissHarmonyKeyboard(this.getUIContext());
-    this.store.shellStore.setTextInputFocused(false);
-    const childHostId = resolveSubagentActualHostId(sub, this.boundHostId);
-    const ok = this.store.steerScopedAgent(childHostId, sub.child_agent_id, clean);
-    if (ok) {
-      this.steerDraft = '';
-      this.steeringSubagentKey = '';
-    }
   }
 
   build() {
@@ -589,42 +512,14 @@ export struct OrbitSubagentCrewPanel {
         .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
         .alignItems(HorizontalAlign.Center)
       } else {
-        List({ space: OrbitTokens.SPACE_SM }) {
+        List({ space: OrbitTokens.SPACE_SM, scroller: this.crewListScroller }) {
           Repeat<OrbitCrewRowProjection>(this.crewRows)
             .each((ri: RepeatItem<OrbitCrewRowProjection>): void => {
               ListItem() {
-                OrbitCrewMemberRow({
+                OrbitCrewMemberCard({
                   row: ri.item,
-                  isSteering: this.steeringSubagentKey === ri.item.stableKey,
-                  steerDraft: this.steeringSubagentKey === ri.item.stableKey ? this.steerDraft : '',
                   onOpen: (): void => {
                     this.openSubagentTab(ri.item.sub);
-                  },
-                  onToggleSteer: (): void => {
-                    const key = ri.item.stableKey;
-                    const closing = this.steeringSubagentKey === key;
-                    if (closing) {
-                      dismissHarmonyKeyboard(this.getUIContext());
-                      this.store.shellStore.setTextInputFocused(false);
-                    }
-                    this.store.triggerHapticPreset('selection');
-                    OrbitTheme.animateDisclosure(
-                      this.getUIContext(),
-                      this.store.shellStore.reducedMotion,
-                      (): void => {
-                        this.steeringSubagentKey = closing ? '' : key;
-                        this.steerDraft = '';
-                      }
-                    );
-                  },
-                  onSteerDraftChange: (val: string): void => {
-                    this.steerDraft = val;
-                  },
-                  onSubmitSteer: (): void => {
-                    this.submitSteer(ri.item.sub);
-                  },
-                  onArchive: (): void => {
-                    this.store.archiveScopedSubagent(this.boundHostId, this.boundRootAgentId, ri.item.sub);
                   }
                 })
               }
@@ -639,13 +534,32 @@ export struct OrbitSubagentCrewPanel {
           left: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
           right: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
           top: this.compactSheetMode ? OrbitTokens.SPACE_MD : OrbitTokens.SPACE_SM,
-          bottom: this.store.keyboardHeightVp > 0
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_SM
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
+        )
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        .edgeEffect(this.allowSheetPullDismiss ? EdgeEffect.None : EdgeEffect.Spring)
+        .nestedScroll(
+          this.allowSheetPullDismiss ? ORBIT_SHEET_NESTED_SCROLL : ORBIT_SHEET_CONTAINED_SCROLL
+        )
+        .onScrollIndex((start: number): void => {
+          this.firstVisibleIndex = start;
+          if (start > 0 && this.allowSheetPullDismiss) {
+            this.allowSheetPullDismiss = false;
+          }
+        })
+        .onScrollStop((): void => {
+          this.syncSheetPullDismissState();
+        })
+        .onTouch((ev: TouchEvent): void => {
+          if (ev.type === TouchType.Down) {
+            this.syncSheetPullDismissState();
+          }
+        })
         .onWillScroll(
           (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
             if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {

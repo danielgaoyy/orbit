@@ -899,6 +899,11 @@
     "zh-CN": "无主机",
     "ja": "ホストなし"
   },
+  "sidebar_hostsOnlineShort": {
+    "en": "%d/%d hosts online",
+    "zh-CN": "%d/%d 台主机在线",
+    "ja": "%d/%d 台オンライン"
+  },
   "sidebar_tapToPairHost": {
     "en": "Tap to pair host",
     "zh-CN": "点击配对主机",
@@ -2365,14 +2370,14 @@
     "ja": "デフォルトモデル"
   },
   "settings_agents_models_subtitle": {
-    "en": "Providers, default model & ACP registry",
-    "zh-CN": "提供商、默认模型与 ACP 注册表",
-    "ja": "プロバイダー・既定モデル・ACP レジストリ"
+    "en": "Providers, default model & thinking",
+    "zh-CN": "提供商、默认模型与思考深度",
+    "ja": "プロバイダー・既定モデル・思考深度"
   },
   "settings_agents_no_catalogs": {
-    "en": "Connect to a host and pull down to refresh available provider catalogs.",
-    "zh-CN": "连接主机并下拉刷新即可查看可用提供商模型目录。",
-    "ja": "ホストに接続して下にスワイプするとプロバイダーのモデル一覧を確認できます。"
+    "en": "Connect to a host to automatically sync available provider catalogs.",
+    "zh-CN": "连接主机后将自动同步可用提供商模型目录。",
+    "ja": "ホストに接続するとプロバイダーのモデル一覧が自動的に同期されます。"
   },
   "settings_agents_provider_label": {
     "en": "Default Provider",
@@ -2564,11 +2569,6 @@
     "zh-CN": "将软键盘右下角换行键设为发送键",
     "ja": "キーボード右下の改行キーを送信ボタンとして使います"
   },
-  "settings_general_language_hint": {
-    "en": "Changes apply immediately where supported and persist across restarts.",
-    "zh-CN": "切换后将持久化并在支持的页面即时生效。",
-    "ja": "変更は保存され、対応画面に即時反映されます。"
-  },
   "settings_general_language_section": {
     "en": "Language",
     "zh-CN": "界面语言",
@@ -2580,9 +2580,9 @@
     "ja": "実行中のデフォルト送信動作"
   },
   "settings_group_agents_safety": {
-    "en": "Agents & Safety",
-    "zh-CN": "代理与安全",
-    "ja": "エージェントと安全"
+    "en": "Agents & Usage",
+    "zh-CN": "代理与用量",
+    "ja": "エージェントと使用量"
   },
   "settings_group_context_extensions": {
     "en": "Context & Extensions",
@@ -2680,9 +2680,9 @@
     "ja": "ルートモード"
   },
   "settings_hosts_active_badge": {
-    "en": "Active",
-    "zh-CN": "当前",
-    "ja": "使用中"
+    "en": "Default",
+    "zh-CN": "默认",
+    "ja": "デフォルト"
   },
   "settings_hosts_count_summary": {
     "en": "%d host(s) paired",
@@ -2894,15 +2894,10 @@
     "zh-CN": "此二维码包含主机配对密钥，请仅向您本人信任的 Orbit 设备分享。",
     "ja": "この QR コードにはペアリングシークレットが含まれます。信頼できるご自身の Orbit 端末のみに共有してください。"
   },
-  "settings_pairing_uri_label": {
-    "en": "Pairing URI",
-    "zh-CN": "配对 URI",
-    "ja": "ペアリング URI"
-  },
   "settings_pairing_uri_placeholder": {
-    "en": "orbit://pair/…",
-    "zh-CN": "orbit://pair/…",
-    "ja": "orbit://pair/…"
+    "en": "Enter or paste orbit://pair/…",
+    "zh-CN": "输入或粘贴 orbit://pair/…",
+    "ja": "orbit://pair/… を入力または貼り付け"
   },
   "settings_permissions_subtitle": {
     "en": "Guardian policy & tool rules",
@@ -3350,9 +3345,9 @@
     "ja": "クォータ消費予測"
   },
   "settings_usage_left_pct": {
-    "en": "%d%% left",
-    "zh-CN": "剩余 %d%%",
-    "ja": "残り %d%%"
+    "en": "%d% left",
+    "zh-CN": "剩余 %d%",
+    "ja": "残り %d%"
   },
   "settings_usage_live_quotas": {
     "en": "Subscription Quotas",
@@ -3470,9 +3465,9 @@
     "ja": "この期間の使用記録はありません。"
   },
   "settings_usage_subtitle": {
-    "en": "Token ledger, cost insights & rate limits",
-    "zh-CN": "令牌账本、费用洞察与实时配额",
-    "ja": "トークン履歴・コスト分析・クォータ"
+    "en": "Live subscription quotas across hosts",
+    "zh-CN": "各主机实时订阅配额",
+    "ja": "全ホストのリアルタイム割当"
   },
   "settings_usage_summary_section": {
     "en": "Period Summary",
@@ -3608,6 +3603,16 @@
     "en": "Connect a host first",
     "zh-CN": "请先连接主机",
     "ja": "先にホストに接続してください"
+  },
+  "toast_host_config_saved": {
+    "en": "Host settings saved",
+    "zh-CN": "主机配置已保存",
+    "ja": "ホスト設定を保存しました"
+  },
+  "toast_host_route_saved": {
+    "en": "Host connection settings saved",
+    "zh-CN": "主机连接配置已保存并重连",
+    "ja": "ホストの接続設定を保存して再接続します"
   },
   "stage_thought_label": {
     "en": "Thought",
@@ -4173,31 +4178,6 @@
     "en": "Subagents",
     "zh-CN": "子代理",
     "ja": "サブエージェント"
-  },
-  "stage_activity_awaiting_subagents": {
-    "en": "%d subagent awaiting approval",
-    "zh-CN": "%d 个子代理待审批",
-    "ja": "サブエージェント %d 件承認待ち"
-  },
-  "stage_activity_running_subagents": {
-    "en": "%d subagent running",
-    "zh-CN": "%d 个子代理运行中",
-    "ja": "サブエージェント %d 件実行中"
-  },
-  "stage_activity_background_tasks": {
-    "en": "%d background task running",
-    "zh-CN": "%d 个后台任务运行中",
-    "ja": "バックグラウンドタスク %d 件実行中"
-  },
-  "stage_activity_timers": {
-    "en": "%d timer waiting",
-    "zh-CN": "%d 个定时器等待中",
-    "ja": "タイマー %d 件待機中"
-  },
-  "stage_activity_goal": {
-    "en": "Goal active",
-    "zh-CN": "目标执行中",
-    "ja": "目標実行中"
   },
   "action_collapse": {
     "en": "Collapse",
@@ -5930,9 +5910,9 @@
     "ja": "コンテキストを圧縮"
   },
   "a11y_context_occupancy": {
-    "en": "Context window %d%% used",
-    "zh-CN": "上下文窗口已使用 %d%%",
-    "ja": "コンテキストウィンドウ %d%% 使用中"
+    "en": "Context window %d% used",
+    "zh-CN": "上下文窗口已使用 %d%",
+    "ja": "コンテキストウィンドウ %d% 使用中"
   },
   "context_seg_system_tools": {
     "en": "System & tools",
@@ -6574,26 +6554,6 @@
     "zh-CN": "当前暂不支持 %s 指令",
     "ja": "コマンド %s はここでは利用できません"
   },
-  "stage_activity_awaiting_subagents_plural": {
-    "en": "%d subagents awaiting approval",
-    "zh-CN": "%d 个子代理待审批",
-    "ja": "サブエージェント %d 件承認待ち"
-  },
-  "stage_activity_running_subagents_plural": {
-    "en": "%d subagents running",
-    "zh-CN": "%d 个子代理运行中",
-    "ja": "サブエージェント %d 件実行中"
-  },
-  "stage_activity_background_tasks_plural": {
-    "en": "%d background tasks running",
-    "zh-CN": "%d 个后台任务运行中",
-    "ja": "バックグラウンドタスク %d 件実行中"
-  },
-  "stage_activity_timers_plural": {
-    "en": "%d timers waiting",
-    "zh-CN": "%d 个定时器等待中",
-    "ja": "タイマー %d 件待機中"
-  },
   "stage_anchor_not_supported": {
     "en": "In-page anchor link not supported",
     "zh-CN": "暂不支持页内锚点跳转",
@@ -6908,5 +6868,135 @@
     "en": "Tap to restore and open",
     "zh-CN": "轻点恢复并打开",
     "ja": "タップして復元して開く"
+  },
+  "a11y_effort_slider": {
+    "en": "Thinking level slider, current %s",
+    "zh-CN": "思考深度滑块，当前为 %s",
+    "ja": "思考レベルスライダー、現在 %s"
+  },
+  "settings_apply_relay_fleet_failed": {
+    "en": "Failed to apply relay to all hosts",
+    "zh-CN": "同步中继到全部主机失败",
+    "ja": "全ホストへのリレー適用に失敗しました"
+  },
+  "settings_apply_relay_fleet_failed_detail": {
+    "en": "Failed to apply relay: %s",
+    "zh-CN": "同步中继失败：%s",
+    "ja": "リレーの適用に失敗しました: %s"
+  },
+  "settings_export_pairing_failed": {
+    "en": "Failed to generate pairing QR",
+    "zh-CN": "生成配对二维码失败",
+    "ja": "ペアリング QR の生成に失敗しました"
+  },
+  "settings_export_pairing_failed_detail": {
+    "en": "Failed to generate pairing QR: %s",
+    "zh-CN": "生成配对二维码失败：%s",
+    "ja": "ペアリング QR の生成に失敗しました: %s"
+  },
+  "settings_default_permission_failed": {
+    "en": "Failed to update default permission mode",
+    "zh-CN": "更新默认权限模式失败",
+    "ja": "デフォルト権限モードの更新に失敗しました"
+  },
+  "settings_default_permission_failed_detail": {
+    "en": "Failed to update default permission mode: %s",
+    "zh-CN": "更新默认权限模式失败：%s",
+    "ja": "デフォルト権限モードの更新に失敗しました: %s"
+  },
+  "settings_action_failed": {
+    "en": "Action failed",
+    "zh-CN": "操作失败",
+    "ja": "操作に失敗しました"
+  },
+  "settings_action_failed_detail": {
+    "en": "Action failed: %s",
+    "zh-CN": "操作失败：%s",
+    "ja": "操作に失敗しました: %s"
+  },
+  "toast_pair_host_success": {
+    "en": "Paired %s",
+    "zh-CN": "已配对 %s",
+    "ja": "%s とペアリングしました"
+  },
+  "toast_pair_host_failed": {
+    "en": "Failed to pair host",
+    "zh-CN": "主机配对失败",
+    "ja": "ホストのペアリングに失敗しました"
+  },
+  "toast_pair_host_failed_detail": {
+    "en": "Failed to pair host: %s",
+    "zh-CN": "主机配对失败：%s",
+    "ja": "ホストのペアリングに失敗しました: %s"
+  },
+  "toast_qr_scanner_unavailable": {
+    "en": "QR scanner unavailable",
+    "zh-CN": "二维码扫描不可用",
+    "ja": "QR スキャナーを利用できません"
+  },
+  "toast_native_core_unavailable": {
+    "en": "Native core unavailable in previewer",
+    "zh-CN": "预览器中原生核心不可用",
+    "ja": "プレビュー環境ではネイティブコアを利用できません"
+  },
+  "telemetry_compact_short": {
+    "en": "Compact",
+    "zh-CN": "压缩",
+    "ja": "圧縮"
+  },
+  "telemetry_used_pct": {
+    "en": "%s used",
+    "zh-CN": "已用 %s",
+    "ja": "使用 %s"
+  },
+  "telemetry_remaining_tokens": {
+    "en": "%s left",
+    "zh-CN": "余 %s",
+    "ja": "残り %s"
+  },
+  "telemetry_quota_remaining_badge": {
+    "en": "Left",
+    "zh-CN": "剩余",
+    "ja": "残り"
+  },
+  "telemetry_quota_resets_in": {
+    "en": "Resets in %s",
+    "zh-CN": "%s 后重置",
+    "ja": "%s後にリセット"
+  },
+  "telemetry_session_tokens_title": {
+    "en": "Session tokens",
+    "zh-CN": "本次会话 Token",
+    "ja": "セッション Token"
+  },
+  "telemetry_cache_hit_badge": {
+    "en": "Cache %s",
+    "zh-CN": "缓存 %s",
+    "ja": "キャッシュ %s"
+  },
+  "telemetry_tokens_input": {
+    "en": "Input",
+    "zh-CN": "输入",
+    "ja": "入力"
+  },
+  "telemetry_tokens_output": {
+    "en": "Output",
+    "zh-CN": "输出",
+    "ja": "出力"
+  },
+  "telemetry_tokens_cache_read": {
+    "en": "Cache read",
+    "zh-CN": "缓存读取",
+    "ja": "キャッシュ読取"
+  },
+  "telemetry_empty_state": {
+    "en": "No usage or quota data yet",
+    "zh-CN": "暂无用量与额度数据",
+    "ja": "使用量・クォータ情報はまだありません"
+  },
+  "a11y_session_telemetry": {
+    "en": "Session context and quota",
+    "zh-CN": "会话上下文与额度",
+    "ja": "セッションのコンテキストとクォータ"
   }
 }

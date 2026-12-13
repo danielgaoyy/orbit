@@ -4,6 +4,10 @@ import {
   SegmentButtonV2Items
 } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   HostCardDto,
@@ -11,6 +15,8 @@ import {
 } from '../../model/OrbitTypes';
 import {
   ORBIT_COLOR,
+  ORBIT_INLINE_PILL_HIT_REGIONS,
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -32,12 +38,10 @@ import {
 } from '../common/OrbitCommonControls';
 import {
   ORBIT_ROUTE_MODES,
-  OrbitPullRefreshController,
   OrbitSettingsControlBinding,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
-  resolveSettingsDetailSafeLeftVp,
-  settleSettingsPullRefreshWork
+  resolveSettingsDetailSafeLeftVp
 } from './OrbitSettingsNavModel';
 
 const HOST_ICON_SLOT_VP: number = 20;
@@ -48,6 +52,130 @@ const SETTINGS_QR_SIZE_VP: number = 192;
 interface HostsRowBinding {
   host: HostCardDto;
   control: OrbitSettingsControlBinding;
+}
+
+@ComponentV2
+struct OrbitSettingsHostRow {
+  @Param hostId: string = '';
+  @Param control: OrbitSettingsControlBinding = createSettingsControlBinding('', 0, 0, 0, '');
+  @Event onSelectHost: (hostId: string, control: OrbitSettingsControlBinding) => void =
+    (_hostId: string, _control: OrbitSettingsControlBinding): void => {};
+
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  @Computed
+  get host(): HostCardDto | null {
+    for (let i = 0; i < this.store.hosts.length; i++) {
+      if (this.store.hosts[i].host_id === this.hostId) {
+        return this.store.hosts[i];
+      }
+    }
+    return null;
+  }
+
+  build() {
+    ListItem() {
+      if (this.host !== null) {
+        Row({ space: OrbitTokens.SPACE_MD }) {
+          Row() {
+            Row()
+              .width(8)
+              .height(8)
+              .borderRadius(4)
+              .backgroundColor(resolveHostStatusColor(this.host, this.store))
+          }
+          .width(HOST_ICON_SLOT_VP)
+          .justifyContent(FlexAlign.Center)
+          .flexShrink(0)
+
+          Column({ space: 2 }) {
+            Row({ space: 6 }) {
+              Text(this.host.display_name)
+                .attributeModifier(
+                  orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium)
+                )
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .wordBreak(WordBreak.BREAK_ALL)
+                .constraintSize({ minWidth: 0 })
+                .flexShrink(1)
+
+              if (this.host.host_id === this.store.selectedHostId && this.store.hosts.length > 1) {
+                Text($r('app.string.settings_hosts_active_badge'))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .maxLines(1)
+                  .flexShrink(0)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .backgroundColor(ORBIT_COLOR.subtleSurface)
+              }
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Center)
+            .clip(true)
+
+            Row({ space: 4 }) {
+              Text(connectionStateResource(this.host.connection_state, this.host.via_ssh_tunnel))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minWidth: 0 })
+                .flexShrink(1)
+              if (this.host.last_ping_ms !== null) {
+                Text(`· ${this.host.last_ping_ms} ms`)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                  .fontFeature('"tnum" 1')
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .maxLines(1)
+                  .flexShrink(0)
+              }
+            }
+            .width('100%')
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Center)
+            .clip(true)
+          }
+          .alignItems(HorizontalAlign.Start)
+          .constraintSize({ minWidth: 0 })
+          .clip(true)
+          .layoutWeight(1)
+
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(14)
+            .minFontScale(1)
+            .maxFontScale(1)
+            .fontColor([ORBIT_COLOR.fgMuted])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .accessibilityLevel('no')
+            .flexShrink(0)
+        }
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+        .padding({
+          left: OrbitTokens.SPACE_LG,
+          right: OrbitTokens.SPACE_LG,
+          top: OrbitTokens.SPACE_SM,
+          bottom: OrbitTokens.SPACE_SM
+        })
+        .justifyContent(FlexAlign.Start)
+        .alignItems(VerticalAlign.Center)
+        .focusable(true)
+        .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+        .hoverEffect(HoverEffect.Highlight)
+        .accessibilityGroup(true)
+        .accessibilityRole(AccessibilityRoleType.BUTTON)
+        .accessibilitySelected(this.host.host_id === this.store.selectedHostId)
+        .onClick((): void => {
+          this.onSelectHost(this.hostId, this.control);
+        })
+      }
+    }
+    .width('100%')
+  }
 }
 
 /**
@@ -90,26 +218,40 @@ struct OrbitSettingsQrCard {
       }
 
       Row({ space: OrbitTokens.SPACE_SM }) {
-        Button(this.copyLabel, { type: ButtonType.Capsule, stateEffect: true })
+        Button(this.copyLabel, { type: ButtonType.Capsule, controlSize: ControlSize.SMALL, stateEffect: true })
           .attributeModifier(
             orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
           )
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+          .labelStyle({
+            maxLines: 1,
+            overflow: TextOverflow.Ellipsis,
+            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+          })
+          .controlSize(ControlSize.SMALL)
+          .fontSize(OrbitTokens.FONT_META)
+          .height(OrbitTokens.CONTROL_PILL_SM)
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
           .layoutWeight(1)
           .accessibilityText(this.copyLabel)
           .onClick((): void => {
             this.onCopy();
           })
 
-        Button(this.hideLabel, { type: ButtonType.Capsule, stateEffect: true })
+        Button(this.hideLabel, { type: ButtonType.Capsule, controlSize: ControlSize.SMALL, stateEffect: true })
           .attributeModifier(
             orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
           )
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+          .labelStyle({
+            maxLines: 1,
+            overflow: TextOverflow.Ellipsis,
+            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+          })
+          .controlSize(ControlSize.SMALL)
+          .fontSize(OrbitTokens.FONT_META)
+          .height(OrbitTokens.CONTROL_PILL_SM)
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
           .flexShrink(0)
           .accessibilityText(this.hideLabel)
           .onClick((): void => {
@@ -145,14 +287,25 @@ export struct OrbitSettingsHostsPage {
   @Event onOpenPairHost: () => void = () => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   @Local private fleetRelayDraft: string = '';
-  @Local private relayStatusCount: number = -1;
-  @Local private relayErrorText: string = '';
-  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: 'settings_hosts',
+        focusCooldownMs: 6000,
+        pollIntervalMs: 8000,
+        onRevalidate: async (): Promise<void> => {
+          await this.store.revalidateFleetAsync(true);
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
 
   aboutToAppear(): void {
     this.pageMounted = true;
@@ -165,30 +318,15 @@ export struct OrbitSettingsHostsPage {
         break;
       }
     }
-    void this.store.fleetStore.reloadFleetAsync();
+    this.ensureAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
-  }
-
-  private handlePullRefresh(): void {
-    this.store.triggerHapticPreset('selection');
-    void this.pullRefreshCtrl.run(
-      `hosts_${this.visibleEpoch}`,
-      async (): Promise<void> => {
-        await settleSettingsPullRefreshWork(async (): Promise<void> => {
-          await this.store.pullRefreshFleetAsync();
-        });
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Computed
@@ -249,8 +387,7 @@ export struct OrbitSettingsHostsPage {
   build() {
     NavDestination() {
       Column({ space: 0 }) {
-        Refresh({ refreshing: $$this.isRefreshing }) {
-          List({ space: 0 }) {
+        List({ space: 0 }) {
           ListItem() {
             OrbitSectionHeader({ title: $r('app.string.settings_hosts_paired_section'), isFirst: true })
           }
@@ -279,112 +416,20 @@ export struct OrbitSettingsHostsPage {
               ForEach(
                 this.boundHosts,
                 (entry: HostsRowBinding): void => {
-                  ListItem() {
-                    Row({ space: OrbitTokens.SPACE_MD }) {
-                      Row() {
-                        Row()
-                          .width(8)
-                          .height(8)
-                          .borderRadius(4)
-                          .backgroundColor(resolveHostStatusColor(entry.host, this.store))
-                      }
-                      .width(HOST_ICON_SLOT_VP)
-                      .justifyContent(FlexAlign.Center)
-                      .flexShrink(0)
-
-                      Column({ space: 2 }) {
-                        Row({ space: 6 }) {
-                          Text(entry.host.display_name)
-                            .attributeModifier(
-                              orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium)
-                            )
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .wordBreak(WordBreak.BREAK_ALL)
-                            .constraintSize({ minWidth: 0 })
-                            .flexShrink(1)
-
-                          if (entry.host.host_id === this.store.selectedHostId && this.store.hosts.length > 1) {
-                            Text($r('app.string.settings_hosts_active_badge'))
-                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
-                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                              .maxLines(1)
-                              .flexShrink(0)
-                              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                              .borderRadius(OrbitTokens.RADIUS_SM)
-                              .backgroundColor(ORBIT_COLOR.subtleSurface)
-                          }
-                        }
-                        .width('100%')
-                        .justifyContent(FlexAlign.Start)
-                        .alignItems(VerticalAlign.Center)
-                        .clip(true)
-
-                        Row({ space: 4 }) {
-                          Text(connectionStateResource(entry.host.connection_state, entry.host.via_ssh_tunnel))
-                            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ minWidth: 0 })
-                            .flexShrink(1)
-                          if (entry.host.last_ping_ms !== null) {
-                            Text(`· ${entry.host.last_ping_ms} ms`)
-                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                              .fontFeature('"tnum" 1')
-                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                              .maxLines(1)
-                              .flexShrink(0)
-                          }
-                        }
-                        .width('100%')
-                        .justifyContent(FlexAlign.Start)
-                        .alignItems(VerticalAlign.Center)
-                        .clip(true)
-                      }
-                      .alignItems(HorizontalAlign.Start)
-                      .constraintSize({ minWidth: 0 })
-                      .clip(true)
-                      .layoutWeight(1)
-
-                      SymbolGlyph($r('sys.symbol.chevron_right'))
-                        .fontSize(14)
-                        .minFontScale(1)
-                        .maxFontScale(1)
-                        .fontColor([ORBIT_COLOR.fgMuted])
-                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                        .accessibilityLevel('no')
-                        .flexShrink(0)
-                    }
-                    .width('100%')
-                    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-                    .padding({
-                      left: OrbitTokens.SPACE_LG,
-                      right: OrbitTokens.SPACE_LG,
-                      top: OrbitTokens.SPACE_SM,
-                      bottom: OrbitTokens.SPACE_SM
-                    })
-                    .justifyContent(FlexAlign.Start)
-                    .alignItems(VerticalAlign.Center)
-                    .focusable(true)
-                    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
-                    .hoverEffect(HoverEffect.Highlight)
-                    .accessibilityGroup(true)
-                    .accessibilityRole(AccessibilityRoleType.BUTTON)
-                    .accessibilitySelected(entry.host.host_id === this.store.selectedHostId)
-                    .onClick((): void => {
-                      if (!this.isHostsControlActive(entry.control)) {
+                  OrbitSettingsHostRow({
+                    hostId: entry.host.host_id,
+                    control: entry.control,
+                    onSelectHost: (hostId: string, control: OrbitSettingsControlBinding): void => {
+                      if (!this.isHostsControlActive(control)) {
                         return;
                       }
                       this.store.triggerHapticPreset('selection');
-                      this.onSelectHostDetail(entry.host.host_id);
-                    })
-                  }
-                  .width('100%')
+                      this.onSelectHostDetail(hostId);
+                    }
+                  })
                 },
                 (entry: HostsRowBinding): string =>
-                  `settings_host_${entry.control.renderKey}_${entry.host.host_id}_${entry.host.display_name}_${entry.host.connection_state}_${entry.host.last_ping_ms ?? -1}`
+                  `settings_host_${entry.control.renderKey}_${entry.host.host_id}`
               )
             }
 
@@ -523,12 +568,15 @@ export struct OrbitSettingsHostsPage {
                             return;
                           }
                           if (res.ok && res.data !== null) {
-                            this.relayStatusCount = res.data;
-                            this.relayErrorText = '';
+                            this.store.showToastResource($r('app.string.settings_apply_relay_fleet_done', res.data), false);
                             this.store.triggerHapticPreset('success');
                           } else {
-                            this.relayStatusCount = -1;
-                            this.relayErrorText = res.errorDetail;
+                            const detail = res.errorDetail.trim();
+                            this.store.showActionErrorToast(
+                              detail,
+                              $r('app.string.settings_apply_relay_fleet_failed'),
+                              detail.length > 0 ? $r('app.string.settings_apply_relay_fleet_failed_detail', detail) : undefined
+                            );
                             this.store.triggerHapticPreset('warning');
                           }
                         })
@@ -537,20 +585,6 @@ export struct OrbitSettingsHostsPage {
                   },
                   (ctrl: OrbitSettingsControlBinding): string => `hosts_relay_${ctrl.renderKey}`
                 )
-
-                if (this.relayStatusCount >= 0) {
-                  Text($r('app.string.settings_apply_relay_fleet_done', this.relayStatusCount))
-                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDirect))
-                    .fontFeature('"tnum" 1')
-                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                    .width('100%')
-                }
-                if (this.relayErrorText.length > 0) {
-                  Text(this.relayErrorText)
-                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
-                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                    .width('100%')
-                }
               }
               .width('100%')
               .padding(OrbitTokens.SPACE_LG)
@@ -566,10 +600,12 @@ export struct OrbitSettingsHostsPage {
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
-          bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+          bottom: 0
         })
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onWillScroll(
           (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
             if (
@@ -581,11 +617,6 @@ export struct OrbitSettingsHostsPage {
             }
           }
         )
-        }
-        .pullToRefresh(true)
-        .onRefreshing((): void => {
-          this.handlePullRefresh();
-        })
         .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
@@ -601,14 +632,13 @@ export struct OrbitSettingsHostsPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
-        void this.store.fleetStore.reloadFleetAsync();
       }
+      this.ensureAutoRevalidate().setVisible(true);
     })
     .onHidden((): void => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
-      this.pullRefreshCtrl.onScopeChanged('hidden');
-      this.isRefreshing = false;
+      this.autoRevalidate?.setVisible(false);
     })
   }
 }
@@ -619,15 +649,13 @@ export struct OrbitSettingsHostDetailPage {
   @Event onPopBack: () => void = () => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   @Local private customNameDraft: string = '';
   @Local private routeModeDraft: string = 'auto';
   @Local private directEndpointDraft: string = '';
   @Local private relayUrlDraft: string = '';
   @Local private exportedPairingUri: string = '';
   @Local private exportedForHostId: string = '';
-  @Local private exportErrorText: string = '';
-  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   @Local private hostBindEpoch: number = 1;
   private pageMounted: boolean = false;
@@ -653,67 +681,93 @@ export struct OrbitSettingsHostDetailPage {
     return ORBIT_ROUTE_MODES.indexOf(this.routeModeDraft);
   }
 
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `host_detail:${this.hostId.trim()}`,
+        focusCooldownMs: 6000,
+        pollIntervalMs: 8000,
+        shouldSkip: (): boolean => this.hostId.trim().length === 0,
+        onRevalidate: async (): Promise<void> => {
+          const target = this.hostId.trim();
+          if (target.length === 0) {
+            return;
+          }
+          await this.store.revalidateHostDetailAsync(target);
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
+
   aboutToAppear(): void {
     this.pageMounted = true;
     this.pageVisible = true;
     this.visibleEpoch += 1;
     this.syncDraftsForHost();
-    if (this.hostId.trim().length > 0) {
-      void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
-    }
+    this.ensureAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Monitor('hostId')
   onHostIdChanged(_mon: IMonitor): void {
     this.hostBindEpoch += 1;
-    this.pullRefreshCtrl.onScopeChanged(this.hostId);
-    this.isRefreshing = false;
     // Clear any exported pairing QR from a previous host immediately
     this.exportedPairingUri = '';
     this.exportedForHostId = '';
-    this.exportErrorText = '';
     this.syncDraftsForHost();
-    if (this.pageMounted && this.pageVisible && this.hostId.trim().length > 0) {
-      void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
-    }
+    this.ensureAutoRevalidate().update({
+      scopeKey: `host_detail:${this.hostId.trim()}`
+    });
   }
 
-  private handlePullRefresh(): void {
-    const target = this.hostId.trim();
-    this.store.triggerHapticPreset('selection');
-    void this.pullRefreshCtrl.run(
-      `host_detail_${target}_${this.visibleEpoch}`,
-      async (): Promise<void> => {
-        await settleSettingsPullRefreshWork(async (): Promise<void> => {
-          await this.store.pullRefreshFleetAsync();
-          if (target.length > 0) {
-            await this.store.fleetStore.reloadHostAsync(target);
-          }
-        });
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
-  }
-
-  private syncDraftsForHost(): void {
-    const h = this.host;
+  private syncDraftsForHost(targetHost: HostCardDto | null = this.host): void {
+    const h = targetHost;
     if (h === null) {
       return;
     }
-    this.customNameDraft = h.display_name;
+    this.customNameDraft = h.custom_name ?? '';
     this.routeModeDraft = h.route_mode;
     this.directEndpointDraft = h.custom_direct_endpoint ?? '';
     this.relayUrlDraft = h.relay_url ?? '';
+  }
+
+  private displayNamePlaceholder(host: HostCardDto | null): string {
+    if (host === null) {
+      return '';
+    }
+    if (host.custom_name === null || host.custom_name.trim().length === 0) {
+      return host.display_name.trim().length > 0 ? host.display_name : host.hostname;
+    }
+    if (host.ssh_alias !== null && host.ssh_alias.trim().length > 0) {
+      return host.ssh_alias.trim();
+    }
+    return host.hostname;
+  }
+
+  @Computed
+  get requiresReconnectOnSave(): boolean {
+    const h = this.host;
+    if (h === null) {
+      return true;
+    }
+    if (this.routeModeDraft !== h.route_mode) {
+      return true;
+    }
+    if (this.directEndpointDraft.trim() !== (h.custom_direct_endpoint ?? '').trim()) {
+      return true;
+    }
+    if (this.relayUrlDraft.trim() !== (h.relay_url ?? '').trim()) {
+      return true;
+    }
+    return false;
   }
 
   private daemonSummary(host: HostCardDto): string {
@@ -811,12 +865,16 @@ export struct OrbitSettingsHostDetailPage {
     if (res.ok && res.data !== null) {
       this.exportedPairingUri = res.data;
       this.exportedForHostId = targetId;
-      this.exportErrorText = '';
       this.store.triggerHapticPreset('success');
     } else {
       this.exportedPairingUri = '';
       this.exportedForHostId = '';
-      this.exportErrorText = res.errorDetail;
+      const detail = res.errorDetail.trim();
+      this.store.showActionErrorToast(
+        detail,
+        $r('app.string.settings_export_pairing_failed'),
+        detail.length > 0 ? $r('app.string.settings_export_pairing_failed_detail', detail) : undefined
+      );
       this.store.triggerHapticPreset('warning');
     }
   }
@@ -898,7 +956,6 @@ export struct OrbitSettingsHostDetailPage {
         .alignItems(HorizontalAlign.Center)
       } else {
         Column({ space: 0 }) {
-          Refresh({ refreshing: $$this.isRefreshing }) {
           List({ space: 0 }) {
             // 1. Diagnostics
             ListItem() {
@@ -925,18 +982,29 @@ export struct OrbitSettingsHostDetailPage {
                   ForEach(
                     this.reconnectBindings,
                     (ctrl: OrbitSettingsControlBinding): void => {
-                      Button($r('app.string.action_reconnect'), { type: ButtonType.Capsule, stateEffect: true })
+                      Button($r('app.string.action_reconnect'), {
+                        type: ButtonType.Capsule,
+                        controlSize: ControlSize.SMALL,
+                        stateEffect: true
+                      })
                         .attributeModifier(
                           orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                         )
-                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .labelStyle({
+                          maxLines: 1,
+                          overflow: TextOverflow.Ellipsis,
+                          font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                        })
+                        .controlSize(ControlSize.SMALL)
+                        .fontSize(OrbitTokens.FONT_META)
+                        .height(OrbitTokens.CONTROL_PILL_SM)
                         .padding({
                           left: OrbitTokens.SPACE_MD,
                           right: OrbitTokens.SPACE_MD,
-                          top: 6,
-                          bottom: 6
+                          top: 0,
+                          bottom: 0
                         })
+                        .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                         .flexShrink(0)
                         .accessibilityText($r('app.string.action_reconnect'))
                         .onClick((): void => {
@@ -1254,13 +1322,6 @@ export struct OrbitSettingsHostDetailPage {
                     (ctrl: OrbitSettingsControlBinding): string => `host_qr_${ctrl.renderKey}`
                   )
                 }
-
-                if (this.exportErrorText.length > 0) {
-                  Text(this.exportErrorText)
-                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
-                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                    .width('100%')
-                }
               }
               .width('100%')
               .padding(OrbitTokens.SPACE_LG)
@@ -1332,7 +1393,7 @@ export struct OrbitSettingsHostDetailPage {
                     this.nameInputBindings,
                     (ctrl: OrbitSettingsControlBinding): void => {
                       TextInput({
-                        placeholder: this.host !== null ? this.host.hostname : '',
+                        placeholder: this.displayNamePlaceholder(this.host),
                         text: this.customNameDraft
                       })
                         .attributeModifier(
@@ -1342,7 +1403,7 @@ export struct OrbitSettingsHostDetailPage {
                             Color.Transparent
                           )
                         )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
                         .borderRadius(0)
                         .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                         .width('100%')
@@ -1362,8 +1423,8 @@ export struct OrbitSettingsHostDetailPage {
                 .padding({
                   left: OrbitTokens.SPACE_LG,
                   right: OrbitTokens.SPACE_LG,
-                  top: OrbitTokens.SPACE_MD,
-                  bottom: OrbitTokens.SPACE_MD
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
                 })
               }
 
@@ -1388,7 +1449,7 @@ export struct OrbitSettingsHostDetailPage {
                             Color.Transparent
                           )
                         )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
                         .borderRadius(0)
                         .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                         .width('100%')
@@ -1408,8 +1469,8 @@ export struct OrbitSettingsHostDetailPage {
                 .padding({
                   left: OrbitTokens.SPACE_LG,
                   right: OrbitTokens.SPACE_LG,
-                  top: OrbitTokens.SPACE_MD,
-                  bottom: OrbitTokens.SPACE_MD
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
                 })
               }
 
@@ -1432,7 +1493,7 @@ export struct OrbitSettingsHostDetailPage {
                             Color.Transparent
                           )
                         )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
                         .borderRadius(0)
                         .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                         .width('100%')
@@ -1452,8 +1513,8 @@ export struct OrbitSettingsHostDetailPage {
                 .padding({
                   left: OrbitTokens.SPACE_LG,
                   right: OrbitTokens.SPACE_LG,
-                  top: OrbitTokens.SPACE_MD,
-                  bottom: OrbitTokens.SPACE_MD
+                  top: OrbitTokens.SPACE_SM,
+                  bottom: OrbitTokens.SPACE_SM
                 })
               }
             }
@@ -1471,29 +1532,42 @@ export struct OrbitSettingsHostDetailPage {
               this.saveBindings,
               (ctrl: OrbitSettingsControlBinding): void => {
                 ListItem() {
-                  Button($r('app.string.settings_save_reconnect'), { type: ButtonType.Normal, stateEffect: true })
+                  Button(
+                    this.requiresReconnectOnSave
+                      ? $r('app.string.settings_save_reconnect')
+                      : $r('app.string.action_save'),
+                    { type: ButtonType.Normal, stateEffect: true }
+                  )
                     .attributeModifier(
                       orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                     )
                     .width('100%')
                     .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                     .borderRadius(OrbitTokens.RADIUS_LG)
-                    .accessibilityText($r('app.string.settings_save_reconnect'))
+                    .accessibilityText(
+                      this.requiresReconnectOnSave
+                        ? $r('app.string.settings_save_reconnect')
+                        : $r('app.string.action_save')
+                    )
                     .onClick((): void => {
                       if (!this.isHostDetailControlActive(ctrl) || this.host === null || this.host.host_id !== ctrl.hostId) {
                         return;
                       }
                       dismissHarmonyKeyboard(this.getUIContext());
-                      this.store.triggerHapticPreset('success');
-                      this.store.updateHostConfig(
+                      const shouldReconnect = this.requiresReconnectOnSave;
+                      const savedHost = this.store.updateHostConfig(
                         ctrl.hostId,
                         this.customNameDraft,
                         this.routeModeDraft,
                         this.host.ssh_alias ?? '',
                         this.host.remote_daemon_port > 0 ? this.host.remote_daemon_port : 6868,
                         this.directEndpointDraft,
-                        this.relayUrlDraft
+                        this.relayUrlDraft,
+                        shouldReconnect
                       );
+                      if (savedHost !== null) {
+                        this.syncDraftsForHost(savedHost);
+                      }
                     })
                 }
                 .margin({ top: OrbitTokens.SPACE_LG })
@@ -1530,12 +1604,16 @@ export struct OrbitSettingsHostDetailPage {
             left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
             right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
-            bottom: this.store.keyboardHeightVp > 0
+            bottom: 0
+          })
+          .contentEndOffset(
+            this.store.keyboardHeightVp > 0
               ? OrbitTokens.SPACE_MD
               : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-          })
+          )
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
           .onWillScroll(
             (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
               if (
@@ -1547,11 +1625,6 @@ export struct OrbitSettingsHostDetailPage {
               }
             }
           )
-          }
-          .pullToRefresh(true)
-          .onRefreshing((): void => {
-            this.handlePullRefresh();
-          })
           .width('100%')
           .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
           .height('100%')
@@ -1568,16 +1641,13 @@ export struct OrbitSettingsHostDetailPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
-        if (this.hostId.trim().length > 0) {
-          void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
-        }
       }
+      this.ensureAutoRevalidate().setVisible(true);
     })
     .onHidden((): void => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
-      this.pullRefreshCtrl.onScopeChanged('hidden');
-      this.isRefreshing = false;
+      this.autoRevalidate?.setVisible(false);
     })
   }
 }
@@ -1639,10 +1709,131 @@ export struct OrbitSettingsPairHostPage {
     );
   }
 
+  private submitPairUri(ctrl: OrbitSettingsControlBinding): void {
+    if (!this.isPairControlActive(ctrl)) {
+      return;
+    }
+    if (this.pairUriInput.trim().length === 0) {
+      return;
+    }
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.store.triggerHapticPreset('action');
+    if (this.store.pairHost(this.pairUriInput)) {
+      this.pairUriInput = '';
+      this.onPopBack();
+    }
+  }
+
   build() {
     NavDestination() {
       Column({ space: 0 }) {
-        List({ space: OrbitTokens.SPACE_LG }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
+          ForEach(
+            this.pairUriBindings,
+            (ctrl: OrbitSettingsControlBinding): void => {
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  TextInput({
+                    placeholder: $r('app.string.settings_pairing_uri_placeholder'),
+                    text: this.pairUriInput
+                  })
+                    .attributeModifier(
+                      orbitInputMono(
+                        ORBIT_COLOR.fgPrimary,
+                        ORBIT_COLOR.fgMuted,
+                        Color.Transparent
+                      )
+                    )
+                    .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+                    .borderRadius(0)
+                    .padding({ left: 2, right: 2, top: 0, bottom: 0 })
+                    .layoutWeight(1)
+                    .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
+                    .onChange((val: string): void => {
+                      if (!this.isPairControlActive(ctrl)) {
+                        return;
+                      }
+                      this.pairUriInput = val;
+                    })
+                    .onSubmit((): void => {
+                      this.submitPairUri(ctrl);
+                    })
+
+                  PasteButton({
+                    icon: PasteIconStyle.LINES,
+                    text: PasteDescription.PASTE,
+                    buttonType: ButtonType.Capsule
+                  })
+                    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+                    .height(OrbitTokens.CONTROL_PILL_SM)
+                    .fontSize(OrbitTokens.FONT_META)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .iconSize(12)
+                    .textIconSpace(4)
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .backgroundColor(ORBIT_COLOR.subtleSurface)
+                    .fontColor(ORBIT_COLOR.fgPrimary)
+                    .iconColor(ORBIT_COLOR.iconPrimary)
+                    .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+                      if (!this.isPairControlActive(ctrl)) {
+                        return;
+                      }
+                      if (result === PasteButtonOnClickResult.SUCCESS) {
+                        this.store.pasteAuthorizedPairingUri(
+                          (filled: string): void => {
+                            if (!this.isPairControlActive(ctrl)) {
+                              return;
+                            }
+                            this.pairUriInput = filled;
+                          },
+                          (): void => {
+                            if (this.isPairControlActive(ctrl)) {
+                              this.pairUriInput = '';
+                              this.onPopBack();
+                            }
+                          }
+                        );
+                      }
+                    })
+                }
+                .width('100%')
+                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                .alignItems(VerticalAlign.Center)
+                .padding({
+                  left: OrbitTokens.SPACE_MD,
+                  right: OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+              }
+            },
+            (ctrl: OrbitSettingsControlBinding): string => `pair_uri_${ctrl.renderKey}`
+          )
+
+          if (this.pairUriInput.trim().length > 0) {
+            ForEach(
+              this.pairSubmitBindings,
+              (ctrl: OrbitSettingsControlBinding): void => {
+                ListItem() {
+                  Button($r('app.string.settings_pair_host_submit'), { type: ButtonType.Normal, stateEffect: true })
+                    .attributeModifier(
+                      orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
+                    )
+                    .width('100%')
+                    .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                    .borderRadius(OrbitTokens.RADIUS_LG)
+                    .accessibilityText($r('app.string.settings_pair_host_submit'))
+                    .onClick((): void => {
+                      this.submitPairUri(ctrl);
+                    })
+                }
+              },
+              (ctrl: OrbitSettingsControlBinding): string => `pair_submit_${ctrl.renderKey}`
+            )
+          }
+
           ForEach(
             this.pairScanBindings,
             (ctrl: OrbitSettingsControlBinding): void => {
@@ -1660,122 +1851,16 @@ export struct OrbitSettingsPairHostPage {
                       return;
                     }
                     this.store.triggerHapticPreset('action');
-                    this.store.scanQrAndPair(this.getUIContext().getHostContext());
+                    this.store.scanQrAndPair(this.getUIContext().getHostContext(), (): void => {
+                      if (this.pageMounted && this.pageVisible) {
+                        this.pairUriInput = '';
+                        this.onPopBack();
+                      }
+                    });
                   })
               }
             },
             (ctrl: OrbitSettingsControlBinding): string => `pair_scan_${ctrl.renderKey}`
-          )
-
-          ListItem() {
-            Column({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_pairing_uri_label'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-
-              ForEach(
-                this.pairUriBindings,
-                (ctrl: OrbitSettingsControlBinding): void => {
-                  Row({ space: OrbitTokens.SPACE_SM }) {
-                    TextInput({
-                      placeholder: $r('app.string.settings_pairing_uri_placeholder'),
-                      text: this.pairUriInput
-                    })
-                      .attributeModifier(
-                        orbitInputMono(
-                          ORBIT_COLOR.fgPrimary,
-                          ORBIT_COLOR.fgMuted,
-                          Color.Transparent
-                        )
-                      )
-                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                      .borderRadius(0)
-                      .padding({ left: 2, right: 2, top: 0, bottom: 0 })
-                      .layoutWeight(1)
-                      .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
-                      .onChange((val: string): void => {
-                        if (!this.isPairControlActive(ctrl)) {
-                          return;
-                        }
-                        this.pairUriInput = val;
-                      })
-                      .onSubmit((): void => {
-                        if (!this.isPairControlActive(ctrl)) {
-                          return;
-                        }
-                        if (this.pairUriInput.trim().length > 0) {
-                          this.store.pairHost(this.pairUriInput);
-                          this.pairUriInput = '';
-                          this.onPopBack();
-                        }
-                      })
-
-                    PasteButton({
-                      icon: PasteIconStyle.LINES,
-                      text: PasteDescription.PASTE,
-                      buttonType: ButtonType.Capsule
-                    })
-                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                      .fontSize(OrbitTokens.FONT_SUBHEAD)
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                      .iconSize(15)
-                      .backgroundColor(ORBIT_COLOR.subtleSurface)
-                      .fontColor(ORBIT_COLOR.fgPrimary)
-                      .iconColor(ORBIT_COLOR.iconPrimary)
-                      .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
-                        if (!this.isPairControlActive(ctrl)) {
-                          return;
-                        }
-                        if (result === PasteButtonOnClickResult.SUCCESS) {
-                          this.store.pasteAuthorizedPairingUri((filled: string): void => {
-                            if (!this.isPairControlActive(ctrl)) {
-                              return;
-                            }
-                            this.pairUriInput = filled;
-                          });
-                        }
-                      })
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Center)
-                },
-                (ctrl: OrbitSettingsControlBinding): string => `pair_uri_${ctrl.renderKey}`
-              )
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(ORBIT_COLOR.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-          }
-
-          ForEach(
-            this.pairSubmitBindings,
-            (ctrl: OrbitSettingsControlBinding): void => {
-              ListItem() {
-                Button($r('app.string.settings_pair_host_submit'), { type: ButtonType.Normal, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.listCard)
-                  )
-                  .width('100%')
-                  .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                  .borderRadius(OrbitTokens.RADIUS_LG)
-                  .enabled(this.pairUriInput.trim().length > 0)
-                  .opacity(this.pairUriInput.trim().length > 0 ? 1.0 : 0.45)
-                  .accessibilityText($r('app.string.settings_pair_host_submit'))
-                  .onClick((): void => {
-                    if (!this.isPairControlActive(ctrl)) {
-                      return;
-                    }
-                    dismissHarmonyKeyboard(this.getUIContext());
-                    this.store.triggerHapticPreset('action');
-                    this.store.pairHost(this.pairUriInput);
-                    this.pairUriInput = '';
-                    this.onPopBack();
-                  })
-              }
-            },
-            (ctrl: OrbitSettingsControlBinding): string => `pair_submit_${ctrl.renderKey}`
           )
         }
         .width('100%')
@@ -1784,13 +1869,17 @@ export struct OrbitSettingsPairHostPage {
         .padding({
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
-          top: OrbitTokens.SPACE_MD,
-          bottom: this.store.keyboardHeightVp > 0
+          top: OrbitTokens.SPACE_XS,
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_MD
             : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-        })
+        )
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onWillScroll(
           (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
             if (
@@ -1825,46 +1914,58 @@ export struct OrbitSettingsPairHostPage {
 
 @ComponentV2
 export struct OrbitSettingsCloudSyncPage {
-  private readonly store: OrbitHarmonyStore = orbitRuntime();
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   @Local private cloudTokenDraft: string = '';
   @Local private cloudPassphraseDraft: string = '';
   @Local private deviceLinkUriDraft: string = '';
   @Local private showDeviceLinkQr: boolean = false;
-  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
+
+  private syncPollIntervalMs(): number {
+    return this.store.cloudSyncStatus?.state === 'syncing' ? 3000 : 15000;
+  }
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: 'settings_cloud_sync',
+        focusCooldownMs: 6000,
+        pollIntervalMs: this.syncPollIntervalMs(),
+        onRevalidate: async (): Promise<void> => {
+          this.store.refreshCloudSyncStatus();
+          await this.store.revalidateFleetAsync(false);
+          this.autoRevalidate?.update({
+            pollIntervalMs: this.syncPollIntervalMs()
+          });
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
+
+  @Monitor('store.cloudSyncStatus')
+  onCloudSyncStatusChanged(_mon: IMonitor): void {
+    this.autoRevalidate?.update({
+      pollIntervalMs: this.syncPollIntervalMs()
+    });
+  }
 
   aboutToAppear(): void {
     this.pageMounted = true;
     this.pageVisible = true;
     this.visibleEpoch += 1;
-    this.store.refreshCloudSyncStatus();
+    this.ensureAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
-  }
-
-  private handlePullRefresh(): void {
-    this.store.triggerHapticPreset('selection');
-    void this.pullRefreshCtrl.run(
-      `cloud_sync_${this.visibleEpoch}`,
-      async (): Promise<void> => {
-        await settleSettingsPullRefreshWork(async (): Promise<void> => {
-          this.store.refreshCloudSyncStatus();
-          await this.store.fleetStore.reloadFleetAsync();
-        });
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   private syncControlBinding(scopeKey: string): OrbitSettingsControlBinding[] {
@@ -1975,8 +2076,7 @@ export struct OrbitSettingsCloudSyncPage {
   build() {
     NavDestination() {
       Column({ space: 0 }) {
-        Refresh({ refreshing: $$this.isRefreshing }) {
-        List({ space: OrbitTokens.SPACE_MD }) {
+        List({ space: 0 }) {
           ListItemGroup() {
             ListItem() {
               Row({ space: OrbitTokens.SPACE_SM }) {
@@ -2160,22 +2260,6 @@ export struct OrbitSettingsCloudSyncPage {
                   this.syncDeviceLinkBindings,
                   (ctrl: OrbitSettingsControlBinding): void => {
                     Column({ space: OrbitTokens.SPACE_SM }) {
-                      Button($r('app.string.sync_scan_device_link'), { type: ButtonType.Normal, stateEffect: true })
-                        .attributeModifier(
-                          orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
-                        )
-                        .width('100%')
-                        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                        .borderRadius(OrbitTokens.RADIUS_MD)
-                        .enabled(!this.store.cloudSyncBusy)
-                        .accessibilityText($r('app.string.sync_scan_device_link'))
-                        .onClick((): void => {
-                          if (!this.isSyncControlActive(ctrl)) {
-                            return;
-                          }
-                          this.store.scanDeviceLinkQr(this.getUIContext().getHostContext());
-                        })
-
                       Row({ space: OrbitTokens.SPACE_SM }) {
                         TextInput({
                           placeholder: $r('app.string.settings_sync_link_uri_placeholder'),
@@ -2190,7 +2274,7 @@ export struct OrbitSettingsCloudSyncPage {
                           )
                           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                           .borderRadius(OrbitTokens.RADIUS_MD)
-                          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
+                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                           .layoutWeight(1)
                           .accessibilityText($r('app.string.settings_sync_link_uri_input_a11y'))
                           .onChange((val: string): void => {
@@ -2200,12 +2284,24 @@ export struct OrbitSettingsCloudSyncPage {
                             this.deviceLinkUriDraft = val;
                           })
 
-                        Button($r('app.string.action_confirm'), { type: ButtonType.Capsule, stateEffect: true })
+                        Button($r('app.string.action_confirm'), {
+                          type: ButtonType.Capsule,
+                          controlSize: ControlSize.SMALL,
+                          stateEffect: true
+                        })
                           .attributeModifier(
                             orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
                           )
-                          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                          .labelStyle({
+                            maxLines: 1,
+                            overflow: TextOverflow.Ellipsis,
+                            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                          })
+                          .controlSize(ControlSize.SMALL)
+                          .fontSize(OrbitTokens.FONT_META)
+                          .height(OrbitTokens.CONTROL_PILL_SM)
+                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                           .flexShrink(0)
                           .enabled(!this.store.cloudSyncBusy && this.deviceLinkUriDraft.trim().length > 0)
                           .accessibilityText($r('app.string.action_confirm'))
@@ -2224,6 +2320,22 @@ export struct OrbitSettingsCloudSyncPage {
                       }
                       .width('100%')
                       .alignItems(VerticalAlign.Center)
+
+                      Button($r('app.string.sync_scan_device_link'), { type: ButtonType.Normal, stateEffect: true })
+                        .attributeModifier(
+                          orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+                        )
+                        .width('100%')
+                        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                        .borderRadius(OrbitTokens.RADIUS_MD)
+                        .enabled(!this.store.cloudSyncBusy)
+                        .accessibilityText($r('app.string.sync_scan_device_link'))
+                        .onClick((): void => {
+                          if (!this.isSyncControlActive(ctrl)) {
+                            return;
+                          }
+                          this.store.scanDeviceLinkQr(this.getUIContext().getHostContext());
+                        })
                     }
                     .width('100%')
                   },
@@ -2257,11 +2369,22 @@ export struct OrbitSettingsCloudSyncPage {
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           .copyOption(CopyOptions.LocalDevice)
                         Row({ space: OrbitTokens.SPACE_SM }) {
-                          Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
+                          Button($r('app.string.action_copy'), {
+                            type: ButtonType.Capsule,
+                            controlSize: ControlSize.SMALL,
+                            stateEffect: true
+                          })
                             .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
-                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                            .labelStyle({
+                              maxLines: 1,
+                              overflow: TextOverflow.Ellipsis,
+                              font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                            })
+                            .controlSize(ControlSize.SMALL)
+                            .fontSize(OrbitTokens.FONT_META)
+                            .height(OrbitTokens.CONTROL_PILL_SM)
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                            .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                             .layoutWeight(1)
                             .accessibilityText($r('app.string.action_copy'))
                             .onClick((): void => {
@@ -2272,14 +2395,22 @@ export struct OrbitSettingsCloudSyncPage {
                             })
                           Button($r('app.string.settings_sync_verify_signin'), {
                             type: ButtonType.Capsule,
+                            controlSize: ControlSize.SMALL,
                             stateEffect: true
                           })
                             .attributeModifier(
                               orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                             )
-                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                            .labelStyle({
+                              maxLines: 1,
+                              overflow: TextOverflow.Ellipsis,
+                              font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                            })
+                            .controlSize(ControlSize.SMALL)
+                            .fontSize(OrbitTokens.FONT_META)
+                            .height(OrbitTokens.CONTROL_PILL_SM)
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                            .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                             .layoutWeight(1)
                             .accessibilityText($r('app.string.settings_sync_verify_signin'))
                             .onClick((): void => {
@@ -2408,12 +2539,24 @@ export struct OrbitSettingsCloudSyncPage {
                           .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           .layoutWeight(1)
-                        Button($r('app.string.settings_sync_generate'), { type: ButtonType.Capsule, stateEffect: true })
+                        Button($r('app.string.settings_sync_generate'), {
+                          type: ButtonType.Capsule,
+                          controlSize: ControlSize.SMALL,
+                          stateEffect: true
+                        })
                           .attributeModifier(
                             orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                           )
-                          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                          .labelStyle({
+                            maxLines: 1,
+                            overflow: TextOverflow.Ellipsis,
+                            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                          })
+                          .controlSize(ControlSize.SMALL)
+                          .fontSize(OrbitTokens.FONT_META)
+                          .height(OrbitTokens.CONTROL_PILL_SM)
+                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                           .flexShrink(0)
                           .accessibilityText($r('app.string.settings_sync_generate'))
                           .onClick((): void => {
@@ -2557,13 +2700,24 @@ export struct OrbitSettingsCloudSyncPage {
                         })
                       } else {
                         Row({ space: OrbitTokens.SPACE_SM }) {
-                          Button($r('app.string.sync_export_qr'), { type: ButtonType.Capsule, stateEffect: true })
+                          Button($r('app.string.sync_export_qr'), {
+                            type: ButtonType.Capsule,
+                            controlSize: ControlSize.SMALL,
+                            stateEffect: true
+                          })
                             .attributeModifier(
                               orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                             )
-                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                            .labelStyle({
+                              maxLines: 1,
+                              overflow: TextOverflow.Ellipsis,
+                              font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                            })
+                            .controlSize(ControlSize.SMALL)
+                            .fontSize(OrbitTokens.FONT_META)
+                            .height(OrbitTokens.CONTROL_PILL_SM)
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                            .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                             .layoutWeight(1)
                             .accessibilityText($r('app.string.sync_export_qr'))
                             .onClick((): void => {
@@ -2575,11 +2729,22 @@ export struct OrbitSettingsCloudSyncPage {
                                 this.showDeviceLinkQr = true;
                               }
                             })
-                          Button($r('app.string.sync_scan_device_link'), { type: ButtonType.Capsule, stateEffect: true })
+                          Button($r('app.string.sync_scan_device_link'), {
+                            type: ButtonType.Capsule,
+                            controlSize: ControlSize.SMALL,
+                            stateEffect: true
+                          })
                             .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
-                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                            .labelStyle({
+                              maxLines: 1,
+                              overflow: TextOverflow.Ellipsis,
+                              font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+                            })
+                            .controlSize(ControlSize.SMALL)
+                            .fontSize(OrbitTokens.FONT_META)
+                            .height(OrbitTokens.CONTROL_PILL_SM)
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                            .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                             .layoutWeight(1)
                             .accessibilityText($r('app.string.sync_scan_device_link'))
                             .onClick((): void => {
@@ -2630,13 +2795,17 @@ export struct OrbitSettingsCloudSyncPage {
         .padding({
           left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
-          top: OrbitTokens.SPACE_MD,
-          bottom: this.store.keyboardHeightVp > 0
+          top: OrbitTokens.SPACE_XS,
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_MD
             : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-        })
+        )
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onWillScroll(
           (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
             if (
@@ -2648,11 +2817,6 @@ export struct OrbitSettingsCloudSyncPage {
             }
           }
         )
-        }
-        .pullToRefresh(true)
-        .onRefreshing((): void => {
-          this.handlePullRefresh();
-        })
         .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
@@ -2668,14 +2832,13 @@ export struct OrbitSettingsCloudSyncPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
-        this.store.refreshCloudSyncStatus();
       }
+      this.ensureAutoRevalidate().setVisible(true);
     })
     .onHidden((): void => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
-      this.pullRefreshCtrl.onScopeChanged('hidden');
-      this.isRefreshing = false;
+      this.autoRevalidate?.setVisible(false);
     })
   }
 }

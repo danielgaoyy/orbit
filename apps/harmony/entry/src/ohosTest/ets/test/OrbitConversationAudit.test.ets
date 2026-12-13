@@ -33,6 +33,7 @@ import {
   resolveStageBottomFeatherHeightVp,
   resolveStageBottomFeatherStops,
   resolveStageFooterSpacerHeightVp,
+  summarizeStageActiveSubagents,
   summarizeStageActivityWave
 } from '../../../main/ets/components/stage/StageActivityWaveLogic';
 import { detectActiveTriggerAtCaret } from '../../../main/ets/components/composer/ComposerDispatchLogic';
@@ -567,7 +568,51 @@ export default function orbitConversationAuditTest(): void {
       });
       expect(awaitingNoDoubleCount.awaitingSubagentCount).assertEqual(1);
       expect(awaitingNoDoubleCount.runningSubagentCount).assertEqual(0);
+      expect(awaitingNoDoubleCount.hasNormalPart).assertFalse();
+      expect(awaitingNoDoubleCount.soleActiveSubagent?.id ?? '').assertEqual('sub_2');
       expect(awaitingNoDoubleCount.parts.length).assertEqual(1);
+
+      // Desktop parity: only 'running' / 'awaiting_permission' subagents count (not 'waiting'/'paused');
+      // stale agentCard.waiting_on counts never inflate counts or drop single-task secondaryHint.
+      const waitingSub: SessionSubagentEntryDto = {
+        id: 'sub_wait',
+        role: 'Idle Helper',
+        prompt_preview: 'Done',
+        status: 'waiting',
+        child_agent_id: 'ag_child_wait',
+        last_seq: 7
+      };
+      const activeSubSummary = summarizeStageActiveSubagents([waitingSub, runningSub]);
+      expect(activeSubSummary.runningCount).assertEqual(1);
+      expect(activeSubSummary.awaitingCount).assertEqual(0);
+      expect(activeSubSummary.soleActive?.id ?? '').assertEqual('sub_1');
+
+      const staleWaitingOnIgnored = summarizeStageActivityWave({
+        subagents: [waitingSub],
+        backgroundTasks: [shellTask],
+        armedConditionalTimersCount: 0,
+        hasStandaloneActiveGoal: false,
+        isForegroundRunning: false,
+        agentCard: makeCard('waiting_for_background_task', 3, 2, 1, true, true)
+      });
+      expect(staleWaitingOnIgnored.runningSubagentCount).assertEqual(0);
+      expect(staleWaitingOnIgnored.backgroundTaskCount).assertEqual(1);
+      expect(staleWaitingOnIgnored.armedTimerCount).assertEqual(0);
+      expect(staleWaitingOnIgnored.secondaryHint ?? '').assertEqual('cargo test --workspace');
+
+      // Mixed warning + normal keeps both isWarning and hasNormalPart true (matching Desktop per-part shimmer)
+      const mixedWarningAndRunning = summarizeStageActivityWave({
+        subagents: [awaitingSub, runningSub],
+        backgroundTasks: [],
+        armedConditionalTimersCount: 0,
+        hasStandaloneActiveGoal: false,
+        isForegroundRunning: false,
+        agentCard: makeCard('waiting_for_subagent', 0, 2, 0, false, true)
+      });
+      expect(mixedWarningAndRunning.isWarning).assertTrue();
+      expect(mixedWarningAndRunning.hasNormalPart).assertTrue();
+      expect(mixedWarningAndRunning.soleActiveSubagent === null).assertTrue();
+      expect(mixedWarningAndRunning.parts.length).assertEqual(2);
 
       // Provider-native timers (deduped concrete timers + synthetic wakeup fallback) do NOT leak into bgCount
       const timerDedupe = summarizeStageActivityWave({

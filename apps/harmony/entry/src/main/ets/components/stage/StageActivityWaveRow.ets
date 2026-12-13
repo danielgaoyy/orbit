@@ -1,10 +1,9 @@
-import { UIUtils } from '@kit.ArkUI';
+import { UIContext, UIUtils } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
   ORBIT_COLOR,
   OrbitTokens,
   orbitInteractiveRowBg,
-  orbitSpanMetaFont,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
@@ -18,68 +17,60 @@ import {
 
 const WAVE_VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
+const WAVE_SHIMMER_FPS_RANGE: ExpectedFrameRateRange = {
+  expected: 30,
+  min: 15,
+  max: 30
+};
+
 const WAVE_ROW_HIT_REGION: Rectangle = {
   x: 0,
-  y: -4,
+  y: -8,
   width: '100%',
   height: OrbitTokens.HIT_COMPACT
 };
 
-interface ActivityWaveSpanItem {
+interface ActivityWaveSegmentItem {
   readonly key: string;
   readonly text: ResourceStr;
+  readonly isSeparator: boolean;
   readonly isWarning: boolean;
-  readonly isMedium: boolean;
 }
 
 export function resolveStageActivityWavePartResource(part: StageActivityWavePartModel): Resource {
   if (part.kind === 'awaiting_subagents') {
     return part.count === 1
-      ? $r('app.string.stage_activity_awaiting_subagents', part.count)
-      : $r('app.string.stage_activity_awaiting_subagents_plural', part.count);
+      ? $r('app.string.stage_activitySubagentAwaitingOne')
+      : $r('app.string.stage_activitySubagentAwaitingMany', part.count);
   }
   if (part.kind === 'running_subagents') {
     return part.count === 1
-      ? $r('app.string.stage_activity_running_subagents', part.count)
-      : $r('app.string.stage_activity_running_subagents_plural', part.count);
+      ? $r('app.string.stage_activitySubagentRunningOne')
+      : $r('app.string.stage_activitySubagentRunningMany', part.count);
   }
   if (part.kind === 'background_tasks') {
     return part.count === 1
-      ? $r('app.string.stage_activity_background_tasks', part.count)
-      : $r('app.string.stage_activity_background_tasks_plural', part.count);
+      ? $r('app.string.stage_activityBgTaskRunningOne')
+      : $r('app.string.stage_activityBgTaskRunningMany', part.count);
   }
   if (part.kind === 'timers') {
     return part.count === 1
-      ? $r('app.string.stage_activity_timers', part.count)
-      : $r('app.string.stage_activity_timers_plural', part.count);
+      ? $r('app.string.stage_activityTimerWaitingOne')
+      : $r('app.string.stage_activityTimerWaitingMany', part.count);
   }
-  return $r('app.string.stage_activity_goal');
-}
-
-export function resolveStageActivityWaveLeadingSymbol(summary: StageActivityWaveModel): Resource {
-  if (summary.isWarning) {
-    return $r('sys.symbol.exclamationmark_triangle');
-  }
-  if (summary.runningSubagentCount > 0) {
-    return $r('sys.symbol.person_2');
-  }
-  if (summary.backgroundTaskCount > 0 || summary.armedTimerCount > 0) {
-    return $r('sys.symbol.clock');
-  }
-  return $r('sys.symbol.dart_target');
+  return $r('app.string.stage_activityGoalActive');
 }
 
 /**
- * Shared bottom live-activity status line rendered beneath the final turn in both the main
- * `StreamStage` and secondary conversation viewports (`StageScopedRowsList` for subagent/peer tabs).
+ * Minimal bottom status line rendered beneath the final turn in both the main `StreamStage`
+ * and secondary conversation viewports (`StageScopedRowsList` for subagent/peer tabs).
  *
- * Parity with Desktop `StageActivityWave` & iOS `StageActivityWaveView`:
- * - Explicit `.font(orbitSpanMetaFont(...))` and `.fontColor(...)` on every `Span` so ArkUI
- *   never drops inherited modifier styling inside mixed `Span` children.
- * - Stable content-derived `ForEach` keys (`part.key`) so live count/category transitions always
- *   re-render immediately even when the number of segments stays unchanged.
- * - Renders concise single-task `secondaryHint` (`· <title/command>`) and calm GPU opacity shimmer
- *   honoring `reducedMotion`, modal visibility, offscreen visibility, and background mode.
+ * 1:1 parity with Desktop `StageActivityWave` (`apps/desktop/src/components/stage/stage-activity-wave.tsx`):
+ * - Quiet pure-text status line with zero leading icon, zero trailing chevron, and zero pill chrome.
+ * - Normal parts render in `fgPrimary` regular weight with calm `1.0 <-> 0.48` GPU shimmer (30fps);
+ *   blocking `awaiting_permission` parts render in steady `statusWarning` medium weight;
+ *   separators (` · `) and single-task `secondaryHint` render in steady `fgMuted`.
+ * - Honors `reducedMotion`, modal visibility, offscreen visibility, and background mode.
  */
 @ComponentV2
 export struct StageActivityWaveRow {
@@ -90,7 +81,7 @@ export struct StageActivityWaveRow {
   @Param interactive: boolean = true;
   @Event onAction: () => void = (): void => {};
 
-  @Local private shimmerOpacity: number = 0.95;
+  @Local private shimmerOpacity: number = 1.0;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private isAttached: boolean = false;
   private isVisibleOnScreen: boolean = true;
@@ -98,14 +89,9 @@ export struct StageActivityWaveRow {
   private shimmerTimerId: number = -1;
   private pausedByBackgroundSeq: number = -1;
 
-  aboutToAppear(): void {
-    this.isAttached = true;
-    this.scheduleShimmerSync();
-  }
-
   aboutToDisappear(): void {
     this.isAttached = false;
-    this.stopShimmerDirect();
+    this.stopShimmerDirect(false);
   }
 
   @Monitor('shouldShimmer', 'isModalOpen', 'summary')
@@ -119,7 +105,7 @@ export struct StageActivityWaveRow {
   @Monitor('appBackgroundSeq')
   onAppBackgroundSeqChanged(_mon: IMonitor): void {
     this.pausedByBackgroundSeq = this.appBackgroundSeq;
-    this.stopShimmerDirect();
+    this.stopShimmerDirect(true);
   }
 
   private clearShimmerTimer(): void {
@@ -134,35 +120,35 @@ export struct StageActivityWaveRow {
       this.isAttached &&
       this.isVisibleOnScreen &&
       this.shouldShimmer &&
-      !this.summary.isWarning &&
+      this.summary.hasNormalPart &&
       !this.isModalOpen &&
       !this.store.isInBackgroundMode() &&
       this.pausedByBackgroundSeq !== this.appBackgroundSeq
     );
   }
 
-  private stopShimmerDirect(): void {
+  private stopShimmerDirect(resetState: boolean): void {
     this.clearShimmerTimer();
     this.shimmerRunning = false;
-    if (this.shimmerOpacity !== 0.95) {
-      this.shimmerOpacity = 0.95;
+    if (resetState && this.shimmerOpacity !== 1.0) {
+      this.shimmerOpacity = 1.0;
     }
   }
 
   private scheduleShimmerSync(): void {
     this.clearShimmerTimer();
     if (!this.isShimmerEligible()) {
-      this.stopShimmerDirect();
+      this.stopShimmerDirect(true);
       return;
     }
     if (this.shimmerRunning) {
       return;
     }
-    // Always defer starting implicit animation out of `@Monitor` / `onAppear` / Measure passes.
+    // Defer starting infinite RenderService animation out of `@Monitor` / `onAppear` passes.
     this.shimmerTimerId = setTimeout((): void => {
       this.shimmerTimerId = -1;
       this.startShimmerDeferred();
-    }, 0);
+    }, 16);
   }
 
   private startShimmerDeferred(): void {
@@ -170,7 +156,7 @@ export struct StageActivityWaveRow {
       return;
     }
     this.shimmerRunning = true;
-    this.shimmerOpacity = 0.95;
+    this.shimmerOpacity = 1.0;
     try {
       const uiCtx: UIContext = this.getUIContext();
       uiCtx.animateTo(
@@ -178,63 +164,58 @@ export struct StageActivityWaveRow {
           duration: 1800,
           curve: Curve.EaseInOut,
           iterations: -1,
-          playMode: PlayMode.Alternate
+          playMode: PlayMode.Alternate,
+          expectedFrameRateRange: WAVE_SHIMMER_FPS_RANGE
         },
         (): void => {
           try {
             UIUtils.applySync((): void => {
-              this.shimmerOpacity = 0.5;
+              this.shimmerOpacity = 0.48;
             });
           } catch (_syncErr) {
-            this.shimmerOpacity = 0.5;
+            this.shimmerOpacity = 0.48;
           }
         }
       );
     } catch (_err) {
       this.shimmerRunning = false;
-      this.shimmerOpacity = 0.95;
+      this.shimmerOpacity = 1.0;
     }
   }
 
-  private effectiveContentOpacity(): number {
-    return !this.summary.isWarning && this.shouldShimmer && !this.isModalOpen
+  private effectiveNormalPartOpacity(): number {
+    return this.summary.hasNormalPart && this.shouldShimmer && !this.isModalOpen
       ? this.shimmerOpacity
       : 1.0;
   }
 
   @Computed
-  get spanItems(): ActivityWaveSpanItem[] {
-    const out: ActivityWaveSpanItem[] = [];
+  get hasSecondaryHint(): boolean {
+    return (
+      this.summary.parts.length === 1 &&
+      this.summary.secondaryHint !== null &&
+      this.summary.secondaryHint.length > 0
+    );
+  }
+
+  @Computed
+  get segmentItems(): ActivityWaveSegmentItem[] {
+    const out: ActivityWaveSegmentItem[] = [];
     const parts = this.summary.parts;
     for (let i = 0; i < parts.length; i += 1) {
       if (i > 0) {
         out.push({
           key: `sep:${i}:${parts[i].key}`,
           text: ' · ',
-          isWarning: false,
-          isMedium: false
+          isSeparator: true,
+          isWarning: false
         });
       }
       out.push({
         key: `part:${parts[i].key}`,
         text: resolveStageActivityWavePartResource(parts[i]),
-        isWarning: parts[i].isWarning,
-        isMedium: true
-      });
-    }
-    const hint = this.summary.secondaryHint;
-    if (hint !== null && hint.length > 0) {
-      out.push({
-        key: `hint_sep:${hint}`,
-        text: ' · ',
-        isWarning: false,
-        isMedium: false
-      });
-      out.push({
-        key: `hint:${hint}`,
-        text: hint,
-        isWarning: false,
-        isMedium: false
+        isSeparator: false,
+        isWarning: parts[i].isWarning
       });
     }
     return out;
@@ -244,73 +225,87 @@ export struct StageActivityWaveRow {
     if (this.summary.parts.length > 0) {
       return resolveStageActivityWavePartResource(this.summary.parts[0]);
     }
-    return $r('app.string.stage_activity_goal');
+    return $r('app.string.stage_activityGoalActive');
   }
 
   build() {
-    Row({ space: OrbitTokens.SPACE_XS }) {
-      SymbolGlyph(resolveStageActivityWaveLeadingSymbol(this.summary))
-        .fontSize(13)
-        .minFontScale(1)
-        .maxFontScale(1)
-        .fontColor([
-          this.summary.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
-        ])
-        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        .opacity(this.effectiveContentOpacity())
-        .flexShrink(0)
-        .accessibilityLevel('no')
+    Row() {
+      if (this.hasSecondaryHint) {
+        // Single-part + concise task/timer hint (`1 个后台任务运行中 · cargo test…`):
+        // primary status shimmers in `fgPrimary` while `· <hint>` truncates cleanly in steady `fgMuted`.
+        Row({ space: 0 }) {
+          Text(resolveStageActivityWavePartResource(this.summary.parts[0]))
+            .attributeModifier(
+              orbitTextMeta(
+                this.summary.parts[0].isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgPrimary,
+                this.summary.parts[0].isWarning ? FontWeight.Medium : FontWeight.Normal
+              )
+            )
+            .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+            .fontFeature('"tnum" 1')
+            .maxLines(1)
+            .opacity(this.summary.parts[0].isWarning ? 1.0 : this.effectiveNormalPartOpacity())
+            .flexShrink(0)
 
-      Text() {
-        ForEach(
-          this.spanItems,
-          (item: ActivityWaveSpanItem): void => {
-            Span(item.text)
-              .font(orbitSpanMetaFont(item.isMedium ? FontWeight.Medium : FontWeight.Normal))
-              .fontColor(item.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted)
-          },
-          (item: ActivityWaveSpanItem): string => item.key
-        )
-      }
-        .attributeModifier(
-          orbitTextMeta(
-            this.summary.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted,
-            FontWeight.Medium
+          Text(` · ${this.summary.secondaryHint ?? ''}`)
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Normal))
+            .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      } else {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          justifyContent: FlexAlign.Start
+        }) {
+          ForEach(
+            this.segmentItems,
+            (seg: ActivityWaveSegmentItem): void => {
+              Text(seg.text)
+                .attributeModifier(
+                  orbitTextMeta(
+                    seg.isSeparator
+                      ? ORBIT_COLOR.fgMuted
+                      : (seg.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgPrimary),
+                    seg.isWarning ? FontWeight.Medium : FontWeight.Normal
+                  )
+                )
+                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .opacity(
+                  seg.isSeparator || seg.isWarning
+                    ? 1.0
+                    : this.effectiveNormalPartOpacity()
+                )
+            },
+            (seg: ActivityWaveSegmentItem): string => seg.key
           )
-        )
-        .fontFeature('"tnum" 1')
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .opacity(this.effectiveContentOpacity())
-        .layoutWeight(1)
-
-      if (this.interactive) {
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(11)
-          .minFontScale(1)
-          .maxFontScale(1)
-          .fontColor([
-            this.summary.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
-          ])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .opacity(this.summary.isWarning ? 0.9 : 0.72)
-          .flexShrink(0)
-          .accessibilityLevel('no')
+        }
+        .width('100%')
       }
     }
     .width('100%')
     .constraintSize({
       maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH,
-      minHeight: OrbitTokens.CONTROL_PILL_MD
+      minHeight: 24
     })
     .responseRegion(WAVE_ROW_HIT_REGION)
     .padding({
-      left: OrbitTokens.SPACE_XS,
-      right: OrbitTokens.SPACE_XS,
-      top: OrbitTokens.SPACE_XS,
+      left: 0,
+      right: 0,
+      top: OrbitTokens.SPACE_MICRO,
+      bottom: OrbitTokens.SPACE_MICRO
+    })
+    .margin({
+      top: OrbitTokens.SPACE_MD,
       bottom: OrbitTokens.SPACE_XS
     })
-    .margin({ top: OrbitTokens.SPACE_XS })
     .borderRadius(OrbitTokens.RADIUS_SM)
     .attributeModifier(
       this.interactive
@@ -319,7 +314,7 @@ export struct StageActivityWaveRow {
     )
     .alignItems(VerticalAlign.Center)
     .accessibilityGroup(true)
-    .accessibilityRole(AccessibilityRoleType.BUTTON)
+    .accessibilityRole(this.interactive ? AccessibilityRoleType.BUTTON : AccessibilityRoleType.TEXT)
     .accessibilityText(this.primaryAccessibilityResource())
     .onAppear((): void => {
       this.isAttached = true;
@@ -330,7 +325,7 @@ export struct StageActivityWaveRow {
     })
     .onDisAppear((): void => {
       this.isAttached = false;
-      this.stopShimmerDirect();
+      this.stopShimmerDirect(false);
     })
     .onVisibleAreaChange(
       WAVE_VISIBLE_AREA_RATIOS,
@@ -338,7 +333,7 @@ export struct StageActivityWaveRow {
         const visible = currentRatio > 0;
         this.isVisibleOnScreen = visible;
         if (!visible) {
-          this.stopShimmerDirect();
+          this.stopShimmerDirect(true);
           return;
         }
         if (isExpanding && !this.store.isInBackgroundMode()) {

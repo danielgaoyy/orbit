@@ -4,6 +4,12 @@ import { describe, expect, it } from '@ohos/hypium';
 import { OrbitCoreBridge } from '../../../main/ets/model/OrbitCoreBridge';
 import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
 import {
+  OrbitAutoRevalidateReason,
+  createOrbitAppResumeBus,
+  createOrbitAutoRevalidateController,
+  shouldRunWithTtl
+} from '../../../main/ets/model/OrbitAutoRevalidate';
+import {
   OrbitRichBlockModel,
   OrbitStageTurnModel
 } from '../../../main/ets/model/viewmodels/OrbitStageModels';
@@ -42,7 +48,6 @@ import {
   OrbitMemoryCwdOptionBinding,
   OrbitMemoryRowBinding,
   OrbitPluginRowBinding,
-  OrbitPullRefreshController,
   OrbitSettingsRequestGuard,
   OrbitSettingsSearchHit,
   applySettledMcpToggle,
@@ -90,6 +95,24 @@ interface DeferredStringResult {
   promise: Promise<string>;
   resolve: (value: string) => void;
   reject: (err: Error) => void;
+}
+
+class AutoRevalidateFakeTimer {
+  public fakeNow: number = 100_000;
+  public nextTimerId: number = 1;
+  public activeTimerId: number | null = null;
+  public intervalCb: (() => void) | null = null;
+  public clearCount: number = 0;
+  public deferredRun: DeferredStringResult | null = null;
+  public throwOnce: boolean = false;
+  public skipFlag: boolean = false;
+
+  public tick(): void {
+    const cb = this.intervalCb;
+    if (cb !== null) {
+      cb();
+    }
+  }
 }
 
 function createDeferredString(): DeferredStringResult {
@@ -478,18 +501,16 @@ export default function orbitPr6Test(): void {
       expect(store.lastError).assertEqual('');
     });
 
-    it('enforces four-group Navigation settings architecture and zero Sheet-inside-Sheet routing', 0, () => {
-      expect(ORBIT_SETTINGS_GROUPS.length).assertEqual(4);
+    it('enforces three-group Navigation settings architecture and zero Sheet-inside-Sheet routing', 0, () => {
+      expect(ORBIT_SETTINGS_GROUPS.length).assertEqual(3);
       expect(ORBIT_SETTINGS_GROUPS[0].id).assertEqual('preferences');
       expect(ORBIT_SETTINGS_GROUPS[1].id).assertEqual('fleet_sync');
       expect(ORBIT_SETTINGS_GROUPS[2].id).assertEqual('agents_safety');
-      expect(ORBIT_SETTINGS_GROUPS[3].id).assertEqual('context_extensions');
 
       expect(resolveOrbitSettingsInitialDestination('router_mesh')).assertEqual('agents_models');
       expect(resolveOrbitSettingsInitialDestination('push_settings')).assertEqual('notifications');
       expect(resolveOrbitSettingsInitialDestination('add_host')).assertEqual('pair_host');
       expect(resolveOrbitSettingsInitialDestination('archived')).assertEqual('archived_sessions');
-      expect(resolveOrbitSettingsInitialDestination('sandbox')).assertEqual('sandbox');
       expect(resolveOrbitSettingsInitialDestination('unknown_route')).assertEqual('');
       expect(ORBIT_SETTINGS_GROUPS[1].destinations.indexOf('archived_sessions') >= 0).assertTrue();
       const zhArchivedHits = searchOrbitSettings('归档', true, true);
@@ -642,9 +663,9 @@ export default function orbitPr6Test(): void {
 
     it('supports trilingual EN / zh_CN / ja_JP settings search with empty-state and host filtering', 0, () => {
       // English
-      const enSandbox = searchOrbitSettings('sandbox');
-      expect(enSandbox.length > 0).assertTrue();
-      expect(enSandbox[0].entry.destination).assertEqual('sandbox');
+      const enUsage = searchOrbitSettings('quotas');
+      expect(enUsage.length > 0).assertTrue();
+      expect(enUsage[0].entry.destination).assertEqual('usage_quotas');
 
       const enPair = searchOrbitSettings('pairing qr');
       expect(enPair.length > 0).assertTrue();
@@ -657,19 +678,15 @@ export default function orbitPr6Test(): void {
       ).assertTrue();
 
       // Simplified Chinese
-      const zhMemory = searchOrbitSettings('项目记忆');
-      expect(zhMemory.length > 0).assertTrue();
-      expect(zhMemory[0].entry.destination).assertEqual('memory');
+      const zhModels = searchOrbitSettings('代理与模型');
+      expect(zhModels.length > 0).assertTrue();
+      expect(zhModels[0].entry.destination).assertEqual('agents_models');
 
       const zhLang = searchOrbitSettings('语言');
       expect(zhLang.length > 0).assertTrue();
       expect(zhLang[0].entry.destination).assertEqual('general');
 
       // Japanese
-      const jaPlugins = searchOrbitSettings('プラグイン');
-      expect(jaPlugins.length > 0).assertTrue();
-      expect(jaPlugins[0].entry.destination).assertEqual('plugins');
-
       const jaUsage = searchOrbitSettings('クォータ');
       expect(jaUsage.length > 0).assertTrue();
       expect(jaUsage[0].entry.destination).assertEqual('usage_quotas');
@@ -680,7 +697,7 @@ export default function orbitPr6Test(): void {
       expect(searchOrbitSettings('xyz_nonexistent_setting_999').length).assertEqual(0);
 
       // Host-only filtering when no host is paired
-      const noHostFiltered = searchOrbitSettings('sandbox', false, false);
+      const noHostFiltered = searchOrbitSettings('quotas', false, false);
       expect(noHostFiltered.length).assertEqual(0);
       const noHostPrefs = searchOrbitSettings('appearance', false, false);
       expect(noHostPrefs.length > 0).assertTrue();
@@ -753,72 +770,154 @@ export default function orbitPr6Test(): void {
       expect(guard.isCurrent(tokLive)).assertFalse();
     });
 
-    it('reliably resets pull-to-refresh state on success, error, scope switch, and unmount', 0, async () => {
-      const ctrl = new OrbitPullRefreshController();
-      const states: boolean[] = [];
+    it('manages unified auto-revalidation focus cooldown, bounded polling, background pause, and scope generation', 0, async () => {
+      // 1. TTL helper handles unset, zero-TTL, inside-TTL, and expired-TTL windows
+      expect(shouldRunWithTtl(undefined, 10_000, 50_000)).assertTrue();
+      expect(shouldRunWithTtl(null, 10_000, 50_000)).assertTrue();
+      expect(shouldRunWithTtl(45_000, 0, 45_000)).assertTrue();
+      expect(shouldRunWithTtl(45_000, 10_000, 54_999)).assertFalse();
+      expect(shouldRunWithTtl(45_000, 10_000, 55_000)).assertTrue();
 
-      // 1. Success path
-      const ok = await ctrl.run(
-        'h1::ag1',
-        async (): Promise<void> => {
-          await Promise.resolve();
+      // 2. Resume bus notifies foreground/background safely and unsubscribes cleanly
+      const bus = createOrbitAppResumeBus();
+      let fgCount = 0;
+      let bgCount = 0;
+      const unsub = bus.subscribeLifecycle({
+        onForeground: (): void => {
+          fgCount += 1;
         },
-        (r: boolean): void => {
-          states.push(r);
+        onBackground: (): void => {
+          bgCount += 1;
+        }
+      });
+      expect(bus.listenerCount()).assertEqual(1);
+      bus.notifyBackground();
+      expect(bus.isInBackground()).assertTrue();
+      expect(bgCount).assertEqual(1);
+      bus.notifyForeground();
+      expect(bus.isInBackground()).assertFalse();
+      expect(fgCount).assertEqual(1);
+      unsub();
+      expect(bus.listenerCount()).assertEqual(0);
+
+      // 3. Auto-revalidate controller: visibility focus, cooldown, polling + cap, background pause, scope guard, dispose
+      const timer = new AutoRevalidateFakeTimer();
+      const reasons: OrbitAutoRevalidateReason[] = [];
+
+      const ctrl = createOrbitAutoRevalidateController(
+        {
+          scopeKey: 'h1',
+          focusCooldownMs: 10_000,
+          pollIntervalMs: 5_000,
+          maxPollTicks: 2,
+          shouldSkip: (): boolean => timer.skipFlag,
+          onRevalidate: async (reason: OrbitAutoRevalidateReason): Promise<void> => {
+            reasons.push(reason);
+            if (timer.throwOnce) {
+              timer.throwOnce = false;
+              throw new Error('simulated transient rpc failure');
+            }
+            if (timer.deferredRun !== null) {
+              const d = timer.deferredRun;
+              timer.deferredRun = null;
+              await d.promise;
+            }
+          }
+        },
+        {
+          resumeBus: bus,
+          now: (): number => timer.fakeNow,
+          setIntervalFn: (cb: () => void, _ms: number): number => {
+            const id = timer.nextTimerId++;
+            timer.activeTimerId = id;
+            timer.intervalCb = cb;
+            return id;
+          },
+          clearIntervalFn: (timerId: number): void => {
+            timer.clearCount += 1;
+            if (timer.activeTimerId === timerId) {
+              timer.activeTimerId = null;
+              timer.intervalCb = null;
+            }
+          }
         }
       );
-      expect(ok).assertTrue();
-      expect(ctrl.isRefreshing).assertFalse();
-      expect(states.length).assertEqual(2);
-      expect(states[0]).assertTrue();
-      expect(states[1]).assertFalse();
 
-      // 2. Error / rejection path MUST reset refreshing -> false
-      const errStates: boolean[] = [];
-      const failed = await ctrl.run(
-        'h1::ag1',
-        async (): Promise<void> => {
-          throw new Error('network timeout');
-        },
-        (r: boolean): void => {
-          errStates.push(r);
-        }
-      );
-      expect(failed).assertFalse();
-      expect(ctrl.isRefreshing).assertFalse();
-      expect(errStates.length).assertEqual(2);
-      expect(errStates[0]).assertTrue();
-      expect(errStates[1]).assertFalse();
+      // Becomes visible -> immediate focus revalidation and starts poll interval
+      ctrl.setVisible(true);
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(1);
+      expect(reasons[0]).assertEqual('focus');
+      expect(timer.activeTimerId !== null).assertTrue();
 
-      // 3. Scope switch during in-flight refresh immediately resets and ignores late settle
-      const deferred = createDeferredString();
-      let liveFlag = false;
-      const inflight = ctrl.run(
-        'h1::ag1',
-        async (): Promise<void> => {
-          await deferred.promise;
-        },
-        (r: boolean): void => {
-          liveFlag = r;
-        }
-      );
-      expect(liveFlag).assertTrue();
-      expect(ctrl.isRefreshing).assertTrue();
-      const resetOccurred = ctrl.onScopeChanged('h2::ag2');
-      expect(resetOccurred).assertTrue();
-      expect(ctrl.isRefreshing).assertFalse();
-      liveFlag = false;
-      deferred.resolve('done');
-      await inflight;
-      expect(ctrl.isRefreshing).assertFalse();
-      expect(liveFlag).assertFalse();
+      // Foreground resume within focus cooldown skips focus trigger; poll still runs up to maxPollTicks
+      timer.fakeNow += 2_000;
+      bus.notifyForeground();
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(1);
 
-      // 4. Unmount clears refreshing state
-      const tok = ctrl.begin('h2::ag2');
-      expect(tok > 0).assertTrue();
-      expect(ctrl.isRefreshing).assertTrue();
-      ctrl.unmount();
-      expect(ctrl.isRefreshing).assertFalse();
+      expect(timer.intervalCb !== null).assertTrue();
+      timer.tick();
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(2);
+      expect(reasons[1]).assertEqual('poll');
+
+      timer.tick();
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(3);
+
+      // Third tick hits maxPollTicks=2 and stops timer automatically
+      timer.tick();
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(3);
+      expect(timer.activeTimerId).assertNull();
+
+      // After cooldown expires, foreground resume fires focus and restarts bounded polling
+      timer.fakeNow += 15_000;
+      bus.notifyForeground();
+      await Promise.resolve();
+      expect(reasons.length).assertEqual(4);
+      expect(reasons[3]).assertEqual('focus');
+      expect(timer.activeTimerId !== null).assertTrue();
+
+      // App entering background stops polling and suppresses foreground-gated triggers
+      bus.notifyBackground();
+      expect(timer.activeTimerId).assertNull();
+      await ctrl.trigger('poll');
+      expect(reasons.length).assertEqual(4);
+
+      // Rejection inside onRevalidate MUST clear inFlight safely
+      bus.notifyForeground();
+      await Promise.resolve();
+      timer.fakeNow += 15_000;
+      timer.throwOnce = true;
+      await ctrl.trigger('poll');
+      expect(ctrl.inFlight).assertFalse();
+
+      // shouldSkip blocks triggers while active (e.g. create/edit form open)
+      timer.skipFlag = true;
+      const beforeSkipLen = reasons.length;
+      await ctrl.trigger('poll');
+      expect(reasons.length).assertEqual(beforeSkipLen);
+      timer.skipFlag = false;
+
+      // In-flight de-duplication & scope change generation guard: late settle on old scope does NOT cool new scope
+      const hold = createDeferredString();
+      timer.deferredRun = hold;
+      const inflightCountBefore = reasons.length;
+      const pendingOld = ctrl.trigger('poll');
+      expect(ctrl.inFlight).assertTrue();
+      await ctrl.trigger('poll'); // deduplicated while inFlight=true
+      expect(reasons.length).assertEqual(inflightCountBefore + 1);
+      ctrl.update({ scopeKey: 'h2' }); // bumps generation, resets freshness
+      hold.resolve('done');
+      await pendingOld;
+      expect(ctrl.inFlight).assertFalse();
+      ctrl.markFresh();
+      ctrl.dispose();
+      expect(timer.clearCount > 0).assertTrue();
+      expect(bus.listenerCount()).assertEqual(0);
+      expect(ctrl.isVisible).assertFalse();
     });
 
     it('maps four-tier native haptics accurately and falls back to 10ms time vibration on unsupported or errors', 0, async () => {
@@ -1031,7 +1130,6 @@ export default function orbitPr6Test(): void {
         ['主机管理', 'hosts'],
         ['默认权限模式', 'general'],
         ['代理与模型', 'agents_models'],
-        ['权限与 Guardian', 'permissions_guardian'],
         ['用量与配额', 'usage_quotas']
       ];
       for (let i = 0; i < zhTargets.length; i++) {
@@ -1043,7 +1141,6 @@ export default function orbitPr6Test(): void {
       const jaTargets: Array<[string, string]> = [
         ['デフォルト権限モード', 'general'],
         ['エージェントとモデル', 'agents_models'],
-        ['権限と Guardian', 'permissions_guardian'],
         ['使用量とクォータ', 'usage_quotas']
       ];
       for (let i = 0; i < jaTargets.length; i++) {

@@ -4,6 +4,7 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import {
   ORBIT_COLOR,
+  ORBIT_INLINE_PILL_HIT_REGIONS,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
@@ -19,7 +20,6 @@ import {
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
-import { formatCompactSidebarHostLabel } from '../shell/TopBarDisplayModel';
 import {
   OrbitSettingsDestinationId,
   OrbitSettingsNavParam,
@@ -42,27 +42,13 @@ import {
 } from './OrbitSettingsFleetPages';
 import {
   OrbitSettingsAgentsModelsPage,
-  OrbitSettingsPermissionsGuardianPage,
   OrbitSettingsUsageQuotasPage
 } from './OrbitSettingsAgentsSafetyPages';
-import {
-  OrbitSettingsMcpPage,
-  OrbitSettingsMemoryPage,
-  OrbitSettingsPluginsPage,
-  OrbitSettingsSandboxPage,
-  OrbitSettingsSkillsPage
-} from './OrbitSettingsExtensionsPages';
 import { OrbitSettingsArchivedSessionsPage } from '../archived/OrbitArchivedSessionsPage';
 
 const NAV_ICON_SLOT_VP: number = 24;
 const NAV_ROW_DIVIDER_START_VP: number =
   OrbitTokens.SPACE_LG + NAV_ICON_SLOT_VP + OrbitTokens.SPACE_MD;
-
-interface SettingsHostChipEntry {
-  hostId: string;
-  displayName: string;
-  compactLabel: string;
-}
 
 interface LocalizedSettingsSearchHit {
   id: string;
@@ -205,26 +191,6 @@ export struct OrbitSettingsRoot {
   @Computed
   get effectiveLanguage(): 'en' | 'zh_CN' | 'ja_JP' {
     return resolveEffectiveOrbitLanguage(this.store.appLanguage);
-  }
-
-  @Computed
-  get hostChipEntries(): SettingsHostChipEntry[] {
-    const hosts = this.store.hosts;
-    const peerNames: string[] = [];
-    for (let i = 0; i < hosts.length; i += 1) {
-      peerNames.push(hosts[i].display_name);
-    }
-    const entries: SettingsHostChipEntry[] = [];
-    for (let i = 0; i < hosts.length; i += 1) {
-      const host = hosts[i];
-      const compact = formatCompactSidebarHostLabel(host.display_name, peerNames);
-      entries.push({
-        hostId: host.host_id,
-        displayName: host.display_name,
-        compactLabel: compact.length > 0 ? compact : host.display_name
-      });
-    }
-    return entries;
   }
 
   @Computed
@@ -478,65 +444,6 @@ export struct OrbitSettingsRoot {
   }
 
   @Builder
-  private renderHostScopeSelector() {
-    if (this.hostChipEntries.length > 1) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Text($r('app.string.settings_target_host_label'))
-          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .padding({ left: OrbitTokens.SPACE_XS })
-
-        Scroll() {
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            ForEach(
-              this.hostChipEntries,
-              (entry: SettingsHostChipEntry): void => {
-                Button(entry.compactLabel, { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.resolvedHostId === entry.hostId
-                        ? ORBIT_COLOR.onAccent
-                        : ORBIT_COLOR.fgSecondary,
-                      this.resolvedHostId === entry.hostId
-                        ? ORBIT_COLOR.accentPrimaryFill
-                        : ORBIT_COLOR.listCard
-                    )
-                  )
-                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: 200 })
-                  .padding({
-                    left: OrbitTokens.SPACE_MD,
-                    right: OrbitTokens.SPACE_MD,
-                    top: 6,
-                    bottom: 6
-                  })
-                  .accessibilityText(entry.displayName)
-                  .accessibilitySelected(this.resolvedHostId === entry.hostId)
-                  .onClick((): void => {
-                    if (!this.pageMounted) {
-                      return;
-                    }
-                    this.targetHostId = entry.hostId;
-                    this.rootScopeEpoch += 1;
-                    this.store.triggerHapticPreset('selection');
-                  })
-              },
-              (entry: SettingsHostChipEntry): string => `sthost_${entry.hostId}_${entry.displayName}`
-            )
-          }
-        }
-        .align(Alignment.Start)
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .margin({ top: OrbitTokens.SPACE_SM })
-    }
-  }
-
-  @Builder
   private renderFullScreenHeader() {
     Column({ space: 0 }) {
       Row({ space: OrbitTokens.SPACE_MD }) {
@@ -544,6 +451,9 @@ export struct OrbitSettingsRoot {
           symbol: $r('sys.symbol.chevron_backward'),
           iconColor: ORBIT_COLOR.iconPrimary,
           accessibilityLabel: $r('app.string.action_close'),
+          useImmersiveMaterial: false,
+          showFallbackBorder: false,
+          fallbackBgColor: $r('sys.color.comp_background_tertiary'),
           onAction: (): void => {
             dismissHarmonyKeyboard(this.getUIContext());
             this.onClose();
@@ -592,17 +502,24 @@ export struct OrbitSettingsRoot {
               Text($r('app.string.settings_search_empty'))
                 .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              Button($r('app.string.settings_search_clear'), { type: ButtonType.Capsule, stateEffect: true })
+              Button($r('app.string.settings_search_clear'), {
+                type: ButtonType.Capsule,
+                controlSize: ControlSize.SMALL,
+                stateEffect: true
+              })
                 .attributeModifier(
                   orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                 )
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .controlSize(ControlSize.SMALL)
+                .fontSize(OrbitTokens.FONT_META)
+                .height(OrbitTokens.CONTROL_PILL_SM)
                 .padding({
                   left: OrbitTokens.SPACE_MD,
                   right: OrbitTokens.SPACE_MD,
-                  top: 6,
-                  bottom: 6
+                  top: 0,
+                  bottom: 0
                 })
+                .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                 .accessibilityText($r('app.string.settings_search_clear_a11y'))
                 .onClick((): void => {
                   if (!this.pageMounted) {
@@ -615,7 +532,7 @@ export struct OrbitSettingsRoot {
             .width('100%')
             .padding(OrbitTokens.SPACE_XL)
             .backgroundColor(ORBIT_COLOR.listCard)
-            .borderRadius(OrbitTokens.RADIUS_XL)
+            .borderRadius(OrbitTokens.RADIUS_LG)
             .alignItems(HorizontalAlign.Center)
           }
           .margin({ top: OrbitTokens.SPACE_MD })
@@ -686,7 +603,7 @@ export struct OrbitSettingsRoot {
           }
           .margin({ top: OrbitTokens.SPACE_SM })
           .backgroundColor(ORBIT_COLOR.listCard)
-          .borderRadius(OrbitTokens.RADIUS_XL)
+          .borderRadius(OrbitTokens.RADIUS_LG)
           .clip(true)
           .divider({
             strokeWidth: OrbitTokens.HAIRLINE,
@@ -696,10 +613,6 @@ export struct OrbitSettingsRoot {
           })
         }
       } else {
-        ListItem() {
-          this.renderHostScopeSelector()
-        }
-
         // Group 1: Preferences
         ListItem() {
           OrbitSectionHeader({ title: $r('app.string.settings_group_preferences'), isFirst: true })
@@ -726,7 +639,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_XL)
+        .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -761,7 +674,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_XL)
+        .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -783,12 +696,6 @@ export struct OrbitSettingsRoot {
             'agents_models'
           )
           this.renderNavRow(
-            $r('sys.symbol.checkmark_shield'),
-            $r('app.string.settings_item_permissions_guardian'),
-            $r('app.string.settings_permissions_subtitle'),
-            'permissions_guardian'
-          )
-          this.renderNavRow(
             $r('sys.symbol.histogram'),
             $r('app.string.settings_item_usage_quotas'),
             $r('app.string.settings_usage_subtitle'),
@@ -796,54 +703,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_XL)
-        .clip(true)
-        .divider({
-          strokeWidth: OrbitTokens.HAIRLINE,
-          color: ORBIT_COLOR.hairline,
-          startMargin: NAV_ROW_DIVIDER_START_VP,
-          endMargin: OrbitTokens.SPACE_LG
-        })
-
-        // Group 4: Context & Extensions
-        ListItem() {
-          OrbitSectionHeader({ title: $r('app.string.settings_group_context_extensions') })
-        }
-
-        ListItemGroup() {
-          this.renderNavRow(
-            $r('sys.symbol.link'),
-            $r('app.string.settings_item_mcp'),
-            $r('app.string.settings_mcp_subtitle'),
-            'mcp'
-          )
-          this.renderNavRow(
-            $r('sys.symbol.book_pages'),
-            $r('app.string.settings_item_skills'),
-            $r('app.string.settings_skills_subtitle'),
-            'skills'
-          )
-          this.renderNavRow(
-            $r('sys.symbol.AI_memory'),
-            $r('app.string.settings_item_memory'),
-            $r('app.string.settings_memory_subtitle'),
-            'memory'
-          )
-          this.renderNavRow(
-            $r('sys.symbol.puzzle'),
-            $r('app.string.settings_item_plugins'),
-            $r('app.string.settings_plugins_subtitle'),
-            'plugins'
-          )
-          this.renderNavRow(
-            $r('sys.symbol.lock'),
-            $r('app.string.settings_item_sandbox'),
-            $r('app.string.settings_sandbox_subtitle'),
-            'sandbox'
-          )
-        }
-        .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_XL)
+        .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -860,10 +720,13 @@ export struct OrbitSettingsRoot {
         left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
         right: OrbitTokens.SPACE_LG + (this.isSplitMode ? 0 : this.store.safeRightVp),
         top: OrbitTokens.SPACE_XS,
-        bottom: this.store.keyboardHeightVp > 0
+        bottom: 0
+      })
+      .contentEndOffset(
+        this.store.keyboardHeightVp > 0
           ? OrbitTokens.SPACE_MD
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
+      )
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
@@ -931,38 +794,8 @@ export struct OrbitSettingsRoot {
         hostId: this.resolvedHostId,
         rootEpoch: this.rootScopeEpoch
       })
-    } else if (name === 'permissions_guardian') {
-      OrbitSettingsPermissionsGuardianPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
     } else if (name === 'usage_quotas') {
       OrbitSettingsUsageQuotasPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
-    } else if (name === 'mcp') {
-      OrbitSettingsMcpPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
-    } else if (name === 'skills') {
-      OrbitSettingsSkillsPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
-    } else if (name === 'memory') {
-      OrbitSettingsMemoryPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
-    } else if (name === 'plugins') {
-      OrbitSettingsPluginsPage({
-        hostId: this.resolvedHostId,
-        rootEpoch: this.rootScopeEpoch
-      })
-    } else if (name === 'sandbox') {
-      OrbitSettingsSandboxPage({
         hostId: this.resolvedHostId,
         rootEpoch: this.rootScopeEpoch
       })

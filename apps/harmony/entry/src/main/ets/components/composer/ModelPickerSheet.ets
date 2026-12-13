@@ -1,21 +1,29 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import { OrbitHapticPreset } from '../../model/OrbitDeviceBridge';
 import {
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
   ThinkingOptionSpecDto,
-  formatEffortLabel,
-  formatProviderLabel,
-  formatShortEffortLabel
+  formatProviderLabel
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
   ORBIT_COLOR,
   OrbitTokens,
-  orbitInteractiveRowBg,
-  orbitTextMeta,
-  orbitTextSubhead
+  orbitInteractiveRowBg
 } from '../../theme/OrbitTokens';
+import {
+  OrbitEffortSlider,
+  orbitEffortFullLabelResource,
+  orbitEffortShortLabelResource,
+  orbitEffortTierVisualSpec
+} from './OrbitEffortSlider';
+import { normalizeEffortSliderSlug } from './OrbitEffortSliderLogic';
 
 interface ModelPickerRowModel {
   spec: ProviderModelSpecDto;
@@ -27,11 +35,7 @@ interface ModelPickerRowModel {
 }
 
 function normalizeEffortSlug(raw: string): string {
-  const clean = raw.trim().toLowerCase();
-  if (clean === 'extra_high') {
-    return 'xhigh';
-  }
-  return clean;
+  return normalizeEffortSliderSlug(raw);
 }
 
 /**
@@ -42,48 +46,7 @@ export function localizedShortEffortResource(
   effort: string,
   fallbackLabel?: string
 ): ResourceStr {
-  const clean = normalizeEffortSlug(effort);
-  if (clean === 'off') {
-    return $r('app.string.effort_short_off');
-  }
-  if (clean === 'low') {
-    return $r('app.string.effort_short_low');
-  }
-  if (clean === 'medium') {
-    return $r('app.string.effort_short_medium');
-  }
-  if (clean === 'high') {
-    return $r('app.string.effort_short_high');
-  }
-  if (clean === 'xhigh') {
-    return $r('app.string.effort_short_xhigh');
-  }
-  if (clean === 'max') {
-    return $r('app.string.effort_short_max');
-  }
-  if (clean === 'ultra') {
-    return $r('app.string.effort_ultra');
-  }
-  const source = fallbackLabel !== undefined && fallbackLabel.trim().length > 0
-    ? fallbackLabel.trim()
-    : effort;
-  return formatShortEffortLabel(source);
-}
-
-class ModelPickerA11yTextModifier implements AttributeModifier<ButtonAttribute> {
-  private readonly label: ResourceStr;
-
-  constructor(label: ResourceStr) {
-    this.label = label;
-  }
-
-  applyNormalAttribute(instance: ButtonAttribute): void {
-    if (typeof this.label === 'string') {
-      instance.accessibilityText(this.label);
-    } else {
-      instance.accessibilityText(this.label);
-    }
-  }
+  return orbitEffortShortLabelResource(effort, fallbackLabel);
 }
 
 function resolveProviderMonogram(provider: string): string {
@@ -275,6 +238,34 @@ export struct OrbitProviderBrandIcon {
 export struct ModelPickerSheet {
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
+  private sheetMounted: boolean = false;
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `model_picker:${this.store.selectedHostId}`,
+        focusCooldownMs: 15_000,
+        pollIntervalMs: 30_000,
+        shouldSkip: (): boolean => !this.sheetMounted || this.store.selectedHostId.trim().length === 0,
+        onRevalidate: async (): Promise<void> => {
+          this.store.refreshModelsAndQuotas(false);
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
+
+  aboutToAppear(): void {
+    this.sheetMounted = true;
+    this.ensureAutoRevalidate().setVisible(true);
+  }
+
+  aboutToDisappear(): void {
+    this.sheetMounted = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
+  }
 
   @Computed
   get isNewSession(): boolean {
@@ -411,108 +402,16 @@ export struct ModelPickerSheet {
     return active === provider;
   }
 
-  private isSelectedEffort(opt: ThinkingOptionSpecDto): boolean {
-    return normalizeEffortSlug(opt.effort) === this.activeEffortSlug;
-  }
-
-  private localizedEffortResource(effort: string, compact: boolean): ResourceStr {
-    if (compact) {
-      return localizedShortEffortResource(effort);
-    }
-    const clean = normalizeEffortSlug(effort);
-    if (clean === 'off') {
-      return $r('app.string.effort_off');
-    }
-    if (clean === 'low') {
-      return $r('app.string.effort_low');
-    }
-    if (clean === 'medium') {
-      return $r('app.string.effort_medium');
-    }
-    if (clean === 'high') {
-      return $r('app.string.effort_high');
-    }
-    if (clean === 'xhigh') {
-      return $r('app.string.effort_xhigh');
-    }
-    if (clean === 'max') {
-      return $r('app.string.effort_max');
-    }
-    if (clean === 'ultra') {
-      return $r('app.string.effort_ultra');
-    }
-    return formatEffortLabel(effort);
-  }
-
   private resolveModelListMaxHeightVp(): number {
     const winH = this.store.windowHeightVp;
     if (!Number.isFinite(winH) || winH <= 0) {
-      return 240;
+      return 184;
     }
-    return Math.max(120, Math.min(240, Math.floor(winH - 240)));
-  }
-
-  private effortFullLabel(opt: ThinkingOptionSpecDto): ResourceStr {
-    const slug = opt.effort.trim().toLowerCase();
-    if (
-      slug === 'off' ||
-      slug === 'low' ||
-      slug === 'medium' ||
-      slug === 'high' ||
-      slug === 'xhigh' ||
-      slug === 'extra_high' ||
-      slug === 'max' ||
-      slug === 'ultra'
-    ) {
-      return this.localizedEffortResource(slug, false);
-    }
-    return opt.label.trim().length > 0 ? opt.label.trim() : formatEffortLabel(opt.effort);
-  }
-
-  private effortSegmentLabel(opt: ThinkingOptionSpecDto): ResourceStr {
-    return this.localizedEffortResource(opt.effort, this.availableEfforts.length >= 4);
-  }
-
-  @Computed
-  get activeEffortDescription(): ResourceStr {
-    const eff = this.activeEffortSlug;
-    if (eff === 'off') {
-      return $r('app.string.effort_desc_off');
-    }
-    if (eff === 'low') {
-      return $r('app.string.effort_desc_low');
-    }
-    if (eff === 'medium') {
-      return $r('app.string.effort_desc_medium');
-    }
-    if (eff === 'high') {
-      return $r('app.string.effort_desc_high');
-    }
-    if (eff === 'xhigh' || eff === 'extra_high') {
-      return $r('app.string.effort_desc_xhigh');
-    }
-    if (eff === 'max') {
-      return $r('app.string.effort_desc_max');
-    }
-    if (eff === 'ultra') {
-      return $r('app.string.effort_desc_ultra');
-    }
-    const opts = this.availableEfforts;
-    for (let i = 0; i < opts.length; i++) {
-      if (
-        normalizeEffortSlug(opts[i].effort) === eff &&
-        opts[i].description !== undefined &&
-        opts[i].description !== null &&
-        opts[i].description!.trim().length > 0
-      ) {
-        return opts[i].description!.trim();
-      }
-    }
-    return this.store.effortDescriptionText(eff);
+    return Math.max(112, Math.min(184, Math.floor(winH - 260)));
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
+    Column({ space: OrbitTokens.SPACE_XS }) {
       // Top Icon-Only Provider Segmented Switcher
       if (this.showAgentSwitcher) {
         Row() {
@@ -524,21 +423,21 @@ export struct ModelPickerSheet {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       OrbitProviderBrandIcon({
                         provider: ri.item,
-                        iconSize: 18,
+                        iconSize: 15,
                         fallbackIconColor: this.isSelectedProvider(ri.item)
                           ? ORBIT_COLOR.onAccent
                           : ORBIT_COLOR.iconPrimary
                       })
                         .opacity(this.isSelectedProvider(ri.item) ? 1 : 0.72)
                     }
-                    .constraintSize({ minWidth: 44, minHeight: OrbitTokens.HIT_COMPACT })
+                    .constraintSize({ minWidth: 38, minHeight: 34 })
                     .padding({
                       left: OrbitTokens.SPACE_SM,
                       right: OrbitTokens.SPACE_SM,
-                      top: OrbitTokens.SPACE_SM,
-                      bottom: OrbitTokens.SPACE_SM
+                      top: OrbitTokens.SPACE_XS,
+                      bottom: OrbitTokens.SPACE_XS
                     })
-                    .borderRadius(10)
+                    .borderRadius(8)
                     .backgroundColor(
                       this.isSelectedProvider(ri.item)
                         ? ORBIT_COLOR.accentPrimaryFill
@@ -561,7 +460,7 @@ export struct ModelPickerSheet {
             .align(Alignment.Start)
             .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(12) })
             .width('100%')
-            .borderRadius(OrbitTokens.RADIUS_MD)
+            .borderRadius(10)
             .backgroundColor(ORBIT_COLOR.recessed)
             .clip(true)
           } else {
@@ -571,7 +470,7 @@ export struct ModelPickerSheet {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
                     OrbitProviderBrandIcon({
                       provider: ri.item,
-                      iconSize: 18,
+                      iconSize: 15,
                       fallbackIconColor: this.isSelectedProvider(ri.item)
                         ? ORBIT_COLOR.onAccent
                         : ORBIT_COLOR.iconPrimary
@@ -579,14 +478,14 @@ export struct ModelPickerSheet {
                       .opacity(this.isSelectedProvider(ri.item) ? 1 : 0.72)
                   }
                   .layoutWeight(1)
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .constraintSize({ minHeight: 34 })
                   .padding({
                     left: OrbitTokens.SPACE_XS,
                     right: OrbitTokens.SPACE_XS,
-                    top: OrbitTokens.SPACE_SM,
-                    bottom: OrbitTokens.SPACE_SM
+                    top: OrbitTokens.SPACE_XS,
+                    bottom: OrbitTokens.SPACE_XS
                   })
-                  .borderRadius(10)
+                  .borderRadius(8)
                   .backgroundColor(
                     this.isSelectedProvider(ri.item)
                       ? ORBIT_COLOR.accentPrimaryFill
@@ -603,7 +502,7 @@ export struct ModelPickerSheet {
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_MICRO)
-            .borderRadius(OrbitTokens.RADIUS_MD)
+            .borderRadius(10)
             .backgroundColor(ORBIT_COLOR.recessed)
             .clip(true)
             .alignItems(VerticalAlign.Center)
@@ -613,56 +512,38 @@ export struct ModelPickerSheet {
         .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
       }
 
-      // Provider Header Row + Native Refresh Circle Button
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 15 })
+      // Provider Header Row
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 13 })
         Text(formatProviderLabel(this.store.composerProvider))
-          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          .fontSize(11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ORBIT_COLOR.fgMuted)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .flexShrink(1)
-        Blank()
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontWeight(FontWeight.Normal)
-            .fontColor([ORBIT_COLOR.iconSecondary])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(Color.Transparent)
-        .enabled(this.store.selectedHostId.length > 0)
-        .opacity(this.store.selectedHostId.length > 0 ? 1 : 0.4)
-        .hoverEffect(this.store.selectedHostId.length > 0 ? HoverEffect.Highlight : HoverEffect.None)
-        .accessibilityText($r('app.string.model_picker_refresh_a11y'))
-        .onClick((): void => {
-          if (this.store.selectedHostId.length === 0) {
-            return;
-          }
-          this.store.refreshModelsAndQuotas(true);
-        })
       }
       .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_XS })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
       .alignItems(VerticalAlign.Center)
 
-      // Native Model List
+      // Compact Native Model List
       Scroll() {
         Column({ space: OrbitTokens.SPACE_MICRO }) {
           if (this.modelRows.length === 0) {
             Text($r('app.string.settings_agents_no_models'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .fontSize(11)
+              .fontWeight(FontWeight.Normal)
+              .fontColor(ORBIT_COLOR.fgMuted)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               .width('100%')
               .padding({
                 left: OrbitTokens.SPACE_SM,
                 right: OrbitTokens.SPACE_SM,
-                top: OrbitTokens.SPACE_MD,
-                bottom: OrbitTokens.SPACE_MD
+                top: OrbitTokens.SPACE_SM,
+                bottom: OrbitTokens.SPACE_SM
               })
           } else {
             Repeat<ModelPickerRowModel>(this.modelRows)
@@ -671,22 +552,23 @@ export struct ModelPickerSheet {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Row({ space: OrbitTokens.SPACE_XS }) {
                       Text(ri.item.cleanLabel)
-                        .attributeModifier(
-                          orbitTextSubhead(
-                            ORBIT_COLOR.fgPrimary,
-                            ri.item.isSelected ? FontWeight.Medium : FontWeight.Normal
-                          )
-                        )
+                        .fontSize(13)
+                        .fontWeight(ri.item.isSelected ? FontWeight.Medium : FontWeight.Normal)
+                        .fontColor(ORBIT_COLOR.fgPrimary)
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .flexShrink(1)
 
                       if (ri.item.hasEffort) {
                         Text(ri.item.effortLabel)
-                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Normal)
+                          .fontColor(ORBIT_COLOR.fgMuted)
+                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .constraintSize({ minWidth: 22 })
+                          .constraintSize({ minWidth: 20 })
                           .flexShrink(2)
                       }
                     }
@@ -695,7 +577,7 @@ export struct ModelPickerSheet {
 
                     if (ri.item.isSelected) {
                       SymbolGlyph($r('sys.symbol.checkmark'))
-                        .fontSize(15)
+                        .fontSize(13)
                         .minFontScale(1)
                         .maxFontScale(1)
                         .fontWeight(FontWeight.Medium)
@@ -708,14 +590,14 @@ export struct ModelPickerSheet {
                   .alignItems(VerticalAlign.Center)
                 }
                 .width('100%')
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .constraintSize({ minHeight: 34 })
                 .padding({
                   left: OrbitTokens.SPACE_SM,
                   right: OrbitTokens.SPACE_SM,
-                  top: OrbitTokens.SPACE_SM,
-                  bottom: OrbitTokens.SPACE_SM
+                  top: 6,
+                  bottom: 6
                 })
-                .borderRadius(OrbitTokens.RADIUS_MD)
+                .borderRadius(10)
                 .attributeModifier(
                   orbitInteractiveRowBg(
                     ri.item.isSelected ? ORBIT_COLOR.subtleSurface : Color.Transparent,
@@ -753,7 +635,7 @@ export struct ModelPickerSheet {
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring)
 
-      // Pinned Bottom Thinking Segmented Switcher
+      // Pinned Bottom Luminous Thinking Effort Slider
       if (this.availableEfforts.length > 0) {
         Divider()
           .strokeWidth(OrbitTokens.HAIRLINE)
@@ -761,138 +643,59 @@ export struct ModelPickerSheet {
           .margin({
             left: OrbitTokens.SPACE_MD,
             right: OrbitTokens.SPACE_MD,
-            top: OrbitTokens.SPACE_XS,
-            bottom: OrbitTokens.SPACE_XS
+            top: OrbitTokens.SPACE_MICRO,
+            bottom: OrbitTokens.SPACE_MICRO
           })
 
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            Text($r('app.string.model_picker_thinking'))
-              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-              .maxLines(1)
-              .flexShrink(0)
-            if (typeof this.activeEffortDescription !== 'string' || this.activeEffortDescription.length > 0) {
-              Text(this.activeEffortDescription)
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                .textAlign(TextAlign.End)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-            }
+        if (this.availableEfforts.length >= 2) {
+          Column() {
+            OrbitEffortSlider({
+              sliderOptions: this.availableEfforts,
+              activeEffortSlug: this.activeEffortSlug,
+              reducedMotion: this.store.shellStore.reducedMotion,
+              onCommitEffort: (effort: string): void => {
+                this.store.selectEffort(effort);
+              },
+              onTriggerHaptic: (preset: OrbitHapticPreset): void => {
+                this.store.triggerHapticPreset(preset);
+              }
+            })
           }
           .width('100%')
           .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-          .alignItems(VerticalAlign.Center)
-
-          if (this.availableEfforts.length >= 5) {
-            Scroll() {
-              Row({ space: OrbitTokens.SPACE_MICRO }) {
-                Repeat<ThinkingOptionSpecDto>(this.availableEfforts)
-                  .each((ri: RepeatItem<ThinkingOptionSpecDto>) => {
-                    Button({ type: ButtonType.Normal, stateEffect: true }) {
-                      Text(this.effortSegmentLabel(ri.item))
-                        .fontSize(OrbitTokens.FONT_META)
-                        .fontWeight(this.isSelectedEffort(ri.item) ? FontWeight.Medium : FontWeight.Normal)
-                        .fontColor(
-                          this.isSelectedEffort(ri.item)
-                            ? ORBIT_COLOR.onAccent
-                            : ORBIT_COLOR.fgSecondary
-                        )
-                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .textAlign(TextAlign.Center)
-                    }
-                    .constraintSize({ minWidth: 56, minHeight: OrbitTokens.HIT_COMPACT })
-                    .padding({
-                      left: OrbitTokens.SPACE_SM,
-                      right: OrbitTokens.SPACE_SM,
-                      top: OrbitTokens.SPACE_XS,
-                      bottom: OrbitTokens.SPACE_XS
-                    })
-                    .borderRadius(10)
-                    .backgroundColor(
-                      this.isSelectedEffort(ri.item)
-                        ? ORBIT_COLOR.accentPrimaryFill
-                        : Color.Transparent
-                    )
-                    .hoverEffect(HoverEffect.Highlight)
-                    .attributeModifier(new ModelPickerA11yTextModifier(this.effortFullLabel(ri.item)))
-                    .accessibilitySelected(this.isSelectedEffort(ri.item))
-                    .onClick((): void => {
-                      this.store.selectEffort(ri.item.effort);
-                    })
-                  })
-                  .key((opt: ThinkingOptionSpecDto): string => `effort_tab_${opt.effort}`)
-              }
-              .padding(OrbitTokens.SPACE_MICRO)
-              .alignItems(VerticalAlign.Center)
-            }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-            .align(Alignment.Start)
-            .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(12) })
-            .width('100%')
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .backgroundColor(ORBIT_COLOR.recessed)
-            .clip(true)
-          } else {
-            Row({ space: OrbitTokens.SPACE_MICRO }) {
-              Repeat<ThinkingOptionSpecDto>(this.availableEfforts)
-                .each((ri: RepeatItem<ThinkingOptionSpecDto>) => {
-                  Button({ type: ButtonType.Normal, stateEffect: true }) {
-                    Text(this.effortSegmentLabel(ri.item))
-                      .fontSize(OrbitTokens.FONT_META)
-                      .fontWeight(this.isSelectedEffort(ri.item) ? FontWeight.Medium : FontWeight.Normal)
-                      .fontColor(
-                        this.isSelectedEffort(ri.item)
-                          ? ORBIT_COLOR.onAccent
-                          : ORBIT_COLOR.fgSecondary
-                      )
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .textAlign(TextAlign.Center)
-                  }
-                  .layoutWeight(1)
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({
-                    left: OrbitTokens.SPACE_XS,
-                    right: OrbitTokens.SPACE_XS,
-                    top: OrbitTokens.SPACE_XS,
-                    bottom: OrbitTokens.SPACE_XS
-                  })
-                  .borderRadius(10)
-                  .backgroundColor(
-                    this.isSelectedEffort(ri.item)
-                      ? ORBIT_COLOR.accentPrimaryFill
-                      : Color.Transparent
-                  )
-                  .hoverEffect(HoverEffect.Highlight)
-                  .attributeModifier(new ModelPickerA11yTextModifier(this.effortFullLabel(ri.item)))
-                  .accessibilitySelected(this.isSelectedEffort(ri.item))
-                  .onClick((): void => {
-                    this.store.selectEffort(ri.item.effort);
-                  })
-                })
-                .key((opt: ThinkingOptionSpecDto): string => `effort_tab_${opt.effort}`)
-            }
-            .width('100%')
-            .padding(OrbitTokens.SPACE_MICRO)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .backgroundColor(ORBIT_COLOR.recessed)
-            .clip(true)
-            .alignItems(VerticalAlign.Center)
+        } else {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Text($r('app.string.model_picker_thinking'))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(ORBIT_COLOR.fgMuted)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
+            Blank()
+            Text(orbitEffortFullLabelResource(this.availableEfforts[0].effort, this.availableEfforts[0].label))
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(orbitEffortTierVisualSpec(this.availableEfforts[0].effort, 0, 1).fgColor)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .flexShrink(0)
           }
+          .width('100%')
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
       }
     }
-    .width(Math.min(304, Math.max(256, this.store.windowWidthVp - 32)))
+    .width(Math.min(252, Math.max(220, this.store.windowWidthVp - 48)))
     .padding({
-      top: OrbitTokens.SPACE_SM,
-      bottom: OrbitTokens.SPACE_SM
+      top: 6,
+      bottom: 6
     })
   }
 }

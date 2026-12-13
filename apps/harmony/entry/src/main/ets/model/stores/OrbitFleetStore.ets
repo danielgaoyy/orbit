@@ -424,7 +424,12 @@ export class OrbitFleetStore {
   private personalAgentKey: string = '';
   private lastFleetOverviewRawJson: string | null = null;
   private lastFleetOverviewSnap: FleetOverviewDto | null = null;
+  private lastFleetOverviewChanged: boolean = false;
   private lastSidebarRawJson: string | null = null;
+
+  public didLastFleetOverviewChange(): boolean {
+    return this.lastFleetOverviewChanged;
+  }
 
   private bridge: OrbitFleetBridge | null = null;
   private fleetGen: number = 0;
@@ -630,6 +635,7 @@ export class OrbitFleetStore {
     this.bridge = bridge;
     this.lastFleetOverviewRawJson = null;
     this.lastFleetOverviewSnap = null;
+    this.lastFleetOverviewChanged = false;
     this.lastSidebarRawJson = null;
     this.lastHostDetailRawJsonById.clear();
   }
@@ -962,19 +968,23 @@ export class OrbitFleetStore {
 
   public reloadFleetSync(): FleetOverviewDto | null {
     if (this.bridge === null) {
+      this.lastFleetOverviewChanged = false;
       return null;
     }
     this.fleetGen += 1;
     try {
       const raw = this.bridge.fleetOverviewJson();
       if (this.lastFleetOverviewRawJson === raw && this.lastFleetOverviewSnap !== null) {
+        this.lastFleetOverviewChanged = false;
         return this.lastFleetOverviewSnap;
       }
       const snap = JSON.parse(raw) as FleetOverviewDto;
       this.applyFleetOverview(snap);
       this.lastFleetOverviewRawJson = raw;
+      this.lastFleetOverviewChanged = true;
       return snap;
     } catch (err) {
+      this.lastFleetOverviewChanged = false;
       orbitLogWarn('OrbitFleetStore', 'fleetOverviewJson failed', err as Object);
       return null;
     }
@@ -982,6 +992,7 @@ export class OrbitFleetStore {
 
   public async reloadFleetAsync(): Promise<FleetOverviewDto | null> {
     if (this.bridge === null) {
+      this.lastFleetOverviewChanged = false;
       return null;
     }
     this.fleetGen += 1;
@@ -989,16 +1000,20 @@ export class OrbitFleetStore {
     try {
       const raw = await this.bridge.fleetOverviewJsonAsync();
       if (reqGen !== this.fleetGen) {
+        this.lastFleetOverviewChanged = false;
         return null;
       }
       if (this.lastFleetOverviewRawJson === raw && this.lastFleetOverviewSnap !== null) {
+        this.lastFleetOverviewChanged = false;
         return this.lastFleetOverviewSnap;
       }
       const snap = JSON.parse(raw) as FleetOverviewDto;
       this.applyFleetOverview(snap);
       this.lastFleetOverviewRawJson = raw;
+      this.lastFleetOverviewChanged = true;
       return snap;
     } catch (err) {
+      this.lastFleetOverviewChanged = false;
       orbitLogWarn('OrbitFleetStore', 'fleetOverviewJsonAsync failed', err as Object);
       return null;
     }
@@ -1225,6 +1240,7 @@ export class OrbitFleetStore {
     this.hostById.delete(clean);
     this.lastFleetOverviewRawJson = null;
     this.lastFleetOverviewSnap = null;
+    this.lastFleetOverviewChanged = false;
     if (this.dirtyConversationIndex.size > 0) {
       const dirtyPrefix = `${clean}::`;
       const staleDirtyKeys: string[] = [];

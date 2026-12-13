@@ -35,7 +35,7 @@ export interface ScanQrOutcome {
   errorMessage: string;
 }
 
-export type OrbitHapticPreset = 'selection' | 'action' | 'success' | 'warning';
+export type OrbitHapticPreset = 'selection' | 'action' | 'success' | 'warning' | 'tick' | 'sharp';
 
 export interface OrbitNativeHapticDriver {
   isAvailable: () => boolean;
@@ -54,7 +54,9 @@ export function normalizeOrbitHapticPreset(
       presetOrMs === 'selection' ||
       presetOrMs === 'action' ||
       presetOrMs === 'success' ||
-      presetOrMs === 'warning'
+      presetOrMs === 'warning' ||
+      presetOrMs === 'tick' ||
+      presetOrMs === 'sharp'
     ) {
       return presetOrMs;
     }
@@ -73,6 +75,12 @@ export function normalizeOrbitHapticPreset(
 }
 
 export function resolveNativeHapticEffectId(preset: OrbitHapticPreset): string {
+  if (preset === 'tick') {
+    return 'haptic.clock.timer';
+  }
+  if (preset === 'sharp') {
+    return 'haptic.effect.sharp';
+  }
   if (preset === 'success') {
     return 'haptic.notice.success';
   }

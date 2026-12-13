@@ -1480,16 +1480,13 @@ export struct OmniComposer {
   @Builder
   private renderSendBehaviorMenu() {
     Menu() {
-      MenuItemGroup({
-        header: () => {
-          this.renderMenuHeader(
-            this.store.isActiveAgentAwaitingPermission()
-              ? $r('app.string.composer_delivery_waiting_queue')
-              : $r('app.string.composer_delivery_header'),
-            true
-          );
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader(
+          this.store.isActiveAgentAwaitingPermission()
+            ? $r('app.string.composer_delivery_waiting_queue')
+            : $r('app.string.composer_delivery_header'),
+          true
+        );
         if (!this.store.isActiveAgentAwaitingPermission()) {
           MenuItem(() => {
             this.renderMenuAction({
@@ -1554,11 +1551,8 @@ export struct OmniComposer {
   @Builder
   private renderPermissionModeMenu() {
     Menu() {
-      MenuItemGroup({
-        header: () => {
-          this.renderMenuHeader($r('app.string.composer_perm_header'), true);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.composer_perm_header'), true);
         MenuItem(() => {
           this.renderMenuAction({
             symbol: $r('sys.symbol.security_shield'),
@@ -2869,14 +2863,6 @@ export struct OmniComposer {
     }
   }
 
-  private hasComposerTopStrip(): boolean {
-    return this.store.isVoiceRecording ||
-      this.store.isStagingAttachment ||
-      this.store.stagedAttachments.length > 0 ||
-      this.store.composerBadges.length > 0 ||
-      this.store.quotedSnippets.length > 0;
-  }
-
   private inputPlaceholder(): ResourceStr {
     const directive = this.store.activeSlashDirective.trim().toLowerCase();
     if (directive === '/plan') {
@@ -2959,12 +2945,12 @@ export struct OmniComposer {
               orbitComposerArea(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted)
             )
             .layoutWeight(1)
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxHeight: 132 })
+            .constraintSize({ minHeight: 34, maxHeight: 132 })
             .padding({
               left: this.store.activeSlashDirective.length > 0 ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_MD,
               right: OrbitTokens.SPACE_MD,
               top: OrbitTokens.SPACE_SM,
-              bottom: OrbitTokens.SPACE_SM
+              bottom: OrbitTokens.SPACE_XS
             })
             .enableKeyboardOnFocus(false)
             .enterKeyType(this.store.enterToSend ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
@@ -3015,7 +3001,6 @@ export struct OmniComposer {
             })
         }
         .width('100%')
-        .padding({ top: this.hasComposerTopStrip() ? 0 : OrbitTokens.SPACE_XS })
         .alignItems(VerticalAlign.Top)
 
         // Bottom Control Bar (32vp visual controls on exact 40vp pitch with zero responseRegion overlap)
@@ -3072,10 +3057,10 @@ export struct OmniComposer {
             });
           })
 
-          // Model + Effort Trigger with Fixed-Width Ghost Anchor
+          // Model + Effort Trigger (shrink-wrapped to content width with fixed-width ghost anchor)
           Stack({ alignContent: Alignment.Start }) {
             Row()
-              .width(148)
+              .width(124)
               .constraintSize({ maxWidth: '100%' })
               .height(OrbitTokens.HIT_COMPACT)
               .hitTestBehavior(HitTestMode.None)
@@ -3121,15 +3106,14 @@ export struct OmniComposer {
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                   .flexShrink(0)
               }
-              .width('100%')
+              .constraintSize({ maxWidth: '100%' })
               .justifyContent(FlexAlign.Start)
               .alignItems(VerticalAlign.Center)
             }
-            .width('100%')
             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
             .padding({
-              left: OrbitTokens.SPACE_XS,
-              right: OrbitTokens.SPACE_XS,
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
               top: OrbitTokens.SPACE_XS,
               bottom: OrbitTokens.SPACE_XS
             })
@@ -3301,12 +3285,12 @@ export struct OmniComposer {
           )
         }
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_XS })
+        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: OrbitTokens.SPACE_XS })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
-      .padding({ top: OrbitTokens.SPACE_SM })
+      .padding({ top: OrbitTokens.SPACE_XS })
       .borderRadius(OrbitTokens.RADIUS_XL)
       .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
       .onTouch((_ev: TouchEvent): void => {})

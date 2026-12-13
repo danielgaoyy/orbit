@@ -127,7 +127,7 @@ function resolveKeyboardAnimateParam(
   info: window.KeyboardInfo | null,
   reducedMotion: boolean
 ): AnimateParam | null {
-  if (reducedMotion || (info !== null && info.animated === false)) {
+  if (reducedMotion) {
     return null;
   }
   const cfg = info !== null ? info.config : undefined;
@@ -151,18 +151,18 @@ function resolveKeyboardAnimateParam(
       p.length >= 4
     ) {
       return {
-        duration: cfg.duration !== undefined && cfg.duration > 0 ? cfg.duration : 250,
+        duration: cfg.duration !== undefined && cfg.duration > 0 ? cfg.duration : 260,
         curve: curves.cubicBezierCurve(p[0], p[1], p[2], p[3])
       };
     }
-    if (cfg.curve === window.WindowAnimationCurve.LINEAR) {
+    if (cfg.curve === window.WindowAnimationCurve.LINEAR && cfg.duration !== undefined && cfg.duration > 0) {
       return {
-        duration: cfg.duration !== undefined && cfg.duration > 0 ? cfg.duration : 220,
+        duration: cfg.duration,
         curve: Curve.Linear
       };
     }
   }
-  // Native HarmonyOS IME spring fallback (critically damped ~260ms)
+  // Native HarmonyOS IME spring fallback (critically damped ~260ms, smooth on both rise & fall)
   return {
     curve: curves.interpolatingSpring(0, 1, 228, 30)
   };

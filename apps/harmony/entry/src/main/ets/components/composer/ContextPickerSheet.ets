@@ -495,10 +495,13 @@ export struct ContextPickerSheet {
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_XS,
-        bottom: this.store.keyboardHeightVp > 0
+        bottom: 0
+      })
+      .contentEndOffset(
+        this.store.keyboardHeightVp > 0
           ? this.store.keyboardHeightVp + OrbitTokens.SPACE_MD
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-      })
+      )
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)

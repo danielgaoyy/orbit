@@ -19,6 +19,10 @@ import {
 } from '../../model/OrbitTypes';
 import { writeClipboardText } from '../../model/OrbitDeviceBridge';
 import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
+import {
   OrbitHarmonyStore,
   OrbitScopedBoardData,
   OrbitScopedBoardSaveOutcome
@@ -1667,16 +1671,35 @@ export struct OrbitScopedBoardTabView {
     return encodeSidePanelKeyTuple(['board_ws', hostId, wsId]);
   }
 
+  private boardAutoRevalidate: OrbitAutoRevalidateController | null = null;
+
+  private ensureBoardAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.boardAutoRevalidate === null) {
+      this.boardAutoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `scoped_board:${this.tabIdentityKey()}`,
+        focusCooldownMs: 10_000,
+        pollIntervalMs: 20_000,
+        shouldSkip: (): boolean => this.disposed || this.editing,
+        onRevalidate: async (): Promise<void> => {
+          this.reloadBoard(false);
+        }
+      });
+    }
+    return this.boardAutoRevalidate;
+  }
+
   aboutToAppear(): void {
     this.disposed = false;
     this.lastTabIdentity = this.tabIdentityKey();
     if (this.tab.hostId.trim().length > 0) {
       this.store.ensureScopedHostDetailAsync(this.tab.hostId);
     }
-    this.reloadBoard(true);
+    this.ensureBoardAutoRevalidate().setVisible(true);
   }
 
   aboutToDisappear(): void {
+    this.boardAutoRevalidate?.dispose();
+    this.boardAutoRevalidate = null;
     // R2-P1-1: Persist unfinished draft (content + original baseRevision) in Store so it
     // survives full component unmount/remount across side-panel tab switches.
     if (this.editing && this.editingTargetKey.length > 0) {
@@ -2139,25 +2162,6 @@ export struct OrbitScopedBoardTabView {
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .layoutWeight(1)
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(16)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.iconPrimary])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .flexShrink(0)
-        .backgroundColor(ORBIT_COLOR.subtleSurface)
-        .accessibilityText($r('app.string.board_refresh_aria'))
-        .onClick((): void => {
-          this.store.triggerHapticPreset('selection');
-          this.reloadBoard(true);
-        })
       }
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
@@ -2752,10 +2756,13 @@ export struct OrbitScopedBoardTabView {
         .padding({
           left: OrbitTokens.SPACE_MD,
           right: OrbitTokens.SPACE_MD,
-          bottom: this.store.keyboardHeightVp > 0
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_MD
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
+        )
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onWillScroll(

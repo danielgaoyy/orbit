@@ -9,6 +9,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { resolveJumpToLatestTransition } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
+  ORBIT_SHEET_CONTAINED_SCROLL,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitSurfaceModifier,
   OrbitTokens,
@@ -29,6 +30,7 @@ import {
   OrbitMenuActionRow,
   OrbitSpinner,
   dismissHarmonyKeyboard,
+  isListScrollerTrulyAtTop,
   isScrollerTrulyAtBottom,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
@@ -1547,6 +1549,7 @@ export struct StageScopedRowsList {
   @Local private isScrollBarScrubbing: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
   @Local private loadOlderBarAtTopBand: boolean = false;
+  @Local private allowSheetPullDismiss: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
@@ -1723,7 +1726,7 @@ export struct StageScopedRowsList {
     const summary = this.scopedActivityWave;
     return (
       summary.hasContent &&
-      !summary.isWarning &&
+      summary.hasNormalPart &&
       !this.shellStore.reducedMotion &&
       this.shellStore.modalRoute === null &&
       !this.store.isInBackgroundMode()
@@ -1748,7 +1751,9 @@ export struct StageScopedRowsList {
     const summary = this.scopedActivityWave;
     const cleanHost = this.hostId.trim();
     const cleanAgent = this.agentId.trim();
-    if (summary.isWarning && summary.awaitingSubagentCount === 1 && summary.firstAwaitingSubagent !== null) {
+    if (summary.soleActiveSubagent !== null) {
+      this.store.inspectSubagent(summary.soleActiveSubagent);
+    } else if (summary.isWarning && summary.firstAwaitingSubagent !== null) {
       this.store.inspectSubagent(summary.firstAwaitingSubagent);
     } else if (summary.openSubagents && cleanHost.length > 0 && cleanAgent.length > 0) {
       this.store.openSubagentCrewPanel(cleanHost, cleanAgent);
@@ -1862,6 +1867,19 @@ export struct StageScopedRowsList {
     }
     this.syncLoadOlderBarVisibility();
     this.syncJumpToLatestVisibility();
+  }
+
+  private syncSheetPullDismissState(): void {
+    if (!this.inSheet) {
+      return;
+    }
+    const startOffset = this.session.hasOlderHistory ? OrbitTokens.HIT_MIN : 0;
+    const next =
+      this.session.stageRows.length === 0 ||
+      isListScrollerTrulyAtTop(this.listScroller, this.firstVisibleIndex, startOffset);
+    if (this.allowSheetPullDismiss !== next) {
+      this.allowSheetPullDismiss = next;
+    }
   }
 
   private syncJumpToLatestVisibility(): void {
@@ -2031,11 +2049,21 @@ export struct StageScopedRowsList {
           .width('100%')
           .height('100%')
           .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.None)
-          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          .edgeEffect(this.inSheet && this.allowSheetPullDismiss ? EdgeEffect.None : EdgeEffect.Spring)
+          .nestedScroll(
+            this.inSheet && this.allowSheetPullDismiss
+              ? ORBIT_SHEET_NESTED_SCROLL
+              : ORBIT_SHEET_CONTAINED_SCROLL
+          )
+          .onTouch((ev: TouchEvent): void => {
+            if (ev.type === TouchType.Down) {
+              this.syncSheetPullDismissState();
+            }
+          })
           .onAppear((): void => {
             this.scrollToBottomSafely(false, true);
             this.syncLoadOlderBarVisibility();
+            this.syncSheetPullDismissState();
           })
           .onDisAppear((): void => {
             this.isScrollBarScrubbing = false;
@@ -2202,10 +2230,14 @@ export struct StageScopedRowsList {
               this.syncJumpToLatestVisibility();
             }
             this.syncLoadOlderBarVisibility();
+            this.syncSheetPullDismissState();
           })
           .onScrollIndex((firstIndex: number, endIndex: number): void => {
             this.firstVisibleIndex = firstIndex;
             this.lastVisibleIndex = endIndex;
+            if (firstIndex > 0 && this.allowSheetPullDismiss) {
+              this.allowSheetPullDismiss = false;
+            }
             const totalRows = this.session.stageRowsDataSource.totalCount();
             if (
               !this.isAutoAnchoringResize &&

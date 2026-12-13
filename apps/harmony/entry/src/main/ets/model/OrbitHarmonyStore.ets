@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { UIContext, UIUtils } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
+import { notifyOrbitAppBackground, notifyOrbitAppForeground } from './OrbitAutoRevalidate';
 import {
   OrbitPromptImageEntry,
   OrbitSentImagePreviewMeta,
@@ -3398,6 +3399,21 @@ export class OrbitHarmonyStore {
     }, 2600);
   }
 
+  public showActionErrorToast(
+    errorDetail: string,
+    fallbackResource?: Resource,
+    detailResource?: Resource
+  ): void {
+    const clean = errorDetail.trim();
+    if (clean.length > 0 && detailResource !== undefined) {
+      this.showToastResource(detailResource, true, clean);
+    } else if (clean.length > 0) {
+      this.showToastResource($r('app.string.settings_action_failed_detail', clean), true, clean);
+    } else {
+      this.showToastResource(fallbackResource ?? $r('app.string.settings_action_failed'), true);
+    }
+  }
+
   public onMemoryPressure(isCritical: boolean = false, keepRecentSessions: number = 0): void {
     this.cancelSidebarSessionPrewarm();
     this.cancelActiveSessionSubagentPrewarm();
@@ -3903,7 +3919,8 @@ export class OrbitHarmonyStore {
   }
 
   public canDismissKeyboardOnTap(): boolean {
-    return this.keyboardHeightVp > 0 && (Date.now() - this.lastKeyboardShowAtMs) >= 320;
+    const active = this.keyboardHeightVp > 0 || this.shellStore.isTextInputFocused;
+    return active && (Date.now() - this.lastKeyboardShowAtMs) >= 200;
   }
 
   public setReducedMotion(enabled: boolean): void {
@@ -3936,6 +3953,7 @@ export class OrbitHarmonyStore {
         orbitLogWarn('OrbitStore', 'onAppForeground failed', err as Object);
       }
     }
+    notifyOrbitAppForeground();
   }
 
   public onAppBackground(): void {
@@ -3946,6 +3964,7 @@ export class OrbitHarmonyStore {
     this.cancelDeferredSidebarRefresh();
     this.crewManagedPrewarmGen += 1;
     this.isAppInBackground = true;
+    notifyOrbitAppBackground();
     this.appBackgroundSeq += 1;
     this.eventScheduler.setBackgroundMode(true);
     this.stageStore.rewindowExpandedSessions();
@@ -4206,7 +4225,10 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public pasteAuthorizedPairingUri(onFilled?: (uri: string) => void): void {
+  public pasteAuthorizedPairingUri(
+    onFilled?: (uri: string) => void,
+    onPaired?: () => void
+  ): void {
     readAuthorizedClipboardText().then((raw: string) => {
       if (raw.length === 0) {
         this.showToastResource($r('app.string.toast_clipboard_empty'), true);
@@ -4218,7 +4240,9 @@ export class OrbitHarmonyStore {
         if (onFilled !== undefined) {
           onFilled(candidate);
         }
-        this.pairHost(candidate);
+        if (this.pairHost(candidate) && onPaired !== undefined) {
+          onPaired();
+        }
       } else if (onFilled !== undefined) {
         onFilled(raw);
       } else {
@@ -4571,20 +4595,23 @@ export class OrbitHarmonyStore {
     return false;
   }
 
-  public scanQrAndPair(context: common.Context | undefined): void {
+  public scanQrAndPair(context: common.Context | undefined, onPaired?: () => void): void {
     scanPairingQrCode(context).then((outcome) => {
       if (outcome.cancelled) {
         return;
       }
       if (outcome.uri.length > 0) {
-        this.triggerHapticPreset('warning');
-        this.pairHost(outcome.uri);
+        if (this.pairHost(outcome.uri) && onPaired !== undefined) {
+          onPaired();
+        }
       } else if (outcome.errorMessage.length > 0) {
-        this.showToast(outcome.errorMessage, true);
+        this.triggerHapticPreset('warning');
+        this.showActionErrorToast(outcome.errorMessage, $r('app.string.toast_qr_scanner_unavailable'));
       }
     }).catch((err: Object) => {
       orbitLogWarn('OrbitStore', 'scanQrAndPair failed', err);
-      this.showToast('QR Scanner unavailable', true);
+      this.triggerHapticPreset('warning');
+      this.showToastResource($r('app.string.toast_qr_scanner_unavailable'), true);
     });
   }
 
@@ -4706,12 +4733,22 @@ export class OrbitHarmonyStore {
 
   // Fleet, Host & Directory Operations
 
+  private shouldNotifyFleetOverviewLoaded(snap: FleetOverviewDto): boolean {
+    if (this.fleetStore.didLastFleetOverviewChange()) {
+      return true;
+    }
+    if (this.pendingOpenHostId.length > 0) {
+      return true;
+    }
+    return this.selectedHostId.length === 0 && snap.hosts.length > 0;
+  }
+
   public reloadFleet(): void {
     if (this.bridge === null) {
       return;
     }
     const snap = this.fleetStore.reloadFleetSync();
-    if (snap !== null) {
+    if (snap !== null && this.shouldNotifyFleetOverviewLoaded(snap)) {
       this.onFleetOverviewLoaded(snap);
     }
   }
@@ -4721,7 +4758,7 @@ export class OrbitHarmonyStore {
       return;
     }
     this.fleetStore.reloadFleetAsync().then((snap: FleetOverviewDto | null): void => {
-      if (snap !== null) {
+      if (snap !== null && this.shouldNotifyFleetOverviewLoaded(snap)) {
         this.onFleetOverviewLoaded(snap);
       }
     }).catch((err: Object) => {
@@ -6373,25 +6410,39 @@ export class OrbitHarmonyStore {
 
   // Pairing, Host Configuration & Projects
 
-  public pairHost(uri: string): void {
+  public pairHost(uri: string): boolean {
     const clean = uri.trim();
     if (clean.length === 0) {
-      return;
+      return false;
     }
     if (this.bridge === null) {
-      this.showToast('Native core unavailable in previewer', true);
-      return;
+      this.showToastResource($r('app.string.toast_native_core_unavailable'), true);
+      this.triggerHapticPreset('warning');
+      return false;
     }
     try {
       const card = JSON.parse(this.bridge.pairHostJson(clean)) as HostCardDto;
       this.lastError = '';
-      this.showToast(`Paired ${card.display_name}`, false);
+      this.showLocalizedToast(
+        $r('app.string.toast_pair_host_success'),
+        'Paired %s',
+        false,
+        [card.display_name]
+      );
       this.reloadFleet();
       this.selectHost(card.host_id);
       this.showHostSettingsSheet = false;
       this.triggerHapticPreset('success');
+      return true;
     } catch (e) {
-      this.showToast((e as Error).message, true);
+      const detail = (e as Error).message ? (e as Error).message.trim() : '';
+      this.showActionErrorToast(
+        detail,
+        $r('app.string.toast_pair_host_failed'),
+        detail.length > 0 ? $r('app.string.toast_pair_host_failed_detail', detail) : undefined
+      );
+      this.triggerHapticPreset('warning');
+      return false;
     }
   }
 
@@ -6418,31 +6469,48 @@ export class OrbitHarmonyStore {
     sshAlias: string,
     remotePort: number,
     customDirectEndpoint: string,
-    relayUrl: string
-  ): void {
+    relayUrl: string,
+    reconnect: boolean = true
+  ): HostCardDto | null {
     if (this.bridge === null || hostId.length === 0) {
-      return;
+      return null;
     }
     try {
-      this.bridge.updateHostConfigJson(
+      const rawCard = this.bridge.updateHostConfigJson(
         hostId,
-        customName.trim().length > 0 ? customName.trim() : null,
+        customName.trim(),
         routeMode,
         sshAlias.trim().length > 0 ? sshAlias.trim() : null,
         remotePort > 0 ? remotePort : 6868,
-        customDirectEndpoint.trim().length > 0 ? customDirectEndpoint.trim() : null,
-        relayUrl.trim().length > 0 ? relayUrl.trim() : null,
-        true
+        customDirectEndpoint.trim(),
+        relayUrl.trim(),
+        reconnect
       );
       this.lastError = '';
-      this.showToast('Host route configuration saved', false);
+      this.showToastResource(
+        reconnect
+          ? $r('app.string.toast_host_route_saved')
+          : $r('app.string.toast_host_config_saved'),
+        false
+      );
       this.reloadFleet();
       if (hostId === this.selectedHostId) {
         this.reloadHost(hostId);
       }
       this.triggerHapticPreset('success');
+      if (rawCard.trim().length > 0) {
+        return JSON.parse(rawCard) as HostCardDto;
+      }
+      for (let i = 0; i < this.hosts.length; i += 1) {
+        if (this.hosts[i].host_id === hostId) {
+          return this.hosts[i];
+        }
+      }
+      return null;
     } catch (e) {
+      this.triggerHapticPreset('warning');
       this.showToast((e as Error).message, true);
+      return null;
     }
   }
 
@@ -6485,8 +6553,6 @@ export class OrbitHarmonyStore {
     }
     this.bridge.refreshQuotas(this.selectedHostId);
     this.reloadHost(this.selectedHostId);
-    this.showToast('Refreshing account quotas…', false);
-    this.triggerHaptic('selection');
   }
 
   public refreshModelsAndQuotas(forceModels: boolean = true): void {
@@ -6496,8 +6562,6 @@ export class OrbitHarmonyStore {
     this.bridge.refreshQuotas(this.selectedHostId);
     this.bridge.refreshProviderModels(this.selectedHostId, forceModels);
     this.reloadHost(this.selectedHostId);
-    this.showToast('Refreshing models…', false);
-    this.triggerHaptic('selection');
   }
 
   public removeHost(hostId: string): void {
@@ -9801,11 +9865,57 @@ export class OrbitHarmonyStore {
     }
     try {
       const snap = await this.fleetStore.reloadFleetAsync();
-      if (snap !== null) {
+      if (snap !== null && this.shouldNotifyFleetOverviewLoaded(snap)) {
         this.onFleetOverviewLoaded(snap);
       }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'reloadFleetAndApplyAsync failed', err as Object);
+    }
+  }
+
+  public async revalidateFleetAsync(pingOnlineHosts: boolean = false): Promise<void> {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      if (pingOnlineHosts) {
+        const snapshotHosts = this.hosts.slice();
+        let dispatchedAny = false;
+        for (let i = 0; i < snapshotHosts.length; i++) {
+          const host = snapshotHosts[i];
+          try {
+            if (isHostConnectionOnline(host.connection_state)) {
+              this.bridge.refreshHost(host.host_id);
+              dispatchedAny = true;
+            }
+          } catch (err) {
+            orbitLogWarn('OrbitStore', 'revalidateFleetAsync host sync failed', err as Object);
+          }
+        }
+        if (dispatchedAny) {
+          await this.waitPullRefreshSettleAsync();
+        }
+      }
+      await this.reloadFleetAndApplyAsync();
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'revalidateFleetAsync failed', err as Object);
+    }
+  }
+
+  public async revalidateHostDetailAsync(hostId: string): Promise<void> {
+    if (this.bridge === null || hostId.length === 0) {
+      return;
+    }
+    try {
+      const hostState = this.resolveHostConnectionState(hostId);
+      if (isHostConnectionOnline(hostState)) {
+        this.bridge.refreshHost(hostId);
+        await this.waitPullRefreshSettleAsync();
+      }
+      await this.reloadFleetAndApplyAsync();
+      await this.reloadHostAndApplyAsync(hostId);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'revalidateHostDetailAsync failed', err as Object);
     }
   }
 
@@ -11084,7 +11194,6 @@ export class OrbitHarmonyStore {
     } else if (this.bridge !== null && this.selectedHostId.length > 0) {
       this.publishLiveComposerDraft(this.composerText, true);
     }
-    this.showToast(next ? 'Fast Mode enabled' : 'Fast Mode disabled', false);
     this.triggerHapticPreset('selection');
   }
 

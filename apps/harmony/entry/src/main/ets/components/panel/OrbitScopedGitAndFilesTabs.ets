@@ -72,7 +72,10 @@ import {
   handleOrbitHorizontalWillScroll,
   sampleOrbitHorizontalScroller
 } from '../shell/DrawerGestureLogic';
-import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 import { isDirectImagePreviewPath } from '../stage/StageLinkLogic';
 
@@ -196,8 +199,7 @@ export struct OrbitScopedGitTabView {
   private lastBoundCwd: string | null = null;
   private lastBoundPath: string | null = null;
   private targetVersion: number = 0;
-  @Local private isRefreshing: boolean = false;
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   private readonly diffVScroller: Scroller = new Scroller();
   private readonly diffHScroller: Scroller = new Scroller();
   private readonly gitActionScroller: Scroller = new Scroller();
@@ -227,6 +229,23 @@ export struct OrbitScopedGitTabView {
     return encodeSidePanelKeyTuple(['git_review', this.scopeKey, this.tab.tabId, this.tab.hostId, cwd, path]);
   }
 
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: this.currentTargetKey(),
+        focusCooldownMs: 8_000,
+        pollIntervalMs: 12_000,
+        shouldSkip: (): boolean =>
+          this.disposed || this.writeBusy || this.showCommitPanel || this.showPrPanel || this.showPushPanel,
+        onRevalidate: async (): Promise<void> => {
+          this.reloadScopedGit(true, false, false);
+          await this.refreshCollabStatus();
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
+
   aboutToAppear(): void {
     this.disposed = false;
     this.stagedMode = this.tab.gitStaged === true;
@@ -237,12 +256,15 @@ export struct OrbitScopedGitTabView {
     this.commitMessageInput = this.store.getGitCommitDraft(this.lastTargetKey);
     this.reloadScopedGit(true);
     void this.refreshCollabStatus();
+    const ctrl = this.ensureAutoRevalidate();
+    ctrl.markFresh();
+    ctrl.setVisible(true);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
     this.targetVersion += 1;
     this.collabSeq += 1;
     this.writeSeq += 1;
@@ -271,9 +293,6 @@ export struct OrbitScopedGitTabView {
         this.store.releaseGitDiffTrackerIfUnused(prevHost, prevCwd, prevPath);
       }
       this.targetVersion += 1;
-      if (this.pullRefreshCtrl.onScopeChanged(nextKey)) {
-        this.isRefreshing = false;
-      }
       this.collabSeq += 1;
       this.writeSeq += 1;
       this.commitDraftVersion += 1;
@@ -361,21 +380,6 @@ export struct OrbitScopedGitTabView {
     if (!this.disposed && tv === this.targetVersion && cSeq === this.collabSeq && targetKey === this.currentTargetKey()) {
       this.collabData = loaded;
     }
-  }
-
-  private handlePullRefresh(): void {
-    const targetKey = this.currentTargetKey();
-    this.store.triggerHaptic('selection');
-    void this.pullRefreshCtrl.run(
-      targetKey,
-      async (): Promise<void> => {
-        this.reloadScopedGit(true, true, false);
-        await this.refreshCollabStatus();
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
   }
 
   private async runScopedWrite(fn: (host: string, cwd: string) => Promise<boolean>): Promise<boolean> {
@@ -982,10 +986,13 @@ export struct OrbitScopedGitTabView {
         .padding({
           left: OrbitTokens.SPACE_MD,
           right: OrbitTokens.SPACE_MD,
-          bottom: this.store.keyboardHeightVp > 0
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_MD
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
+        )
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
@@ -1197,26 +1204,6 @@ export struct OrbitScopedGitTabView {
               this.toggleCollapseExpandAll();
             })
         }
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(16)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontColor([ORBIT_COLOR.iconPrimary])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .flexShrink(0)
-            .accessibilityLevel('no')
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(ORBIT_COLOR.subtleSurface)
-        .accessibilityText($r('app.string.git_refresh_review_aria'))
-        .onClick(() => {
-          this.reloadScopedGit(true);
-          void this.refreshCollabStatus();
-        })
       }
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
@@ -2136,23 +2123,11 @@ export struct OrbitScopedGitTabView {
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-      if (this.isInlineSidePanelMode) {
-        Refresh({ refreshing: $$this.isRefreshing }) {
-          this.renderGitBodyState()
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .pullToRefresh(true)
-        .onRefreshing(() => {
-          this.handlePullRefresh();
-        })
-      } else {
-        Column() {
-          this.renderGitBodyState()
-        }
-        .width('100%')
-        .layoutWeight(1)
+      Column() {
+        this.renderGitBodyState()
       }
+      .width('100%')
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
@@ -2842,10 +2817,13 @@ export struct OrbitScopedFilesTabView {
             .padding({
               left: OrbitTokens.SPACE_MD,
               right: OrbitTokens.SPACE_MD,
-              bottom: this.store.keyboardHeightVp > 0
+              bottom: 0
+            })
+            .contentEndOffset(
+              this.store.keyboardHeightVp > 0
                 ? OrbitTokens.SPACE_MD
                 : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-            })
+            )
             .scrollBar(BarState.Auto)
             .edgeEffect(EdgeEffect.None)
             .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
@@ -3002,10 +2980,13 @@ export struct OrbitScopedFilesTabView {
           .padding({
             left: OrbitTokens.SPACE_MD,
             right: OrbitTokens.SPACE_MD,
-            bottom: this.store.keyboardHeightVp > 0
+            bottom: 0
+          })
+          .contentEndOffset(
+            this.store.keyboardHeightVp > 0
               ? OrbitTokens.SPACE_MD
               : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-          })
+          )
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)

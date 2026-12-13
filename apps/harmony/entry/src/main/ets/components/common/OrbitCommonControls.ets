@@ -17,10 +17,12 @@ import {
   OrbitThemePalette,
   OrbitTokens,
   orbitHeaderButtonMaterial,
+  orbitInteractiveRowBg,
   orbitTextMeta,
   orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 
 const SHEET_SUBTITLE_MONO_MODIFIER: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.FONT_META,
@@ -450,6 +452,26 @@ export function isScrollerTrulyAtBottom(scroller: Scroller, targetIdx: number): 
     }
   }
   return true;
+}
+
+export function isListScrollerTrulyAtTop(
+  scroller: Scroller,
+  firstVisibleIndex: number,
+  startPaddingVp: number = 0
+): boolean {
+  if (firstVisibleIndex > 0) {
+    return false;
+  }
+  try {
+    const rect = scroller.getItemRect(0);
+    if (rect !== undefined && Number.isFinite(rect.y)) {
+      return rect.y >= startPaddingVp - 1.5;
+    }
+  } catch (_err) {
+    // Fall back to currentOffset when item 0 is not laid out yet.
+  }
+  const y = readScrollerOffsetY(scroller);
+  return !Number.isFinite(y) || y <= 1.5;
 }
 
 function readScrollerOffsetY(scroller: Scroller): number {
@@ -1141,7 +1163,7 @@ export struct OrbitMenuActionRow {
   @Param minRowHeight: number = OrbitTokens.MENU_ITEM_MIN_HEIGHT;
 
   build() {
-    Row({ space: OrbitTokens.SPACE_MD }) {
+    Row({ space: OrbitTokens.SPACE_SM }) {
       Stack({ alignContent: Alignment.Center }) {
         if (this.symbol !== undefined) {
           OrbitIcon({
@@ -1165,19 +1187,20 @@ export struct OrbitMenuActionRow {
 
       Column({ space: OrbitTokens.SPACE_MICRO }) {
         Text(this.label)
-          .attributeModifier(
-            orbitTextSubhead(
-              this.labelColor ?? ORBIT_COLOR.fgPrimary,
-              this.selected ? FontWeight.Medium : FontWeight.Normal
-            )
-          )
+          .fontSize(13)
+          .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.labelColor ?? ORBIT_COLOR.fgPrimary)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .maxLines(this.labelInfo !== undefined ? 1 : 2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
 
         if (this.labelInfo !== undefined) {
           Text(this.labelInfo)
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            .fontSize(11)
+            .fontWeight(FontWeight.Normal)
+            .fontColor(ORBIT_COLOR.fgMuted)
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
@@ -1188,7 +1211,7 @@ export struct OrbitMenuActionRow {
 
       if (this.selected) {
         SymbolGlyph($r('sys.symbol.checkmark'))
-          .fontSize(OrbitTokens.MENU_END_ICON_SIZE + 2)
+          .fontSize(OrbitTokens.MENU_END_ICON_SIZE)
           .minFontScale(1)
           .maxFontScale(1)
           .fontWeight(FontWeight.Medium)
@@ -1202,8 +1225,8 @@ export struct OrbitMenuActionRow {
     .padding({
       left: OrbitTokens.SPACE_MD,
       right: OrbitTokens.SPACE_MD,
-      top: this.labelInfo !== undefined ? OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y : OrbitTokens.SPACE_XS,
-      bottom: this.labelInfo !== undefined ? OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y : OrbitTokens.SPACE_XS
+      top: 6,
+      bottom: 6
     })
     .alignItems(VerticalAlign.Center)
   }
@@ -1239,9 +1262,10 @@ export struct OrbitDisclosureChevron {
 }
 
 /**
- * Non-interactive section label rendered exclusively inside native `MenuItemGroup({ header })`.
- * Horizontal `12vp` inset is supplied automatically by ArkUI's `MenuItemGroup` header container,
- * so this view omits left/right padding to stay flush with `OrbitMenuActionRow` leading icons.
+ * Non-interactive section label rendered as the first child of `MenuItemGroup()`.
+ * Placed directly in the group body (instead of `MenuItemGroup({ header })`, which enforces a
+ * `48vp` minimum slot height and extra `12vp` horizontal inset) so headers stay compact (~26vp)
+ * and pixel-flush with both `menuItemGroupDivider` (`12vp`) and `OrbitMenuActionRow` (`12vp`).
  */
 @ComponentV2
 export struct OrbitMenuSectionHeader {
@@ -1258,9 +1282,9 @@ export struct OrbitMenuSectionHeader {
     }
     .width('100%')
     .padding({
-      left: 0,
-      right: 0,
-      top: this.isFirst ? OrbitTokens.MENU_HEADER_TOP_FIRST_VP : OrbitTokens.MENU_HEADER_TOP_VP,
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: this.isFirst ? 6 : 10,
       bottom: OrbitTokens.MENU_HEADER_BOTTOM_VP
     })
     .alignItems(VerticalAlign.Center)
@@ -1336,7 +1360,9 @@ export struct OrbitSheetHeader {
             iconColor: ORBIT_COLOR.iconPrimary,
             accessibilityLabel: $r('app.string.common_close'),
             buttonSize: OrbitTokens.HIT_COMPACT,
+            useImmersiveMaterial: false,
             showFallbackBorder: false,
+            fallbackBgColor: $r('sys.color.comp_background_tertiary'),
             onAction: (): void => {
               this.onClose();
             }
@@ -1461,5 +1487,125 @@ export struct OrbitCopyIconButton {
         this.timerId = -1;
       }, 1600);
     }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+  }
+}
+
+export interface OrbitSelectOption {
+  id: string;
+  label: ResourceStr;
+  selected: boolean;
+  provider?: string;
+}
+
+/**
+ * Compact scrollable option picker popover aligned with `ModelPickerSheet` density
+ * (`34vp` row height, `13fp` label, `13vp` checkmark, `280vp` default max height).
+ * Pass `{ builder: this.render...Popover(), ... }` directly as an object literal to
+ * `.bindPopup(...)` (never wrap `@Builder` calls in a TS helper function, or ArkTS
+ * will execute the builder eagerly during `build()`).
+ */
+@ComponentV2
+export struct OrbitOptionsPopover {
+  @Param @Require options: OrbitSelectOption[];
+  @Param menuWidth: number = OrbitTokens.MENU_WIDTH_SIDEBAR;
+  @Param maxHeightVp: number = OrbitTokens.MENU_MAX_HEIGHT;
+  @Param emptyLabel: ResourceStr | undefined = undefined;
+  @Event onSelect: (id: string) => void = (_id: string): void => {};
+
+  build() {
+    Column({ space: 0 }) {
+      Scroll() {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
+          if (this.options.length === 0) {
+            if (this.emptyLabel !== undefined) {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                Text(this.emptyLabel)
+                  .fontSize(13)
+                  .fontColor(ORBIT_COLOR.fgMuted)
+                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT })
+              .padding({
+                left: OrbitTokens.SPACE_SM,
+                right: OrbitTokens.SPACE_SM,
+                top: 6,
+                bottom: 6
+              })
+              .alignItems(VerticalAlign.Center)
+            }
+          } else {
+            Repeat<OrbitSelectOption>(this.options)
+              .each((ri: RepeatItem<OrbitSelectOption>): void => {
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    if (ri.item.provider !== undefined && ri.item.provider.length > 0) {
+                      OrbitProviderBrandIcon({ provider: ri.item.provider, iconSize: 14 })
+                    }
+
+                    Text(ri.item.label)
+                      .fontSize(13)
+                      .fontWeight(ri.item.selected ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(ri.item.selected ? ORBIT_COLOR.accentPrimary : ORBIT_COLOR.fgPrimary)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+
+                    if (ri.item.selected) {
+                      SymbolGlyph($r('sys.symbol.checkmark'))
+                        .fontSize(OrbitTokens.MENU_END_ICON_SIZE)
+                        .fontWeight(FontWeight.Medium)
+                        .minFontScale(1)
+                        .maxFontScale(1)
+                        .fontColor([ORBIT_COLOR.accentPrimary])
+                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                        .flexShrink(0)
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                }
+                .width('100%')
+                .constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT })
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_SM,
+                  top: 6,
+                  bottom: 6
+                })
+                .borderRadius(10)
+                .attributeModifier(
+                  orbitInteractiveRowBg(
+                    ri.item.selected ? ORBIT_COLOR.subtleSurface : Color.Transparent,
+                    ORBIT_COLOR.headerBtnPressed
+                  )
+                )
+                .hoverEffect(HoverEffect.Highlight)
+                .accessibilitySelected(ri.item.selected)
+                .onClick((): void => {
+                  this.onSelect(ri.item.id);
+                })
+              })
+              .key((opt: OrbitSelectOption, idx: number): string => `${idx}_${opt.id}_${opt.selected ? 1 : 0}`)
+          }
+        }
+        .width('100%')
+        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+      }
+      .align(Alignment.TopStart)
+      .width('100%')
+      .constraintSize({ maxHeight: this.maxHeightVp })
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+    }
+    .width(this.menuWidth)
+    .padding({
+      top: OrbitTokens.MENU_CONTAINER_PADDING,
+      bottom: OrbitTokens.MENU_CONTAINER_PADDING
+    })
   }
 }

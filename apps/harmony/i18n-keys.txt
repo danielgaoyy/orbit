@@ -215,7 +215,6 @@ sideQuestion.stoppedLabel
 
 # Step display mode (tri-state Appearance preference)
 settings.stepDisplay
-settings.stepDisplayDesc
 settings.stepDisplayCollapsed
 settings.stepDisplayCollapsedDesc
 settings.stepDisplayActive
@@ -233,3 +232,14 @@ board.conflictsTitle
 board.resolveConflictAction
 board.resolveAllConflicts
 board.conflictResolvedToast
+
+# Stage bottom live activity wave (Desktop SSOT)
+stage.activitySubagentAwaitingOne
+stage.activitySubagentAwaitingMany
+stage.activitySubagentRunningOne
+stage.activitySubagentRunningMany
+stage.activityBgTaskRunningOne
+stage.activityBgTaskRunningMany
+stage.activityTimerWaitingOne
+stage.activityTimerWaitingMany
+stage.activityGoalActive

@@ -26,7 +26,11 @@
     },
     {
       "name": "a11y_context_occupancy",
-      "value": "Context window %d%% used"
+      "value": "Context window %d% used"
+    },
+    {
+      "name": "a11y_effort_slider",
+      "value": "Thinking level slider, current %s"
     },
     {
       "name": "a11y_exec_env_local",
@@ -119,6 +123,10 @@
     {
       "name": "a11y_send_long_press_hint",
       "value": "Long press to choose steer, queue, or stop"
+    },
+    {
+      "name": "a11y_session_telemetry",
+      "value": "Session context and quota"
     },
     {
       "name": "a11y_show_line_numbers",
@@ -3849,6 +3857,14 @@
       "value": "%1$s responded in %2$d ms"
     },
     {
+      "name": "settings_action_failed",
+      "value": "Action failed"
+    },
+    {
+      "name": "settings_action_failed_detail",
+      "value": "Action failed: %s"
+    },
+    {
       "name": "settings_agents_cli_update_failed_detail",
       "value": "CLI update failed: %s"
     },
@@ -3882,11 +3898,11 @@
     },
     {
       "name": "settings_agents_models_subtitle",
-      "value": "Providers, default model & ACP registry"
+      "value": "Providers, default model & thinking"
     },
     {
       "name": "settings_agents_no_catalogs",
-      "value": "Connect to a host and pull down to refresh available provider catalogs."
+      "value": "Connect to a host to automatically sync available provider catalogs."
     },
     {
       "name": "settings_agents_no_models",
@@ -3973,6 +3989,14 @@
       "value": "Updated relay on %d host(s)."
     },
     {
+      "name": "settings_apply_relay_fleet_failed",
+      "value": "Failed to apply relay to all hosts"
+    },
+    {
+      "name": "settings_apply_relay_fleet_failed_detail",
+      "value": "Failed to apply relay: %s"
+    },
+    {
       "name": "settings_archived_count_summary",
       "value": "%d archived"
     },
@@ -3985,8 +4009,24 @@
       "value": "Copy Pairing URI"
     },
     {
+      "name": "settings_default_permission_failed",
+      "value": "Failed to update default permission mode"
+    },
+    {
+      "name": "settings_default_permission_failed_detail",
+      "value": "Failed to update default permission mode: %s"
+    },
+    {
       "name": "settings_direct_endpoint_placeholder",
       "value": "ws://192.168.1.x:6868/ws"
+    },
+    {
+      "name": "settings_export_pairing_failed",
+      "value": "Failed to generate pairing QR"
+    },
+    {
+      "name": "settings_export_pairing_failed_detail",
+      "value": "Failed to generate pairing QR: %s"
     },
     {
       "name": "settings_ext_scope_host",
@@ -4025,10 +4065,6 @@
       "value": "Use the keyboard's bottom-right key to send prompts"
     },
     {
-      "name": "settings_general_language_hint",
-      "value": "Changes apply immediately where supported and persist across restarts."
-    },
-    {
       "name": "settings_general_language_section",
       "value": "Language"
     },
@@ -4038,7 +4074,7 @@
     },
     {
       "name": "settings_group_agents_safety",
-      "value": "Agents & Safety"
+      "value": "Agents & Usage"
     },
     {
       "name": "settings_group_context_extensions",
@@ -4130,7 +4166,7 @@
     },
     {
       "name": "settings_hosts_active_badge",
-      "value": "Active"
+      "value": "Default"
     },
     {
       "name": "settings_hosts_count_summary",
@@ -4313,12 +4349,8 @@
       "value": "Pairing URI input"
     },
     {
-      "name": "settings_pairing_uri_label",
-      "value": "Pairing URI"
-    },
-    {
       "name": "settings_pairing_uri_placeholder",
-      "value": "orbit://pair/…"
+      "value": "Enter or paste orbit://pair/…"
     },
     {
       "name": "settings_permissions_subtitle",
@@ -4669,10 +4701,6 @@
       "value": "Keep all step groups collapsed unless a step fails."
     },
     {
-      "name": "settings_stepDisplayDesc",
-      "value": "Control how thinking and tool step groups expand during runs. Earlier folded steps and item details always stay collapsed."
-    },
-    {
       "name": "settings_stepDisplayExpanded",
       "value": "Expanded"
     },
@@ -4894,7 +4922,7 @@
     },
     {
       "name": "settings_usage_left_pct",
-      "value": "%d%% left"
+      "value": "%d% left"
     },
     {
       "name": "settings_usage_live_quotas",
@@ -4930,7 +4958,7 @@
     },
     {
       "name": "settings_usage_subtitle",
-      "value": "Token ledger, cost insights & rate limits"
+      "value": "Live subscription quotas across hosts"
     },
     {
       "name": "settings_usage_summary_section",
@@ -5207,6 +5235,10 @@
     {
       "name": "sidebar_hostsOnline",
       "value": "%d of %d hosts online · Manage hosts"
+    },
+    {
+      "name": "sidebar_hostsOnlineShort",
+      "value": "%d/%d hosts online"
     },
     {
       "name": "sidebar_manageHosts",
@@ -5525,40 +5557,40 @@
       "value": "Command %s is not available here"
     },
     {
-      "name": "stage_activity_awaiting_subagents",
-      "value": "%d subagent awaiting approval"
-    },
-    {
-      "name": "stage_activity_awaiting_subagents_plural",
-      "value": "%d subagents awaiting approval"
-    },
-    {
-      "name": "stage_activity_background_tasks",
-      "value": "%d background task running"
-    },
-    {
-      "name": "stage_activity_background_tasks_plural",
+      "name": "stage_activityBgTaskRunningMany",
       "value": "%d background tasks running"
     },
     {
-      "name": "stage_activity_goal",
+      "name": "stage_activityBgTaskRunningOne",
+      "value": "1 background task running"
+    },
+    {
+      "name": "stage_activityGoalActive",
       "value": "Goal active"
     },
     {
-      "name": "stage_activity_running_subagents",
-      "value": "%d subagent running"
+      "name": "stage_activitySubagentAwaitingMany",
+      "value": "%d subagents awaiting approval"
     },
     {
-      "name": "stage_activity_running_subagents_plural",
+      "name": "stage_activitySubagentAwaitingOne",
+      "value": "1 subagent awaiting approval"
+    },
+    {
+      "name": "stage_activitySubagentRunningMany",
       "value": "%d subagents running"
     },
     {
-      "name": "stage_activity_timers",
-      "value": "%d timer waiting"
+      "name": "stage_activitySubagentRunningOne",
+      "value": "1 subagent running"
     },
     {
-      "name": "stage_activity_timers_plural",
+      "name": "stage_activityTimerWaitingMany",
       "value": "%d timers waiting"
+    },
+    {
+      "name": "stage_activityTimerWaitingOne",
+      "value": "1 timer waiting"
     },
     {
       "name": "stage_anchor_not_supported",
@@ -5981,6 +6013,50 @@
       "value": "Zero-Passphrase Instant Unlock"
     },
     {
+      "name": "telemetry_cache_hit_badge",
+      "value": "Cache %s"
+    },
+    {
+      "name": "telemetry_compact_short",
+      "value": "Compact"
+    },
+    {
+      "name": "telemetry_empty_state",
+      "value": "No usage or quota data yet"
+    },
+    {
+      "name": "telemetry_quota_remaining_badge",
+      "value": "Left"
+    },
+    {
+      "name": "telemetry_quota_resets_in",
+      "value": "Resets in %s"
+    },
+    {
+      "name": "telemetry_remaining_tokens",
+      "value": "%s left"
+    },
+    {
+      "name": "telemetry_session_tokens_title",
+      "value": "Session tokens"
+    },
+    {
+      "name": "telemetry_tokens_cache_read",
+      "value": "Cache read"
+    },
+    {
+      "name": "telemetry_tokens_input",
+      "value": "Input"
+    },
+    {
+      "name": "telemetry_tokens_output",
+      "value": "Output"
+    },
+    {
+      "name": "telemetry_used_pct",
+      "value": "%s used"
+    },
+    {
       "name": "terminal_buffer_empty",
       "value": "Terminal buffer is empty"
     },
@@ -6165,12 +6241,40 @@
       "value": "Enter instructions for the peer"
     },
     {
+      "name": "toast_host_config_saved",
+      "value": "Host settings saved"
+    },
+    {
+      "name": "toast_host_route_saved",
+      "value": "Host connection settings saved"
+    },
+    {
+      "name": "toast_native_core_unavailable",
+      "value": "Native core unavailable in previewer"
+    },
+    {
       "name": "toast_no_pair_uri_clipboard",
       "value": "No orbit://pair URI found in clipboard"
     },
     {
+      "name": "toast_pair_host_failed",
+      "value": "Failed to pair host"
+    },
+    {
+      "name": "toast_pair_host_failed_detail",
+      "value": "Failed to pair host: %s"
+    },
+    {
+      "name": "toast_pair_host_success",
+      "value": "Paired %s"
+    },
+    {
       "name": "toast_pair_or_select_host_first",
       "value": "Pair or select a host first"
+    },
+    {
+      "name": "toast_qr_scanner_unavailable",
+      "value": "QR scanner unavailable"
     },
     {
       "name": "toast_rebase_aborted",

@@ -12,7 +12,11 @@ import {
 } from '../../model/stores/OrbitShellStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
-import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  OrbitHeaderIconButton,
+  OrbitSheetHeader,
+  dismissHarmonyKeyboard
+} from '../common/OrbitCommonControls';
 import {
   OrbitSubagentTabAvatar,
   isIndividualSubagentTab
@@ -123,15 +127,53 @@ struct OrbitCompactSheetPanelContent {
     return countSettledCrewSubagents(this.store, tab as OrbitSidePanelTab) > 0;
   }
 
+  private navigateBackToSubagentCrew(): boolean {
+    const tab = this.activeTab;
+    if (!isIndividualSubagentTab(tab) || tab === null) {
+      return false;
+    }
+    const parentHost =
+      tab.parentHostId !== null && tab.parentHostId.trim().length > 0
+        ? tab.parentHostId.trim()
+        : tab.hostId.trim();
+    const parentAgent =
+      tab.parentAgentId !== undefined && tab.parentAgentId !== null && tab.parentAgentId.trim().length > 0
+        ? tab.parentAgentId.trim()
+        : this.store.selectedAgentId.trim();
+    if (parentHost.length === 0 || parentAgent.length === 0) {
+      return false;
+    }
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.store.openSubagentCrewPanel(parentHost, parentAgent);
+    return true;
+  }
+
   @Builder
   private renderLeadingHeaderAvatar() {
     if (isIndividualSubagentTab(this.activeTab)) {
-      OrbitSubagentTabAvatar({
-        tab: this.activeTab as OrbitSidePanelTab,
-        avatarSize: 28,
-        showStatusBadge: true,
-        cutoutColor: ORBIT_COLOR.canvas
-      })
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.chevron_backward'),
+          iconSize: 16,
+          iconWeight: FontWeight.Medium,
+          iconColor: ORBIT_COLOR.iconPrimary,
+          accessibilityLabel: $r('app.string.automations_detail_back'),
+          buttonSize: 32,
+          useImmersiveMaterial: false,
+          showFallbackBorder: false,
+          triggerHaptic: false,
+          onAction: () => {
+            this.navigateBackToSubagentCrew();
+          }
+        })
+        OrbitSubagentTabAvatar({
+          tab: this.activeTab as OrbitSidePanelTab,
+          avatarSize: 28,
+          showStatusBadge: true,
+          cutoutColor: ORBIT_COLOR.canvas
+        })
+      }
+      .alignItems(VerticalAlign.Center)
     }
   }
 
@@ -313,6 +355,27 @@ export struct OrbitSidePanelContainer {
     });
   }
 
+  private tryConsumeSubagentBack(): boolean {
+    const tab = this.activeTab;
+    if (!isIndividualSubagentTab(tab) || tab === null) {
+      return false;
+    }
+    const parentHost =
+      tab.parentHostId !== null && tab.parentHostId.trim().length > 0
+        ? tab.parentHostId.trim()
+        : tab.hostId.trim();
+    const parentAgent =
+      tab.parentAgentId !== undefined && tab.parentAgentId !== null && tab.parentAgentId.trim().length > 0
+        ? tab.parentAgentId.trim()
+        : this.store.selectedAgentId.trim();
+    if (parentHost.length === 0 || parentAgent.length === 0) {
+      return false;
+    }
+    dismissHarmonyKeyboard(this.getUIContext());
+    this.store.openSubagentCrewPanel(parentHost, parentAgent);
+    return true;
+  }
+
   private compactSheetDetents(): [(SheetSize | Length), (SheetSize | Length)?] {
     // Single tall detent on compact mobile sheets: no mid-height snap stop when swiping down.
     return [SheetSize.LARGE];
@@ -416,6 +479,9 @@ export struct OrbitSidePanelContainer {
                 return;
               }
               if (this.store.tryConsumeFileViewerBack()) {
+                return;
+              }
+              if (this.tryConsumeSubagentBack()) {
                 return;
               }
             }

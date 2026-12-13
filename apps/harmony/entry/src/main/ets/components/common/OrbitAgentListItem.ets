@@ -37,10 +37,12 @@ export {
   resolveAgentListStatusResource,
   resolveCompactAgentModelLabel,
   resolveCompactAgentModelLabelFromIndex,
+  resolveCompactModelLabelFromIndex,
   resolveCrewSubagentDepth,
   resolveCrewSubagentHostId,
   resolveCrewSubagentRowStatus,
-  resolveSidebarRowDisplayState
+  resolveSidebarRowDisplayState,
+  resolveSubagentEffortDisplay
 } from '../../model/OrbitAgentDisplayModel';
 
 class OrbitA11yDescriptionModifier implements AttributeModifier<CommonAttribute> {

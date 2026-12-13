@@ -295,6 +295,86 @@ export function mapBriefingStateToListStatus(
   return 'idle';
 }
 
+export interface StrippedAgyModel {
+  readonly baseId: string;
+  readonly inferredEffort: string;
+}
+
+const AGY_EFFORT_SUFFIX_RE: RegExp = /^(.*)-(xhigh|ultra|medium|high|low|max)$/i;
+const DATE_COMPACT_SUFFIX_RE: RegExp = /-\d{8}$/;
+const DATE_ISO_SUFFIX_RE: RegExp = /-\d{4}-\d{2}-\d{2}$/;
+const PREVIEW_SUFFIX_RE: RegExp = /-(?:latest|preview(?:-[a-z0-9-]+)?|exp(?:-[a-z0-9-]+)?)$/i;
+const CLAUDE_SLUG_PREFIX_RE: RegExp = /^claude-/i;
+const GPT_SLUG_RE: RegExp = /^gpt-(\d+(?:[.-]\d+)?)(?:-(.+))?$/i;
+const O_SERIES_SLUG_RE: RegExp = /^(o\d+)(?:-(.+))?$/i;
+const VER_DASH_RE: RegExp = /(\d+)-(\d+)(?=-|$)/g;
+const DIGIT_START_RE: RegExp = /^\d/;
+
+export function stripAgyEffortSuffix(modelId: string): StrippedAgyModel {
+  const trimmed = modelId.trim();
+  const m = AGY_EFFORT_SUFFIX_RE.exec(trimmed);
+  if (m === null || trimmed.toLowerCase() === 'gpt-oss-120b-medium') {
+    return { baseId: trimmed, inferredEffort: '' };
+  }
+  return {
+    baseId: m[1],
+    inferredEffort: m[2].toLowerCase()
+  };
+}
+
+function capitalizeSlugWords(raw: string, preserveLeadingDigit: boolean): string {
+  const parts = raw.split('-');
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const w = parts[i];
+    if (w.length === 0) {
+      continue;
+    }
+    if (preserveLeadingDigit && DIGIT_START_RE.test(w)) {
+      out.push(w);
+    } else {
+      out.push(w.charAt(0).toUpperCase() + w.substring(1));
+    }
+  }
+  return out.join(' ');
+}
+
+export function prettifyModelSlug(rawId: string, providerRaw?: string | null): string {
+  let cleaned = rawId
+    .trim()
+    .replace(DATE_COMPACT_SUFFIX_RE, '')
+    .replace(DATE_ISO_SUFFIX_RE, '')
+    .replace(PREVIEW_SUFFIX_RE, '');
+
+  const provider = (providerRaw ?? '').trim().toLowerCase();
+  if (provider === 'antigravity' || provider === 'agy') {
+    cleaned = stripAgyEffortSuffix(cleaned).baseId;
+  } else if (provider === 'claude_code' || provider === 'claude') {
+    cleaned = cleaned.replace(CLAUDE_SLUG_PREFIX_RE, '');
+  }
+
+  const gptMatch = GPT_SLUG_RE.exec(cleaned);
+  if (gptMatch !== null) {
+    const ver = gptMatch[1].replace('-', '.');
+    if (gptMatch[2] === undefined || gptMatch[2].length === 0) {
+      return `GPT ${ver}`;
+    }
+    return `GPT ${ver} ${capitalizeSlugWords(gptMatch[2], false)}`;
+  }
+
+  const oMatch = O_SERIES_SLUG_RE.exec(cleaned);
+  if (oMatch !== null) {
+    const base = oMatch[1].toLowerCase();
+    if (oMatch[2] === undefined || oMatch[2].length === 0) {
+      return base;
+    }
+    return `${base} ${capitalizeSlugWords(oMatch[2], false)}`;
+  }
+
+  cleaned = cleaned.replace(VER_DASH_RE, '$1.$2');
+  return capitalizeSlugWords(cleaned, true);
+}
+
 function formatCompactModelString(provider: string, formatted: string): string {
   const compact = provider === 'claude_code'
     ? formatted.replace(CLAUDE_PREFIX_RE, '').trim()
@@ -316,12 +396,45 @@ export function buildProviderModelLabelIndex(
     }
     for (let j = 0; j < cat.models.length; j += 1) {
       const spec = cat.models[j];
-      if (!modelMap.has(spec.id)) {
-        modelMap.set(spec.id, spec.label);
+      const lowerId = spec.id.trim().toLowerCase();
+      if (lowerId.length > 0 && !modelMap.has(lowerId)) {
+        modelMap.set(lowerId, spec.label);
       }
     }
   }
   return index;
+}
+
+export function resolveCompactModelLabelFromIndex(
+  providerRaw: string | null | undefined,
+  modelRaw: string | null | undefined,
+  index: Map<string, Map<string, string>>
+): string {
+  const rawModel = (modelRaw ?? '').trim();
+  if (rawModel.length === 0 || rawModel.toLowerCase() === 'default') {
+    return '';
+  }
+  const provider = (providerRaw ?? '').trim().toLowerCase();
+  if (provider === 'acp') {
+    return rawModel;
+  }
+  const modelMap = index.get(provider);
+  const lowered = rawModel.toLowerCase();
+  let formatted: string | undefined = modelMap !== undefined ? modelMap.get(lowered) : undefined;
+  if (formatted === undefined && modelMap !== undefined && (provider === 'antigravity' || provider === 'agy')) {
+    const stripped = stripAgyEffortSuffix(rawModel).baseId.toLowerCase();
+    formatted = modelMap.get(stripped);
+  }
+  if (formatted === undefined && modelMap !== undefined && provider === 'claude_code') {
+    const needle = `-${lowered}-`;
+    modelMap.forEach((label: string, idKey: string): void => {
+      if (formatted === undefined && idKey.indexOf(needle) >= 0) {
+        formatted = label;
+      }
+    });
+  }
+  const resolved = formatted !== undefined ? formatted : prettifyModelSlug(rawModel, provider);
+  return formatCompactModelString(provider, resolved);
 }
 
 export function resolveCompactAgentModelLabelFromIndex(
@@ -331,17 +444,7 @@ export function resolveCompactAgentModelLabelFromIndex(
   if (agent === null || agent === undefined) {
     return '';
   }
-  const rawModel = (agent.model ?? '').trim();
-  if (rawModel.length === 0 || rawModel.toLowerCase() === 'default') {
-    return '';
-  }
-  const provider = agent.provider.trim().toLowerCase();
-  if (provider === 'acp') {
-    return rawModel;
-  }
-  const modelMap = index.get(provider);
-  const formatted = modelMap !== undefined ? (modelMap.get(rawModel) ?? rawModel) : rawModel;
-  return formatCompactModelString(provider, formatted);
+  return resolveCompactModelLabelFromIndex(agent.provider, agent.model, index);
 }
 
 export function resolveCompactAgentModelLabel(
@@ -351,34 +454,11 @@ export function resolveCompactAgentModelLabel(
   if (agent === null || agent === undefined) {
     return '';
   }
-  const rawModel = (agent.model ?? '').trim();
-  if (rawModel.length === 0 || rawModel.toLowerCase() === 'default') {
-    return '';
-  }
-  const provider = agent.provider.trim().toLowerCase();
-  if (provider === 'acp') {
-    return rawModel;
-  }
-  let formatted = rawModel;
-  let matched = false;
-  for (let i = 0; i < catalogs.length; i += 1) {
-    const cat = catalogs[i];
-    if (cat.provider.trim().toLowerCase() !== provider) {
-      continue;
-    }
-    for (let j = 0; j < cat.models.length; j += 1) {
-      const spec = cat.models[j];
-      if (spec.id === rawModel) {
-        formatted = spec.label;
-        matched = true;
-        break;
-      }
-    }
-    if (matched) {
-      break;
-    }
-  }
-  return formatCompactModelString(provider, formatted);
+  return resolveCompactModelLabelFromIndex(
+    agent.provider,
+    agent.model,
+    buildProviderModelLabelIndex(catalogs)
+  );
 }
 
 export function resolveAgentFallbackLabel(agent: AgentCardDto | null | undefined): string {
@@ -409,7 +489,32 @@ export function resolveAgentEffortDisplay(agent: AgentCardDto | null | undefined
   if (agent === null || agent === undefined) {
     return '';
   }
-  return formatEffortLabel(agent.effort);
+  const explicit = formatEffortLabel(agent.effort);
+  if (explicit.length > 0) {
+    return explicit;
+  }
+  const prov = agent.provider.trim().toLowerCase();
+  if ((prov === 'antigravity' || prov === 'agy') && agent.model !== null && agent.model.trim().length > 0) {
+    return formatEffortLabel(stripAgyEffortSuffix(agent.model).inferredEffort);
+  }
+  return '';
+}
+
+export function resolveSubagentEffortDisplay(
+  liveCard: AgentCardDto | null | undefined,
+  providerRaw: string | null | undefined,
+  modelRaw: string | null | undefined
+): string {
+  const fromCard = resolveAgentEffortDisplay(liveCard);
+  if (fromCard.length > 0) {
+    return fromCard;
+  }
+  const prov = (providerRaw ?? '').trim().toLowerCase();
+  const rawModel = (modelRaw ?? '').trim();
+  if ((prov === 'antigravity' || prov === 'agy') && rawModel.length > 0) {
+    return formatEffortLabel(stripAgyEffortSuffix(rawModel).inferredEffort);
+  }
+  return '';
 }
 
 /**

@@ -1,4 +1,3 @@
-import { LengthMetrics } from '@kit.ArkUI';
 import {
   AgentCardDto,
   DiffLineDto,
@@ -13,13 +12,12 @@ import {
   ORBIT_COLOR,
   OrbitTextModifier,
   OrbitTokens,
-  orbitButtonMeta,
   orbitSpanMonoFont,
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
 import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
-import { OrbitCopyIconButton, OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
+import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
   guardClickAgainstDrawerSwipe,
@@ -32,7 +30,7 @@ import { isDirectImagePreviewPath } from './StageLinkLogic';
 
 export const TRACE_ICON_SLOT_VP: number = 16;
 export const TRACE_HEADER_ROW_MIN_HEIGHT_VP: number = OrbitTokens.CONTROL_PILL_SM; // 28vp: fold disclosure & agent card headers
-export const TRACE_CHILD_ROW_MIN_HEIGHT_VP: number = 24;                           // 24vp: compact inner trace steps (10vp visual text gap)
+export const TRACE_CHILD_ROW_MIN_HEIGHT_VP: number = OrbitTokens.CONTROL_PILL_SM;  // 28vp: comfortable inner trace steps (14vp visual text gap)
 
 export interface ToolStepIconSpec {
   isSymbol: boolean;
@@ -105,8 +103,9 @@ export const STAGE_ALERT_ICON_SPEC: ToolStepIconSpec = {
 };
 
 const TOOL_SNIPPET_PREVIEW_MAX_CHARS: number = 4096;
-const MINI_DIFF_MAX_PREVIEW_LINES: number = 16;
+const MINI_DIFF_MAX_PREVIEW_LINES: number = 600;
 const MINI_DIFF_MAX_LINE_CHARS: number = 512;
+const EXPANDED_DIFF_MAX_HEIGHT_VP: number = 280;
 
 function collapseSingleLineTraceText(raw: string): string {
   if (raw.indexOf('\n') < 0 && raw.indexOf('\r') < 0 && raw.indexOf('\t') < 0) {
@@ -199,13 +198,6 @@ const TOOL_MONO_DANGER_NORMAL_CHROME_MOD: OrbitTextModifier = new OrbitTextModif
   true,
   OrbitTokens.MAX_FONT_SCALE_CHROME
 );
-
-// Expands 32vp (`CONTROL_PILL_MD`) capsule pills vertically to >=40vp (`HIT_COMPACT`) while
-// preserving full 100% bounds when text wraps taller at 1.45x chrome font scale.
-const CAPSULE_PILL_HIT_REGIONS: Array<Rectangle> = [
-  { x: 0, y: 0, width: '100%', height: '100%' },
-  { x: 0, y: -OrbitTokens.SPACE_XS, width: '100%', height: OrbitTokens.HIT_COMPACT }
-];
 
 function isFilePathStepKind(kind: string): boolean {
   return (
@@ -477,12 +469,6 @@ export struct StageToolRow {
   @Computed
   get isSubagentStep(): boolean {
     return this.item.stepDescriptor !== null && this.item.stepDescriptor.kind === 'subagent';
-  }
-
-  @Computed
-  get hasOpenPathAction(): boolean {
-    const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
-    return desc !== null && desc.open_path !== null && desc.open_path.length > 0;
   }
 
   @Computed
@@ -1145,31 +1131,6 @@ export struct StageToolRow {
   }
 
   @Builder
-  private renderOpenSubagentButton() {
-    Button($r('app.string.stage_open_subagent'), { type: ButtonType.Capsule, stateEffect: true })
-      .attributeModifier(
-        orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
-      )
-      .constraintSize({
-        minWidth: OrbitTokens.HIT_COMPACT,
-        minHeight: OrbitTokens.CONTROL_PILL_MD
-      })
-      .padding({
-        left: OrbitTokens.SPACE_MD,
-        right: OrbitTokens.SPACE_MD,
-        top: OrbitTokens.SPACE_XS,
-        bottom: OrbitTokens.SPACE_XS
-      })
-      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-      .responseRegion(CAPSULE_PILL_HIT_REGIONS)
-      .onClick((): void => {
-        guardClickAgainstDrawerSwipe((): void => {
-          this.openSubagentTarget();
-        });
-      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-  }
-
-  @Builder
   private renderSnippetTruncationBar() {
     if (this.isSnippetTruncated) {
       Row({ space: OrbitTokens.SPACE_SM }) {
@@ -1183,35 +1144,17 @@ export struct StageToolRow {
         } else {
           Blank()
         }
-        Button(
+        Text(
           this.showFullSnippet
             ? $r('app.string.stage_collapse_output')
-            : $r('app.string.stage_show_full_output'),
-          { type: ButtonType.Capsule, stateEffect: true }
+            : $r('app.string.stage_show_full_output')
         )
-          .attributeModifier(
-            orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
-          )
-          .constraintSize({
-            minWidth: OrbitTokens.HIT_COMPACT,
-            minHeight: OrbitTokens.CONTROL_PILL_MD
-          })
-          .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            top: OrbitTokens.SPACE_XS,
-            bottom: OrbitTokens.SPACE_XS
-          })
-          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-          .responseRegion(CAPSULE_PILL_HIT_REGIONS)
-          .onClick((): void => {
-            guardClickAgainstDrawerSwipe((): void => {
-              this.showFullSnippet = !this.showFullSnippet;
-              this.store.triggerHapticPreset('selection');
-            });
-          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+          .maxLines(1)
+          .flexShrink(0)
       }
       .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
       .padding({
         left: OrbitTokens.SPACE_SM,
         right: OrbitTokens.SPACE_SM,
@@ -1223,6 +1166,14 @@ export struct StageToolRow {
         color: ORBIT_COLOR.hairline
       })
       .alignItems(VerticalAlign.Center)
+      .accessibilityGroup(true)
+      .accessibilityRole(AccessibilityRoleType.BUTTON)
+      .onClick((): void => {
+        guardClickAgainstDrawerSwipe((): void => {
+          this.showFullSnippet = !this.showFullSnippet;
+          this.store.triggerHapticPreset('selection');
+        });
+      }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
     }
   }
 
@@ -1232,80 +1183,90 @@ export struct StageToolRow {
       // Scrollbar flush-edge invariant: keep outer bordered box unpadded and place padding
       // inside `Scroll()` content so scrollbars always render flush against the box edge.
       Column({ space: 0 }) {
-        Scroll(this.diffHScroller) {
-          Column({ space: 2 }) {
-            ForEach(
-              this.miniDiffPreviewRows,
-              (row: MiniDiffPreviewRow) => {
-                if (row.isFileHeader) {
-                  Text(stripWorkspacePrefix(row.filePath, this.effectiveCwd))
-                    .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
-                    .padding({
-                      left: OrbitTokens.SPACE_SM,
-                      right: OrbitTokens.SPACE_SM,
-                      top: OrbitTokens.SPACE_XS,
-                      bottom: 2
-                    })
-                    .maxLines(1)
-                } else if (row.line !== null) {
-                  if (row.line.kind === 'hunk_header' || row.line.kind === 'meta') {
-                    Text(row.displayContent)
-                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+        Scroll() {
+          Scroll(this.diffHScroller) {
+            Column({ space: 2 }) {
+              ForEach(
+                this.miniDiffPreviewRows,
+                (row: MiniDiffPreviewRow) => {
+                  if (row.isFileHeader) {
+                    Text(stripWorkspacePrefix(row.filePath, this.effectiveCwd))
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
+                      .padding({
+                        left: OrbitTokens.SPACE_SM,
+                        right: OrbitTokens.SPACE_SM,
+                        top: OrbitTokens.SPACE_XS,
+                        bottom: 2
+                      })
+                      .maxLines(1)
+                  } else if (row.line !== null) {
+                    if (row.line.kind === 'hunk_header' || row.line.kind === 'meta') {
+                      Text(row.displayContent)
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+                        .constraintSize({ minWidth: '100%' })
+                        .copyOption(CopyOptions.LocalDevice)
+                        .backgroundColor(Color.Transparent)
+                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                        .maxLines(1)
+                    } else {
+                      Text() {
+                        Span(
+                          row.line.kind === 'added'
+                            ? '+ '
+                            : (row.line.kind === 'removed' ? '- ' : '  ')
+                        )
+                          .font(orbitSpanMonoFont(FontWeight.Medium))
+                          .fontColor(
+                            row.line.kind === 'added'
+                              ? ORBIT_COLOR.statusDirect
+                              : (row.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted)
+                          )
+                        Span(row.displayContent)
+                          .font(orbitSpanMonoFont(FontWeight.Normal))
+                          .fontColor(ORBIT_COLOR.fgPrimary)
+                      }
+                      .fontSize(OrbitTokens.FONT_META)
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                       .constraintSize({ minWidth: '100%' })
                       .copyOption(CopyOptions.LocalDevice)
-                      .backgroundColor(Color.Transparent)
+                      .backgroundColor(
+                        row.line.kind === 'added'
+                          ? ORBIT_COLOR.diffAddedBg
+                          : (row.line.kind === 'removed' ? ORBIT_COLOR.diffRemovedBg : Color.Transparent)
+                      )
                       .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                       .maxLines(1)
-                  } else {
-                    Text() {
-                      Span(
-                        row.line.kind === 'added'
-                          ? '+ '
-                          : (row.line.kind === 'removed' ? '- ' : '  ')
-                      )
-                        .font(orbitSpanMonoFont(FontWeight.Medium))
-                        .fontColor(
-                          row.line.kind === 'added'
-                            ? ORBIT_COLOR.statusDirect
-                            : (row.line.kind === 'removed' ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted)
-                        )
-                      Span(row.displayContent)
-                        .font(orbitSpanMonoFont(FontWeight.Normal))
-                        .fontColor(ORBIT_COLOR.fgPrimary)
                     }
-                    .fontSize(OrbitTokens.FONT_META)
-                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
-                    .constraintSize({ minWidth: '100%' })
-                    .copyOption(CopyOptions.LocalDevice)
-                    .backgroundColor(
-                      row.line.kind === 'added'
-                        ? ORBIT_COLOR.diffAddedBg
-                        : (row.line.kind === 'removed' ? ORBIT_COLOR.diffRemovedBg : Color.Transparent)
-                    )
-                    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-                    .maxLines(1)
                   }
-                }
-              },
-              (row: MiniDiffPreviewRow): string => row.key
-            )
+                },
+                (row: MiniDiffPreviewRow): string => row.key
+              )
+            }
+            .padding({ top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
+            .constraintSize({ minWidth: '100%' })
+            .alignItems(HorizontalAlign.Start)
           }
-          .padding({ top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
-          .constraintSize({ minWidth: '100%' })
-          .alignItems(HorizontalAlign.Start)
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Auto)
+          .onTouch((event: TouchEvent): void => {
+            handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
+          })
+          .onWillScroll(
+            (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
+              return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
+            }
+          )
+          .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
+            handleOrbitHorizontalDidScroll(xOffset, scrollState);
+          })
+          .width('100%')
         }
-        .scrollable(ScrollDirection.Horizontal)
+        .scrollable(ScrollDirection.Vertical)
         .scrollBar(BarState.Auto)
-        .onTouch((event: TouchEvent): void => {
-          handleOrbitHorizontalScrollTouch(event, this.diffHScroller);
-        })
-        .onWillScroll(
-          (xOffset: number, _yOffset: number, scrollState: ScrollState, scrollSource: ScrollSource): OffsetResult | void => {
-            return handleOrbitHorizontalWillScroll(xOffset, scrollState, scrollSource, this.diffHScroller);
-          }
-        )
-        .onDidScroll((xOffset: number, _yOffset: number, scrollState: ScrollState): void => {
-          handleOrbitHorizontalDidScroll(xOffset, scrollState);
+        .constraintSize({ maxHeight: EXPANDED_DIFF_MAX_HEIGHT_VP })
+        .nestedScroll({
+          scrollForward: NestedScrollMode.SELF_FIRST,
+          scrollBackward: NestedScrollMode.SELF_FIRST
         })
         .width('100%')
 
@@ -1327,89 +1288,6 @@ export struct StageToolRow {
               color: ORBIT_COLOR.hairline
             })
         }
-
-        Flex({
-          wrap: FlexWrap.Wrap,
-          justifyContent: FlexAlign.End,
-          alignItems: ItemAlign.Center,
-          space: {
-            main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
-            cross: LengthMetrics.vp(OrbitTokens.SPACE_XS)
-          }
-        }) {
-          if (this.hasOpenPathAction) {
-            Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
-              )
-              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-              .constraintSize({
-                minWidth: OrbitTokens.HIT_COMPACT,
-                minHeight: OrbitTokens.CONTROL_PILL_MD,
-                maxWidth: '100%'
-              })
-              .padding({
-                left: OrbitTokens.SPACE_MD,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_XS,
-                bottom: OrbitTokens.SPACE_XS
-              })
-              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-              .responseRegion(CAPSULE_PILL_HIT_REGIONS)
-              .onClick((): void => {
-                guardClickAgainstDrawerSwipe((): void => {
-                  const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
-                  if (openPath !== null) {
-                    this.openFileTarget(openPath);
-                  }
-                });
-              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-          }
-          if (this.isSubagentStep) {
-            this.renderOpenSubagentButton()
-          }
-          OrbitCopyIconButton({
-            content: this.fullStepSnippet,
-            toastLabel: $r('app.string.toast_copied_clipboard'),
-            accessibilityLabel: $r('app.string.action_copy'),
-            buttonSize: OrbitTokens.CONTROL_PILL_MD,
-            minHitSize: OrbitTokens.HIT_COMPACT,
-            iconSize: 13
-          })
-          Button($r('app.string.sidebar_fullDiff'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-            )
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .constraintSize({
-              minWidth: OrbitTokens.HIT_COMPACT,
-              minHeight: OrbitTokens.CONTROL_PILL_MD,
-              maxWidth: '100%'
-            })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .responseRegion(CAPSULE_PILL_HIT_REGIONS)
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.openDiffTarget();
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-        }
-        .width('100%')
-        .padding({
-          left: OrbitTokens.SPACE_SM,
-          right: OrbitTokens.SPACE_SM,
-          top: OrbitTokens.SPACE_XS,
-          bottom: OrbitTokens.SPACE_XS
-        })
-        .border({
-          width: { top: OrbitTokens.HAIRLINE },
-          color: ORBIT_COLOR.hairline
-        })
       }
       .width('100%')
       .backgroundColor(ORBIT_COLOR.code)
@@ -1421,48 +1299,42 @@ export struct StageToolRow {
       .clip(true)
     } else {
       Column({ space: 0 }) {
-        if (this.hasOpenPathAction || this.isSubagentStep) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            if (this.hasOpenPathAction) {
-              Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
-                )
-                .constraintSize({
-                  minWidth: OrbitTokens.HIT_COMPACT,
-                  minHeight: OrbitTokens.CONTROL_PILL_MD
-                })
-                .padding({
-                  left: OrbitTokens.SPACE_MD,
-                  right: OrbitTokens.SPACE_MD,
-                  top: OrbitTokens.SPACE_XS,
-                  bottom: OrbitTokens.SPACE_XS
-                })
-                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
-                .responseRegion(CAPSULE_PILL_HIT_REGIONS)
-                .onClick((): void => {
-                  guardClickAgainstDrawerSwipe((): void => {
-                    const openPath: string | null = this.item.stepDescriptor?.open_path ?? null;
-                    if (openPath !== null) {
-                      this.openFileTarget(openPath);
-                    }
-                  });
-                }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-            }
-            if (this.isSubagentStep) {
-              this.renderOpenSubagentButton()
-            }
-            Blank()
-            OrbitCopyIconButton({
-              content: this.fullStepSnippet,
-              toastLabel: $r('app.string.toast_copied_clipboard'),
-              accessibilityLabel: $r('app.string.action_copy'),
-              buttonSize: OrbitTokens.CONTROL_PILL_MD,
-              minHitSize: OrbitTokens.HIT_COMPACT,
-              iconSize: 13
-            })
+        Scroll() {
+          Text(this.displaySnippet)
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
+            .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .width('100%')
+            .padding(OrbitTokens.SPACE_SM)
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .scrollable(ScrollDirection.Vertical)
+        .scrollBar(BarState.Auto)
+        .constraintSize({ maxHeight: 220 })
+        .nestedScroll({
+          scrollForward: NestedScrollMode.SELF_FIRST,
+          scrollBackward: NestedScrollMode.SELF_FIRST
+        })
+        .width('100%')
+
+        this.renderSnippetTruncationBar()
+
+        if (this.isSubagentStep) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Text($r('app.string.stage_open_subagent'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+              .maxLines(1)
+              .layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(11)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.fgMuted])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
           }
           .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
           .padding({
             left: OrbitTokens.SPACE_SM,
             right: OrbitTokens.SPACE_SM,
@@ -1470,69 +1342,17 @@ export struct StageToolRow {
             bottom: OrbitTokens.SPACE_XS
           })
           .border({
-            width: { bottom: OrbitTokens.HAIRLINE },
+            width: { top: OrbitTokens.HAIRLINE },
             color: ORBIT_COLOR.hairline
           })
           .alignItems(VerticalAlign.Center)
-
-          Scroll() {
-            Text(this.displaySnippet)
-              .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
-              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-              .wordBreak(WordBreak.BREAK_WORD)
-              .width('100%')
-              .padding(OrbitTokens.SPACE_SM)
-              .copyOption(CopyOptions.LocalDevice)
-          }
-          .scrollable(ScrollDirection.Vertical)
-          .scrollBar(BarState.Auto)
-          .constraintSize({ maxHeight: 220 })
-          .nestedScroll({
-            scrollForward: NestedScrollMode.SELF_FIRST,
-            scrollBackward: NestedScrollMode.SELF_FIRST
-          })
-          .width('100%')
-
-          this.renderSnippetTruncationBar()
-        } else {
-          Stack({ alignContent: Alignment.TopEnd }) {
-            Scroll() {
-              Text(this.displaySnippet)
-                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
-                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-                .wordBreak(WordBreak.BREAK_WORD)
-                .width('100%')
-                .padding({
-                  left: OrbitTokens.SPACE_SM,
-                  top: OrbitTokens.SPACE_SM,
-                  bottom: OrbitTokens.SPACE_SM,
-                  right: OrbitTokens.CONTROL_PILL_MD + OrbitTokens.SPACE_LG
-                })
-                .copyOption(CopyOptions.LocalDevice)
-            }
-            .scrollable(ScrollDirection.Vertical)
-            .scrollBar(BarState.Auto)
-            .constraintSize({ maxHeight: 220 })
-            .nestedScroll({
-              scrollForward: NestedScrollMode.SELF_FIRST,
-              scrollBackward: NestedScrollMode.SELF_FIRST
-            })
-            .width('100%')
-
-            OrbitCopyIconButton({
-              content: this.fullStepSnippet,
-              toastLabel: $r('app.string.toast_copied_clipboard'),
-              accessibilityLabel: $r('app.string.action_copy'),
-              buttonSize: OrbitTokens.CONTROL_PILL_MD,
-              minHitSize: OrbitTokens.HIT_COMPACT,
-              iconSize: 13
-            })
-              .margin({ top: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
-          }
-          .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-
-          this.renderSnippetTruncationBar()
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .onClick((): void => {
+            guardClickAgainstDrawerSwipe((): void => {
+              this.openSubagentTarget();
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
       }
       .width('100%')

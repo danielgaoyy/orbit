@@ -25,6 +25,10 @@ import {
   resolveCrewSubagentRowStatus
 } from '../../model/OrbitAgentDisplayModel';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
@@ -2209,9 +2213,37 @@ export struct OrbitScopedBriefingTabView {
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
 
   private loadSeq: number = 0;
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
+  private tabMounted: boolean = false;
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `scoped_briefing:${this.scopeKey}`,
+        focusCooldownMs: 12_000,
+        pollIntervalMs: 30_000,
+        shouldSkip: (): boolean => !this.tabMounted,
+        onRevalidate: async (): Promise<void> => {
+          this.refreshScopedBriefing();
+          const host = this.tab.hostId.trim();
+          if (host.length > 0) {
+            await this.fleetStore.reloadHostAsync(host).catch((_err: Object): void => {});
+          }
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
 
   aboutToAppear(): void {
-    this.refreshScopedBriefing();
+    this.tabMounted = true;
+    this.ensureAutoRevalidate().setVisible(true);
+  }
+
+  aboutToDisappear(): void {
+    this.tabMounted = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Computed
@@ -2392,24 +2424,6 @@ export struct OrbitScopedBriefingTabView {
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-
-        OrbitHeaderIconButton({
-          symbol: $r('sys.symbol.arrow_clockwise'),
-          iconSize: 16,
-          iconColor: ORBIT_COLOR.iconPrimary,
-          accessibilityLabel: $r('app.string.action_refresh'),
-          buttonSize: OrbitTokens.HIT_COMPACT,
-          useImmersiveMaterial: false,
-          showFallbackBorder: false,
-          onAction: (): void => {
-            this.refreshScopedBriefing();
-            const host = this.tab.hostId.trim();
-            if (host.length > 0) {
-              this.fleetStore.reloadHostAsync(host).catch((_err: Object): void => {});
-            }
-          }
-        })
-          .flexShrink(0)
       }
       .width('100%')
       .padding({
@@ -2567,10 +2581,13 @@ export struct OrbitScopedBriefingTabView {
           left: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
           right: this.compactSheetMode ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD,
           top: OrbitTokens.SPACE_SM,
-          bottom: this.store.keyboardHeightVp > 0
+          bottom: 0
+        })
+        .contentEndOffset(
+          this.store.keyboardHeightVp > 0
             ? OrbitTokens.SPACE_SM
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
+        )
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)

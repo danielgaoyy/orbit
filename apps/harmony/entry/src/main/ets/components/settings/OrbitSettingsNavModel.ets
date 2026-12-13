@@ -10,8 +10,7 @@ import { orbitNormalizeThemeMode } from '../../model/OrbitWindowTheme';
 export type OrbitSettingsGroupId =
   | 'preferences'
   | 'fleet_sync'
-  | 'agents_safety'
-  | 'context_extensions';
+  | 'agents_safety';
 
 export type OrbitSettingsDestinationId =
   | 'general'
@@ -23,13 +22,7 @@ export type OrbitSettingsDestinationId =
   | 'cloud_sync'
   | 'archived_sessions'
   | 'agents_models'
-  | 'permissions_guardian'
-  | 'usage_quotas'
-  | 'mcp'
-  | 'skills'
-  | 'memory'
-  | 'plugins'
-  | 'sandbox';
+  | 'usage_quotas';
 
 export interface OrbitSettingsNavParam {
   hostId: string;
@@ -78,11 +71,7 @@ export const ORBIT_SETTINGS_GROUPS: OrbitSettingsGroupSpec[] = [
   },
   {
     id: 'agents_safety',
-    destinations: ['agents_models', 'permissions_guardian', 'usage_quotas']
-  },
-  {
-    id: 'context_extensions',
-    destinations: ['mcp', 'skills', 'memory', 'plugins', 'sandbox']
+    destinations: ['agents_models', 'usage_quotas']
   }
 ];
 
@@ -153,25 +142,10 @@ export function resolveOrbitSettingsInitialDestination(
     key === 'guardian' ||
     key === 'safety'
   ) {
-    return 'permissions_guardian';
+    return 'general';
   }
   if (key === 'usage_quotas' || key === 'usage' || key === 'quotas') {
     return 'usage_quotas';
-  }
-  if (key === 'mcp') {
-    return 'mcp';
-  }
-  if (key === 'skills') {
-    return 'skills';
-  }
-  if (key === 'memory') {
-    return 'memory';
-  }
-  if (key === 'plugins') {
-    return 'plugins';
-  }
-  if (key === 'sandbox') {
-    return 'sandbox';
   }
   return '';
 }
@@ -379,24 +353,10 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     titleEn: 'Agents & Models',
     titleZh: '代理与模型',
     titleJa: 'エージェントとモデル',
-    groupEn: 'Agents & Safety',
-    groupZh: '代理与安全',
-    groupJa: 'エージェントと安全',
-    keywords: 'agents models providers default effort claude codex antigravity pi acp registry custom test 代理、模型与 ACP 注册表 模型 提供商 推理深度 注册表 エージェント・モデル・ACPレジストリ プロバイダー レジストリ'
-  },
-  {
-    id: 'agents_permissions_guardian',
-    group: 'agents_safety',
-    destination: 'permissions_guardian',
-    focusKey: 'permissions_guardian',
-    requiresHost: true,
-    titleEn: 'Permissions & Guardian',
-    titleZh: '权限与 Guardian',
-    titleJa: '権限と Guardian',
-    groupEn: 'Agents & Safety',
-    groupZh: '代理与安全',
-    groupJa: 'エージェントと安全',
-    keywords: 'permissions guardian policy auto approve risk threshold rules allow deny safety 权限规则与 Guardian 策略 权限 审批 自动批准 风险阈值 安全策略 権限ルールとGuardianポリシー 権限 ガーディアン 承認 ルール'
+    groupEn: 'Agents & Usage',
+    groupZh: '代理与用量',
+    groupJa: 'エージェントと使用量',
+    keywords: 'agents models providers default effort claude codex antigravity pi 模型 提供商 推理深度 思考深度 プロバイダー'
   },
   {
     id: 'agents_usage_quotas',
@@ -407,82 +367,10 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     titleEn: 'Usage & Quotas',
     titleZh: '用量与配额',
     titleJa: '使用量とクォータ',
-    groupEn: 'Agents & Safety',
-    groupZh: '代理与安全',
-    groupJa: 'エージェントと安全',
+    groupEn: 'Agents & Usage',
+    groupZh: '代理与用量',
+    groupJa: 'エージェントと使用量',
     keywords: 'usage insights quotas tokens cost 7d 30d forecast burn rate rate limit 用量洞察与配额 用量 费用 配额 预测 令牌 使用量インサイトとクォータ 使用量 トークン コスト 割当 クォータ'
-  },
-
-  // Group 4: Context & Extensions
-  {
-    id: 'ext_mcp',
-    group: 'context_extensions',
-    destination: 'mcp',
-    focusKey: 'mcp',
-    requiresHost: true,
-    titleEn: 'MCP Servers',
-    titleZh: 'MCP 服务器',
-    titleJa: 'MCP サーバー',
-    groupEn: 'Context & Extensions',
-    groupZh: '上下文与扩展',
-    groupJa: 'コンテキストと拡張',
-    keywords: 'mcp model context protocol external servers stdio http toggle tools 工具 服务 启停 MCPサーバー サーバー'
-  },
-  {
-    id: 'ext_skills',
-    group: 'context_extensions',
-    destination: 'skills',
-    focusKey: 'skills',
-    requiresHost: true,
-    titleEn: 'Skills',
-    titleZh: '技能',
-    titleJa: 'スキル',
-    groupEn: 'Context & Extensions',
-    groupZh: '上下文与扩展',
-    groupJa: 'コンテキストと拡張',
-    keywords: 'skills skill.md workflows commands triggers read only 技能（Skills） 技能 扩展 命令 スキル（Skills） スキル コマンド'
-  },
-  {
-    id: 'ext_memory',
-    group: 'context_extensions',
-    destination: 'memory',
-    focusKey: 'memory',
-    requiresHost: true,
-    titleEn: 'Project Memory',
-    titleZh: '项目记忆',
-    titleJa: 'プロジェクトメモリ',
-    groupEn: 'Context & Extensions',
-    groupZh: '上下文与扩展',
-    groupJa: 'コンテキストと拡張',
-    keywords: 'project memory conventions architecture confirm delete hypothesis 项目记忆 确认 删除 プロジェクトメモリ 確認 削除'
-  },
-  {
-    id: 'ext_plugins',
-    group: 'context_extensions',
-    destination: 'plugins',
-    focusKey: 'plugins',
-    requiresHost: true,
-    titleEn: 'Plugins',
-    titleZh: '插件',
-    titleJa: 'プラグイン',
-    groupEn: 'Context & Extensions',
-    groupZh: '上下文与扩展',
-    groupJa: 'コンテキストと拡張',
-    keywords: 'plugins wasm extensions enable disable capabilities WASM 插件 插件 扩展 启停 WASMプラグイン プラグイン 有効 無効'
-  },
-  {
-    id: 'ext_sandbox',
-    group: 'context_extensions',
-    destination: 'sandbox',
-    focusKey: 'sandbox',
-    requiresHost: true,
-    titleEn: 'Sandbox',
-    titleZh: '沙箱',
-    titleJa: 'サンドボックス',
-    groupEn: 'Context & Extensions',
-    groupZh: '上下文与扩展',
-    groupJa: 'コンテキストと拡張',
-    keywords: 'sandbox os policy isolation workspace write strict read only network credential paths 操作系统沙箱策略 沙箱 隔离 只读 网络 凭据路径 OSサンドボックスポリシー サンドボックス 隔離 ネットワーク'
   }
 ];
 
@@ -1518,125 +1406,9 @@ export function applySettledPluginToggle(
 
 // --- Pull-to-Refresh State Controller (Guarantees Reliable Reset on Error / Host Switch / Unmount) ---
 
-export class OrbitPullRefreshController {
-  private epoch: number = 0;
-  private scopeKey: string = '';
-  private mounted: boolean = true;
-  private refreshing: boolean = false;
-
-  public get isRefreshing(): boolean {
-    return this.refreshing;
-  }
-
-  public begin(scopeKey: string): number {
-    if (!this.mounted) {
-      return 0;
-    }
-    const cleanScope = scopeKey.trim();
-    if (this.refreshing && this.scopeKey === cleanScope) {
-      return 0;
-    }
-    this.epoch += 1;
-    this.scopeKey = cleanScope;
-    this.refreshing = true;
-    return this.epoch;
-  }
-
-  public settle(token: number): boolean {
-    if (token <= 0 || token !== this.epoch) {
-      return false;
-    }
-    this.refreshing = false;
-    return true;
-  }
-
-  public onScopeChanged(nextScopeKey: string): boolean {
-    const cleanScope = nextScopeKey.trim();
-    if (cleanScope === this.scopeKey && !this.refreshing) {
-      return false;
-    }
-    this.scopeKey = cleanScope;
-    this.epoch += 1;
-    const wasRefreshing = this.refreshing;
-    this.refreshing = false;
-    return wasRefreshing;
-  }
-
-  public unmount(): void {
-    this.mounted = false;
-    this.epoch += 1;
-    this.refreshing = false;
-  }
-
-  public async run(
-    scopeKey: string,
-    work: () => Promise<void>,
-    onRefreshingChanged: (refreshing: boolean) => void
-  ): Promise<boolean> {
-    const token = this.begin(scopeKey);
-    if (token === 0) {
-      return false;
-    }
-    onRefreshingChanged(true);
-    let succeeded = false;
-    try {
-      await work();
-      succeeded = true;
-    } catch (_err) {
-      succeeded = false;
-    } finally {
-      if (this.settle(token) && this.mounted) {
-        onRefreshingChanged(false);
-      }
-    }
-    return succeeded;
-  }
-}
-
 export function resolveSettingsDetailSafeLeftVp(
   breakpoint: string,
   safeLeftVp: number
 ): number {
   return breakpoint !== 'sm' ? 0 : Math.max(0, safeLeftVp);
-}
-
-/**
- * Guarantees pull-to-refresh async work ALWAYS settles within `maxWaitMs` (default 10s)
- * and waits at least `minSettleMs` (default 160ms) so ArkUI `Refresh({ refreshing: $$flag })`
- * never misses a same-tick `true -> false` transition or hangs on an unresponsive RPC.
- */
-export async function settleSettingsPullRefreshWork(
-  work: () => Promise<void>,
-  minSettleMs: number = 160,
-  maxWaitMs: number = 10000
-): Promise<void> {
-  const startedAt = Date.now();
-  let timeoutId: number = -1;
-  const timeoutPromise = new Promise<void>((resolve: () => void): void => {
-    timeoutId = setTimeout((): void => {
-      timeoutId = -1;
-      resolve();
-    }, maxWaitMs);
-  });
-  try {
-    const guardedWork: Promise<void> = work().catch((_err: Object): void => {});
-    await Promise.race<void>([
-      guardedWork,
-      timeoutPromise
-    ]);
-  } finally {
-    if (timeoutId !== -1) {
-      clearTimeout(timeoutId);
-      timeoutId = -1;
-    }
-  }
-  const elapsed = Date.now() - startedAt;
-  if (elapsed < minSettleMs) {
-    const remaining = minSettleMs - elapsed;
-    await new Promise<void>((resolve: () => void): void => {
-      setTimeout((): void => {
-        resolve();
-      }, remaining);
-    });
-  }
 }

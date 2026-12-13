@@ -6,6 +6,7 @@ import orbitPr4Test from './OrbitPr4.test';
 import orbitPr5Test from './OrbitPr5.test';
 import orbitPr6Test from './OrbitPr6.test';
 import orbitConversationAuditTest from './OrbitConversationAudit.test';
+import orbitEffortSliderTest from './OrbitEffortSlider.test';
 
 export default function testsuite(): void {
   orbitSmokeTest();
@@ -16,4 +17,5 @@ export default function testsuite(): void {
   orbitPr5Test();
   orbitPr6Test();
   orbitConversationAuditTest();
+  orbitEffortSliderTest();
 }

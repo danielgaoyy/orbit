@@ -66,9 +66,9 @@ import {
   resolveRelativeTimeSpec
 } from '../personal-agent/PersonalAgentBriefingModel';
 import {
-  OrbitPullRefreshController,
-  settleSettingsPullRefreshWork
-} from '../settings/OrbitSettingsNavModel';
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 
 const SIDEBAR_SEARCH_DEBOUNCE_MS: number = 140;
 
@@ -864,6 +864,24 @@ struct OrbitSidebarConversationRow {
             this.store.togglePinThread(this.conv.host_id, this.conv.agent.agent_id);
           })
 
+        MenuItem(() => {
+          this.renderMenuAction({
+            symbol: $r('sys.symbol.pencil_line'),
+            iconColor: ORBIT_COLOR.iconPrimary,
+            label: $r('app.string.header_rename_session')
+          });
+        })
+          .attributeModifier(orbitNativeHeaderMenuItem(false))
+          .onClick((): void => {
+            this.showSessionContextMenu = false;
+            this.store.triggerHapticPreset('selection');
+            this.store.openRenameSessionSheet(
+              this.conv.host_id,
+              this.conv.agent.agent_id,
+              this.conv.agent.title
+            );
+          })
+
         if (this.rowDisplayState.isUnread) {
           MenuItem(() => {
             this.renderMenuAction({
@@ -1022,16 +1040,41 @@ export struct FleetSidebar {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
-  @Local private isRefreshing: boolean = false;
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
   @Local private searchFocused: boolean = false;
   @Local private sidebarTimeAnchorMs: number = Date.now();
   private searchDebounceTimerId: number = -1;
   private readonly sortFilterMenuOpts: MenuOptions = orbitNativeMenuOptions(Placement.BottomRight);
   private readonly addProjectMenuOpts: MenuOptions = orbitNativeMenuOptions(Placement.BottomRight);
 
+  private currentRevalidateScope(): string {
+    return this.fleetStore.selectedHostId.length > 0 ? this.fleetStore.selectedHostId : '__fleet__';
+  }
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: this.currentRevalidateScope(),
+        focusCooldownMs: 10_000,
+        pollIntervalMs: 15_000,
+        shouldSkip: (): boolean => !this.shellStore.sidebarOpen || this.shellStore.isFullScreenPagePresented,
+        onRevalidate: async (): Promise<void> => {
+          this.sidebarTimeAnchorMs = Date.now();
+          await this.store.revalidateFleetAsync(false);
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
+
+  private syncAutoRevalidateVisibility(): void {
+    const visible = this.shellStore.sidebarOpen && !this.shellStore.isFullScreenPagePresented;
+    this.ensureAutoRevalidate().setVisible(visible);
+  }
+
   aboutToAppear(): void {
     this.sidebarTimeAnchorMs = Date.now();
+    this.syncAutoRevalidateVisibility();
   }
 
   aboutToDisappear(): void {
@@ -1040,18 +1083,13 @@ export struct FleetSidebar {
       this.searchFocused = false;
       this.store.shellStore.setTextInputFocused(false);
     }
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Monitor('fleetStore.selectedHostId')
   onSelectedHostChanged(_mon: IMonitor): void {
-    const scope = this.fleetStore.selectedHostId.length > 0
-      ? this.fleetStore.selectedHostId
-      : '__fleet__';
-    if (this.pullRefreshCtrl.onScopeChanged(scope)) {
-      this.isRefreshing = false;
-    }
+    this.autoRevalidate?.update({ scopeKey: this.currentRevalidateScope() });
   }
 
   @Monitor('fleetStore.fleetRevision', 'fleetStore.hostDetailRevision', 'fleetStore.sidebarView')
@@ -1059,11 +1097,12 @@ export struct FleetSidebar {
     this.sidebarTimeAnchorMs = Date.now();
   }
 
-  @Monitor('shellStore.sidebarOpen')
+  @Monitor('shellStore.sidebarOpen', 'shellStore.isFullScreenPagePresented')
   onSidebarOpenChanged(_mon: IMonitor): void {
     if (this.shellStore.sidebarOpen) {
       this.sidebarTimeAnchorMs = Date.now();
     }
+    this.syncAutoRevalidateVisibility();
   }
 
   private clearSearchDebounceTimer(): void {
@@ -1098,24 +1137,6 @@ export struct FleetSidebar {
     } else if (hadPending) {
       this.store.refreshSidebar();
     }
-  }
-
-  private handlePullRefresh(): void {
-    this.sidebarTimeAnchorMs = Date.now();
-    const scope = this.store.selectedHostId.length > 0
-      ? this.store.selectedHostId
-      : '__fleet__';
-    void this.pullRefreshCtrl.run(
-      scope,
-      async (): Promise<void> => {
-        await settleSettingsPullRefreshWork(async (): Promise<void> => {
-          await this.store.pullRefreshFleetAsync();
-        });
-      },
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
-      }
-    );
   }
 
   @Computed
@@ -1179,6 +1200,14 @@ export struct FleetSidebar {
     return this.searchFocused ? kb : 0;
   }
 
+  private singleHostFooterLabel(): string {
+    if (this.store.hosts.length === 0) {
+      return '';
+    }
+    const name = this.store.hosts[0].display_name.trim();
+    return name.length > 0 ? name : this.store.hosts[0].host_id;
+  }
+
   private fleetHealthDotColor(health: OrbitFleetHealthSummary): ResourceColor {
     if (health.totalCount > 0 && health.onlineCount === health.totalCount) {
       return ORBIT_COLOR.statusDirect;
@@ -1187,16 +1216,6 @@ export struct FleetSidebar {
       return ORBIT_COLOR.statusWarning;
     }
     return ORBIT_COLOR.statusDanger;
-  }
-
-  private fleetHealthPillLabel(health: OrbitFleetHealthSummary): ResourceStr {
-    if (health.totalCount > 1) {
-      return `${health.onlineCount}/${health.totalCount}`;
-    }
-    if (health.connectingCount > 0) {
-      return $r('app.string.conn_connecting');
-    }
-    return $r('app.string.conn_offline');
   }
 
   private fleetHealthA11yLabel(health: OrbitFleetHealthSummary): Resource {
@@ -1270,11 +1289,8 @@ export struct FleetSidebar {
   @Builder
   private renderFilterSortMenu() {
     Menu() {
-      MenuItemGroup({
-        header: () => {
-          this.renderMenuHeader($r('app.string.sidebar_sortBy'), true);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.sidebar_sortBy'), true);
         MenuItem(() => {
           this.renderMenuAction({
             symbol: $r('sys.symbol.clock'),
@@ -1320,11 +1336,8 @@ export struct FleetSidebar {
           })
       }
 
-      MenuItemGroup({
-        header: () => {
-          this.renderMenuHeader($r('app.string.sidebar_show'), false);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.sidebar_show'), false);
         MenuItem(() => {
           this.renderMenuAction({
             symbol: $r('sys.symbol.list_bullet'),
@@ -1378,11 +1391,8 @@ export struct FleetSidebar {
   @Builder
   private renderAddProjectHostMenu() {
     Menu() {
-      MenuItemGroup({
-        header: () => {
-          this.renderMenuHeader($r('app.string.sidebar_add_project_from'), true);
-        }
-      }) {
+      MenuItemGroup() {
+        this.renderMenuHeader($r('app.string.sidebar_add_project_from'), true);
         ForEach(
           this.store.hosts,
           (host: HostCardDto) => {
@@ -1809,8 +1819,26 @@ export struct FleetSidebar {
 
   build() {
     Column() {
-      // 1. Search + New Conversation Row (aligned with Stage Header topBarRowHeightVp datum across font scales)
+      // 1. Sidebar Collapse + Search + New Conversation Row (aligned with Stage Header topBarRowHeightVp datum across font scales)
       Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.open_sidebar'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: ORBIT_COLOR.iconPrimary,
+          accessibilityLabel: this.shellStore.breakpoint === 'sm'
+            ? $r('app.string.sidebar_closeDrawerAria')
+            : $r('app.string.sidebar_collapseSidebarAria'),
+          triggerHaptic: false,
+          onAction: (): void => {
+            if (this.store.shellStore.shouldSuppressSidebarTap()) {
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.toggleSidebar();
+          }
+        })
+
         Search({
           value: this.store.sidebarSearchQuery,
           placeholder: $r('app.string.sidebar_search')
@@ -1925,8 +1953,7 @@ export struct FleetSidebar {
       } else {
         this.renderPrimaryNavEntries()
 
-        Refresh({ refreshing: $$this.isRefreshing }) {
-          List() {
+        List() {
             if (this.fleetStore.sidebarAttentionRows.length > 0) {
               ListItem() {
                 this.renderSidebarSectionHeader(
@@ -2074,7 +2101,7 @@ export struct FleetSidebar {
           }
           .cachedCount(5)
           .width('100%')
-          .height('100%')
+          .layoutWeight(1)
           .clip(true)
           .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(16) })
           .scrollBar(BarState.Auto)
@@ -2087,21 +2114,19 @@ export struct FleetSidebar {
               }
             }
           )
-        }
-        .pullToRefresh(true)
-        .width('100%')
-        .layoutWeight(1)
-        .onRefreshing((): void => {
-          this.handlePullRefresh();
-        })
       }
 
-      // 3. Thumb-Zone Bottom Bar (Desktop Parity: [ Settings ] [ Conditional Fleet Health Pill ]):
+      // 3. Thumb-Zone Bottom Bar (Native HarmonyOS: [ Host / Fleet Status ] [ Circular Settings Button ]):
+      Divider()
+        .strokeWidth(OrbitTokens.HAIRLINE)
+        .color(ORBIT_COLOR.hairline)
+        .margin({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+
       Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
-        Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        if (this.store.hosts.length === 0) {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            SymbolGlyph($r('sys.symbol.gearshape'))
-              .fontSize(18)
+            SymbolGlyph($r('sys.symbol.externaldrive'))
+              .fontSize(16)
               .minFontScale(1)
               .maxFontScale(1)
               .fontWeight(FontWeight.Normal)
@@ -2109,116 +2134,31 @@ export struct FleetSidebar {
               .renderingStrategy(SymbolRenderingStrategy.SINGLE)
               .flexShrink(0)
               .accessibilityLevel('no')
-            Text($r('app.string.nav_settings'))
+
+            Text($r('app.string.sidebar_pairHostAria'))
               .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-        .layoutWeight(1)
-        .constraintSize({
-          minWidth: OrbitTokens.HIT_COMPACT,
-          minHeight: OrbitTokens.HIT_COMPACT
-        })
-        .padding({
-          left: OrbitTokens.SPACE_MD,
-          right: OrbitTokens.SPACE_MD,
-          top: OrbitTokens.SPACE_XS,
-          bottom: OrbitTokens.SPACE_XS
-        })
-        .backgroundColor(ORBIT_COLOR.subtleSurface)
-        .hoverEffect(HoverEffect.Highlight)
-        .accessibilityText($r('app.string.sidebar_settingsAndHostsAria'))
-        .onClick((): void => {
-          if (this.store.shellStore.shouldSuppressSidebarTap()) {
-            return;
-          }
-          dismissHarmonyKeyboard(this.getUIContext());
-          this.store.openHostSettings();
-        }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
-        if (this.fleetHealth.showPill) {
-          Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: 6 }) {
-              Row()
-                .width(OrbitTokens.DOT_SIZE)
-                .height(OrbitTokens.DOT_SIZE)
-                .borderRadius(3)
-                .backgroundColor(this.fleetHealthDotColor(this.fleetHealth))
-                .flexShrink(0)
-                .accessibilityLevel('no')
-              Text(this.fleetHealthPillLabel(this.fleetHealth))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                .fontFeature(this.fleetHealth.totalCount > 1 ? '"tnum" 1' : 'normal')
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ minWidth: 0 })
-                .flexShrink(this.fleetHealth.totalCount > 1 ? 0 : 1)
-            }
-            .constraintSize({ maxWidth: '100%' })
-            .alignItems(VerticalAlign.Center)
-            .clip(true)
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(12)
+              .minFontScale(1)
+              .maxFontScale(1)
+              .fontColor([ORBIT_COLOR.fgFaint])
+              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+              .flexShrink(0)
+              .accessibilityLevel('no')
           }
-          .constraintSize({
-            minHeight: OrbitTokens.HIT_COMPACT,
-            maxWidth: this.fleetHealth.totalCount > 1 ? '42%' : '38%'
-          })
-          .flexShrink(this.fleetHealth.totalCount > 1 ? 0 : 1)
-          .padding({
-            left: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y,
-            right: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y,
-            top: OrbitTokens.SPACE_XS,
-            bottom: OrbitTokens.SPACE_XS
-          })
-          .backgroundColor(ORBIT_COLOR.subtleSurface)
+          .layoutWeight(1)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
           .hoverEffect(HoverEffect.Highlight)
-          .accessibilityText(this.fleetHealthA11yLabel(this.fleetHealth))
-          .onClick((): void => {
-            if (this.store.shellStore.shouldSuppressSidebarTap()) {
-              return;
-            }
-            dismissHarmonyKeyboard(this.getUIContext());
-            this.store.openHostSettings('hosts');
-          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-        } else if (this.store.hosts.length === 0) {
-          Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.externaldrive'))
-                .fontSize(15)
-                .minFontScale(1)
-                .maxFontScale(1)
-                .fontWeight(FontWeight.Normal)
-                .fontColor([ORBIT_COLOR.iconSecondary])
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                .flexShrink(0)
-                .accessibilityLevel('no')
-              Text($r('app.string.sidebar_noHostShort'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ minWidth: 0 })
-                .flexShrink(1)
-            }
-            .constraintSize({ maxWidth: '100%' })
-            .alignItems(VerticalAlign.Center)
-            .clip(true)
-          }
-          .constraintSize({
-            minHeight: OrbitTokens.HIT_COMPACT,
-            maxWidth: '45%'
-          })
-          .flexShrink(1)
-          .padding({
-            left: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y,
-            right: OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y,
-            top: OrbitTokens.SPACE_XS,
-            bottom: OrbitTokens.SPACE_XS
-          })
-          .backgroundColor(ORBIT_COLOR.subtleSurface)
-          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
           .accessibilityText($r('app.string.sidebar_pairHostAria'))
           .onClick((): void => {
             if (this.store.shellStore.shouldSuppressSidebarTap()) {
@@ -2227,7 +2167,85 @@ export struct FleetSidebar {
             dismissHarmonyKeyboard(this.getUIContext());
             this.store.openHostSettings('pair_host');
           }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+        } else {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Row()
+              .width(OrbitTokens.DOT_SIZE_LG)
+              .height(OrbitTokens.DOT_SIZE_LG)
+              .borderRadius(OrbitTokens.DOT_SIZE_LG / 2)
+              .backgroundColor(this.fleetHealthDotColor(this.fleetHealth))
+              .flexShrink(0)
+              .accessibilityLevel('no')
+
+            if (this.fleetHealth.totalCount > 1) {
+              Text(
+                $r(
+                  'app.string.sidebar_hostsOnlineShort',
+                  this.fleetHealth.onlineCount,
+                  this.fleetHealth.totalCount
+                )
+              )
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                .fontFeature('"tnum" 1')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            } else {
+              Text(this.singleHostFooterLabel())
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .flexShrink(1)
+                .constraintSize({ minWidth: 0 })
+
+              if (this.fleetHealth.onlineCount === 0) {
+                Text(
+                  this.fleetHealth.connectingCount > 0
+                    ? $r('app.string.conn_connecting')
+                    : $r('app.string.conn_offline')
+                )
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Normal))
+                  .maxLines(1)
+                  .flexShrink(0)
+              }
+
+              Blank()
+            }
+          }
+          .layoutWeight(1)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityText(this.fleetHealthA11yLabel(this.fleetHealth))
+          .onClick((): void => {
+            if (this.store.shellStore.shouldSuppressSidebarTap()) {
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings('hosts');
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
+
+        OrbitHeaderIconButton({
+          symbol: $r('sys.symbol.gearshape'),
+          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+          iconWeight: FontWeight.Normal,
+          iconColor: ORBIT_COLOR.iconPrimary,
+          accessibilityLabel: $r('app.string.nav_settings'),
+          triggerHaptic: false,
+          onAction: (): void => {
+            if (this.store.shellStore.shouldSuppressSidebarTap()) {
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.store.openHostSettings();
+          }
+        })
       }
       .width('100%')
       .padding({

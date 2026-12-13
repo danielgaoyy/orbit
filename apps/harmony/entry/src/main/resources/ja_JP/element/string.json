@@ -26,7 +26,11 @@
     },
     {
       "name": "a11y_context_occupancy",
-      "value": "コンテキストウィンドウ %d%% 使用中"
+      "value": "コンテキストウィンドウ %d% 使用中"
+    },
+    {
+      "name": "a11y_effort_slider",
+      "value": "思考レベルスライダー、現在 %s"
     },
     {
       "name": "a11y_exec_env_local",
@@ -119,6 +123,10 @@
     {
       "name": "a11y_send_long_press_hint",
       "value": "長押しで誘導・キュー・停止を選択"
+    },
+    {
+      "name": "a11y_session_telemetry",
+      "value": "セッションのコンテキストとクォータ"
     },
     {
       "name": "a11y_show_line_numbers",
@@ -3849,6 +3857,14 @@
       "value": "%1$s が %2$d ms で応答しました"
     },
     {
+      "name": "settings_action_failed",
+      "value": "操作に失敗しました"
+    },
+    {
+      "name": "settings_action_failed_detail",
+      "value": "操作に失敗しました: %s"
+    },
+    {
       "name": "settings_agents_cli_update_failed_detail",
       "value": "CLI の更新に失敗しました: %s"
     },
@@ -3882,11 +3898,11 @@
     },
     {
       "name": "settings_agents_models_subtitle",
-      "value": "プロバイダー・既定モデル・ACP レジストリ"
+      "value": "プロバイダー・既定モデル・思考深度"
     },
     {
       "name": "settings_agents_no_catalogs",
-      "value": "ホストに接続して下にスワイプするとプロバイダーのモデル一覧を確認できます。"
+      "value": "ホストに接続するとプロバイダーのモデル一覧が自動的に同期されます。"
     },
     {
       "name": "settings_agents_no_models",
@@ -3973,6 +3989,14 @@
       "value": "%d 台のホストのリレー設定を更新しました。"
     },
     {
+      "name": "settings_apply_relay_fleet_failed",
+      "value": "全ホストへのリレー適用に失敗しました"
+    },
+    {
+      "name": "settings_apply_relay_fleet_failed_detail",
+      "value": "リレーの適用に失敗しました: %s"
+    },
+    {
       "name": "settings_archived_count_summary",
       "value": "%d 件アーカイブ済み"
     },
@@ -3985,8 +4009,24 @@
       "value": "ペアリング URI をコピー"
     },
     {
+      "name": "settings_default_permission_failed",
+      "value": "デフォルト権限モードの更新に失敗しました"
+    },
+    {
+      "name": "settings_default_permission_failed_detail",
+      "value": "デフォルト権限モードの更新に失敗しました: %s"
+    },
+    {
       "name": "settings_direct_endpoint_placeholder",
       "value": "ws://192.168.1.x:6868/ws"
+    },
+    {
+      "name": "settings_export_pairing_failed",
+      "value": "ペアリング QR の生成に失敗しました"
+    },
+    {
+      "name": "settings_export_pairing_failed_detail",
+      "value": "ペアリング QR の生成に失敗しました: %s"
     },
     {
       "name": "settings_ext_scope_host",
@@ -4025,10 +4065,6 @@
       "value": "キーボード右下の改行キーを送信ボタンとして使います"
     },
     {
-      "name": "settings_general_language_hint",
-      "value": "変更は保存され、対応画面に即時反映されます。"
-    },
-    {
       "name": "settings_general_language_section",
       "value": "表示言語"
     },
@@ -4038,7 +4074,7 @@
     },
     {
       "name": "settings_group_agents_safety",
-      "value": "エージェントと安全"
+      "value": "エージェントと使用量"
     },
     {
       "name": "settings_group_context_extensions",
@@ -4130,7 +4166,7 @@
     },
     {
       "name": "settings_hosts_active_badge",
-      "value": "使用中"
+      "value": "デフォルト"
     },
     {
       "name": "settings_hosts_count_summary",
@@ -4313,12 +4349,8 @@
       "value": "ペアリング URI 入力欄"
     },
     {
-      "name": "settings_pairing_uri_label",
-      "value": "ペアリング URI"
-    },
-    {
       "name": "settings_pairing_uri_placeholder",
-      "value": "orbit://pair/…"
+      "value": "orbit://pair/… を入力または貼り付け"
     },
     {
       "name": "settings_permissions_subtitle",
@@ -4669,10 +4701,6 @@
       "value": "未回復のエラーがある場合を除き、すべて折りたたみます。"
     },
     {
-      "name": "settings_stepDisplayDesc",
-      "value": "思考とツールステップグループ外枠の展開方法を制御します。以前の手順や各詳細は折りたたまれたままになります。"
-    },
-    {
       "name": "settings_stepDisplayExpanded",
       "value": "常に展開"
     },
@@ -4894,7 +4922,7 @@
     },
     {
       "name": "settings_usage_left_pct",
-      "value": "残り %d%%"
+      "value": "残り %d%"
     },
     {
       "name": "settings_usage_live_quotas",
@@ -4930,7 +4958,7 @@
     },
     {
       "name": "settings_usage_subtitle",
-      "value": "トークン履歴・コスト分析・クォータ"
+      "value": "全ホストのリアルタイム割当"
     },
     {
       "name": "settings_usage_summary_section",
@@ -5207,6 +5235,10 @@
     {
       "name": "sidebar_hostsOnline",
       "value": "%2$d 台中 %1$d 台オンライン · ホスト管理"
+    },
+    {
+      "name": "sidebar_hostsOnlineShort",
+      "value": "%d/%d 台オンライン"
     },
     {
       "name": "sidebar_manageHosts",
@@ -5525,40 +5557,40 @@
       "value": "コマンド %s はここでは利用できません"
     },
     {
-      "name": "stage_activity_awaiting_subagents",
-      "value": "サブエージェント %d 件承認待ち"
-    },
-    {
-      "name": "stage_activity_awaiting_subagents_plural",
-      "value": "サブエージェント %d 件承認待ち"
-    },
-    {
-      "name": "stage_activity_background_tasks",
+      "name": "stage_activityBgTaskRunningMany",
       "value": "バックグラウンドタスク %d 件実行中"
     },
     {
-      "name": "stage_activity_background_tasks_plural",
-      "value": "バックグラウンドタスク %d 件実行中"
+      "name": "stage_activityBgTaskRunningOne",
+      "value": "バックグラウンドタスク 1 件実行中"
     },
     {
-      "name": "stage_activity_goal",
+      "name": "stage_activityGoalActive",
       "value": "目標実行中"
     },
     {
-      "name": "stage_activity_running_subagents",
+      "name": "stage_activitySubagentAwaitingMany",
+      "value": "サブエージェント %d 件承認待ち"
+    },
+    {
+      "name": "stage_activitySubagentAwaitingOne",
+      "value": "サブエージェント 1 件承認待ち"
+    },
+    {
+      "name": "stage_activitySubagentRunningMany",
       "value": "サブエージェント %d 件実行中"
     },
     {
-      "name": "stage_activity_running_subagents_plural",
-      "value": "サブエージェント %d 件実行中"
+      "name": "stage_activitySubagentRunningOne",
+      "value": "サブエージェント 1 件実行中"
     },
     {
-      "name": "stage_activity_timers",
+      "name": "stage_activityTimerWaitingMany",
       "value": "タイマー %d 件待機中"
     },
     {
-      "name": "stage_activity_timers_plural",
-      "value": "タイマー %d 件待機中"
+      "name": "stage_activityTimerWaitingOne",
+      "value": "タイマー 1 件待機中"
     },
     {
       "name": "stage_anchor_not_supported",
@@ -5981,6 +6013,50 @@
       "value": "パスフレーズ不要の即時解除"
     },
     {
+      "name": "telemetry_cache_hit_badge",
+      "value": "キャッシュ %s"
+    },
+    {
+      "name": "telemetry_compact_short",
+      "value": "圧縮"
+    },
+    {
+      "name": "telemetry_empty_state",
+      "value": "使用量・クォータ情報はまだありません"
+    },
+    {
+      "name": "telemetry_quota_remaining_badge",
+      "value": "残り"
+    },
+    {
+      "name": "telemetry_quota_resets_in",
+      "value": "%s後にリセット"
+    },
+    {
+      "name": "telemetry_remaining_tokens",
+      "value": "残り %s"
+    },
+    {
+      "name": "telemetry_session_tokens_title",
+      "value": "セッション Token"
+    },
+    {
+      "name": "telemetry_tokens_cache_read",
+      "value": "キャッシュ読取"
+    },
+    {
+      "name": "telemetry_tokens_input",
+      "value": "入力"
+    },
+    {
+      "name": "telemetry_tokens_output",
+      "value": "出力"
+    },
+    {
+      "name": "telemetry_used_pct",
+      "value": "使用 %s"
+    },
+    {
       "name": "terminal_buffer_empty",
       "value": "ターミナルバッファが空です"
     },
@@ -6165,12 +6241,40 @@
       "value": "ピアへの指示を入力してください"
     },
     {
+      "name": "toast_host_config_saved",
+      "value": "ホスト設定を保存しました"
+    },
+    {
+      "name": "toast_host_route_saved",
+      "value": "ホストの接続設定を保存して再接続します"
+    },
+    {
+      "name": "toast_native_core_unavailable",
+      "value": "プレビュー環境ではネイティブコアを利用できません"
+    },
+    {
       "name": "toast_no_pair_uri_clipboard",
       "value": "クリップボードに orbit://pair URI が見つかりません"
     },
     {
+      "name": "toast_pair_host_failed",
+      "value": "ホストのペアリングに失敗しました"
+    },
+    {
+      "name": "toast_pair_host_failed_detail",
+      "value": "ホストのペアリングに失敗しました: %s"
+    },
+    {
+      "name": "toast_pair_host_success",
+      "value": "%s とペアリングしました"
+    },
+    {
       "name": "toast_pair_or_select_host_first",
       "value": "先にホストをペアリングまたは選択してください"
+    },
+    {
+      "name": "toast_qr_scanner_unavailable",
+      "value": "QR スキャナーを利用できません"
     },
     {
       "name": "toast_rebase_aborted",

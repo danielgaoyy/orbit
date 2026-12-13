@@ -8,6 +8,10 @@ import {
   openExternalWebUrl
 } from '../../model/OrbitDeviceBridge';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import {
+  OrbitAutoRevalidateController,
+  createOrbitAutoRevalidateController
+} from '../../model/OrbitAutoRevalidate';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
@@ -59,14 +63,39 @@ export struct WorkspaceScriptsSheet {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   private readonly fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   private lastTargetSig: string = '';
+  private autoRevalidate: OrbitAutoRevalidateController | null = null;
+  private sheetMounted: boolean = false;
+
+  private ensureAutoRevalidate(): OrbitAutoRevalidateController {
+    if (this.autoRevalidate === null) {
+      this.autoRevalidate = createOrbitAutoRevalidateController({
+        scopeKey: `workspace_scripts:${this.targetSig()}`,
+        focusCooldownMs: 12_000,
+        pollIntervalMs: 30_000,
+        shouldSkip: (): boolean =>
+          !this.sheetMounted || this.hostId.trim().length === 0 || this.workspaceId.trim().length === 0,
+        onRevalidate: async (): Promise<void> => {
+          this.refreshScripts();
+        }
+      });
+    }
+    return this.autoRevalidate;
+  }
 
   private targetSig(): string {
     return `${this.hostId}|${this.workspaceId}`;
   }
 
   aboutToAppear(): void {
+    this.sheetMounted = true;
     this.lastTargetSig = this.targetSig();
-    this.refreshScripts();
+    this.ensureAutoRevalidate().setVisible(true);
+  }
+
+  aboutToDisappear(): void {
+    this.sheetMounted = false;
+    this.autoRevalidate?.dispose();
+    this.autoRevalidate = null;
   }
 
   @Monitor('hostId', 'workspaceId')
@@ -171,21 +200,6 @@ export struct WorkspaceScriptsSheet {
   }
 
   @Builder
-  private renderHeaderRefreshAction(): void {
-    OrbitHeaderIconButton({
-      symbol: $r('sys.symbol.arrow_clockwise'),
-      iconSize: 18,
-      iconColor: ORBIT_COLOR.iconPrimary,
-      accessibilityLabel: $r('app.string.action_refresh'),
-      buttonSize: OrbitTokens.HIT_COMPACT,
-      showFallbackBorder: false,
-      onAction: (): void => {
-        this.refreshScripts();
-      }
-    })
-  }
-
-  @Builder
   private renderMenuAction(params: OrbitMenuActionParams): void {
     OrbitMenuActionRow({
       icon: params.icon,
@@ -236,9 +250,6 @@ export struct WorkspaceScriptsSheet {
         title: $r('app.string.scripts_title'),
         subtitle: this.title.length > 0 ? this.title : this.workspaceId,
         subtitleMono: true,
-        trailingActions: (): void => {
-          this.renderHeaderRefreshAction();
-        },
         onClose: (): void => {
           dismissHarmonyKeyboard(this.getUIContext());
           this.onClose();
@@ -462,8 +473,9 @@ export struct WorkspaceScriptsSheet {
           left: OrbitTokens.SPACE_LG,
           right: OrbitTokens.SPACE_LG,
           top: OrbitTokens.SPACE_MD,
-          bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
+          bottom: 0
         })
+        .contentEndOffset(Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp))
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }

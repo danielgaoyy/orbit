@@ -72,6 +72,7 @@ import {
 } from '../shell/DrawerGestureLogic';
 import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
+import { isDirectImagePreviewPath } from '../stage/StageLinkLogic';
 
 const INITIAL_DIFF_LINE_CAP: number = 120;
 const MAX_DIFF_CONTENT_WIDTH_VP: number = 4400;
@@ -2775,7 +2776,16 @@ export struct OrbitScopedFilesTabView {
                     .accessibilityGroup(true)
                     .onClick(() => {
                       dismissHarmonyKeyboard(this.getUIContext());
-                      this.setActivePreviewPath(ri.item.path);
+                      if (isDirectImagePreviewPath(ri.item.path)) {
+                        this.store.openWorkspaceImagePreview(
+                          this.tab.hostId,
+                          this.tab.cwd ?? '',
+                          ri.item.path,
+                          true
+                        );
+                      } else {
+                        this.setActivePreviewPath(ri.item.path);
+                      }
                     })
                   }
                 })
@@ -2926,6 +2936,13 @@ export struct OrbitScopedFilesTabView {
                     dismissHarmonyKeyboard(this.getUIContext());
                     if (ri.item.isDir) {
                       this.navigateToDirectory(ri.item.fullPath);
+                    } else if (isDirectImagePreviewPath(ri.item.fullPath)) {
+                      this.store.openWorkspaceImagePreview(
+                        this.tab.hostId,
+                        this.tab.cwd ?? '',
+                        ri.item.fullPath,
+                        true
+                      );
                     } else {
                       this.setActivePreviewPath(ri.item.fullPath);
                     }

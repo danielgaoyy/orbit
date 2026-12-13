@@ -434,7 +434,11 @@ fun StreamStageScreen(
             } else {
                 null
             }
-            if (mediaKind == OrbitNativeMediaKind.IMAGE && currentHostId.isNotBlank()) {
+            if (
+                startLine == null &&
+                currentHostId.isNotBlank() &&
+                (mediaKind == OrbitNativeMediaKind.IMAGE || isDirectImagePreviewPath(path))
+            ) {
                 galleryRequest = PromptGalleryRequest(
                     hostId = currentHostId,
                     cwd = ui.activeCwd,
@@ -1176,7 +1180,25 @@ fun StreamStageScreen(
             }
         }
     }
-    val rowOpenDiffFile = remember(onOpenDiffForFile) { { filePath: String -> onOpenDiffForFile(filePath) } }
+    val rowOpenDiffFile = remember(onOpenDiffForFile, currentHostId, ui.activeCwd) {
+        { filePath: String ->
+            if (currentHostId.isNotBlank() && isDirectImagePreviewPath(filePath)) {
+                galleryRequest = PromptGalleryRequest(
+                    hostId = currentHostId,
+                    cwd = ui.activeCwd,
+                    items = listOf(
+                        PromptGalleryItem(
+                            path = filePath,
+                            label = OrbitFormatters.shortPath(filePath),
+                        ),
+                    ),
+                    initialIndex = 0,
+                )
+            } else {
+                onOpenDiffForFile(filePath)
+            }
+        }
+    }
     val rowQuoteDiffLine = remember(store) {
         { path: String, lineLabel: String, content: String ->
             store.addQuotedDiffLine(path, lineLabel, content)
@@ -1772,6 +1794,7 @@ internal fun StageDisplayRowItem(
                 describeStep = { store.describeStep(it, activeCwd) },
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
+                onOpenFilePath = onOpenFileBadge,
                 stepDisplayMode = stepDisplayMode,
                 onInterruptDeliver = onInterruptDeliver,
                 currentHostId = hostId,
@@ -1790,6 +1813,7 @@ internal fun StageDisplayRowItem(
                 describeStep = { store.describeStep(it, activeCwd) },
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
+                onOpenFilePath = onOpenFileBadge,
             )
         }
 

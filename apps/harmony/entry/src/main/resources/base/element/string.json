@@ -2517,6 +2517,10 @@
       "value": "Hide hidden"
     },
     {
+      "name": "files_image_load_failed",
+      "value": "Unable to load image"
+    },
+    {
       "name": "files_image_readonly_preview",
       "value": "Image preview (read-only)"
     },
@@ -5218,23 +5222,23 @@
     },
     {
       "name": "stage_activity_awaiting_subagents",
-      "value": "%d subagent waiting for approval"
+      "value": "%d subagent awaiting approval"
     },
     {
       "name": "stage_activity_awaiting_subagents_plural",
-      "value": "%d subagents waiting for approval"
+      "value": "%d subagents awaiting approval"
     },
     {
       "name": "stage_activity_background_tasks",
-      "value": "%d background task"
+      "value": "%d background task running"
     },
     {
       "name": "stage_activity_background_tasks_plural",
-      "value": "%d background tasks"
+      "value": "%d background tasks running"
     },
     {
       "name": "stage_activity_goal",
-      "value": "Autonomous goal running"
+      "value": "Goal active"
     },
     {
       "name": "stage_activity_running_subagents",
@@ -5246,11 +5250,11 @@
     },
     {
       "name": "stage_activity_timers",
-      "value": "%d timer armed"
+      "value": "%d timer waiting"
     },
     {
       "name": "stage_activity_timers_plural",
-      "value": "%d timers armed"
+      "value": "%d timers waiting"
     },
     {
       "name": "stage_anchor_not_supported",

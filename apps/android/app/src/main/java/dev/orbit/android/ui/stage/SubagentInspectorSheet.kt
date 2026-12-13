@@ -854,13 +854,27 @@ internal fun SubagentInspectorSheet(
                 uriHandler = uriHandler,
                 onOpenWorkspaceFile = { path, startLine, endLine ->
                     if (target.effectiveHostId.isNotBlank()) {
-                        inlineFilePreview = StageFilePreviewRequest(
-                            hostId = target.effectiveHostId,
-                            cwd = cwdSnapshot,
-                            path = path,
-                            startLine = startLine,
-                            endLine = endLine,
-                        )
+                        if (startLine == null && isDirectImagePreviewPath(path)) {
+                            galleryRequest = PromptGalleryRequest(
+                                hostId = target.effectiveHostId,
+                                cwd = cwdSnapshot,
+                                items = listOf(
+                                    PromptGalleryItem(
+                                        path = path,
+                                        label = OrbitFormatters.shortPath(path),
+                                    ),
+                                ),
+                                initialIndex = 0,
+                            )
+                        } else {
+                            inlineFilePreview = StageFilePreviewRequest(
+                                hostId = target.effectiveHostId,
+                                cwd = cwdSnapshot,
+                                path = path,
+                                startLine = startLine,
+                                endLine = endLine,
+                            )
+                        }
                     }
                 },
                 onCopyFallback = { fallback ->
@@ -920,18 +934,32 @@ internal fun SubagentInspectorSheet(
     }
     val onOpenDiffFileRow: (String) -> Unit = remember(target.effectiveHostId, effectiveCwd) {
         { filePath ->
-            val openDiff = latestOnOpenDiffFile
-            if (openDiff != null && latestWorkspaceMatchesActive) {
-                latestOnDismiss()
-                openDiff(filePath)
-            } else if (target.effectiveHostId.isNotBlank()) {
-                inlineFilePreview = StageFilePreviewRequest(
+            if (target.effectiveHostId.isNotBlank() && isDirectImagePreviewPath(filePath)) {
+                galleryRequest = PromptGalleryRequest(
                     hostId = target.effectiveHostId,
                     cwd = effectiveCwd,
-                    path = filePath,
-                    startLine = null,
-                    endLine = null,
+                    items = listOf(
+                        PromptGalleryItem(
+                            path = filePath,
+                            label = OrbitFormatters.shortPath(filePath),
+                        ),
+                    ),
+                    initialIndex = 0,
                 )
+            } else {
+                val openDiff = latestOnOpenDiffFile
+                if (openDiff != null && latestWorkspaceMatchesActive) {
+                    latestOnDismiss()
+                    openDiff(filePath)
+                } else if (target.effectiveHostId.isNotBlank()) {
+                    inlineFilePreview = StageFilePreviewRequest(
+                        hostId = target.effectiveHostId,
+                        cwd = effectiveCwd,
+                        path = filePath,
+                        startLine = null,
+                        endLine = null,
+                    )
+                }
             }
         }
     }

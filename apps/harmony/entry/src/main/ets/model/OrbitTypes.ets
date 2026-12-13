@@ -1392,9 +1392,22 @@ export function resolveSubagentDirectParentAgentId(
   return fallbackRootAgentId.trim();
 }
 
+export interface SessionBackgroundTaskDto {
+  id: string;
+  kind: string;
+  title: string;
+  subtitle: string;
+  status: string;
+  started_at_ms?: number | null;
+  command?: string | null;
+  output_preview?: string | null;
+  log_path?: string | null;
+}
+
 export interface SessionInsightsDto {
   outline_prompts?: SessionOutlinePromptDto[];
   plan_steps?: SessionPlanStepDto[];
+  background_tasks?: SessionBackgroundTaskDto[];
   subagents?: SessionSubagentEntryDto[];
   detected_local_urls?: string[];
 }

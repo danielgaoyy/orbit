@@ -3474,6 +3474,20 @@ struct StageScopedConversationView: View {
             onQuoteReply: { _, text in handleScopedQuote(text) },
             onOpenFile: { path, line, endLine in handleScopedOpenFile(path: path, line: line, endLine: endLine) },
             onOpenDiff: { path in handleScopedOpenFile(path: path, line: nil, endLine: nil) },
+            onOpenDirectImage: { reqHostId, reqCwd, path in
+                imageGalleryPresentation = PromptImageGalleryPresentation(
+                    items: [
+                        OrbitPromptImageGalleryItem(
+                            index: 0,
+                            path: path,
+                            label: OrbitFormatters.shortPath(path),
+                            hostId: reqHostId,
+                            cwd: reqCwd
+                        )
+                    ],
+                    initialIndex: 0
+                )
+            },
             onNavigateAgent: { hId, aId in
                 if let onNavigateAgent {
                     onNavigateAgent(hId, aId)
@@ -3585,13 +3599,33 @@ struct StageScopedConversationView: View {
         }
     }
 
-    private func handleScopedOpenFile(path: String?, line: Int?, endLine: Int?) {
+    private func handleScopedOpenFile(
+        path: String?,
+        line: Int?,
+        endLine: Int?,
+        forceFileSheet: Bool = false
+    ) {
         guard let rawPath = path?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawPath.isEmpty,
               !hostId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
         }
         let resolved = OrbitPathLogic.resolveWorkspaceFilePath(rawPath, rootCwd: activeCwd)
+        if !forceFileSheet, line == nil, OrbitPathLogic.isDirectImagePreviewPath(resolved) {
+            imageGalleryPresentation = PromptImageGalleryPresentation(
+                items: [
+                    OrbitPromptImageGalleryItem(
+                        index: 0,
+                        path: resolved,
+                        label: OrbitFormatters.shortPath(resolved),
+                        hostId: hostId,
+                        cwd: activeCwd
+                    )
+                ],
+                initialIndex: 0
+            )
+            return
+        }
         filePreviewRequest = ScopedStageFilePreviewRequest(
             hostId: hostId,
             cwd: activeCwd,
@@ -3852,7 +3886,7 @@ struct StageScopedConversationView: View {
                 onOpenFile: { path in
                     imageGalleryPresentation = nil
                     DispatchQueue.main.async {
-                        actions.openWorkspaceFiles(initialPath: path, line: nil, forceFileViewer: true)
+                        handleScopedOpenFile(path: path, line: nil, endLine: nil, forceFileSheet: true)
                     }
                 },
                 onDismiss: {

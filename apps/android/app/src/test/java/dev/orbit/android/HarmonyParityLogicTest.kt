@@ -28,6 +28,7 @@ import dev.orbit.android.ui.stage.computeOlderPrefetchThresholdRows
 import dev.orbit.android.ui.stage.computeStepGroupAutoCollapseHold
 import dev.orbit.android.ui.stage.hasProviderSubagentTurnContent
 import dev.orbit.android.ui.stage.isAgentMessageDelegatedBubble
+import dev.orbit.android.ui.stage.isDirectImagePreviewPath
 import dev.orbit.android.ui.stage.isHiddenWakeupLabel
 import dev.orbit.android.ui.stage.isProjectedProviderSubagentPromptOnly
 import dev.orbit.android.ui.stage.isStepGroupAutoExpandCandidate
@@ -127,6 +128,14 @@ class HarmonyParityLogicTest {
             activeCwd = "/Users/dev/orbit",
         )
         assertEquals("apps/android/Main.kt", resolved)
+
+        // Direct raster image preview classification (excludes SVG which daemon serves as XML text)
+        assertTrue(isDirectImagePreviewPath("screenshots/home.PNG"))
+        assertTrue(isDirectImagePreviewPath("assets/banner.webp?v=2"))
+        assertTrue(isDirectImagePreviewPath("captures/img.heic"))
+        assertFalse(isDirectImagePreviewPath("icons/logo.svg"))
+        assertFalse(isDirectImagePreviewPath("apps/android/Main.kt"))
+        assertFalse(isDirectImagePreviewPath(""))
     }
 
     @Test

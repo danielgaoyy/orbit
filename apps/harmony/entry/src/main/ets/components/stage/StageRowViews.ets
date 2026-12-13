@@ -58,6 +58,13 @@ import {
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
+import {
+  EMPTY_STAGE_ACTIVITY_WAVE_MODEL,
+  StageActivityWaveModel,
+  isAgentCardForegroundRunning,
+  summarizeStageActivityWave
+} from './StageActivityWaveLogic';
+import { StageActivityWaveRow } from './StageActivityWaveRow';
 
 // Copy & Fork are 36vp (`CONTROL_SM`) separated by 4vp (`SPACE_XS`) => 40vp center-to-center.
 // Symmetric `[-2, 38]` and `[38, 78]` regions expose full 40x40vp hit targets with zero overlap.
@@ -1663,6 +1670,93 @@ export struct StageScopedRowsList {
     this.syncLoadOlderBarVisibility();
   }
 
+  @Computed
+  get scopedActivityWave(): StageActivityWaveModel {
+    if (this.isProviderSubagent || this.hostId.trim().length === 0 || this.agentId.trim().length === 0) {
+      return EMPTY_STAGE_ACTIVITY_WAVE_MODEL;
+    }
+    const _rev =
+      this.session.revision +
+      this.session.auxRevision +
+      this.store.fleetStore.hostDetailRevision +
+      this.store.providerSubagentRevision +
+      this.store.panelDataRevision +
+      this.store.archivedSubagentKeys.length +
+      this.store.conditionalTimers.length +
+      this.store.goalRuns.length;
+    if (_rev < 0) {
+      return EMPTY_STAGE_ACTIVITY_WAVE_MODEL;
+    }
+    const cleanHost = this.hostId.trim();
+    const cleanAgent = this.agentId.trim();
+    const card = this.store.findAgentCardOnHost(cleanHost, cleanAgent) ?? this.session.agent;
+    const isForeground = card !== null ? isAgentCardForegroundRunning(card) : this.isGenerating;
+    const subs = this.store.getScopedSubagentsForSession(cleanHost, cleanAgent);
+    const bgTasks = this.session.insights?.background_tasks ?? [];
+    const armedTimers = this.store.getScopedArmedConditionalTimerCount(cleanHost, cleanAgent);
+    const hasGoal = this.store.hasScopedStandaloneActiveGoal(cleanHost, cleanAgent, false);
+    return summarizeStageActivityWave({
+      subagents: subs,
+      backgroundTasks: bgTasks,
+      armedConditionalTimersCount: armedTimers,
+      hasStandaloneActiveGoal: hasGoal,
+      isForegroundRunning: isForeground,
+      agentCard: card
+    });
+  }
+
+  @Computed
+  get scopedActivityWaveSignature(): string {
+    return this.scopedActivityWave.signature;
+  }
+
+  @Computed
+  get scopedActivityWaveShouldShimmer(): boolean {
+    const _rev =
+      this.store.appBackgroundSeq +
+      this.store.fleetStore.hostDetailRevision +
+      this.session.auxRevision;
+    if (_rev < 0) {
+      return false;
+    }
+    const summary = this.scopedActivityWave;
+    return (
+      summary.hasContent &&
+      !summary.isWarning &&
+      !this.shellStore.reducedMotion &&
+      this.shellStore.modalRoute === null &&
+      !this.store.isInBackgroundMode()
+    );
+  }
+
+  @Monitor('scopedActivityWaveSignature')
+  onScopedActivityWaveChanged(_mon: IMonitor): void {
+    if (
+      this.scopedActivityWave.hasContent &&
+      this.atBottomEdge &&
+      !this.hasUserScrolledUp &&
+      !this.isUserDraggingUpward &&
+      !this.session.loadingOlder &&
+      this.session.stageRows.length > 0
+    ) {
+      this.scrollToBottomSafely(false);
+    }
+  }
+
+  private handleScopedActivityWaveAction(): void {
+    const summary = this.scopedActivityWave;
+    const cleanHost = this.hostId.trim();
+    const cleanAgent = this.agentId.trim();
+    if (summary.isWarning && summary.awaitingSubagentCount === 1 && summary.firstAwaitingSubagent !== null) {
+      this.store.inspectSubagent(summary.firstAwaitingSubagent);
+    } else if (summary.openSubagents && cleanHost.length > 0 && cleanAgent.length > 0) {
+      this.store.openSubagentCrewPanel(cleanHost, cleanAgent);
+    } else {
+      this.store.openAutomationsSheet(cleanHost.length > 0 ? cleanHost : undefined);
+    }
+    this.store.triggerHapticPreset('selection');
+  }
+
   private lastListItemIndex(): number {
     return this.session.stageRowsDataSource.totalCount();
   }
@@ -1908,10 +2002,26 @@ export struct StageScopedRowsList {
             )
 
             ListItem() {
-              Column()
-                .width('100%')
-                .height(Math.max(OrbitTokens.SPACE_XL, this.bottomInsetVp + OrbitTokens.SPACE_MD))
-                .hitTestBehavior(HitTestMode.None)
+              Column({ space: 0 }) {
+                if (this.scopedActivityWave.hasContent && this.scopedActivityWave.parts.length > 0) {
+                  StageActivityWaveRow({
+                    summary: this.scopedActivityWave,
+                    shouldShimmer: this.scopedActivityWaveShouldShimmer,
+                    appBackgroundSeq: this.store.appBackgroundSeq,
+                    isModalOpen: this.shellStore.modalRoute !== null,
+                    onAction: (): void => {
+                      this.handleScopedActivityWaveAction();
+                    }
+                  })
+                }
+                Column()
+                  .width('100%')
+                  .height(Math.max(OrbitTokens.SPACE_XL, this.bottomInsetVp + OrbitTokens.SPACE_MD))
+                  .hitTestBehavior(HitTestMode.None)
+              }
+              .width('100%')
+              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+              .alignItems(HorizontalAlign.Center)
             }
           }
           .contentStartOffset(this.session.hasOlderHistory ? OrbitTokens.HIT_MIN : 0)

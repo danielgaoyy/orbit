@@ -2517,6 +2517,10 @@
       "value": "隐藏系统目录"
     },
     {
+      "name": "files_image_load_failed",
+      "value": "无法加载图片"
+    },
+    {
       "name": "files_image_readonly_preview",
       "value": "图片预览（只读）"
     },
@@ -5218,23 +5222,23 @@
     },
     {
       "name": "stage_activity_awaiting_subagents",
-      "value": "%d 个子代理等待审批"
+      "value": "%d 个子代理待审批"
     },
     {
       "name": "stage_activity_awaiting_subagents_plural",
-      "value": "%d 个子代理等待审批"
+      "value": "%d 个子代理待审批"
     },
     {
       "name": "stage_activity_background_tasks",
-      "value": "%d 个后台任务"
+      "value": "%d 个后台任务运行中"
     },
     {
       "name": "stage_activity_background_tasks_plural",
-      "value": "%d 个后台任务"
+      "value": "%d 个后台任务运行中"
     },
     {
       "name": "stage_activity_goal",
-      "value": "自主目标运行中"
+      "value": "目标执行中"
     },
     {
       "name": "stage_activity_running_subagents",

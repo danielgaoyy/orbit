@@ -412,3 +412,43 @@ export function resolveStageFileLinkPath(
 
   return candidate;
 }
+
+const DIRECT_IMAGE_PREVIEW_EXTENSIONS: string[] = [
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'bmp',
+  'ico',
+  'heic',
+  'heif',
+  'avif',
+  'tif',
+  'tiff'
+];
+
+/**
+ * Returns `true` when `rawPath` refers to a raster image file that should open directly in
+ * Orbit's native full-screen image viewer without passing through the half-sheet file viewer.
+ *
+ * Intentionally excludes `.svg`, which the daemon serves as `content_kind = "text"` XML source.
+ */
+export function isDirectImagePreviewPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const stripped = stripPathLineSuffix(trimmed).path;
+  const queryIdx = stripped.indexOf('?');
+  const withoutQuery = queryIdx >= 0 ? stripped.substring(0, queryIdx) : stripped;
+  const normalized = withoutQuery.replace(/\\/g, '/');
+  const slashIdx = normalized.lastIndexOf('/');
+  const filename = slashIdx >= 0 ? normalized.substring(slashIdx + 1) : normalized;
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx + 1 >= filename.length) {
+    return false;
+  }
+  const ext = filename.substring(dotIdx + 1).toLowerCase();
+  return DIRECT_IMAGE_PREVIEW_EXTENSIONS.indexOf(ext) >= 0;
+}

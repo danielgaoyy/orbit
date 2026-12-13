@@ -2,11 +2,16 @@ import { common } from '@kit.AbilityKit';
 import { UIContext, UIUtils } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import {
+  OrbitPromptImageEntry,
   OrbitSentImagePreviewMeta,
+  getCachedPromptImage,
+  invalidatePromptImageCacheEntry,
   isPromptImageTempPathReferenced,
+  loadPromptImage,
   recordRecentSentTurnImages,
   trimPromptImageCache
 } from '../components/stage/OrbitPromptImageCache';
+import { isDirectImagePreviewPath } from '../components/stage/StageLinkLogic';
 import {
   AcpAgentAvailabilityDto,
   AcpAgentSpecDto,
@@ -102,6 +107,7 @@ import {
   PromptBadgeDto,
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
+  ProviderSubagentDescriptorDto,
   ProviderSubagentTimelineDto,
   PushPreferencesDto,
   QueuedPromptDto,
@@ -127,6 +133,7 @@ import {
   SearchMessagesRequestDto,
   SearchMessagesResponseDto,
   SendPromptWithBehaviorRequestDto,
+  SessionBackgroundTaskDto,
   SessionPlanStepDto,
   SessionSubagentEntryDto,
   SessionUsageDto,
@@ -229,6 +236,8 @@ import {
   selectSessionGoalRun
 } from '../components/composer/ComposerGoalShelfModel';
 import { QuestionDraftCoordinator } from '../components/stage/DecisionDockLogic';
+import { isAgentCardForegroundRunning } from '../components/stage/StageActivityWaveLogic';
+import { mapProviderSubagentStatus } from './OrbitAgentDisplayModel';
 import { OrbitCoreBridge } from './OrbitCoreBridge';
 import { OrbitVoiceErrorKey, OrbitVoiceInputController } from './OrbitVoiceInput';
 import { orbitLogInfo, orbitLogWarn } from './OrbitLogger';
@@ -398,6 +407,13 @@ const EMPTY_TIMELINE_MODELS: OrbitTimelineItemModel[] = [];
 const EMPTY_DIFF_FILES: DiffFileDto[] = [];
 const EMPTY_PLAN_STEPS: SessionPlanStepDto[] = [];
 const EMPTY_SUBAGENTS: SessionSubagentEntryDto[] = [];
+const EMPTY_BACKGROUND_TASKS: SessionBackgroundTaskDto[] = [];
+
+interface ScopedSubtreeParentNode {
+  hostId: string;
+  agentId: string;
+  depth: number;
+}
 
 interface DraftModelSelection {
   model: string;
@@ -2523,6 +2539,101 @@ export class OrbitHarmonyStore {
       : EMPTY_SUBAGENTS;
   }
 
+  public get stageBackgroundTasks(): SessionBackgroundTaskDto[] {
+    const insights = this.stageStore.activeSession?.insights ?? null;
+    return insights !== null && insights.background_tasks !== undefined
+      ? insights.background_tasks
+      : EMPTY_BACKGROUND_TASKS;
+  }
+
+  public getScopedBackgroundTasksForSession(
+    hostId: string,
+    agentId: string
+  ): SessionBackgroundTaskDto[] {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanHost.length === 0 || cleanAgent.length === 0) {
+      return EMPTY_BACKGROUND_TASKS;
+    }
+    const sess = this.stageStore.getSession(cleanHost, cleanAgent);
+    const insights = sess !== null ? sess.insights : null;
+    return insights !== null && insights.background_tasks !== undefined
+      ? insights.background_tasks
+      : EMPTY_BACKGROUND_TASKS;
+  }
+
+  public getScopedArmedConditionalTimerCount(hostId: string, agentId: string): number {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanHost.length === 0 || cleanAgent.length === 0) {
+      return 0;
+    }
+    const timers: ConditionalTimerRecordDto[] =
+      cleanHost === this.selectedHostId
+        ? this.conditionalTimers
+        : (this.fleetStore.getCachedHostDetail(cleanHost)?.conditional_timers ?? []);
+    let armed = 0;
+    for (let i = 0; i < timers.length; i += 1) {
+      if (
+        timers[i].agent_id === cleanAgent &&
+        timers[i].state.trim().toLowerCase() === 'armed'
+      ) {
+        armed += 1;
+      }
+    }
+    return armed;
+  }
+
+  public hasScopedStandaloneActiveGoal(
+    hostId: string,
+    agentId: string,
+    excludeVisibleShelfGoal: boolean
+  ): boolean {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanHost.length === 0 || cleanAgent.length === 0) {
+      return false;
+    }
+    let visibleShelfGoalId = '';
+    if (
+      excludeVisibleShelfGoal &&
+      cleanHost === this.selectedHostId &&
+      cleanAgent === this.selectedAgentId
+    ) {
+      const activeShelfGoal = this.activeSessionGoal();
+      if (
+        activeShelfGoal !== null &&
+        (activeShelfGoal.status === 'running' || activeShelfGoal.status === 'verifying')
+      ) {
+        let isDismissed = false;
+        for (let d = 0; d < this.dismissedGoalIds.length; d += 1) {
+          if (this.dismissedGoalIds[d] === activeShelfGoal.goal_id) {
+            isDismissed = true;
+            break;
+          }
+        }
+        if (!isDismissed) {
+          visibleShelfGoalId = activeShelfGoal.goal_id;
+        }
+      }
+    }
+    const goals: GoalRunRecordDto[] =
+      cleanHost === this.selectedHostId
+        ? this.goalRuns
+        : (this.fleetStore.getCachedHostDetail(cleanHost)?.goal_runs ?? []);
+    for (let i = 0; i < goals.length; i += 1) {
+      const g = goals[i];
+      if (
+        g.agent_id === cleanAgent &&
+        (g.status === 'running' || g.status === 'verifying') &&
+        g.goal_id !== visibleShelfGoalId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public get stageHasOlderHistory(): boolean {
     const sess = this.stageStore.activeSession;
     return sess !== null ? (sess.hasOlderTurns || sess.hasOlderHistory) : false;
@@ -4110,6 +4221,128 @@ export class OrbitHarmonyStore {
       title: title
     });
     this.triggerHapticPreset('selection');
+  }
+
+  public openWorkspaceImagePreview(
+    hostId: string,
+    cwd: string,
+    filePath: string,
+    fallbackToSidePanelOnNonImage: boolean = true
+  ): void {
+    const effHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
+    const effCwd = resolveScopedCwd(effHost, cwd, this.selectedHostId, this.activeCwd);
+    const cleanPath = nonBlankPath(filePath);
+    if (effHost.length === 0 || cleanPath.length === 0) {
+      return;
+    }
+    const label = basenameOfPath(cleanPath);
+    const cached = getCachedPromptImage(effHost, cleanPath, effCwd);
+    if (cached !== null && cached.status === 'ready' && cached.uri.length > 0) {
+      this.openImageViewerModal(cached.uri, label);
+      return;
+    }
+    if (cached !== null && cached.detailStatus === 'not_image' && fallbackToSidePanelOnNonImage) {
+      this.openSidePanelFileTab(effHost, effCwd, cleanPath, null, null, true);
+      return;
+    }
+    const directMedia = this.resolveMediaUrl(effHost, effCwd, cleanPath);
+    if (directMedia !== null && directMedia.modality === 'image' && directMedia.url.length > 0) {
+      this.openImageViewerModal(directMedia.url, label);
+      return;
+    }
+    const presId = this.shellStore.openModal({
+      kind: 'image_viewer',
+      imageUri: '',
+      imageLabel: label,
+      imageRetryHostId: effHost,
+      imageRetryCwd: effCwd,
+      imageRetryPath: cleanPath
+    });
+    this.triggerHapticPreset('selection');
+    this.fetchWorkspaceImageIntoLightbox(
+      effHost,
+      effCwd,
+      cleanPath,
+      label,
+      presId,
+      fallbackToSidePanelOnNonImage
+    );
+  }
+
+  public retryWorkspaceImagePreview(
+    hostId: string,
+    cwd: string,
+    filePath: string,
+    presentationId: number
+  ): void {
+    const effHost = hostId.trim();
+    const cleanPath = nonBlankPath(filePath);
+    if (effHost.length === 0 || cleanPath.length === 0) {
+      return;
+    }
+    if (
+      !this.shellStore.isLightboxPresented ||
+      (presentationId > 0 && this.shellStore.activeLightboxPresentationId !== presentationId)
+    ) {
+      return;
+    }
+    const effCwd = resolveScopedCwd(effHost, cwd, this.selectedHostId, this.activeCwd);
+    const label = basenameOfPath(cleanPath);
+    invalidatePromptImageCacheEntry(effHost, cleanPath, effCwd);
+    const activePresId = this.shellStore.activeLightboxPresentationId;
+    this.shellStore.modalRoute = {
+      kind: 'image_viewer',
+      imageUri: '',
+      imageLabel: label,
+      imageRetryHostId: effHost,
+      imageRetryCwd: effCwd,
+      imageRetryPath: cleanPath
+    };
+    this.triggerHapticPreset('selection');
+    this.fetchWorkspaceImageIntoLightbox(effHost, effCwd, cleanPath, label, activePresId, true);
+  }
+
+  private fetchWorkspaceImageIntoLightbox(
+    hostId: string,
+    cwd: string,
+    filePath: string,
+    label: string,
+    presId: number,
+    fallbackToSidePanelOnNonImage: boolean
+  ): void {
+    void loadPromptImage(hostId, cwd, filePath).then((entry: OrbitPromptImageEntry): void => {
+      if (
+        !this.shellStore.isLightboxPresented ||
+        this.shellStore.activeLightboxPresentationId !== presId
+      ) {
+        return;
+      }
+      if (entry.status === 'ready' && entry.uri.length > 0) {
+        this.shellStore.modalRoute = {
+          kind: 'image_viewer',
+          imageUri: entry.uri,
+          imageLabel: label
+        };
+        return;
+      }
+      if (entry.detailStatus === 'not_image' && fallbackToSidePanelOnNonImage) {
+        this.shellStore.closeModalByPresentationId(presId);
+        this.openSidePanelFileTab(hostId, cwd, filePath, null, null, true);
+        return;
+      }
+      const errRes: Resource = entry.detailStatus === 'too_large'
+        ? $r('app.string.files_image_too_large')
+        : $r('app.string.files_image_load_failed');
+      this.shellStore.modalRoute = {
+        kind: 'image_viewer',
+        imageUri: '',
+        imageLabel: label,
+        imageError: errRes,
+        imageRetryHostId: entry.detailStatus === 'too_large' ? '' : hostId,
+        imageRetryCwd: entry.detailStatus === 'too_large' ? '' : cwd,
+        imageRetryPath: entry.detailStatus === 'too_large' ? '' : filePath
+      };
+    });
   }
 
   public openImageGalleryModal(uris: string[], labels: string[], initialIndex: number = 0): void {
@@ -8275,33 +8508,7 @@ export class OrbitHarmonyStore {
     }
     const agent = this.currentAgent ?? this.stageStore.activeSession?.agent ?? null;
     if (agent !== null) {
-      if (
-        agent.is_awaiting_permission ||
-        agent.status.state === 'awaiting_permission'
-      ) {
-        return false;
-      }
-      const isWakeupWaiting =
-        agent.status.state === 'waiting' ||
-        (agent.status.state === 'autonomous_wakeup' &&
-          typeof agent.status.source === 'string' &&
-          agent.status.source.trim().startsWith('waiting:'));
-      if (isWakeupWaiting || agent.is_background_waiting === true) {
-        return false;
-      }
-      if (typeof agent.is_foreground_running === 'boolean') {
-        return agent.is_foreground_running || agent.status.state === 'initializing';
-      }
-      if (
-        isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
-        agent.status.state === 'initializing'
-      ) {
-        return true;
-      }
-      if (isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)) {
-        return false;
-      }
-      return false;
+      return isAgentCardForegroundRunning(agent);
     }
     if (this.stageStore.activeTurnKey.length > 0) {
       return !this.isActiveAgentAwaitingPermission();
@@ -10259,6 +10466,10 @@ export class OrbitHarmonyStore {
     const rawPath = nonBlankPath(relPath);
     if (rawPath.length === 0) {
       this.openGitInspector(undefined, cleanCwd.length > 0 ? cleanCwd : undefined, cleanHost.length > 0 ? cleanHost : undefined);
+      return;
+    }
+    if (isDirectImagePreviewPath(rawPath)) {
+      this.openWorkspaceImagePreview(effHost, effCwd, rawPath, true);
       return;
     }
     if (isScopedOther) {
@@ -12827,9 +13038,15 @@ export class OrbitHarmonyStore {
     }
     const cleanPath = nonBlankPath(initialPath);
     if (cleanPath.length > 0) {
+      const targetHost = cleanHost ?? this.selectedHostId;
+      const targetCwd = cleanCwd.length > 0 ? cleanCwd : this.activeCwd;
+      if ((focusLine === undefined || focusLine === null) && isDirectImagePreviewPath(cleanPath)) {
+        this.openWorkspaceImagePreview(targetHost, targetCwd, cleanPath, true);
+        return;
+      }
       this.openSidePanelFileTab(
-        cleanHost ?? this.selectedHostId,
-        cleanCwd.length > 0 ? cleanCwd : this.activeCwd,
+        targetHost,
+        targetCwd,
         cleanPath,
         focusLine,
         focusEndLine
@@ -12857,6 +13074,10 @@ export class OrbitHarmonyStore {
     }
     const cleanPath = nonBlankPath(initialPath);
     if (cleanPath.length > 0) {
+      if ((focusLine === undefined || focusLine === null) && isDirectImagePreviewPath(cleanPath)) {
+        this.openWorkspaceImagePreview(effHost, effCwd, cleanPath, true);
+        return;
+      }
       this.openSidePanelFileTab(
         effHost,
         effCwd,
@@ -14110,14 +14331,12 @@ export class OrbitHarmonyStore {
     const rawCwd = nonBlankPath(cwd);
     const cleanCwd = rawCwd.length > 0 ? rawCwd : '~';
     if (!forceFileViewer && (focusLine === undefined || focusLine === null)) {
+      if (isDirectImagePreviewPath(cleanPath)) {
+        this.openWorkspaceImagePreview(cleanHost, cleanCwd, cleanPath, true);
+        return;
+      }
       const modality = inferMediaModalityFromPath(cleanPath);
-      if (modality === 'image') {
-        const resolved = this.resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
-        if (resolved !== null) {
-          this.openImageViewerModal(resolved.url, basenameOfPath(cleanPath));
-          return;
-        }
-      } else if (modality === 'video' || modality === 'audio') {
+      if (modality === 'video' || modality === 'audio') {
         const resolved = this.resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
         if (resolved !== null) {
           this.openMediaViewerModal(resolved.url, basenameOfPath(cleanPath), modality);
@@ -18383,11 +18602,79 @@ export class OrbitHarmonyStore {
     return 'idle';
   }
 
+  private findProviderSubagentDescriptorForParent(
+    parentHostId: string,
+    parentAgentId: string,
+    providerSubagentId: string
+  ): ProviderSubagentDescriptorDto | null {
+    const cleanHost = parentHostId.trim();
+    const cleanParent = parentAgentId.trim();
+    const cleanSubId = providerSubagentId.trim();
+    if (cleanHost.length === 0 || cleanParent.length === 0 || cleanSubId.length === 0) {
+      return null;
+    }
+    const detail = this.fleetStore.getCachedHostDetail(cleanHost);
+    const map = detail !== null ? detail.provider_subagents : undefined;
+    const list = map !== undefined && map !== null ? map[cleanParent] : undefined;
+    if (list === undefined || list === null) {
+      return null;
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].subagent_id.trim() === cleanSubId) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Walks up `(parent_host_id, parent_agent_id)` from a candidate managed agent up to depth 8
+   * (cycle-safe) to determine whether it descends from `(targetHostId, targetAgentId)`.
+   * Returns its relative nesting depth (`1..8`), or `0` when not a descendant.
+   */
+  private resolveDescendantDepthFromScope(
+    candidateHostId: string,
+    candidateCard: AgentCardDto,
+    targetHostId: string,
+    targetAgentId: string
+  ): number {
+    let curHost = candidateHostId.trim();
+    let curCard: AgentCardDto | null = candidateCard;
+    const visited: Set<string> = new Set<string>();
+    visited.add(`${curHost}::${candidateCard.agent_id}`);
+    for (let depth = 1; depth <= 8 && curCard !== null; depth += 1) {
+      const parentAgent =
+        curCard.parent_agent_id !== null ? curCard.parent_agent_id.trim() : '';
+      if (parentAgent.length === 0) {
+        return 0;
+      }
+      const parentHost = (
+        curCard.parent_host_id !== undefined &&
+        curCard.parent_host_id !== null &&
+        curCard.parent_host_id.trim().length > 0
+      )
+        ? curCard.parent_host_id.trim()
+        : curHost;
+      if (parentHost === targetHostId && parentAgent === targetAgentId) {
+        return depth;
+      }
+      const visitKey = `${parentHost}::${parentAgent}`;
+      if (visited.has(visitKey)) {
+        return 0;
+      }
+      visited.add(visitKey);
+      curHost = parentHost;
+      curCard = this.findAgentCardOnHost(parentHost, parentAgent);
+    }
+    return 0;
+  }
+
   /**
    * Pure projection of Subagent Crew for `(rootHostId, rootAgentId)` across ALL cached hosts (P0-4, P1-12, P1-13):
    * - Preserves actual `host_id`, `parent_host_id`, `parent_agent_id` for cross-host & nested descendants.
-   * - Propagates live `awaiting_permission` from managed AgentCards even on existing insights entries.
-   * - Applies local archive filtering uniformly across both insights entries and scanned managed cards.
+   * - Propagates live `awaiting_permission` from managed AgentCards and live status from `detail.provider_subagents`.
+   * - Merges `detail.provider_subagents` descriptors for both the target scope and nested managed descendants.
+   * - Applies local archive filtering uniformly across insights entries, managed cards, and provider descriptors.
    */
   public getScopedSubagentsForSession(hostId: string, agentId: string): SessionSubagentEntryDto[] {
     const cleanRootHost = hostId.trim();
@@ -18395,7 +18682,10 @@ export class OrbitHarmonyStore {
     if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
       return EMPTY_SUBAGENTS;
     }
-    const _rev = this.fleetStore.hostDetailRevision + this.archivedSubagentKeys.length;
+    const _rev =
+      this.fleetStore.hostDetailRevision +
+      this.providerSubagentRevision +
+      this.archivedSubagentKeys.length;
     if (_rev < 0) {
       return EMPTY_SUBAGENTS;
     }
@@ -18411,41 +18701,51 @@ export class OrbitHarmonyStore {
 
     const rootCard = this.findAgentCardOnHost(cleanRootHost, cleanRootAgent) ?? sess?.agent ?? null;
     const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
-    const rootWakeupWaiting =
-      rootCard !== null &&
-      (rootCard.status.state === 'waiting' ||
-        (rootCard.status.state === 'autonomous_wakeup' &&
-          typeof rootCard.status.source === 'string' &&
-          rootCard.status.source.trim().startsWith('waiting:')));
     const rootIsActive =
       rootHasActiveTurn ||
       (rootCard !== null &&
-        (rootCard.is_awaiting_permission ||
+        (isAgentCardForegroundRunning(rootCard) ||
+          rootCard.is_awaiting_permission ||
           rootCard.status.state === 'awaiting_permission' ||
-          rootCard.status.state === 'initializing' ||
           rootCard.is_background_waiting === true ||
           rootCard.has_running_subagents === true ||
           rootCard.has_armed_timers === true ||
           rootCard.has_pending_async_work === true ||
-          isAgentBackgroundWaiting(rootCard.has_background_tasks, rootCard.status_label) ||
-          (!rootWakeupWaiting &&
-            (typeof rootCard.is_foreground_running === 'boolean'
-              ? rootCard.is_foreground_running
-              : isAgentForegroundRunning(
-                  rootCard.is_running,
-                  rootCard.has_background_tasks,
-                  rootCard.status_label
-                )))));
+          isAgentBackgroundWaiting(rootCard.has_background_tasks, rootCard.status_label)));
     const rootParentSettled = !rootIsActive && (rootCard !== null || sess !== null);
 
     const result: SessionSubagentEntryDto[] = [];
     const seenChildKeys: Set<string> = new Set<string>();
+    const seenProviderKeys: Set<string> = new Set<string>();
+    const subtreeParentKeys: Set<string> = new Set<string>();
+    const subtreeParents: ScopedSubtreeParentNode[] = [
+      { hostId: cleanRootHost, agentId: cleanRootAgent, depth: 0 }
+    ];
+    subtreeParentKeys.add(`${cleanRootHost}::${cleanRootAgent}`);
+
+    const registerSubtreeParent = (pHost: string, pAgent: string, pDepth: number): void => {
+      const key = `${pHost}::${pAgent}`;
+      if (!subtreeParentKeys.has(key)) {
+        subtreeParentKeys.add(key);
+        subtreeParents.push({ hostId: pHost, agentId: pAgent, depth: pDepth });
+      }
+    };
 
     for (let i = 0; i < rawList.length; i++) {
       const sub = rawList[i];
       if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, sub)) {
         continue;
       }
+      const directParentHost = resolveSubagentDirectParentHostId(sub, cleanRootHost);
+      const directParentAgent = resolveSubagentDirectParentAgentId(sub, cleanRootAgent);
+      const rawProvId =
+        sub.provider_subagent_id !== undefined && sub.provider_subagent_id !== null
+          ? sub.provider_subagent_id.trim()
+          : '';
+      if (rawProvId.length > 0) {
+        seenProviderKeys.add(`${directParentHost}::${directParentAgent}::${rawProvId}`);
+      }
+
       if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
         const actualHost = resolveSubagentActualHostId(sub, cleanRootHost);
         const childId = sub.child_agent_id.trim();
@@ -18460,6 +18760,8 @@ export class OrbitHarmonyStore {
           if (isCardArchived || card.status.state === 'closed') {
             continue;
           }
+          const subDepth = sub.depth !== undefined && sub.depth > 0 ? sub.depth : 1;
+          registerSubtreeParent(actualHost, childId, subDepth);
           const derivedStatus = this.deriveManagedSubagentLiveStatus(card, sub.status);
           const enriched: SessionSubagentEntryDto = {
             id: sub.id,
@@ -18471,8 +18773,8 @@ export class OrbitHarmonyStore {
             last_seq: Math.max(sub.last_seq, card.latest_seq),
             host_id: actualHost,
             host_name: sub.host_name ?? null,
-            parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
-            parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
+            parent_agent_id: directParentAgent,
+            parent_host_id: directParentHost,
             depth: sub.depth,
             lineage: sub.lineage,
             avatar_slug: sub.avatar_slug ?? null,
@@ -18498,8 +18800,8 @@ export class OrbitHarmonyStore {
             last_seq: sub.last_seq,
             host_id: actualHost,
             host_name: sub.host_name ?? null,
-            parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
-            parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
+            parent_agent_id: directParentAgent,
+            parent_host_id: directParentHost,
             depth: sub.depth,
             lineage: sub.lineage,
             avatar_slug: sub.avatar_slug ?? null,
@@ -18510,12 +18812,46 @@ export class OrbitHarmonyStore {
           result.push(settledMissing);
           continue;
         }
+      } else if (rawProvId.length > 0) {
+        const desc = this.findProviderSubagentDescriptorForParent(
+          directParentHost,
+          directParentAgent,
+          rawProvId
+        );
+        if (desc !== null) {
+          const liveStatus = mapProviderSubagentStatus(desc.status);
+          const descUpdatedMs = parseRfc3339Ms(desc.updated_at);
+          const enrichedProv: SessionSubagentEntryDto = {
+            id: sub.id,
+            role: sub.role.trim().length > 0 ? sub.role : desc.title,
+            prompt_preview: sub.prompt_preview.trim().length > 0
+              ? sub.prompt_preview
+              : (desc.subtitle ?? ''),
+            status: liveStatus !== 'idle' ? liveStatus : sub.status,
+            child_agent_id: null,
+            provider_subagent_id: rawProvId,
+            last_seq: sub.last_seq,
+            host_id: resolveSubagentActualHostId(sub, directParentHost),
+            host_name: sub.host_name ?? null,
+            parent_agent_id: directParentAgent,
+            parent_host_id: directParentHost,
+            depth: sub.depth,
+            lineage: sub.lineage,
+            avatar_slug: sub.avatar_slug ?? null,
+            provider: sub.provider ?? null,
+            model: desc.model ?? sub.model ?? null,
+            updated_at_ms: descUpdatedMs > 0 ? descUpdatedMs : (sub.updated_at_ms ?? null)
+          };
+          result.push(enrichedProv);
+          continue;
+        }
       }
       result.push(sub);
     }
 
     // Scan ALL cached host details so cross-host and nested managed descendants are discovered
-    // without touching synchronous N-API.
+    // without touching synchronous N-API, working uniformly for both depth-0 roots and focused
+    // child subagent scopes.
     const hostIds = this.fleetStore.getAllCachedHostIds();
     for (let hIdx = 0; hIdx < hostIds.length; hIdx++) {
       const candidateHostId = hostIds[hIdx];
@@ -18538,8 +18874,13 @@ export class OrbitHarmonyStore {
         if (seenChildKeys.has(childKey)) {
           continue;
         }
-        const resolvedRoot = this.sidePanelStore.resolveRootScope(candidateHostId, ag.agent_id);
-        if (resolvedRoot.hostId !== cleanRootHost || resolvedRoot.rootAgentId !== cleanRootAgent) {
+        const relDepth = this.resolveDescendantDepthFromScope(
+          candidateHostId,
+          ag,
+          cleanRootHost,
+          cleanRootAgent
+        );
+        if (relDepth <= 0) {
           continue;
         }
         const directParentHost = (
@@ -18562,6 +18903,7 @@ export class OrbitHarmonyStore {
           host_name: detail.host.display_name,
           parent_agent_id: ag.parent_agent_id,
           parent_host_id: directParentHost,
+          depth: relDepth,
           avatar_slug: null,
           provider: ag.provider,
           model: ag.model ?? null,
@@ -18571,6 +18913,57 @@ export class OrbitHarmonyStore {
           continue;
         }
         seenChildKeys.add(childKey);
+        registerSubtreeParent(candidateHostId, ag.agent_id, relDepth);
+        result.push(entry);
+      }
+    }
+
+    // Merge live provider-native subagents (`detail.provider_subagents[parentAgentId]`) for the
+    // scope root and every active managed descendant in its subtree so native subagents running
+    // outside or ahead of the loaded stage tail always surface in StageActivityWave & Crew.
+    for (let pIdx = 0; pIdx < subtreeParents.length; pIdx += 1) {
+      const pNode = subtreeParents[pIdx];
+      const detail = this.fleetStore.getCachedHostDetail(pNode.hostId);
+      const map = detail !== null ? detail.provider_subagents : undefined;
+      const list = map !== undefined && map !== null ? map[pNode.agentId] : undefined;
+      if (detail === null || list === undefined || list === null || list.length === 0) {
+        continue;
+      }
+      const parentCard = this.findAgentCardOnHost(pNode.hostId, pNode.agentId);
+      for (let i = 0; i < list.length; i += 1) {
+        const desc = list[i];
+        const subId = desc.subagent_id.trim();
+        if (subId.length === 0) {
+          continue;
+        }
+        const provKey = `${pNode.hostId}::${pNode.agentId}::${subId}`;
+        if (seenProviderKeys.has(provKey) || seenChildKeys.has(`${pNode.hostId}::${subId}`)) {
+          continue;
+        }
+        const descStatus = mapProviderSubagentStatus(desc.status);
+        const updatedMs = parseRfc3339Ms(desc.updated_at);
+        const entry: SessionSubagentEntryDto = {
+          id: subId,
+          role: desc.title.trim().length > 0 ? desc.title.trim() : subId,
+          prompt_preview: (desc.subtitle ?? '').trim(),
+          status: descStatus,
+          child_agent_id: null,
+          provider_subagent_id: subId,
+          last_seq: 0,
+          host_id: pNode.hostId,
+          host_name: detail.host.display_name,
+          parent_agent_id: pNode.agentId,
+          parent_host_id: pNode.hostId,
+          depth: pNode.depth + 1,
+          avatar_slug: null,
+          provider: parentCard !== null ? parentCard.provider : null,
+          model: desc.model ?? null,
+          updated_at_ms: updatedMs > 0 ? updatedMs : null
+        };
+        if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, entry)) {
+          continue;
+        }
+        seenProviderKeys.add(provKey);
         result.push(entry);
       }
     }

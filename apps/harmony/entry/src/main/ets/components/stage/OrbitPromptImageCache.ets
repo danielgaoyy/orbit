@@ -3,7 +3,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { WorkspaceFileViewDto, nonBlankPath } from '../../model/OrbitTypes';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 
-export type OrbitPromptImageFailureStatus = 'too_large' | 'transient_error' | 'not_found';
+export type OrbitPromptImageFailureStatus = 'too_large' | 'not_image' | 'transient_error' | 'not_found';
 export type OrbitPromptImageDetailStatus = 'ready' | OrbitPromptImageFailureStatus;
 
 export interface OrbitPromptImageEntry {
@@ -1175,6 +1175,21 @@ export async function loadPromptImage(
           }
           return entry;
         }
+      }
+
+      if (file !== null && file.content_kind !== 'image') {
+        const resolvedOther: string = nonBlankPath(file.resolved_path);
+        const notImageEntry: OrbitPromptImageEntry = {
+          status: 'error',
+          detailStatus: 'not_image',
+          uri: '',
+          resolvedPath: resolvedOther.length > 0 ? resolvedOther : cleanPath,
+          isLocalSeed: false
+        };
+        if (getKeyEpoch(key) === startEpoch) {
+          setCachedEntry(key, notImageEntry, Date.now() + TRANSIENT_ERROR_CACHE_TTL_MS);
+        }
+        return notImageEntry;
       }
 
       const notFoundEntry: OrbitPromptImageEntry = {

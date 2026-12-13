@@ -26,6 +26,7 @@ import {
   handleOrbitHorizontalWillScroll
 } from '../shell/DrawerGestureLogic';
 import { formatElapsedDurationSec } from './StageFoldLogic';
+import { isDirectImagePreviewPath } from './StageLinkLogic';
 
 export const TRACE_ICON_SLOT_VP: number = 16;
 export const TRACE_HEADER_ROW_MIN_HEIGHT_VP: number = OrbitTokens.CONTROL_PILL_SM; // 28vp: fold disclosure & agent card headers
@@ -436,7 +437,27 @@ export struct StageToolRow {
   }
 
   @Computed
+  get isDirectImageReadStep(): boolean {
+    const desc = this.item.stepDescriptor;
+    const isFailedStep: boolean =
+      this.item.isTrailingFailure ||
+      this.item.status === 'failed' ||
+      this.item.status === 'denied';
+    return (
+      !isFailedStep &&
+      desc !== null &&
+      (desc.kind === 'read' || desc.kind === 'file_read') &&
+      desc.open_path !== null &&
+      desc.open_path.length > 0 &&
+      isDirectImagePreviewPath(desc.open_path)
+    );
+  }
+
+  @Computed
   get hasExpandableDetail(): boolean {
+    if (this.isDirectImageReadStep) {
+      return false;
+    }
     const desc = this.item.stepDescriptor;
     const det = this.item.detail;
     if (desc !== null) {
@@ -617,6 +638,10 @@ export struct StageToolRow {
 
   private handleRowTap(): void {
     const desc: ToolStepDescriptorDto | null = this.item.stepDescriptor;
+    if (this.isDirectImageReadStep && desc !== null && desc.open_path !== null) {
+      this.openFileTarget(desc.open_path);
+      return;
+    }
     if (!this.hasExpandableDetail) {
       if (desc !== null) {
         if (

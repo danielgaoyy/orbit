@@ -1881,6 +1881,7 @@ internal fun StageStepGroupRow(
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    onOpenFilePath: ((String) -> Unit)? = null,
     stepDisplayMode: FfiStepDisplayMode = FfiStepDisplayMode.EXPAND_ACTIVE,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
@@ -2034,6 +2035,7 @@ internal fun StageStepGroupRow(
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
+                onOpenFilePath = onOpenFilePath,
                 onInterruptDeliver = onInterruptDeliver,
                 currentHostId = currentHostId,
                 currentAgentId = currentAgentId,
@@ -2056,6 +2058,7 @@ private fun HairlineStepRail(
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    onOpenFilePath: ((String) -> Unit)? = null,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
     currentAgentId: String? = null,
@@ -2121,6 +2124,7 @@ private fun HairlineStepRail(
                     describeStep = describeStep,
                     onOpenDiffFile = onOpenDiffFile,
                     onQuoteDiffLine = onQuoteDiffLine,
+                    onOpenFilePath = onOpenFilePath,
                     onInterruptDeliver = onInterruptDeliver,
                     currentHostId = currentHostId,
                     currentAgentId = currentAgentId,
@@ -2141,6 +2145,7 @@ private fun StepRow(
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    onOpenFilePath: ((String) -> Unit)? = null,
     onInterruptDeliver: (() -> Unit)? = null,
     currentHostId: String? = null,
     currentAgentId: String? = null,
@@ -2241,6 +2246,7 @@ private fun StepRow(
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
                 onQuoteDiffLine = onQuoteDiffLine,
+                onOpenFilePath = onOpenFilePath,
             )
         }
 
@@ -2275,6 +2281,7 @@ internal fun StageToolStepRow(
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
     onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    onOpenFilePath: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
     isTurnActive: Boolean = true,
 ) {
@@ -2321,13 +2328,35 @@ internal fun StageToolStepRow(
     val hasDetails = item.diffFiles.isNotEmpty() ||
         !item.previewBody.isNullOrBlank() ||
         item.detail !is FfiToolCallDetail.FileRead
+    val directImageReadPath = remember(failed, descriptor?.kind, descriptor?.openPath, item.detail) {
+        if (failed) {
+            null
+        } else {
+            val candidate = when (val d = item.detail) {
+                is FfiToolCallDetail.FileRead -> descriptor?.openPath?.takeIf { it.isNotBlank() } ?: d.path
+                else -> if (descriptor?.kind == FfiToolStepKind.FILE_READ) descriptor.openPath else null
+            }
+            candidate?.takeIf { it.isNotBlank() && isDirectImagePreviewPath(it) }
+        }
+    }
+    val canDirectOpenImage = directImageReadPath != null && onOpenFilePath != null
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(
-                    if (hasDetails) {
+                    if (canDirectOpenImage) {
+                        Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(role = Role.Button) {
+                                haptics.perform(OrbitHapticTier.SELECTION)
+                                onOpenFilePath?.invoke(directImageReadPath!!)
+                            }
+                            .heightIn(min = 36.dp)
+                            .padding(vertical = 6.dp)
+                    } else if (hasDetails) {
                         Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(6.dp))
@@ -2400,7 +2429,7 @@ internal fun StageToolStepRow(
                 )
             }
 
-            if (hasDetails) {
+            if (hasDetails && !canDirectOpenImage) {
                 OrbitDisclosureChevron(
                     expanded = expanded,
                     tint = colors.fgMuted,
@@ -2410,7 +2439,7 @@ internal fun StageToolStepRow(
             }
         }
 
-        if (hasDetails) {
+        if (hasDetails && !canDirectOpenImage) {
             AnimatedVisibility(
                 visible = expanded,
                 enter = expandVertically(

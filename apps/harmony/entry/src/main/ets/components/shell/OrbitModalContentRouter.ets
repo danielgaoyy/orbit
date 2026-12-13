@@ -30,6 +30,11 @@ let activeImageViewerCount: number = 0;
 struct OrbitImageViewerContent {
   @Param imageUri: string = '';
   @Param imageLabel: string = '';
+  @Param imageError: Resource | null = null;
+  @Param retryHostId: string = '';
+  @Param retryCwd: string = '';
+  @Param retryPath: string = '';
+  @Param presentationId: number = 0;
   @Param galleryUris: string[] = [];
   @Param galleryLabels: string[] = [];
   @Param initialIndex: number = 0;
@@ -39,9 +44,11 @@ struct OrbitImageViewerContent {
   @Local private zoomScale: number = 1;
   @Local private offsetX: number = 0;
   @Local private offsetY: number = 0;
+  @Local private dismissDragY: number = 0;
   private pinchBaseScale: number = 1;
   private panBaseX: number = 0;
   private panBaseY: number = 0;
+  private isDismissDragging: boolean = false;
   private isMounted: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -152,6 +159,15 @@ struct OrbitImageViewerContent {
     this.zoomScale = 1;
     this.offsetX = 0;
     this.offsetY = 0;
+    this.dismissDragY = 0;
+    this.isDismissDragging = false;
+  }
+
+  private backdropDismissOpacity(): number {
+    if (this.dismissDragY <= 0) {
+      return 1;
+    }
+    return Math.max(0.35, 1 - this.dismissDragY / 320);
   }
 
   build() {
@@ -165,7 +181,7 @@ struct OrbitImageViewerContent {
               .layoutWeight(1)
               .accessibilityText(this.currentLabel)
               .scale({ x: this.zoomScale, y: this.zoomScale })
-              .translate({ x: this.offsetX, y: this.offsetY })
+              .translate({ x: this.offsetX, y: this.offsetY + this.dismissDragY })
               .onClick((): void => {})
               .gesture(
                 GestureGroup(
@@ -180,6 +196,8 @@ struct OrbitImageViewerContent {
                   PinchGesture({ fingers: 2 })
                     .onActionStart((): void => {
                       this.pinchBaseScale = this.zoomScale;
+                      this.dismissDragY = 0;
+                      this.isDismissDragging = false;
                     })
                     .onActionUpdate((event: GestureEvent): void => {
                       const nextScale = this.clampZoom(this.pinchBaseScale * event.scale);
@@ -198,9 +216,20 @@ struct OrbitImageViewerContent {
                     .onActionStart((): void => {
                       this.panBaseX = this.offsetX;
                       this.panBaseY = this.offsetY;
+                      this.isDismissDragging = false;
                     })
                     .onActionUpdate((event: GestureEvent): void => {
                       if (this.zoomScale <= 1.05) {
+                        if (
+                          !this.isDismissDragging &&
+                          event.offsetY > 6 &&
+                          Math.abs(event.offsetY) >= Math.abs(event.offsetX)
+                        ) {
+                          this.isDismissDragging = true;
+                        }
+                        if (this.isDismissDragging) {
+                          this.dismissDragY = Math.max(0, event.offsetY);
+                        }
                         return;
                       }
                       this.offsetX = this.clampPanOffset(
@@ -214,8 +243,73 @@ struct OrbitImageViewerContent {
                         Math.max(480, this.store.windowHeightVp)
                       );
                     })
+                    .onActionEnd((): void => {
+                      if (this.isDismissDragging) {
+                        const shouldDismiss = this.dismissDragY >= 96;
+                        this.isDismissDragging = false;
+                        if (shouldDismiss) {
+                          this.dismissDragY = 0;
+                          this.onClose();
+                        } else {
+                          this.dismissDragY = 0;
+                        }
+                      }
+                    })
+                    .onActionCancel((): void => {
+                      this.isDismissDragging = false;
+                      this.dismissDragY = 0;
+                    })
                 )
               )
+          } else if (this.imageError !== null) {
+            Column({ space: OrbitTokens.SPACE_MD }) {
+              SymbolGlyph($r('sys.symbol.picture'))
+                .fontSize(32)
+                .minFontScale(1)
+                .maxFontScale(1)
+                .fontColor([this.store.palette.terminalFg])
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .opacity(0.68)
+                .accessibilityLevel('no')
+
+              Text(this.imageError)
+                .attributeModifier(orbitTextSubhead(this.store.palette.terminalFg, FontWeight.Medium))
+                .textAlign(TextAlign.Center)
+                .maxLines(3)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+
+              if (this.retryHostId.length > 0 && this.retryPath.length > 0) {
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Text($r('app.string.common_retry'))
+                    .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+                    .maxLines(1)
+                }
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({
+                  left: OrbitTokens.SPACE_LG,
+                  right: OrbitTokens.SPACE_LG,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .backgroundColor(this.store.palette.overlayPillBg)
+                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
+                .accessibilityText($r('app.string.common_retry'))
+                .onClick((): void => {
+                  this.store.retryWorkspaceImagePreview(
+                    this.retryHostId,
+                    this.retryCwd,
+                    this.retryPath,
+                    this.presentationId
+                  );
+                })
+              }
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+            .onClick((): void => {})
           } else {
             Column({ space: OrbitTokens.SPACE_SM }) {
               OrbitSpinner({
@@ -319,6 +413,7 @@ struct OrbitImageViewerContent {
       .width('100%')
       .height('100%')
       .backgroundColor(this.store.palette.terminalBg)
+      .opacity(this.backdropDismissOpacity())
       .expandSafeArea(
         [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
         [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
@@ -636,6 +731,11 @@ export struct OrbitModalContentRouter {
         OrbitImageViewerContent({
           imageUri: this.activeRoute()!.imageUri ?? '',
           imageLabel: this.activeRoute()!.imageLabel ?? '',
+          imageError: this.activeRoute()!.imageError ?? null,
+          retryHostId: this.activeRoute()!.imageRetryHostId ?? '',
+          retryCwd: this.activeRoute()!.imageRetryCwd ?? '',
+          retryPath: this.activeRoute()!.imageRetryPath ?? '',
+          presentationId: this.presentationId > 0 ? this.presentationId : this.effectivePresentationId(),
           galleryUris: this.activeRoute()!.imageGalleryUris ?? [],
           galleryLabels: this.activeRoute()!.imageGalleryLabels ?? [],
           initialIndex: this.activeRoute()!.imageGalleryIndex ?? 0,

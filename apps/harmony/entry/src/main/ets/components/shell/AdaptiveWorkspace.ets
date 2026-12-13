@@ -1279,7 +1279,7 @@ export struct AdaptiveWorkspace {
     if (this.shellStore.reducedMotion) {
       return TransitionEffect.IDENTITY;
     }
-    const springParam: AnimateParam = OrbitTheme.MOTION_SPRING_STANDARD;
+    const springParam: AnimateParam = OrbitTheme.MOTION_OVERLAY;
     return TransitionEffect.OPACITY
       .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
       .animation(springParam);
@@ -3326,7 +3326,7 @@ export struct AdaptiveWorkspace {
           dragBar: true,
           showClose: false,
           radius: this.modalSheetPreferType() === SheetType.CENTER
-            ? 20
+            ? { topLeft: 20, topRight: 20, bottomLeft: 20, bottomRight: 20 }
             : { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
           keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
           backgroundColor: this.modalSheetBgColor(),

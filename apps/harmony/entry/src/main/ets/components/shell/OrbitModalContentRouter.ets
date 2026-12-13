@@ -171,7 +171,7 @@ struct OrbitImageViewerContent {
       this.isGallerySwiping = false;
     };
     if (animated && !this.store.shellStore.reducedMotion) {
-      this.getUIContext().animateTo(OrbitTheme.MOTION_SPRING_STANDARD, (): void => {
+      this.getUIContext().animateTo(OrbitTheme.MOTION_UI, (): void => {
         UIUtils.applySync(applyReset);
       });
       return;
@@ -184,7 +184,7 @@ struct OrbitImageViewerContent {
       applyFn();
       return;
     }
-    this.getUIContext().animateTo(OrbitTheme.MOTION_SPRING_STANDARD, (): void => {
+    this.getUIContext().animateTo(OrbitTheme.MOTION_UI, (): void => {
       UIUtils.applySync(applyFn);
     });
   }

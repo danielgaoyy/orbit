@@ -1,6 +1,7 @@
 import { resolveEffectiveOrbitLanguage } from '../../model/OrbitDeviceBridge';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
+import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import {
   ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
@@ -77,6 +78,7 @@ export struct OrbitSettingsRoot {
   @Event onClose: () => void = () => {};
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
   private readonly navPathStack: NavPathStack = new NavPathStack();
   @Local private searchQuery: string = '';
   @Local private targetHostId: string = '';
@@ -98,7 +100,7 @@ export struct OrbitSettingsRoot {
 
   @Computed
   get isSplitMode(): boolean {
-    return this.store.shellStore.breakpoint !== 'sm';
+    return this.shellStore.breakpoint !== 'sm';
   }
 
   private syncActiveDestinationFromStack(): void {
@@ -117,7 +119,7 @@ export struct OrbitSettingsRoot {
       (this.activeDestinationName === 'host_detail' || this.activeDestinationName === 'pair_host');
   }
 
-  @Monitor('store.shellStore.breakpoint')
+  @Monitor('shellStore.breakpoint')
   onBreakpointChanged(_mon: IMonitor): void {
     if (!this.pageMounted) {
       return;
@@ -419,7 +421,7 @@ export struct OrbitSettingsRoot {
       .attributeModifier(
         orbitInteractiveRowBg(
           this.isMasterDestinationSelected(dest)
-            ? ORBIT_COLOR.surfaceSelected
+            ? ORBIT_COLOR.accentPrimarySoft
             : Color.Transparent,
           ORBIT_COLOR.headerBtnPressed
         )

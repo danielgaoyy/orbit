@@ -3,7 +3,7 @@ import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { huks } from '@kit.UniversalKeystoreKit';
-import { orbitLogInfo, orbitLogWarn } from './OrbitLogger';
+import { orbitLogError, orbitLogInfo, orbitLogWarn } from './OrbitLogger';
 
 const HUKS_WRAP_KEY_ALIAS: string = 'dev.orbit.harmony.db.master_wrap_key.v1';
 const HUKS_AAD_TEXT: string = 'orbit-harmony-master-key-v1';

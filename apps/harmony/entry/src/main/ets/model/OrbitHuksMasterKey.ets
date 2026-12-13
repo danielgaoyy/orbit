@@ -63,6 +63,15 @@ function generateCsprngBytes(length: number): Uint8Array {
   return out;
 }
 
+function huksAuthStorageLevelCeParam(): huks.HuksParam {
+  // @SuppressWarnings syscap
+  const level: huks.HuksAuthStorageLevel = huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE;
+  return {
+    tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
+    value: level
+  };
+}
+
 function buildGenerateKeyProperties(): Array<huks.HuksParam> {
   return [
     {
@@ -85,11 +94,7 @@ function buildGenerateKeyProperties(): Array<huks.HuksParam> {
       tag: huks.HuksTag.HUKS_TAG_PADDING,
       value: huks.HuksKeyPadding.HUKS_PADDING_NONE
     },
-    {
-      tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
-      // @SuppressWarnings syscap
-      value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
-    }
+    huksAuthStorageLevelCeParam()
   ];
 }
 
@@ -123,11 +128,7 @@ function buildEncryptProperties(nonce: Uint8Array, aad: Uint8Array): Array<huks.
       tag: huks.HuksTag.HUKS_TAG_ASSOCIATED_DATA,
       value: aad
     },
-    {
-      tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
-      // @SuppressWarnings syscap
-      value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
-    }
+    huksAuthStorageLevelCeParam()
   ];
 }
 
@@ -169,23 +170,13 @@ function buildDecryptProperties(
       tag: huks.HuksTag.HUKS_TAG_AE_TAG,
       value: aeTag
     },
-    {
-      tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
-      // @SuppressWarnings syscap
-      value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
-    }
+    huksAuthStorageLevelCeParam()
   ];
 }
 
 async function ensureHuksWrapKey(): Promise<void> {
   const probeOpts: huks.HuksOptions = {
-    properties: [
-      {
-        tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
-        // @SuppressWarnings syscap
-        value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
-      }
-    ]
+    properties: [huksAuthStorageLevelCeParam()]
   };
   let exists = false;
   try {

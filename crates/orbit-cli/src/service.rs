@@ -948,6 +948,7 @@ pub(crate) fn cmdline_matches_process(raw_cmdline: &str, expected_needles: &[&st
 /// Inspect the OS command line for `pid` and return `true` ONLY when `pid > 1`, `pid != self`,
 /// and the live process command line matches `expected_needles`.
 pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
+    #[cfg(unix)]
     if pid <= 1 || pid == std::process::id() {
         return false;
     }
@@ -976,7 +977,7 @@ pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
     #[cfg(windows)]
     {
         let _ = expected_needles;
-        true
+        pid > 1 && pid != std::process::id()
     }
 }
 

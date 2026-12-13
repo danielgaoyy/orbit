@@ -341,6 +341,7 @@ impl AccountSlotsManager {
         {
             out.push(s);
         }
+        orbit_protocol::sort_provider_account_slots(&mut out);
         out
     }
 
@@ -644,7 +645,7 @@ impl AccountSlotsManager {
     ) -> Option<ProviderQuotaSnapshot> {
         let is_default = slot_id == DEFAULT_ACCOUNT_SLOT_ID;
         let dir = self.slot_dir(provider, slot_id);
-        let snap = match provider {
+        let mut snap = match provider {
             ProviderKind::Antigravity => {
                 let exe = find_provider_executable(ProviderKind::Antigravity)?;
                 if is_default {
@@ -669,10 +670,20 @@ impl AccountSlotsManager {
             }
             _ => return None,
         };
+        if snap.account_label.is_none()
+            && !is_default
+            && let Some(slot_meta) = self.get_slot(provider, slot_id).await
+        {
+            snap.account_label = slot_meta.account_email.or_else(|| {
+                let trimmed = slot_meta.label.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+        }
         let mut quotas = self.last_known_quotas.write().await;
         let target_key = (!is_default).then_some(slot_id);
         quotas.retain(|q| !(q.provider == provider && q.account_slot_id.as_deref() == target_key));
         quotas.push(snap.clone());
+        orbit_protocol::canonicalize_provider_quotas(&mut quotas);
         Some(snap)
     }
 
@@ -1110,20 +1121,31 @@ impl AccountSlotsManager {
     }
 
     /// Read-only per-slot quota probes respecting active-slot vs lazy spare polling frequency.
+    ///
+    /// Preserves previously cached snapshots for spare slots skipped between lazy-poll windows so
+    /// multi-account quota lists never drop or shuffle accounts between refreshes.
     pub async fn probe_configured_slot_quotas(
         &self,
         force_spares: bool,
     ) -> Vec<ProviderQuotaSnapshot> {
         let probe_spares = self.should_probe_spares(force_spares).await;
-        let slots = self.list_slots().await;
+        let mut slots = self.list_slots().await;
+        orbit_protocol::sort_provider_account_slots(&mut slots);
+        let prev_cached = self.last_known_quotas.read().await.clone();
         let agy_exe = find_provider_executable(ProviderKind::Antigravity);
         let mut out = Vec::new();
         for slot in slots {
             if !slot.is_default && !probe_spares {
+                if let Some(cached) = prev_cached.iter().find(|q| {
+                    q.provider == slot.provider
+                        && q.account_slot_id.as_deref() == Some(slot.slot_id.as_str())
+                }) {
+                    out.push(cached.clone());
+                }
                 continue;
             }
             let dir = self.slot_dir(slot.provider, &slot.slot_id);
-            let snap = match (slot.provider, slot.isolation_kind) {
+            let mut snap = match (slot.provider, slot.isolation_kind) {
                 (ProviderKind::Codex, _) => {
                     orbit_providers::probe_codex_quota_in_dir(&dir, Some(&slot.slot_id)).await
                 }
@@ -1138,6 +1160,12 @@ impl AccountSlotsManager {
                 }
                 _ => continue,
             };
+            if snap.account_label.is_none() {
+                snap.account_label = slot.account_email.clone().or_else(|| {
+                    let trimmed = slot.label.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                });
+            }
             let rem = min_remaining_percent(&snap);
             if let Some(err) = snap.error.as_deref() {
                 if err.contains("401")
@@ -2240,6 +2268,69 @@ mod tests {
             .cloned()
             .expect("slot fp 2");
         assert_ne!(v1, v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_configured_slot_quotas_preserves_cached_spares_between_lazy_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_spare_preserve_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mgr = AccountSlotsManager::open(&dir);
+        let (slot1, _, _) = mgr
+            .create_slot(ProviderKind::Codex, "Primary".into(), None)
+            .await
+            .expect("create slot1");
+        let (slot2, _, _) = mgr
+            .create_slot(ProviderKind::Codex, "Spare".into(), None)
+            .await
+            .expect("create slot2");
+        assert!(slot1.is_default);
+        assert!(!slot2.is_default);
+
+        // Mark spare poll as recently run so `force_spares = false` skips re-probing slot2.
+        assert!(mgr.should_probe_spares(false).await);
+        assert!(!mgr.should_probe_spares(false).await);
+
+        let cached_spare = ProviderQuotaSnapshot {
+            provider: ProviderKind::Codex,
+            status: Some(orbit_protocol::QuotaProbeStatus::Ready),
+            account_slot_id: Some(slot2.slot_id.clone()),
+            account_label: Some("spare@example.com (PLUS)".into()),
+            windows: vec![orbit_protocol::QuotaWindow {
+                label: "Codex · 5-Hour Window".into(),
+                used_percent: 25.0,
+                resets_at: None,
+                unknown: false,
+            }],
+            credits_remaining: None,
+            error: None,
+            updated_at: Utc::now(),
+        };
+        mgr.update_cached_quotas(std::slice::from_ref(&cached_spare))
+            .await;
+
+        let probed = mgr.probe_configured_slot_quotas(false).await;
+        assert!(
+            probed.iter().any(|q| {
+                q.provider == ProviderKind::Codex
+                    && q.account_slot_id.as_deref() == Some(slot2.slot_id.as_str())
+                    && q.account_label.as_deref() == Some("spare@example.com (PLUS)")
+            }),
+            "lazy non-forced probe must preserve previously cached spare slot quotas"
+        );
+        // Active slot1 with empty label fallback must also carry its slot label.
+        assert!(
+            probed.iter().any(|q| {
+                q.provider == ProviderKind::Codex
+                    && q.account_slot_id.as_deref() == Some(slot1.slot_id.as_str())
+                    && q.account_label.as_deref() == Some("Primary")
+            }),
+            "configured slot snapshot should retain slot label fallback"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

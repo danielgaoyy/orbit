@@ -10,13 +10,124 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ProviderKind;
+use crate::{ProviderKind, ProviderQuotaSnapshot};
 
 /// Hard upper bound per `(HostId, ProviderKind)` slot pool.
 pub const MAX_ACCOUNT_SLOTS_PER_PROVIDER: usize = 3;
 
 /// Reserved virtual slot ID representing the host's default CLI login (e.g., OS keyring / `~/.codex` / `~/.claude`).
 pub const DEFAULT_ACCOUNT_SLOT_ID: &str = "default";
+
+/// Canonical UI/protocol display rank for providers with multi-account/quota support.
+///
+/// Ensures Antigravity, Codex, Claude Code, and Pi stay in a predictable, stable order
+/// across daemon refreshes, single-slot probes, and client projections.
+pub fn canonical_provider_account_rank(provider: ProviderKind) -> u8 {
+    match provider {
+        ProviderKind::Antigravity => 0,
+        ProviderKind::Codex => 1,
+        ProviderKind::ClaudeCode => 2,
+        ProviderKind::Pi => 3,
+        _ => 4,
+    }
+}
+
+/// Normalize an optional account slot ID so `None`, empty strings, and `"default"` all map to `None`.
+pub fn normalize_account_slot_id(slot_id: Option<&str>) -> Option<&str> {
+    slot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != DEFAULT_ACCOUNT_SLOT_ID)
+}
+
+/// Deterministic sort key for an account slot ID within a provider:
+/// - Default host login (`None` / `""` / `"default"`) always sorts first `(0, 0, "")`.
+/// - Monotonic managed slots (`slot_1`, `slot_2`, ..., `slot_10`) sort numerically `(1, n, raw)`.
+/// - Any custom slot identifier sorts lexicographically after managed slots `(2, 0, raw)`.
+pub fn canonical_slot_id_sort_key(slot_id: Option<&str>) -> (u8, u64, &str) {
+    match normalize_account_slot_id(slot_id) {
+        None => (0, 0, ""),
+        Some(trimmed) => {
+            if let Some(num) = trimmed
+                .strip_prefix("slot_")
+                .and_then(|rest| rest.parse::<u64>().ok())
+            {
+                (1, num, trimmed)
+            } else {
+                (2, 0, trimmed)
+            }
+        }
+    }
+}
+
+/// Sort `ProviderAccountSlot` entries into canonical deterministic order:
+/// provider rank -> default host login first -> numeric slot ID -> creation time.
+pub fn sort_provider_account_slots(slots: &mut [ProviderAccountSlot]) {
+    slots.sort_by(|a, b| {
+        let a_default_rank =
+            if a.is_system_default || normalize_account_slot_id(Some(&a.slot_id)).is_none() {
+                0u8
+            } else {
+                1u8
+            };
+        let b_default_rank =
+            if b.is_system_default || normalize_account_slot_id(Some(&b.slot_id)).is_none() {
+                0u8
+            } else {
+                1u8
+            };
+        canonical_provider_account_rank(a.provider)
+            .cmp(&canonical_provider_account_rank(b.provider))
+            .then_with(|| a.provider.slug().cmp(b.provider.slug()))
+            .then_with(|| a_default_rank.cmp(&b_default_rank))
+            .then_with(|| {
+                canonical_slot_id_sort_key(Some(&a.slot_id))
+                    .cmp(&canonical_slot_id_sort_key(Some(&b.slot_id)))
+            })
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+}
+
+/// Deduplicate by `(provider, normalized_slot_id)` (keeping the latest `updated_at`) and sort
+/// `ProviderQuotaSnapshot` entries into canonical deterministic order independent of probe
+/// arrival order or fluctuating `used_percent`.
+pub fn canonicalize_provider_quotas(snapshots: &mut Vec<ProviderQuotaSnapshot>) {
+    let mut deduped: Vec<ProviderQuotaSnapshot> = Vec::with_capacity(snapshots.len());
+    for snap in snapshots.drain(..) {
+        let norm_slot = normalize_account_slot_id(snap.account_slot_id.as_deref());
+        if let Some(existing) = deduped.iter_mut().find(|q| {
+            q.provider == snap.provider
+                && normalize_account_slot_id(q.account_slot_id.as_deref()) == norm_slot
+        }) {
+            if snap.updated_at >= existing.updated_at {
+                *existing = snap;
+            }
+        } else {
+            deduped.push(snap);
+        }
+    }
+    deduped.sort_by(|a, b| {
+        canonical_provider_account_rank(a.provider)
+            .cmp(&canonical_provider_account_rank(b.provider))
+            .then_with(|| a.provider.slug().cmp(b.provider.slug()))
+            .then_with(|| {
+                canonical_slot_id_sort_key(a.account_slot_id.as_deref())
+                    .cmp(&canonical_slot_id_sort_key(b.account_slot_id.as_deref()))
+            })
+            .then_with(|| {
+                a.account_label
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(
+                        &b.account_label
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase(),
+                    )
+            })
+    });
+    *snapshots = deduped;
+}
 
 /// Label key persisted inside `AgentSummary.labels` binding a running session to an account slot.
 pub const LABEL_ACCOUNT_SLOT_ID: &str = "orbit.account_slot_id";
@@ -284,5 +395,174 @@ mod tests {
         let login_dec: AccountLoginSession =
             serde_json::from_str(&login_raw).expect("roundtrip login");
         assert_eq!(login_dec, login);
+    }
+
+    #[test]
+    fn canonicalize_provider_quotas_sorts_deterministically_and_deduplicates() {
+        use crate::{QuotaProbeStatus, QuotaWindow};
+
+        let t1 = DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+            .expect("valid rfc3339 t1")
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-13T10:05:00Z")
+            .expect("valid rfc3339 t2")
+            .with_timezone(&Utc);
+
+        let snap = |provider, slot_id: Option<&str>, label: Option<&str>, used: f32, at| {
+            ProviderQuotaSnapshot {
+                provider,
+                status: Some(QuotaProbeStatus::Ready),
+                account_slot_id: slot_id.map(str::to_string),
+                account_label: label.map(str::to_string),
+                windows: vec![QuotaWindow {
+                    label: "5-hour".into(),
+                    used_percent: used,
+                    resets_at: None,
+                    unknown: false,
+                }],
+                credits_remaining: None,
+                error: None,
+                updated_at: at,
+            }
+        };
+
+        let mut list = vec![
+            snap(
+                ProviderKind::ClaudeCode,
+                Some("slot_2"),
+                Some("b@c.com"),
+                99.0,
+                t1,
+            ),
+            snap(
+                ProviderKind::Codex,
+                Some("slot_10"),
+                Some("ten@c.com"),
+                10.0,
+                t1,
+            ),
+            snap(
+                ProviderKind::Antigravity,
+                Some("slot_2"),
+                Some("two@g.com"),
+                5.0,
+                t1,
+            ),
+            snap(ProviderKind::Codex, None, Some("def@c.com"), 20.0, t1),
+            snap(
+                ProviderKind::Antigravity,
+                Some("slot_1"),
+                Some("one@g.com"),
+                80.0,
+                t1,
+            ),
+            snap(
+                ProviderKind::Codex,
+                Some("slot_2"),
+                Some("two@c.com"),
+                95.0,
+                t1,
+            ),
+            // Duplicate default Antigravity with newer timestamp must replace older one.
+            snap(ProviderKind::Antigravity, None, Some("old@g.com"), 1.0, t1),
+            snap(
+                ProviderKind::Antigravity,
+                Some("default"),
+                Some("new@g.com"),
+                50.0,
+                t2,
+            ),
+            snap(ProviderKind::ClaudeCode, None, Some("main@c.com"), 0.0, t1),
+        ];
+
+        canonicalize_provider_quotas(&mut list);
+
+        let keys: Vec<(ProviderKind, Option<String>, Option<String>)> = list
+            .iter()
+            .map(|q| {
+                (
+                    q.provider,
+                    normalize_account_slot_id(q.account_slot_id.as_deref()).map(str::to_string),
+                    q.account_label.clone(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            keys,
+            vec![
+                (ProviderKind::Antigravity, None, Some("new@g.com".into())),
+                (
+                    ProviderKind::Antigravity,
+                    Some("slot_1".into()),
+                    Some("one@g.com".into())
+                ),
+                (
+                    ProviderKind::Antigravity,
+                    Some("slot_2".into()),
+                    Some("two@g.com".into())
+                ),
+                (ProviderKind::Codex, None, Some("def@c.com".into())),
+                (
+                    ProviderKind::Codex,
+                    Some("slot_2".into()),
+                    Some("two@c.com".into())
+                ),
+                (
+                    ProviderKind::Codex,
+                    Some("slot_10".into()),
+                    Some("ten@c.com".into())
+                ),
+                (ProviderKind::ClaudeCode, None, Some("main@c.com".into())),
+                (
+                    ProviderKind::ClaudeCode,
+                    Some("slot_2".into()),
+                    Some("b@c.com".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_provider_account_slots_orders_default_before_numeric_slots() {
+        let now = Utc::now();
+        let make = |provider, slot_id: &str, sys: bool| ProviderAccountSlot {
+            slot_id: slot_id.into(),
+            provider,
+            label: slot_id.into(),
+            isolation_kind: AccountIsolationKind::EnvDir,
+            account_email: None,
+            is_system_default: sys,
+            principal_hash: None,
+            is_default: false,
+            auth_state: AccountSlotAuthState::Ready,
+            cooldown_until: None,
+            created_at: now,
+            last_used_at: None,
+        };
+        let mut slots = vec![
+            make(ProviderKind::Codex, "slot_10", false),
+            make(ProviderKind::Antigravity, "slot_2", false),
+            make(ProviderKind::Codex, "slot_2", false),
+            make(ProviderKind::Codex, "default", true),
+            make(ProviderKind::Antigravity, "default", true),
+            make(ProviderKind::Antigravity, "slot_1", false),
+        ];
+        sort_provider_account_slots(&mut slots);
+        let ordered: Vec<(ProviderKind, &str)> = slots
+            .iter()
+            .map(|s| (s.provider, s.slot_id.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (ProviderKind::Antigravity, "default"),
+                (ProviderKind::Antigravity, "slot_1"),
+                (ProviderKind::Antigravity, "slot_2"),
+                (ProviderKind::Codex, "default"),
+                (ProviderKind::Codex, "slot_2"),
+                (ProviderKind::Codex, "slot_10"),
+            ]
+        );
     }
 }

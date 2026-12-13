@@ -9,9 +9,15 @@ import dev.orbit.android.store.toCoalesceExploration
 import dev.orbit.android.store.toStorageSlug
 import dev.orbit.android.ui.composer.COMPOSER_LONG_PRESS_DURATION_MS
 import dev.orbit.android.ui.composer.modelSupportsFastMode
+import dev.orbit.android.ui.sheets.MobileQuotaErrorCategory
+import dev.orbit.android.ui.sheets.MobileQuotaWindowKind
+import dev.orbit.android.ui.sheets.MobileUsageBreakdownKind
 import dev.orbit.android.ui.sheets.SettingsDestination
 import dev.orbit.android.ui.sheets.activeWorkspaceConflicts
+import dev.orbit.android.ui.sheets.buildMobileBreakdownRows
+import dev.orbit.android.ui.sheets.buildMobileSpendOverview
 import dev.orbit.android.ui.sheets.matchesGitDiscardConfirmation
+import dev.orbit.android.ui.sheets.projectMobileQuotas
 import dev.orbit.android.ui.sheets.searchOrbitSettings
 import dev.orbit.android.ui.shell.OrbitHeaderDegradedTone
 import dev.orbit.android.ui.shell.OrbitHeaderDisplayInput
@@ -62,8 +68,12 @@ import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiHostRouteMode
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 import uniffi.orbit_ffi_uniffi.FfiProviderModelSpec
+import uniffi.orbit_ffi_uniffi.FfiProviderQuota
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentDescriptor
 import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
+import uniffi.orbit_ffi_uniffi.FfiQuotaDepletionForecast
+import uniffi.orbit_ffi_uniffi.FfiQuotaProbeStatus
+import uniffi.orbit_ffi_uniffi.FfiQuotaWindow
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
 import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
@@ -71,6 +81,10 @@ import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiTurnLiveSegment
 import uniffi.orbit_ffi_uniffi.FfiTurnWorkCounts
+import uniffi.orbit_ffi_uniffi.FfiUsageDailyPoint
+import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
+import uniffi.orbit_ffi_uniffi.FfiUsageModelBreakdown
+import uniffi.orbit_ffi_uniffi.FfiUsageProjectBreakdown
 import uniffi.orbit_ffi_uniffi.FfiWorkSummaryResult
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceEvent
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceEventKind
@@ -1358,5 +1372,162 @@ class HarmonyParityLogicTest {
         val stale = listOf(ev(1uL, FfiWorkspaceEventKind.CONFLICT_WARNING, "src/old.rs", tOld))
         assertEquals(listOf(1uL), activeWorkspaceConflicts(stale, nowMs = nowMs, allPeersIdle = false).map { it.seq })
         assertTrue(activeWorkspaceConflicts(stale, nowMs = nowMs, allPeersIdle = true).isEmpty())
+    }
+
+    @Test
+    fun usageQuotasProjectionOrdersMultiAccountsDeterministicallyAndFiltersNoise() {
+        val quotas = listOf(
+            FfiProviderQuota(
+                provider = FfiProviderKind.CLAUDE_CODE,
+                providerLabel = "Claude Code",
+                status = FfiQuotaProbeStatus.UNAUTHENTICATED,
+                accountSlotId = null,
+                accountLabel = null,
+                windows = emptyList(),
+                creditsRemaining = null,
+                error = "Claude OAuth credentials not found",
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.CODEX,
+                providerLabel = "Codex",
+                status = FfiQuotaProbeStatus.UNSUPPORTED_AUTH,
+                accountSlotId = null,
+                accountLabel = null,
+                windows = emptyList(),
+                creditsRemaining = null,
+                error = "Codex using API key (no subscription quota)",
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.CODEX,
+                providerLabel = "Codex",
+                status = FfiQuotaProbeStatus.READY,
+                accountSlotId = "slot_10",
+                accountLabel = "ten@example.com",
+                windows = listOf(FfiQuotaWindow("Codex · Weekly Window", 5f, null, false)),
+                creditsRemaining = null,
+                error = null,
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.ANTIGRAVITY,
+                providerLabel = "Antigravity",
+                status = FfiQuotaProbeStatus.READY,
+                accountSlotId = "slot_2",
+                accountLabel = "two@gmail.com",
+                windows = listOf(
+                    FfiQuotaWindow("Claude and GPT models · Weekly Limit Remaining", 15f, null, false),
+                    FfiQuotaWindow("Gemini Models · Five Hour Limit Remaining", 80f, null, false),
+                    FfiQuotaWindow("Gemini Models · Unknown Window", 0f, null, true),
+                ),
+                creditsRemaining = null,
+                error = null,
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.ANTIGRAVITY,
+                providerLabel = "Antigravity",
+                status = FfiQuotaProbeStatus.READY,
+                accountSlotId = null,
+                accountLabel = "main@gmail.com",
+                windows = listOf(FfiQuotaWindow("Gemini Models · Five Hour Limit Remaining", 10f, null, false)),
+                creditsRemaining = null,
+                error = null,
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.CODEX,
+                providerLabel = "Codex",
+                status = FfiQuotaProbeStatus.READY,
+                accountSlotId = "slot_2",
+                accountLabel = "two@example.com",
+                windows = listOf(FfiQuotaWindow("Codex · 5-Hour Window", 92f, null, false)),
+                creditsRemaining = null,
+                error = null,
+            ),
+            FfiProviderQuota(
+                provider = FfiProviderKind.CLAUDE_CODE,
+                providerLabel = "Claude Code",
+                status = FfiQuotaProbeStatus.ERROR,
+                accountSlotId = "slot_1",
+                accountLabel = "work@anthropic.com",
+                windows = emptyList(),
+                creditsRemaining = null,
+                error = "HTTP 401 Unauthorized",
+            ),
+        )
+        val forecasts = listOf(
+            FfiQuotaDepletionForecast(
+                provider = "codex",
+                accountSlotId = "slot_2",
+                windowLabel = "Codex · 5-Hour Window",
+                remainingPercent = 8.0,
+                burnRatePctPerHour = 12.0,
+                estimatedDepletionSecs = 2400uL,
+                resetsInSecs = 7200uL,
+                likelyToExhaustBeforeReset = true,
+            ),
+        )
+
+        val projected = projectMobileQuotas(quotas, forecasts)
+        assertEquals(2, projected.inactiveCount)
+        assertEquals(1, projected.errors.size)
+        assertEquals(MobileQuotaErrorCategory.AUTH_EXPIRED, projected.errors[0].errorCategory)
+        assertFalse(projected.errors[0].showSlotBadge)
+
+        assertEquals(
+            listOf(
+                "pq::antigravity::default",
+                "pq::antigravity::slot_2",
+                "pq::codex::slot_2",
+                "pq::codex::slot_10",
+            ),
+            projected.active.map { it.key },
+        )
+        assertTrue(projected.active[0].showSlotBadge)
+        assertTrue(projected.active[0].isDefaultSlot)
+        assertTrue(projected.active[1].showSlotBadge)
+        assertFalse(projected.active[1].isDefaultSlot)
+        assertEquals(listOf("Gemini Models", "Claude & GPT Models"), projected.active[1].windowGroups.map { it.groupHeading })
+        assertTrue(projected.active[1].windowGroups[0].windows[1].isUnknown)
+
+        val codexWin = projected.active[2].windowGroups[0].windows[0]
+        assertEquals(MobileQuotaWindowKind.FIVE_HOUR, codexWin.kind)
+        assertEquals("40m", codexWin.paceDurationText)
+        assertTrue(codexWin.paceLikelyExhaust)
+
+        val snap = FfiUsageInsightsSnapshot(
+            days = 7u,
+            totalCostUsd = 12.5,
+            totalCacheSavingsUsd = 0.0,
+            totalInputTokens = 100_000uL,
+            totalOutputTokens = 25_000uL,
+            totalCacheReadTokens = 0uL,
+            totalCacheWriteTokens = 0uL,
+            totalTurns = 10u,
+            daily = listOf(
+                FfiUsageDailyPoint("2026-12-12", 50_000uL, 10_000uL, 0uL, 0uL, 5.0, 4u),
+                FfiUsageDailyPoint("2026-12-13", 50_000uL, 15_000uL, 0uL, 0uL, 7.5, 6u),
+            ),
+            byModel = listOf(
+                FfiUsageModelBreakdown("claude_code", "claude-opus-4-6", 80_000uL, 20_000uL, 0uL, 0uL, 10.0, 8u),
+                FfiUsageModelBreakdown("codex", "gpt-5.4", 20_000uL, 5_000uL, 0uL, 0uL, 2.5, 2u),
+            ),
+            byProject = listOf(
+                FfiUsageProjectBreakdown("/Users/dev/Code/orbit", 12.5, 125_000uL, 10u),
+            ),
+            forecasts = forecasts,
+        )
+        val overview = buildMobileSpendOverview(snap, 7)
+        assertNotNull(overview)
+        assertEquals("$12.50", overview!!.totalCostText)
+        assertEquals("$6.25", overview.perActiveDayText)
+        assertNull(overview.cacheSavingsText)
+        assertEquals("125.0k", overview.totalTokensCompact)
+
+        val byProv = buildMobileBreakdownRows(
+            snap = snap,
+            view = MobileUsageBreakdownKind.PROVIDER,
+            formatProviderName = { if (it == "claude_code") "Claude Code" else "Codex" },
+            basenameOfPath = { it.substringAfterLast('/') },
+        )
+        assertEquals(listOf("Claude Code", "Codex"), byProv.map { it.label })
+        assertEquals(listOf("80%", "20%"), byProv.map { it.shareText })
     }
 }

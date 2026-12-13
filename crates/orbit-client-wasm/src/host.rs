@@ -253,7 +253,10 @@ impl WasmHost {
             }
             ModelsSnapshot { models, .. } => h.models_by_provider = models,
             ProviderModelsSnapshot { catalogs, .. } => h.provider_catalogs = catalogs,
-            QuotaReport { snapshots, .. } => h.quotas = snapshots,
+            QuotaReport { mut snapshots, .. } => {
+                orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
+                h.quotas = snapshots;
+            }
             PendingPermissionsSnapshot { permissions, .. } => h.pending_permissions = permissions,
             ComposerDraftUpdated { draft } => {
                 let scope = draft.scope_key.clone();

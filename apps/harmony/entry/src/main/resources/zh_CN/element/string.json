@@ -4753,6 +4753,18 @@
       "value": "近 7 天"
     },
     {
+      "name": "settings_usage_breakdown_model",
+      "value": "模型"
+    },
+    {
+      "name": "settings_usage_breakdown_project",
+      "value": "项目"
+    },
+    {
+      "name": "settings_usage_breakdown_provider",
+      "value": "服务商"
+    },
+    {
       "name": "settings_usage_by_model",
       "value": "按模型分布"
     },
@@ -4761,12 +4773,44 @@
       "value": "按项目分布"
     },
     {
+      "name": "settings_usage_cache_saved_inline",
+      "value": "缓存省 %s"
+    },
+    {
       "name": "settings_usage_cache_savings",
       "value": "缓存节省费用"
     },
     {
       "name": "settings_usage_daily",
       "value": "近期每日用量"
+    },
+    {
+      "name": "settings_usage_default_slot",
+      "value": "默认"
+    },
+    {
+      "name": "settings_usage_error_auth_expired",
+      "value": "登录状态已失效，请在此主机重新登录。"
+    },
+    {
+      "name": "settings_usage_error_busy",
+      "value": "正在执行另一次配额检测，请稍候重试。"
+    },
+    {
+      "name": "settings_usage_error_generic",
+      "value": "暂时无法获取配额。"
+    },
+    {
+      "name": "settings_usage_error_rate_limited",
+      "value": "查询配额频率受限，请稍后重试。"
+    },
+    {
+      "name": "settings_usage_error_timeout",
+      "value": "查询配额超时。"
+    },
+    {
+      "name": "settings_usage_error_unavailable",
+      "value": "配额服务暂时不可用。"
     },
     {
       "name": "settings_usage_forecasts",
@@ -4778,11 +4822,35 @@
     },
     {
       "name": "settings_usage_live_quotas",
-      "value": "实时提供商配额"
+      "value": "订阅配额"
+    },
+    {
+      "name": "settings_usage_no_activity",
+      "value": "该周期内暂无用量记录。"
     },
     {
       "name": "settings_usage_no_quotas",
-      "value": "暂未上报活跃的速率限制窗口。"
+      "value": "此主机当前暂无活跃订阅配额。"
+    },
+    {
+      "name": "settings_usage_pace",
+      "value": "按当前速度约剩 %s"
+    },
+    {
+      "name": "settings_usage_per_active_day",
+      "value": "日均 %s"
+    },
+    {
+      "name": "settings_usage_show_less",
+      "value": "收起"
+    },
+    {
+      "name": "settings_usage_show_more",
+      "value": "展开其余 %d 项"
+    },
+    {
+      "name": "settings_usage_spend_section",
+      "value": "费用"
     },
     {
       "name": "settings_usage_subtitle",
@@ -4803,6 +4871,22 @@
     {
       "name": "settings_usage_total_cost",
       "value": "估算费用"
+    },
+    {
+      "name": "settings_usage_window_five_hour",
+      "value": "5 小时额度"
+    },
+    {
+      "name": "settings_usage_window_rate_limit",
+      "value": "速率额度"
+    },
+    {
+      "name": "settings_usage_window_weekly",
+      "value": "周额度"
+    },
+    {
+      "name": "settings_usage_window_weekly_opus",
+      "value": "Opus 周额度"
     },
     {
       "name": "sideQuestion_promoteAction",

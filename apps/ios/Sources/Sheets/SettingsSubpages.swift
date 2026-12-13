@@ -3308,11 +3308,14 @@ struct OrbitSettingsUsageQuotasPage: View {
     }
 
     @State private var selectedDays: UInt32 = 7
+    @State private var breakdownKind: OrbitUsageBreakdownKind = .provider
+    @State private var breakdownExpanded: Bool = false
     @State private var snapshot: FfiUsageInsightsSnapshot? = nil
     @State private var loading: Bool = false
     @State private var errorText: String? = nil
     @State private var scopeNonce: UInt64 = 0
 
+    private static let defaultVisibleBreakdownRows = 5
     private static let rowInsets = EdgeInsets(top: 10, leading: OrbitSpacing.lg, bottom: 10, trailing: OrbitSpacing.lg)
     private static let quotaInsets = EdgeInsets(top: OrbitSpacing.md, leading: OrbitSpacing.lg, bottom: OrbitSpacing.md, trailing: OrbitSpacing.lg)
 
@@ -3327,27 +3330,89 @@ struct OrbitSettingsUsageQuotasPage: View {
             ?? []
     }
 
+    private var partitionedQuotas: OrbitPartitionedQuotasProjection {
+        let quotaInputs: [OrbitQuotaSnapshotInput] = quotas.map { q in
+            OrbitQuotaSnapshotInput(
+                providerSlug: Self.providerSlug(q.provider),
+                providerLabel: q.providerLabel,
+                status: Self.mapQuotaStatus(q.status),
+                accountSlotId: q.accountSlotId,
+                accountLabel: q.accountLabel,
+                windows: q.windows.map { w in
+                    OrbitQuotaWindowInput(
+                        label: w.label,
+                        usedPercent: Double(w.usedPercent),
+                        resetsAtRfc3339: w.resetsAtRfc3339,
+                        unknown: w.unknown
+                    )
+                },
+                creditsRemaining: q.creditsRemaining,
+                error: q.error
+            )
+        }
+        let forecastInputs: [OrbitQuotaForecastInput] = (snapshot?.forecasts ?? []).map { fc in
+            OrbitQuotaForecastInput(
+                providerSlug: fc.provider,
+                accountSlotId: fc.accountSlotId,
+                windowLabel: fc.windowLabel,
+                burnRatePctPerHour: fc.burnRatePctPerHour,
+                estimatedDepletionSecs: fc.estimatedDepletionSecs,
+                likelyToExhaustBeforeReset: fc.likelyToExhaustBeforeReset
+            )
+        }
+        return OrbitUsageQuotasLogic.projectQuotas(quotaInputs, forecasts: forecastInputs)
+    }
+
+    private var spendOverview: OrbitSpendOverviewProjection? {
+        guard let snap = snapshot else { return nil }
+        let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
+        let dailyInputs = snap.daily.map { OrbitUsageDailyInput(costUsd: $0.costUsd, turns: $0.turns) }
+        return OrbitUsageQuotasLogic.buildSpendOverview(
+            totalCostUsd: snap.totalCostUsd,
+            totalCacheSavingsUsd: snap.totalCacheSavingsUsd,
+            totalTokens: totalTokens,
+            totalTurns: snap.totalTurns,
+            daily: dailyInputs,
+            selectedDays: selectedDays,
+            hasBreakdownItems: !snap.byModel.isEmpty || !snap.byProject.isEmpty
+        )
+    }
+
+    private var breakdownRows: [OrbitUsageBreakdownRowProjection] {
+        guard let snap = snapshot else { return [] }
+        let models = snap.byModel.map { m in
+            OrbitUsageModelInput(
+                providerSlug: m.provider,
+                model: m.model,
+                totalTokens: m.inputTokens &+ m.outputTokens &+ m.cacheReadTokens &+ m.cacheWriteTokens,
+                costUsd: m.costUsd,
+                turns: m.turns
+            )
+        }
+        let projects = snap.byProject.map { p in
+            OrbitUsageProjectInput(
+                workspaceCwd: p.workspaceCwd,
+                totalTokens: p.totalTokens,
+                costUsd: p.costUsd,
+                turns: p.turns
+            )
+        }
+        return OrbitUsageQuotasLogic.buildBreakdownRows(models: models, projects: projects, view: breakdownKind)
+    }
+
     var body: some View {
         let scope = currentScope
-        let currentQuotas = quotas
+        let projectedQuotas = partitionedQuotas
+        let hasQuotas = !projectedQuotas.active.isEmpty || !projectedQuotas.errors.isEmpty
+        let overview = spendOverview
+        let allBreakdown = breakdownRows
+        let visibleBreakdown = breakdownExpanded
+            ? allBreakdown
+            : Array(allBreakdown.prefix(Self.defaultVisibleBreakdownRows))
+        let hiddenBreakdownCount = max(0, allBreakdown.count - Self.defaultVisibleBreakdownRows)
+        let hasAnyBreakdownData = snapshot.map { !$0.byModel.isEmpty || !$0.byProject.isEmpty } ?? false
 
         List {
-            // Period switcher (7D / 30D)
-            Section {
-                Picker(OrbitL10n.tr("Usage Period"), selection: $selectedDays) {
-                    Text(OrbitL10n.tr("7 Days")).tag(UInt32(7))
-                    Text(OrbitL10n.tr("30 Days")).tag(UInt32(30))
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .onChange(of: selectedDays) { _ in
-                    OrbitHaptics.trigger(.selection)
-                }
-                .orbitSettingsFocusHighlight("usage_quotas", activeFocusKey: focusKey)
-                .orbitSubpageClearRow()
-            }
-
             if hostId.isEmpty {
                 Section {
                     OrbitSubpageEmptyRow(
@@ -3358,36 +3423,88 @@ struct OrbitSettingsUsageQuotasPage: View {
                     .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                 }
             } else {
-                if loading && snapshot == nil {
-                    Section {
+                // Section 1: Subscription Quotas (top priority, deterministic multi-account order)
+                if hasQuotas {
+                    quotasSection(projectedQuotas)
+                }
+
+                // Section 2: Spend + 7D/30D period selector + Unified Breakdown
+                Section {
+                    Picker(OrbitL10n.tr("Usage Period"), selection: $selectedDays) {
+                        Text(OrbitL10n.tr("7 Days")).tag(UInt32(7))
+                        Text(OrbitL10n.tr("30 Days")).tag(UInt32(30))
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .onChange(of: selectedDays) { _ in
+                        breakdownExpanded = false
+                        OrbitHaptics.trigger(.selection)
+                    }
+                    .orbitSettingsFocusHighlight("usage_quotas", activeFocusKey: focusKey)
+                    .orbitSubpageClearRow()
+
+                    if loading && overview == nil {
                         OrbitSubpageLoadingRow()
                             .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-                    }
-                }
-                if let err = errorText, !err.isEmpty {
-                    Section {
+                    } else if let err = errorText, !err.isEmpty {
                         OrbitSubpageErrorRow(message: err)
                             .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    } else if let overview {
+                        spendOverviewRow(overview)
+                            .orbitSubpageRowSurface(palette, insets: Self.quotaInsets)
+
+                        if hasAnyBreakdownData {
+                            Picker(OrbitL10n.tr("Breakdown"), selection: $breakdownKind) {
+                                Text(OrbitL10n.tr("Provider")).tag(OrbitUsageBreakdownKind.provider)
+                                Text(OrbitL10n.tr("Model")).tag(OrbitUsageBreakdownKind.model)
+                                Text(OrbitL10n.tr("Project")).tag(OrbitUsageBreakdownKind.project)
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .onChange(of: breakdownKind) { _ in
+                                breakdownExpanded = false
+                                OrbitHaptics.trigger(.selection)
+                            }
+                            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                            ForEach(visibleBreakdown) { row in
+                                breakdownRowView(row)
+                                    .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                            }
+
+                            if hiddenBreakdownCount > 0 {
+                                Button {
+                                    OrbitHaptics.trigger(.selection)
+                                    breakdownExpanded.toggle()
+                                } label: {
+                                    HStack {
+                                        Spacer()
+                                        Text(
+                                            breakdownExpanded
+                                                ? OrbitL10n.tr("Show fewer")
+                                                : OrbitL10n.fmt("Show %d more", hiddenBreakdownCount)
+                                        )
+                                        .font(OrbitTypography.meta(.medium))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        Spacer()
+                                    }
+                                    .frame(minHeight: 32)
+                                }
+                                .buttonStyle(.plain)
+                                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                            }
+                        }
+                    }
+                } header: {
+                    OrbitSubpageSectionHeader(title: OrbitL10n.tr("Spend"))
+                } footer: {
+                    if !hasQuotas && !loading {
+                        Text(OrbitL10n.tr("No active subscription quotas on this host."))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
                     }
                 }
-
-                if let snap = snapshot {
-                    summarySection(snap)
-                    if !snap.byModel.isEmpty {
-                        byModelSection(Array(snap.byModel.prefix(6)))
-                    }
-                    if !snap.byProject.isEmpty {
-                        byProjectSection(Array(snap.byProject.prefix(5)))
-                    }
-                    if !snap.forecasts.isEmpty {
-                        forecastsSection(snap.forecasts)
-                    }
-                    if !snap.daily.isEmpty {
-                        dailySection(Array(snap.daily.suffix(7)))
-                    }
-                }
-
-                liveQuotasSection(currentQuotas)
             }
         }
         .orbitSubpageListStyle(palette)
@@ -3402,6 +3519,7 @@ struct OrbitSettingsUsageQuotasPage: View {
         .task(id: scope) {
             scopeNonce &+= 1
             snapshot = nil
+            breakdownExpanded = false
             errorText = nil
             loading = false
             await loadUsage()
@@ -3412,178 +3530,44 @@ struct OrbitSettingsUsageQuotasPage: View {
         }
     }
 
-    private func summarySection(_ snap: FfiUsageInsightsSnapshot) -> some View {
-        let totalTokens = snap.totalInputTokens &+ snap.totalOutputTokens &+ snap.totalCacheReadTokens &+ snap.totalCacheWriteTokens
-        return Section {
-            usageMetricRow(label: OrbitL10n.tr("Total Spend"), value: formatUsd(snap.totalCostUsd), valueColor: palette.fgPrimary)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            usageMetricRow(label: OrbitL10n.tr("Cache Savings"), value: formatUsd(snap.totalCacheSavingsUsd), valueColor: palette.direct)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            usageMetricRow(
-                label: OrbitL10n.tr("Tokens & Turns"),
-                value: "\(formatTokenCompact(totalTokens)) · \(turnsLabel(snap.totalTurns))",
-                valueColor: palette.fgMuted
-            )
-            .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-        } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Summary"))
-        }
-    }
-
-    private func byModelSection(_ rows: [FfiUsageModelBreakdown]) -> some View {
-        let stableRows = orbitStableItems(rows) { "\($0.provider)::\($0.model)" }
-        return Section {
-            ForEach(stableRows) { item in
-                let row = item.value
-                let rowTokens = row.inputTokens &+ row.outputTokens &+ row.cacheReadTokens &+ row.cacheWriteTokens
-                HStack(spacing: OrbitSpacing.sm) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.model)
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("\(row.provider) · \(formatTokenCompact(rowTokens))")
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: OrbitSpacing.sm)
-                    Text(formatUsd(row.costUsd))
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .monospacedDigit()
-                        .fixedSize()
-                }
-                .accessibilityElement(children: .combine)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+    private func quotasSection(_ projected: OrbitPartitionedQuotasProjection) -> some View {
+        Section {
+            ForEach(projected.active) { quota in
+                quotaBlock(quota)
+                    .orbitSubpageRowSurface(palette, insets: Self.quotaInsets)
+            }
+            ForEach(projected.errors) { errQuota in
+                quotaErrorBlock(errQuota)
+                    .orbitSubpageRowSurface(palette, insets: Self.quotaInsets)
             }
         } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("By Model"))
+            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Subscription Quotas"))
         }
     }
 
-    private func byProjectSection(_ rows: [FfiUsageProjectBreakdown]) -> some View {
-        let stableRows = orbitStableItems(rows) { $0.workspaceCwd }
-        return Section {
-            ForEach(stableRows) { item in
-                let proj = item.value
-                HStack(spacing: OrbitSpacing.sm) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(OrbitFormatters.shortPath(proj.workspaceCwd))
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("\(formatTokenCompact(proj.totalTokens)) · \(turnsLabel(proj.turns))")
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: OrbitSpacing.sm)
-                    Text(formatUsd(proj.costUsd))
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .monospacedDigit()
-                        .fixedSize()
-                }
-                .accessibilityElement(children: .combine)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            }
-        } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("By Project"))
-        }
+    private func slotBadge(_ isDefault: Bool, _ slotId: String) -> some View {
+        Text(isDefault ? OrbitL10n.tr("Default") : slotId)
+            .font(OrbitTypography.meta(.medium))
+            .foregroundStyle(palette.fgMuted)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .fixedSize()
     }
 
-    private func forecastsSection(_ rows: [FfiQuotaDepletionForecast]) -> some View {
-        let stableRows = orbitStableItems(rows) { "\($0.provider)::\($0.windowLabel)" }
-        return Section {
-            ForEach(stableRows) { item in
-                let fc = item.value
-                let remainingPct = Int(min(100.0, max(0.0, fc.remainingPercent)).rounded())
-                HStack(spacing: OrbitSpacing.sm) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(fc.provider) · \(fc.windowLabel)")
-                            .font(OrbitTypography.subhead(.medium))
-                            .foregroundStyle(palette.fgPrimary)
-                            .lineLimit(1)
-                        Text(OrbitL10n.fmt("%.1f%%/h", fc.burnRatePctPerHour))
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .monospacedDigit()
-                    }
-                    Spacer(minLength: OrbitSpacing.sm)
-                    Text(OrbitL10n.fmt("%d%% left", remainingPct))
-                        .font(OrbitTypography.code(.semibold))
-                        .foregroundStyle(fc.likelyToExhaustBeforeReset ? palette.warning : palette.direct)
-                        .monospacedDigit()
-                        .fixedSize()
-                }
-                .accessibilityElement(children: .combine)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            }
-        } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Depletion Forecasts"))
-        }
-    }
-
-    private func dailySection(_ rows: [FfiUsageDailyPoint]) -> some View {
-        let stableRows = orbitStableItems(rows) { $0.date }
-        return Section {
-            ForEach(stableRows) { item in
-                let pt = item.value
-                HStack {
-                    Text(pt.date)
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .monospacedDigit()
-                    Spacer()
-                    Text("\(formatTokenCompact(pt.inputTokens &+ pt.outputTokens)) · \(formatUsd(pt.costUsd))")
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .monospacedDigit()
-                }
-                .frame(minHeight: OrbitSpacing.hitTarget - 20)
-                .accessibilityElement(children: .combine)
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            }
-        } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Daily Activity"))
-        }
-    }
-
-    private func liveQuotasSection(_ currentQuotas: [FfiProviderQuota]) -> some View {
-        let stableQuotas = orbitStableItems(currentQuotas) { "\($0.provider)::\($0.accountLabel ?? "")" }
-        return Section {
-            if stableQuotas.isEmpty {
-                OrbitSubpageEmptyRow(
-                    icon: "gauge.medium",
-                    title: OrbitL10n.tr("No Active Rate-Limit Windows"),
-                    subtitle: OrbitL10n.tr("Pull down to query live provider quotas from your host.")
-                )
-                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
-            } else {
-                ForEach(stableQuotas) { item in
-                    quotaBlock(item.value)
-                        .orbitSubpageRowSurface(palette, insets: Self.quotaInsets)
-                }
-            }
-        } header: {
-            OrbitSubpageSectionHeader(title: OrbitL10n.tr("Live Provider Quotas"))
-        }
-    }
-
-    private func quotaBlock(_ quota: FfiProviderQuota) -> some View {
-        let stableWindows = orbitStableItems(quota.windows) { $0.label }
-        return VStack(alignment: .leading, spacing: OrbitSpacing.sm + 2) {
+    private func quotaBlock(_ quota: OrbitProviderQuotaProjection) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.md) {
             HStack(spacing: OrbitSpacing.sm) {
-                OrbitProviderIcon(provider: quota.provider, size: 15)
+                OrbitProviderIcon(provider: Self.providerKind(from: quota.providerSlug), size: 16)
                     .accessibilityHidden(true)
                 Text(quota.providerLabel)
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(1)
+                    .fixedSize()
+                if quota.showSlotBadge {
+                    slotBadge(quota.isDefaultSlot, quota.slotBadgeText)
+                }
                 if let account = quota.accountLabel, !account.isEmpty {
                     Text(account)
                         .font(OrbitTypography.meta(.regular))
@@ -3592,65 +3576,93 @@ struct OrbitSettingsUsageQuotasPage: View {
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: OrbitSpacing.xs)
-                if let credits = quota.creditsRemaining {
-                    Text(formatUsd(credits))
+                if let credits = quota.creditsText {
+                    Text(credits)
                         .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(palette.direct)
+                        .foregroundStyle(palette.fgSecondary)
                         .monospacedDigit()
                         .fixedSize()
                 }
             }
 
-            if let err = quota.error, !err.isEmpty {
-                Text(err)
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.warning)
-            }
-
-            if stableWindows.isEmpty && quota.error == nil {
-                Text(OrbitL10n.tr("No active rate-limit windows"))
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgMuted)
-            } else {
-                ForEach(stableWindows) { item in
-                    quotaWindowBar(item.value)
+            ForEach(quota.windowGroups) { group in
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                    if let heading = group.groupHeading, !heading.isEmpty {
+                        Text(heading)
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                    }
+                    ForEach(group.windows) { win in
+                        quotaWindowBar(win)
+                    }
                 }
             }
         }
     }
 
-    private func quotaWindowBar(_ window: FfiQuotaWindow) -> some View {
-        let remainingPct = min(100.0, max(0.0, 100.0 - Double(window.usedPercent)))
-        let pctInt = Int(remainingPct.rounded())
-        let displayLabel = window.label
-            .replacingOccurrences(of: " Limit Remaining", with: "")
-            .replacingOccurrences(of: " Remaining", with: "")
-        let barColor: Color = {
-            if remainingPct <= 10 { return palette.danger }
-            if remainingPct <= 30 { return palette.warning }
-            return palette.direct
-        }()
-        let percentText = OrbitL10n.fmt("%d%% left", pctInt)
-        let resetText = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339)
-        let accessibilitySummary = resetText.map { "\(percentText), \($0)" } ?? percentText
-
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: OrbitSpacing.xs) {
-                Text(displayLabel)
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(palette.fgSecondary)
+    private func quotaErrorBlock(_ errQuota: OrbitQuotaErrorProjection) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+            HStack(spacing: OrbitSpacing.sm) {
+                OrbitProviderIcon(provider: Self.providerKind(from: errQuota.providerSlug), size: 16)
+                    .accessibilityHidden(true)
+                Text(errQuota.providerLabel)
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
                     .lineLimit(1)
-                Spacer(minLength: OrbitSpacing.xs)
-                if let reset = resetText {
-                    Text(reset)
+                    .fixedSize()
+                if errQuota.showSlotBadge {
+                    slotBadge(errQuota.isDefaultSlot, errQuota.slotBadgeText)
+                }
+                if let account = errQuota.accountLabel, !account.isEmpty {
+                    Text(account)
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
-                        .monospacedDigit()
-                        .fixedSize()
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                Spacer(minLength: OrbitSpacing.xs)
+            }
+            Text(Self.localizedErrorSummary(errQuota.errorCategory))
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.warning)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func quotaWindowBar(_ window: OrbitQuotaWindowProjection) -> some View {
+        let displayLabel = Self.localizedWindowLabel(window.kind, fallback: window.fallbackLabel)
+        let textColor: Color = {
+            if window.isUnknown { return palette.fgMuted }
+            if window.remainingPercent <= 10 { return palette.danger }
+            if window.remainingPercent <= 25 { return palette.warning }
+            return palette.fgPrimary
+        }()
+        let barColor: Color = {
+            if window.isUnknown { return palette.fgMuted }
+            if window.remainingPercent <= 10 { return palette.danger }
+            if window.remainingPercent <= 25 { return palette.warning }
+            return palette.fgSecondary
+        }()
+        let percentText = window.isUnknown
+            ? "—"
+            : OrbitL10n.fmt("%d%% left", window.remainingPercentRounded)
+        let resetText = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339)
+        let paceText = window.paceDurationText.map { OrbitL10n.fmt("~%@ at current pace", $0) }
+        let accessibilitySummary = [percentText, resetText, paceText]
+            .compactMap { $0 }
+            .joined(separator: ", ")
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: OrbitSpacing.sm) {
+                Text(displayLabel)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(2)
+                Spacer(minLength: OrbitSpacing.xs)
                 Text(percentText)
                     .font(OrbitTypography.code(.medium))
-                    .foregroundStyle(barColor)
+                    .foregroundStyle(textColor)
                     .monospacedDigit()
                     .fixedSize()
             }
@@ -3659,37 +3671,146 @@ struct OrbitSettingsUsageQuotasPage: View {
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(palette.subtleFill)
-                        .frame(height: 3.5)
-                    Capsule()
-                        .fill(barColor)
-                        .frame(
-                            width: remainingPct > 0
-                                ? max(3.5, geo.size.width * CGFloat(remainingPct / 100.0))
-                                : 0,
-                            height: 3.5
-                        )
+                        .frame(height: 4)
+                    if !window.isUnknown && window.remainingPercent > 0 {
+                        Capsule()
+                            .fill(barColor)
+                            .frame(
+                                width: max(4, geo.size.width * CGFloat(window.remainingPercent / 100.0)),
+                                height: 4
+                            )
+                    }
                 }
             }
-            .frame(height: 3.5)
+            .frame(height: 4)
             .accessibilityHidden(true)
+
+            if resetText != nil || paceText != nil {
+                HStack(spacing: OrbitSpacing.xs) {
+                    if let reset = resetText {
+                        Text(reset)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    if resetText != nil && paceText != nil {
+                        Text("·")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    if let pace = paceText {
+                        if window.paceLikelyExhaust {
+                            Circle()
+                                .fill(palette.warning)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(pace)
+                            .font(OrbitTypography.meta(window.paceLikelyExhaust ? .medium : .regular))
+                            .foregroundStyle(window.paceLikelyExhaust ? palette.warning : palette.fgMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(displayLabel)
         .accessibilityValue(accessibilitySummary)
     }
 
-    private func usageMetricRow(label: String, value: String, valueColor: Color) -> some View {
-        HStack {
-            Text(label)
-                .font(OrbitTypography.subhead(.regular))
-                .foregroundStyle(palette.fgPrimary)
-            Spacer(minLength: OrbitSpacing.sm)
-            Text(value)
-                .font(OrbitTypography.code(.medium))
-                .foregroundStyle(valueColor)
-                .monospacedDigit()
+    private func spendOverviewRow(_ overview: OrbitSpendOverviewProjection) -> some View {
+        Group {
+            if !overview.hasActivity {
+                Text(OrbitL10n.tr("No recorded usage in this period."))
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(palette.fgMuted)
+            } else {
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.sm) {
+                        Text(overview.totalCostText)
+                            .font(.system(size: 22, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.fgPrimary)
+                            .monospacedDigit()
+                        if let perDay = overview.perActiveDayText {
+                            Text(OrbitL10n.fmt("%@/day", perDay))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .monospacedDigit()
+                        }
+                    }
+                    HStack(spacing: OrbitSpacing.xs) {
+                        Text("\(overview.totalTokensCompact) · \(turnsLabel(overview.totalTurns))")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .monospacedDigit()
+                        if let saved = overview.cacheSavingsText {
+                            Text("·")
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                            Text(OrbitL10n.fmt("Saved %@", saved))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.direct)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
         }
-        .frame(minHeight: OrbitSpacing.hitTarget - 20)
+    }
+
+    private func breakdownRowView(_ row: OrbitUsageBreakdownRowProjection) -> some View {
+        HStack(spacing: OrbitSpacing.sm) {
+            if let slug = row.providerSlug {
+                OrbitProviderIcon(provider: Self.providerKind(from: slug), size: 15)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: "folder")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 15, height: 15)
+                    .accessibilityHidden(true)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text(row.label)
+                        .font(OrbitTypography.subhead(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: OrbitSpacing.xs)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.subtleFill)
+                            .frame(width: 48, height: 3.5)
+                        Capsule()
+                            .fill(palette.fgSecondary)
+                            .frame(width: max(row.barFraction > 0 ? 3.5 : 0, 48 * CGFloat(row.barFraction)), height: 3.5)
+                    }
+                    .accessibilityHidden(true)
+                    Text(row.valueText)
+                        .font(OrbitTypography.code(.medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                HStack(spacing: OrbitSpacing.sm) {
+                    Text("\(row.compactTokens) · \(turnsLabel(row.turns))")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Spacer(minLength: OrbitSpacing.xs)
+                    Text(row.shareText)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 
@@ -3699,21 +3820,78 @@ struct OrbitSettingsUsageQuotasPage: View {
             : OrbitL10n.fmt("%llu turns", UInt64(count))
     }
 
-    private func formatUsd(_ value: Double) -> String {
-        String(format: "$%.2f", value)
+    private static func mapQuotaStatus(_ status: FfiQuotaProbeStatus) -> OrbitQuotaProbeStatusKind {
+        switch status {
+        case .ready: return .ready
+        case .unauthenticated: return .unauthenticated
+        case .unsupportedAuth: return .unsupportedAuth
+        case .error: return .error
+        }
     }
 
-    private func formatTokenCompact(_ count: UInt64) -> String {
-        if count >= 1_000_000_000 {
-            return String(format: "%.2fB", Double(count) / 1_000_000_000.0)
+    private static func providerSlug(_ kind: FfiProviderKind) -> String {
+        switch kind {
+        case .claudeCode: return "claude_code"
+        case .codex: return "codex"
+        case .antigravity: return "antigravity"
+        case .geminiCli: return "gemini_cli"
+        case .openCode: return "open_code"
+        case .cursorAgent: return "cursor_agent"
+        case .copilot: return "copilot"
+        case .goose: return "goose"
+        case .pi: return "pi"
+        case .kimi: return "kimi"
+        case .cline: return "cline"
+        case .mistralVibe: return "mistral_vibe"
+        case .augment: return "augment"
+        case .acp: return "acp"
         }
-        if count >= 1_000_000 {
-            return String(format: "%.2fM", Double(count) / 1_000_000.0)
+    }
+
+    private static func providerKind(from slug: String) -> FfiProviderKind {
+        switch slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude_code", "claude": return .claudeCode
+        case "codex": return .codex
+        case "antigravity", "agy": return .antigravity
+        case "gemini_cli", "gemini": return .geminiCli
+        case "open_code", "opencode": return .openCode
+        case "cursor_agent", "cursor": return .cursorAgent
+        case "copilot": return .copilot
+        case "goose": return .goose
+        case "pi": return .pi
+        case "kimi": return .kimi
+        case "cline": return .cline
+        case "mistral_vibe": return .mistralVibe
+        case "augment": return .augment
+        default: return .acp
         }
-        if count >= 1_000 {
-            return String(format: "%.1fk", Double(count) / 1_000.0)
+    }
+
+    private static func localizedWindowLabel(_ kind: OrbitQuotaWindowKind, fallback: String) -> String {
+        switch kind {
+        case .fiveHour: return OrbitL10n.tr("5-hour limit")
+        case .weekly: return OrbitL10n.tr("Weekly limit")
+        case .weeklyOpus: return OrbitL10n.tr("Opus weekly limit")
+        case .rateLimit: return OrbitL10n.tr("Rate limit")
+        case .custom: return fallback
         }
-        return "\(count)"
+    }
+
+    private static func localizedErrorSummary(_ category: OrbitQuotaErrorCategory) -> String {
+        switch category {
+        case .authExpired:
+            return OrbitL10n.tr("Authentication expired — sign in again on this host.")
+        case .rateLimited:
+            return OrbitL10n.tr("Rate limited while checking quota.")
+        case .timeout:
+            return OrbitL10n.tr("Timed out checking quota.")
+        case .busy:
+            return OrbitL10n.tr("Another quota check is already running.")
+        case .unavailable:
+            return OrbitL10n.tr("Quota service temporarily unavailable.")
+        case .generic:
+            return OrbitL10n.tr("Unable to check quota right now.")
+        }
     }
 
     @MainActor

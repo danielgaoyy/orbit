@@ -4753,6 +4753,18 @@
       "value": "7日間"
     },
     {
+      "name": "settings_usage_breakdown_model",
+      "value": "モデル"
+    },
+    {
+      "name": "settings_usage_breakdown_project",
+      "value": "プロジェクト"
+    },
+    {
+      "name": "settings_usage_breakdown_provider",
+      "value": "プロバイダー"
+    },
+    {
       "name": "settings_usage_by_model",
       "value": "モデル別内訳"
     },
@@ -4761,12 +4773,44 @@
       "value": "プロジェクト別内訳"
     },
     {
+      "name": "settings_usage_cache_saved_inline",
+      "value": "節約 %s"
+    },
+    {
       "name": "settings_usage_cache_savings",
       "value": "キャッシュ節約額"
     },
     {
       "name": "settings_usage_daily",
       "value": "日別アクティビティ"
+    },
+    {
+      "name": "settings_usage_default_slot",
+      "value": "デフォルト"
+    },
+    {
+      "name": "settings_usage_error_auth_expired",
+      "value": "認証の有効期限が切れました。このホストで再ログインしてください。"
+    },
+    {
+      "name": "settings_usage_error_busy",
+      "value": "別のクォータ確認が実行中です。"
+    },
+    {
+      "name": "settings_usage_error_generic",
+      "value": "現在クォータを確認できません。"
+    },
+    {
+      "name": "settings_usage_error_rate_limited",
+      "value": "クォータ確認のレート制限に達しました。"
+    },
+    {
+      "name": "settings_usage_error_timeout",
+      "value": "クォータ確認がタイムアウトしました。"
+    },
+    {
+      "name": "settings_usage_error_unavailable",
+      "value": "クォータサービスが一時的に利用できません。"
     },
     {
       "name": "settings_usage_forecasts",
@@ -4778,11 +4822,35 @@
     },
     {
       "name": "settings_usage_live_quotas",
-      "value": "プロバイダー別クォータ"
+      "value": "サブスクリプションクォータ"
+    },
+    {
+      "name": "settings_usage_no_activity",
+      "value": "この期間の使用記録はありません。"
     },
     {
       "name": "settings_usage_no_quotas",
-      "value": "アクティブなレート制限ウィンドウはありません。"
+      "value": "このホストに有効なサブスクリプションクォータはありません。"
+    },
+    {
+      "name": "settings_usage_pace",
+      "value": "現在のペースで約 %s"
+    },
+    {
+      "name": "settings_usage_per_active_day",
+      "value": "%s/日"
+    },
+    {
+      "name": "settings_usage_show_less",
+      "value": "折りたたむ"
+    },
+    {
+      "name": "settings_usage_show_more",
+      "value": "さらに %d 件を表示"
+    },
+    {
+      "name": "settings_usage_spend_section",
+      "value": "費用"
     },
     {
       "name": "settings_usage_subtitle",
@@ -4803,6 +4871,22 @@
     {
       "name": "settings_usage_total_cost",
       "value": "推定コスト"
+    },
+    {
+      "name": "settings_usage_window_five_hour",
+      "value": "5時間上限"
+    },
+    {
+      "name": "settings_usage_window_rate_limit",
+      "value": "レート上限"
+    },
+    {
+      "name": "settings_usage_window_weekly",
+      "value": "週間上限"
+    },
+    {
+      "name": "settings_usage_window_weekly_opus",
+      "value": "Opus 週間上限"
     },
     {
       "name": "sideQuestion_promoteAction",

@@ -3657,7 +3657,7 @@ impl OrbitAppCore {
                 }
                 WireMessage::AccountSlotsSnapshot {
                     request_id,
-                    slots,
+                    mut slots,
                     capabilities,
                     policy,
                     active_failovers,
@@ -3665,6 +3665,7 @@ impl OrbitAppCore {
                     if let Some(req_id) = request_id {
                         state.background_routing_account_reqs.remove(&req_id);
                     }
+                    orbit_protocol::sort_provider_account_slots(&mut slots);
                     let snap = AccountSlotsSnapshotView {
                         slots: slots.clone(),
                         capabilities: capabilities.clone(),
@@ -3690,6 +3691,7 @@ impl OrbitAppCore {
                         .account_slots
                         .retain(|s| !(s.provider == slot.provider && s.slot_id == slot.slot_id));
                     state.account_slots.push(*slot.clone());
+                    orbit_protocol::sort_provider_account_slots(&mut state.account_slots);
                     notify_host = true;
                     state
                         .pending_rpcs
@@ -4176,7 +4178,8 @@ impl OrbitAppCore {
                         notify_host = true;
                     }
                 }
-                WireMessage::QuotaReport { snapshots, .. } => {
+                WireMessage::QuotaReport { mut snapshots, .. } => {
+                    orbit_protocol::canonicalize_provider_quotas(&mut snapshots);
                     state.quotas = snapshots;
                     notify_host = true;
                 }

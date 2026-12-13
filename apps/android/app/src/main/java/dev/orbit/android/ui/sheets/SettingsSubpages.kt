@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
@@ -53,6 +54,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -76,6 +78,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -153,7 +156,6 @@ import uniffi.orbit_ffi_uniffi.PushPreferences
 import uniffi.orbit_ffi_uniffi.UpdatePushPreferencesRequest
 import uniffi.orbit_ffi_uniffi.UpsertPermissionRuleInput
 import uniffi.orbit_ffi_uniffi.fallbackProviderCatalog
-import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------
 // Group 1 · Preferences: General (SOLE home of Default Permission Mode · H-55)
@@ -4387,6 +4389,8 @@ private fun formatRawProviderSlug(raw: String): String =
         else -> raw.ifBlank { "Provider" }
     }
 
+private const val DEFAULT_VISIBLE_BREAKDOWN_ROWS = 5
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SettingsUsageQuotasSubpage(
@@ -4403,6 +4407,8 @@ internal fun SettingsUsageQuotasSubpage(
     val haptics = rememberOrbitHaptics()
 
     var selectedDays by remember(hostId) { mutableIntStateOf(7) }
+    var breakdownKind by remember(hostId) { mutableStateOf(MobileUsageBreakdownKind.PROVIDER) }
+    var breakdownExpanded by remember(hostId) { mutableStateOf(false) }
     var snapshot by remember(hostId) { mutableStateOf<FfiUsageInsightsSnapshot?>(null) }
     var hostQuotas by remember(hostId) {
         mutableStateOf(
@@ -4472,6 +4478,40 @@ internal fun SettingsUsageQuotasSubpage(
             30 to R.string.w2_settings_usage_30d,
         )
     }
+    val breakdownOptions = remember {
+        listOf(
+            MobileUsageBreakdownKind.PROVIDER to R.string.w2_settings_usage_breakdown_provider,
+            MobileUsageBreakdownKind.MODEL to R.string.w2_settings_usage_breakdown_model,
+            MobileUsageBreakdownKind.PROJECT to R.string.w2_settings_usage_breakdown_project,
+        )
+    }
+
+    val projectedQuotas = remember(hostQuotas, snapshot?.forecasts) {
+        projectMobileQuotas(hostQuotas, snapshot?.forecasts.orEmpty())
+    }
+    val hasQuotas = projectedQuotas.active.isNotEmpty() || projectedQuotas.errors.isNotEmpty()
+    val spendOverview = remember(snapshot, selectedDays) {
+        buildMobileSpendOverview(snapshot, selectedDays)
+    }
+    val hasAnyBreakdownData = snapshot?.let { it.byModel.isNotEmpty() || it.byProject.isNotEmpty() } == true
+    val allBreakdownRows = remember(snapshot, breakdownKind) {
+        buildMobileBreakdownRows(
+            snap = snapshot,
+            view = breakdownKind,
+            formatProviderName = ::formatRawProviderSlug,
+            basenameOfPath = { raw ->
+                val trimmed = raw.trimEnd('/', '\\')
+                val slash = maxOf(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+                if (slash >= 0 && slash + 1 < trimmed.length) trimmed.substring(slash + 1) else trimmed
+            },
+        )
+    }
+    val visibleBreakdownRows = if (breakdownExpanded || allBreakdownRows.size <= DEFAULT_VISIBLE_BREAKDOWN_ROWS) {
+        allBreakdownRows
+    } else {
+        allBreakdownRows.take(DEFAULT_VISIBLE_BREAKDOWN_ROWS)
+    }
+    val hiddenBreakdownCount = (allBreakdownRows.size - DEFAULT_VISIBLE_BREAKDOWN_ROWS).coerceAtLeast(0)
 
     Column(
         modifier = Modifier
@@ -4505,46 +4545,6 @@ internal fun SettingsUsageQuotasSubpage(
                     ),
                     verticalArrangement = Arrangement.spacedBy(OrbitSpacing.lg),
                 ) {
-                    // Period Switcher (7d / 30d; refresh strictly via PullToRefreshBox)
-                    item(key = "usage_period_selector") {
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            periodOptions.forEachIndexed { idx, (days, labelRes) ->
-                                val selected = selectedDays == days
-                                SegmentedButton(
-                                    selected = selected,
-                                    onClick = {
-                                        if (!selected) {
-                                            haptics.perform(OrbitHapticTier.SELECTION)
-                                            selectedDays = days
-                                            snapshot = null
-                                        }
-                                    },
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = idx,
-                                        count = periodOptions.size,
-                                    ),
-                                    colors = SegmentedButtonDefaults.colors(
-                                        activeContainerColor = colors.primary,
-                                        activeContentColor = colors.onPrimary,
-                                        inactiveContainerColor = colors.elevated,
-                                        inactiveContentColor = colors.fgSecondary,
-                                        activeBorderColor = colors.hairline,
-                                        inactiveBorderColor = colors.hairline,
-                                    ),
-                                    icon = {},
-                                ) {
-                                    Text(
-                                        text = stringResource(labelRes),
-                                        style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     if (hostId.isBlank()) {
                         item(key = "usage_no_host") {
                             OrbitSettingsMessageCard(
@@ -4552,275 +4552,344 @@ internal fun SettingsUsageQuotasSubpage(
                             )
                         }
                     } else {
-                        if (loading && snapshot == null) {
-                            item(key = "usage_loading") {
-                                OrbitSettingsLoadingCard()
-                            }
-                        }
-
-                        errorText?.let { err ->
-                            item(key = "usage_error") {
-                                OrbitSettingsMessageCard(text = err, isError = true)
-                            }
-                        }
-
-                        val snap = snapshot
-                        if (snap != null) {
-                            // Summary
-                            item(key = "usage_summary") {
+                        // Section 1: Subscription Quotas (top priority, deterministic multi-account order)
+                        if (hasQuotas) {
+                            item(key = "usage_live_quotas") {
                                 Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                     OrbitGroupedSectionHeader(
-                                        title = stringResource(R.string.w2_settings_usage_summary_section),
+                                        title = stringResource(R.string.w2_settings_usage_live_quotas),
                                         modifier = Modifier.semantics { heading() },
                                     )
                                     OrbitGroupedInsetCard {
-                                        OrbitSettingsKeyValueRow(
-                                            label = stringResource(R.string.w2_settings_usage_total_cost),
-                                            value = formatUsdAmount(snap.totalCostUsd),
-                                            valueColor = colors.fgPrimary,
-                                        )
-                                        OrbitSettingsCardDivider()
-                                        OrbitSettingsKeyValueRow(
-                                            label = stringResource(R.string.w2_settings_usage_cache_savings),
-                                            value = formatUsdAmount(snap.totalCacheSavingsUsd),
-                                            valueColor = colors.directAdded,
-                                        )
-                                        OrbitSettingsCardDivider()
-                                        OrbitSettingsKeyValueRow(
-                                            label = stringResource(R.string.w2_settings_usage_tokens_turns),
-                                            value = stringResource(
-                                                R.string.w2_settings_usage_tokens_turns_val,
-                                                formatTokenCompact(
-                                                    snap.totalInputTokens +
-                                                        snap.totalOutputTokens +
-                                                        snap.totalCacheReadTokens +
-                                                        snap.totalCacheWriteTokens
-                                                ),
-                                                snap.totalTurns.toInt(),
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-
-                            // By Model
-                            if (snap.byModel.isNotEmpty()) {
-                                item(key = "usage_by_model") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                        OrbitGroupedSectionHeader(
-                                            title = stringResource(R.string.w2_settings_usage_by_model),
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        OrbitGroupedInsetCard {
-                                            val topModels = snap.byModel.take(6)
-                                            topModels.forEachIndexed { idx, row ->
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .heightIn(min = 52.dp)
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier.weight(1f),
-                                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = row.model,
-                                                            style = typography.subheadMedium,
-                                                            color = colors.fgPrimary,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        Text(
-                                                            text = "${formatRawProviderSlug(row.provider)} · ${formatTokenCompact(row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens)}",
-                                                            style = typography.meta,
-                                                            color = colors.fgTertiary,
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = formatUsdAmount(row.costUsd),
-                                                        style = typography.codeMedium,
-                                                        color = colors.fgSecondary,
-                                                    )
-                                                }
-                                                if (idx < topModels.lastIndex) {
-                                                    OrbitSettingsCardDivider()
-                                                }
+                                        val totalBlocks = projectedQuotas.active.size + projectedQuotas.errors.size
+                                        var blockIndex = 0
+                                        projectedQuotas.active.forEach { quota ->
+                                            ProjectedProviderQuotaBlock(quota = quota)
+                                            blockIndex += 1
+                                            if (blockIndex < totalBlocks) {
+                                                OrbitSettingsCardDivider()
                                             }
                                         }
-                                    }
-                                }
-                            }
-
-                            // By Project
-                            if (snap.byProject.isNotEmpty()) {
-                                item(key = "usage_by_project") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                        OrbitGroupedSectionHeader(
-                                            title = stringResource(R.string.w2_settings_usage_by_project),
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        OrbitGroupedInsetCard {
-                                            val topProjects = snap.byProject.take(5)
-                                            topProjects.forEachIndexed { idx, proj ->
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .heightIn(min = 52.dp)
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier.weight(1f),
-                                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = OrbitFormatters.shortPath(proj.workspaceCwd),
-                                                            style = typography.subheadMedium,
-                                                            color = colors.fgPrimary,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        Text(
-                                                            text = stringResource(
-                                                                R.string.w2_settings_usage_tokens_turns_val,
-                                                                formatTokenCompact(proj.totalTokens),
-                                                                proj.turns.toInt(),
-                                                            ),
-                                                            style = typography.meta,
-                                                            color = colors.fgTertiary,
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = formatUsdAmount(proj.costUsd),
-                                                        style = typography.codeMedium,
-                                                        color = colors.fgSecondary,
-                                                    )
-                                                }
-                                                if (idx < topProjects.lastIndex) {
-                                                    OrbitSettingsCardDivider()
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Forecasts
-                            if (snap.forecasts.isNotEmpty()) {
-                                item(key = "usage_forecasts") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                        OrbitGroupedSectionHeader(
-                                            title = stringResource(R.string.w2_settings_usage_forecasts),
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        OrbitGroupedInsetCard {
-                                            snap.forecasts.forEachIndexed { idx, fc ->
-                                                val remainingPct = fc.remainingPercent.coerceIn(0.0, 100.0).roundToInt()
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .heightIn(min = 52.dp)
-                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier.weight(1f),
-                                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "${formatRawProviderSlug(fc.provider)} · ${fc.windowLabel}",
-                                                            style = typography.subheadMedium,
-                                                            color = colors.fgPrimary,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        Text(
-                                                            text = "%.1f%%/h".format(Locale.US, fc.burnRatePctPerHour),
-                                                            style = typography.meta,
-                                                            color = colors.fgTertiary,
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = stringResource(R.string.w2_settings_usage_left_pct, remainingPct),
-                                                        style = typography.codeMedium,
-                                                        color = if (fc.likelyToExhaustBeforeReset) {
-                                                            colors.warning
-                                                        } else {
-                                                            colors.directAdded
-                                                        },
-                                                    )
-                                                }
-                                                if (idx < snap.forecasts.lastIndex) {
-                                                    OrbitSettingsCardDivider()
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Recent Daily Usage
-                            if (snap.daily.isNotEmpty()) {
-                                item(key = "usage_daily") {
-                                    Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                        OrbitGroupedSectionHeader(
-                                            title = stringResource(R.string.w2_settings_usage_daily),
-                                            modifier = Modifier.semantics { heading() },
-                                        )
-                                        OrbitGroupedInsetCard {
-                                            val recent = snap.daily.takeLast(7).reversed()
-                                            recent.forEachIndexed { idx, pt ->
-                                                OrbitSettingsKeyValueRow(
-                                                    label = pt.date,
-                                                    value = "${formatTokenCompact(pt.inputTokens + pt.outputTokens + pt.cacheReadTokens + pt.cacheWriteTokens)} · ${formatUsdAmount(pt.costUsd)}",
-                                                    labelStyle = typography.subheadTabular,
-                                                )
-                                                if (idx < recent.lastIndex) {
-                                                    OrbitSettingsCardDivider()
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Live Provider Quotas
-                        item(key = "usage_live_quotas") {
-                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
-                                OrbitGroupedSectionHeader(
-                                    title = stringResource(R.string.w2_settings_usage_live_quotas),
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                                OrbitGroupedInsetCard {
-                                    if (hostQuotas.isEmpty()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(min = OrbitSpacing.touchTarget)
-                                                .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
-                                            contentAlignment = Alignment.CenterStart,
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.w2_settings_usage_no_quotas),
-                                                style = typography.subhead,
-                                                color = colors.fgTertiary,
-                                            )
-                                        }
-                                    } else {
-                                        hostQuotas.forEachIndexed { idx, quota ->
-                                            ProviderQuotaBlock(quota = quota)
-                                            if (idx < hostQuotas.lastIndex) {
+                                        projectedQuotas.errors.forEach { errQuota ->
+                                            ProjectedQuotaErrorBlock(errQuota = errQuota)
+                                            blockIndex += 1
+                                            if (blockIndex < totalBlocks) {
                                                 OrbitSettingsCardDivider()
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Section 2: Spend + 7D/30D period selector + Unified Breakdown
+                        item(key = "usage_spend_section") {
+                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_usage_spend_section),
+                                    modifier = Modifier.semantics { heading() },
+                                )
+
+                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                    periodOptions.forEachIndexed { idx, (days, labelRes) ->
+                                        val selected = selectedDays == days
+                                        SegmentedButton(
+                                            selected = selected,
+                                            onClick = {
+                                                if (!selected) {
+                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                    selectedDays = days
+                                                    breakdownExpanded = false
+                                                    snapshot = null
+                                                }
+                                            },
+                                            shape = SegmentedButtonDefaults.itemShape(
+                                                index = idx,
+                                                count = periodOptions.size,
+                                            ),
+                                            colors = SegmentedButtonDefaults.colors(
+                                                activeContainerColor = colors.primary,
+                                                activeContentColor = colors.onPrimary,
+                                                inactiveContainerColor = colors.elevated,
+                                                inactiveContentColor = colors.fgSecondary,
+                                                activeBorderColor = colors.hairline,
+                                                inactiveBorderColor = colors.hairline,
+                                            ),
+                                            icon = {},
+                                        ) {
+                                            Text(
+                                                text = stringResource(labelRes),
+                                                style = if (selected) typography.subheadSemiBold else typography.subheadMedium,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (loading && spendOverview == null) {
+                                    OrbitSettingsLoadingCard()
+                                } else if (errorText != null) {
+                                    OrbitSettingsMessageCard(text = errorText.orEmpty(), isError = true)
+                                } else if (spendOverview != null) {
+                                    OrbitGroupedInsetCard {
+                                        if (!spendOverview.hasActivity) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = OrbitSpacing.touchTarget)
+                                                    .padding(OrbitSpacing.lg),
+                                                contentAlignment = Alignment.CenterStart,
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.w2_settings_usage_no_activity),
+                                                    style = typography.subhead,
+                                                    color = colors.fgTertiary,
+                                                )
+                                            }
+                                        } else {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(OrbitSpacing.lg),
+                                                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.Bottom,
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                                ) {
+                                                    Text(
+                                                        text = spendOverview.totalCostText,
+                                                        style = typography.title.copy(
+                                                            fontFeatureSettings = "tnum",
+                                                        ),
+                                                        color = colors.fgPrimary,
+                                                        maxLines = 1,
+                                                    )
+                                                    spendOverview.perActiveDayText?.let { perDay ->
+                                                        Text(
+                                                            text = stringResource(
+                                                                R.string.w2_settings_usage_per_active_day,
+                                                                perDay,
+                                                            ),
+                                                            style = typography.meta,
+                                                            color = colors.fgTertiary,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(
+                                                            R.string.w2_settings_usage_tokens_turns_val,
+                                                            spendOverview.totalTokensCompact,
+                                                            spendOverview.totalTurns,
+                                                        ),
+                                                        style = typography.meta,
+                                                        color = colors.fgTertiary,
+                                                        maxLines = 1,
+                                                    )
+                                                    spendOverview.cacheSavingsText?.let { saved ->
+                                                        Text(
+                                                            text = "·",
+                                                            style = typography.meta,
+                                                            color = colors.fgTertiary,
+                                                        )
+                                                        Text(
+                                                            text = stringResource(
+                                                                R.string.w2_settings_usage_cache_saved_inline,
+                                                                saved,
+                                                            ),
+                                                            style = typography.metaMedium,
+                                                            color = colors.directAdded,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (hasAnyBreakdownData) {
+                                            OrbitSettingsCardDivider()
+
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(
+                                                        horizontal = OrbitSpacing.lg,
+                                                        vertical = OrbitSpacing.md,
+                                                    ),
+                                            ) {
+                                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                                    breakdownOptions.forEachIndexed { idx, (kind, labelRes) ->
+                                                        val selected = breakdownKind == kind
+                                                        SegmentedButton(
+                                                            selected = selected,
+                                                            onClick = {
+                                                                if (!selected) {
+                                                                    haptics.perform(OrbitHapticTier.SELECTION)
+                                                                    breakdownKind = kind
+                                                                    breakdownExpanded = false
+                                                                }
+                                                            },
+                                                            shape = SegmentedButtonDefaults.itemShape(
+                                                                index = idx,
+                                                                count = breakdownOptions.size,
+                                                            ),
+                                                            colors = SegmentedButtonDefaults.colors(
+                                                                activeContainerColor = colors.primary,
+                                                                activeContentColor = colors.onPrimary,
+                                                                inactiveContainerColor = colors.subtleFill,
+                                                                inactiveContentColor = colors.fgSecondary,
+                                                                activeBorderColor = colors.hairline,
+                                                                inactiveBorderColor = colors.hairline,
+                                                            ),
+                                                            icon = {},
+                                                        ) {
+                                                            Text(
+                                                                text = stringResource(labelRes),
+                                                                style = if (selected) typography.metaMedium else typography.meta,
+                                                                maxLines = 1,
+                                                                softWrap = false,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            visibleBreakdownRows.forEachIndexed { idx, row ->
+                                                if (idx > 0) {
+                                                    OrbitSettingsCardDivider()
+                                                }
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 52.dp)
+                                                        .padding(horizontal = OrbitSpacing.lg, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                                ) {
+                                                    if (row.provider != null) {
+                                                        OrbitProviderIcon(provider = row.provider, size = 15.dp)
+                                                    } else {
+                                                        OrbitLucideIcon(
+                                                            iconRes = OrbitLucideIcons.Folder,
+                                                            contentDescription = null,
+                                                            size = 15.dp,
+                                                            tint = colors.fgTertiary,
+                                                        )
+                                                    }
+                                                    Column(
+                                                        modifier = Modifier.weight(1f),
+                                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                                        ) {
+                                                            Text(
+                                                                text = row.label,
+                                                                style = typography.subheadMedium,
+                                                                color = colors.fgPrimary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f),
+                                                            )
+                                                            LinearProgressIndicator(
+                                                                progress = { row.barFraction },
+                                                                modifier = Modifier
+                                                                    .width(48.dp)
+                                                                    .height(3.5.dp)
+                                                                    .clip(CircleShape),
+                                                                color = colors.fgSecondary,
+                                                                trackColor = colors.subtleFill,
+                                                                strokeCap = StrokeCap.Round,
+                                                                gapSize = 0.dp,
+                                                                drawStopIndicator = {},
+                                                            )
+                                                            Text(
+                                                                text = row.valueText,
+                                                                style = typography.codeMedium,
+                                                                color = colors.fgPrimary,
+                                                                maxLines = 1,
+                                                            )
+                                                        }
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                        ) {
+                                                            Text(
+                                                                text = stringResource(
+                                                                    R.string.w2_settings_usage_tokens_turns_val,
+                                                                    row.compactTokens,
+                                                                    row.turns,
+                                                                ),
+                                                                style = typography.meta,
+                                                                color = colors.fgTertiary,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f),
+                                                            )
+                                                            Text(
+                                                                text = row.shareText,
+                                                                style = typography.meta,
+                                                                color = colors.fgTertiary,
+                                                                maxLines = 1,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (hiddenBreakdownCount > 0) {
+                                                OrbitSettingsCardDivider()
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .heightIn(min = 42.dp)
+                                                        .clickable {
+                                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                                            breakdownExpanded = !breakdownExpanded
+                                                        },
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = if (breakdownExpanded) {
+                                                            stringResource(R.string.w2_settings_usage_show_less)
+                                                        } else {
+                                                            stringResource(
+                                                                R.string.w2_settings_usage_show_more,
+                                                                hiddenBreakdownCount,
+                                                            )
+                                                        },
+                                                        style = typography.metaMedium,
+                                                        color = colors.fgSecondary,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!hasQuotas && !loading) {
+                            item(key = "usage_no_quotas_caption") {
+                                Text(
+                                    text = stringResource(R.string.w2_settings_usage_no_quotas),
+                                    style = typography.meta,
+                                    color = colors.fgTertiary,
+                                    modifier = Modifier.padding(horizontal = OrbitSpacing.xs),
+                                )
                             }
                         }
                     }

@@ -249,9 +249,30 @@
     <string name="w2_settings_usage_by_project">プロジェクト別</string>
     <string name="w2_settings_usage_forecasts">クォータ消費予測</string>
     <string name="w2_settings_usage_daily">日別推移</string>
-    <string name="w2_settings_usage_live_quotas">リアルタイムクォータ</string>
-    <string name="w2_settings_usage_no_quotas">有効なレート制限ウィンドウはまだありません。</string>
+    <string name="w2_settings_usage_live_quotas">サブスクリプションクォータ</string>
+    <string name="w2_settings_usage_no_quotas">このホストに有効なサブスクリプションクォータはありません。</string>
     <string name="w2_settings_usage_left_pct">残り %1$d%%</string>
+    <string name="w2_settings_usage_window_five_hour">5時間上限</string>
+    <string name="w2_settings_usage_window_weekly">週間上限</string>
+    <string name="w2_settings_usage_window_weekly_opus">Opus 週間上限</string>
+    <string name="w2_settings_usage_window_rate_limit">レート上限</string>
+    <string name="w2_settings_usage_error_auth_expired">認証の有効期限が切れました。このホストで再ログインしてください。</string>
+    <string name="w2_settings_usage_error_rate_limited">クォータ確認のレート制限に達しました。</string>
+    <string name="w2_settings_usage_error_timeout">クォータ確認がタイムアウトしました。</string>
+    <string name="w2_settings_usage_error_busy">別のクォータ確認が実行中です。</string>
+    <string name="w2_settings_usage_error_unavailable">クォータサービスが一時的に利用できません。</string>
+    <string name="w2_settings_usage_error_generic">現在クォータを確認できません。</string>
+    <string name="w2_settings_usage_default_slot">デフォルト</string>
+    <string name="w2_settings_usage_pace">現在のペースで約 %1$s</string>
+    <string name="w2_settings_usage_per_active_day">%1$s/日</string>
+    <string name="w2_settings_usage_cache_saved_inline">節約 %1$s</string>
+    <string name="w2_settings_usage_spend_section">費用</string>
+    <string name="w2_settings_usage_breakdown_provider">プロバイダー</string>
+    <string name="w2_settings_usage_breakdown_model">モデル</string>
+    <string name="w2_settings_usage_breakdown_project">プロジェクト</string>
+    <string name="w2_settings_usage_show_more">さらに %1$d 件を表示</string>
+    <string name="w2_settings_usage_show_less">折りたたむ</string>
+    <string name="w2_settings_usage_no_activity">この期間の使用記録はありません。</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">ホスト + プロジェクト</string>

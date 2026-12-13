@@ -249,9 +249,30 @@
     <string name="w2_settings_usage_by_project">By Project</string>
     <string name="w2_settings_usage_forecasts">Quota Forecasts</string>
     <string name="w2_settings_usage_daily">Recent Days</string>
-    <string name="w2_settings_usage_live_quotas">Live Provider Quotas</string>
-    <string name="w2_settings_usage_no_quotas">No active rate-limit windows reported yet.</string>
+    <string name="w2_settings_usage_live_quotas">Subscription Quotas</string>
+    <string name="w2_settings_usage_no_quotas">No active subscription quotas on this host.</string>
     <string name="w2_settings_usage_left_pct">%1$d%% left</string>
+    <string name="w2_settings_usage_window_five_hour">5-hour limit</string>
+    <string name="w2_settings_usage_window_weekly">Weekly limit</string>
+    <string name="w2_settings_usage_window_weekly_opus">Opus weekly limit</string>
+    <string name="w2_settings_usage_window_rate_limit">Rate limit</string>
+    <string name="w2_settings_usage_error_auth_expired">Authentication expired — sign in again on this host.</string>
+    <string name="w2_settings_usage_error_rate_limited">Rate limited while checking quota.</string>
+    <string name="w2_settings_usage_error_timeout">Timed out checking quota.</string>
+    <string name="w2_settings_usage_error_busy">Another quota check is already running.</string>
+    <string name="w2_settings_usage_error_unavailable">Quota service temporarily unavailable.</string>
+    <string name="w2_settings_usage_error_generic">Unable to check quota right now.</string>
+    <string name="w2_settings_usage_default_slot">Default</string>
+    <string name="w2_settings_usage_pace">~%1$s at current pace</string>
+    <string name="w2_settings_usage_per_active_day">%1$s/day</string>
+    <string name="w2_settings_usage_cache_saved_inline">Saved %1$s</string>
+    <string name="w2_settings_usage_spend_section">Spend</string>
+    <string name="w2_settings_usage_breakdown_provider">Provider</string>
+    <string name="w2_settings_usage_breakdown_model">Model</string>
+    <string name="w2_settings_usage_breakdown_project">Project</string>
+    <string name="w2_settings_usage_show_more">Show %1$d more</string>
+    <string name="w2_settings_usage_show_less">Show fewer</string>
+    <string name="w2_settings_usage_no_activity">No recorded usage in this period.</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">Host + Project</string>

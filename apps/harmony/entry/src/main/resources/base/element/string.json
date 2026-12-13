@@ -4753,6 +4753,18 @@
       "value": "7 Days"
     },
     {
+      "name": "settings_usage_breakdown_model",
+      "value": "Model"
+    },
+    {
+      "name": "settings_usage_breakdown_project",
+      "value": "Project"
+    },
+    {
+      "name": "settings_usage_breakdown_provider",
+      "value": "Provider"
+    },
+    {
       "name": "settings_usage_by_model",
       "value": "Breakdown by Model"
     },
@@ -4761,12 +4773,44 @@
       "value": "Breakdown by Project"
     },
     {
+      "name": "settings_usage_cache_saved_inline",
+      "value": "Saved %s"
+    },
+    {
       "name": "settings_usage_cache_savings",
       "value": "Cache Savings"
     },
     {
       "name": "settings_usage_daily",
       "value": "Recent Daily Activity"
+    },
+    {
+      "name": "settings_usage_default_slot",
+      "value": "Default"
+    },
+    {
+      "name": "settings_usage_error_auth_expired",
+      "value": "Authentication expired — sign in again on this host."
+    },
+    {
+      "name": "settings_usage_error_busy",
+      "value": "Another quota check is already running."
+    },
+    {
+      "name": "settings_usage_error_generic",
+      "value": "Unable to check quota right now."
+    },
+    {
+      "name": "settings_usage_error_rate_limited",
+      "value": "Rate limited while checking quota."
+    },
+    {
+      "name": "settings_usage_error_timeout",
+      "value": "Timed out checking quota."
+    },
+    {
+      "name": "settings_usage_error_unavailable",
+      "value": "Quota service temporarily unavailable."
     },
     {
       "name": "settings_usage_forecasts",
@@ -4778,11 +4822,35 @@
     },
     {
       "name": "settings_usage_live_quotas",
-      "value": "Live Provider Quotas"
+      "value": "Subscription Quotas"
+    },
+    {
+      "name": "settings_usage_no_activity",
+      "value": "No recorded usage in this period."
     },
     {
       "name": "settings_usage_no_quotas",
-      "value": "No active rate-limit windows reported yet."
+      "value": "No active subscription quotas on this host."
+    },
+    {
+      "name": "settings_usage_pace",
+      "value": "~%s at current pace"
+    },
+    {
+      "name": "settings_usage_per_active_day",
+      "value": "%s/day"
+    },
+    {
+      "name": "settings_usage_show_less",
+      "value": "Show fewer"
+    },
+    {
+      "name": "settings_usage_show_more",
+      "value": "Show %d more"
+    },
+    {
+      "name": "settings_usage_spend_section",
+      "value": "Spend"
     },
     {
       "name": "settings_usage_subtitle",
@@ -4803,6 +4871,22 @@
     {
       "name": "settings_usage_total_cost",
       "value": "Estimated Cost"
+    },
+    {
+      "name": "settings_usage_window_five_hour",
+      "value": "5-hour limit"
+    },
+    {
+      "name": "settings_usage_window_rate_limit",
+      "value": "Rate limit"
+    },
+    {
+      "name": "settings_usage_window_weekly",
+      "value": "Weekly limit"
+    },
+    {
+      "name": "settings_usage_window_weekly_opus",
+      "value": "Opus weekly limit"
     },
     {
       "name": "sideQuestion_promoteAction",

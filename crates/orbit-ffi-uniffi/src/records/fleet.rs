@@ -398,10 +398,19 @@ pub struct FfiQuotaWindow {
     pub unknown: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiQuotaProbeStatus {
+    Ready,
+    Unauthenticated,
+    UnsupportedAuth,
+    Error,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiProviderQuota {
     pub provider: FfiProviderKind,
     pub provider_label: String,
+    pub status: FfiQuotaProbeStatus,
     pub account_slot_id: Option<String>,
     pub account_label: Option<String>,
     pub windows: Vec<FfiQuotaWindow>,

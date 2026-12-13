@@ -17618,6 +17618,8 @@ data class FfiProviderQuota (
     , 
     var `providerLabel`: kotlin.String
     , 
+    var `status`: FfiQuotaProbeStatus
+    , 
     var `accountSlotId`: kotlin.String?
     , 
     var `accountLabel`: kotlin.String?
@@ -17645,6 +17647,7 @@ public object FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer<FfiProvid
         return FfiProviderQuota(
             FfiConverterTypeFfiProviderKind.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterTypeFfiQuotaProbeStatus.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiQuotaWindow.read(buf),
@@ -17656,6 +17659,7 @@ public object FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer<FfiProvid
     override fun allocationSize(value: FfiProviderQuota) = (
             FfiConverterTypeFfiProviderKind.allocationSize(value.`provider`) +
             FfiConverterString.allocationSize(value.`providerLabel`) +
+            FfiConverterTypeFfiQuotaProbeStatus.allocationSize(value.`status`) +
             FfiConverterOptionalString.allocationSize(value.`accountSlotId`) +
             FfiConverterOptionalString.allocationSize(value.`accountLabel`) +
             FfiConverterSequenceTypeFfiQuotaWindow.allocationSize(value.`windows`) +
@@ -17666,6 +17670,7 @@ public object FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer<FfiProvid
     override fun write(value: FfiProviderQuota, buf: ByteBuffer) {
             FfiConverterTypeFfiProviderKind.write(value.`provider`, buf)
             FfiConverterString.write(value.`providerLabel`, buf)
+            FfiConverterTypeFfiQuotaProbeStatus.write(value.`status`, buf)
             FfiConverterOptionalString.write(value.`accountSlotId`, buf)
             FfiConverterOptionalString.write(value.`accountLabel`, buf)
             FfiConverterSequenceTypeFfiQuotaWindow.write(value.`windows`, buf)
@@ -28226,6 +28231,42 @@ public object FfiConverterTypeFfiPushPlatform: FfiConverterRustBuffer<FfiPushPla
     override fun allocationSize(value: FfiPushPlatform) = 4UL
 
     override fun write(value: FfiPushPlatform, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiQuotaProbeStatus {
+    
+    READY,
+    UNAUTHENTICATED,
+    UNSUPPORTED_AUTH,
+    ERROR;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiQuotaProbeStatus: FfiConverterRustBuffer<FfiQuotaProbeStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiQuotaProbeStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiQuotaProbeStatus) = 4UL
+
+    override fun write(value: FfiQuotaProbeStatus, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

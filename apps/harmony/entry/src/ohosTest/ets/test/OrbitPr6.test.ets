@@ -69,10 +69,17 @@ import {
   searchOrbitSettings
 } from '../../../main/ets/components/settings/OrbitSettingsNavModel';
 import {
+  buildMobileBreakdownRows,
+  buildMobileSpendOverview,
+  projectMobileQuotas
+} from '../../../main/ets/components/settings/OrbitSettingsUsageModel';
+import {
   ExternalMcpServerRecordDto,
   InstalledPluginDto,
   OrbitScopedActionOutcome,
   ProjectMemoryItemDto,
+  ProviderQuotaDto,
+  QuotaDepletionForecastDto,
   UsageInsightsSnapshotDto,
   isHostConnectionConnecting,
   isHostConnectionOnline,
@@ -2294,6 +2301,213 @@ export default function orbitPr6Test(): void {
       });
       reconcileStageRowsInPlace(rows, nextRows);
       expect(rows[1] === firstRowRef).assertEqual(true);
+    });
+
+    it('projects_mobile_quotas_with_deterministic_multi_account_order_and_noise_filtering', 0, () => {
+      const quotas: ProviderQuotaDto[] = [
+        {
+          provider: 'claude_code',
+          status: 'unauthenticated',
+          account_slot_id: null,
+          account_label: null,
+          windows: [],
+          credits_remaining: null,
+          error: 'Claude OAuth credentials not found',
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'codex',
+          status: 'unsupported_auth',
+          account_slot_id: null,
+          account_label: null,
+          windows: [],
+          credits_remaining: null,
+          error: 'Codex using API key (no subscription quota)',
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'codex',
+          status: 'ready',
+          account_slot_id: 'slot_10',
+          account_label: 'ten@example.com',
+          windows: [{ label: 'Codex · Weekly Window', used_percent: 5, resets_at: null }],
+          credits_remaining: null,
+          error: null,
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'antigravity',
+          status: 'ready',
+          account_slot_id: 'slot_2',
+          account_label: 'two@gmail.com',
+          windows: [
+            { label: 'Claude and GPT models · Weekly Limit Remaining', used_percent: 15, resets_at: null },
+            { label: 'Gemini Models · Five Hour Limit Remaining', used_percent: 80, resets_at: null },
+            { label: 'Gemini Models · Unknown Window', used_percent: 0, resets_at: null, unknown: true }
+          ],
+          credits_remaining: null,
+          error: null,
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'antigravity',
+          status: 'ready',
+          account_slot_id: null,
+          account_label: 'main@gmail.com',
+          windows: [{ label: 'Gemini Models · Five Hour Limit Remaining', used_percent: 10, resets_at: null }],
+          credits_remaining: null,
+          error: null,
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'codex',
+          status: 'ready',
+          account_slot_id: 'slot_2',
+          account_label: 'two@example.com',
+          windows: [{ label: 'Codex · 5-Hour Window', used_percent: 92, resets_at: null }],
+          credits_remaining: null,
+          error: null,
+          updated_at: '2026-12-13T10:00:00Z'
+        },
+        {
+          provider: 'claude_code',
+          status: 'error',
+          account_slot_id: 'slot_1',
+          account_label: 'work@anthropic.com',
+          windows: [],
+          credits_remaining: null,
+          error: 'HTTP 401 Unauthorized',
+          updated_at: '2026-12-13T10:00:00Z'
+        }
+      ];
+      const forecasts: QuotaDepletionForecastDto[] = [
+        {
+          provider: 'codex',
+          account_slot_id: 'slot_2',
+          window_label: 'Codex · 5-Hour Window',
+          remaining_percent: 8,
+          burn_rate_pct_per_hour: 12.0,
+          estimated_depletion_secs: 2400,
+          resets_in_secs: 7200,
+          likely_to_exhaust_before_reset: true
+        }
+      ];
+
+      const projected = projectMobileQuotas(quotas, forecasts);
+      expect(projected.inactiveCount).assertEqual(2);
+      expect(projected.errors.length).assertEqual(1);
+      expect(projected.errors[0].errorCategory).assertEqual('auth_expired');
+      expect(projected.errors[0].showSlotBadge).assertEqual(false);
+
+      // Strict deterministic order independent of used_percent:
+      // antigravity::default -> antigravity::slot_2 -> codex::slot_2 -> codex::slot_10
+      expect(projected.active.length).assertEqual(4);
+      expect(projected.active[0].key).assertEqual('pq::antigravity::default');
+      expect(projected.active[0].showSlotBadge).assertEqual(true);
+      expect(projected.active[0].isDefaultSlot).assertEqual(true);
+      expect(projected.active[1].key).assertEqual('pq::antigravity::slot_2');
+      expect(projected.active[1].showSlotBadge).assertEqual(true);
+      expect(projected.active[1].isDefaultSlot).assertEqual(false);
+      expect(projected.active[2].key).assertEqual('pq::codex::slot_2');
+      expect(projected.active[3].key).assertEqual('pq::codex::slot_10');
+
+      // Antigravity groups ordered Gemini Models first, Claude & GPT Models second; unknown stays unknown
+      expect(projected.active[1].windowGroups.length).assertEqual(2);
+      expect(projected.active[1].windowGroups[0].groupHeading).assertEqual('Gemini Models');
+      expect(projected.active[1].windowGroups[1].groupHeading).assertEqual('Claude & GPT Models');
+      expect(projected.active[1].windowGroups[0].windows[0].kind).assertEqual('five_hour');
+      expect(projected.active[1].windowGroups[0].windows[1].isUnknown).assertEqual(true);
+      expect(projected.active[1].windowGroups[0].windows[1].remainingPercentClamped).assertEqual(0);
+
+      // Forecast folded inline onto matching Codex slot_2 window
+      const codexWin = projected.active[2].windowGroups[0].windows[0];
+      expect(codexWin.kind).assertEqual('five_hour');
+      expect(codexWin.paceDurationText).assertEqual('40m');
+      expect(codexWin.paceLikelyExhaust).assertEqual(true);
+    });
+
+    it('builds_compact_spend_overview_and_unified_breakdown', 0, () => {
+      const snap: UsageInsightsSnapshotDto = {
+        days: 7,
+        total_cost_usd: 12.5,
+        total_cache_savings_usd: 0.0,
+        total_input_tokens: 100000,
+        total_output_tokens: 25000,
+        total_cache_read_tokens: 0,
+        total_cache_write_tokens: 0,
+        total_turns: 10,
+        daily: [
+          {
+            date: '2026-12-12',
+            input_tokens: 50000,
+            output_tokens: 10000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 5.0,
+            turns: 4
+          },
+          {
+            date: '2026-12-13',
+            input_tokens: 50000,
+            output_tokens: 15000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 7.5,
+            turns: 6
+          }
+        ],
+        by_model: [
+          {
+            provider: 'claude_code',
+            model: 'claude-opus-4-6',
+            input_tokens: 80000,
+            output_tokens: 20000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 10.0,
+            turns: 8
+          },
+          {
+            provider: 'codex',
+            model: 'gpt-5.4',
+            input_tokens: 20000,
+            output_tokens: 5000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 2.5,
+            turns: 2
+          }
+        ],
+        by_project: [
+          {
+            workspace_cwd: '/Users/dev/Code/orbit',
+            cost_usd: 12.5,
+            total_tokens: 125000,
+            turns: 10
+          }
+        ],
+        forecasts: []
+      };
+
+      const overview = buildMobileSpendOverview(snap, 7);
+      expect(overview !== null).assertEqual(true);
+      if (overview !== null) {
+        expect(overview.totalCostText).assertEqual('$12.50');
+        expect(overview.perActiveDayText).assertEqual('$6.25');
+        expect(overview.hasCacheSavings).assertEqual(false);
+        expect(overview.totalTokensCompact).assertEqual('125.0k');
+      }
+
+      const byProv = buildMobileBreakdownRows(snap, 'provider');
+      expect(byProv.length).assertEqual(2);
+      expect(byProv[0].label).assertEqual('Claude Code');
+      expect(byProv[0].shareText).assertEqual('80%');
+      expect(byProv[1].label).assertEqual('Codex');
+      expect(byProv[1].shareText).assertEqual('20%');
+
+      const byProj = buildMobileBreakdownRows(snap, 'project');
+      expect(byProj.length).assertEqual(1);
+      expect(byProj[0].label).assertEqual('orbit');
     });
   });
 }

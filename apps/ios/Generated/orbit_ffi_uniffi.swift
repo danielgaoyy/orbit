@@ -14191,6 +14191,7 @@ public func FfiConverterTypeFfiProviderModelSpec_lower(_ value: FfiProviderModel
 public struct FfiProviderQuota: Equatable, Hashable {
     public var provider: FfiProviderKind
     public var providerLabel: String
+    public var status: FfiQuotaProbeStatus
     public var accountSlotId: String?
     public var accountLabel: String?
     public var windows: [FfiQuotaWindow]
@@ -14199,9 +14200,10 @@ public struct FfiProviderQuota: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(provider: FfiProviderKind, providerLabel: String, accountSlotId: String?, accountLabel: String?, windows: [FfiQuotaWindow], creditsRemaining: Double?, error: String?) {
+    public init(provider: FfiProviderKind, providerLabel: String, status: FfiQuotaProbeStatus, accountSlotId: String?, accountLabel: String?, windows: [FfiQuotaWindow], creditsRemaining: Double?, error: String?) {
         self.provider = provider
         self.providerLabel = providerLabel
+        self.status = status
         self.accountSlotId = accountSlotId
         self.accountLabel = accountLabel
         self.windows = windows
@@ -14227,6 +14229,7 @@ public struct FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer {
             try FfiProviderQuota(
                 provider: FfiConverterTypeFfiProviderKind.read(from: &buf), 
                 providerLabel: FfiConverterString.read(from: &buf), 
+                status: FfiConverterTypeFfiQuotaProbeStatus.read(from: &buf), 
                 accountSlotId: FfiConverterOptionString.read(from: &buf), 
                 accountLabel: FfiConverterOptionString.read(from: &buf), 
                 windows: FfiConverterSequenceTypeFfiQuotaWindow.read(from: &buf), 
@@ -14238,6 +14241,7 @@ public struct FfiConverterTypeFfiProviderQuota: FfiConverterRustBuffer {
     public static func write(_ value: FfiProviderQuota, into buf: inout [UInt8]) {
         FfiConverterTypeFfiProviderKind.write(value.provider, into: &buf)
         FfiConverterString.write(value.providerLabel, into: &buf)
+        FfiConverterTypeFfiQuotaProbeStatus.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.accountSlotId, into: &buf)
         FfiConverterOptionString.write(value.accountLabel, into: &buf)
         FfiConverterSequenceTypeFfiQuotaWindow.write(value.windows, into: &buf)
@@ -27460,6 +27464,86 @@ public func FfiConverterTypeFfiPushPlatform_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiPushPlatform_lower(_ value: FfiPushPlatform) -> RustBuffer {
     return FfiConverterTypeFfiPushPlatform.lower(value)
+}
+
+
+
+
+public enum FfiQuotaProbeStatus: Equatable, Hashable {
+    
+    case ready
+    case unauthenticated
+    case unsupportedAuth
+    case error
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiQuotaProbeStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiQuotaProbeStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiQuotaProbeStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQuotaProbeStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ready
+        
+        case 2: return .unauthenticated
+        
+        case 3: return .unsupportedAuth
+        
+        case 4: return .error
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiQuotaProbeStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ready:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .unauthenticated:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unsupportedAuth:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .error:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQuotaProbeStatus_lift(_ buf: RustBuffer) throws -> FfiQuotaProbeStatus {
+    return try FfiConverterTypeFfiQuotaProbeStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiQuotaProbeStatus_lower(_ value: FfiQuotaProbeStatus) -> RustBuffer {
+    return FfiConverterTypeFfiQuotaProbeStatus.lower(value)
 }
 
 

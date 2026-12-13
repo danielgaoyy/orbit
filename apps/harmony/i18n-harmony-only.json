@@ -3260,14 +3260,119 @@
     "ja": "残り %d%%"
   },
   "settings_usage_live_quotas": {
-    "en": "Live Provider Quotas",
-    "zh-CN": "实时提供商配额",
-    "ja": "プロバイダー別クォータ"
+    "en": "Subscription Quotas",
+    "zh-CN": "订阅配额",
+    "ja": "サブスクリプションクォータ"
   },
   "settings_usage_no_quotas": {
-    "en": "No active rate-limit windows reported yet.",
-    "zh-CN": "暂未上报活跃的速率限制窗口。",
-    "ja": "アクティブなレート制限ウィンドウはありません。"
+    "en": "No active subscription quotas on this host.",
+    "zh-CN": "此主机当前暂无活跃订阅配额。",
+    "ja": "このホストに有効なサブスクリプションクォータはありません。"
+  },
+  "settings_usage_window_five_hour": {
+    "en": "5-hour limit",
+    "zh-CN": "5 小时额度",
+    "ja": "5時間上限"
+  },
+  "settings_usage_window_weekly": {
+    "en": "Weekly limit",
+    "zh-CN": "周额度",
+    "ja": "週間上限"
+  },
+  "settings_usage_window_weekly_opus": {
+    "en": "Opus weekly limit",
+    "zh-CN": "Opus 周额度",
+    "ja": "Opus 週間上限"
+  },
+  "settings_usage_window_rate_limit": {
+    "en": "Rate limit",
+    "zh-CN": "速率额度",
+    "ja": "レート上限"
+  },
+  "settings_usage_error_auth_expired": {
+    "en": "Authentication expired — sign in again on this host.",
+    "zh-CN": "登录状态已失效，请在此主机重新登录。",
+    "ja": "認証の有効期限が切れました。このホストで再ログインしてください。"
+  },
+  "settings_usage_error_rate_limited": {
+    "en": "Rate limited while checking quota.",
+    "zh-CN": "查询配额频率受限，请稍后重试。",
+    "ja": "クォータ確認のレート制限に達しました。"
+  },
+  "settings_usage_error_timeout": {
+    "en": "Timed out checking quota.",
+    "zh-CN": "查询配额超时。",
+    "ja": "クォータ確認がタイムアウトしました。"
+  },
+  "settings_usage_error_busy": {
+    "en": "Another quota check is already running.",
+    "zh-CN": "正在执行另一次配额检测，请稍候重试。",
+    "ja": "別のクォータ確認が実行中です。"
+  },
+  "settings_usage_error_unavailable": {
+    "en": "Quota service temporarily unavailable.",
+    "zh-CN": "配额服务暂时不可用。",
+    "ja": "クォータサービスが一時的に利用できません。"
+  },
+  "settings_usage_error_generic": {
+    "en": "Unable to check quota right now.",
+    "zh-CN": "暂时无法获取配额。",
+    "ja": "現在クォータを確認できません。"
+  },
+  "settings_usage_default_slot": {
+    "en": "Default",
+    "zh-CN": "默认",
+    "ja": "デフォルト"
+  },
+  "settings_usage_pace": {
+    "en": "~%s at current pace",
+    "zh-CN": "按当前速度约剩 %s",
+    "ja": "現在のペースで約 %s"
+  },
+  "settings_usage_per_active_day": {
+    "en": "%s/day",
+    "zh-CN": "日均 %s",
+    "ja": "%s/日"
+  },
+  "settings_usage_cache_saved_inline": {
+    "en": "Saved %s",
+    "zh-CN": "缓存省 %s",
+    "ja": "節約 %s"
+  },
+  "settings_usage_spend_section": {
+    "en": "Spend",
+    "zh-CN": "费用",
+    "ja": "費用"
+  },
+  "settings_usage_breakdown_provider": {
+    "en": "Provider",
+    "zh-CN": "服务商",
+    "ja": "プロバイダー"
+  },
+  "settings_usage_breakdown_model": {
+    "en": "Model",
+    "zh-CN": "模型",
+    "ja": "モデル"
+  },
+  "settings_usage_breakdown_project": {
+    "en": "Project",
+    "zh-CN": "项目",
+    "ja": "プロジェクト"
+  },
+  "settings_usage_show_more": {
+    "en": "Show %d more",
+    "zh-CN": "展开其余 %d 项",
+    "ja": "さらに %d 件を表示"
+  },
+  "settings_usage_show_less": {
+    "en": "Show fewer",
+    "zh-CN": "收起",
+    "ja": "折りたたむ"
+  },
+  "settings_usage_no_activity": {
+    "en": "No recorded usage in this period.",
+    "zh-CN": "该周期内暂无用量记录。",
+    "ja": "この期間の使用記録はありません。"
   },
   "settings_usage_subtitle": {
     "en": "Token ledger, cost insights & rate limits",

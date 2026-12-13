@@ -244,10 +244,12 @@ export interface QuotaWindowDto {
   label: string;
   used_percent: number;
   resets_at: string | null;
+  unknown?: boolean;
 }
 
 export interface ProviderQuotaDto {
   provider: string;
+  status?: string | null;
   account_slot_id?: string | null;
   account_label: string | null;
   windows: QuotaWindowDto[];

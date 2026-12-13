@@ -249,9 +249,30 @@
     <string name="w2_settings_usage_by_project">按项目分布</string>
     <string name="w2_settings_usage_forecasts">配额消耗预测</string>
     <string name="w2_settings_usage_daily">近期每日</string>
-    <string name="w2_settings_usage_live_quotas">实时提供商配额</string>
-    <string name="w2_settings_usage_no_quotas">暂未收到活跃限流窗口数据。</string>
+    <string name="w2_settings_usage_live_quotas">订阅配额</string>
+    <string name="w2_settings_usage_no_quotas">此主机当前暂无活跃订阅配额。</string>
     <string name="w2_settings_usage_left_pct">剩余 %1$d%%</string>
+    <string name="w2_settings_usage_window_five_hour">5 小时额度</string>
+    <string name="w2_settings_usage_window_weekly">周额度</string>
+    <string name="w2_settings_usage_window_weekly_opus">Opus 周额度</string>
+    <string name="w2_settings_usage_window_rate_limit">速率额度</string>
+    <string name="w2_settings_usage_error_auth_expired">登录状态已失效，请在此主机重新登录。</string>
+    <string name="w2_settings_usage_error_rate_limited">查询配额频率受限，请稍后重试。</string>
+    <string name="w2_settings_usage_error_timeout">查询配额超时。</string>
+    <string name="w2_settings_usage_error_busy">正在执行另一次配额检测，请稍候重试。</string>
+    <string name="w2_settings_usage_error_unavailable">配额服务暂时不可用。</string>
+    <string name="w2_settings_usage_error_generic">暂时无法获取配额。</string>
+    <string name="w2_settings_usage_default_slot">默认</string>
+    <string name="w2_settings_usage_pace">按当前速度约剩 %1$s</string>
+    <string name="w2_settings_usage_per_active_day">日均 %1$s</string>
+    <string name="w2_settings_usage_cache_saved_inline">缓存省 %1$s</string>
+    <string name="w2_settings_usage_spend_section">费用</string>
+    <string name="w2_settings_usage_breakdown_provider">服务商</string>
+    <string name="w2_settings_usage_breakdown_model">模型</string>
+    <string name="w2_settings_usage_breakdown_project">项目</string>
+    <string name="w2_settings_usage_show_more">展开其余 %1$d 项</string>
+    <string name="w2_settings_usage_show_less">收起</string>
+    <string name="w2_settings_usage_no_activity">该周期内暂无用量记录。</string>
 
     <!-- Group 4: Context & Extensions -->
     <string name="w2_settings_ext_scope_project">主机 + 项目</string>

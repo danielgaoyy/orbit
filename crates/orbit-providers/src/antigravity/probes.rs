@@ -525,10 +525,8 @@ pub async fn probe_antigravity_quota_in_dir(
     isolated_home: &Path,
     slot_id: &str,
 ) -> ProviderQuotaSnapshot {
-    let token_file = isolated_home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("antigravity-oauth-token");
+    let agy_data_dir = isolated_home.join(".gemini").join("antigravity-cli");
+    let token_file = agy_data_dir.join("antigravity-oauth-token");
     if !token_file.is_file() {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Antigravity,
@@ -542,7 +540,8 @@ pub async fn probe_antigravity_quota_in_dir(
         };
     }
 
-    let mut account_label = None;
+    let mut account_label =
+        crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&agy_data_dir);
     let mut windows = Vec::new();
     let mut credits_remaining = None;
     let mut error = None;
@@ -563,7 +562,23 @@ pub async fn probe_antigravity_quota_in_dir(
                 && let Some(data) = env.command.and_then(|c| c.data)
             {
                 usage_succeeded = true;
-                account_label = data.tier.or(data.plan);
+                let email = data
+                    .email
+                    .or(data.account)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| account_label.clone());
+                let tier = data
+                    .tier
+                    .or(data.plan)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                account_label = match (email, tier) {
+                    (Some(e), Some(t)) => Some(format!("{e} ({t})")),
+                    (Some(e), None) => Some(e),
+                    (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
                 credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
                 for grp in data.groups.unwrap_or_default() {
                     for b in grp.buckets.unwrap_or_default() {

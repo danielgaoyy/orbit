@@ -143,7 +143,6 @@ import uniffi.orbit_ffi_uniffi.FfiProviderQuota
 import uniffi.orbit_ffi_uniffi.FfiPushRegistrationStatus
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
-import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------------
 // Settings Navigation Model & Trilingual Search Catalog (H-51, H-52, H-54)
@@ -2304,7 +2303,58 @@ internal fun OrbitSettingsBadgePill(
 }
 
 @Composable
-internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
+private fun QuotaSlotBadge(isDefaultSlot: Boolean, slotBadgeText: String) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(colors.subtleFill)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = if (isDefaultSlot) {
+                stringResource(R.string.w2_settings_usage_default_slot)
+            } else {
+                slotBadgeText
+            },
+            style = typography.metaMedium,
+            color = colors.fgTertiary,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun localizedQuotaWindowLabel(kind: MobileQuotaWindowKind, fallback: String): String =
+    when (kind) {
+        MobileQuotaWindowKind.FIVE_HOUR -> stringResource(R.string.w2_settings_usage_window_five_hour)
+        MobileQuotaWindowKind.WEEKLY -> stringResource(R.string.w2_settings_usage_window_weekly)
+        MobileQuotaWindowKind.WEEKLY_OPUS -> stringResource(R.string.w2_settings_usage_window_weekly_opus)
+        MobileQuotaWindowKind.RATE_LIMIT -> stringResource(R.string.w2_settings_usage_window_rate_limit)
+        MobileQuotaWindowKind.CUSTOM -> fallback
+    }
+
+@Composable
+private fun localizedQuotaErrorSummary(category: MobileQuotaErrorCategory): String =
+    when (category) {
+        MobileQuotaErrorCategory.AUTH_EXPIRED ->
+            stringResource(R.string.w2_settings_usage_error_auth_expired)
+        MobileQuotaErrorCategory.RATE_LIMITED ->
+            stringResource(R.string.w2_settings_usage_error_rate_limited)
+        MobileQuotaErrorCategory.TIMEOUT ->
+            stringResource(R.string.w2_settings_usage_error_timeout)
+        MobileQuotaErrorCategory.BUSY ->
+            stringResource(R.string.w2_settings_usage_error_busy)
+        MobileQuotaErrorCategory.UNAVAILABLE ->
+            stringResource(R.string.w2_settings_usage_error_unavailable)
+        MobileQuotaErrorCategory.GENERIC ->
+            stringResource(R.string.w2_settings_usage_error_generic)
+    }
+
+@Composable
+internal fun ProjectedProviderQuotaBlock(quota: MobileProviderQuotaVm) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
 
@@ -2312,7 +2362,7 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(OrbitSpacing.lg),
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm + 2.dp),
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2331,10 +2381,17 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                     style = typography.subheadSemiBold,
                     color = colors.fgPrimary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    softWrap = false,
                 )
 
-                quota.accountLabel?.takeIf { it.isNotBlank() }?.let { acct ->
+                if (quota.showSlotBadge) {
+                    QuotaSlotBadge(
+                        isDefaultSlot = quota.isDefaultSlot,
+                        slotBadgeText = quota.slotBadgeText,
+                    )
+                }
+
+                quota.accountLabel?.let { acct ->
                     Text(
                         text = acct,
                         style = typography.meta,
@@ -2346,87 +2403,179 @@ internal fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                 }
             }
 
-            quota.creditsRemaining?.let { credits ->
+            quota.creditsText?.let { credits ->
                 Text(
-                    text = formatUsdAmount(credits),
+                    text = credits,
                     style = typography.codeMedium,
-                    color = colors.directAdded,
+                    color = colors.fgSecondary,
                     maxLines = 1,
                 )
             }
         }
 
-        quota.error?.takeIf { it.isNotBlank() }?.let { err ->
-            Text(
-                text = err,
-                style = typography.meta,
-                color = colors.warning,
-            )
-        }
-
-        if (quota.windows.isEmpty() && quota.error.isNullOrBlank()) {
-            Text(
-                text = stringResource(R.string.w2_settings_usage_no_quotas),
-                style = typography.meta,
-                color = colors.fgTertiary,
-            )
-        } else {
-            quota.windows.forEach { win ->
-                val remainingPct = (100f - win.usedPercent).coerceIn(0f, 100f)
-                val displayLabel = win.label
-                    .replace(" Limit Remaining", "")
-                    .replace(" Remaining", "")
-                val barColor = when {
-                    remainingPct < 10f -> colors.dangerRemoved
-                    remainingPct <= 30f -> colors.warning
-                    else -> colors.directAdded
+        quota.windowGroups.forEach { group ->
+            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
+                group.groupHeading?.let { heading ->
+                    Text(
+                        text = heading,
+                        style = typography.metaMedium,
+                        color = colors.fgTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                    ) {
-                        Text(
-                            text = displayLabel,
-                            style = typography.metaMedium,
-                            color = colors.fgSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        win.resetsAtRfc3339?.takeIf { it.isNotBlank() }?.let { reset ->
+                group.windows.forEach { win ->
+                    val displayLabel = localizedQuotaWindowLabel(win.kind, win.fallbackLabel)
+                    val valueColor = when {
+                        win.isUnknown -> colors.fgTertiary
+                        win.remainingPercent <= 10f -> colors.dangerRemoved
+                        win.remainingPercent <= 25f -> colors.warning
+                        else -> colors.fgPrimary
+                    }
+                    val barColor = when {
+                        win.isUnknown -> colors.fgTertiary
+                        win.remainingPercent <= 10f -> colors.dangerRemoved
+                        win.remainingPercent <= 25f -> colors.warning
+                        else -> colors.fgSecondary
+                    }
+                    val resetText = win.resetsAtRfc3339?.let { formatQuotaResetCountdown(it) }?.takeIf { it.isNotBlank() }
+                    val paceText = win.paceDurationText?.let {
+                        stringResource(R.string.w2_settings_usage_pace, it)
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                        ) {
                             Text(
-                                text = formatQuotaResetCountdown(reset),
+                                text = displayLabel,
                                 style = typography.meta,
-                                color = colors.fgTertiary,
-                                maxLines = 1,
+                                color = colors.fgPrimary,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (win.isUnknown) {
+                                    "—"
+                                } else {
+                                    stringResource(R.string.w2_settings_usage_left_pct, win.remainingPercentRounded)
+                                },
+                                style = typography.codeMedium,
+                                color = valueColor,
+                                maxLines = 1,
                             )
                         }
-                        Text(
-                            text = stringResource(R.string.w2_settings_usage_left_pct, remainingPct.roundToInt()),
-                            style = typography.codeMedium,
+                        LinearProgressIndicator(
+                            progress = {
+                                if (win.isUnknown) 0f else (win.remainingPercent / 100f).coerceIn(0f, 1f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(CircleShape),
                             color = barColor,
-                            maxLines = 1,
+                            trackColor = colors.subtleFill,
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
                         )
+                        if (resetText != null || paceText != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            ) {
+                                if (resetText != null) {
+                                    Text(
+                                        text = resetText,
+                                        style = typography.meta,
+                                        color = colors.fgTertiary,
+                                        maxLines = 1,
+                                    )
+                                }
+                                if (resetText != null && paceText != null) {
+                                    Text(
+                                        text = "·",
+                                        style = typography.meta,
+                                        color = colors.fgTertiary,
+                                    )
+                                }
+                                if (paceText != null) {
+                                    if (win.paceLikelyExhaust) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.warning),
+                                        )
+                                    }
+                                    Text(
+                                        text = paceText,
+                                        style = if (win.paceLikelyExhaust) typography.metaMedium else typography.meta,
+                                        color = if (win.paceLikelyExhaust) colors.warning else colors.fgTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     }
-                    LinearProgressIndicator(
-                        progress = { (remainingPct / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(CircleShape),
-                        color = barColor,
-                        trackColor = colors.subtleFill,
-                        strokeCap = StrokeCap.Round,
-                        gapSize = 0.dp,
-                        drawStopIndicator = {},
-                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun ProjectedQuotaErrorBlock(errQuota: MobileQuotaErrorVm) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(OrbitSpacing.lg),
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        ) {
+            OrbitProviderIcon(provider = errQuota.provider, size = 16.dp)
+            Text(
+                text = errQuota.providerLabel,
+                style = typography.subheadSemiBold,
+                color = colors.fgPrimary,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (errQuota.showSlotBadge) {
+                QuotaSlotBadge(
+                    isDefaultSlot = errQuota.isDefaultSlot,
+                    slotBadgeText = errQuota.slotBadgeText,
+                )
+            }
+            errQuota.accountLabel?.let { acct ->
+                Text(
+                    text = acct,
+                    style = typography.meta,
+                    color = colors.fgTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+        }
+        Text(
+            text = localizedQuotaErrorSummary(errQuota.errorCategory),
+            style = typography.meta,
+            color = colors.warning,
+        )
     }
 }
 

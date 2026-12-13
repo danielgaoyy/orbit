@@ -3625,6 +3625,149 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkFalse(nextTurnCommitted.visible)
     }
+
+    func testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend() throws {
+        let quotas: [OrbitQuotaSnapshotInput] = [
+            OrbitQuotaSnapshotInput(
+                providerSlug: "claude_code",
+                providerLabel: "Claude Code",
+                status: .unauthenticated,
+                accountSlotId: nil,
+                accountLabel: nil,
+                windows: [],
+                creditsRemaining: nil,
+                error: "Claude OAuth credentials not found"
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "codex",
+                providerLabel: "Codex",
+                status: .unsupportedAuth,
+                accountSlotId: nil,
+                accountLabel: nil,
+                windows: [],
+                creditsRemaining: nil,
+                error: "Codex using API key (no subscription quota)"
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "codex",
+                providerLabel: "Codex",
+                status: .ready,
+                accountSlotId: "slot_10",
+                accountLabel: "ten@example.com",
+                windows: [OrbitQuotaWindowInput(label: "Codex · Weekly Window", usedPercent: 5, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "antigravity",
+                providerLabel: "Antigravity",
+                status: .ready,
+                accountSlotId: "slot_2",
+                accountLabel: "two@gmail.com",
+                windows: [
+                    OrbitQuotaWindowInput(label: "Claude and GPT models · Weekly Limit Remaining", usedPercent: 15, resetsAtRfc3339: nil, unknown: false),
+                    OrbitQuotaWindowInput(label: "Gemini Models · Five Hour Limit Remaining", usedPercent: 80, resetsAtRfc3339: nil, unknown: false),
+                    OrbitQuotaWindowInput(label: "Gemini Models · Unknown Window", usedPercent: 0, resetsAtRfc3339: nil, unknown: true),
+                ],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "antigravity",
+                providerLabel: "Antigravity",
+                status: .ready,
+                accountSlotId: nil,
+                accountLabel: "main@gmail.com",
+                windows: [OrbitQuotaWindowInput(label: "Gemini Models · Five Hour Limit Remaining", usedPercent: 10, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "codex",
+                providerLabel: "Codex",
+                status: .ready,
+                accountSlotId: "slot_2",
+                accountLabel: "two@example.com",
+                windows: [OrbitQuotaWindowInput(label: "Codex · 5-Hour Window", usedPercent: 92, resetsAtRfc3339: nil, unknown: false)],
+                creditsRemaining: nil,
+                error: nil
+            ),
+            OrbitQuotaSnapshotInput(
+                providerSlug: "claude_code",
+                providerLabel: "Claude Code",
+                status: .error,
+                accountSlotId: "slot_1",
+                accountLabel: "work@anthropic.com",
+                windows: [],
+                creditsRemaining: nil,
+                error: "HTTP 401 Unauthorized"
+            ),
+        ]
+        let forecasts: [OrbitQuotaForecastInput] = [
+            OrbitQuotaForecastInput(
+                providerSlug: "codex",
+                accountSlotId: "slot_2",
+                windowLabel: "Codex · 5-Hour Window",
+                burnRatePctPerHour: 12.0,
+                estimatedDepletionSecs: 2400,
+                likelyToExhaustBeforeReset: true
+            ),
+        ]
+
+        let projected = OrbitUsageQuotasLogic.projectQuotas(quotas, forecasts: forecasts)
+        try checkEqual(projected.inactiveCount, 2)
+        try checkEqual(projected.errors.count, 1)
+        try checkEqual(projected.errors[0].errorCategory, .authExpired)
+        try checkFalse(projected.errors[0].showSlotBadge)
+
+        try checkEqual(projected.active.map(\.id), [
+            "pq::antigravity::default",
+            "pq::antigravity::slot_2",
+            "pq::codex::slot_2",
+            "pq::codex::slot_10",
+        ])
+        try checkTrue(projected.active[0].showSlotBadge)
+        try checkTrue(projected.active[0].isDefaultSlot)
+        try checkTrue(projected.active[1].showSlotBadge)
+        try checkFalse(projected.active[1].isDefaultSlot)
+        try checkEqual(projected.active[1].windowGroups.map(\.groupHeading), ["Gemini Models", "Claude & GPT Models"])
+        try checkTrue(projected.active[1].windowGroups[0].windows[1].isUnknown)
+
+        let codexWin = projected.active[2].windowGroups[0].windows[0]
+        try checkEqual(codexWin.kind, .fiveHour)
+        try checkEqual(codexWin.paceDurationText, "40m")
+        try checkTrue(codexWin.paceLikelyExhaust)
+
+        let overview = OrbitUsageQuotasLogic.buildSpendOverview(
+            totalCostUsd: 12.5,
+            totalCacheSavingsUsd: 0.0,
+            totalTokens: 125_000,
+            totalTurns: 10,
+            daily: [
+                OrbitUsageDailyInput(costUsd: 5.0, turns: 4),
+                OrbitUsageDailyInput(costUsd: 7.5, turns: 6),
+            ],
+            selectedDays: 7,
+            hasBreakdownItems: true
+        )
+        try checkEqual(overview.totalCostText, "$12.50")
+        try checkEqual(overview.perActiveDayText, "$6.25")
+        try checkTrue(overview.cacheSavingsText == nil)
+        try checkEqual(overview.totalTokensCompact, "125.0k")
+
+        let byProv = OrbitUsageQuotasLogic.buildBreakdownRows(
+            models: [
+                OrbitUsageModelInput(providerSlug: "claude_code", model: "claude-opus-4-6", totalTokens: 100_000, costUsd: 10.0, turns: 8),
+                OrbitUsageModelInput(providerSlug: "codex", model: "gpt-5.4", totalTokens: 25_000, costUsd: 2.5, turns: 2),
+            ],
+            projects: [
+                OrbitUsageProjectInput(workspaceCwd: "/Users/dev/Code/orbit", totalTokens: 125_000, costUsd: 12.5, turns: 10),
+            ],
+            view: .provider
+        )
+        try checkEqual(byProv.map(\.label), ["Claude Code", "Codex"])
+        try checkEqual(byProv.map(\.shareText), ["80%", "20%"])
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3731,6 +3874,7 @@ enum OrbitLogicCliMain {
             ("testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus", suite.testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus),
             ("testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState", suite.testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState),
             ("testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped", suite.testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped),
+            ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
         ]
 
         var passed = 0

@@ -280,10 +280,14 @@ impl From<AgentCardView> for FfiAgentCard {
     }
 }
 
+ffi_from_enum!(orbit_protocol::QuotaProbeStatus => FfiQuotaProbeStatus {
+    Ready, Unauthenticated, UnsupportedAuth, Error
+});
 ffi_from_struct!(QuotaWindow => FfiQuotaWindow |v| {
     label, used_percent, resets_at_rfc3339: v.resets_at.map(|d| d.to_rfc3339()), unknown
 });
 ffi_from_struct!(ProviderQuotaSnapshot => FfiProviderQuota |v| {
     provider_label: v.provider.display_name().to_string(),
+    status: v.effective_status().into(),
     provider, account_slot_id, account_label, vec windows, credits_remaining, error
 });

@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.20] - 2026-12-14
+
+### Fixed
+- When you steer a running Codex or Pi session, new replies and tool activity now appear below your latest instruction, including in goal mode. Earlier steps stay in place. Update both the host daemon and the client to see this fix for new steers ([#245](https://github.com/danielgaoyy/orbit/pull/245)).
+
+---
+
 ## [0.15.19] - 2026-12-13
 
 ### Fixed

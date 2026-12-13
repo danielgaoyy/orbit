@@ -167,18 +167,20 @@ struct OrbitArchivedSessionsBody {
   }
 
   private handlePullRefresh(): void {
-    const token = this.pullRefreshCtrl.begin('archived');
-    if (token === null) {
-      this.isRefreshing = false;
-      return;
-    }
-    this.isRefreshing = true;
     this.store.triggerHapticPreset('selection');
-    void settleSettingsPullRefreshWork(this.store.refreshAllHostsForArchivedAsync()).then((): void => {
-      if (this.pageMounted && this.pullRefreshCtrl.finish(token)) {
-        this.isRefreshing = false;
+    void this.pullRefreshCtrl.run(
+      `archived::${this.selectedHostFilter}`,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.store.refreshAllHostsForArchivedAsync();
+        });
+      },
+      (refreshing: boolean): void => {
+        if (this.pageMounted) {
+          this.isRefreshing = refreshing;
+        }
       }
-    });
+    );
   }
 
   private confirmPermanentDelete(entry: ArchivedSessionEntryDto): void {

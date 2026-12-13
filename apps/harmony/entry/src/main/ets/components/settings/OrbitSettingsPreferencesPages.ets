@@ -25,7 +25,8 @@ import {
   OrbitSettingsControlBinding,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
-  resolveOrbitAppearanceIndex
+  resolveOrbitAppearanceIndex,
+  resolveSettingsDetailSafeLeftVp
 } from './OrbitSettingsNavModel';
 
 const DEFAULT_PERMISSION_MODES: string[] = ['default', 'auto', 'accept_edits', 'full_access'];
@@ -493,7 +494,7 @@ export struct OrbitSettingsGeneralPage {
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -760,7 +761,7 @@ export struct OrbitSettingsAppearancePage {
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -1009,7 +1010,7 @@ export struct OrbitSettingsNotificationsPage {
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)

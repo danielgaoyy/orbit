@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
@@ -41,6 +42,7 @@ import {
   isSettingsControlBindingActive,
   resolveEffectiveMemoryCwd,
   resolveHostScopedExtensionCwdPure,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
@@ -576,6 +578,8 @@ export struct OrbitSettingsMcpPage {
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .wordBreak(WordBreak.BREAK_ALL)
+                              .constraintSize({ minWidth: 0 })
                               .flexShrink(1)
                             Text(mcpScopeLabel(ri.item.server.scope))
                               .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
@@ -586,7 +590,10 @@ export struct OrbitSettingsMcpPage {
                               .backgroundColor(ORBIT_COLOR.subtleSurface)
                               .borderRadius(OrbitTokens.RADIUS_SM)
                           }
+                          .width('100%')
+                          .justifyContent(FlexAlign.Start)
                           .alignItems(VerticalAlign.Center)
+                          .clip(true)
 
                           Text(this.transportSummary(ri.item.server))
                             .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
@@ -664,7 +671,7 @@ export struct OrbitSettingsMcpPage {
         .height('100%')
         .cachedCount(6)
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -875,10 +882,19 @@ export struct OrbitSettingsSkillsPage {
         Refresh({ refreshing: $$this.isRefreshing }) {
         List({ space: OrbitTokens.SPACE_MD }) {
           ListItem() {
-            Row({ space: OrbitTokens.SPACE_SM }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              space: {
+                main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+              }
+            }) {
               Text($r('app.string.settings_readonly_badge'))
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .padding({ left: 8, right: 8, top: 4, bottom: 4 })
                 .backgroundColor(ORBIT_COLOR.subtleSurface)
                 .borderRadius(OrbitTokens.RADIUS_SM)
@@ -895,7 +911,8 @@ export struct OrbitSettingsSkillsPage {
                     .attributeModifier(
                       orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
                     )
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                     .accessibilityDescription($r('app.string.settings_ext_scope_toggle_a11y'))
                     .onClick((): void => {
@@ -906,7 +923,6 @@ export struct OrbitSettingsSkillsPage {
               )
             }
             .width('100%')
-            .alignItems(VerticalAlign.Center)
           }
 
           if (this.resolvedHostId().length === 0) {
@@ -1056,7 +1072,7 @@ export struct OrbitSettingsSkillsPage {
         .height('100%')
         .cachedCount(6)
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -1779,7 +1795,7 @@ export struct OrbitSettingsMemoryPage {
         .height('100%')
         .cachedCount(6)
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -2148,6 +2164,8 @@ export struct OrbitSettingsPluginsPage {
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .wordBreak(WordBreak.BREAK_ALL)
+                              .constraintSize({ minWidth: 0 })
                               .flexShrink(1)
                             Text(`v${ri.item.plugin.manifest.version}`)
                               .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
@@ -2156,7 +2174,10 @@ export struct OrbitSettingsPluginsPage {
                               .maxLines(1)
                               .flexShrink(0)
                           }
+                          .width('100%')
+                          .justifyContent(FlexAlign.Start)
                           .alignItems(VerticalAlign.Center)
+                          .clip(true)
 
                           if (ri.item.plugin.manifest.description.length > 0) {
                             Text(ri.item.plugin.manifest.description)
@@ -2222,7 +2243,7 @@ export struct OrbitSettingsPluginsPage {
         .height('100%')
         .cachedCount(6)
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -2586,7 +2607,7 @@ export struct OrbitSettingsSandboxPage {
         .width('100%')
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)

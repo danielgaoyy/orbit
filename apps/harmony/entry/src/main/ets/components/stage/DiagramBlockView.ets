@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   HighlightedLineDto,
   RenderDiagramViewDto
@@ -860,7 +861,14 @@ export struct DiagramBlockView {
               .alignItems(VerticalAlign.Center)
 
               if (this.hasInMemorySvg) {
-                Row({ space: OrbitTokens.SPACE_SM }) {
+                Flex({
+                  wrap: FlexWrap.Wrap,
+                  alignItems: ItemAlign.Center,
+                  space: {
+                    main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                    cross: LengthMetrics.vp(OrbitTokens.SPACE_XS)
+                  }
+                }) {
                   Button(
                     $r('app.string.diagram_open_lightbox_hint'),
                     { type: ButtonType.Capsule, stateEffect: true }
@@ -868,7 +876,8 @@ export struct DiagramBlockView {
                     .attributeModifier(
                       orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
                     )
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                     .padding({
                       left: OrbitTokens.SPACE_MD,
                       right: OrbitTokens.SPACE_MD,
@@ -886,7 +895,8 @@ export struct DiagramBlockView {
                       .attributeModifier(
                         orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
                       )
-                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                       .padding({
                         left: OrbitTokens.SPACE_MD,
                         right: OrbitTokens.SPACE_MD,
@@ -902,7 +912,6 @@ export struct DiagramBlockView {
                   }
                 }
                 .width('100%')
-                .alignItems(VerticalAlign.Center)
               }
             }
             .width('100%')

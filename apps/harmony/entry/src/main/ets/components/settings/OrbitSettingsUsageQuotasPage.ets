@@ -31,6 +31,7 @@ import {
   OrbitSettingsRequestGuard,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 import {
@@ -522,6 +523,9 @@ export struct OrbitSettingsUsageQuotasPage {
                                                   .fontFeature('"tnum" 1')
                                                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                                                   .maxLines(1)
+                                                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                                  .constraintSize({ minWidth: 0 })
+                                                  .flexShrink(1)
                                               }
                                               if (
                                                 wRi.item.countdownText.length > 0 &&
@@ -529,6 +533,7 @@ export struct OrbitSettingsUsageQuotasPage {
                                               ) {
                                                 Text('·')
                                                   .attributeModifier(orbitTextCaption(ORBIT_COLOR.fgMuted))
+                                                  .flexShrink(0)
                                               }
                                               if (wRi.item.paceDurationText.length > 0) {
                                                 if (wRi.item.paceLikelyExhaust) {
@@ -537,6 +542,7 @@ export struct OrbitSettingsUsageQuotasPage {
                                                     .height(6)
                                                     .borderRadius(3)
                                                     .backgroundColor(ORBIT_COLOR.statusWarning)
+                                                    .flexShrink(0)
                                                 }
                                                 Text($r('app.string.settings_usage_pace', wRi.item.paceDurationText))
                                                   .attributeModifier(
@@ -551,11 +557,14 @@ export struct OrbitSettingsUsageQuotasPage {
                                                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                                                   .maxLines(1)
                                                   .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                                  .constraintSize({ minWidth: 0 })
                                                   .layoutWeight(1)
                                               }
                                             }
                                             .width('100%')
+                                            .justifyContent(FlexAlign.Start)
                                             .alignItems(VerticalAlign.Center)
+                                            .clip(true)
                                           }
                                         }
                                         .width('100%')
@@ -707,6 +716,8 @@ export struct OrbitSettingsUsageQuotasPage {
                             .fontFeature('"tnum" 1')
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .flexShrink(0)
                           if (this.spendOverviewVm.hasPositiveCost) {
                             Text(
                               $r(
@@ -718,12 +729,24 @@ export struct OrbitSettingsUsageQuotasPage {
                               .fontFeature('"tnum" 1')
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                               .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .constraintSize({ minWidth: 0 })
+                              .flexShrink(1)
                           }
                         }
                         .width('100%')
+                        .justifyContent(FlexAlign.Start)
                         .alignItems(VerticalAlign.Bottom)
+                        .clip(true)
 
-                        Row({ space: OrbitTokens.SPACE_XS }) {
+                        Flex({
+                          wrap: FlexWrap.Wrap,
+                          alignItems: ItemAlign.Center,
+                          space: {
+                            main: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+                            cross: LengthMetrics.vp(OrbitTokens.SPACE_MICRO)
+                          }
+                        }) {
                           Text(
                             $r(
                               'app.string.settings_usage_tokens_turns_value',
@@ -735,6 +758,7 @@ export struct OrbitSettingsUsageQuotasPage {
                             .fontFeature('"tnum" 1')
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
                           if (this.spendOverviewVm.hasCacheSavings) {
                             Text('·')
                               .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
@@ -748,10 +772,10 @@ export struct OrbitSettingsUsageQuotasPage {
                               .fontFeature('"tnum" 1')
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                               .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
                           }
                         }
                         .width('100%')
-                        .alignItems(VerticalAlign.Center)
                       }
                       .width('100%')
                       .padding(OrbitTokens.SPACE_LG)
@@ -917,7 +941,7 @@ export struct OrbitSettingsUsageQuotasPage {
           .width('100%')
           .height('100%')
           .padding({
-            left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+            left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
             right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
             bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)

@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
@@ -466,13 +467,22 @@ export struct OrbitExternalBrowserOverlay {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .padding({ left: OrbitTokens.SPACE_XL, right: OrbitTokens.SPACE_XL })
 
-            Row({ space: OrbitTokens.SPACE_SM }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.Center,
+              alignItems: ItemAlign.Center,
+              space: {
+                main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+              }
+            }) {
               Button({ type: ButtonType.Capsule, stateEffect: true }) {
                 Text($r('app.string.common_retry'))
                   .attributeModifier(orbitTextMeta(this.store.palette.onAccent, FontWeight.Medium))
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
               .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
               .backgroundColor(this.store.palette.accentPrimaryFill)
               .onClick((): void => {
@@ -483,14 +493,17 @@ export struct OrbitExternalBrowserOverlay {
                 Text($r('app.string.browser_open_in_system'))
                   .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
               .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
               .backgroundColor(this.store.palette.subtleSurface)
               .onClick((): void => {
                 openExternalWebUrl(this.getUIContext().getHostContext(), this.activeUrl());
               })
             }
+            .width('100%')
+            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
           }
           .width('100%')
           .height('100%')

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Codex native subagents now appear in the Subagents panel while they work. Open a child to see its own messages and tool activity. If Codex only reports completion, Orbit requests the child's latest turn. A child failure leaves the parent conversation running ([#242](https://github.com/danielgaoyy/orbit/pull/242)).
+- On HarmonyOS, long labels now fit within narrow panels, host cards keep their controls aligned, and split-view settings use consistent spacing ([#243](https://github.com/danielgaoyy/orbit/pull/243)).
 
 ### Changed
 - On iOS and Android, open Archived Sessions from the sidebar filter menu or Settings → Fleet & Sync to browse archived conversations on a dedicated full-screen page ([#241](https://github.com/danielgaoyy/orbit/pull/241)).

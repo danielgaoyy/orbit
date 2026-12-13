@@ -1593,6 +1593,13 @@ export class OrbitPullRefreshController {
   }
 }
 
+export function resolveSettingsDetailSafeLeftVp(
+  breakpoint: string,
+  safeLeftVp: number
+): number {
+  return breakpoint !== 'sm' ? 0 : Math.max(0, safeLeftVp);
+}
+
 /**
  * Guarantees pull-to-refresh async work ALWAYS settles within `maxWaitMs` (default 10s)
  * and waits at least `minSettleMs` (default 160ms) so ArkUI `Refresh({ refreshing: $$flag })`

@@ -88,9 +88,6 @@ const SIDEBAR_HOST_SHORT_MAX_UNITS: number = 4;
 const SIDEBAR_HOST_FLOOR_MIN_UNITS: number = 8;
 const SIDEBAR_ROW_SEGMENT_MIN_WIDTH_VP: number = 44;
 const HEADER_SUBTITLE_PROTECT_MAX_UNITS: number = 5;
-const HEADER_SUBTITLE_FLOOR_MIN_UNITS: number = 6;
-const HEADER_SUBTITLE_LEADING_MIN_WIDTH_VP: number = 32;
-const HEADER_SUBTITLE_TRAILING_MIN_WIDTH_VP: number = 36;
 
 /**
  * Compacts long FQDN hostnames (e.g. `ip-172-31-10-220.ap-southeast-1.compute.internal` ->
@@ -279,22 +276,20 @@ function buildSplitSubtitleParts(
 ): TopBarSubtitleParts {
   const leadingUnits = estimateCompactDisplayUnits(leadingText);
   const trailingUnits = trailingIsSelectProject
-    ? HEADER_SUBTITLE_FLOOR_MIN_UNITS
+    ? HEADER_SUBTITLE_PROTECT_MAX_UNITS + 1
     : estimateCompactDisplayUnits(trailingText);
+  // Keep both shrink weights strictly positive so narrow headers / 1.45x font scale can NEVER
+  // hit a 0/0 shrink deadlock while longer leading host/repo segments still absorb ~2-3x more compression.
   return {
     isSplit: true,
     leadingText: leadingText,
     separator: separator,
     trailingText: trailingText,
     trailingIsSelectProject: trailingIsSelectProject,
-    leadingFlexShrink: leadingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 0 : 2,
-    leadingMinWidthVp: leadingUnits >= HEADER_SUBTITLE_FLOOR_MIN_UNITS
-      ? HEADER_SUBTITLE_LEADING_MIN_WIDTH_VP
-      : 0,
-    trailingFlexShrink: trailingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 0 : 1,
-    trailingMinWidthVp: trailingUnits >= HEADER_SUBTITLE_FLOOR_MIN_UNITS
-      ? HEADER_SUBTITLE_TRAILING_MIN_WIDTH_VP
-      : 0
+    leadingFlexShrink: leadingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 1 : 3,
+    leadingMinWidthVp: 0,
+    trailingFlexShrink: trailingUnits <= HEADER_SUBTITLE_PROTECT_MAX_UNITS ? 1 : 2,
+    trailingMinWidthVp: 0
   };
 }
 

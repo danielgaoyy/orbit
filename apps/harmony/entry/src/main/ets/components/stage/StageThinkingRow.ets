@@ -237,6 +237,7 @@ export struct StageThinkingRow {
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ minWidth: 0 })
             .flexShrink(1)
           Text(this.activeElapsedLabel)
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
@@ -245,6 +246,8 @@ export struct StageThinkingRow {
             .flexShrink(0)
         }
         .alignItems(VerticalAlign.Center)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .flexShrink(1)
         .opacity(!this.shellStore.reducedMotion ? this.pulseOpacity : 1.0)
       } else {

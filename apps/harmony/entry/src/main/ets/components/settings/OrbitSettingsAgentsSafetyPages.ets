@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
@@ -40,6 +41,7 @@ import {
   OrbitSettingsRequestGuard,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
@@ -1760,7 +1762,14 @@ export struct OrbitSettingsAgentsModelsPage {
             }
 
             ListItem() {
-              Row({ space: OrbitTokens.SPACE_SM }) {
+              Flex({
+                wrap: FlexWrap.Wrap,
+                alignItems: ItemAlign.Center,
+                space: {
+                  main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                  cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+                }
+              }) {
                 ForEach(
                   this.refreshModelsBindings,
                   (ctrl: OrbitSettingsControlBinding): void => {
@@ -1773,7 +1782,8 @@ export struct OrbitSettingsAgentsModelsPage {
                       .attributeModifier(
                         orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
                       )
-                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                       .enabled(ctrl.hostId.length > 0 && !this.harnessActionBusy)
                       .accessibilityText($r('app.string.settings_agents_refresh_models'))
@@ -1797,7 +1807,8 @@ export struct OrbitSettingsAgentsModelsPage {
                         .attributeModifier(
                           orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                         )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                         .enabled(ctrl.hostId.length > 0 && !this.harnessActionBusy)
                         .accessibilityText($r('app.string.settings_agents_update_all_clis'))
@@ -1810,7 +1821,6 @@ export struct OrbitSettingsAgentsModelsPage {
                 }
               }
               .width('100%')
-              .alignItems(VerticalAlign.Center)
             }
 
             if (this.boundProviderCatalogs.length === 0) {
@@ -2056,14 +2066,16 @@ export struct OrbitSettingsAgentsModelsPage {
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ maxWidth: '45%' })
                         .flexShrink(0)
-                      Blank()
                       Text(this.formatEffectiveRouteDetail(route))
                         .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .flexShrink(1)
+                        .textAlign(TextAlign.End)
+                        .constraintSize({ minWidth: 0 })
+                        .layoutWeight(1)
                     }
                     .width('100%')
                     .padding({
@@ -2177,7 +2189,15 @@ export struct OrbitSettingsAgentsModelsPage {
                           .alignItems(HorizontalAlign.Start)
                           .width('100%')
 
-                          Row({ space: OrbitTokens.SPACE_SM }) {
+                          Flex({
+                            wrap: FlexWrap.Wrap,
+                            justifyContent: FlexAlign.End,
+                            alignItems: ItemAlign.Center,
+                            space: {
+                              main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                              cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+                            }
+                          }) {
                             if (row.harness !== null && row.harness.installed && row.harness.can_update) {
                               Button(
                                 this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
@@ -2188,7 +2208,8 @@ export struct OrbitSettingsAgentsModelsPage {
                                 .attributeModifier(
                                   orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                                 )
-                                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                                 .enabled(!this.harnessActionBusy)
                                 .accessibilityText($r('app.string.settings_agents_update_cli'))
@@ -2204,7 +2225,8 @@ export struct OrbitSettingsAgentsModelsPage {
                               .attributeModifier(
                                 orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                               )
-                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                               .enabled(this.testingAgentId.length === 0)
                               .accessibilityText($r('app.string.settings_acp_test_btn'))
@@ -2217,7 +2239,8 @@ export struct OrbitSettingsAgentsModelsPage {
                               .attributeModifier(
                                 orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.subtleSurface)
                               )
-                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                               .accessibilityText($r('app.string.action_delete'))
                               .accessibilityDescription(row.item.spec.name)
@@ -2230,14 +2253,12 @@ export struct OrbitSettingsAgentsModelsPage {
                               })
                           }
                           .width('100%')
-                          .justifyContent(FlexAlign.End)
-                          .alignItems(VerticalAlign.Center)
                         }
                         .width('100%')
                         .padding(OrbitTokens.SPACE_LG)
                         .alignItems(HorizontalAlign.Start)
                       } else {
-                        Row({ space: OrbitTokens.SPACE_SM }) {
+                        Column({ space: OrbitTokens.SPACE_SM }) {
                           Column({ space: 2 }) {
                             Row({ space: OrbitTokens.SPACE_SM }) {
                               Text(row.item.spec.name)
@@ -2245,7 +2266,8 @@ export struct OrbitSettingsAgentsModelsPage {
                                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                                 .maxLines(1)
                                 .textOverflow({ overflow: TextOverflow.Ellipsis })
-                                .flexShrink(1)
+                                .constraintSize({ minWidth: 0 })
+                                .layoutWeight(1)
                               Text(
                                 row.item.installed
                                   ? $r('app.string.settings_acp_installed')
@@ -2260,7 +2282,10 @@ export struct OrbitSettingsAgentsModelsPage {
                                 .maxLines(1)
                                 .flexShrink(0)
                             }
+                            .width('100%')
+                            .justifyContent(FlexAlign.Start)
                             .alignItems(VerticalAlign.Center)
+                            .clip(true)
 
                             Text(`${row.item.spec.command}${row.item.spec.args.length > 0 ? ' ' + row.item.spec.args.join(' ') : ''}`)
                               .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
@@ -2271,48 +2296,59 @@ export struct OrbitSettingsAgentsModelsPage {
                               .width('100%')
                           }
                           .alignItems(HorizontalAlign.Start)
-                          .layoutWeight(1)
+                          .width('100%')
 
-                          if (row.harness !== null && row.harness.installed && row.harness.can_update) {
-                            Button(
-                              this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
-                                ? $r('app.string.settings_agents_updating_clis')
-                                : $r('app.string.settings_agents_update_cli'),
-                              { type: ButtonType.Capsule, stateEffect: true }
-                            )
+                          Flex({
+                            wrap: FlexWrap.Wrap,
+                            justifyContent: FlexAlign.End,
+                            alignItems: ItemAlign.Center,
+                            space: {
+                              main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+                              cross: LengthMetrics.vp(OrbitTokens.SPACE_SM)
+                            }
+                          }) {
+                            if (row.harness !== null && row.harness.installed && row.harness.can_update) {
+                              Button(
+                                this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
+                                  ? $r('app.string.settings_agents_updating_clis')
+                                  : $r('app.string.settings_agents_update_cli'),
+                                { type: ButtonType.Capsule, stateEffect: true }
+                              )
+                                .attributeModifier(
+                                  orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                                )
+                                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
+                                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                                .enabled(!this.harnessActionBusy)
+                                .accessibilityText($r('app.string.settings_agents_update_cli'))
+                                .accessibilityDescription(row.item.spec.name)
+                                .onClick((): void => {
+                                  if (row.harness !== null) {
+                                    this.updateSingleHarnessAction(row.harness.harness_id, true, row.control);
+                                  }
+                                })
+                            }
+
+                            Button($r('app.string.settings_acp_test_btn'), { type: ButtonType.Capsule, stateEffect: true })
                               .attributeModifier(
                                 orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                               )
-                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
-                              .flexShrink(0)
-                              .enabled(!this.harnessActionBusy)
-                              .accessibilityText($r('app.string.settings_agents_update_cli'))
+                              .enabled(this.testingAgentId.length === 0)
+                              .accessibilityText($r('app.string.settings_acp_test_btn'))
                               .accessibilityDescription(row.item.spec.name)
                               .onClick((): void => {
-                                if (row.harness !== null) {
-                                  this.updateSingleHarnessAction(row.harness.harness_id, true, row.control);
-                                }
+                                this.testAcpAgent(row.item.spec.id, row.control);
                               })
                           }
-
-                          Button($r('app.string.settings_acp_test_btn'), { type: ButtonType.Capsule, stateEffect: true })
-                            .attributeModifier(
-                              orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
-                            )
-                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
-                            .flexShrink(0)
-                            .enabled(this.testingAgentId.length === 0)
-                            .accessibilityText($r('app.string.settings_acp_test_btn'))
-                            .accessibilityDescription(row.item.spec.name)
-                            .onClick((): void => {
-                              this.testAcpAgent(row.item.spec.id, row.control);
-                            })
+                          .width('100%')
                         }
                         .width('100%')
                         .padding(OrbitTokens.SPACE_LG)
-                        .alignItems(VerticalAlign.Center)
+                        .alignItems(HorizontalAlign.Start)
                       }
                     }
                   },
@@ -2333,7 +2369,7 @@ export struct OrbitSettingsAgentsModelsPage {
           .width('100%')
           .height('100%')
           .padding({
-            left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+            left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
             right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
             bottom: this.store.keyboardHeightVp > 0

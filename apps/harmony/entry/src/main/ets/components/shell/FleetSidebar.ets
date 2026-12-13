@@ -2155,10 +2155,12 @@ export struct FleetSidebar {
                 .fontFeature(this.fleetHealth.totalCount > 1 ? '"tnum" 1' : 'normal')
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minWidth: 0 })
                 .flexShrink(this.fleetHealth.totalCount > 1 ? 0 : 1)
             }
             .constraintSize({ maxWidth: '100%' })
             .alignItems(VerticalAlign.Center)
+            .clip(true)
           }
           .constraintSize({
             minHeight: OrbitTokens.HIT_COMPACT,
@@ -2197,10 +2199,12 @@ export struct FleetSidebar {
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minWidth: 0 })
                 .flexShrink(1)
             }
             .constraintSize({ maxWidth: '100%' })
             .alignItems(VerticalAlign.Center)
+            .clip(true)
           }
           .constraintSize({
             minHeight: OrbitTokens.HIT_COMPACT,

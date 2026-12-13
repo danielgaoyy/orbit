@@ -80,50 +80,31 @@ mod workspaces;
 
 use slots::{AgentSlots, BoundedKeyRing, ControlSettlementFence, WeakLockHandle, WeakLockMap};
 
-#[allow(unused_imports)]
-pub(crate) use async_work::PendingAsyncWork;
-#[allow(unused_imports)]
-use async_work::{
-    AsyncWorkCache, DEFERRED_SETTLEMENT_GRACE_MS, DeferredFinishState, StatusCommitMeta,
-};
-#[allow(unused_imports)]
+use async_work::{AsyncWorkCache, StatusCommitMeta};
 use driver_supervisor::{
     pending_attribution_journal_prefix, validate_shim_control_response_records_against_store,
 };
-#[allow(unused_imports)]
-use ingest::{sanitize_timeline_payload, strip_internal_thinking_tags};
-#[allow(unused_imports)]
-use lifecycle::{
-    auto_worktree_branch, derive_human_seed, has_turn_partial_output_or_mutating_tool,
-    resolve_git_main_checkout_root, summarize_prompt_title,
-};
-#[allow(unused_imports)]
-use permissions::{
-    DeliveredPermissionRecord, DeliveredPlanApprovalRecord, EvaluatingPermissionGuard,
-    default_permission_journal_state,
-};
-#[allow(unused_imports)]
+#[cfg(test)]
+use ingest::sanitize_timeline_payload;
+use ingest::strip_internal_thinking_tags;
+use lifecycle::{has_turn_partial_output_or_mutating_tool, resolve_git_main_checkout_root};
+use permissions::{DeliveredPermissionRecord, DeliveredPlanApprovalRecord};
+#[cfg(test)]
+use prompt_delivery::read_hermes_personal_memories;
 use prompt_delivery::{
-    DeadShimRecoveryOutcome, PendingDispatchRecovery, PendingGateCleanup,
-    PreparedUserPromptDispatch, ShimPendingDispatchVerdict, evaluate_pending_dispatch_against_shim,
-    read_hermes_personal_memories,
+    PendingGateCleanup, ShimPendingDispatchVerdict, evaluate_pending_dispatch_against_shim,
 };
-#[allow(unused_imports)]
 use spill_journal::{
-    AwaitingAckPrompt, BufferPushOutcome, ConflictTurnFence, DRIVER_BOOT_READY_TIMEOUT,
-    GapRebuildTurnState, PROMPT_DELIVERY_RECEIPT_TIMEOUT, SegmentSuffixFrameAction,
-    SequencedDriverEvent, SpillJsonlRecord, SpillReplayCheckpointArg, StreamPushOutcome,
-    StreamingEventBuffer, TurnEventBuffer, TurnSpillManifest, UNFINALIZED_EVENT_BUF_MEM_CAP,
-    UNFINALIZED_EVENT_BUF_SOFT_CAP, UnfinalizedPromptTracker, UnfinalizedSentPrompt,
+    BufferPushOutcome, ConflictTurnFence, DRIVER_BOOT_READY_TIMEOUT, GapRebuildTurnState,
+    PROMPT_DELIVERY_RECEIPT_TIMEOUT, SegmentSuffixFrameAction, SpillReplayCheckpointArg,
+    StreamPushOutcome, StreamingEventBuffer, UnfinalizedPromptTracker, UnfinalizedSentPrompt,
     classify_segment_suffix_frame, derive_legacy_confirmed_open_segment_from_frames,
-    infer_unique_acp_stop_reason_rpc_key_from_frames, merge_reattach_open_streaming_segments,
-    parse_turn_segment_step, spill_jsonl_path, spill_manifest_path, spill_stem,
-    write_manifest_atomic,
+    merge_reattach_open_streaming_segments, parse_turn_segment_step, spill_jsonl_path,
+    spill_manifest_path, spill_stem,
 };
-#[allow(unused_imports)]
-use terminals::{LiveTerminal, PtyAction, decode_terminal_key_token};
-#[allow(unused_imports)]
-use workspaces::DeferredWorktreeSetup;
+#[cfg(test)]
+use spill_journal::{TurnSpillManifest, UNFINALIZED_EVENT_BUF_MEM_CAP};
+use terminals::LiveTerminal;
 
 #[derive(Debug, Clone)]
 pub struct RewindAgentOutcome {

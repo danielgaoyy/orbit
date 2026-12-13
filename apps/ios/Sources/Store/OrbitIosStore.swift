@@ -1620,7 +1620,7 @@ public final class OrbitIosStore: ObservableObject {
             return url
         }
         OrbitPromptImageCache.shared.configureFallbackFileReader { [weak self] hostId, cwd, path in
-            guard let store = await MainActor.run(body: { self }) else { return nil }
+            guard let store = self else { return nil }
             let outcome = await store.readWorkspaceFileChunk(hostId: hostId, cwd: cwd, path: path)
             return outcome.value
         }
@@ -6522,10 +6522,11 @@ public final class OrbitIosStore: ObservableObject {
             explicitDirective: draftDirective,
             hostId: hid,
             agentId: selectedAgentId,
-            skipReplaceConfirmation: skipGoalReplaceConfirm
-        ) { [weak self] in
-            self?.submitComposer(skipGoalReplaceConfirm: true)
-        } {
+            skipReplaceConfirmation: skipGoalReplaceConfirm,
+            onConfirmReplace: { [weak self] in
+                self?.submitComposer(skipGoalReplaceConfirm: true)
+            }
+        ) {
             return
         }
         let draftQuotes = quotedDiffSnippets
@@ -6581,10 +6582,11 @@ public final class OrbitIosStore: ObservableObject {
             explicitDirective: draftDirective,
             hostId: hid,
             agentId: aid,
-            skipReplaceConfirmation: skipGoalReplaceConfirm
-        ) { [weak self] in
-            self?.enqueueComposerPrompt(skipGoalReplaceConfirm: true)
-        } {
+            skipReplaceConfirmation: skipGoalReplaceConfirm,
+            onConfirmReplace: { [weak self] in
+                self?.enqueueComposerPrompt(skipGoalReplaceConfirm: true)
+            }
+        ) {
             return
         }
         let draftQuotes = quotedDiffSnippets
@@ -8304,7 +8306,7 @@ public final class OrbitIosStore: ObservableObject {
                         return url
                     }
                     OrbitPromptImageCache.shared.configureFallbackFileReader { [weak self] hostId, cwd, path in
-                        guard let store = await MainActor.run(body: { self }) else { return nil }
+                        guard let store = self else { return nil }
                         let outcome = await store.readWorkspaceFileChunk(hostId: hostId, cwd: cwd, path: path)
                         return outcome.value
                     }

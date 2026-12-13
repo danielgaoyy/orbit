@@ -2,8 +2,6 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-private typealias OrbitDiagramRendererClosure = @Sendable (FfiDiagramKind, String, Bool) async -> FfiRenderDiagramView?
-
 @main
 struct OrbitMobileApp: App {
     @UIApplicationDelegateAdaptor(OrbitAppDelegate.self) private var appDelegate
@@ -113,7 +111,7 @@ private struct OrbitThemedRootContainer: View {
     let appearanceMode: OrbitAppearanceMode
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @State private var diagramRenderer: OrbitDiagramRendererClosure?
+    @State private var diagramRenderer: (@Sendable (FfiDiagramKind, String, Bool) async -> FfiRenderDiagramView?)?
 
     init(
         store: OrbitIosStore,
@@ -127,7 +125,7 @@ private struct OrbitThemedRootContainer: View {
         self.preferredLocale = preferredLocale
         self._appearanceRaw = appearanceRaw
         self.appearanceMode = appearanceMode
-        self._diagramRenderer = State(initialValue: { [weak store] kind, source, isDark in
+        self._diagramRenderer = State(initialValue: { @Sendable [weak store] kind, source, isDark in
             guard let store else { return nil }
             return await store.renderDiagram(kind: kind, source: source, isDark: isDark)
         })

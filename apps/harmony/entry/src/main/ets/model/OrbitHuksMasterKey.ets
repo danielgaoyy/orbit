@@ -45,7 +45,9 @@ function decodeBase64(b64: string): Uint8Array {
 function generateCsprngBytes(length: number): Uint8Array {
   try {
     if (canIUse('SystemCapability.Security.CryptoFramework.Rand')) {
+      // @SuppressWarnings syscap
       const rand = cryptoFramework.createRandom();
+      // @SuppressWarnings syscap
       const blob = rand.generateRandomSync(length);
       if (blob.data.length === length) {
         return blob.data;
@@ -85,6 +87,7 @@ function buildGenerateKeyProperties(): Array<huks.HuksParam> {
     },
     {
       tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
+      // @SuppressWarnings syscap
       value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
     }
   ];
@@ -122,6 +125,7 @@ function buildEncryptProperties(nonce: Uint8Array, aad: Uint8Array): Array<huks.
     },
     {
       tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
+      // @SuppressWarnings syscap
       value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
     }
   ];
@@ -167,6 +171,7 @@ function buildDecryptProperties(
     },
     {
       tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
+      // @SuppressWarnings syscap
       value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
     }
   ];
@@ -177,6 +182,7 @@ async function ensureHuksWrapKey(): Promise<void> {
     properties: [
       {
         tag: huks.HuksTag.HUKS_TAG_AUTH_STORAGE_LEVEL,
+        // @SuppressWarnings syscap
         value: huks.HuksAuthStorageLevel.HUKS_AUTH_STORAGE_LEVEL_CE
       }
     ]
@@ -191,7 +197,11 @@ async function ensureHuksWrapKey(): Promise<void> {
     const genOpts: huks.HuksOptions = {
       properties: buildGenerateKeyProperties()
     };
-    await huks.generateKeyItem(HUKS_WRAP_KEY_ALIAS, genOpts);
+    try {
+      await huks.generateKeyItem(HUKS_WRAP_KEY_ALIAS, genOpts);
+    } catch (err) {
+      throw err as Error;
+    }
     orbitLogInfo('OrbitHuks', 'Generated hardware-backed AES-256 HUKS wrapping key');
   }
 }
@@ -201,32 +211,36 @@ async function wrapMasterKeyWithHuks(rawKey: Uint8Array): Promise<OrbitWrappedKe
   const aad = encodeUtf8Bytes(HUKS_AAD_TEXT);
   const props = buildEncryptProperties(nonce, aad);
   const initOpts: huks.HuksOptions = { properties: props };
-  const session = await huks.initSession(HUKS_WRAP_KEY_ALIAS, initOpts);
   try {
-    const finishOpts: huks.HuksOptions = {
-      properties: props,
-      inData: rawKey
-    };
-    const res = await huks.finishSession(session.handle, finishOpts);
-    const out = res.outData;
-    if (out === undefined || out.length <= GCM_TAG_BYTES) {
-      throw new Error('HUKS AES-GCM wrap returned empty output');
-    }
-    const cipherLen = out.length - GCM_TAG_BYTES;
-    const ciphertext = out.slice(0, cipherLen);
-    const aeTag = out.slice(cipherLen);
-    return {
-      version: 1,
-      nonceB64: encodeBase64(nonce),
-      ciphertextB64: encodeBase64(ciphertext),
-      tagB64: encodeBase64(aeTag)
-    };
-  } catch (err) {
+    const session = await huks.initSession(HUKS_WRAP_KEY_ALIAS, initOpts);
     try {
-      await huks.abortSession(session.handle, { properties: props });
-    } catch (_abortErr) {
-      // Best-effort session cleanup
+      const finishOpts: huks.HuksOptions = {
+        properties: props,
+        inData: rawKey
+      };
+      const res = await huks.finishSession(session.handle, finishOpts);
+      const out = res.outData;
+      if (out === undefined || out.length <= GCM_TAG_BYTES) {
+        throw new Error('HUKS AES-GCM wrap returned empty output');
+      }
+      const cipherLen = out.length - GCM_TAG_BYTES;
+      const ciphertext = out.slice(0, cipherLen);
+      const aeTag = out.slice(cipherLen);
+      return {
+        version: 1,
+        nonceB64: encodeBase64(nonce),
+        ciphertextB64: encodeBase64(ciphertext),
+        tagB64: encodeBase64(aeTag)
+      };
+    } catch (err) {
+      try {
+        await huks.abortSession(session.handle, { properties: props });
+      } catch (_abortErr) {
+        // Best-effort session cleanup
+      }
+      throw err as Error;
     }
+  } catch (err) {
     throw err as Error;
   }
 }
@@ -238,24 +252,28 @@ async function unwrapMasterKeyWithHuks(envelope: OrbitWrappedKeyEnvelope): Promi
   const aad = encodeUtf8Bytes(HUKS_AAD_TEXT);
   const props = buildDecryptProperties(nonce, aad, aeTag);
   const initOpts: huks.HuksOptions = { properties: props };
-  const session = await huks.initSession(HUKS_WRAP_KEY_ALIAS, initOpts);
   try {
-    const finishOpts: huks.HuksOptions = {
-      properties: props,
-      inData: ciphertext
-    };
-    const res = await huks.finishSession(session.handle, finishOpts);
-    const out = res.outData;
-    if (out === undefined || out.length !== MASTER_KEY_BYTES) {
-      throw new Error('HUKS unwrapped key length mismatch');
-    }
-    return out;
-  } catch (err) {
+    const session = await huks.initSession(HUKS_WRAP_KEY_ALIAS, initOpts);
     try {
-      await huks.abortSession(session.handle, { properties: props });
-    } catch (_abortErr) {
-      // Best-effort session cleanup
+      const finishOpts: huks.HuksOptions = {
+        properties: props,
+        inData: ciphertext
+      };
+      const res = await huks.finishSession(session.handle, finishOpts);
+      const out = res.outData;
+      if (out === undefined || out.length !== MASTER_KEY_BYTES) {
+        throw new Error('HUKS unwrapped key length mismatch');
+      }
+      return out;
+    } catch (err) {
+      try {
+        await huks.abortSession(session.handle, { properties: props });
+      } catch (_abortErr) {
+        // Best-effort session cleanup
+      }
+      throw err as Error;
     }
+  } catch (err) {
     throw err as Error;
   }
 }

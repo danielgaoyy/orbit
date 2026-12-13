@@ -2942,7 +2942,7 @@ fn resolve_allowed_local_file_path_with_extra_roots(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn resolve_allowed_local_file_path_with_roots(
     cwd: Option<&str>,
     raw_path: &str,
@@ -2955,26 +2955,6 @@ fn resolve_allowed_local_file_path_with_roots(
         allow_agent_log_roots,
         worktree_roots,
         LocalFileReadScope::default(),
-    )
-}
-
-#[allow(dead_code)]
-fn resolve_allowed_local_file_path_with_roots_and_extra(
-    cwd: Option<&str>,
-    raw_path: &str,
-    allow_agent_log_roots: bool,
-    worktree_roots: &ManagedLocalWorktreeRoots,
-    extra_allowed_roots: &[PathBuf],
-) -> Result<PathBuf, String> {
-    resolve_allowed_local_file_path_with_roots_and_scope(
-        cwd,
-        raw_path,
-        allow_agent_log_roots,
-        worktree_roots,
-        LocalFileReadScope {
-            extra_allowed_roots,
-            extra_allowed_temp_files: &[],
-        },
     )
 }
 

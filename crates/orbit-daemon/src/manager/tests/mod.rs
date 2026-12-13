@@ -135,6 +135,7 @@ mod fast_mode_orchestrator_tests {
 
     mod part1;
     mod part2;
+    #[cfg(unix)]
     mod part3;
     mod part4;
 }

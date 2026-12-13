@@ -3025,7 +3025,7 @@ impl AgentOrchestrator {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn control_ack_timeout(&self) -> std::time::Duration {
         self.control_ack_timeout_for_provider(None).await
     }

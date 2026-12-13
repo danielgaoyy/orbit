@@ -249,6 +249,59 @@ pub fn derive_new_vault_key(passphrase: &str) -> Result<DerivedVaultKey, VaultCr
     derive_vault_key(passphrase, &salt_b64, VaultKdfParams::default())
 }
 
+fn compress_vault_payload(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultCryptoError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(Zeroizing::new(ruzstd::encoding::compress_to_vec(
+            plaintext,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        )))
+    }
+    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+    {
+        Ok(Zeroizing::new(zstd::bulk::compress(plaintext, 3).map_err(
+            |e| VaultCryptoError::Compression(e.to_string()),
+        )?))
+    }
+    #[cfg(not(any(target_arch = "wasm32", feature = "zstd-compression")))]
+    {
+        let _ = plaintext;
+        Err(VaultCryptoError::Compression(
+            "zstd-compression feature is disabled".into(),
+        ))
+    }
+}
+
+fn decompress_vault_payload(compressed: &[u8]) -> Result<Vec<u8>, VaultCryptoError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::io::Read;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(compressed)
+            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
+        let mut bytes = Vec::new();
+        decoder
+            .take(MAX_VAULT_PLAINTEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
+        if bytes.len() > MAX_VAULT_PLAINTEXT_BYTES {
+            return Err(VaultCryptoError::PayloadTooLarge);
+        }
+        Ok(bytes)
+    }
+    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+    {
+        zstd::bulk::decompress(compressed, MAX_VAULT_PLAINTEXT_BYTES)
+            .map_err(|e| VaultCryptoError::Compression(e.to_string()))
+    }
+    #[cfg(not(any(target_arch = "wasm32", feature = "zstd-compression")))]
+    {
+        let _ = compressed;
+        Err(VaultCryptoError::Compression(
+            "zstd-compression feature is disabled".into(),
+        ))
+    }
+}
+
 /// Compress and encrypt arbitrary plaintext bytes into an `EncryptedVaultEnvelope` using a fresh 96-bit nonce.
 pub fn encrypt_vault_bytes(
     key: &DerivedVaultKey,
@@ -258,16 +311,7 @@ pub fn encrypt_vault_bytes(
     if plaintext.len() > MAX_VAULT_PLAINTEXT_BYTES {
         return Err(VaultCryptoError::PayloadTooLarge);
     }
-    #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
-    let compressed = Zeroizing::new(ruzstd::encoding::compress_to_vec(
-        plaintext,
-        ruzstd::encoding::CompressionLevel::Fastest,
-    ));
-    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
-    let compressed = Zeroizing::new(
-        zstd::bulk::compress(plaintext, 3)
-            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?,
-    );
+    let compressed = compress_vault_payload(plaintext)?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
 
@@ -320,25 +364,7 @@ pub fn decrypt_vault_bytes(
             .map_err(|_| VaultCryptoError::DecryptionFailed)?,
     );
 
-    #[cfg(not(all(feature = "zstd-compression", not(target_arch = "wasm32"))))]
-    let plaintext = {
-        use std::io::Read;
-        let decoder = ruzstd::decoding::StreamingDecoder::new(compressed.as_slice())
-            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
-        let mut bytes = Vec::new();
-        decoder
-            .take(MAX_VAULT_PLAINTEXT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
-        if bytes.len() > MAX_VAULT_PLAINTEXT_BYTES {
-            return Err(VaultCryptoError::PayloadTooLarge);
-        }
-        bytes
-    };
-    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
-    let plaintext = zstd::bulk::decompress(&compressed, MAX_VAULT_PLAINTEXT_BYTES)
-        .map_err(|e| VaultCryptoError::Compression(e.to_string()))?;
-    Ok(plaintext)
+    decompress_vault_payload(&compressed)
 }
 
 /// Serialize `value` as JSON and encrypt it into an `EncryptedVaultEnvelope`.

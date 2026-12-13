@@ -287,6 +287,7 @@ jobs:
             apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cargo clippy & cross-platform tests on Windows
+        shell: bash
         env:
           CARGO_INCREMENTAL: "0"
         run: |

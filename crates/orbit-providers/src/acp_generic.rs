@@ -177,23 +177,22 @@ pub async fn spawn_acp_session(cfg: SessionLaunchConfig) -> Result<ProviderSessi
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::driver::{PromptOrigin, RpcId};
+#[cfg(all(test, unix))]
+use orbit_protocol::{ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ToolCallStatus};
 #[cfg(test)]
-use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ProviderKind, SessionMode,
-    ToolCallDetail, ToolCallStatus,
-};
-#[cfg(test)]
+use orbit_protocol::{ProviderKind, SessionMode, ToolCallDetail};
+#[cfg(all(test, unix))]
 use orbit_shim::ShimFrame;
 #[cfg(test)]
 use serde_json::{Value, json};
 #[cfg(test)]
 use std::path::Path;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn run_acp_actor(
     cfg: SessionLaunchConfig,
     spec: AcpAgentSpec,

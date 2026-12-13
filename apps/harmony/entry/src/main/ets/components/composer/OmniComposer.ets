@@ -21,6 +21,7 @@ import {
 import { FrozenAttachmentScope, OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitComposerStore } from '../../model/stores/OrbitComposerStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
+import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
@@ -171,6 +172,7 @@ export struct OmniComposer {
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private composerStore: OrbitComposerStore = OrbitHarmonyStore.getInstance().composerStore;
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
+  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   private mentionDebounceTimerId: number = -1;
   private mentionDebounceSeq: number = 0;
   private lastMentionQueryKey: string = '';
@@ -185,6 +187,7 @@ export struct OmniComposer {
   private pressedCtrl: boolean = false;
   private pressedMeta: boolean = false;
   private caretState: ComposerCaretState = createInitialComposerCaretState();
+  // @SuppressWarnings syscap
   private readonly textAreaController: TextAreaController = new TextAreaController();
   private readonly attachmentHScroller: Scroller = new Scroller();
 
@@ -345,7 +348,7 @@ export struct OmniComposer {
     this.syncPlanShelfLifecycle(false);
   }
 
-  @Monitor('store.stagePlanSteps')
+  @Monitor('stageStore.activeAuxRevision', 'stageStore.activeSession')
   onStagePlanStepsChanged(_mon: IMonitor): void {
     this.syncPlanShelfLifecycle(false);
   }

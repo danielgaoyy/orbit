@@ -2098,6 +2098,7 @@ fn collect_json_paths(val: &serde_json::Value, under_path: bool, out: &mut Vec<S
 mod tests {
     use super::*;
     use chrono::Utc;
+    #[cfg(unix)]
     use uuid::Uuid;
 
     #[allow(clippy::too_many_arguments)]

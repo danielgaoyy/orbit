@@ -388,7 +388,7 @@ fn apply_settled_acp_field(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn run_acp_actor(
     dialect: AcpDialect,
     cfg: SessionLaunchConfig,

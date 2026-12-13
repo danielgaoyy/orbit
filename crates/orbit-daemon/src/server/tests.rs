@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use uuid::Uuid;
 
+#[cfg(unix)]
 use crate::git::{compute_git_diff, inspect_git_status};
 use crate::manager::PtyBroadcast;
 use crate::server::auth::*;

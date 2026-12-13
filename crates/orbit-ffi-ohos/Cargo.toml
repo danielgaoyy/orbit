@@ -12,7 +12,13 @@ name = "orbit_ohos"
 crate-type = ["cdylib", "rlib"]
 
 # `napi-derive-ohos` emits N-API C module registration hooks on HarmonyOS targets.
-[lints]
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
 
 [dependencies]
 orbit-client-core.workspace = true

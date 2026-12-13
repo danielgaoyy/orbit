@@ -81,7 +81,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         }
     }
 
-    private final class PanGestureProxy: NSObject {
+    private final class PanGestureProxy: NSObject, @unchecked Sendable {
         weak var owner: StageScrollAnchorController?
         weak var gesture: UIPanGestureRecognizer?
 

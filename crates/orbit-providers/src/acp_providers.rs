@@ -360,25 +360,24 @@ pub async fn spawn_acp_provider_session(
 
 #[cfg(test)]
 use crate::acp::{AcpStreamSegmentState, map_acp_tool_detail};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::driver::PromptOrigin;
+#[cfg(all(test, unix))]
+use orbit_protocol::{ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ToolCallStatus};
 #[cfg(test)]
-use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, SessionMode, ToolCallDetail,
-    ToolCallStatus,
-};
-#[cfg(test)]
+use orbit_protocol::{SessionMode, ToolCallDetail};
+#[cfg(all(test, unix))]
 use orbit_shim::ShimFrame;
 #[cfg(test)]
 use serde_json::{Value, json};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::collections::HashMap;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::Ordering;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::Duration;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn run_acp_actor(
     cfg: SessionLaunchConfig,
     shim: ShimClient,
@@ -421,9 +420,13 @@ async fn handle_acp_session_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::driver::OrbitMcpLaunchSpec;
+    #[cfg(unix)]
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicU64;
 
     #[test]

@@ -653,16 +653,16 @@ impl ShellSnapshotCache {
     /// Async full resolution: checks memory -> disk -> bounded login-shell probe (with
     /// single-flight deduplication so concurrent callers never spawn redundant shells).
     pub async fn resolve_env(&self) -> HashMap<String, String> {
-        if self.cache_dir_override.is_none() && is_shell_snapshot_disabled() {
-            return HashMap::new();
-        }
         #[cfg(not(unix))]
         {
-            return HashMap::new();
+            HashMap::new()
         }
 
         #[cfg(unix)]
         {
+            if self.cache_dir_override.is_none() && is_shell_snapshot_disabled() {
+                return HashMap::new();
+            }
             if let Some(cached) = self.try_memory_hit_throttled() {
                 return cached;
             }
@@ -798,15 +798,11 @@ impl ShellSnapshotCache {
 
     /// Trigger a non-blocking, deduplicated background warm-up when running inside a Tokio runtime.
     pub fn warm_in_background(&'static self) {
-        if self.cache_dir_override.is_none() && is_shell_snapshot_disabled() {
-            return;
-        }
-        #[cfg(not(unix))]
-        {
-            return;
-        }
         #[cfg(unix)]
         {
+            if self.cache_dir_override.is_none() && is_shell_snapshot_disabled() {
+                return;
+            }
             if let Ok(guard) = self.memory.read()
                 && let Some(failed_at) = guard.last_failure_at
                 && failed_at.elapsed() < self.failure_backoff
@@ -1245,10 +1241,10 @@ fn resolve_default_home_dir() -> PathBuf {
 pub fn detect_login_shell() -> String {
     #[cfg(not(unix))]
     {
-        return std::env::var("COMSPEC")
+        std::env::var("COMSPEC")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "cmd.exe".to_string());
+            .unwrap_or_else(|| "cmd.exe".to_string())
     }
 
     #[cfg(unix)]

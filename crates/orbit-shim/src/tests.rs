@@ -2,19 +2,25 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(unix)]
 use tokio::process::Command;
 
 use crate::frame::*;
 use crate::ledger::*;
 use crate::process::*;
 use crate::pty::*;
+#[cfg(unix)]
 use crate::stdio::*;
 use crate::transport::*;
 use crate::*;

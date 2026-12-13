@@ -173,7 +173,11 @@ export class OrbitVoiceInputController {
         online: 1,
         extraParams: extraInit
       };
-      return await speechRecognizer.createEngine(fallbackParams);
+      try {
+        return await speechRecognizer.createEngine(fallbackParams);
+      } catch (fallbackErr) {
+        throw fallbackErr as Error;
+      }
     }
   }
 

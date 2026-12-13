@@ -1488,7 +1488,7 @@ impl DispatchedPromptLog {
     const DEFAULT_MAX_UNACKED_ENTRIES: usize = 65_536;
     const DEFAULT_MAX_ACKED_DEDUP_ENTRIES: usize = 65_536;
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_snapshot_capacity(max_snapshot_entries: usize) -> Self {
         Self::with_capacities(
             max_snapshot_entries,
@@ -1708,12 +1708,12 @@ impl DispatchedPromptLog {
         out
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn unacked_len(&self) -> usize {
         self.unacked_records.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn acked_dedup_len(&self) -> usize {
         self.acked_keys.len()
     }

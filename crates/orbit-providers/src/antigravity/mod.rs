@@ -45,15 +45,14 @@ pub use probes::{
 use actor::run_agy_actor;
 use actor::run_agy_actor_with_readiness;
 use maintenance::*;
-#[allow(unused_imports)]
+#[cfg(test)]
 use probes::{
-    AGY_CREDITS_PROBE_TIMEOUT, AGY_PROBE_LOCK_FILENAME, AGY_PROBE_LOCK_WAIT_TIMEOUT,
-    AGY_USAGE_PROBE_TIMEOUT, AgyProbeGuard, acquire_agy_probe_file_lock, acquire_agy_probe_guard,
-    agy_effort_slug, agy_model_has_effort_variants, agy_model_lacks_effort, agy_probe_mutex,
-    build_agy_model_config_requests, default_agy_probe_lock_path, is_agy_effortless_model_id,
-    normalize_agy_base_model_id, parse_agy_config_option_value,
-    probe_antigravity_models_with_config, probe_antigravity_quota_with_config,
-    resolve_agy_data_dir_with_extra_env, resolve_agy_wire_model_id,
+    acquire_agy_probe_file_lock, probe_antigravity_models_with_config,
+    probe_antigravity_quota_with_config, resolve_agy_wire_model_id,
+};
+use probes::{
+    agy_model_lacks_effort, build_agy_model_config_requests, normalize_agy_base_model_id,
+    parse_agy_config_option_value, resolve_agy_data_dir_with_extra_env,
     resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix, sync_agy_config_options,
     truncate_preview,
 };

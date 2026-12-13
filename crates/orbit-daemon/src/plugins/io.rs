@@ -20,7 +20,7 @@ pub(super) fn open_root(canonical: &Path) -> Result<Dir> {
     );
     #[cfg(windows)]
     {
-        return Ok(Dir::open_ambient_dir(canonical, ambient_authority())?);
+        Dir::open_ambient_dir(canonical, ambient_authority()).map_err(Into::into)
     }
     #[cfg(not(windows))]
     {

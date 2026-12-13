@@ -1805,17 +1805,17 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if !meta.is_file() {
+            return false;
+        }
         use std::os::unix::fs::PermissionsExt;
         (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -2412,19 +2412,26 @@ async fn execute_webhook_hook(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::Arc;
 
     use axum::{Router, http::StatusCode, routing::post};
+    #[cfg(unix)]
     use orbit_protocol::{
         AgentStatus, AgentSummary, AttentionState, OrchestrationConfig, ProviderKind, SessionMode,
         WorkspaceSetupStatus, WorkspaceSummary,
     };
+    #[cfg(unix)]
     use orbit_store::OrbitStore;
+    #[cfg(unix)]
     use tokio::sync::RwLock;
 
     use super::*;
+    #[cfg(unix)]
     use crate::keep_awake::KeepAwakeManager;
+    #[cfg(unix)]
     use crate::manager::AgentOrchestrator;
+    #[cfg(unix)]
     use crate::workspace_runtime::WorkspaceScriptRegistry;
 
     fn temp_dir(prefix: &str) -> PathBuf {

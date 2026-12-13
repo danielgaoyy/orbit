@@ -168,19 +168,26 @@ async function computeSha1HexFromBytesAsync(
   suffix?: Uint8Array
 ): Promise<string> {
   try {
-    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
-    if (primary.byteLength > 0) {
-      await md.update({ data: primary });
-    }
-    if (suffix !== undefined) {
-      await md.update({ data: SHA1_SEP_ZERO_BYTE });
-      if (suffix.byteLength > 0) {
-        await md.update({ data: suffix });
+    if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+      // @SuppressWarnings syscap
+      const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
+      if (primary.byteLength > 0) {
+        // @SuppressWarnings syscap
+        await md.update({ data: primary });
       }
-    }
-    const digestBlob: cryptoFramework.DataBlob = await md.digest();
-    if (digestBlob.data.byteLength === 20) {
-      return bytesToHexLower(digestBlob.data);
+      if (suffix !== undefined) {
+        // @SuppressWarnings syscap
+        await md.update({ data: SHA1_SEP_ZERO_BYTE });
+        if (suffix.byteLength > 0) {
+          // @SuppressWarnings syscap
+          await md.update({ data: suffix });
+        }
+      }
+      // @SuppressWarnings syscap
+      const digestBlob: cryptoFramework.DataBlob = await md.digest();
+      if (digestBlob.data.byteLength === 20) {
+        return bytesToHexLower(digestBlob.data);
+      }
     }
   } catch (_err) {
     // Fall back to deterministic pure-ArkTS SHA-1 in restricted/test environments

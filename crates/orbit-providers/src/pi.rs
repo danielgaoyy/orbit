@@ -1404,7 +1404,7 @@ impl PiActorState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn run_pi_actor(
     cfg: SessionLaunchConfig,
     shim: ShimClient,
@@ -3438,6 +3438,7 @@ async fn start_pi_runtime_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::driver::PromptOrigin;
     use std::path::PathBuf;
     use std::sync::Arc;

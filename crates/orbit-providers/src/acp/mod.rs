@@ -5,7 +5,7 @@ pub(crate) mod actor;
 pub(crate) mod handlers;
 pub(crate) mod protocol;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use actor::run_acp_actor;
 pub(crate) use actor::run_acp_actor_with_readiness;
 #[cfg(test)]

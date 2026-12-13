@@ -2709,7 +2709,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         // When a remote older-history page arrives via `TimelineChanged`, prefer incremental
         // `agentStagePrependDelta(omitSessionDiffs = true)` so unchanged suffix turns & diffs are preserved (`H-10`).
         var appliedPrepend: StagePrependOutcome? = null
-        if (sameStage && prevStage != null && isAwaitingRemoteOlderPrepend(hostId, agentId)) {
+        if (sameStage && isAwaitingRemoteOlderPrepend(hostId, agentId)) {
             val prevTurns = prevStage.turns
             val prependReq = FfiAgentStagePrependRequest(
                 hostId = hostId,
@@ -2747,7 +2747,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             nextWindowStartTurnIndex = 0u
             nextAuxRevision = appliedPrepend.auxRevision
         } else {
-            val activeTurnLimit = if (sameStage && prevStage != null) {
+            val activeTurnLimit = if (sameStage) {
                 maxOf(24u, prevStage.turns.size.toUInt())
             } else {
                 24u
@@ -2789,7 +2789,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             nextOldestLoadedSeq = merged.oldestLoadedSeq
             nextWindowStartTurnIndex = merged.windowStartTurnIndex
             nextAuxRevision = merged.auxRevision
-            if (sameStage && prevStage != null &&
+            if (sameStage &&
                 (nextOldestLoadedSeq != prevState.stageOldestLoadedSeq ||
                     stage.turns.firstOrNull()?.key != prevStage.turns.firstOrNull()?.key)
             ) {

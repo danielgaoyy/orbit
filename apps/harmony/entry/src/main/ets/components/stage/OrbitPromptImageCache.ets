@@ -429,7 +429,12 @@ async function writeAllBytesAsync(fd: number, bytes: Uint8Array): Promise<void> 
           bytes.byteOffset + writtenTotal,
           bytes.byteOffset + writtenTotal + chunkLen
         ) as ArrayBuffer);
-    const written: number = await fileIo.write(fd, chunk);
+    let written: number = 0;
+    try {
+      written = await fileIo.write(fd, chunk);
+    } catch (err) {
+      throw err as Error;
+    }
     if (
       typeof written !== 'number' ||
       !Number.isFinite(written) ||

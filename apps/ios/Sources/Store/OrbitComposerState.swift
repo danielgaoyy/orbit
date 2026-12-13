@@ -753,10 +753,11 @@ extension OrbitIosStore {
             explicitDirective: draftDirective,
             hostId: hid,
             agentId: aid,
-            skipReplaceConfirmation: skipGoalReplaceConfirm
-        ) { [weak self] in
-            self?.submitComposerWithDeliveryBehavior(requested, skipGoalReplaceConfirm: true)
-        } {
+            skipReplaceConfirmation: skipGoalReplaceConfirm,
+            onConfirmReplace: { [weak self] in
+                self?.submitComposerWithDeliveryBehavior(requested, skipGoalReplaceConfirm: true)
+            }
+        ) {
             return
         }
         let draftQuotes = quotedDiffSnippets

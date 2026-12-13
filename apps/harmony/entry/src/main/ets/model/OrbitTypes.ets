@@ -1,3 +1,5 @@
+import { OrbitGlyph, OrbitSymbolSource } from '../theme/OrbitSymbolFont';
+
 export interface CoreNotificationDto {
   kind: string;
   revision: number;
@@ -71,8 +73,6 @@ export interface LaunchpadProjectDto {
   path: string;
   branch: string | null;
 }
-
-import { OrbitGlyph, OrbitSymbolSource } from '../theme/OrbitSymbolFont';
 
 export interface HostCardDto {
   host_id: string;

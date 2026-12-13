@@ -363,8 +363,21 @@ describe("personal-agent-briefing-model", () => {
       "running",
     );
 
-    // Provider-native running subagent (no active managed child) stays running;
-    // finished parent with active managed child stays completed
+    // Conversation waiting on active internal subagents (managed or provider-native) stays running
+    // at the Conversation dimension when no separate child rows are projected.
+    assert.equal(
+      resolveEffectiveBriefingWorkerStatus(
+        makeWorker({ state: "running" }),
+        makeLiveAgent({
+          is_running: false,
+          status: { state: "waiting" },
+          has_running_subagents: true,
+          has_pending_async_work: true,
+        }),
+        false,
+      ),
+      "running",
+    );
     assert.equal(
       resolveEffectiveBriefingWorkerStatus(
         makeWorker({ state: "running" }),

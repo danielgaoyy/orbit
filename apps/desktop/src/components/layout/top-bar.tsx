@@ -741,19 +741,22 @@ export const TopBar = memo(function TopBar() {
     ? isPersonalAgentSession
       ? t("briefing.hideBriefing")
       : t("topbar.hideOverview")
-    : briefingNeedsYouCount > 0 || overviewIndicatorReason === "approval"
-      ? t("topbar.showOverviewApproval")
-      : overviewIndicatorReason === "subagent" ||
-          (isPersonalAgentSession && briefingRunningCount > 0)
-        ? t("topbar.showOverviewSubagent")
-        : overviewIndicatorReason === "background_task"
-          ? t("topbar.showOverviewBackground")
-          : overviewIndicatorReason === "goal"
-            ? t("topbar.showOverviewGoal")
-            : overviewIndicatorReason === "timer"
-              ? t("topbar.showOverviewTimer")
-              : isPersonalAgentSession
-                ? t("briefing.showBriefing")
+    : isPersonalAgentSession
+      ? briefingNeedsYouCount > 0
+        ? t("briefing.showBriefingNeedsYou", { count: briefingNeedsYouCount })
+        : briefingRunningCount > 0
+          ? t("briefing.showBriefingRunning", { count: briefingRunningCount })
+          : t("briefing.showBriefing")
+      : overviewIndicatorReason === "approval"
+        ? t("topbar.showOverviewApproval")
+        : overviewIndicatorReason === "subagent"
+          ? t("topbar.showOverviewSubagent")
+          : overviewIndicatorReason === "background_task"
+            ? t("topbar.showOverviewBackground")
+            : overviewIndicatorReason === "goal"
+              ? t("topbar.showOverviewGoal")
+              : overviewIndicatorReason === "timer"
+                ? t("topbar.showOverviewTimer")
                 : t("topbar.showOverview");
 
   const startInlineRename = useCallback(() => {

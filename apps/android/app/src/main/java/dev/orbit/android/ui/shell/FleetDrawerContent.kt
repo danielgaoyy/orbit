@@ -761,21 +761,21 @@ fun FleetDrawerContent(
             //     (1) Automations  ->  (2) Personal Agent
             //     Collapses while searching so matches stay visible above the soft keyboard.
             if (normalizedQuery.isEmpty()) {
-                val pendingApprovalsCount = ui.totalPendingApprovals.toInt()
+                val personalAgentNeedsYouCount = ui.personalAgentNeedsYouCount.toInt()
                 val automationsBadgeA11y = if (automationCount > 0) {
                     stringResource(R.string.wave1_shell_active_count, automationCount)
                 } else {
                     null
                 }
-                val approvalsBadgeA11y = if (pendingApprovalsCount > 0) {
+                val approvalsBadgeA11y = if (personalAgentNeedsYouCount > 0) {
                     val unit = stringResource(
-                        if (pendingApprovalsCount == 1) {
+                        if (personalAgentNeedsYouCount == 1) {
                             R.string.overview_decision_singular
                         } else {
                             R.string.overview_decision_plural
                         },
                     )
-                    stringResource(R.string.overview_status_attention, pendingApprovalsCount, unit)
+                    stringResource(R.string.overview_status_attention, personalAgentNeedsYouCount, unit)
                 } else {
                     null
                 }
@@ -803,7 +803,7 @@ fun FleetDrawerContent(
                         label = stringResource(R.string.overview_title),
                         selected = !isAutomationsSelected &&
                             (ui.showGlobalOverview || ui.isActiveAgentPersonalAgent),
-                        badgeText = if (pendingApprovalsCount > 0) pendingApprovalsCount.toString() else null,
+                        badgeText = if (personalAgentNeedsYouCount > 0) personalAgentNeedsYouCount.toString() else null,
                         badgeA11ySummary = approvalsBadgeA11y,
                         badgeAccent = true,
                         onClick = {

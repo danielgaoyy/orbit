@@ -112,6 +112,7 @@ function openWorkerSurface(
     snap.selectedHostId === hostId &&
     snap.selectedAgentId === agentId
   ) {
+    void orbitIpc.markAgentRead(hostId, agentId);
     orbitActions.setOverviewPopoverOpen(false);
     orbitActions.focusComposer();
     return;
@@ -165,6 +166,7 @@ const DecisionCard = memo(function DecisionCard({
   showHostBadge,
   busy,
   onResolve,
+  onDismissError,
 }: {
   decision: BriefingDecision;
   agentContext: BriefingAgentContext;
@@ -172,6 +174,7 @@ const DecisionCard = memo(function DecisionCard({
   showHostBadge: boolean;
   busy: boolean;
   onResolve: (decision: BriefingDecision, mode: "allow" | "deny") => void;
+  onDismissError: (decision: BriefingDecision) => void;
 }) {
   const { t } = useI18n();
   const isPlan = decision.kind === "plan";
@@ -276,6 +279,18 @@ const DecisionCard = memo(function DecisionCard({
           )}
 
           <div className="flex items-center justify-end gap-1">
+            {isError && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => onDismissError(decision)}
+                className="text-ink-secondary hover:text-ink-primary h-[24px] px-2 text-[11px]"
+              >
+                {t("briefing.dismissAction")}
+              </Button>
+            )}
             {canQuickDecide && (
               <>
                 <Button
@@ -750,6 +765,23 @@ const BriefingRailBody = memo(function BriefingRailBody({
     [refresh, t],
   );
 
+  const handleDismissError = useCallback(
+    async (decision: BriefingDecision) => {
+      setBusyDecisionKeys((prev) => ({ ...prev, [decision.key]: true }));
+      try {
+        await orbitIpc.markAgentRead(decision.host_id, decision.agent_id);
+        refresh({ includeActivity: false });
+      } finally {
+        setBusyDecisionKeys((prev) => {
+          const next = { ...prev };
+          delete next[decision.key];
+          return next;
+        });
+      }
+    },
+    [refresh],
+  );
+
   const handleBatchApproveLowRisk = useCallback(async () => {
     if (batchApproving || batchEligible.length === 0) return;
     setBatchApproving(true);
@@ -928,6 +960,7 @@ const BriefingRailBody = memo(function BriefingRailBody({
                   showHostBadge={showHostBadges}
                   busy={Boolean(busyDecisionKeys[decision.key])}
                   onResolve={(d, mode) => void handleResolveDecision(d, mode)}
+                  onDismissError={(d) => void handleDismissError(d)}
                 />
               ))}
             </div>

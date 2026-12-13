@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::DateTime;
 use orbit_protocol::{
-    AGENT_ROLE_PERSONAL_ROUTER, AgentRole, AgentStatus, ConditionalTimerRecord, GoalRunRecord,
-    LABEL_AGENT_ROLE, PendingPermissionSummary, ProviderKind, RouterRecommendation, ToolCallDetail,
+    AGENT_ROLE_PERSONAL_ROUTER, AgentRole, AgentStatus, AttentionState, ConditionalTimerRecord,
+    GoalRunRecord, LABEL_AGENT_ROLE, LABEL_SESSION_TIER, PendingPermissionSummary, ProviderKind,
+    RouterRecommendation, SessionTier, ToolCallDetail,
 };
 use serde::{Deserialize, Serialize};
 
@@ -371,7 +372,10 @@ pub fn build_personal_agent_briefing(
         })
     });
 
-    // 2. Build parent -> children map across all hosts and derive PA-dispatched subtree.
+    // 2. Build parent -> children map across all hosts and derive PA-dispatched Conversations.
+    // Personal Agent operates strictly at the Conversation dimension: internal `Subagent`s belong
+    // to their owning Conversation's Overview rail and are NEVER projected as peer briefing rows
+    // or top-level `needs_you` items.
     let mut children_by_parent: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
     for (&(hid, aid), entry) in &all_agents {
         if let Some(parent_key) = parent_agent_key(hid, entry.agent)
@@ -387,7 +391,7 @@ pub fn build_personal_agent_briefing(
         kids.sort();
     }
 
-    let mut pa_subtree: HashSet<(&str, &str)> = HashSet::new();
+    let mut pa_conversations: HashSet<(&str, &str)> = HashSet::new();
     let mut pa_worker_states: HashMap<(&str, &str), BriefingWorkerState> = HashMap::new();
     let mut missions: Vec<BriefingMission> = Vec::new();
     let mut running_in_missions: u32 = 0;
@@ -423,50 +427,31 @@ pub fn build_personal_agent_briefing(
         (any_active, any_running)
     };
 
+    let resolve_conversation_effective_state = |key: (&str, &str), entry: &IndexedAgent<'_>| {
+        if matches!(
+            entry.state,
+            BriefingWorkerState::Done | BriefingWorkerState::Idle
+        ) {
+            let (any_active_managed, any_running_managed) = descendant_activity(key);
+            if any_running_managed || (entry.agent.has_running_subagents && !any_active_managed) {
+                return BriefingWorkerState::Running;
+            }
+        }
+        entry.state
+    };
+
     if let Some(pa) = pa_key {
         let direct_children = children_by_parent.get(&pa).cloned().unwrap_or_default();
         for root_key in direct_children {
             let Some(root_entry) = all_agents.get(&root_key) else {
                 continue;
             };
-            let mut visited: HashSet<(&str, &str)> = HashSet::new();
-            visited.insert(pa);
-            visited.insert(root_key);
-            pa_subtree.insert(root_key);
-
-            let mut queue: VecDeque<(&str, &str)> = VecDeque::new();
-            queue.push_back(root_key);
-            let mut descendant_keys: Vec<(&str, &str)> = Vec::new();
-            while let Some(curr) = queue.pop_front() {
-                if let Some(kids) = children_by_parent.get(&curr) {
-                    for &kid in kids {
-                        if visited.insert(kid) {
-                            pa_subtree.insert(kid);
-                            descendant_keys.push(kid);
-                            queue.push_back(kid);
-                        }
-                    }
-                }
+            if !is_pa_routed_conversation(pa_key, root_entry.host_id, root_entry.agent) {
+                continue;
             }
+            pa_conversations.insert(root_key);
 
-            let resolve_pa_worker_state = |key: (&str, &str), entry: &IndexedAgent<'_>| {
-                if matches!(
-                    entry.state,
-                    BriefingWorkerState::Done | BriefingWorkerState::Idle
-                ) && entry.agent.has_running_subagents
-                {
-                    // Managed descendants are projected individually in `mission.workers`;
-                    // only promote this worker to `Running` when `has_running_subagents`
-                    // reflects a provider-native subagent not represented in `all_agents`.
-                    let (any_active_managed, _) = descendant_activity(key);
-                    if !any_active_managed {
-                        return BriefingWorkerState::Running;
-                    }
-                }
-                entry.state
-            };
-
-            let root_state = resolve_pa_worker_state(root_key, root_entry);
+            let root_state = resolve_conversation_effective_state(root_key, root_entry);
             pa_worker_states.insert(root_key, root_state);
             let root_worker = build_worker(
                 root_entry.host_id,
@@ -476,85 +461,27 @@ pub fn build_personal_agent_briefing(
                 root_entry.updated_at_ms,
                 &hosts[root_entry.host_idx],
             );
-            let mut workers: Vec<BriefingWorker> = descendant_keys
-                .iter()
-                .filter_map(|k| all_agents.get(k).map(|e| (*k, e)))
-                .map(|(k, e)| {
-                    let st = resolve_pa_worker_state(k, e);
-                    pa_worker_states.insert(k, st);
-                    build_worker(
-                        e.host_id,
-                        e.host_name,
-                        e.agent,
-                        st,
-                        e.updated_at_ms,
-                        &hosts[e.host_idx],
-                    )
-                })
-                .collect();
-            workers.sort_by(|a, b| {
-                a.state
-                    .sort_rank()
-                    .cmp(&b.state.sort_rank())
-                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                    .then_with(|| a.host_id.cmp(&b.host_id))
-                    .then_with(|| a.agent_id.cmp(&b.agent_id))
-            });
 
-            let mut host_names: Vec<String> = Vec::new();
-            let mut seen_hosts: HashSet<&str> = HashSet::new();
-            if seen_hosts.insert(root_worker.host_name.as_str()) {
-                host_names.push(root_worker.host_name.clone());
+            let done = u32::from(root_worker.state == BriefingWorkerState::Done);
+            if root_worker.state == BriefingWorkerState::Running {
+                running_in_missions += 1;
             }
-            for w in &workers {
-                if seen_hosts.insert(w.host_name.as_str()) {
-                    host_names.push(w.host_name.clone());
-                }
-            }
-
-            let all_states =
-                std::iter::once(root_worker.state).chain(workers.iter().map(|w| w.state));
-            let mut done: u32 = 0;
-            let mut has_awaiting = false;
-            let mut has_error = false;
-            let mut has_running = false;
-            for st in all_states {
-                match st {
-                    BriefingWorkerState::Done => done += 1,
-                    BriefingWorkerState::Awaiting => has_awaiting = true,
-                    BriefingWorkerState::Error => has_error = true,
-                    BriefingWorkerState::Running => {
-                        has_running = true;
-                        running_in_missions += 1;
-                    }
-                    BriefingWorkerState::Idle => {}
-                }
-            }
-            let total = 1 + workers.len() as u32;
-            let mission_state = if has_awaiting {
-                BriefingMissionState::Awaiting
-            } else if has_running {
-                BriefingMissionState::Running
-            } else if has_error {
-                BriefingMissionState::Error
-            } else {
-                BriefingMissionState::Done
+            let mission_state = match root_worker.state {
+                BriefingWorkerState::Awaiting => BriefingMissionState::Awaiting,
+                BriefingWorkerState::Running => BriefingMissionState::Running,
+                BriefingWorkerState::Error => BriefingMissionState::Error,
+                BriefingWorkerState::Done | BriefingWorkerState::Idle => BriefingMissionState::Done,
             };
-
-            let updated_at_ms = workers
-                .iter()
-                .map(|w| w.updated_at_ms)
-                .fold(root_worker.updated_at_ms, i64::max);
 
             missions.push(BriefingMission {
                 key: format!("{}:{}", root_worker.host_id, root_worker.agent_id),
+                host_names: vec![root_worker.host_name.clone()],
+                updated_at_ms: root_worker.updated_at_ms,
                 root: root_worker,
-                workers,
-                host_names,
+                workers: Vec::new(),
                 done,
-                total,
+                total: 1,
                 state: mission_state,
-                updated_at_ms,
             });
         }
     }
@@ -567,7 +494,9 @@ pub fn build_personal_agent_briefing(
             .then_with(|| a.key.cmp(&b.key))
     });
 
-    // 3. Build `needs_you`: plan > permission > awaiting > error, reverse time within same kind.
+    // 3. Build `needs_you` strictly at the Conversation dimension:
+    //    plan > permission > awaiting > unacknowledged error, reverse time within same kind.
+    //    Internal `Subagent`s (local, cross-host, or orphaned) never enter `needs_you`.
     let mut needs_you: Vec<BriefingDecision> = Vec::new();
     let mut seen_perm_agents: HashSet<(&str, &str)> = HashSet::new();
 
@@ -577,6 +506,13 @@ pub fn build_personal_agent_briefing(
             let Some(entry) = all_agents.get(&key) else {
                 continue;
             };
+            if is_internal_subagent(pa_key, h.host_id, entry.agent) {
+                continue;
+            }
+            let is_pa_worker = pa_conversations.contains(&key);
+            if entry.agent.background && !is_pa_worker {
+                continue;
+            }
             seen_perm_agents.insert(key);
 
             let is_plan = perm.plan_approval.is_some();
@@ -643,14 +579,17 @@ pub fn build_personal_agent_briefing(
                 human_only,
                 batch_eligible,
                 router_recommendation: perm.router_recommendation.clone(),
-                dispatched_by_personal_agent: pa_subtree.contains(&key),
+                dispatched_by_personal_agent: is_pa_worker,
                 updated_at_ms,
             });
         }
     }
 
     for (&key, entry) in &all_agents {
-        let is_pa_worker = pa_subtree.contains(&key);
+        if is_internal_subagent(pa_key, entry.host_id, entry.agent) {
+            continue;
+        }
+        let is_pa_worker = pa_conversations.contains(&key);
         if entry.agent.background && !is_pa_worker {
             continue;
         }
@@ -672,7 +611,7 @@ pub fn build_personal_agent_briefing(
                 dispatched_by_personal_agent: is_pa_worker,
                 updated_at_ms: entry.updated_at_ms,
             });
-        } else if is_agent_errored(entry.agent) {
+        } else if is_agent_errored(entry.agent) && is_unacknowledged_error(entry.agent) {
             let err_summary = match &entry.agent.status {
                 AgentStatus::Error { message, .. } if !message.trim().is_empty() => {
                     compact_line(message, 160)
@@ -713,32 +652,20 @@ pub fn build_personal_agent_briefing(
             .then_with(|| a.key.cmp(&b.key))
     });
 
-    // 4. `other_active`: non-PA foreground running/awaiting sessions, capped at 12.
+    // 4. `other_active`: non-PA foreground running/awaiting Conversations, capped at 12.
     let mut other_active: Vec<BriefingWorker> = Vec::new();
     for (&key, entry) in &all_agents {
-        if Some(key) == pa_key || pa_subtree.contains(&key) {
+        if Some(key) == pa_key || pa_conversations.contains(&key) {
             continue;
         }
         if entry.agent.background {
             continue;
         }
         // Keep primary foreground threads crisp by excluding all Subagents (local, cross-host, or orphaned).
-        if entry.agent.is_subagent() {
+        if is_internal_subagent(pa_key, entry.host_id, entry.agent) {
             continue;
         }
-        let effective_state = if matches!(
-            entry.state,
-            BriefingWorkerState::Done | BriefingWorkerState::Idle
-        ) {
-            let (any_active_managed, any_running_managed) = descendant_activity(key);
-            if any_running_managed || (entry.agent.has_running_subagents && !any_active_managed) {
-                BriefingWorkerState::Running
-            } else {
-                entry.state
-            }
-        } else {
-            entry.state
-        };
+        let effective_state = resolve_conversation_effective_state(key, entry);
         if !matches!(
             effective_state,
             BriefingWorkerState::Running | BriefingWorkerState::Awaiting
@@ -769,10 +696,10 @@ pub fn build_personal_agent_briefing(
         .filter(|w| w.state == BriefingWorkerState::Running)
         .count() as u32;
 
-    // 5. `waiting`: armed conditional timers, active/paused goals, and background tasks on PA + PA workers.
+    // 5. `waiting`: armed conditional timers, active/paused goals, and background tasks on PA + PA conversations.
     let mut waiting: Vec<BriefingWaitItem> = Vec::new();
     if let Some(pa) = pa_key {
-        let mut pa_and_workers: HashSet<(&str, &str)> = pa_subtree.clone();
+        let mut pa_and_workers: HashSet<(&str, &str)> = pa_conversations.clone();
         pa_and_workers.insert(pa);
 
         for h in hosts {
@@ -903,7 +830,7 @@ pub fn build_personal_agent_briefing(
                 .filter(|&ts| ts > 0)
         })
         .map_or(0, |read_ms| {
-            pa_subtree
+            pa_conversations
                 .iter()
                 .filter_map(|k| {
                     let entry = all_agents.get(k)?;
@@ -1031,6 +958,44 @@ fn parent_agent_key<'a>(
     Some((routed_hid, routed_aid))
 }
 
+fn is_pa_routed_conversation(
+    pa_key: Option<(&str, &str)>,
+    host_id: &str,
+    agent: &AgentCardView,
+) -> bool {
+    let Some(pa) = pa_key else {
+        return false;
+    };
+    if (host_id, agent.agent_id.as_str()) == pa || agent.background {
+        return false;
+    }
+    if agent
+        .labels
+        .get(LABEL_SESSION_TIER)
+        .and_then(|v| SessionTier::from_slug(v))
+        == Some(SessionTier::Subagent)
+    {
+        return false;
+    }
+    parent_agent_key(host_id, agent) == Some(pa)
+}
+
+/// True when `agent` is an internal `Subagent` (local, cross-host, or orphaned) that belongs
+/// inside its owning Conversation rather than Personal Agent's Conversation-level briefing.
+fn is_internal_subagent(
+    pa_key: Option<(&str, &str)>,
+    host_id: &str,
+    agent: &AgentCardView,
+) -> bool {
+    if pa_key == Some((host_id, agent.agent_id.as_str())) {
+        return false;
+    }
+    if is_pa_routed_conversation(pa_key, host_id, agent) {
+        return false;
+    }
+    agent.is_subagent()
+}
+
 fn is_foreground_running(agent: &AgentCardView) -> bool {
     agent.effective_activity_state().is_foreground_running()
 }
@@ -1041,6 +1006,16 @@ fn is_agent_errored(agent: &AgentCardView) -> bool {
     }
     let lbl = agent.status_label.to_ascii_lowercase();
     lbl.contains("error") || lbl.contains("fail")
+}
+
+/// An errored Conversation stays in `needs_you` only while unacknowledged; once the user opens
+/// or dismisses it (`mark_agent_read` clears `AttentionState::Error` and advances `seen_seq`/`read_seq`
+/// to `latest_seq`), it stops holding a permanent warning badge in Personal Agent.
+fn is_unacknowledged_error(agent: &AgentCardView) -> bool {
+    if agent.attention == AttentionState::Error || agent.is_unread {
+        return true;
+    }
+    agent.latest_seq > 0 && agent.seen_seq.max(agent.read_seq) < agent.latest_seq
 }
 
 fn classify_worker_own_state(agent: &AgentCardView, has_pending_perm: bool) -> BriefingWorkerState {
@@ -1406,12 +1381,14 @@ mod tests {
         local_done.parent_agent_id = Some("ag_pa".into());
         local_done.task_summary = Some("Merged fix and verified tests".into());
 
-        // Direct cross-host PA child on host_b (running) with nested child awaiting permission
+        // Direct cross-host PA conversation on host_b awaiting Tier-3 permission, plus an
+        // internal subagent of that conversation (errored) which MUST stay hidden from Briefing.
         let mut remote_root = make_agent(
             "ag_m2",
             "Refactor indexer",
-            AgentStatus::Running {
+            AgentStatus::AwaitingPermission {
                 turn_id: "t1".into(),
+                request_id: "req_tier3".into(),
             },
             now_ms - 2_000,
         );
@@ -1422,13 +1399,15 @@ mod tests {
         let mut remote_leaf = make_agent(
             "ag_m2_sub",
             "Run migration",
-            AgentStatus::AwaitingPermission {
-                turn_id: "t2".into(),
-                request_id: "req_tier3".into(),
+            AgentStatus::Error {
+                message: "subagent timed out".into(),
+                recoverable: true,
             },
             now_ms - 1_000,
         );
         remote_leaf.parent_agent_id = Some("ag_m2".into());
+        remote_leaf.attention = AttentionState::Error;
+        remote_leaf.is_unread = true;
         // parent_host_id None -> same host as child (host_b), which matches remote_root!
 
         // Non-PA foreground running session + errored session
@@ -1465,8 +1444,8 @@ mod tests {
             created_at: Utc.timestamp_millis_opt(now_ms - 500).single().expect("ts"),
         };
         let perm_tier3 = PendingPermissionSummary {
-            agent_id: "ag_m2_sub".into(),
-            agent_title: "Run migration".into(),
+            agent_id: "ag_m2".into(),
+            agent_title: "Refactor indexer".into(),
             workspace_id: "ws_b".into(),
             request_id: "req_tier3".into(),
             title: "Drop table".into(),
@@ -1610,14 +1589,14 @@ mod tests {
         assert_eq!(view.needs_you[1].router_recommendation, Some(rec));
         assert!(!view.needs_you[0].dispatched_by_personal_agent);
 
-        // Missions: remote awaiting mission sorts before local done mission
+        // Missions: remote awaiting conversation sorts before local done conversation;
+        // internal subagent `ag_m2_sub` NEVER leaks into `mission.workers` or `needs_you`.
         assert_eq!(view.missions.len(), 2);
         assert_eq!(view.missions[0].root.agent_id, "ag_m2");
-        assert_eq!(view.missions[0].workers.len(), 1);
-        assert_eq!(view.missions[0].workers[0].agent_id, "ag_m2_sub");
+        assert!(view.missions[0].workers.is_empty());
         assert_eq!(view.missions[0].state, BriefingMissionState::Awaiting);
         assert_eq!(view.missions[0].done, 0);
-        assert_eq!(view.missions[0].total, 2);
+        assert_eq!(view.missions[0].total, 1);
         assert_eq!(view.missions[0].host_names, vec!["Linux Devbox"]);
 
         assert_eq!(view.missions[1].root.agent_id, "ag_m1");
@@ -1641,7 +1620,7 @@ mod tests {
 
         // Counts
         assert_eq!(view.counts.needs_you, 3);
-        assert_eq!(view.counts.running, 2); // ag_m2 + ag_other_run
+        assert_eq!(view.counts.running, 1); // ag_other_run (ag_m2 is awaiting)
         assert_eq!(view.counts.done_recent, 1);
         assert_eq!(view.counts.hosts_online, 2);
         assert_eq!(view.counts.hosts_total, 2);
@@ -1832,12 +1811,11 @@ mod tests {
             BriefingMissionState::Done
         );
 
-        // Finished parent with running managed child: parent stays Done, child is Running, mission is Running.
+        // Finished PA conversation with a running managed subagent rolls up to Running at the
+        // Conversation dimension without listing the internal subagent in `workers`.
         let mixed = mission_by_root["ag_parent_done"];
-        assert_eq!(mixed.root.state, BriefingWorkerState::Done);
-        assert_eq!(mixed.workers.len(), 1);
-        assert_eq!(mixed.workers[0].agent_id, "ag_child_run");
-        assert_eq!(mixed.workers[0].state, BriefingWorkerState::Running);
+        assert_eq!(mixed.root.state, BriefingWorkerState::Running);
+        assert!(mixed.workers.is_empty());
         assert_eq!(mixed.state, BriefingMissionState::Running);
 
         // Provider-native running subagent, Initializing, and active Wakeup all stay Running.
@@ -1857,9 +1835,226 @@ mod tests {
         // Non-PA idle timer watcher must NOT leak into `other_active`.
         assert!(view.other_active.is_empty());
 
-        // Running count must be exactly 4: ag_child_run + ag_native_sub + ag_init + ag_wakeup
-        // (done_parent is NOT double-counted).
+        // Running count must be exactly 4: ag_parent_done + ag_native_sub + ag_init + ag_wakeup
+        // (conversation-level count; internal subagents are never counted as peers).
         assert_eq!(view.counts.running, 4);
+    }
+
+    #[test]
+    fn subagent_errors_permissions_and_awaiting_never_leak_into_personal_agent_briefing() {
+        let now_ms = 1_700_000_000_000_i64;
+        let mut pa = make_agent(
+            "ag_pa",
+            "Personal Agent",
+            AgentStatus::Idle,
+            now_ms - 10_000,
+        );
+        pa.labels
+            .insert(LABEL_AGENT_ROLE.into(), AGENT_ROLE_PERSONAL_ROUTER.into());
+
+        // 1. Regular primary Conversation (healthy Idle) with a failed subagent and an awaiting subagent.
+        let conv = make_agent("ag_conv", "Primary chat", AgentStatus::Idle, now_ms - 8_000);
+        let mut conv_err_sub = make_agent(
+            "ag_conv_sub_err",
+            "Researcher",
+            AgentStatus::Error {
+                message: "tool crashed".into(),
+                recoverable: true,
+            },
+            now_ms - 7_000,
+        );
+        conv_err_sub.parent_agent_id = Some("ag_conv".into());
+        conv_err_sub.attention = AttentionState::Error;
+        conv_err_sub.is_unread = true;
+
+        let mut conv_perm_sub = make_agent(
+            "ag_conv_sub_perm",
+            "Patch worker",
+            AgentStatus::AwaitingPermission {
+                turn_id: "t1".into(),
+                request_id: "req_sub_perm".into(),
+            },
+            now_ms - 6_000,
+        );
+        conv_perm_sub.parent_agent_id = Some("ag_conv".into());
+
+        // 2. Orphaned subagent whose parent was deleted/archived (still errored).
+        let mut orphan_sub = make_agent(
+            "ag_orphan_sub",
+            "Old explorer",
+            AgentStatus::Error {
+                message: "stale failure".into(),
+                recoverable: true,
+            },
+            now_ms - 5_000,
+        );
+        orphan_sub.parent_agent_id = Some("ag_deleted_parent".into());
+        orphan_sub
+            .labels
+            .insert(LABEL_SESSION_TIER.into(), "subagent".into());
+        orphan_sub.attention = AttentionState::Error;
+        orphan_sub.is_unread = true;
+
+        // 3. Modern PA-routed Conversation with an errored internal subagent.
+        let mut pa_conv = make_agent("ag_pa_conv", "Ship PR", AgentStatus::Idle, now_ms - 4_000);
+        pa_conv
+            .labels
+            .insert(orbit_protocol::LABEL_ROUTED_BY_AGENT.into(), "ag_pa".into());
+        pa_conv
+            .labels
+            .insert(LABEL_SESSION_TIER.into(), "conversation".into());
+
+        let mut pa_conv_sub = make_agent(
+            "ag_pa_conv_sub",
+            "Lint helper",
+            AgentStatus::Error {
+                message: "lint exited 1".into(),
+                recoverable: true,
+            },
+            now_ms - 3_000,
+        );
+        pa_conv_sub.parent_agent_id = Some("ag_pa_conv".into());
+        pa_conv_sub.attention = AttentionState::Error;
+        pa_conv_sub.is_unread = true;
+
+        // 4. Explicit `session_tier=subagent` child directly under PA.
+        let mut pa_direct_sub = make_agent(
+            "ag_pa_direct_sub",
+            "Internal probe",
+            AgentStatus::Error {
+                message: "probe failed".into(),
+                recoverable: true,
+            },
+            now_ms - 2_000,
+        );
+        pa_direct_sub.parent_agent_id = Some("ag_pa".into());
+        pa_direct_sub
+            .labels
+            .insert(LABEL_SESSION_TIER.into(), "subagent".into());
+        pa_direct_sub.attention = AttentionState::Error;
+        pa_direct_sub.is_unread = true;
+
+        let sub_perm = PendingPermissionSummary {
+            agent_id: "ag_conv_sub_perm".into(),
+            agent_title: "Patch worker".into(),
+            workspace_id: "ws_1".into(),
+            request_id: "req_sub_perm".into(),
+            title: "Run shell".into(),
+            detail: ToolCallDetail::Shell {
+                command: "cargo test".into(),
+                cwd: None,
+                exit_code: None,
+                output_preview: None,
+            },
+            allowed_decisions: vec!["allow".into(), "deny".into()],
+            guardian_assessment: None,
+            plan_approval: None,
+            human_only: false,
+            router_recommendation: None,
+            created_at: Utc
+                .timestamp_millis_opt(now_ms - 6_000)
+                .single()
+                .expect("ts"),
+        };
+
+        let agents = vec![
+            pa,
+            conv,
+            conv_err_sub,
+            conv_perm_sub,
+            orphan_sub,
+            pa_conv,
+            pa_conv_sub,
+            pa_direct_sub,
+        ];
+        let empty_read = HashMap::new();
+        let empty_preview = HashMap::new();
+
+        let view = build_personal_agent_briefing(
+            &[BriefingHostInput {
+                host_id: "h1",
+                host_name: "Mac Studio",
+                online: true,
+                agents: &agents,
+                pending_permissions: &[sub_perm],
+                conditional_timers: &[],
+                goal_runs: &[],
+                agent_read_at_ms: &empty_read,
+                step_previews: &empty_preview,
+            }],
+            Some("h1"),
+            now_ms,
+        );
+
+        assert!(
+            view.needs_you.is_empty(),
+            "zero subagent errors/permissions/awaiting may enter Personal Agent needs_you, got {:?}",
+            view.needs_you
+        );
+        assert_eq!(view.counts.needs_you, 0);
+        assert_eq!(view.missions.len(), 1);
+        assert_eq!(view.missions[0].root.agent_id, "ag_pa_conv");
+        assert!(view.missions[0].workers.is_empty());
+        assert!(view.other_active.is_empty());
+    }
+
+    #[test]
+    fn conversation_error_in_needs_you_clears_once_read_or_acknowledged() {
+        let now_ms = 1_700_000_000_000_i64;
+        let mut unread_err = make_agent(
+            "ag_err_unread",
+            "Failing deploy",
+            AgentStatus::Error {
+                message: "network timeout".into(),
+                recoverable: true,
+            },
+            now_ms - 5_000,
+        );
+        unread_err.attention = AttentionState::Error;
+        unread_err.is_unread = true;
+        unread_err.latest_seq = 12;
+        unread_err.seen_seq = 10;
+        unread_err.read_seq = 10;
+
+        let mut read_err = make_agent(
+            "ag_err_read",
+            "Acknowledged failure",
+            AgentStatus::Error {
+                message: "old error".into(),
+                recoverable: true,
+            },
+            now_ms - 4_000,
+        );
+        read_err.attention = AttentionState::None;
+        read_err.is_unread = false;
+        read_err.latest_seq = 12;
+        read_err.seen_seq = 12;
+        read_err.read_seq = 12;
+
+        let agents = vec![unread_err, read_err];
+        let empty_read = HashMap::new();
+        let empty_preview = HashMap::new();
+
+        let view = build_personal_agent_briefing(
+            &[BriefingHostInput {
+                host_id: "h1",
+                host_name: "Host",
+                online: true,
+                agents: &agents,
+                pending_permissions: &[],
+                conditional_timers: &[],
+                goal_runs: &[],
+                agent_read_at_ms: &empty_read,
+                step_previews: &empty_preview,
+            }],
+            None,
+            now_ms,
+        );
+
+        assert_eq!(view.counts.needs_you, 1);
+        assert_eq!(view.needs_you.len(), 1);
+        assert_eq!(view.needs_you[0].agent_id, "ag_err_unread");
+        assert_eq!(view.needs_you[0].kind, BriefingDecisionKind::Error);
     }
 
     #[test]

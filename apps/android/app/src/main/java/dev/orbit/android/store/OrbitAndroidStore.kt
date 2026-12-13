@@ -497,6 +497,8 @@ data class OrbitUiState(
     val hosts: List<FfiHostCard> = emptyList(),
     val projects: List<FfiClientProject> = emptyList(),
     val totalPendingApprovals: UInt = 0u,
+    val personalAgentNeedsYouCount: UInt = 0u,
+    val personalAgentRunningCount: UInt = 0u,
     val selectedHostId: String? = null,
     val hostSelectionEpoch: Long = 0L,
     val hostDetail: FfiHostDetail? = null,
@@ -2172,7 +2174,17 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             activeCwd = cur.activeCwd,
         )
         val sidebar = runCatching { instance.fleetSidebarRequest(req) }.getOrNull() ?: return
-        _state.update { it.copy(sidebarView = sidebar) }
+        val primaryRouterHostId = cur.routerHosts
+            .firstOrNull { it.activeRouterAgentId != null && it.online }?.hostId
+            ?: cur.routerHosts.firstOrNull { it.routerEnabled && it.online }?.hostId
+        val briefing = runCatching { instance.personalAgentBriefing(primaryRouterHostId) }.getOrNull()
+        _state.update {
+            it.copy(
+                sidebarView = sidebar,
+                personalAgentNeedsYouCount = briefing?.counts?.needsYou ?: it.personalAgentNeedsYouCount,
+                personalAgentRunningCount = briefing?.counts?.running ?: it.personalAgentRunningCount,
+            )
+        }
     }
 
     private fun reloadFleetInternal() {

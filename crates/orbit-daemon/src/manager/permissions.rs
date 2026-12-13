@@ -4259,9 +4259,24 @@ impl AgentOrchestrator {
         {
             return;
         }
+        if ag
+            .labels
+            .get(orbit_protocol::LABEL_SESSION_TIER)
+            .and_then(|v| orbit_protocol::SessionTier::from_slug(v))
+            == Some(orbit_protocol::SessionTier::Subagent)
+        {
+            return;
+        }
         let Some(router) = self.personal_router().await else {
             return;
         };
+        let active_router_id = router.active_router_agent_id().await;
+        let is_routed_conversation = ag.routed_by_agent_id().is_some()
+            || (active_router_id.is_some()
+                && ag.parent_agent_id.as_deref() == active_router_id.as_deref());
+        if !is_routed_conversation {
+            return;
+        }
         let risk_level = guardian_assessment
             .map(|a| a.risk_level)
             .unwrap_or(orbit_protocol::GuardianRiskLevel::High);
@@ -4291,7 +4306,7 @@ impl AgentOrchestrator {
         {
             return;
         }
-        let Some(router_id) = router.active_router_agent_id().await else {
+        let Some(router_id) = active_router_id else {
             return;
         };
         if (ag.routed_by_agent_id() != Some(router_id.as_str())

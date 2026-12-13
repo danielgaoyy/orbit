@@ -168,14 +168,14 @@ export function resolveEffectiveBriefingWorkerStatus(
   if (
     liveAgent.has_background_tasks ||
     liveAgent.has_armed_timers ||
-    isWakeupWaiting ||
+    (isWakeupWaiting && !liveAgent.has_running_subagents) ||
     (liveAgent.has_pending_async_work && !liveAgent.has_running_subagents)
   ) {
     return "idle";
   }
 
-  // Preserve running state strictly when this worker owns an active provider-native subagent
-  // (indicated by `has_running_subagents` with no active managed descendant in this mission).
+  // Preserve running state at the Conversation dimension when this conversation owns active
+  // internal subagents (managed or provider-native) that are not projected as separate rows.
   if (
     liveAgent.has_running_subagents &&
     !hasActiveManagedChild &&

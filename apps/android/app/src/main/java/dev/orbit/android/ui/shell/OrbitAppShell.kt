@@ -3050,7 +3050,8 @@ private fun OrbitStageTopBar(
 
     val overviewDotColor = remember(
         headerModel.mode,
-        ui.totalPendingApprovals,
+        ui.personalAgentNeedsYouCount,
+        ui.personalAgentRunningCount,
         sessionSubagents,
         ui.agentStage?.insights?.backgroundTasks,
         ui.hostDetail?.conditionalTimers,
@@ -3060,7 +3061,11 @@ private fun OrbitStageTopBar(
     ) {
         when (headerModel.mode) {
             OrbitHeaderMode.PERSONAL_AGENT -> {
-                if (ui.totalPendingApprovals > 0u) colors.warning else null
+                when {
+                    ui.personalAgentNeedsYouCount > 0u -> colors.warning
+                    ui.personalAgentRunningCount > 0u -> colors.directAdded
+                    else -> null
+                }
             }
             OrbitHeaderMode.ACTIVE_SESSION -> {
                 val aid = activeAgent?.agentId.orEmpty()

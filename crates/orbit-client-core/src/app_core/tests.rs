@@ -22757,10 +22757,25 @@ fn archive_and_delete_agent_cascade_archive_cross_host_subagents_and_clear_needs
         guard.insert("host_spark".into(), host_b);
     }
 
+    // Internal subagents NEVER leak into Personal Agent's Conversation-dimension `needs_you`
+    // (their permission gates bubble onto their root Conversation in the Left Sidebar instead).
     let before = core.personal_agent_briefing(None);
     assert_eq!(
-        before.counts.needs_you, 2,
-        "both awaiting cross-host subagents should surface before parent cleanup"
+        before.counts.needs_you, 0,
+        "internal cross-host subagents must never enter Personal Agent needs_you"
+    );
+    let sidebar_before = core.fleet_sidebar(
+        crate::sidebar::SidebarProjectSort::Recent,
+        crate::sidebar::SidebarThreadFilter::All,
+        "",
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        sidebar_before.needs_attention.len(),
+        2,
+        "both parent conversations should surface in Left Sidebar needs_attention while subagents await approval"
     );
 
     // 1. Deleting ag_parent_del on host_zyh must cascade-archive ag_child_stuck on host_spark
@@ -22776,7 +22791,20 @@ fn archive_and_delete_agent_cascade_archive_cross_host_subagents_and_clear_needs
         let unrelated = spark.agents.get("ag_unrelated").expect("unrelated");
         assert!(unrelated.archived_at.is_none());
     }
-    assert_eq!(core.personal_agent_briefing(None).counts.needs_you, 1);
+    assert_eq!(core.personal_agent_briefing(None).counts.needs_you, 0);
+    assert_eq!(
+        core.fleet_sidebar(
+            crate::sidebar::SidebarProjectSort::Recent,
+            crate::sidebar::SidebarThreadFilter::All,
+            "",
+            None,
+            None,
+            None,
+        )
+        .needs_attention
+        .len(),
+        1
+    );
 
     // 2. Archiving ag_parent_arch on host_zyh must cascade-archive ag_child_arch on host_spark
     core.archive_agent("host_zyh", "ag_parent_arch");
@@ -22787,11 +22815,107 @@ fn archive_and_delete_agent_cascade_archive_cross_host_subagents_and_clear_needs
         assert!(child_arch.archived_at.is_some());
         assert_eq!(child_arch.status, AgentStatus::Closed);
     }
-    assert_eq!(
-        core.personal_agent_briefing(None).counts.needs_you,
-        0,
-        "Personal Agent needs_you count must drop to 0 once cross-host subagents are cascaded"
+    assert_eq!(core.personal_agent_briefing(None).counts.needs_you, 0);
+    assert!(
+        core.fleet_sidebar(
+            crate::sidebar::SidebarProjectSort::Recent,
+            crate::sidebar::SidebarThreadFilter::All,
+            "",
+            None,
+            None,
+            None,
+        )
+        .needs_attention
+        .is_empty(),
+        "Left Sidebar needs_attention must drop to 0 once cross-host subagents are cascaded"
     );
+}
+
+#[test]
+fn mark_agent_read_clears_errored_conversation_from_personal_agent_needs_you() {
+    let core = Arc::new(OrbitAppCore::open_in_memory_with_discovery(false).expect("core"));
+    let now = Utc::now();
+    let mut host = HostMemoryState::new(SavedHostProfile {
+        host_id: "host_err".into(),
+        hostname: "devbox".into(),
+        custom_name: Some("devbox".into()),
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "pk".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "secret".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineDirect,
+    });
+    let mut conv_labels = HashMap::new();
+    conv_labels.insert("orbit.session_tier".into(), "conversation".into());
+    host.agents.insert(
+        "ag_err_conv".into(),
+        AgentSummary {
+            agent_id: "ag_err_conv".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/tmp/proj".into(),
+            title: "Build pipeline".into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Error {
+                message: "API 503".into(),
+                recoverable: true,
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 12,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: conv_labels,
+            attention: AttentionState::Error,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 8,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+            waiting_on: None,
+            foreground_started_at_ms: None,
+            foreground_phase: None,
+        },
+    );
+    core.hosts
+        .write()
+        .expect("hosts write")
+        .insert("host_err".into(), host);
+
+    let before = core.personal_agent_briefing(None);
+    assert_eq!(before.counts.needs_you, 1);
+    assert_eq!(before.needs_you[0].agent_id, "ag_err_conv");
+
+    core.mark_agent_read("host_err", "ag_err_conv");
+
+    let after = core.personal_agent_briefing(None);
+    assert_eq!(
+        after.counts.needs_you, 0,
+        "viewing or dismissing an errored conversation via mark_agent_read must immediately clear it from Personal Agent needs_you"
+    );
+    assert!(after.needs_you.is_empty());
 }
 
 #[test]

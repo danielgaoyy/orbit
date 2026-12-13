@@ -1582,6 +1582,20 @@ struct StreamStageView: View {
             isComposerDockMounted = true
         }
         .onAppear {
+            turnActions.onOpenDirectImage = { hostId, cwd, path in
+                imageGalleryPresentation = PromptImageGalleryPresentation(
+                    items: [
+                        OrbitPromptImageGalleryItem(
+                            index: 0,
+                            path: path,
+                            label: OrbitFormatters.shortPath(path),
+                            hostId: hostId,
+                            cwd: cwd
+                        )
+                    ],
+                    initialIndex: 0
+                )
+            }
             updateRowProjection(rowProjectionInput)
             updateHostDisplayNames(store.hosts)
             updateLivePermissionIds(store.cachedGlobalPendingDecisions)
@@ -1677,6 +1691,7 @@ struct StreamStageView: View {
             }
         }
         .onDisappear {
+            turnActions.onOpenDirectImage = nil
             cancelOlderPrefetch()
             scrollController.detachAllAndClearCallbacks()
             topChromeHeight = 0

@@ -41,6 +41,8 @@ ENFORCED_ETS_PATHS=(
   "apps/harmony/entry/src/main/ets/components/stage/OrbitWebviewHost.ets"
   "apps/harmony/entry/src/main/ets/components/stage/PlanReviewCard.ets"
   "apps/harmony/entry/src/main/ets/components/stage/RichMarkdownView.ets"
+  "apps/harmony/entry/src/main/ets/components/stage/StageActivityWaveLogic.ets"
+  "apps/harmony/entry/src/main/ets/components/stage/StageActivityWaveRow.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StageAgentMessageCard.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StagePromptBubble.ets"
   "apps/harmony/entry/src/main/ets/components/stage/StickyDecisionDock.ets"

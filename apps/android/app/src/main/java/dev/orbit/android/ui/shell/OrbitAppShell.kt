@@ -155,9 +155,13 @@ import dev.orbit.android.ui.stage.LocalExternalLinkOpener
 import dev.orbit.android.ui.stage.LocalStageLinkHandler
 import dev.orbit.android.ui.stage.OrbitExternalLinkMode
 import dev.orbit.android.ui.stage.OrbitExternalLinkOpener
+import dev.orbit.android.ui.stage.PromptGalleryItem
+import dev.orbit.android.ui.stage.PromptGalleryRequest
+import dev.orbit.android.ui.stage.PromptImageGalleryDialog
 import dev.orbit.android.ui.stage.StreamStageScreen
 import dev.orbit.android.ui.stage.SubagentInspectorSheet
 import dev.orbit.android.ui.stage.SubagentInspectorTarget
+import dev.orbit.android.ui.stage.isDirectImagePreviewPath
 import dev.orbit.android.ui.stage.openExternalLink
 import dev.orbit.android.ui.stage.openStageLink
 import dev.orbit.android.ui.stage.resolveSessionSubagents
@@ -397,7 +401,10 @@ fun OrbitAppShell(
         }
     }
 
+    var rootImageGalleryRequest by remember { mutableStateOf<PromptGalleryRequest?>(null) }
+
     val rootStageLinkHandler: (String) -> Unit = remember(
+        ui.selectedHostId,
         ui.activeCwd,
         ui.workspaceFiles,
         uriHandler,
@@ -413,11 +420,26 @@ fun OrbitAppShell(
                 workspaceFiles = ui.workspaceFiles,
                 uriHandler = uriHandler,
                 onOpenWorkspaceFile = { path, startLine, endLine ->
-                    pendingFileLinkPath = path
-                    pendingFileLinkStartLine = startLine
-                    pendingFileLinkEndLine = endLine
-                    fileLinkOpenNonce += 1
-                    presentModal(ActiveModalSheet.FILES)
+                    val targetHost = ui.selectedHostId.orEmpty()
+                    if (startLine == null && targetHost.isNotBlank() && isDirectImagePreviewPath(path)) {
+                        rootImageGalleryRequest = PromptGalleryRequest(
+                            hostId = targetHost,
+                            cwd = ui.activeCwd,
+                            items = listOf(
+                                PromptGalleryItem(
+                                    path = path,
+                                    label = OrbitFormatters.shortPath(path),
+                                ),
+                            ),
+                            initialIndex = 0,
+                        )
+                    } else {
+                        pendingFileLinkPath = path
+                        pendingFileLinkStartLine = startLine
+                        pendingFileLinkEndLine = endLine
+                        fileLinkOpenNonce += 1
+                        presentModal(ActiveModalSheet.FILES)
+                    }
                 },
                 onCopyFallback = { fallback ->
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -2019,6 +2041,14 @@ fun OrbitAppShell(
                         )
                     }
                 }
+            }
+
+            rootImageGalleryRequest?.let { req ->
+                PromptImageGalleryDialog(
+                    request = req,
+                    store = store,
+                    onDismiss = { rootImageGalleryRequest = null },
+                )
             }
 
             val pendingRenameHostId = renameHostId

@@ -3975,29 +3975,29 @@
     "ja": "サブエージェント"
   },
   "stage_activity_awaiting_subagents": {
-    "en": "%d subagent waiting for approval",
-    "zh-CN": "%d 个子代理等待审批",
-    "ja": "%d 件のサブエージェントが承認待ち"
+    "en": "%d subagent awaiting approval",
+    "zh-CN": "%d 个子代理待审批",
+    "ja": "サブエージェント %d 件承認待ち"
   },
   "stage_activity_running_subagents": {
     "en": "%d subagent running",
     "zh-CN": "%d 个子代理运行中",
-    "ja": "%d 件のサブエージェントが実行中"
+    "ja": "サブエージェント %d 件実行中"
   },
   "stage_activity_background_tasks": {
-    "en": "%d background task",
-    "zh-CN": "%d 个后台任务",
-    "ja": "%d 件のバックグラウンドタスク"
+    "en": "%d background task running",
+    "zh-CN": "%d 个后台任务运行中",
+    "ja": "バックグラウンドタスク %d 件実行中"
   },
   "stage_activity_timers": {
-    "en": "%d timer armed",
+    "en": "%d timer waiting",
     "zh-CN": "%d 个定时器等待中",
-    "ja": "%d 件のタイマー待機中"
+    "ja": "タイマー %d 件待機中"
   },
   "stage_activity_goal": {
-    "en": "Autonomous goal running",
-    "zh-CN": "自主目标运行中",
-    "ja": "自律ゴール実行中"
+    "en": "Goal active",
+    "zh-CN": "目标执行中",
+    "ja": "目標実行中"
   },
   "action_collapse": {
     "en": "Collapse",
@@ -4618,6 +4618,11 @@
     "en": "Image preview is too large to display inline.",
     "zh-CN": "图片文件过大，暂不支持内联预览。",
     "ja": "画像サイズが大きすぎるためインライン表示できません。"
+  },
+  "files_image_load_failed": {
+    "en": "Unable to load image",
+    "zh-CN": "无法加载图片",
+    "ja": "画像を読み込めません"
   },
   "files_no_directory": {
     "en": "No directory",
@@ -6370,24 +6375,24 @@
     "ja": "コマンド %s はここでは利用できません"
   },
   "stage_activity_awaiting_subagents_plural": {
-    "en": "%d subagents waiting for approval",
-    "zh-CN": "%d 个子代理等待审批",
-    "ja": "%d 件のサブエージェントが承認待ち"
+    "en": "%d subagents awaiting approval",
+    "zh-CN": "%d 个子代理待审批",
+    "ja": "サブエージェント %d 件承認待ち"
   },
   "stage_activity_running_subagents_plural": {
     "en": "%d subagents running",
     "zh-CN": "%d 个子代理运行中",
-    "ja": "%d 件のサブエージェントが実行中"
+    "ja": "サブエージェント %d 件実行中"
   },
   "stage_activity_background_tasks_plural": {
-    "en": "%d background tasks",
-    "zh-CN": "%d 个后台任务",
-    "ja": "%d 件のバックグラウンドタスク"
+    "en": "%d background tasks running",
+    "zh-CN": "%d 个后台任务运行中",
+    "ja": "バックグラウンドタスク %d 件実行中"
   },
   "stage_activity_timers_plural": {
-    "en": "%d timers armed",
+    "en": "%d timers waiting",
     "zh-CN": "%d 个定时器等待中",
-    "ja": "%d 件のタイマー待機中"
+    "ja": "タイマー %d 件待機中"
   },
   "stage_anchor_not_supported": {
     "en": "In-page anchor link not supported",

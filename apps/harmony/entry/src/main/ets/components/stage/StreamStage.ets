@@ -2,11 +2,9 @@ import { FrameCallback, UIUtils } from '@kit.ArkUI';
 import {
   HostCardDto,
   LaunchpadProjectDto,
-  SessionSubagentEntryDto,
   basenameOfPath,
   cwdPathsEquivalent,
-  isHostConnectionOnline,
-  isSubagentActiveStatus
+  isHostConnectionOnline
 } from '../../model/OrbitTypes';
 import {
   OrbitStageRow,
@@ -23,7 +21,6 @@ import {
   orbitButtonSubhead,
   orbitCompactMenu,
   orbitInputMono,
-  orbitInteractiveRowBg,
   orbitMenuCustomItem,
   orbitNativeMenuOptions,
   orbitSurface,
@@ -57,6 +54,18 @@ import {
   resolveActiveTurnKeyFromState
 } from './StageFoldLogic';
 import {
+  EMPTY_STAGE_ACTIVITY_WAVE_MODEL,
+  StageActivityWaveModel,
+  resolveStageBottomFeatherHeightVp,
+  resolveStageBottomFeatherStops,
+  resolveStageFooterSpacerHeightVp,
+  summarizeStageActivityWave
+} from './StageActivityWaveLogic';
+import {
+  StageActivityWaveRow,
+  resolveStageActivityWavePartResource
+} from './StageActivityWaveRow';
+import {
   StageMarkdownCodeRow,
   StageMarkdownPlainRow,
   StageMarkdownRichRow,
@@ -81,7 +90,6 @@ const JUMP_BTN_SHOW_DISTANCE_VP: number = 64;
 const JUMP_BTN_HIDE_DISTANCE_VP: number = 24;
 const HEADER_SCROLL_ENTER_OFFSET_VP: number = 8;
 const HEADER_SCROLL_EXIT_OFFSET_VP: number = 2;
-const WAVE_VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
 class OlderAnchorFrameCallback extends FrameCallback {
   private readonly runner: () => void;
@@ -93,260 +101,6 @@ class OlderAnchorFrameCallback extends FrameCallback {
 
   onFrame(_frameTimeInNano: number): void {
     this.runner();
-  }
-}
-
-interface StageActivityWaveSummary {
-  hasContent: boolean;
-  isWarning: boolean;
-  openSubagents: boolean;
-  awaitingSubagentCount: number;
-  firstAwaitingSubagent: SessionSubagentEntryDto | null;
-  leadingSymbol: Resource | null;
-  label: Resource | null;
-  extraLabels: Resource[];
-}
-
-const EMPTY_ACTIVITY_WAVE_SUMMARY: StageActivityWaveSummary = {
-  hasContent: false,
-  isWarning: false,
-  openSubagents: false,
-  awaitingSubagentCount: 0,
-  firstAwaitingSubagent: null,
-  leadingSymbol: null,
-  label: null,
-  extraLabels: []
-};
-
-@ComponentV2
-struct StageActivityWaveRow {
-  @Param @Require label: Resource;
-  @Param extraLabels: Resource[] = [];
-  @Param @Require leadingSymbol: Resource;
-  @Param isWarning: boolean = false;
-  @Param shouldShimmer: boolean = false;
-  @Param appBackgroundSeq: number = 0;
-  @Param isModalOpen: boolean = false;
-  @Event onAction: () => void = (): void => {};
-
-  @Local private shimmerOpacity: number = 0.95;
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-  private isAttached: boolean = false;
-  private isVisibleOnScreen: boolean = true;
-  private shimmerRunning: boolean = false;
-  private shimmerTimerId: number = -1;
-  private pausedByBackgroundSeq: number = -1;
-
-  aboutToAppear(): void {
-    this.isAttached = true;
-    this.scheduleShimmerSync();
-  }
-
-  aboutToDisappear(): void {
-    this.isAttached = false;
-    this.stopShimmerDirect();
-  }
-
-  @Monitor('shouldShimmer', 'isModalOpen')
-  onShimmerGateChanged(_mon: IMonitor): void {
-    if (this.shouldShimmer && !this.isModalOpen && !this.store.isInBackgroundMode()) {
-      this.pausedByBackgroundSeq = -1;
-    }
-    this.scheduleShimmerSync();
-  }
-
-  @Monitor('appBackgroundSeq')
-  onAppBackgroundSeqChanged(_mon: IMonitor): void {
-    this.pausedByBackgroundSeq = this.appBackgroundSeq;
-    this.stopShimmerDirect();
-  }
-
-  private clearShimmerTimer(): void {
-    if (this.shimmerTimerId !== -1) {
-      clearTimeout(this.shimmerTimerId);
-      this.shimmerTimerId = -1;
-    }
-  }
-
-  private isShimmerEligible(): boolean {
-    return (
-      this.isAttached &&
-      this.isVisibleOnScreen &&
-      this.shouldShimmer &&
-      !this.isWarning &&
-      !this.isModalOpen &&
-      !this.store.isInBackgroundMode() &&
-      this.pausedByBackgroundSeq !== this.appBackgroundSeq
-    );
-  }
-
-  private stopShimmerDirect(): void {
-    this.clearShimmerTimer();
-    this.shimmerRunning = false;
-    if (this.shimmerOpacity !== 0.95) {
-      this.shimmerOpacity = 0.95;
-    }
-  }
-
-  private scheduleShimmerSync(): void {
-    this.clearShimmerTimer();
-    if (!this.isShimmerEligible()) {
-      this.stopShimmerDirect();
-      return;
-    }
-    if (this.shimmerRunning) {
-      return;
-    }
-    // Always defer starting implicit animation out of `@Monitor` / `onAppear` / Measure passes.
-    this.shimmerTimerId = setTimeout((): void => {
-      this.shimmerTimerId = -1;
-      this.startShimmerDeferred();
-    }, 0);
-  }
-
-  private startShimmerDeferred(): void {
-    if (!this.isShimmerEligible() || this.shimmerRunning) {
-      return;
-    }
-    this.shimmerRunning = true;
-    this.shimmerOpacity = 0.95;
-    try {
-      const uiCtx: UIContext = this.getUIContext();
-      uiCtx.animateTo(
-        {
-          duration: 1800,
-          curve: Curve.EaseInOut,
-          iterations: -1,
-          playMode: PlayMode.Alternate
-        },
-        (): void => {
-          try {
-            UIUtils.applySync((): void => {
-              this.shimmerOpacity = 0.5;
-            });
-          } catch (_syncErr) {
-            this.shimmerOpacity = 0.5;
-          }
-        }
-      );
-    } catch (_err) {
-      this.shimmerRunning = false;
-      this.shimmerOpacity = 0.95;
-    }
-  }
-
-  private effectiveContentOpacity(): number {
-    return !this.isWarning && this.shouldShimmer && !this.isModalOpen
-      ? this.shimmerOpacity
-      : 1.0;
-  }
-
-  private extraSpanParts(): ResourceStr[] {
-    const parts: ResourceStr[] = [];
-    for (let i = 0; i < this.extraLabels.length; i++) {
-      parts.push(' · ');
-      parts.push(this.extraLabels[i]);
-    }
-    return parts;
-  }
-
-  build() {
-    Row({ space: OrbitTokens.SPACE_XS }) {
-      SymbolGlyph(this.leadingSymbol)
-        .fontSize(13)
-        .minFontScale(1)
-        .maxFontScale(1)
-        .fontColor([
-          this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
-        ])
-        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        .opacity(this.effectiveContentOpacity())
-        .flexShrink(0)
-        .accessibilityLevel('no')
-
-      Text() {
-        Span(this.label)
-        ForEach(
-          this.extraSpanParts(),
-          (part: ResourceStr): void => {
-            Span(part)
-              .fontColor(ORBIT_COLOR.fgMuted)
-          },
-          (_part: ResourceStr, idx: number): string => `wave_extra_${this.extraLabels.length}_${idx}`
-        )
-      }
-        .attributeModifier(
-          orbitTextMeta(
-            this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted,
-            FontWeight.Medium
-          )
-        )
-        .fontFeature('"tnum" 1')
-        .maxLines(3)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .opacity(this.effectiveContentOpacity())
-        .layoutWeight(1)
-
-      SymbolGlyph($r('sys.symbol.chevron_right'))
-        .fontSize(11)
-        .minFontScale(1)
-        .maxFontScale(1)
-        .fontColor([
-          this.isWarning ? ORBIT_COLOR.statusWarning : ORBIT_COLOR.fgMuted
-        ])
-        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-        .opacity(this.isWarning ? 0.9 : 0.72)
-        .flexShrink(0)
-        .accessibilityLevel('no')
-    }
-    .width('100%')
-    .constraintSize({
-      maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH,
-      minHeight: OrbitTokens.HIT_COMPACT
-    })
-    .padding({
-      left: OrbitTokens.SPACE_XS,
-      right: OrbitTokens.SPACE_XS,
-      top: OrbitTokens.SPACE_SM,
-      bottom: OrbitTokens.SPACE_SM
-    })
-    .borderRadius(OrbitTokens.RADIUS_SM)
-    .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
-    .alignItems(VerticalAlign.Center)
-    .accessibilityGroup(true)
-    .accessibilityRole(AccessibilityRoleType.BUTTON)
-    .accessibilityText(this.label)
-    .onAppear((): void => {
-      this.isAttached = true;
-      if (!this.store.isInBackgroundMode()) {
-        this.pausedByBackgroundSeq = -1;
-      }
-      this.scheduleShimmerSync();
-    })
-    .onDisAppear((): void => {
-      this.isAttached = false;
-      this.stopShimmerDirect();
-    })
-    .onVisibleAreaChange(
-      WAVE_VISIBLE_AREA_RATIOS,
-      (isExpanding: boolean, currentRatio: number): void => {
-        const visible = currentRatio > 0;
-        this.isVisibleOnScreen = visible;
-        if (!visible) {
-          this.stopShimmerDirect();
-          return;
-        }
-        if (isExpanding && !this.store.isInBackgroundMode()) {
-          this.pausedByBackgroundSeq = -1;
-        }
-        this.scheduleShimmerSync();
-      }
-    )
-    .onClick((): void => {
-      guardClickAgainstDrawerSwipe((): void => {
-        this.onAction();
-      });
-    }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
   }
 }
 
@@ -932,153 +686,62 @@ export struct StreamStage {
   }
 
   @Computed
-  get activityWaveSummary(): StageActivityWaveSummary {
+  get activityWaveSummary(): StageActivityWaveModel {
     const _rev =
+      this.stageStore.activeRevision +
       this.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
       this.fleetStore.hostDetailRevision +
+      this.store.providerSubagentRevision +
       this.store.archivedSubagentKeys.length +
       this.store.stageSubagents.length +
+      this.store.stageBackgroundTasks.length +
       this.store.conditionalTimers.length +
       this.store.goalRuns.length +
       this.store.dismissedGoalIds.length;
     if (_rev < 0 || this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0) {
-      return EMPTY_ACTIVITY_WAVE_SUMMARY;
+      return EMPTY_STAGE_ACTIVITY_WAVE_MODEL;
     }
-    let awaitingSubagents = 0;
-    let firstAwaiting: SessionSubagentEntryDto | null = null;
-    let runningSubagents = 0;
-    const subs = this.store.getScopedSubagentsForSession(
-      this.store.selectedHostId,
-      this.store.selectedAgentId
-    );
-    for (let i = 0; i < subs.length; i++) {
-      const st = subs[i].status.toLowerCase();
-      if (st === 'awaiting_permission') {
-        if (firstAwaiting === null) {
-          firstAwaiting = subs[i];
-        }
-        awaitingSubagents += 1;
-      } else if (isSubagentActiveStatus(st)) {
-        runningSubagents += 1;
-      }
+    const hostId = this.store.selectedHostId;
+    const agentId = this.store.selectedAgentId;
+    const activeCard = this.store.currentAgent ?? this.stageStore.activeSession?.agent ?? null;
+    const subs = this.store.getScopedSubagentsForSession(hostId, agentId);
+    const bgTasks = this.store.getScopedBackgroundTasksForSession(hostId, agentId);
+    const armedConditionalTimers = this.store.getScopedArmedConditionalTimerCount(hostId, agentId);
+    const hasStandaloneGoal = this.store.hasScopedStandaloneActiveGoal(hostId, agentId, true);
+    return summarizeStageActivityWave({
+      subagents: subs,
+      backgroundTasks: bgTasks,
+      armedConditionalTimersCount: armedConditionalTimers,
+      hasStandaloneActiveGoal: hasStandaloneGoal,
+      isForegroundRunning: this.isGeneratingActive,
+      agentCard: activeCard
+    });
+  }
+
+  @Computed
+  get activityWaveSignature(): string {
+    return this.activityWaveSummary.signature;
+  }
+
+  @Monitor('activityWaveSignature')
+  onActivityWaveSignatureChanged(_mon: IMonitor): void {
+    // When `StageActivityWaveRow` mounts or grows inside the trailing `ListItem` as a foreground
+    // turn transitions into waiting on subagents/background tasks, `maintainVisibleContentPosition`
+    // would otherwise pin the scroll position above the newly mounted wave row. Follow smoothly
+    // while resting at the bottom edge (matching iOS `StreamStageView.onChange(of: activityWaveSummary)`).
+    if (
+      this.activityWaveSummary.hasContent &&
+      this.atBottomEdge &&
+      !this.hasUserScrolledUp &&
+      !this.isUserDraggingUpward &&
+      this.store.stageRows.length > 0 &&
+      this.pendingOlderAnchorKey.length === 0 &&
+      !this.isApplyingOlderAnchor &&
+      !this.pendingOlderRestoreActive
+    ) {
+      this.scrollToBottomSafely(false);
     }
-    // Desktop foreground suppression rule: awaiting-permission subagents ALWAYS surface immediately;
-    // when foreground is idle, combine ALL active background categories (running subagents,
-    // background tasks, armed timers, standalone goal) instead of early-returning only one.
-    const labels: Resource[] = [];
-    let leadingSymbol: Resource | null = null;
-    let isWarning = false;
-    let openSubagents = false;
-
-    if (awaitingSubagents > 0) {
-      isWarning = true;
-      openSubagents = true;
-      leadingSymbol = $r('sys.symbol.exclamationmark_triangle');
-      labels.push(
-        awaitingSubagents === 1
-          ? $r('app.string.stage_activity_awaiting_subagents', awaitingSubagents)
-          : $r('app.string.stage_activity_awaiting_subagents_plural', awaitingSubagents)
-      );
-    }
-
-    if (!this.isGeneratingActive) {
-      if (runningSubagents > 0) {
-        if (leadingSymbol === null) {
-          leadingSymbol = $r('sys.symbol.person_2');
-          openSubagents = true;
-        }
-        labels.push(
-          runningSubagents === 1
-            ? $r('app.string.stage_activity_running_subagents', runningSubagents)
-            : $r('app.string.stage_activity_running_subagents_plural', runningSubagents)
-        );
-      }
-
-      const activeCard = this.store.currentAgent;
-      const bgTasks = activeCard !== null && activeCard.waiting_on !== undefined && activeCard.waiting_on !== null
-        ? activeCard.waiting_on.background_tasks
-        : 0;
-      if (bgTasks > 0) {
-        if (leadingSymbol === null) {
-          leadingSymbol = $r('sys.symbol.clock');
-        }
-        labels.push(
-          bgTasks === 1
-            ? $r('app.string.stage_activity_background_tasks', bgTasks)
-            : $r('app.string.stage_activity_background_tasks_plural', bgTasks)
-        );
-      }
-
-      let armedTimers = 0;
-      const timers = this.store.conditionalTimers;
-      for (let i = 0; i < timers.length; i++) {
-        if (
-          timers[i].agent_id === this.store.selectedAgentId &&
-          timers[i].state.toLowerCase() === 'armed'
-        ) {
-          armedTimers += 1;
-        }
-      }
-      if (armedTimers > 0) {
-        if (leadingSymbol === null) {
-          leadingSymbol = $r('sys.symbol.clock');
-        }
-        labels.push(
-          armedTimers === 1
-            ? $r('app.string.stage_activity_timers', armedTimers)
-            : $r('app.string.stage_activity_timers_plural', armedTimers)
-        );
-      }
-
-      // Suppress duplicate goal row while `ComposerGoalShelf` is actively displaying that goal.
-      const activeShelfGoal = this.store.activeSessionGoal();
-      let visibleShelfGoalId = '';
-      if (
-        activeShelfGoal !== null &&
-        (activeShelfGoal.status === 'running' || activeShelfGoal.status === 'verifying')
-      ) {
-        let isDismissed = false;
-        for (let d = 0; d < this.store.dismissedGoalIds.length; d++) {
-          if (this.store.dismissedGoalIds[d] === activeShelfGoal.goal_id) {
-            isDismissed = true;
-            break;
-          }
-        }
-        if (!isDismissed) {
-          visibleShelfGoalId = activeShelfGoal.goal_id;
-        }
-      }
-      const goals = this.store.goalRuns;
-      for (let i = 0; i < goals.length; i++) {
-        const g = goals[i];
-        if (
-          g.agent_id === this.store.selectedAgentId &&
-          (g.status === 'running' || g.status === 'verifying') &&
-          g.goal_id !== visibleShelfGoalId
-        ) {
-          if (leadingSymbol === null) {
-            leadingSymbol = $r('sys.symbol.dart_target');
-          }
-          labels.push($r('app.string.stage_activity_goal'));
-          break;
-        }
-      }
-    }
-
-    if (labels.length === 0 || leadingSymbol === null) {
-      return EMPTY_ACTIVITY_WAVE_SUMMARY;
-    }
-    return {
-      hasContent: true,
-      isWarning: isWarning,
-      openSubagents: openSubagents,
-      awaitingSubagentCount: awaitingSubagents,
-      firstAwaitingSubagent: firstAwaiting,
-      leadingSymbol: leadingSymbol,
-      label: labels[0],
-      extraLabels: labels.slice(1)
-    };
   }
 
   @Computed
@@ -1164,16 +827,7 @@ export struct StreamStage {
   }
 
   private effectiveFooterSpacerHeightVp(): number {
-    // Reserve full floating bottom dock height (OmniComposer + optional Plan/Goal/Decision cards)
-    // PLUS strictly more than `bottomFeatherHeightVp()` (32vp) so the bottom gradient veil and
-    // Jump-to-Latest FAB NEVER obscure StageActivityWaveRow or the final turn row at rest.
-    if (this.bottomDockInsetVp > 0) {
-      return Math.max(
-        148,
-        this.bottomDockInsetVp + OrbitTokens.HEADER_FEATHER_TAIL_VP + OrbitTokens.SPACE_LG
-      );
-    }
-    return OrbitTokens.SPACE_SECTION;
+    return resolveStageFooterSpacerHeightVp(this.bottomDockInsetVp);
   }
 
   private scrollToBottomSafely(animated: boolean = false, explicitUserJump: boolean = false): void {
@@ -1217,35 +871,18 @@ export struct StreamStage {
   }
 
   private bottomFeatherHeightVp(): number {
-    return this.bottomDockInsetVp > 0
-      ? this.bottomDockInsetVp + OrbitTokens.HEADER_FEATHER_TAIL_VP
-      : 0;
+    return resolveStageBottomFeatherHeightVp(this.bottomDockInsetVp);
   }
 
   @Computed
   get bottomFeatherColorStops(): Array<[ResourceColor, number]> {
-    const taper = OrbitTokens.HEADER_FEATHER_TAIL_VP; // 32vp smooth taper matching topHeaderVeilColors
-    const totalH = this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + taper : 0;
-    if (totalH <= 0) {
-      return [
-        [ORBIT_COLOR.canvasTransparent, 0.0],
-        [ORBIT_COLOR.headerVeil22, 0.08],
-        [ORBIT_COLOR.headerVeil56, 0.16],
-        [ORBIT_COLOR.headerVeil84, 0.26],
-        [ORBIT_COLOR.headerVeil96, 0.48],
-        [ORBIT_COLOR.canvas, 1.0]
-      ];
-    }
-    const tail22Stop = Math.max(0.03, Math.min(0.20, 9 / totalH));
-    const mid56Stop = Math.max(tail22Stop + 0.03, Math.min(0.36, 18 / totalH));
-    const edge84Stop = Math.max(mid56Stop + 0.04, Math.min(0.54, (taper - 2) / totalH));
-    const body96Stop = Math.max(edge84Stop + 0.06, Math.min(0.86, (taper + 22) / totalH));
+    const stops = resolveStageBottomFeatherStops(this.bottomDockInsetVp);
     return [
       [ORBIT_COLOR.canvasTransparent, 0.0],
-      [ORBIT_COLOR.headerVeil22, tail22Stop],
-      [ORBIT_COLOR.headerVeil56, mid56Stop],
-      [ORBIT_COLOR.headerVeil84, edge84Stop],
-      [ORBIT_COLOR.headerVeil96, body96Stop],
+      [ORBIT_COLOR.headerVeil22, stops.tail22],
+      [ORBIT_COLOR.headerVeil56, stops.mid56],
+      [ORBIT_COLOR.headerVeil84, stops.edge84],
+      [ORBIT_COLOR.headerVeil96, stops.body96],
       [ORBIT_COLOR.canvas, 1.0]
     ];
   }
@@ -2761,7 +2398,7 @@ export struct StreamStage {
 
   @Builder
   private renderFloatingAwaitingSubagentPill(): void {
-    if (this.activityWaveSummary.awaitingSubagentCount > 0 && this.activityWaveSummary.label !== null) {
+    if (this.activityWaveSummary.awaitingSubagentCount > 0 && this.activityWaveSummary.parts.length > 0) {
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_XS }) {
           SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
@@ -2773,7 +2410,7 @@ export struct StreamStage {
             .flexShrink(0)
             .accessibilityLevel('no')
 
-          Text(this.activityWaveSummary.label as Resource)
+          Text(resolveStageActivityWavePartResource(this.activityWaveSummary.parts[0]))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
             .fontFeature('"tnum" 1')
             .maxLines(1)
@@ -2814,7 +2451,7 @@ export struct StreamStage {
         color: ORBIT_COLOR.statusWarning
       })
       .shadow(this.resolvedFloatingPillShadow())
-      .accessibilityText(this.activityWaveSummary.label as Resource)
+      .accessibilityText(resolveStageActivityWavePartResource(this.activityWaveSummary.parts[0]))
       .transition(resolveJumpToLatestTransition(this.shellStore.reducedMotion))
       .onClick((): void => {
         guardClickAgainstDrawerSwipe((): void => {
@@ -2826,16 +2463,9 @@ export struct StreamStage {
 
   @Builder
   private renderActivityWaveRow() {
-    if (
-      this.activityWaveSummary.hasContent &&
-      this.activityWaveSummary.label !== null &&
-      this.activityWaveSummary.leadingSymbol !== null
-    ) {
+    if (this.activityWaveSummary.hasContent && this.activityWaveSummary.parts.length > 0) {
       StageActivityWaveRow({
-        label: this.activityWaveSummary.label as Resource,
-        extraLabels: this.activityWaveSummary.extraLabels,
-        leadingSymbol: this.activityWaveSummary.leadingSymbol as Resource,
-        isWarning: this.activityWaveSummary.isWarning,
+        summary: this.activityWaveSummary,
         shouldShimmer: this.activityWaveShouldShimmer,
         appBackgroundSeq: this.store.appBackgroundSeq,
         isModalOpen: this.shellStore.modalRoute !== null,

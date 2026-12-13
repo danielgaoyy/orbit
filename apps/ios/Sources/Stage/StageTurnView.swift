@@ -236,6 +236,7 @@ final class StageTurnActions: ObservableObject {
     var onQuoteReply: ((String, String) -> Void)?
     var onOpenFile: ((String?, Int?, Int?) -> Void)?
     var onOpenDiff: ((String?) -> Void)?
+    var onOpenDirectImage: ((String, String, String) -> Void)?
     var onNavigateAgent: ((String, String) -> Void)?
     var onManualDisclosureToggle: ((Bool) -> Void)?
 
@@ -250,6 +251,7 @@ final class StageTurnActions: ObservableObject {
         onQuoteReply: ((String, String) -> Void)? = nil,
         onOpenFile: ((String?, Int?, Int?) -> Void)? = nil,
         onOpenDiff: ((String?) -> Void)? = nil,
+        onOpenDirectImage: ((String, String, String) -> Void)? = nil,
         onNavigateAgent: ((String, String) -> Void)? = nil,
         onManualDisclosureToggle: ((Bool) -> Void)? = nil
     ) {
@@ -263,6 +265,7 @@ final class StageTurnActions: ObservableObject {
         self.onQuoteReply = onQuoteReply
         self.onOpenFile = onOpenFile
         self.onOpenDiff = onOpenDiff
+        self.onOpenDirectImage = onOpenDirectImage
         self.onNavigateAgent = onNavigateAgent
         self.onManualDisclosureToggle = onManualDisclosureToggle
     }
@@ -404,6 +407,16 @@ final class StageTurnActions: ObservableObject {
         store?.interruptAgentAndContinue(hostId: scopedHostId, agentId: scopedAgentId)
     }
     func openGitDiff(focusFilePath: String? = nil) {
+        if let rawPath = focusFilePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPath.isEmpty,
+           OrbitPathLogic.isDirectImagePreviewPath(rawPath),
+           let onOpenDirectImage,
+           let host = currentHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            let resolved = OrbitPathLogic.resolveWorkspaceFilePath(rawPath, rootCwd: activeCwd)
+            onOpenDirectImage(host, activeCwd, resolved)
+            return
+        }
         if let onOpenDiff {
             onOpenDiff(focusFilePath)
             return
@@ -425,7 +438,24 @@ final class StageTurnActions: ObservableObject {
         return store?.activeCwd ?? ""
     }
 
-    func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil, endLine: Int? = nil, forceFileViewer: Bool = false) {
+    func openWorkspaceFiles(
+        initialPath: String? = nil,
+        line: Int? = nil,
+        endLine: Int? = nil,
+        forceFileViewer: Bool = false
+    ) {
+        if !forceFileViewer,
+           line == nil,
+           let rawPath = initialPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPath.isEmpty,
+           OrbitPathLogic.isDirectImagePreviewPath(rawPath),
+           let onOpenDirectImage,
+           let host = currentHostId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            let resolved = OrbitPathLogic.resolveWorkspaceFilePath(rawPath, rootCwd: activeCwd)
+            onOpenDirectImage(host, activeCwd, resolved)
+            return
+        }
         if let onOpenFile {
             onOpenFile(initialPath, line, endLine)
             return
@@ -4159,6 +4189,9 @@ struct StepRowView: View, Equatable {
         let deletions = descriptor?.deletions ?? 0
         let openPath = descriptor?.openPath
         let canOpenFileInDiff = openPath != nil && (descriptor?.kind == .fileEdit || descriptor?.kind == .fileCreate)
+        let canOpenDirectImageRead = openPath.map {
+            (descriptor?.kind == .fileRead) && OrbitPathLogic.isDirectImagePreviewPath($0)
+        } ?? false
         let exitCodeForBadge: Int32? = {
             if descriptor?.kind == .shell, !isRunning, let code = descriptor?.exitCode, code != 0 {
                 return code
@@ -4182,7 +4215,7 @@ struct StepRowView: View, Equatable {
             }
             return true
         }()
-        let isInteractive = canExpand || canOpenFileInDiff
+        let isInteractive = canExpand || canOpenFileInDiff || canOpenDirectImageRead
         let iconName = toolStepIcon(descriptor: descriptor, detail: detail, summaryTitle: summaryTitle)
 
         let a11yLabel: String = {
@@ -4284,7 +4317,7 @@ struct StepRowView: View, Equatable {
                     .layoutPriority(1)
             }
 
-            if canExpand {
+            if canExpand && !(!isError && canOpenDirectImageRead) {
                 StepDisclosureChevron(isExpanded: isDetailExpanded, opacity: 0.65)
             }
 
@@ -4297,7 +4330,10 @@ struct StepRowView: View, Equatable {
         return VStack(alignment: .leading, spacing: 0) {
             if isInteractive {
                 Button {
-                    if canExpand {
+                    if !isError, canOpenDirectImageRead, let path = openPath {
+                        actions.hapticLight()
+                        actions.openWorkspaceFiles(initialPath: path, line: nil, endLine: nil)
+                    } else if canExpand {
                         actions.hapticLight()
                         let nextExpanded = !isDetailExpanded
                         actions.notifyManualDisclosureToggle(expanding: nextExpanded)

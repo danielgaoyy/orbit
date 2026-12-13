@@ -991,6 +991,7 @@ export struct ComposerGoalShelf {
       .borderRadius(OrbitTokens.RADIUS_LG)
       .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+      .margin({ bottom: OrbitTokens.SPACE_SM })
       .onTouch((_ev: TouchEvent): void => {})
     }
   }

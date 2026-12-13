@@ -204,6 +204,18 @@ public enum OrbitPathLogic {
         }
     }
 
+    /// Returns `true` for raster image files that should open directly in the full-screen native
+    /// image gallery without passing through the half-sheet file viewer (excludes `.svg`, which
+    /// the daemon serves as `content_kind = "text"` XML source).
+    public static func isDirectImagePreviewPath(_ path: String) -> Bool {
+        switch pathExtension(path) {
+        case "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "heic", "heif", "avif", "tiff", "tif":
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func isMarkdownPath(_ path: String) -> Bool {
         switch pathExtension(path) {
         case "md", "mdx", "markdown", "rmd":

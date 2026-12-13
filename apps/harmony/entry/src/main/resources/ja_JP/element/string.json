@@ -2517,6 +2517,10 @@
       "value": "隠しファイルを非表示"
     },
     {
+      "name": "files_image_load_failed",
+      "value": "画像を読み込めません"
+    },
+    {
       "name": "files_image_readonly_preview",
       "value": "画像プレビュー（読み取り専用）"
     },
@@ -5218,39 +5222,39 @@
     },
     {
       "name": "stage_activity_awaiting_subagents",
-      "value": "%d 件のサブエージェントが承認待ち"
+      "value": "サブエージェント %d 件承認待ち"
     },
     {
       "name": "stage_activity_awaiting_subagents_plural",
-      "value": "%d 件のサブエージェントが承認待ち"
+      "value": "サブエージェント %d 件承認待ち"
     },
     {
       "name": "stage_activity_background_tasks",
-      "value": "%d 件のバックグラウンドタスク"
+      "value": "バックグラウンドタスク %d 件実行中"
     },
     {
       "name": "stage_activity_background_tasks_plural",
-      "value": "%d 件のバックグラウンドタスク"
+      "value": "バックグラウンドタスク %d 件実行中"
     },
     {
       "name": "stage_activity_goal",
-      "value": "自律ゴール実行中"
+      "value": "目標実行中"
     },
     {
       "name": "stage_activity_running_subagents",
-      "value": "%d 件のサブエージェントが実行中"
+      "value": "サブエージェント %d 件実行中"
     },
     {
       "name": "stage_activity_running_subagents_plural",
-      "value": "%d 件のサブエージェントが実行中"
+      "value": "サブエージェント %d 件実行中"
     },
     {
       "name": "stage_activity_timers",
-      "value": "%d 件のタイマー待機中"
+      "value": "タイマー %d 件待機中"
     },
     {
       "name": "stage_activity_timers_plural",
-      "value": "%d 件のタイマー待機中"
+      "value": "タイマー %d 件待機中"
     },
     {
       "name": "stage_anchor_not_supported",

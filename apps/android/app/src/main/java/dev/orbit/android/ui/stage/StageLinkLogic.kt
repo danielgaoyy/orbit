@@ -364,6 +364,38 @@ fun resolveStageFileLinkPath(
     return candidate
 }
 
+private val DIRECT_IMAGE_PREVIEW_EXTENSIONS = setOf(
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "heic",
+    "heif",
+    "avif",
+    "tif",
+    "tiff",
+)
+
+/**
+ * Returns `true` when [rawPath] refers to a raster image file that should open directly in
+ * Orbit's native full-screen image viewer (`PromptImageGalleryDialog`) instead of the file
+ * preview bottom sheet / code preview dialog. Excludes `.svg` (served as text XML by daemon).
+ */
+fun isDirectImagePreviewPath(rawPath: String): Boolean {
+    val trimmed = rawPath.trim()
+    if (trimmed.isEmpty()) return false
+    val stripped = stripPathLineSuffix(trimmed).path
+    val withoutQuery = stripped.substringBefore('?')
+    val filename = withoutQuery.replace('\\', '/').substringAfterLast('/')
+    val dotIdx = filename.lastIndexOf('.')
+    if (dotIdx <= 0 || dotIdx + 1 >= filename.length) return false
+    val ext = filename.substring(dotIdx + 1).lowercase()
+    return ext in DIRECT_IMAGE_PREVIEW_EXTENSIONS
+}
+
 /**
  * Unified Stage link dispatcher used by Markdown paragraphs, headings, lists, blockquotes,
  * table cells, and prompt file badges (`H-14`).

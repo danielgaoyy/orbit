@@ -1801,6 +1801,7 @@ export struct OmniComposer {
       .shadow(ShadowStyle.OUTER_DEFAULT_MD)
       .clip(true)
       .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
+      .margin({ bottom: OrbitTokens.SPACE_SM })
       .onTouch((_ev: TouchEvent): void => {})
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
         const h = Math.ceil(Number(newArea.height));
@@ -2260,6 +2261,7 @@ export struct OmniComposer {
       .borderRadius(OrbitTokens.RADIUS_LG)
       .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+      .margin({ bottom: OrbitTokens.SPACE_SM })
       .onTouch((_ev: TouchEvent): void => {})
     }
   }
@@ -2796,6 +2798,7 @@ export struct OmniComposer {
       .borderRadius(OrbitTokens.RADIUS_LG)
       .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+      .margin({ bottom: OrbitTokens.SPACE_SM })
       .onTouch((_ev: TouchEvent): void => {})
     }
   }
@@ -2883,7 +2886,10 @@ export struct OmniComposer {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
+    // Use `space: 0` on the outer dock Column and attach `margin({ bottom: SPACE_SM })` only to
+    // visible shelves so the mounted-but-empty `ComposerGoalShelf` never injects a phantom `8vp`
+    // vertical gap above the Composer card.
+    Column({ space: 0 }) {
       this.renderAutocompletePopover()
       ComposerGoalShelf({ forceCollapsed: this.hasActiveApprovalGate })
       this.renderPlanProgressShelf()

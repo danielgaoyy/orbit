@@ -34,6 +34,10 @@ export interface OrbitModalRoute {
   initialPath?: string;
   imageUri?: string;
   imageLabel?: string;
+  imageError?: Resource;
+  imageRetryHostId?: string;
+  imageRetryCwd?: string;
+  imageRetryPath?: string;
   imageGalleryUris?: string[];
   imageGalleryLabels?: string[];
   imageGalleryIndex?: number;

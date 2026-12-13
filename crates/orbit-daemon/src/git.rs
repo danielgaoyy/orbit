@@ -4309,6 +4309,7 @@ mod tests {
                 );
             };
             run(&["init", "-b", "main"]);
+            run(&["config", "core.autocrlf", "false"]);
             run(&["config", "user.email", "test@orbit.local"]);
             run(&["config", "user.name", "Orbit Test"]);
             std::fs::write(dir.join("f"), body).expect("write f");
@@ -4580,6 +4581,7 @@ mod tests {
                 assert!(status.success(), "git {:?} failed", args);
             };
             run(&["init", "-b", "main"]);
+            run(&["config", "core.autocrlf", "false"]);
             run(&["config", "user.email", "test@orbit.local"]);
             run(&["config", "user.name", "Orbit Test"]);
             run(&["add", "."]);

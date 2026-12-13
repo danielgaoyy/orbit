@@ -359,7 +359,8 @@ describe("B3-02: DecisionDock safe batch CTA rendering", () => {
       root: process.cwd(),
       appType: "custom",
       logLevel: "silent",
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true, include: [] },
     });
     try {
       const { DecisionDock } = await server.ssrLoadModule(

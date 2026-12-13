@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -174,14 +174,15 @@ impl OrbitHarmonyCore {
     #[allow(clippy::too_many_arguments)]
     pub fn send_prompt_with_meta(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         prompt: String,
         display_prompt: Option<String>,
         badges_json: Option<String>,
         message_id: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.send_prompt_with_meta(
                 &host_id,
                 &agent_id,
@@ -194,8 +195,12 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn send_prompt_with_behavior_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn send_prompt_with_behavior_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.send_prompt_with_behavior_json(&req_json)
         })
     }
@@ -225,11 +230,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn remove_queued_prompt(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         queue_id: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.remove_queued_prompt(&host_id, &agent_id, &queue_id)
         })
     }
@@ -237,11 +243,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn flush_queued_prompt_now(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         queue_id: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.flush_queued_prompt_now(&host_id, &agent_id, &queue_id)
         })
     }
@@ -249,11 +256,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn reorder_queued_prompts(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         queue_ids_json: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.reorder_queued_prompts(&host_id, &agent_id, &queue_ids_json)
         })
     }
@@ -261,10 +269,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_control_operation_status_json(
         &self,
+        env: Env,
         host_id: String,
         op_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_control_operation_status_json(&host_id, &op_id)
         })
     }
@@ -295,8 +304,12 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn warm_side_session_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn warm_side_session_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.warm_side_session_json(&req_json)
         })
     }
@@ -304,10 +317,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cancel_side_question(
         &self,
+        env: Env,
         host_id: String,
         request_id: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cancel_side_question(&host_id, &request_id)
         })
     }
@@ -315,11 +329,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_side_question_thread_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: Option<String>,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<Option<String>>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, Option<String>>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_side_question_thread_json(&host_id, agent_id.as_deref(), &cwd)
         })
     }
@@ -327,12 +342,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn reset_side_question_thread(
         &self,
+        env: Env,
         host_id: String,
         agent_id: Option<String>,
         cwd: String,
         clear_history: bool,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.reset_side_question_thread(&host_id, agent_id.as_deref(), &cwd, clear_history)
         })
     }
@@ -340,9 +356,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn promote_side_question_to_session_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.promote_side_question_to_session_json(&req_json)
         })
     }

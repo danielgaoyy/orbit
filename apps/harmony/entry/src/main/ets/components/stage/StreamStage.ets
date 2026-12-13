@@ -506,7 +506,24 @@ export struct StreamStage {
     this.reportScrolledFromTop(scrolled, immediate);
   }
 
-  private syncScrolledFromTopState(immediate: boolean = false): void {
+  private lastJumpVisibilityCheckMs: number = 0;
+
+  private readFirstItemRectSafely(): RectResult | undefined {
+    try {
+      const rect0 = this.listScroller.getItemRect(0);
+      if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
+        return rect0;
+      }
+    } catch (_err) {
+      // Ignore when item 0 is offscreen or detached.
+    }
+    return undefined;
+  }
+
+  private syncScrolledFromTopState(
+    immediate: boolean = false,
+    prefetchedRect0?: RectResult | null
+  ): void {
     const rowCount = this.store.stageRows.length;
     let scrolled = false;
     if (rowCount > 0 && !this.isDraftSession()) {
@@ -517,7 +534,9 @@ export struct StreamStage {
           // Compare row 0 against `topHeaderInsetVp` (NOT `+ HIT_MIN`) so the header blur veil
           // activates only once real content reaches the header edge, with `-8/-2vp` hysteresis.
           const headerBottomY = Math.max(0, this.topHeaderInsetVp);
-          const rect0 = this.listScroller.getItemRect(0);
+          const rect0 = prefetchedRect0 !== undefined
+            ? (prefetchedRect0 ?? undefined)
+            : this.readFirstItemRectSafely();
           if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
             scrolled = this.lastReportedScrolledFromTop
               ? rect0.y < headerBottomY - HEADER_SCROLL_EXIT_OFFSET_VP
@@ -632,7 +651,7 @@ export struct StreamStage {
     return isScrollerTrulyAtBottom(this.listScroller, count);
   }
 
-  private isAtReservedLoadOlderBand(): boolean {
+  private isAtReservedLoadOlderBand(prefetchedRect0?: RectResult | null): boolean {
     if (this.firstVisibleIndex > 0) {
       return false;
     }
@@ -640,7 +659,9 @@ export struct StreamStage {
       return false;
     }
     try {
-      const rect0 = this.listScroller.getItemRect(0);
+      const rect0 = prefetchedRect0 !== undefined
+        ? (prefetchedRect0 ?? undefined)
+        : this.readFirstItemRectSafely();
       if (rect0 !== undefined && Number.isFinite(rect0.y) && rect0.height > 0) {
         // Aligned with `HEADER_SCROLL_ENTER_OFFSET_VP` (8vp) so top-band "Load earlier" never
         // overlaps with the header blur veil (`rect0.y <= topHeaderInsetVp - 8`).
@@ -653,7 +674,7 @@ export struct StreamStage {
     }
   }
 
-  private syncLoadOlderBarVisibility(): void {
+  private syncLoadOlderBarVisibility(prefetchedRect0?: RectResult | null): void {
     const hasOlder = this.store.stageHasOlderHistory && this.store.stageRows.length > 0;
     if (!hasOlder) {
       if (this.showLoadOlderBar) {
@@ -664,7 +685,7 @@ export struct StreamStage {
       }
       return;
     }
-    const atTop = !this.pendingOlderRestoreActive && this.isAtReservedLoadOlderBand();
+    const atTop = !this.pendingOlderRestoreActive && this.isAtReservedLoadOlderBand(prefetchedRect0);
     if (this.loadOlderBarAtTopBand !== atTop) {
       this.loadOlderBarAtTopBand = atTop;
     }
@@ -688,8 +709,9 @@ export struct StreamStage {
 
   @Computed
   get activityWaveSummary(): StageActivityWaveModel {
+    // Depend only on auxiliary activity signals (NEVER `activeRevision`, which ticks on every
+    // streamed token) so `StageActivityWaveRow` never recalculates at 60Hz during prose streaming.
     const _rev =
-      this.stageStore.activeRevision +
       this.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
       this.fleetStore.hostDetailRevision +
@@ -2784,14 +2806,26 @@ export struct StreamStage {
                 if (this.store.stageLoadingOlder) {
                   this.refreshPendingOlderAnchorWhileLoading();
                 }
-                if (this.firstVisibleIndex === 0 || this.showLoadOlderBar) {
-                  this.syncLoadOlderBarVisibility();
+                const needTopLoadCheck = this.firstVisibleIndex === 0 || this.showLoadOlderBar;
+                const needTopVeilCheck =
+                  !this.isScrollBarScrubbing || this.firstVisibleIndex === 0 || !this.lastReportedScrolledFromTop;
+                // Query `getItemRect(0)` at most ONCE per scroll frame and reuse across both top checks.
+                const sharedRect0: RectResult | null | undefined =
+                  (needTopLoadCheck || needTopVeilCheck) && this.firstVisibleIndex === 0
+                    ? (this.readFirstItemRectSafely() ?? null)
+                    : undefined;
+                if (needTopLoadCheck) {
+                  this.syncLoadOlderBarVisibility(sharedRect0);
                 }
                 if (!this.atBottomEdge || this.showJumpToLatestBtn || this.hasUserScrolledUp) {
-                  this.syncJumpToLatestVisibility();
+                  const nowMs = Date.now();
+                  if (scrollState === ScrollState.Idle || (nowMs - this.lastJumpVisibilityCheckMs) >= 32) {
+                    this.lastJumpVisibilityCheckMs = nowMs;
+                    this.syncJumpToLatestVisibility();
+                  }
                 }
-                if (!this.isScrollBarScrubbing || this.firstVisibleIndex === 0 || !this.lastReportedScrolledFromTop) {
-                  this.syncScrolledFromTopState();
+                if (needTopVeilCheck) {
+                  this.syncScrolledFromTopState(false, sharedRect0);
                 }
               })
               .onScrollStop((): void => {

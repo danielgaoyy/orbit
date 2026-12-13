@@ -289,6 +289,11 @@ export class OrbitHarmonyCore {
   reconcileConversationFailoverJson(hostId: string, agentId: string, action: string): Promise<string>;
   setHostMeshParticipateJson(hostId: string, participate: boolean): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
+  personalAgentBriefingJsonAsync(primaryRouterHostId?: string | null): Promise<string>;
+  searchMessagesJsonAsync(query: string, limit?: number | null): Promise<string>;
+  highlightWorkspaceCodeJsonAsync(reqJson: string): Promise<string>;
+  providerSubagentTurnsJsonAsync(hostId: string, parentAgentId: string, subagentId: string, fallbackPrompt?: string | null): Promise<string>;
+  workspaceFilesJsonAsync(hostId: string, cwd: string): Promise<string>;
   agentStageTurnsSliceJson(hostId: string, agentId: string, startTurnIndex: number, count: number): string;
   listPersonalAgentActivityJson(hostId: string, limit: number, sinceMs?: number | null): Promise<string>;
   fleetOverviewJsonAsync(): Promise<string>;

@@ -297,6 +297,7 @@ export struct OrbitScopedTerminalTabView {
   private lastConsumedRevision: number = 0;
   private copiedTimerId: number = -1;
   private autoScrollTimerId: number = -1;
+  private reloadTimerId: number = -1;
   private disposed: boolean = false;
   private terminalScroller: Scroller = new Scroller();
   private cachedScrollbackSource: string[] | null = null;
@@ -395,8 +396,16 @@ export struct OrbitScopedTerminalTabView {
     this.reloadScreen(false, undefined, true);
   }
 
+  private clearReloadTimer(): void {
+    if (this.reloadTimerId !== -1) {
+      clearTimeout(this.reloadTimerId);
+      this.reloadTimerId = -1;
+    }
+  }
+
   aboutToDisappear(): void {
     this.disposed = true;
+    this.clearReloadTimer();
     this.saveSlotState(this.lastTargetKey, this.activeSlot);
     this.store.shellStore.setTerminalFocused(false);
     this.store.shellStore.setTextInputFocused(false);
@@ -416,6 +425,7 @@ export struct OrbitScopedTerminalTabView {
     let targetChanged = false;
     if (nextKey !== this.lastTargetKey) {
       targetChanged = true;
+      this.clearReloadTimer();
       this.saveSlotState(this.lastTargetKey, this.activeSlot);
       this.lastTargetKey = nextKey;
       this.activeSlot = this.resolveTabInitialSlot();
@@ -425,7 +435,21 @@ export struct OrbitScopedTerminalTabView {
         this.store.ensureScopedHostDetailAsync(this.tab.hostId);
       }
     }
-    this.reloadScreen(false, undefined, targetChanged);
+    if (targetChanged) {
+      this.reloadScreen(false, undefined, true);
+      return;
+    }
+    // Coalesce high-frequency PTY delta bursts to <= 60Hz so ArkUI never rebuilds terminal rows
+    // multiple times within a single display frame.
+    if (this.reloadTimerId !== -1) {
+      return;
+    }
+    this.reloadTimerId = setTimeout((): void => {
+      this.reloadTimerId = -1;
+      if (!this.disposed) {
+        this.reloadScreen(false, undefined, false);
+      }
+    }, 16);
   }
 
   private reloadScreen(

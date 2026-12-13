@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::{MobileRpcTask, run_mobile_deferred, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -63,13 +63,14 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn stage_attachment_json(
         &self,
+        env: Env,
         host_id: String,
         filename: String,
         mime_type: Option<String>,
         bytes: Uint8Array,
-    ) -> AsyncTask<MobileRpcTask<String>> {
+    ) -> Result<PromiseRaw<'_, String>> {
         let bytes = bytes.to_vec();
-        run_mobile_job(&self.facade, move |facade| {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.stage_attachment_json(&host_id, &filename, mime_type.as_deref(), bytes)
         })
     }
@@ -117,18 +118,23 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn read_workspace_file_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         path: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.read_workspace_file_json(&host_id, &cwd, &path)
         })
     }
 
     #[napi]
-    pub fn write_workspace_file_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn write_workspace_file_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.write_workspace_file_json(&req_json)
         })
     }
@@ -459,9 +465,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn read_workspace_file_request_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.read_workspace_file_request_json(req_json)
         })
     }

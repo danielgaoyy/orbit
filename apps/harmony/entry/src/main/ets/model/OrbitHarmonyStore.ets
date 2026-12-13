@@ -13605,6 +13605,7 @@ export class OrbitHarmonyStore {
 
   public runLocalGlobalSearch(query: string): void {
     this.globalSearchSeq += 1;
+    const reqSeq = this.globalSearchSeq;
     this.globalSearchQuery = query;
     this.globalSearchScopedAgentId = '';
     const clean = query.trim();
@@ -13615,12 +13616,22 @@ export class OrbitHarmonyStore {
       this.globalSearchBusy = false;
       return;
     }
-    try {
-      const json = this.bridge.searchMessagesJson(clean, 40);
-      this.globalSearchHits = JSON.parse(json) as ConversationSearchHitDto[];
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'searchMessagesJson failed', err as Object);
-    }
+    const bridgeRef = this.bridge;
+    bridgeRef.searchMessagesJsonAsync(clean, 40).then((json: string): void => {
+      if (reqSeq !== this.globalSearchSeq) {
+        return;
+      }
+      try {
+        this.globalSearchHits = JSON.parse(json) as ConversationSearchHitDto[];
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'searchMessagesJsonAsync parse failed', err as Object);
+      }
+    }).catch((err: Object): void => {
+      if (reqSeq !== this.globalSearchSeq) {
+        return;
+      }
+      orbitLogWarn('OrbitStore', 'searchMessagesJsonAsync failed', err);
+    });
   }
 
   public async runRemoteGlobalSearch(
@@ -15978,6 +15989,49 @@ export class OrbitHarmonyStore {
       };
     } catch (err) {
       orbitLogWarn('OrbitStore', 'highlightScopedWorkspaceCode failed', err as Object);
+      return null;
+    }
+  }
+
+  public async highlightScopedWorkspaceCodeAsync(
+    language: string,
+    code: string,
+    maxLines: number = 250
+  ): Promise<HighlightedCodeDto | null> {
+    if (this.bridge === null) {
+      return null;
+    }
+    try {
+      const capped = Math.max(1, Math.min(250, Math.floor(maxLines)));
+      const clipped = clipCodeForSyncHighlightPreview(code, capped);
+      const req: HighlightWorkspaceCodeRequestDto = {
+        language: language,
+        code: clipped.clippedCode,
+        max_lines: capped,
+        plain_line_numbers: clipped.plainLineNumbers.length > 0 ? clipped.plainLineNumbers : undefined
+      };
+      const raw = await this.bridge.highlightWorkspaceCodeJsonAsync(JSON.stringify(req));
+      const parsed = JSON.parse(raw) as HighlightedCodeDto;
+      if (clipped.preTruncated) {
+        return {
+          language: parsed.language,
+          lines: parsed.lines,
+          total_lines: clipped.totalLines > 0
+            ? Math.max(parsed.total_lines, clipped.totalLines)
+            : parsed.total_lines,
+          total_lines_exact: clipped.totalLinesExact && parsed.total_lines_exact !== false,
+          truncated: true
+        };
+      }
+      return {
+        language: parsed.language,
+        lines: parsed.lines,
+        total_lines: parsed.total_lines,
+        total_lines_exact: parsed.total_lines_exact !== false,
+        truncated: parsed.truncated
+      };
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'highlightScopedWorkspaceCodeAsync failed', err as Object);
       return null;
     }
   }

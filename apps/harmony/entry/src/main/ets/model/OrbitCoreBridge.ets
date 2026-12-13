@@ -38,6 +38,7 @@ export interface OrbitFleetBridge {
 
 export interface OrbitPersonalAgentBridge {
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
+  personalAgentBriefingJsonAsync?(primaryRouterHostId?: string | null): Promise<string>;
   listPersonalAgentActivityJson(
     hostId: string,
     limit: number,
@@ -334,6 +335,14 @@ export class OrbitCoreBridge
   public personalAgentBriefingJson(primaryRouterHostId?: string | null): string {
     return this.traceJsonSync('personalAgentBriefingJson', (): string => {
       return this.core.personalAgentBriefingJson(primaryRouterHostId ?? null);
+    });
+  }
+
+  public async personalAgentBriefingJsonAsync(
+    primaryRouterHostId?: string | null
+  ): Promise<string> {
+    return await this.traceJsonAsync('personalAgentBriefingJsonAsync', async (): Promise<string> => {
+      return await this.core.personalAgentBriefingJsonAsync(primaryRouterHostId ?? null);
     });
   }
 
@@ -1049,6 +1058,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public async searchMessagesJsonAsync(query: string, limit: number): Promise<string> {
+    return await this.traceJsonAsync('searchMessagesJsonAsync', async (): Promise<string> => {
+      return await this.core.searchMessagesJsonAsync(query, limit);
+    });
+  }
+
   public async searchMessagesRemoteJson(reqJson: string): Promise<string> {
     return await this.traceJsonAsync('searchMessagesRemoteJson', async (): Promise<string> => {
       return await this.core.searchMessagesRemoteJson(reqJson);
@@ -1064,6 +1079,12 @@ export class OrbitCoreBridge
   public workspaceFilesJson(hostId: string, cwd: string): string {
     return this.traceJsonSync('workspaceFilesJson', (): string => {
       return this.core.workspaceFilesJson(hostId, cwd);
+    });
+  }
+
+  public async workspaceFilesJsonAsync(hostId: string, cwd: string): Promise<string> {
+    return await this.traceJsonAsync('workspaceFilesJsonAsync', async (): Promise<string> => {
+      return await this.core.workspaceFilesJsonAsync(hostId, cwd);
     });
   }
 
@@ -1407,6 +1428,22 @@ export class OrbitCoreBridge
     });
   }
 
+  public async providerSubagentTurnsJsonAsync(
+    hostId: string,
+    parentAgentId: string,
+    subagentId: string,
+    fallbackPrompt?: string | null
+  ): Promise<string> {
+    return await this.traceJsonAsync('providerSubagentTurnsJsonAsync', async (): Promise<string> => {
+      return await this.core.providerSubagentTurnsJsonAsync(
+        hostId,
+        parentAgentId,
+        subagentId,
+        fallbackPrompt ?? null
+      );
+    });
+  }
+
   // Cloud Sync
 
   public cloudSyncStatusJson(): string {
@@ -1645,6 +1682,12 @@ export class OrbitCoreBridge
   public highlightWorkspaceCodeJson(reqJson: string): string {
     return this.traceJsonSync('highlightWorkspaceCodeJson', (): string => {
       return this.core.highlightWorkspaceCodeJson(reqJson);
+    });
+  }
+
+  public async highlightWorkspaceCodeJsonAsync(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('highlightWorkspaceCodeJsonAsync', async (): Promise<string> => {
+      return await this.core.highlightWorkspaceCodeJsonAsync(reqJson);
     });
   }
 

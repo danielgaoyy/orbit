@@ -96,14 +96,6 @@ const STEP_LIVE_ELAPSED_MONO_MOD: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.MAX_FONT_SCALE_CHROME
 );
 
-function flushStepUiUpdatesSafely(): void {
-  try {
-    UIUtils.flushUIUpdates();
-  } catch (_err) {
-    // Ignore outside normal flush context (e.g., mid-layout recycle).
-  }
-}
-
 function applyStepSyncSafely(mutate: () => void): void {
   try {
     UIUtils.applySync(mutate);
@@ -380,7 +372,6 @@ export struct StageStepGroup {
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushStepUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applyStepSyncSafely((): void => {
           this.shimmerOpacity = 1.0;
@@ -414,13 +405,11 @@ export struct StageStepGroup {
     this.shimmerRunning = true;
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushStepUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applyStepSyncSafely((): void => {
           this.shimmerOpacity = 0.96;
         });
       });
-      flushStepUiUpdatesSafely();
       uiCtx.animateTo(
         {
           duration: durationMs,

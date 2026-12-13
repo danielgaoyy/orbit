@@ -27,14 +27,6 @@ const THINKING_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveR
 
 const THINKING_PULSE_DURATION_MS: number = 1200;
 
-function flushThinkingUiUpdatesSafely(): void {
-  try {
-    UIUtils.flushUIUpdates();
-  } catch (_err) {
-    // Ignore outside normal flush context (e.g., mid-layout recycle).
-  }
-}
-
 function applyThinkingSyncSafely(mutate: () => void): void {
   try {
     UIUtils.applySync(mutate);
@@ -125,7 +117,6 @@ export struct StageThinkingRow {
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushThinkingUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applyThinkingSyncSafely((): void => {
           this.pulseOpacity = 1.0;
@@ -159,7 +150,6 @@ export struct StageThinkingRow {
     this.pulseRunning = true;
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushThinkingUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applyThinkingSyncSafely((): void => {
           this.pulseOpacity = 1.0;

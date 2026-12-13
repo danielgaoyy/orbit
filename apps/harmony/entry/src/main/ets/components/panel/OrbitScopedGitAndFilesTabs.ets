@@ -823,7 +823,8 @@ export struct OrbitScopedGitTabView {
                 .width(this.diffPinnedRowWidthVp())
                 .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                 .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 4, bottom: 4 })
-                .margin({ left: this.diffScrollXOffsetVp, top: OrbitTokens.SPACE_XS })
+                .margin({ top: OrbitTokens.SPACE_XS })
+                .translate({ x: this.diffScrollXOffsetVp })
                 .backgroundColor(ORBIT_COLOR.listCard)
                 .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .borderRadius(OrbitTokens.RADIUS_MD)
@@ -849,7 +850,8 @@ export struct OrbitScopedGitTabView {
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                 .backgroundColor(ORBIT_COLOR.subtleSurface)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .margin({ left: this.diffScrollXOffsetVp, top: 2, bottom: OrbitTokens.SPACE_XS })
+                .margin({ top: 2, bottom: OrbitTokens.SPACE_XS })
+                .translate({ x: this.diffScrollXOffsetVp })
                 .accessibilityGroup(true)
                 .onClick(() => {
                   this.expandAllLinesForFile(ri.item.filePath);
@@ -3225,9 +3227,17 @@ export struct OrbitScopedFileViewerTabView {
     }, delayMs);
   }
 
+  private highlightInFlightSeq: number = -1;
+
   private drainNextHighlightPage(expectedSeq: number): void {
     if (this.disposed || expectedSeq !== this.loadSeq || this.fileView === null) {
       this.pendingHighlightPages = [];
+      if (this.highlightInFlightSeq === expectedSeq) {
+        this.highlightInFlightSeq = -1;
+      }
+      return;
+    }
+    if (this.highlightInFlightSeq === expectedSeq) {
       return;
     }
     while (this.pendingHighlightPages.length > 0) {
@@ -3240,23 +3250,45 @@ export struct OrbitScopedFileViewerTabView {
         this.codeDataSource.markPageHighlighted(pageIdx);
         continue;
       }
-      const hl = this.store.highlightScopedWorkspaceCode(
-        this.fileView.language,
+      const lang = this.fileView.language;
+      this.highlightInFlightSeq = expectedSeq;
+      this.store.highlightScopedWorkspaceCodeAsync(
+        lang,
         slice,
         ORBIT_CODE_HIGHLIGHT_PAGE_LINES
-      );
-      if (hl !== null && hl.lines.length > 0) {
-        this.codeDataSource.applyHighlightedPage(pageIdx, hl.lines, ORBIT_CODE_HIGHLIGHT_PAGE_LINES);
-      } else {
-        this.codeDataSource.markPageHighlighted(pageIdx);
-      }
-      break;
-    }
-    if (this.pendingHighlightPages.length > 0 && !this.disposed && expectedSeq === this.loadSeq) {
-      this.highlightTimerId = setTimeout(() => {
-        this.highlightTimerId = -1;
-        this.drainNextHighlightPage(expectedSeq);
-      }, 16);
+      ).then((hl: HighlightedCodeDto | null): void => {
+        if (this.highlightInFlightSeq === expectedSeq) {
+          this.highlightInFlightSeq = -1;
+        }
+        if (this.disposed || expectedSeq !== this.loadSeq) {
+          return;
+        }
+        if (hl !== null && hl.lines.length > 0) {
+          this.codeDataSource.applyHighlightedPage(pageIdx, hl.lines, ORBIT_CODE_HIGHLIGHT_PAGE_LINES);
+        } else {
+          this.codeDataSource.markPageHighlighted(pageIdx);
+        }
+        if (this.pendingHighlightPages.length > 0) {
+          this.highlightTimerId = setTimeout((): void => {
+            this.highlightTimerId = -1;
+            this.drainNextHighlightPage(expectedSeq);
+          }, 8);
+        }
+      }).catch((): void => {
+        if (this.highlightInFlightSeq === expectedSeq) {
+          this.highlightInFlightSeq = -1;
+        }
+        if (!this.disposed && expectedSeq === this.loadSeq) {
+          this.codeDataSource.markPageHighlighted(pageIdx);
+          if (this.pendingHighlightPages.length > 0) {
+            this.highlightTimerId = setTimeout((): void => {
+              this.highlightTimerId = -1;
+              this.drainNextHighlightPage(expectedSeq);
+            }, 8);
+          }
+        }
+      });
+      return;
     }
   }
 

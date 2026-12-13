@@ -23,14 +23,6 @@ export {
 const BREATH_HALF_CYCLE_MS: number = 600;
 const VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
-function flushAvatarUiUpdatesSafely(): void {
-  try {
-    UIUtils.flushUIUpdates();
-  } catch (_err) {
-    // Fallback when invoked outside a normal flush context (e.g., mid-layout recycle).
-  }
-}
-
 function applyAvatarSyncSafely(mutate: () => void): void {
   try {
     UIUtils.applySync(mutate);
@@ -39,6 +31,7 @@ function applyAvatarSyncSafely(mutate: () => void): void {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct OrbitSubagentAvatar {
   @Param characterId: string = '';
@@ -137,7 +130,6 @@ export struct OrbitSubagentAvatar {
     this.isAnimating = true;
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushAvatarUiUpdatesSafely();
       uiCtx.animateTo(
         {
           duration: duration,
@@ -168,7 +160,6 @@ export struct OrbitSubagentAvatar {
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushAvatarUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applyAvatarSyncSafely((): void => {
           this.breathOn = false;

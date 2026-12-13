@@ -58,7 +58,8 @@ class ByteBudgetStyledCache {
   }
 
   public put(key: string, styled: StyledString, charCount: number): void {
-    const entryBytes: number = Math.max(0, charCount * 2);
+    // Account for UTF-16 text buffer + native Skia/Paragraph span descriptor overhead (~4 bytes/char + base).
+    const entryBytes: number = Math.max(256, charCount * 4);
     if (entryBytes > this.maxBytes) {
       return;
     }

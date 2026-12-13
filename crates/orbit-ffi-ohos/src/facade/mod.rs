@@ -254,6 +254,11 @@ impl OhosCoreFacade {
         }
     }
 
+    pub fn spawn_mobile_job(&self, job: impl FnOnce(Self) + Send + 'static) {
+        let facade = self.clone();
+        self.inner.spawn_mobile_blocking(move || job(facade));
+    }
+
     pub(super) fn rpc_json<F, T>(&self, fut: F) -> Result<String, String>
     where
         F: std::future::Future<Output = Result<T, String>> + Send,

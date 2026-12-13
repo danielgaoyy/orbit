@@ -49,6 +49,10 @@ def ts_type(raw, owner):
             else:
                 inner = tasks[inner]
             return "Promise<" + ts_type(inner, owner) + ">"
+        if kind == "PromiseRaw":
+            if "," in inner:
+                inner = inner.split(",", 1)[1].strip()
+            return "Promise<" + ts_type(inner, owner) + ">"
     sys.exit(f"Unsupported N-API type {raw!r}")
 
 def end_brace(start):
@@ -102,6 +106,8 @@ for attr in exports.finditer(source):
         if part == "&self":
             continue
         key, raw = (v.strip() for v in part.split(":", 1))
+        if raw in ("Env", "&Env"):
+            continue
         typ = ts_type(raw, owner)
         opt = raw.startswith("Option<")
         label = camel(key) + ("?" if opt and not required else "")

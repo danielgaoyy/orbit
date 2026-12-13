@@ -867,14 +867,6 @@ function resolveSpinnerVisuals(tone: OrbitSpinnerTone, isDark: boolean): OrbitSp
   return visuals;
 }
 
-function flushUiUpdatesSafely(): void {
-  try {
-    UIUtils.flushUIUpdates();
-  } catch (_err) {
-    // Fallback when invoked outside a normal flush context (e.g., mid-layout recycle).
-  }
-}
-
 function applySyncSafely(mutate: () => void): void {
   try {
     UIUtils.applySync(mutate);
@@ -889,6 +881,7 @@ function applySyncSafely(mutate: () => void): void {
  * - Pure RenderService GPU `rotate` animation (`850ms` linear infinite, zero JS frame callbacks).
  * - Under `reducedMotion`, replaces rotation with a calm opacity pulse (`2.4s` full cycle).
  */
+@ReusableV2
 @ComponentV2
 export struct OrbitSpinner {
   @Param spinnerSize: number = 14;
@@ -936,18 +929,17 @@ export struct OrbitSpinner {
     return Math.max(1.4, Math.round(this.spinnerSize * 0.115 * 10) / 10);
   }
 
-  private stopMotion(allowFlush: boolean = true): void {
+  private stopMotion(animateReset: boolean = true): void {
     if (this.spinAngle === 0 && this.pulseOpacity === 1) {
       return;
     }
-    if (!allowFlush) {
+    if (!animateReset) {
       this.spinAngle = 0;
       this.pulseOpacity = 1;
       return;
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushUiUpdatesSafely();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
         applySyncSafely((): void => {
           this.spinAngle = 0;
@@ -967,7 +959,6 @@ export struct OrbitSpinner {
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
-      flushUiUpdatesSafely();
       if (this.shellStore.reducedMotion) {
         uiCtx.animateTo(
           {
@@ -1364,6 +1355,7 @@ export struct OrbitSheetHeader {
   }
 }
 
+@ReusableV2
 @ComponentV2
 export struct OrbitCopyIconButton {
   @Param @Require content: string;

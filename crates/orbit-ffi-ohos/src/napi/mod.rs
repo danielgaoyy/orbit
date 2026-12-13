@@ -22,6 +22,24 @@ fn run_mobile_job<T: Send + TypeName + ToNapiValue + 'static>(
     AsyncTask::new(MobileRpcTask(Some(Box::new(move || job(facade)))))
 }
 
+/// Runs a blocking or async mobile RPC on `OrbitAppCore`'s pooled 2 MiB-stack Tokio blocking
+/// executor and resolves a native JS `Promise` via `JsDeferred`, consuming **zero** libuv
+/// worker threads (avoiding 4-thread pool starvation under slow network RPCs) and spawning
+/// **zero** per-RPC OS threads.
+fn run_mobile_deferred<'a, T: Send + ToNapiValue + 'static>(
+    env: Env,
+    facade: &OhosCoreFacade,
+    job: impl FnOnce(OhosCoreFacade) -> std::result::Result<T, String> + Send + 'static,
+) -> Result<PromiseRaw<'a, T>> {
+    let (deferred, promise) = env.create_deferred::<T, _>()?;
+    let raw_promise = promise.raw();
+    facade.spawn_mobile_job(move |facade| match job(facade) {
+        Ok(value) => deferred.resolve(move |_env| Ok(value)),
+        Err(err) => deferred.reject(Error::from_reason(err)),
+    });
+    Ok(PromiseRaw::new(env.raw(), raw_promise))
+}
+
 impl<T: Send + TypeName + ToNapiValue + 'static> Task for MobileRpcTask<T> {
     type Output = T;
     type JsValue = T;

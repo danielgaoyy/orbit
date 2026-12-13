@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -272,20 +272,21 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn rewind_agent_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         to_before_seq: i64,
         restore_files: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
+    ) -> Result<PromiseRaw<'_, String>> {
         let to_before_seq = to_before_seq.max(0) as u64;
-        run_mobile_job(&self.facade, move |facade| {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.rewind_agent_json(&host_id, &agent_id, to_before_seq, restore_files)
         })
     }
 
     #[napi]
-    pub fn fork_agent_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn fork_agent_json(&self, env: Env, req_json: String) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.fork_agent_json(&req_json)
         })
     }
@@ -296,8 +297,12 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn render_diagram_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn render_diagram_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.render_diagram_json(&req_json)
         })
     }
@@ -315,15 +320,15 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn discover_fleet_router_hosts_json(&self) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn discover_fleet_router_hosts_json(&self, env: Env) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.discover_fleet_router_hosts_json()
         })
     }
 
     #[napi]
-    pub fn get_fleet_mesh_snapshot_json(&self) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn get_fleet_mesh_snapshot_json(&self, env: Env) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_fleet_mesh_snapshot_json()
         })
     }
@@ -331,10 +336,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_session_usage_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_session_usage_json(host_id, agent_id)
         })
     }
@@ -438,8 +444,12 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn rewind_agent_request_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn rewind_agent_request_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.rewind_agent_request_json(req_json)
         })
     }
@@ -447,9 +457,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn search_messages_remote_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.search_messages_remote_json(req_json)
         })
     }
@@ -462,10 +473,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn compact_agent_context_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.compact_agent_context_json(&host_id, &agent_id)
         })
     }
@@ -473,10 +485,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_context_occupancy_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_context_occupancy_json(&host_id, &agent_id)
         })
     }
@@ -484,11 +497,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn preview_rewind_agent_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         to_seq: i64,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.preview_rewind_agent_json(&host_id, &agent_id, to_seq.max(0) as u64)
         })
     }

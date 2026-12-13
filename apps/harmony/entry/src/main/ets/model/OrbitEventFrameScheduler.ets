@@ -1,3 +1,4 @@
+import { displaySync } from '@kit.ArkGraphics2D';
 import { FrameCallback, UIContext } from '@kit.ArkUI';
 import { CoreNotificationDto } from './OrbitTypes';
 import { orbitLogWarn } from './OrbitLogger';
@@ -5,6 +6,13 @@ import { OrbitPerfProbe } from './OrbitPerfProbe';
 
 const FALLBACK_FRAME_MS: number = 16;
 const BACKGROUND_COALESCE_MS: number = 250;
+const HIGH_REFRESH_IDLE_TIMEOUT_MS: number = 600;
+const FRAME_FLUSH_BUDGET_US: number = 4000;
+const HIGH_REFRESH_RATE_RANGE: ExpectedFrameRateRange = {
+  min: 60,
+  max: 120,
+  expected: 120
+};
 
 class OrbitSchedulerFrameCallback extends FrameCallback {
   private readonly onTrigger: () => void;
@@ -86,6 +94,11 @@ export class OrbitEventFrameScheduler {
   private flushToken: number = 0;
   private frameCallbackToken: number = 0;
   private readonly reusableFrameCallback: OrbitSchedulerFrameCallback;
+  private streamDisplaySync: displaySync.DisplaySync | null = null;
+  private streamDisplaySyncRunning: boolean = false;
+  private highRefreshIdleTimerId: number = -1;
+  private readonly onDisplaySyncFrame: (_info: displaySync.IntervalInfo) => void =
+    (_info: displaySync.IntervalInfo): void => {};
 
   private pooledHosts: string[] | null = [];
   private pooledTimelines: string[] | null = [];
@@ -120,6 +133,7 @@ export class OrbitEventFrameScheduler {
       return;
     }
     if (ctx === null) {
+      this.stopHighRefreshRatePacing();
       if (this.fallbackTimerId === -1) {
         // Window destroyed while a vsync frame callback was queued; migrate to a timer so
         // `flushScheduled` can never remain permanently stranded.
@@ -146,6 +160,7 @@ export class OrbitEventFrameScheduler {
     }
     this.backgroundMode = inBackground;
     if (inBackground) {
+      this.stopHighRefreshRatePacing();
       if (this.flushScheduled) {
         this.flushToken += 1;
         this.scheduleFallbackTimer(BACKGROUND_COALESCE_MS);
@@ -246,12 +261,79 @@ export class OrbitEventFrameScheduler {
       clearTimeout(this.fallbackTimerId);
       this.fallbackTimerId = -1;
     }
-    this.flush();
+    this.flush(false);
+  }
+
+  private clearHighRefreshIdleTimer(): void {
+    if (this.highRefreshIdleTimerId !== -1) {
+      clearTimeout(this.highRefreshIdleTimerId);
+      this.highRefreshIdleTimerId = -1;
+    }
+  }
+
+  private stopHighRefreshRatePacing(): void {
+    this.clearHighRefreshIdleTimer();
+    if (
+      this.streamDisplaySync !== null &&
+      this.streamDisplaySyncRunning &&
+      canIUse('SystemCapability.ArkUI.ArkUI.Full')
+    ) {
+      try {
+        this.streamDisplaySync.stop();
+      } catch (_err) {
+        // Ignore teardown errors when window context is already detached.
+      }
+      this.streamDisplaySyncRunning = false;
+    }
+  }
+
+  private boostHighRefreshRateForStreaming(): void {
+    if (
+      this.disposed ||
+      this.backgroundMode ||
+      this.uiContext === null ||
+      !canIUse('SystemCapability.ArkUI.ArkUI.Full')
+    ) {
+      return;
+    }
+    this.clearHighRefreshIdleTimer();
+    if (!this.streamDisplaySyncRunning) {
+      try {
+        if (this.streamDisplaySync === null) {
+          const ds = displaySync.create();
+          ds.setExpectedFrameRateRange(HIGH_REFRESH_RATE_RANGE);
+          ds.on('frame', this.onDisplaySyncFrame);
+          this.streamDisplaySync = ds;
+        }
+        const activeDs = this.streamDisplaySync;
+        this.uiContext.runScopedTask((): void => {
+          activeDs.start();
+        });
+        this.streamDisplaySyncRunning = true;
+      } catch (_err) {
+        this.streamDisplaySyncRunning = false;
+      }
+    }
+    this.highRefreshIdleTimerId = setTimeout((): void => {
+      this.highRefreshIdleTimerId = -1;
+      this.stopHighRefreshRatePacing();
+    }, HIGH_REFRESH_IDLE_TIMEOUT_MS);
   }
 
   public dispose(): void {
     this.disposed = true;
     this.flushToken += 1;
+    this.stopHighRefreshRatePacing();
+    if (this.streamDisplaySync !== null) {
+      if (canIUse('SystemCapability.ArkUI.ArkUI.Full')) {
+        try {
+          this.streamDisplaySync.off('frame', this.onDisplaySyncFrame);
+        } catch (_err) {
+          // Best-effort cleanup.
+        }
+      }
+      this.streamDisplaySync = null;
+    }
     this.uiContext = null;
     if (this.fallbackTimerId !== -1) {
       clearTimeout(this.fallbackTimerId);
@@ -323,7 +405,7 @@ export class OrbitEventFrameScheduler {
     set.clear();
   }
 
-  private flush(): void {
+  private flush(enforceFrameBudget: boolean = true): void {
     if (this.disposed) {
       return;
     }
@@ -415,31 +497,22 @@ export class OrbitEventFrameScheduler {
     }
 
     const startUs = OrbitPerfProbe.nowUs();
+    let deferredLowPriority = false;
+    const isOverFrameBudget = (): boolean => {
+      return (
+        enforceFrameBudget &&
+        !this.backgroundMode &&
+        (OrbitPerfProbe.nowUs() - startUs) >= FRAME_FLUSH_BUDGET_US
+      );
+    };
     try {
       if (doResync) {
         this.handler.onResync();
         return;
       }
 
-      if (doFleet) {
-        this.handler.onFleetDirty();
-      }
-      if (doBriefing) {
-        this.handler.onBriefingDirty();
-      }
-
-      if (hostsToFlush !== null) {
-        const selectedHostId = this.handler.getSelectedHostId();
-        for (let i = 0; i < hostsToFlush.length; i++) {
-          const hostId = hostsToFlush[i];
-          if (hostId === selectedHostId && selectedHostId.length > 0) {
-            this.handler.onSelectedHostDirty(hostId);
-          } else {
-            this.handler.onBackgroundHostDirty(hostId);
-          }
-        }
-      }
-
+      // Priority 1: Visible active Stage timelines & visible PTY terminals (latency-critical at 120Hz).
+      let hadVisibleStreamFlush = false;
       if (timelinesToFlush !== null) {
         for (let i = 0; i < timelinesToFlush.length; i++) {
           const composite = timelinesToFlush[i];
@@ -448,22 +521,12 @@ export class OrbitEventFrameScheduler {
           const agentId = sep < 0 ? '' : composite.substring(sep + 2);
           if (this.handler.isStageScopeVisible(hostId, agentId)) {
             this.handler.onVisibleTimelineDirty(hostId, agentId);
+            hadVisibleStreamFlush = true;
+          } else if (isOverFrameBudget()) {
+            this.dirtyTimelines.add(composite);
+            deferredLowPriority = true;
           } else {
             this.handler.onBackgroundTimelineDirty(hostId, agentId);
-          }
-        }
-      }
-
-      if (gitToFlush !== null) {
-        for (let i = 0; i < gitToFlush.length; i++) {
-          const composite = gitToFlush[i];
-          const sep = composite.indexOf('::');
-          const hostId = sep < 0 ? composite : composite.substring(0, sep);
-          const cwd = sep < 0 ? '' : composite.substring(sep + 2);
-          if (this.handler.isGitScopeVisible(hostId, cwd)) {
-            this.handler.onVisibleGitDirty(hostId, cwd);
-          } else {
-            this.handler.onBackgroundGitDirty(hostId, cwd);
           }
         }
       }
@@ -478,16 +541,81 @@ export class OrbitEventFrameScheduler {
           const normalizedSlot = Number.isFinite(slot) && slot > 0 ? slot : 1;
           if (this.handler.isTerminalScopeVisible(hostId, normalizedSlot)) {
             this.handler.onVisibleTerminalDirty(hostId, normalizedSlot);
+            hadVisibleStreamFlush = true;
+          }
+        }
+      }
+
+      if (hadVisibleStreamFlush) {
+        this.boostHighRefreshRateForStreaming();
+      }
+
+      // Priority 2: Fleet, Briefing, Hosts, Git, UI prefs & Drafts (defer cleanly when >4ms frame budget used).
+      if (doFleet) {
+        if (hadVisibleStreamFlush && isOverFrameBudget()) {
+          this.dirtyFleet = true;
+          deferredLowPriority = true;
+        } else {
+          this.handler.onFleetDirty();
+        }
+      }
+      if (doBriefing) {
+        if (hadVisibleStreamFlush && isOverFrameBudget()) {
+          this.dirtyBriefing = true;
+          deferredLowPriority = true;
+        } else {
+          this.handler.onBriefingDirty();
+        }
+      }
+
+      if (hostsToFlush !== null) {
+        const selectedHostId = this.handler.getSelectedHostId();
+        for (let i = 0; i < hostsToFlush.length; i++) {
+          const hostId = hostsToFlush[i];
+          if (hostId === selectedHostId && selectedHostId.length > 0) {
+            this.handler.onSelectedHostDirty(hostId);
+          } else if (isOverFrameBudget()) {
+            this.dirtyHosts.add(hostId);
+            deferredLowPriority = true;
+          } else {
+            this.handler.onBackgroundHostDirty(hostId);
+          }
+        }
+      }
+
+      if (gitToFlush !== null) {
+        for (let i = 0; i < gitToFlush.length; i++) {
+          const composite = gitToFlush[i];
+          const sep = composite.indexOf('::');
+          const hostId = sep < 0 ? composite : composite.substring(0, sep);
+          const cwd = sep < 0 ? '' : composite.substring(sep + 2);
+          if (this.handler.isGitScopeVisible(hostId, cwd)) {
+            this.handler.onVisibleGitDirty(hostId, cwd);
+          } else if (isOverFrameBudget()) {
+            this.dirtyGit.add(composite);
+            deferredLowPriority = true;
+          } else {
+            this.handler.onBackgroundGitDirty(hostId, cwd);
           }
         }
       }
 
       if (doUiPrefs && this.handler.onUiPreferencesDirty !== undefined) {
-        this.handler.onUiPreferencesDirty();
+        if (isOverFrameBudget()) {
+          this.dirtyUiPreferences = true;
+          deferredLowPriority = true;
+        } else {
+          this.handler.onUiPreferencesDirty();
+        }
       }
       if (draftsToFlush !== null && this.handler.onComposerDraftDirty !== undefined) {
         for (let i = 0; i < draftsToFlush.length; i++) {
           const composite = draftsToFlush[i];
+          if (isOverFrameBudget()) {
+            this.dirtyComposerDrafts.add(composite);
+            deferredLowPriority = true;
+            continue;
+          }
           const sep = composite.indexOf('::');
           const hostId = sep < 0 ? composite : composite.substring(0, sep);
           const scopeKey = sep < 0 ? '' : composite.substring(sep + 2);
@@ -528,6 +656,9 @@ export class OrbitEventFrameScheduler {
         }
       }
       OrbitPerfProbe.tick('scheduler.flush', Math.max(0, OrbitPerfProbe.nowUs() - startUs));
+      if (deferredLowPriority && !this.disposed) {
+        this.ensureScheduled();
+      }
     }
   }
 }

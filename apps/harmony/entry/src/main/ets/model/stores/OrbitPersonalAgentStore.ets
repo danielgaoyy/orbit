@@ -66,6 +66,7 @@ export class OrbitPersonalAgentStore {
   private lastBriefingFetchMs: number = 0;
   private briefingInvalidated: boolean = true;
   private briefingTimerId: number = -1;
+  private briefingAsyncGen: number = 0;
   private lastBriefingRawJson: string | null = null;
   private lastBriefingHostArg: string | null = null;
   private lastScopedHost: string = '';
@@ -283,7 +284,7 @@ export class OrbitPersonalAgentStore {
         const waitMs = Math.max(1, BRIEFING_THROTTLE_MS - elapsed);
         this.briefingTimerId = setTimeout((): void => {
           this.briefingTimerId = -1;
-          this.executeBriefingFetch();
+          this.executeBriefingFetchOffThread();
         }, waitMs);
       }
       return this.briefing;
@@ -292,7 +293,72 @@ export class OrbitPersonalAgentStore {
       clearTimeout(this.briefingTimerId);
       this.briefingTimerId = -1;
     }
+    if (!force && this.briefing !== null && this.bridge.personalAgentBriefingJsonAsync !== undefined) {
+      this.executeBriefingFetchOffThread();
+      return this.briefing;
+    }
     return this.executeBriefingFetch();
+  }
+
+  private applyBriefingRawJson(raw: string, hostArg: string | null): PersonalAgentBriefingDto | null {
+    if (
+      this.briefing !== null &&
+      this.lastBriefingRawJson !== null &&
+      this.lastBriefingRawJson === raw &&
+      this.lastBriefingHostArg === hostArg
+    ) {
+      this.lastBriefingFetchMs = Date.now();
+      this.briefingInvalidated = false;
+      this.loadedVisitToken = this.currentVisitToken;
+      this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
+      return this.briefing;
+    }
+    const parsed = JSON.parse(raw) as PersonalAgentBriefingDto;
+    this.lastBriefingFetchMs = Date.now();
+    this.briefingInvalidated = false;
+    this.loadedVisitToken = this.currentVisitToken;
+    this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
+    this.lastBriefingRawJson = raw;
+    this.lastBriefingHostArg = hostArg;
+    this.applyBriefingInternal(parsed);
+    return parsed;
+  }
+
+  private executeBriefingFetchOffThread(): void {
+    const bridge = this.bridge;
+    if (bridge === null) {
+      return;
+    }
+    if (bridge.personalAgentBriefingJsonAsync === undefined) {
+      this.executeBriefingFetch();
+      return;
+    }
+    this.briefingAsyncGen += 1;
+    const gen = this.briefingAsyncGen;
+    const hostArg = this.primaryRouterHostId.trim().length > 0
+      ? this.primaryRouterHostId.trim()
+      : null;
+    bridge.personalAgentBriefingJsonAsync(hostArg).then((raw: string): void => {
+      if (gen !== this.briefingAsyncGen || this.bridge !== bridge) {
+        return;
+      }
+      try {
+        this.applyBriefingRawJson(raw, hostArg);
+      } catch (err) {
+        this.briefingInvalidated = true;
+        this.loadedVisitToken = -1;
+        this.briefingFetchedWhileIdle = false;
+        orbitLogWarn('OrbitPersonalAgentStore', 'personalAgentBriefingJsonAsync parse failed', err as Object);
+      }
+    }).catch((err: Object): void => {
+      if (gen !== this.briefingAsyncGen) {
+        return;
+      }
+      this.briefingInvalidated = true;
+      this.loadedVisitToken = -1;
+      this.briefingFetchedWhileIdle = false;
+      orbitLogWarn('OrbitPersonalAgentStore', 'personalAgentBriefingJsonAsync failed', err);
+    });
   }
 
   public isBriefingDirty(): boolean {
@@ -303,34 +369,13 @@ export class OrbitPersonalAgentStore {
     if (this.bridge === null) {
       return null;
     }
+    this.briefingAsyncGen += 1;
     try {
       const hostArg = this.primaryRouterHostId.trim().length > 0
         ? this.primaryRouterHostId.trim()
         : null;
       const raw = this.bridge.personalAgentBriefingJson(hostArg);
-      if (
-        this.briefing !== null &&
-        this.lastBriefingRawJson !== null &&
-        this.lastBriefingRawJson === raw &&
-        this.lastBriefingHostArg === hostArg
-      ) {
-        this.lastBriefingFetchMs = Date.now();
-        this.briefingInvalidated = false;
-        this.loadedVisitToken = this.currentVisitToken;
-        this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
-        return this.briefing;
-      }
-      const parsed = JSON.parse(raw) as PersonalAgentBriefingDto;
-      // Only mark the visit snapshot loaded and clear dirty AFTER parse succeeds so a failed
-      // bridge call preserves the last good UI snapshot while remaining retryable on next ensure.
-      this.lastBriefingFetchMs = Date.now();
-      this.briefingInvalidated = false;
-      this.loadedVisitToken = this.currentVisitToken;
-      this.briefingFetchedWhileIdle = this.activeVisitPaKey.length === 0;
-      this.lastBriefingRawJson = raw;
-      this.lastBriefingHostArg = hostArg;
-      this.applyBriefingInternal(parsed);
-      return parsed;
+      return this.applyBriefingRawJson(raw, hostArg);
     } catch (err) {
       this.briefingInvalidated = true;
       this.loadedVisitToken = -1;

@@ -528,6 +528,29 @@ impl SidebarViewCache {
 /// mobile RPC polling so deep SQLite/TLS/async stacks never overflow iOS/Android 512 KB threads.
 const MOBILE_MIN_STACK_BYTES: usize = 2 * 1024 * 1024;
 
+thread_local! {
+    /// Marks threads already executing inside `OrbitAppCore`'s 2 MiB Tokio `spawn_blocking` pool
+    /// so nested `run_mobile_rpc` calls poll directly on the pooled thread instead of spawning a
+    /// fresh 2 MiB OS thread per RPC.
+    static IN_MOBILE_LARGE_STACK_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct MobileLargeStackPoolGuard(bool);
+
+impl MobileLargeStackPoolGuard {
+    fn enter() -> Self {
+        let prev = IN_MOBILE_LARGE_STACK_POOL.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for MobileLargeStackPoolGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        IN_MOBILE_LARGE_STACK_POOL.with(|flag| flag.set(prev));
+    }
+}
+
 /// Owns the backing multi-thread Tokio runtime and shuts it down cleanly without panicking
 /// even when the final `Arc<OrbitAppCore>` reference drops on a Tokio worker thread.
 struct OwnedRuntime(Option<tokio::runtime::Runtime>);
@@ -2975,6 +2998,19 @@ impl OrbitAppCore {
         .await
     }
 
+    /// Dispatches a blocking mobile bridge job onto `OrbitAppCore`'s Tokio `spawn_blocking` pool
+    /// (already configured with `MOBILE_MIN_STACK_BYTES` 2 MiB stacks), freeing host N-API/libuv
+    /// worker pools and avoiding per-RPC OS thread creation.
+    pub fn spawn_mobile_blocking<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.runtime.spawn_blocking(move || {
+            let _guard = MobileLargeStackPoolGuard::enter();
+            job();
+        });
+    }
+
     /// Drive a mobile bridge RPC on the application's Tokio runtime safely even if invoked
     /// re-entrantly from a Tokio worker thread (e.g. inside `CoreEventSubscriber::on_notification`)
     /// or from a 512 KB iOS/Android/HarmonyOS secondary thread.
@@ -2983,6 +3019,11 @@ impl OrbitAppCore {
         F: std::future::Future + Send,
         F::Output: Send,
     {
+        // Pooled `spawn_mobile_blocking` threads already own a 2 MiB stack and are blocking-pool
+        // threads where `Handle::block_on` is legal and zero-cost (no per-RPC OS thread spawn).
+        if IN_MOBILE_LARGE_STACK_POOL.with(std::cell::Cell::get) {
+            return self.runtime.block_on(rpc);
+        }
         let on_tokio = tokio::runtime::Handle::try_current().is_ok();
         let needs_large_stack = cfg!(any(
             target_os = "ios",

@@ -486,8 +486,9 @@ pub enum TimelinePayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settled_at_ms: Option<i64>,
     },
-    /// Monotonic lifecycle update for an already-emitted [`TimelinePayload::AgentMessage`],
-    /// preserving chronological `seq` order while letting clients update delivery status in place.
+    /// Monotonic lifecycle update for an agent message or a native mid-turn steer.
+    /// For steers, `message_id` refers to the user prompt and `delivery_turn_id` to
+    /// the existing turn. The prompt keeps its own dispatch ID in storage.
     AgentMessageDeliveryUpdated {
         message_id: String,
         status: AgentMessageDeliveryStatus,

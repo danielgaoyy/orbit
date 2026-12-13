@@ -43,6 +43,7 @@ For a terminal activity marker, the driver can request the child's latest turn w
   - `Antigravity`: Native concurrent `session/prompt` injection (zero `session/cancel`, zero background/subagent teardown; falls back to high-priority queue if rejected). Passive `Waiting` turns accept new prompts directly while preserving background tracking.
   - `Claude Code`: Serializes human steers through `pending_human_steers` with a single `cancel_queued: false` turn interrupt to prevent `"result"` misalignment.
   - `Codex` / `Pi`: Uses native non-destructive mid-turn steer when an active foreground turn is running with zero pending gates.
+    After a confirmed shim write, the driver includes the human prompt's stable `message_id` in the running turn's delivery updates. The daemon retains the prompt's distinct dispatch ID for idempotency and recovery. The steer stays within the current provider turn and goal iteration. Dispatch alone cannot establish whether the model followed the instruction.
   - `ACP`: Downgrades steer to high-priority non-destructive queueing (ahead of agent queues, zero `session/cancel`).
   - **Agent-origin messages (`PromptOrigin::Agent`)**: Always use non-interrupting FIFO queueing (`Steer` downgrades to `Queue`).
 - **Preserve-queue interrupt (`DriverCommand::InterruptAndDrainQueue`)**: Stops a stalled turn while keeping queued prompts intact; hard `Interrupt` cancels the turn and clears queued items.

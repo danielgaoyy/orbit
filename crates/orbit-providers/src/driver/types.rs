@@ -841,7 +841,7 @@ pub enum DriverEvent {
         model: Option<String>,
     },
     /// Authoritative delivery lifecycle transition for queued/dispatched/settled/dropped
-    /// agent-originated messages & finish notifications.
+    /// agent-originated messages, finish notifications and native mid-turn steers.
     PromptDeliveryUpdated {
         turn_id: String,
         message_ids: Vec<String>,

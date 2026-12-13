@@ -762,6 +762,14 @@ while True:
                     stok = parse_kv_tokens(extract_input_text(nparams)).get("ECHO", "")
                     if stok:
                         reply_tokens.append(stok)
+                        if kv.get("STEER_PROGRESS") == "1":
+                            emit({"method": "item/completed", "params": {"item": {
+                                "id": item_id, "type": "agentMessage", "text": f"STREAMING={reply_tokens[-2]}",
+                            }}})
+                            item_id = f"msg_{turn_seq}_{len(reply_tokens)}"
+                            emit({"method": "item/agentMessage/delta", "params": {
+                                "itemId": item_id, "delta": f"STREAMING={stok}",
+                            }})
 
         if interrupted:
             continue

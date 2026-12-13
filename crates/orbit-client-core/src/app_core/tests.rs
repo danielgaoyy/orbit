@@ -10368,6 +10368,121 @@ fn waiting_timer_is_not_active_subagent_and_sets_has_armed_timers() {
 }
 
 #[test]
+fn native_steer_routes_goal_progress_on_late_delivery_and_history_replay() {
+    use orbit_protocol::AgentMessageDeliveryStatus;
+
+    let core = core_with_stage_turns(0);
+    let event = |seq, tid: &str, payload| TimelineEvent {
+        seq,
+        epoch: 1,
+        agent_id: "ag_win".into(),
+        turn_id: Some(tid.into()),
+        timestamp: Utc::now(),
+        payload,
+    };
+    let prompt = |id: &str| TimelinePayload::UserPrompt {
+        message_id: id.into(),
+        text: id.into(),
+        badges: if id == "objective" {
+            vec![PromptBadge {
+                kind: "slash".into(),
+                label: "/goal".into(),
+                path: None,
+            }]
+        } else {
+            vec![]
+        },
+    };
+    let delivery = |id: &str, status| TimelinePayload::AgentMessageDeliveryUpdated {
+        message_id: id.into(),
+        status,
+        delivery_turn_id: Some("running".into()),
+        blocking_turn_id: None,
+        timestamp_ms: 1000,
+    };
+    let reply = |id: &str| TimelinePayload::AssistantMessage {
+        item_id: id.into(),
+        text: id.into(),
+        streaming: false,
+    };
+    let tool = |status| TimelinePayload::ToolCall {
+        call_id: "tool".into(),
+        status,
+        detail: ToolCallDetail::Search {
+            query: "test".into(),
+            scope: None,
+        },
+        background_task: None,
+    };
+    let events = [
+        event(1, "running", prompt("objective")),
+        event(2, "running", reply("before")),
+        event(3, "dispatch", prompt("steer")),
+        event(4, "running", tool(ToolCallStatus::Running)),
+        event(
+            5,
+            "running",
+            delivery("steer", AgentMessageDeliveryStatus::Dispatched),
+        ),
+        event(6, "running", tool(ToolCallStatus::Completed)),
+        event(7, "other", prompt("queued")),
+        event(
+            8,
+            "other",
+            delivery("queued", AgentMessageDeliveryStatus::Queued),
+        ),
+        event(9, "running", reply("after")),
+        event(
+            10,
+            "running",
+            delivery("steer", AgentMessageDeliveryStatus::Settled),
+        ),
+    ];
+    let push = |ev: &TimelineEvent| {
+        core.handle_inbound_wire(
+            "h_win",
+            WireMessage::TimelineLive {
+                event: Box::new(ev.clone()),
+            },
+        )
+    };
+    for ev in &events[..4] {
+        push(ev);
+    }
+    let before = core.agent_stage("h_win", "ag_win");
+    assert!(before.turns[0].has_active_item);
+    assert!(!before.turns[1].has_visible_body);
+
+    push(&events[4]);
+    let delta = core.agent_stage_delta("h_win", "ag_win", before.revision);
+    assert_eq!(delta.replace_from_turn_index, 0);
+    assert!(!delta.changed_turns[0].has_active_item);
+    assert!(delta.changed_turns[1].has_active_item);
+    let update = core.agent_timeline_delta("h_win", "ag_win", 4);
+    assert!(matches!(update.upserted_items.as_slice(),
+        [TimelineItemView::UserPrompt { seq: 3, turn_id: Some(tid), .. }] if tid == "running"));
+
+    for ev in &events[5..] {
+        push(ev);
+        let _ = core.agent_stage("h_win", "ag_win");
+    }
+    let live = core.agent_stage("h_win", "ag_win");
+    let projected = project_timeline_items(&events, None);
+    let replay = stage::process_timeline_turns_slice(&projected, 0, 0, None);
+    for turns in [&live.turns, &replay.turns] {
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].footer_reply_text.as_deref(), Some("before"));
+        assert_eq!(turns[1].anchor_seq, 3);
+        assert_eq!(turns[1].footer_reply_text.as_deref(), Some("after"));
+        assert!(matches!(
+            turns[1].folded_steps.as_slice(),
+            [TimelineItemView::ToolCall { status: ToolCallStatus::Completed, call_id, .. }] if call_id == "tool"
+        ));
+        assert!(!turns[2].has_visible_body);
+    }
+}
+
+#[test]
 fn agent_message_delivery_updates_fold_in_place_across_stage_and_stage_delta() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("open core");
     let now = Utc::now();

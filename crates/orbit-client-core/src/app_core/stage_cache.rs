@@ -566,6 +566,7 @@ pub(super) fn dirty_index_for_event<E: std::borrow::Borrow<TimelineEvent>>(
                 matches!(
                     &e.borrow().payload,
                     TimelinePayload::AgentMessage { message_id: mid, .. }
+                    | TimelinePayload::UserPrompt { message_id: mid, .. }
                         if mid == message_id
                 )
             })
@@ -1088,7 +1089,7 @@ impl OrbitAppCore {
                     .is_some_and(|c| raw_events.len() < c.rendered_by_event.len());
 
             // Only scan `raw_events` for gate resolutions / delivery updates when the slice of
-            // events being rendered actually contains gate requests or agent messages.
+            // events being rendered actually contains gate requests or prompt openers.
             let render_slice: &[Arc<TimelineEvent>] = if force_full {
                 &raw_events
             } else if let Some(dirty_idx) = dirty_state.dirty_from_event_idx {
@@ -1106,9 +1107,12 @@ impl OrbitAppCore {
                         | TimelinePayload::QuestionRequest { .. }
                 )
             });
-            let need_delivery_map = render_slice
-                .iter()
-                .any(|ev| matches!(ev.payload, TimelinePayload::AgentMessage { .. }));
+            let need_delivery_map = render_slice.iter().any(|ev| {
+                matches!(
+                    ev.payload,
+                    TimelinePayload::AgentMessage { .. } | TimelinePayload::UserPrompt { .. }
+                )
+            });
             let (all_resolved_perms, all_resolved_questions) = if need_gate_maps {
                 collect_resolved_gates(&raw_events)
             } else {
@@ -1162,6 +1166,7 @@ impl OrbitAppCore {
                             && !matches!(
                                 &ev.payload,
                                 TimelinePayload::AgentMessage { message_id, .. }
+                                | TimelinePayload::UserPrompt { message_id, .. }
                                     if delivery_updates.contains_key(message_id)
                             )
                             && let Some((prefix, prev)) = suffix_reuse_prefix
@@ -2625,15 +2630,16 @@ impl OrbitAppCore {
             for (ev_idx, ev) in events.iter().enumerate() {
                 let is_local_notice =
                     ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
-                let is_updated_agent_msg = matches!(
+                let is_updated_prompt = matches!(
                     &ev.payload,
                     TimelinePayload::AgentMessage { message_id, .. }
+                    | TimelinePayload::UserPrompt { message_id, .. }
                         if touched_delivery_ids.contains(message_id)
                 );
                 if effective_since_seq > 0
                     && ev.seq <= effective_since_seq
                     && !is_local_notice
-                    && !is_updated_agent_msg
+                    && !is_updated_prompt
                 {
                     continue;
                 }

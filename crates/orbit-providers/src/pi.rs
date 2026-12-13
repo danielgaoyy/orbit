@@ -2150,22 +2150,16 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
                             }
                             return true;
                         }
-                        state.core.seen_prompt_ids.record(message_id.as_deref());
-                        if let Some(ref receipt) = delivery_receipt {
-                            receipt.acknowledge_without_activating(message_id.clone());
-                        }
                         state
                             .core
-                            .active_turn_message_ids
-                            .extend(message_ids.iter().cloned());
-                        emit_prompt_delivery(
-                            &state.evt_tx,
-                            &blocking_tid,
-                            &message_ids,
-                            AgentMessageDeliveryStatus::Dispatched,
-                            None,
-                        )
-                        .await;
+                            .confirm_mid_turn_injection(
+                                &state.evt_tx,
+                                &blocking_tid,
+                                message_id,
+                                message_ids,
+                                delivery_receipt.as_ref(),
+                            )
+                            .await;
                         return true;
                     }
                     ActiveTurnBehavior::Queue => {

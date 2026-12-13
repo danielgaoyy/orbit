@@ -252,6 +252,60 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
     )
     .await;
 
+    // Each steer starts a new visible segment of the SAME Codex turn. Check placement,
+    // not just the presence of the reply somewhere in the conversation.
+    core.send_prompt(
+        &host_id,
+        &agent_id,
+        "ECHO=BASE STEER_PROGRESS=1 SLEEP_MS=3000",
+    );
+    for (previous, next) in [("BASE", "FIRST"), ("FIRST", "CORRECTION")] {
+        wait_stage_text(
+            &core,
+            &host_id,
+            &agent_id,
+            &format!("STREAMING={previous}"),
+            Duration::from_secs(10),
+            "Codex must stream progress before the next steer",
+        )
+        .await;
+        let stage = core.agent_stage(&host_id, &agent_id);
+        let tail = stage.turns.last().expect("current Codex prompt");
+        assert!(turn_user_prompt_text(tail).contains(&format!("ECHO={previous}")));
+        assert_eq!(turn_reply_texts(tail), [format!("STREAMING={previous}")]);
+        core.send_prompt_with_behavior(
+            &host_id,
+            &agent_id,
+            &format!("ECHO={next}"),
+            None,
+            Vec::new(),
+            orbit_protocol::ActiveTurnBehavior::Steer,
+        );
+    }
+    let answer = "REPLY=BASE+FIRST+CORRECTION";
+    wait_stage_settled(
+        &core,
+        &host_id,
+        &agent_id,
+        answer,
+        Duration::from_secs(10),
+        "Both steers must reach the original Codex turn",
+    )
+    .await;
+    let steered = core.agent_stage(&host_id, &agent_id);
+    let mut tail = steered.turns.iter().rev();
+    let correction = tail.next().expect("correction");
+    assert_eq!(turn_user_prompt_text(correction), "ECHO=CORRECTION");
+    assert_eq!(turn_reply_texts(correction), [answer]);
+    assert_eq!(
+        turn_reply_texts(tail.next().expect("first steer")),
+        ["STREAMING=FIRST"]
+    );
+    assert_eq!(
+        turn_reply_texts(tail.next().expect("original prompt")),
+        ["STREAMING=BASE"]
+    );
+
     // Slow turn -> interrupt replacement
     core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_SLOW SLEEP_MS=4000");
     wait_stage_text(

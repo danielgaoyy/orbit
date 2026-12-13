@@ -423,6 +423,35 @@ impl ActorRuntimeCore {
         }
     }
 
+    /// A native injection keeps the running turn alive. Human prompts have a single
+    /// dispatch ID instead of a batch of notification IDs. Publish its delivery too,
+    /// so clients can associate the prompt with the turn that actually received it.
+    pub(crate) async fn confirm_mid_turn_injection(
+        &mut self,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+        target_turn_id: &str,
+        message_id: Option<String>,
+        mut message_ids: Vec<String>,
+        receipt: Option<&PromptDeliveryReceipt>,
+    ) {
+        self.seen_prompt_ids.record(message_id.as_deref());
+        if let Some(receipt) = receipt {
+            receipt.acknowledge_without_activating(message_id.clone());
+        }
+        if message_ids.is_empty() {
+            message_ids.extend(message_id);
+        }
+        emit_prompt_delivery(
+            evt_tx,
+            target_turn_id,
+            &message_ids,
+            AgentMessageDeliveryStatus::Dispatched,
+            None,
+        )
+        .await;
+        self.active_turn_message_ids.extend(message_ids);
+    }
+
     /// Runs the `SendPrompt` entry gate (`try_begin_dispatch` + `seen_prompt_ids` dedup).
     /// Returns `false` if the command was already cancelled or deduplicated and should be skipped.
     pub(crate) fn check_send_prompt_entry(
@@ -635,15 +664,11 @@ impl ActorRuntimeCore {
         {
             ConfirmUncertainOutcome::PromoteNow(u) => {
                 if u.is_mid_turn_inject {
-                    self.seen_prompt_ids.record(u.message_id.as_deref());
-                    self.active_turn_message_ids
-                        .extend(u.message_ids.iter().cloned());
-                    let target_tid = active_turn_fallback.unwrap_or(&u.turn_id);
-                    emit_prompt_delivery(
+                    self.confirm_mid_turn_injection(
                         evt_tx,
-                        target_tid,
-                        &u.message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
+                        active_turn_fallback.unwrap_or(&u.turn_id),
+                        u.message_id,
+                        u.message_ids,
                         None,
                     )
                     .await;

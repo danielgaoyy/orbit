@@ -2104,6 +2104,25 @@ pub(crate) fn render_timeline_event_view(
                     code_highlight_cap,
                 )
             });
+            // A native steer opens a new visible segment, but subsequent items still
+            // carry the running turn's ID. Only redirect on confirmed delivery, never
+            // just because the user submitted a prompt while the agent was busy.
+            let turn_id = delivery_updates
+                .get(message_id)
+                .filter(|delivery| {
+                    matches!(
+                        delivery.delivery_status,
+                        Some(
+                            AgentMessageDeliveryStatus::Dispatched
+                                | AgentMessageDeliveryStatus::Settled
+                        )
+                    )
+                })
+                .and_then(|delivery| delivery.delivery_turn_id.as_deref())
+                .map(str::trim)
+                .filter(|tid| !tid.is_empty())
+                .map(ToOwned::to_owned)
+                .or(turn_id);
             Some(TimelineItemView::UserPrompt {
                 seq: ev.seq,
                 turn_id,

@@ -31,6 +31,7 @@ import { OrbitAgentListItem } from '../common/OrbitAgentListItem';
 import { formatCompactSidebarHostLabel } from '../shell/TopBarDisplayModel';
 import {
   OrbitPullRefreshController,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from '../settings/OrbitSettingsNavModel';
 import {
@@ -292,7 +293,8 @@ struct OrbitArchivedSessionsBody {
                 this.selectedHostFilter.length === 0 ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
               )
             )
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD, maxWidth: 200 })
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
             .border({
               width: OrbitTokens.HAIRLINE,
@@ -315,7 +317,8 @@ struct OrbitArchivedSessionsBody {
                     this.selectedHostFilter === chip.hostId ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
                   )
                 )
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD, maxWidth: 200 })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                 .border({
                   width: OrbitTokens.HAIRLINE,
@@ -352,7 +355,8 @@ struct OrbitArchivedSessionsBody {
                 this.selectedProjectFilter.length === 0 ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.listCard
               )
             )
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD, maxWidth: 200 })
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 5, bottom: 5 })
             .border({
               width: OrbitTokens.HAIRLINE,
@@ -374,7 +378,8 @@ struct OrbitArchivedSessionsBody {
                     this.selectedProjectFilter === projName ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.listCard
                   )
                 )
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD, maxWidth: 200 })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 5, bottom: 5 })
                 .border({
                   width: OrbitTokens.HAIRLINE,
@@ -575,6 +580,7 @@ struct OrbitArchivedSessionsBody {
                   { type: ButtonType.Normal, stateEffect: true }
                 )
                   .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusDanger, Color.Transparent))
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                   .borderRadius(OrbitTokens.RADIUS_SM)
                   .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
                   .padding({
@@ -596,8 +602,12 @@ struct OrbitArchivedSessionsBody {
           }
           .width('100%')
           .padding({
-            left: OrbitTokens.SPACE_LG + (this.embeddedInSettingsNav ? 0 : this.store.safeLeftVp),
-            right: OrbitTokens.SPACE_LG + (this.embeddedInSettingsNav ? 0 : this.store.safeRightVp),
+            left: OrbitTokens.SPACE_LG + (
+              this.embeddedInSettingsNav
+                ? resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp)
+                : this.store.safeLeftVp
+            ),
+            right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
             bottom: OrbitTokens.SPACE_XS
           })

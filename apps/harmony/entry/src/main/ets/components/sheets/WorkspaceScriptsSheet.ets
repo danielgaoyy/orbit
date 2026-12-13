@@ -359,11 +359,16 @@ export struct WorkspaceScriptsSheet {
                               .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .wordBreak(WordBreak.BREAK_ALL)
+                              .constraintSize({ minWidth: 0 })
                               .flexShrink(1)
                           }
+                          .width('100%')
+                          .justifyContent(FlexAlign.Start)
                           .alignItems(VerticalAlign.Center)
+                          .clip(true)
                         }
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT })
                         .padding({
                           left: 0,
                           right: OrbitTokens.SPACE_XS,
@@ -372,7 +377,8 @@ export struct WorkspaceScriptsSheet {
                         })
                         .borderRadius(OrbitTokens.RADIUS_SM)
                         .backgroundColor(Color.Transparent)
-                        .flexShrink(1)
+                        .clip(true)
+                        .layoutWeight(1)
                         .onClick((): void => {
                           this.openScriptProxyUrl(ri.item.proxyUrl);
                         })

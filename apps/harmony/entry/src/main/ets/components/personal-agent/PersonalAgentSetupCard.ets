@@ -503,11 +503,14 @@ export struct PersonalAgentSetupCard {
                           )
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ minWidth: 0 })
                           .flexShrink(1)
                       }
+                      .constraintSize({ maxWidth: '100%' })
                       .alignItems(VerticalAlign.Center)
+                      .clip(true)
                     }
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                     .padding({
                       left: OrbitTokens.SPACE_MD,
                       right: OrbitTokens.SPACE_MD,
@@ -569,7 +572,7 @@ export struct PersonalAgentSetupCard {
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                 .padding({
                   left: OrbitTokens.SPACE_MD,
                   right: OrbitTokens.SPACE_MD,
@@ -612,7 +615,7 @@ export struct PersonalAgentSetupCard {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                     }
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                     .padding({
                       left: OrbitTokens.SPACE_MD,
                       right: OrbitTokens.SPACE_MD,

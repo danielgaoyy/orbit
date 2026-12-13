@@ -39,6 +39,7 @@ import {
   OrbitSettingsRequestGuard,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
@@ -1167,7 +1168,7 @@ export struct OrbitSettingsPermissionsGuardianPage {
           .width('100%')
           .height('100%')
           .padding({
-            left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+            left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
             right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
             bottom: this.store.keyboardHeightVp > 0

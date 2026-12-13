@@ -2251,12 +2251,18 @@ export struct StreamStage {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .ellipsisMode(EllipsisMode.CENTER)
+                .constraintSize({ minWidth: 0 })
                 .flexShrink(1)
             }
             .alignItems(VerticalAlign.Center)
+            .constraintSize({ minWidth: 0 })
+            .clip(true)
             .flexShrink(1)
           }
+          .width('100%')
+          .justifyContent(FlexAlign.Center)
           .constraintSize({ maxWidth: '100%' })
+          .clip(true)
           .accessibilityGroup(true)
           .margin({ top: OrbitTokens.SPACE_SM })
           .alignItems(VerticalAlign.Center)

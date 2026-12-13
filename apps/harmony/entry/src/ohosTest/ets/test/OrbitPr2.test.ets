@@ -183,6 +183,9 @@ import {
   resolveTopBarSubtitleParts
 } from '../../../main/ets/components/shell/TopBarDisplayModel';
 import {
+  resolveSettingsDetailSafeLeftVp
+} from '../../../main/ets/components/settings/OrbitSettingsNavModel';
+import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
   ORBIT_DRAWER_SWIPE_CLICK_SUPPRESS_MS,
   OrbitDrawerCompetingRecognizerSnapshot,
@@ -2632,6 +2635,10 @@ export default function orbitPr2Test(): void {
       expect(wtParts.separator).assertEqual('·');
       expect(wtParts.trailingText).assertEqual('feat/harmony-header');
       expect(wtParts.trailingIsSelectProject).assertFalse();
+      expect(wtParts.leadingFlexShrink > wtParts.trailingFlexShrink).assertTrue();
+      expect(wtParts.trailingFlexShrink > 0).assertTrue();
+      expect(wtParts.leadingMinWidthVp).assertEqual(0);
+      expect(wtParts.trailingMinWidthVp).assertEqual(0);
 
       const repoBranch = resolveTopBarDisplayModel({
         hasPairedHosts: true,
@@ -2653,6 +2660,15 @@ export default function orbitPr2Test(): void {
       expect(rbParts.leadingText).assertEqual('orbit');
       expect(rbParts.separator).assertEqual('·');
       expect(rbParts.trailingText).assertEqual('main');
+      // Short/short pairs must still remain shrinkable (never 0/0 deadlock on narrow headers)
+      expect(rbParts.leadingFlexShrink > 0).assertTrue();
+      expect(rbParts.trailingFlexShrink > 0).assertTrue();
+
+      // Settings detail split-mode safe-area symmetry
+      expect(resolveSettingsDetailSafeLeftVp('sm', 24)).assertEqual(24);
+      expect(resolveSettingsDetailSafeLeftVp('md', 24)).assertEqual(0);
+      expect(resolveSettingsDetailSafeLeftVp('lg', 24)).assertEqual(0);
+      expect(resolveSettingsDetailSafeLeftVp('sm', -4)).assertEqual(0);
     });
 
     it('compacts sidebar host labels with collision safety and balances project row shrink specs', 0, () => {

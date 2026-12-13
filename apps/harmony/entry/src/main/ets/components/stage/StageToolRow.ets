@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import {
   AgentCardDto,
   DiffLineDto,
@@ -1327,15 +1328,25 @@ export struct StageToolRow {
             })
         }
 
-        Row({ space: OrbitTokens.SPACE_SM }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          justifyContent: FlexAlign.End,
+          alignItems: ItemAlign.Center,
+          space: {
+            main: LengthMetrics.vp(OrbitTokens.SPACE_SM),
+            cross: LengthMetrics.vp(OrbitTokens.SPACE_XS)
+          }
+        }) {
           if (this.hasOpenPathAction) {
             Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(
                 orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
               )
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
               .constraintSize({
                 minWidth: OrbitTokens.HIT_COMPACT,
-                minHeight: OrbitTokens.CONTROL_PILL_MD
+                minHeight: OrbitTokens.CONTROL_PILL_MD,
+                maxWidth: '100%'
               })
               .padding({
                 left: OrbitTokens.SPACE_MD,
@@ -1369,9 +1380,11 @@ export struct StageToolRow {
             .attributeModifier(
               orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
             )
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .constraintSize({
               minWidth: OrbitTokens.HIT_COMPACT,
-              minHeight: OrbitTokens.CONTROL_PILL_MD
+              minHeight: OrbitTokens.CONTROL_PILL_MD,
+              maxWidth: '100%'
             })
             .padding({
               left: OrbitTokens.SPACE_MD,
@@ -1397,8 +1410,6 @@ export struct StageToolRow {
           width: { top: OrbitTokens.HAIRLINE },
           color: ORBIT_COLOR.hairline
         })
-        .alignItems(VerticalAlign.Center)
-        .justifyContent(FlexAlign.End)
       }
       .width('100%')
       .backgroundColor(ORBIT_COLOR.code)

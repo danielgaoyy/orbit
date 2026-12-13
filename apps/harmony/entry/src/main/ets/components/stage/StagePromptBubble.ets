@@ -1600,6 +1600,7 @@ export struct StagePromptBubble {
             }
           }
           .constraintSize({ maxWidth: '86%' })
+          .clip(true)
           .padding({
             right: this.deliveryStatusResource !== null ? OrbitTokens.SPACE_SM : OrbitTokens.SPACE_XS
           })

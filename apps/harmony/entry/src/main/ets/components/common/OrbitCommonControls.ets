@@ -1300,6 +1300,8 @@ export struct OrbitSheetHeader {
             .attributeModifier(orbitTextSheetTitle(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .constraintSize({ minWidth: 0 })
           if (this.hasSubtitle) {
             Text(this.subtitle)
               .attributeModifier(
@@ -1310,9 +1312,13 @@ export struct OrbitSheetHeader {
               .fontFeature('"tnum" 1')
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .constraintSize({ minWidth: 0 })
           }
         }
         .alignItems(HorizontalAlign.Start)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .layoutWeight(1)
 
         if (this.trailingActions !== undefined && this.showTrailingActions) {

@@ -36,6 +36,7 @@ import {
   OrbitSettingsControlBinding,
   createSettingsControlBinding,
   isSettingsControlBindingActive,
+  resolveSettingsDetailSafeLeftVp,
   settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
@@ -93,6 +94,7 @@ struct OrbitSettingsQrCard {
           .attributeModifier(
             orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
           )
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
           .layoutWeight(1)
@@ -105,6 +107,7 @@ struct OrbitSettingsQrCard {
           .attributeModifier(
             orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface)
           )
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
           .flexShrink(0)
@@ -268,11 +271,14 @@ export struct OrbitSettingsHostsPage {
                   top: OrbitTokens.SPACE_SM,
                   bottom: OrbitTokens.SPACE_SM
                 })
+                .justifyContent(FlexAlign.Start)
                 .alignItems(VerticalAlign.Center)
               }
+              .width('100%')
             } else {
-              Repeat<HostsRowBinding>(this.boundHosts)
-                .each((ri: RepeatItem<HostsRowBinding>): void => {
+              ForEach(
+                this.boundHosts,
+                (entry: HostsRowBinding): void => {
                   ListItem() {
                     Row({ space: OrbitTokens.SPACE_MD }) {
                       Row() {
@@ -280,7 +286,7 @@ export struct OrbitSettingsHostsPage {
                           .width(8)
                           .height(8)
                           .borderRadius(4)
-                          .backgroundColor(resolveHostStatusColor(ri.item.host, this.store))
+                          .backgroundColor(resolveHostStatusColor(entry.host, this.store))
                       }
                       .width(HOST_ICON_SLOT_VP)
                       .justifyContent(FlexAlign.Center)
@@ -288,16 +294,18 @@ export struct OrbitSettingsHostsPage {
 
                       Column({ space: 2 }) {
                         Row({ space: 6 }) {
-                          Text(ri.item.host.display_name)
+                          Text(entry.host.display_name)
                             .attributeModifier(
                               orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium)
                             )
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .wordBreak(WordBreak.BREAK_ALL)
+                            .constraintSize({ minWidth: 0 })
                             .flexShrink(1)
 
-                          if (ri.item.host.host_id === this.store.selectedHostId && this.store.hosts.length > 1) {
+                          if (entry.host.host_id === this.store.selectedHostId && this.store.hosts.length > 1) {
                             Text($r('app.string.settings_hosts_active_badge'))
                               .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -308,17 +316,21 @@ export struct OrbitSettingsHostsPage {
                               .backgroundColor(ORBIT_COLOR.subtleSurface)
                           }
                         }
+                        .width('100%')
+                        .justifyContent(FlexAlign.Start)
                         .alignItems(VerticalAlign.Center)
+                        .clip(true)
 
                         Row({ space: 4 }) {
-                          Text(connectionStateResource(ri.item.host.connection_state, ri.item.host.via_ssh_tunnel))
+                          Text(connectionStateResource(entry.host.connection_state, entry.host.via_ssh_tunnel))
                             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .constraintSize({ minWidth: 0 })
                             .flexShrink(1)
-                          if (ri.item.host.last_ping_ms !== null) {
-                            Text(`· ${ri.item.host.last_ping_ms} ms`)
+                          if (entry.host.last_ping_ms !== null) {
+                            Text(`· ${entry.host.last_ping_ms} ms`)
                               .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                               .fontFeature('"tnum" 1')
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -326,9 +338,14 @@ export struct OrbitSettingsHostsPage {
                               .flexShrink(0)
                           }
                         }
+                        .width('100%')
+                        .justifyContent(FlexAlign.Start)
                         .alignItems(VerticalAlign.Center)
+                        .clip(true)
                       }
                       .alignItems(HorizontalAlign.Start)
+                      .constraintSize({ minWidth: 0 })
+                      .clip(true)
                       .layoutWeight(1)
 
                       SymbolGlyph($r('sys.symbol.chevron_right'))
@@ -348,25 +365,27 @@ export struct OrbitSettingsHostsPage {
                       top: OrbitTokens.SPACE_SM,
                       bottom: OrbitTokens.SPACE_SM
                     })
+                    .justifyContent(FlexAlign.Start)
                     .alignItems(VerticalAlign.Center)
                     .focusable(true)
                     .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
                     .hoverEffect(HoverEffect.Highlight)
                     .accessibilityGroup(true)
                     .accessibilityRole(AccessibilityRoleType.BUTTON)
-                    .accessibilitySelected(ri.item.host.host_id === this.store.selectedHostId)
+                    .accessibilitySelected(entry.host.host_id === this.store.selectedHostId)
                     .onClick((): void => {
-                      if (!this.isHostsControlActive(ri.item.control)) {
+                      if (!this.isHostsControlActive(entry.control)) {
                         return;
                       }
                       this.store.triggerHapticPreset('selection');
-                      this.onSelectHostDetail(ri.item.host.host_id);
+                      this.onSelectHostDetail(entry.host.host_id);
                     })
                   }
-                })
-                .key((entry: HostsRowBinding): string =>
-                  `settings_host_${entry.control.renderKey}_${entry.host.host_id}`
-                )
+                  .width('100%')
+                },
+                (entry: HostsRowBinding): string =>
+                  `settings_host_${entry.control.renderKey}_${entry.host.host_id}_${entry.host.display_name}_${entry.host.connection_state}_${entry.host.last_ping_ms ?? -1}`
+              )
             }
 
             ForEach(
@@ -392,6 +411,9 @@ export struct OrbitSettingsHostsPage {
                         orbitTextSubhead(ORBIT_COLOR.accentPrimary, FontWeight.Medium)
                       )
                       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ minWidth: 0 })
                       .layoutWeight(1)
                       .textAlign(TextAlign.Start)
 
@@ -412,6 +434,7 @@ export struct OrbitSettingsHostsPage {
                     top: OrbitTokens.SPACE_SM,
                     bottom: OrbitTokens.SPACE_SM
                   })
+                  .justifyContent(FlexAlign.Start)
                   .alignItems(VerticalAlign.Center)
                   .focusable(true)
                   .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
@@ -426,10 +449,12 @@ export struct OrbitSettingsHostsPage {
                     this.onOpenPairHost();
                   })
                 }
+                .width('100%')
               },
               (ctrl: OrbitSettingsControlBinding): string => `hosts_pair_${ctrl.renderKey}`
             )
           }
+          .width('100%')
           .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
           .clip(true)
@@ -538,7 +563,7 @@ export struct OrbitSettingsHostsPage {
         .width('100%')
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_XS,
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
@@ -904,6 +929,7 @@ export struct OrbitSettingsHostDetailPage {
                         .attributeModifier(
                           orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
                         )
+                        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                         .padding({
                           left: OrbitTokens.SPACE_MD,
@@ -1069,6 +1095,9 @@ export struct OrbitSettingsHostDetailPage {
                       Text($r('app.string.settings_upgrade_daemon'))
                         .attributeModifier(orbitTextSubhead(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ minWidth: 0 })
                         .textAlign(TextAlign.Start)
                         .layoutWeight(1)
                     }
@@ -1106,6 +1135,9 @@ export struct OrbitSettingsHostDetailPage {
                         Text($r('app.string.settings_switch_host'))
                           .attributeModifier(orbitTextSubhead(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ minWidth: 0 })
                           .textAlign(TextAlign.Start)
                           .layoutWeight(1)
                       }
@@ -1495,7 +1527,7 @@ export struct OrbitSettingsHostDetailPage {
           .width('100%')
           .height('100%')
           .padding({
-            left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+            left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
             right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
             top: OrbitTokens.SPACE_XS,
             bottom: this.store.keyboardHeightVp > 0
@@ -1750,7 +1782,7 @@ export struct OrbitSettingsPairHostPage {
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: this.store.keyboardHeightVp > 0
@@ -2227,6 +2259,7 @@ export struct OrbitSettingsCloudSyncPage {
                         Row({ space: OrbitTokens.SPACE_SM }) {
                           Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
                             .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
+                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                             .layoutWeight(1)
@@ -2244,6 +2277,7 @@ export struct OrbitSettingsCloudSyncPage {
                             .attributeModifier(
                               orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                             )
+                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                             .layoutWeight(1)
@@ -2527,6 +2561,7 @@ export struct OrbitSettingsCloudSyncPage {
                             .attributeModifier(
                               orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                             )
+                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                             .layoutWeight(1)
@@ -2542,6 +2577,7 @@ export struct OrbitSettingsCloudSyncPage {
                             })
                           Button($r('app.string.sync_scan_device_link'), { type: ButtonType.Capsule, stateEffect: true })
                             .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
+                            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                             .layoutWeight(1)
@@ -2592,7 +2628,7 @@ export struct OrbitSettingsCloudSyncPage {
         .width('100%')
         .height('100%')
         .padding({
-          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          left: OrbitTokens.SPACE_LG + resolveSettingsDetailSafeLeftVp(this.store.shellStore.breakpoint, this.store.safeLeftVp),
           right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
           top: OrbitTokens.SPACE_MD,
           bottom: this.store.keyboardHeightVp > 0

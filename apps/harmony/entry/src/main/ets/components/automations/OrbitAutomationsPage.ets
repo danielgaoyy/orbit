@@ -1989,8 +1989,11 @@ export struct OrbitAutomationsPage {
     Row({ space: OrbitTokens.SPACE_MD }) {
       Text(labelRes)
         .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .constraintSize({ maxWidth: '45%' })
         .flexShrink(0)
-      Blank()
       Text(valText)
         .attributeModifier(
           mono
@@ -2002,7 +2005,8 @@ export struct OrbitAutomationsPage {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .textAlign(TextAlign.End)
-        .constraintSize({ maxWidth: '68%' })
+        .constraintSize({ minWidth: 0 })
+        .layoutWeight(1)
     }
     .width('100%')
     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })

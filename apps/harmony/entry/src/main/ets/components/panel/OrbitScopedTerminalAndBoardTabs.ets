@@ -2174,6 +2174,8 @@ export struct OrbitScopedBoardTabView {
                 .fontFeature('"tnum" 1')
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minWidth: 0 })
+                .flexShrink(1)
               if (this.boardDraft !== this.boardData.content) {
                 Row()
                   .width(OrbitTokens.DOT_SIZE)
@@ -2184,7 +2186,10 @@ export struct OrbitScopedBoardTabView {
               }
             }
             .layoutWeight(1)
+            .constraintSize({ minWidth: 0 })
+            .justifyContent(FlexAlign.Start)
             .alignItems(VerticalAlign.Center)
+            .clip(true)
 
             Row({ space: OrbitTokens.SPACE_XS }) {
               Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
@@ -2532,6 +2537,9 @@ export struct OrbitScopedBoardTabView {
                 Row({ space: OrbitTokens.SPACE_XS }) {
                   Text($r('app.string.board_conflictsTitle', this.conflictRows.length))
                     .attributeModifier(orbitTextSubhead(ORBIT_COLOR.statusWarning, FontWeight.Bold))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ minWidth: 0 })
                     .layoutWeight(1)
                   Button(
                     this.conflictRows.length > 1
@@ -2540,8 +2548,10 @@ export struct OrbitScopedBoardTabView {
                     { type: ButtonType.Capsule, stateEffect: true }
                   )
                     .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusWarning, ORBIT_COLOR.statusWarningSoft))
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .constraintSize({ minHeight: 28 })
                     .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .flexShrink(0)
                     .onClick((): void => {
                       if (this.boardData !== null) {
                         this.store.resolveWorkspaceConflict(this.boardData.workspaceId, null, null, this.tab.hostId);
@@ -2578,7 +2588,9 @@ export struct OrbitScopedBoardTabView {
                       }
                       .width(28)
                       .height(28)
+                      .responseRegion({ x: -6, y: -6, width: 40, height: 40 })
                       .backgroundColor(ORBIT_COLOR.statusWarningSoft)
+                      .flexShrink(0)
                       .accessibilityText($r('app.string.board_resolveConflictAction'))
                       .onClick((): void => {
                         if (this.boardData !== null) {

@@ -2151,6 +2151,7 @@ export struct AdaptiveWorkspace {
           spinnerSize: 10,
           tone: 'muted'
         })
+          .flexShrink(0)
       } else if (this.headerModel.degradedTone === 'danger') {
         Row()
           .width(OrbitTokens.DOT_SIZE)
@@ -2176,6 +2177,7 @@ export struct AdaptiveWorkspace {
           iconSize: 11,
           iconColor: this.store.palette.fgMuted
         })
+          .flexShrink(0)
           .accessibilityLevel('no')
       }
 
@@ -2217,6 +2219,7 @@ export struct AdaptiveWorkspace {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .wordBreak(WordBreak.BREAK_ALL)
+          .constraintSize({ minWidth: 0 })
           .flexShrink(1)
       }
 
@@ -2237,8 +2240,11 @@ export struct AdaptiveWorkspace {
           .accessibilityLevel('no')
       }
     }
-    .constraintSize({ maxWidth: '100%' })
+    .width('100%')
+    .constraintSize({ minWidth: 0, maxWidth: '100%' })
+    .justifyContent(FlexAlign.Start)
     .alignItems(VerticalAlign.Center)
+    .clip(true)
   }
 
   @Builder
@@ -2254,15 +2260,18 @@ export struct AdaptiveWorkspace {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .wordBreak(WordBreak.BREAK_ALL)
-        .constraintSize({ maxWidth: '100%' })
+        .width('100%')
+        .constraintSize({ minWidth: 0 })
 
       if (this.headerModel.subtitleKind !== 'none') {
         this.renderTopBarSubtitleRow()
       }
     }
-    .constraintSize({ maxWidth: '100%' })
+    .width('100%')
+    .constraintSize({ minWidth: 0, maxWidth: '100%' })
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Start)
+    .clip(true)
   }
 
   private handleTitleTouch(ev: TouchEvent): void {
@@ -2332,8 +2341,10 @@ export struct AdaptiveWorkspace {
           Column() {
             this.renderTopBarTitleContent()
           }
+          .width('100%')
           .padding({ left: 6, right: 6, top: 4, bottom: 4 })
           .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Start)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .backgroundColor(this.isTitlePressed ? this.store.palette.headerBtnPressed : Color.Transparent)
           .scale(
@@ -2343,10 +2354,11 @@ export struct AdaptiveWorkspace {
           )
           .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
           .constraintSize({
+            minWidth: 0,
             maxWidth: '100%',
-            minWidth: OrbitTokens.HIT_COMPACT,
             minHeight: OrbitTokens.HIT_COMPACT
           })
+          .clip(true)
           .accessibilityGroup(true)
           .accessibilityRole(AccessibilityRoleType.BUTTON)
           .accessibilityText($r('app.string.sidebar_pairHostAria'))
@@ -2360,6 +2372,8 @@ export struct AdaptiveWorkspace {
           })
         }
         .layoutWeight(1)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.Start)
         .hitTestBehavior(HitTestMode.Transparent)
@@ -2368,8 +2382,10 @@ export struct AdaptiveWorkspace {
           Column() {
             this.renderTopBarTitleContent()
           }
+          .width('100%')
           .padding({ left: 6, right: 6, top: 4, bottom: 4 })
           .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Start)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .backgroundColor(this.isTitlePressed ? this.store.palette.headerBtnPressed : Color.Transparent)
           .scale(
@@ -2379,10 +2395,11 @@ export struct AdaptiveWorkspace {
           )
           .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
           .constraintSize({
+            minWidth: 0,
             maxWidth: '100%',
-            minWidth: OrbitTokens.HIT_COMPACT,
             minHeight: OrbitTokens.HIT_COMPACT
           })
+          .clip(true)
           .accessibilityGroup(true)
           .accessibilityRole(AccessibilityRoleType.BUTTON)
           .accessibilityDescription($r('app.string.action_reconnect'))
@@ -2402,6 +2419,8 @@ export struct AdaptiveWorkspace {
           })
         }
         .layoutWeight(1)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.Start)
         .hitTestBehavior(HitTestMode.Transparent)
@@ -2410,8 +2429,10 @@ export struct AdaptiveWorkspace {
           Column() {
             this.renderTopBarTitleContent()
           }
+          .width('100%')
           .padding({ left: 6, right: 6, top: 4, bottom: 4 })
           .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Start)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .backgroundColor(
             this.isTitlePressed || this.isTitleMenuOpen
@@ -2425,10 +2446,11 @@ export struct AdaptiveWorkspace {
           )
           .animation(OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion))
           .constraintSize({
+            minWidth: 0,
             maxWidth: '100%',
-            minWidth: OrbitTokens.HIT_COMPACT,
             minHeight: OrbitTokens.HIT_COMPACT
           })
+          .clip(true)
           .accessibilityGroup(true)
           .accessibilityRole(AccessibilityRoleType.BUTTON)
           .accessibilitySelected(this.isTitleMenuOpen)
@@ -2449,6 +2471,8 @@ export struct AdaptiveWorkspace {
           )
         }
         .layoutWeight(1)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.Start)
         .hitTestBehavior(HitTestMode.Transparent)
@@ -2457,13 +2481,18 @@ export struct AdaptiveWorkspace {
           Column() {
             this.renderTopBarTitleContent()
           }
+          .width('100%')
           .padding({ left: 6, right: 6, top: 4, bottom: 4 })
-          .constraintSize({ maxWidth: '100%' })
+          .alignItems(HorizontalAlign.Start)
+          .constraintSize({ minWidth: 0, maxWidth: '100%' })
+          .clip(true)
           .accessibilityGroup(true)
           .accessibilityRole(AccessibilityRoleType.TITLE_BAR)
           .hitTestBehavior(HitTestMode.None)
         }
         .layoutWeight(1)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .alignItems(VerticalAlign.Center)
         .justifyContent(FlexAlign.Start)
         .hitTestBehavior(HitTestMode.Transparent)

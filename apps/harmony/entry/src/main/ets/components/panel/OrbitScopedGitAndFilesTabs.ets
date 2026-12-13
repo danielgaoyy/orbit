@@ -762,21 +762,27 @@ export struct OrbitScopedGitTabView {
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .ellipsisMode(EllipsisMode.CENTER)
+                      .constraintSize({ minWidth: 0 })
                       .layoutWeight(1)
 
                     if (ri.item.additions > 0) {
                       Text(`+${ri.item.additions}`)
                         .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDirect, FontWeight.Bold))
                         .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .flexShrink(0)
                     }
                     if (ri.item.deletions > 0) {
                       Text(`-${ri.item.deletions}`)
                         .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Bold))
                         .fontFeature('"tnum" 1')
+                        .maxLines(1)
+                        .flexShrink(0)
                     }
                   }
                   .layoutWeight(1)
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT })
+                  .clip(true)
                   .alignItems(VerticalAlign.Center)
                   .accessibilityGroup(true)
                   .onClick(() => {
@@ -789,8 +795,10 @@ export struct OrbitScopedGitTabView {
                       .attributeModifier(
                         orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
                       )
+                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                      .flexShrink(0)
                       .enabled(!this.writeBusy)
                       .onClick(() => {
                         const targetPath = this.resolveRowActionPath(ri.item.filePath);
@@ -805,8 +813,10 @@ export struct OrbitScopedGitTabView {
                     .attributeModifier(
                       orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft)
                     )
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                    .flexShrink(0)
                     .enabled(!this.writeBusy)
                     .onClick(() => {
                       const targetPath = this.resolveRowActionPath(ri.item.filePath);
@@ -1143,6 +1153,8 @@ export struct OrbitScopedGitTabView {
             .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .layoutWeight(1)
 
         Button(
@@ -1155,8 +1167,10 @@ export struct OrbitScopedGitTabView {
               this.stagedMode ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.subtleSurface
             )
           )
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: 112 })
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+          .flexShrink(0)
           .accessibilitySelected(this.stagedMode)
           .onClick(() => {
             this.stagedMode = !this.stagedMode;
@@ -1175,8 +1189,10 @@ export struct OrbitScopedGitTabView {
             { type: ButtonType.Capsule, stateEffect: true }
           )
             .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface))
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: 96 })
             .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+            .flexShrink(0)
             .onClick(() => {
               this.toggleCollapseExpandAll();
             })
@@ -1411,10 +1427,18 @@ export struct OrbitScopedGitTabView {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          Row({ space: OrbitTokens.SPACE_XS }) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            alignItems: ItemAlign.Center,
+            space: {
+              main: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              cross: LengthMetrics.vp(OrbitTokens.SPACE_XS)
+            }
+          }) {
             Button($r('app.string.git_rebase_continue'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
               .enabled(!this.writeBusy)
               .onClick(() => {
@@ -1424,7 +1448,8 @@ export struct OrbitScopedGitTabView {
               })
             Button($r('app.string.git_rebase_abort'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.listCard))
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
               .enabled(!this.writeBusy)
               .onClick(() => {
@@ -1805,10 +1830,19 @@ export struct OrbitScopedGitTabView {
             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
             .alignItems(VerticalAlign.Center)
 
-            Row({ space: OrbitTokens.SPACE_XS }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.End,
+              alignItems: ItemAlign.Center,
+              space: {
+                main: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+                cross: LengthMetrics.vp(OrbitTokens.SPACE_XS)
+              }
+            }) {
               Button($r('app.string.git_generate_message'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.accentPrimarySoft))
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                 .enabled(!this.writeBusy)
                 .onClick(() => {
@@ -1835,7 +1869,8 @@ export struct OrbitScopedGitTabView {
 
               Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill))
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
                 .enabled(!this.writeBusy && this.commitMessageInput.trim().length > 0)
                 .onClick(() => {
@@ -1865,8 +1900,6 @@ export struct OrbitScopedGitTabView {
                 })
             }
             .width('100%')
-            .justifyContent(FlexAlign.End)
-            .alignItems(VerticalAlign.Center)
           }
           .padding(OrbitTokens.SPACE_SM)
           .width('100%')
@@ -1924,11 +1957,16 @@ export struct OrbitScopedGitTabView {
                   )
                     .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                     .fontFeature('"tnum" 1')
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ minWidth: 0 })
                     .layoutWeight(1)
                   Button($r('app.string.action_open'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface))
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .flexShrink(0)
                     .onClick(() => {
                       const prUrl = (this.collabData.prStatus?.url ?? '').trim();
                       if (prUrl.length > 0) {
@@ -1943,8 +1981,10 @@ export struct OrbitScopedGitTabView {
                     })
                   Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface))
+                    .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                    .flexShrink(0)
                     .onClick(() => {
                       this.store.copyToClipboard(
                         this.collabData.prStatus?.url ?? '',

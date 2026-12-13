@@ -441,7 +441,7 @@ export struct OrbitScopedSideQuestionTabView {
               this.store.palette.recessed
             )
           )
-          .height(40)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .borderRadius(OrbitTokens.RADIUS_XL)
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .layoutWeight(1)

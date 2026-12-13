@@ -402,6 +402,8 @@ export struct OrbitSettingsRoot {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
+        .constraintSize({ minWidth: 0 })
+        .clip(true)
         .layoutWeight(1)
 
         if (!this.isSplitMode) {
@@ -500,7 +502,8 @@ export struct OrbitSettingsRoot {
                         : ORBIT_COLOR.listCard
                     )
                   )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: 200 })
                   .padding({
                     left: OrbitTokens.SPACE_MD,
                     right: OrbitTokens.SPACE_MD,

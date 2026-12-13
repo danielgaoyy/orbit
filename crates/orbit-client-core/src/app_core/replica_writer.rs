@@ -96,11 +96,46 @@ impl ReplicaWriter {
             let mut batch: Vec<ReplicaWriteOp> = Vec::with_capacity(64);
             while let Some(first) = rx.blocking_recv() {
                 batch.clear();
+                let mut should_coalesce_live =
+                    matches!(first, ReplicaWriteOp::UpsertTimelineLive { .. });
                 batch.push(first);
                 while batch.len() < 128 {
                     match rx.try_recv() {
-                        Ok(op) => batch.push(op),
+                        Ok(op) => {
+                            if matches!(op, ReplicaWriteOp::Flush(_)) {
+                                should_coalesce_live = false;
+                            }
+                            batch.push(op);
+                        }
                         Err(_) => break,
+                    }
+                }
+                // Micro-batch streaming live timeline chunks for 60ms on mobile to cut SQLite fsyncs
+                // by ~5-10x during token streaming, while bypassing immediately on Flush.
+                if should_coalesce_live && batch.len() < 128 {
+                    let deadline = std::time::Instant::now() + Duration::from_millis(60);
+                    while batch.len() < 128 {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(15)));
+                        let mut saw_flush = false;
+                        while batch.len() < 128 {
+                            match rx.try_recv() {
+                                Ok(op) => {
+                                    if matches!(op, ReplicaWriteOp::Flush(_)) {
+                                        saw_flush = true;
+                                    }
+                                    batch.push(op);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if saw_flush {
+                            break;
+                        }
                     }
                 }
                 execute_replica_batch(&store, &mut batch);

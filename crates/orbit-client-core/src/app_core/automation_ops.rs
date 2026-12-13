@@ -560,13 +560,27 @@ impl OrbitAppCore {
         days: u32,
     ) -> Result<UsageInsightsSnapshot, String> {
         let days = days.clamp(1, 90);
-        host_rpc!(
+        let cache_key = (host_id.to_string(), days);
+        if let Ok(cache) = self.usage_insights_cache.lock()
+            && let Some((fetched_at, snap)) = cache.get(&cache_key)
+            && fetched_at.elapsed() < USAGE_INSIGHTS_CACHE_TTL
+        {
+            return Ok(snap.clone());
+        }
+        let snapshot: UsageInsightsSnapshot = host_rpc!(
             self,
             host_id,
             15,
             "send usage insights request",
             |request_id| { WireMessage::GetUsageInsights { request_id, days } }
-        )
+        )?;
+        if let Ok(mut cache) = self.usage_insights_cache.lock() {
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(cache_key, (std::time::Instant::now(), snapshot.clone()));
+        }
+        Ok(snapshot)
     }
 
     pub async fn get_context_occupancy_on_host(

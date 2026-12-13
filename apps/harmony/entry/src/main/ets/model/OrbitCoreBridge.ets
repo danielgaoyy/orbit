@@ -1,7 +1,7 @@
 import { OrbitHarmonyCore } from 'liborbit_ohos.so';
-import { util } from '@kit.ArkTS';
 import { orbitLogInfo, orbitLogWarn } from './OrbitLogger';
 import { OrbitPerfProbe } from './OrbitPerfProbe';
+import { utf8BytesOf } from './helpers/OrbitCryptoFsHelpers';
 
 export interface OrbitBridgeOpenOutcome {
   core: OrbitHarmonyCore;
@@ -100,6 +100,9 @@ export class OrbitCoreBridge
   }
 
   private traceJsonSync(name: string, fn: () => string): string {
+    if (!OrbitPerfProbe.isEnabled()) {
+      return fn();
+    }
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     let payloadBytes = 0;
@@ -113,6 +116,9 @@ export class OrbitCoreBridge
   }
 
   private traceNullableStringSync(name: string, fn: () => string | null): string | null {
+    if (!OrbitPerfProbe.isEnabled()) {
+      return fn();
+    }
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     let payloadBytes = 0;
@@ -126,6 +132,9 @@ export class OrbitCoreBridge
   }
 
   private traceBoolSync(name: string, fn: () => boolean): boolean {
+    if (!OrbitPerfProbe.isEnabled()) {
+      return fn();
+    }
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     try {
@@ -136,6 +145,9 @@ export class OrbitCoreBridge
   }
 
   private traceNumberSync(name: string, fn: () => number): number {
+    if (!OrbitPerfProbe.isEnabled()) {
+      return fn();
+    }
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     try {
@@ -223,9 +235,27 @@ export class OrbitCoreBridge
     });
   }
 
+  public async onAppBackgroundAsync(): Promise<void> {
+    await this.traceVoidAsync('onAppBackgroundAsync', async (): Promise<void> => {
+      await this.core.onAppBackgroundAsync();
+    });
+  }
+
   public onNetworkChanged(): void {
     this.traceVoidSync('onNetworkChanged', 0, (): void => {
       this.core.onNetworkChanged();
+    });
+  }
+
+  public onNetworkStateChanged(isOnline: boolean, isCellular: boolean): void {
+    this.traceVoidSync('onNetworkStateChanged', 0, (): void => {
+      this.core.onNetworkStateChanged(isOnline, isCellular);
+    });
+  }
+
+  public onMemoryPressure(level: number): void {
+    this.traceVoidSync('onMemoryPressure', 0, (): void => {
+      this.core.onMemoryPressure(level);
     });
   }
 
@@ -873,6 +903,26 @@ export class OrbitCoreBridge
     });
   }
 
+  public async askSideQuestionAsync(
+    reqJson: string,
+    callback: (err: Error | null, payloadJson: string) => void
+  ): Promise<string> {
+    return await this.traceJsonAsync('askSideQuestionAsync', async (): Promise<string> => {
+      return await this.core.askSideQuestionAsync(
+        reqJson,
+        (err: Error | null, payloadJson: string): void => {
+          const metric = 'event.sideQuestion';
+          OrbitPerfProbe.begin(metric);
+          try {
+            callback(err, payloadJson);
+          } finally {
+            OrbitPerfProbe.end(metric, payloadJson.length);
+          }
+        }
+      );
+    });
+  }
+
   public async warmSideSessionJson(reqJson: string): Promise<string> {
     return await this.traceJsonAsync('warmSideSessionJson', async (): Promise<string> => {
       return await this.core.warmSideSessionJson(reqJson);
@@ -967,8 +1017,7 @@ export class OrbitCoreBridge
   }
 
   public sendTerminalUtf8(hostId: string, slot: number, text: string): void {
-    const encoder = new util.TextEncoder();
-    const bytes = encoder.encodeInto(text);
+    const bytes = utf8BytesOf(text);
     this.traceVoidSync('sendTerminalUtf8', bytes.byteLength, (): void => {
       this.core.sendTerminalBytes(hostId, slot, bytes);
     });

@@ -1,3 +1,4 @@
+import { OrbitScopedActionOutcome } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
@@ -100,8 +101,19 @@ export struct RenameWorkspaceSheet {
     this.submitSeq += 1;
     const seq = this.submitSeq;
     this.submitting = true;
-    const outcome = await this.store.renameWorkspace(cleanHost, cleanWs, cleanTitle);
+    let outcome: OrbitScopedActionOutcome<boolean> = await this.store
+      .renameWorkspace(cleanHost, cleanWs, cleanTitle)
+      .catch((err: Object): OrbitScopedActionOutcome<boolean> => {
+        const detail = err instanceof Error ? err.message.trim() : String(err).trim();
+        const failed: OrbitScopedActionOutcome<boolean> = {
+          ok: false,
+          data: null,
+          errorDetail: detail
+        };
+        return failed;
+      });
     if (this.disposed || seq !== this.submitSeq) {
+      this.submitting = false;
       return;
     }
     this.submitting = false;

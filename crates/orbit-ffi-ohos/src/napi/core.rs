@@ -1,3 +1,4 @@
+use super::run_mobile_deferred;
 use crate::OhosCoreFacade;
 use crate::events::{DeliveryState, DeliveryStatus, OhosCoreNotification};
 use napi_derive_ohos::napi;
@@ -73,8 +74,26 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn on_app_background_async(&self, env: Env) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, |facade| {
+            facade.on_app_background();
+            Ok(())
+        })
+    }
+
+    #[napi]
     pub fn on_network_changed(&self) {
         self.facade.on_network_changed();
+    }
+
+    #[napi]
+    pub fn on_network_state_changed(&self, is_online: bool, is_cellular: bool) {
+        self.facade.on_network_state_changed(is_online, is_cellular);
+    }
+
+    #[napi]
+    pub fn on_memory_pressure(&self, level: u32) {
+        self.facade.on_memory_pressure(level.min(255) as u8);
     }
 
     #[napi(factory)]

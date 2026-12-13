@@ -111,8 +111,7 @@ use crate::render::{
 };
 use crate::stage::{self, SessionInsightsView, StageTurnView};
 use crate::{
-    ClientCoreError, ClientInboundEvent, HostSessionHandle, connect_smart_with_mesh_and_progress,
-    connect_via_peer_bridge_with_mesh,
+    ClientCoreError, ClientInboundEvent, HostSessionHandle, connect_via_peer_bridge_with_mesh,
 };
 
 const CLOUD_AUTO_SYNC_URGENT_DEBOUNCE_MS: u64 = 1_500;
@@ -568,6 +567,9 @@ impl Drop for OwnedRuntime {
     }
 }
 
+type UsageInsightsCache =
+    Arc<Mutex<HashMap<(String, u32), (std::time::Instant, UsageInsightsSnapshot)>>>;
+
 /// Thread-safe, self-contained Rust Application Core with its own background Tokio runtime.
 pub struct OrbitAppCore {
     store: Arc<OrbitStore>,
@@ -608,6 +610,13 @@ pub struct OrbitAppCore {
     client_instance_id: String,
     draft_coalescer: Arc<ComposerDraftCoalescer>,
     media_server: Arc<crate::media_server::MediaServerState>,
+    app_in_background: Arc<AtomicBool>,
+    pending_bg_resync: Arc<AtomicBool>,
+    network_online: Arc<AtomicBool>,
+    network_is_cellular: Arc<AtomicBool>,
+    last_route_was_relay: Arc<RwLock<HashMap<String, bool>>>,
+    cloud_sync_poll_eligible: Arc<AtomicBool>,
+    usage_insights_cache: UsageInsightsCache,
     /// Handle to the owned Tokio runtime (cheaply cloneable, safe to use from any thread).
     runtime: tokio::runtime::Handle,
     /// MUST remain the LAST field so all channel senders (especially `replica_writer`) drop
@@ -616,7 +625,9 @@ pub struct OrbitAppCore {
 }
 
 const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const MOBILE_CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
 const EXPLICIT_QUOTA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+const USAGE_INSIGHTS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 fn should_send_quota_refresh(
     last_sent_at: &mut Option<std::time::Instant>,
@@ -978,6 +989,13 @@ impl OrbitAppCore {
             .and_then(|v| parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms)));
 
         let replica_writer = ReplicaWriter::new(Arc::clone(&store), &runtime_owned);
+        let initial_cloud_sync_poll_eligible = {
+            let cfg = load_sync_config_from_store(&store);
+            cfg.auto_sync_enabled
+                && cfg.is_signed_in()
+                && cfg.derived_key().is_some()
+                && cfg.gist_id.is_some()
+        };
 
         let core = Arc::new(Self {
             runtime,
@@ -1017,6 +1035,13 @@ impl OrbitAppCore {
             client_instance_id: format!("cli_{}", Uuid::new_v4().simple()),
             draft_coalescer: Arc::new(ComposerDraftCoalescer::default()),
             media_server: Arc::new(crate::media_server::MediaServerState::new(media_cache_dir)),
+            app_in_background: Arc::new(AtomicBool::new(false)),
+            pending_bg_resync: Arc::new(AtomicBool::new(false)),
+            network_online: Arc::new(AtomicBool::new(true)),
+            network_is_cellular: Arc::new(AtomicBool::new(false)),
+            last_route_was_relay: Arc::new(RwLock::new(HashMap::new())),
+            cloud_sync_poll_eligible: Arc::new(AtomicBool::new(initial_cloud_sync_poll_eligible)),
+            usage_insights_cache: Arc::new(Mutex::new(HashMap::new())),
         });
         {
             let weak_core = Arc::downgrade(&core);
@@ -1210,6 +1235,10 @@ impl OrbitAppCore {
 
     fn emit(&self, make_event: impl FnOnce(u64) -> CoreNotification) {
         let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.app_in_background.load(Ordering::Relaxed) {
+            self.pending_bg_resync.store(true, Ordering::Relaxed);
+            return;
+        }
         let ev = make_event(rev);
         let subs = self
             .subscribers
@@ -1219,6 +1248,40 @@ impl OrbitAppCore {
         for s in subs {
             s.on_notification(ev.clone());
         }
+    }
+
+    /// Reclaim Rust-side in-memory caches in response to OS memory pressure (`0` = moderate,
+    /// `1` = low, `2+` = critical). Preserves active sessions and persisted SQLite state.
+    pub fn on_memory_pressure(&self, level: u8) {
+        let critical = level >= 2;
+        if let Ok(mut cache) = self.usage_insights_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut sb) = self.sidebar_cache.lock() {
+            *sb = SidebarViewCache::default();
+        }
+        if let Ok(mut gr) = self.git_review_cache.lock() {
+            *gr = GitReviewViewCache::default();
+        }
+        crate::diagram::clear_diagram_render_cache();
+        crate::render::clear_code_highlight_cache();
+        if let Ok(mut guard) = self.hosts.write() {
+            for h in guard.values_mut() {
+                h.trim_for_memory_pressure(critical);
+            }
+        }
+    }
+
+    pub(super) fn refresh_cloud_sync_poll_eligible(
+        &self,
+        cfg: &crate::cloud_sync::PersistedCloudSyncConfig,
+    ) {
+        let eligible = cfg.auto_sync_enabled
+            && cfg.is_signed_in()
+            && cfg.derived_key().is_some()
+            && cfg.gist_id.is_some();
+        self.cloud_sync_poll_eligible
+            .store(eligible, Ordering::Relaxed);
     }
 
     pub fn fleet_overview(&self) -> FleetOverviewView {
@@ -2542,6 +2605,12 @@ impl OrbitAppCore {
         }
         if let Ok(mut prefs) = self.thread_prefs.write() {
             prefs.retain(|(h, _), _| h != host_id);
+        }
+        if let Ok(mut routes) = self.last_route_was_relay.write() {
+            routes.remove(host_id);
+        }
+        if let Ok(mut cache) = self.usage_insights_cache.lock() {
+            cache.retain(|(h, _), _| h != host_id);
         }
         let mut removed_map = HashMap::new();
         removed_map.insert(host_id.to_string(), now_ms);

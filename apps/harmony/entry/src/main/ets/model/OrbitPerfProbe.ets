@@ -160,6 +160,10 @@ export class OrbitPerfProbe {
     }
   }
 
+  public static rawMonotonicNowUs(): number {
+    return monotonicNowUs();
+  }
+
   public static nowUs(): number {
     if (!OrbitPerfProbe.enabled) {
       return 0;

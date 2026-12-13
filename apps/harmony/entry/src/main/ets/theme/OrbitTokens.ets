@@ -664,50 +664,17 @@ export function orbitCompactMenu(
   return mod;
 }
 
-export class OrbitNativeHeaderMenuModifier implements AttributeModifier<MenuAttribute> {
-  private readonly menuWidth: number;
-  private readonly fgColor: ResourceColor;
-  private readonly dividerColor: ResourceColor;
-
+export class OrbitNativeHeaderMenuModifier extends OrbitMenuModifier {
   constructor(menuWidth: number, fgColor: ResourceColor, dividerColor: ResourceColor) {
-    this.menuWidth = menuWidth;
-    this.fgColor = fgColor;
-    this.dividerColor = dividerColor;
-  }
-
-  applyNormalAttribute(instance: MenuAttribute): void {
-    const r = OrbitTokens.HEADER_MENU_RADIUS;
-    instance.width(this.menuWidth);
-    instance.radius({ topLeft: r, topRight: r, bottomLeft: r, bottomRight: r });
-    instance.padding(OrbitTokens.MENU_CONTAINER_PADDING);
-    instance.font({ size: 13, weight: FontWeight.Normal });
-    instance.fontColor(this.fgColor);
-    instance.menuItemGroupDivider({
-      strokeWidth: LengthMetrics.vp(OrbitTokens.HAIRLINE),
-      color: this.dividerColor,
-      startMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD),
-      endMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD)
-    });
+    super(menuWidth, fgColor, dividerColor);
   }
 }
-
-const NATIVE_HEADER_MENU_MOD_CACHE: Map<string, OrbitNativeHeaderMenuModifier> =
-  new Map<string, OrbitNativeHeaderMenuModifier>();
 
 export function orbitNativeHeaderMenu(
   palette: OrbitThemePalette,
   menuWidth: number = OrbitTokens.MENU_WIDTH_STANDARD
-): OrbitNativeHeaderMenuModifier {
-  const key = `${menuWidth}|${colorCacheKey(palette.fgPrimary)}|${colorCacheKey(palette.hairline)}`;
-  const hit = NATIVE_HEADER_MENU_MOD_CACHE.get(key);
-  if (hit !== undefined) {
-    return hit;
-  }
-  const mod = new OrbitNativeHeaderMenuModifier(menuWidth, palette.fgPrimary, palette.hairline);
-  if (NATIVE_HEADER_MENU_MOD_CACHE.size < 64) {
-    NATIVE_HEADER_MENU_MOD_CACHE.set(key, mod);
-  }
-  return mod;
+): OrbitMenuModifier {
+  return orbitCompactMenu(palette, menuWidth);
 }
 
 export class OrbitNativeHeaderMenuItemModifier implements AttributeModifier<MenuItemAttribute> {

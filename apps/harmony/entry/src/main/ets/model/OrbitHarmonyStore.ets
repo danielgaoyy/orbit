@@ -205,11 +205,72 @@ import {
   stepDisplayModeCoalesces
 } from './OrbitTypes';
 import {
-  evictInactiveSideQuestions,
   evictMapByHost,
   evictSetByHost,
   trimMapRetainingKey
 } from './stores/OrbitStoreCacheEviction';
+import {
+  ArchivedSessionDeleteTarget,
+  ArchivedSessionEntryDto,
+  ComposedPromptWithActionsDto,
+  ComposerDraftExtras,
+  DraftModelSelection,
+  EMPTY_BACKGROUND_TASKS,
+  EMPTY_DIFF_FILES,
+  EMPTY_PLAN_STEPS,
+  EMPTY_STAGE_ROWS,
+  EMPTY_STAGE_ROWS_DATA_SOURCE,
+  EMPTY_STAGE_TURNS,
+  EMPTY_SUBAGENTS,
+  EMPTY_TIMELINE_MODELS,
+  FrozenAttachmentScope,
+  OrbitGitDiffModeState,
+  OrbitHydratedRootResult,
+  OrbitScopedAutomationsData,
+  OrbitScopedBoardData,
+  OrbitScopedBoardSaveOutcome,
+  OrbitScopedGitCollabData,
+  OrbitScopedSideQuestionState,
+  OrbitSideQuestionEntryItem,
+  OrbitSubagentBatchArchiveOutcome,
+  OrbitWorkspaceFileWriteOutcome,
+  OrbitWorktreeHandoffContext,
+  PendingIdleDraftSnapshot,
+  agentCardsEquivalent
+} from './stores/OrbitStoreContracts';
+import { OrbitLiveClockController } from './stores/OrbitLiveClockController';
+import {
+  OrbitVoiceDictationController,
+  OrbitVoiceDictationHost
+} from './stores/OrbitVoiceDictationController';
+import {
+  OrbitSideQuestionHost,
+  OrbitSideQuestionStore
+} from './stores/OrbitSideQuestionStore';
+import {
+  OrbitSettingsExtensionsHost,
+  OrbitSettingsExtensionsService
+} from './stores/OrbitSettingsExtensionsService';
+import {
+  OrbitCloudSyncAndPushHost,
+  OrbitCloudSyncAndPushStore
+} from './stores/OrbitCloudSyncAndPushStore';
+import {
+  OrbitGitReviewHost,
+  OrbitGitReviewStore
+} from './stores/OrbitGitReviewStore';
+import {
+  OrbitWorkspaceToolsHost,
+  OrbitWorkspaceToolsStore
+} from './stores/OrbitWorkspaceToolsStore';
+import {
+  OrbitAutomationsHost,
+  OrbitAutomationsStore
+} from './stores/OrbitAutomationsStore';
+import {
+  OrbitSubagentCrewHost,
+  OrbitSubagentCrewStore
+} from './stores/OrbitSubagentCrewStore';
 import {
   LIGHT_PALETTE,
   OrbitThemePalette,
@@ -218,6 +279,8 @@ import {
 } from '../theme/OrbitTokens';
 import { OrbitDiagramSvgCache } from '../components/stage/DiagramSvgCache';
 import { trimDiagramMemCache } from '../components/stage/DiagramBlockView';
+import { releaseAuroraTextureAtlas } from '../components/composer/OrbitEffortSlider';
+import { clearTableMetricsFallbackCache } from '../components/stage/RichMarkdownTableLayout';
 import { clearStyledTextCaches } from '../components/stage/OrbitStyledTextCache';
 import {
   buildDiagramLightboxHtml,
@@ -364,234 +427,22 @@ import {
   writeClipboardText
 } from './OrbitDeviceBridge';
 
-const EMPTY_STAGE_TURNS: OrbitStageTurnModel[] = [];
-const EMPTY_STAGE_ROWS: OrbitStageRow[] = [];
-const EMPTY_STAGE_ROWS_DATA_SOURCE: OrbitStageRowsDataSource = new OrbitStageRowsDataSource(EMPTY_STAGE_ROWS);
-
-function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): boolean {
-  if (a === b) {
-    return true;
-  }
-  if (a === null || b === null) {
-    return false;
-  }
-  return (
-    a.agent_id === b.agent_id &&
-    a.workspace_id === b.workspace_id &&
-    a.cwd === b.cwd &&
-    a.title === b.title &&
-    a.provider === b.provider &&
-    a.model === b.model &&
-    a.effort === b.effort &&
-    a.fast_mode === b.fast_mode &&
-    a.mode === b.mode &&
-    a.status.state === b.status.state &&
-    (a.status.source ?? '') === (b.status.source ?? '') &&
-    (a.activity_state ?? '') === (b.activity_state ?? '') &&
-    (a.foreground_phase ?? '') === (b.foreground_phase ?? '') &&
-    a.status_label === b.status_label &&
-    a.latest_seq === b.latest_seq &&
-    a.is_running === b.is_running &&
-    a.is_foreground_running === b.is_foreground_running &&
-    a.is_background_waiting === b.is_background_waiting &&
-    a.has_background_tasks === b.has_background_tasks &&
-    a.has_armed_timers === b.has_armed_timers &&
-    a.has_running_subagents === b.has_running_subagents &&
-    a.has_pending_async_work === b.has_pending_async_work &&
-    (a.waiting_on?.timers ?? 0) === (b.waiting_on?.timers ?? 0) &&
-    (a.waiting_on?.subagents ?? 0) === (b.waiting_on?.subagents ?? 0) &&
-    (a.waiting_on?.background_tasks ?? 0) === (b.waiting_on?.background_tasks ?? 0) &&
-    (a.waiting_on?.goals ?? 0) === (b.waiting_on?.goals ?? 0) &&
-    (a.foreground_started_at_ms ?? 0) === (b.foreground_started_at_ms ?? 0) &&
-    a.attention === b.attention &&
-    a.is_awaiting_permission === b.is_awaiting_permission &&
-    a.archived_at_rfc3339 === b.archived_at_rfc3339 &&
-    a.is_pinned === b.is_pinned &&
-    a.is_unread === b.is_unread &&
-    (a.queued_prompts?.length ?? 0) === (b.queued_prompts?.length ?? 0)
-  );
-}
-const EMPTY_TIMELINE_MODELS: OrbitTimelineItemModel[] = [];
-const EMPTY_DIFF_FILES: DiffFileDto[] = [];
-const EMPTY_PLAN_STEPS: SessionPlanStepDto[] = [];
-const EMPTY_SUBAGENTS: SessionSubagentEntryDto[] = [];
-const EMPTY_BACKGROUND_TASKS: SessionBackgroundTaskDto[] = [];
-
-interface ScopedSubtreeParentNode {
-  hostId: string;
-  agentId: string;
-  depth: number;
-}
-
-interface DraftModelSelection {
-  model: string;
-  effort: string;
-}
-
-interface SideQuestionDeltaBody {
-  request_id?: string;
-  text_delta?: string;
-}
-
-interface SideQuestionDoneBody {
-  request_id?: string;
-  full_text?: string;
-  error?: string | null;
-  cancelled?: boolean;
-}
-
-interface SideQuestionEnvelopeDto {
-  kind?: string;
-  request_id?: string;
-  Delta?: SideQuestionDeltaBody;
-  Done?: SideQuestionDoneBody;
-  text_delta?: string;
-  full_text?: string;
-  error?: string | null;
-  cancelled?: boolean;
-  strategy?: string;
-  step?: SideQuestionStepDto;
-  notice?: SideQuestionWriteBlockDto;
-}
-
-export interface OrbitSideQuestionEntryItem {
-  id: string;
-  question: string;
-  answer: string;
-  error: string;
-  streaming: boolean;
-  cancelled: boolean;
-  strategy: string;
-  steps: SideQuestionStepDto[];
-  writeBlocks: string[];
-}
-
-export interface OrbitScopedBoardData {
-  workspace: WorkspaceDto | null;
-  workspaceId: string;
-  workspaceVerified: boolean;
-  snapshotLoaded: boolean;
-  content: string;
-  revision: number;
-  updatedBy: string;
-  boardPath: string;
-  peers: AgentCardDto[];
-  events: WorkspaceEventRecordDto[];
-}
-
-export interface OrbitScopedAutomationsData {
-  schedules: ScheduleSpecDto[];
-  timers: ConditionalTimerRecordDto[];
-  goals: GoalRunRecordDto[];
-  monitors: MonitorWatchRecordDto[];
-  workflows: WorkflowRunRecordDto[];
-}
-
-export interface OrbitWorkspaceFileWriteOutcome {
-  ok: boolean;
-  conflict: boolean;
-  etag: string;
-  currentContent: string | null;
-  errorMessage: string;
-}
-
-export interface OrbitScopedBoardSaveOutcome {
-  ok: boolean;
-  conflict: boolean;
-  currentRevision: number;
-  currentContent: string;
-  errorMessage: string;
-  errorCode: string;
-}
-
-export interface OrbitWorktreeHandoffContext {
-  hostId: string;
-  workspaceId: string;
-  sourceAgentId: string | null;
-  cwd: string;
-  branch: string;
-  isWorktree: boolean;
-  title: string;
-}
-
-export interface OrbitScopedGitCollabData {
-  prStatus: GitPrStatusDto | null;
-  stashes: GitStashEntryDto[];
-  conflicts: GitConflictEntryDto[];
-  rebaseStatus: GitRebaseStatusDto | null;
-}
-
-export interface OrbitScopedSideQuestionState {
-  scopeKey: string;
-  hostId: string;
-  agentId: string | null;
-  cwd: string;
-  provider: string;
-  model: string | null;
-  draft: string;
-  prompt: string;
-  answer: string;
-  error: string;
-  streaming: boolean;
-  cancelled: boolean;
-  strategy: string;
-  entries: OrbitSideQuestionEntryItem[];
-  requestId: string;
-  requestToken: number;
-  generation: number;
-}
-
-export interface OrbitSubagentBatchArchiveOutcome {
-  archivedCount: number;
-  queuedCount: number;
-  dismissedCount: number;
-  failedCount: number;
-}
-
-export interface OrbitHydratedRootResult {
-  status: 'resolved' | 'failed';
-  hostId: string;
-  rootAgentId: string;
-  unresolvedHostId: string | null;
-}
-
-export interface ArchivedSessionEntryDto {
-  readonly hostId: string;
-  readonly hostName: string;
-  readonly agent: AgentCardDto;
-}
-
-export interface ArchivedSessionDeleteTarget {
-  readonly hostId: string;
-  readonly agentId: string;
-}
-
-export type OrbitGitDiffModeState = 'idle' | 'loading' | 'confirmed' | 'unverified';
-
-const ORBIT_MAX_GIT_DIFF_TRACKERS: number = 16;
-
-interface OrbitGitDiffModeTracker {
-  hostId: string;
-  normCwd: string;
-  rawCwd: string;
-  focusPath: string | null;
-  staged: boolean;
-  requestSeq: number;
-  modeState: OrbitGitDiffModeState;
-  baselineDiffRevision: number;
-  confirmedDiffRevision: number;
-  dirtyWhileHidden: boolean;
-  lastStatus: GitStatusSnapshotDto | null;
-  cachedSnapshot: GitReviewDto | null;
-  settleTimerId: number;
-  lastTouchedAt: number;
-  nonErrorLoadingRecoveryBudget: number;
-  lastObservedIdentityEpoch: number;
-  lastObservedStatusRevision: number;
-  lastHandledErrorRevision: number;
-  pendingErrorRecovery: boolean;
-  errorObservedStatusRevision: number;
-}
+export {
+  ArchivedSessionDeleteTarget,
+  ArchivedSessionEntryDto,
+  FrozenAttachmentScope,
+  OrbitGitDiffModeState,
+  OrbitHydratedRootResult,
+  OrbitScopedAutomationsData,
+  OrbitScopedBoardData,
+  OrbitScopedBoardSaveOutcome,
+  OrbitScopedGitCollabData,
+  OrbitScopedSideQuestionState,
+  OrbitSideQuestionEntryItem,
+  OrbitSubagentBatchArchiveOutcome,
+  OrbitWorkspaceFileWriteOutcome,
+  OrbitWorktreeHandoffContext
+};
 
 class OrbitStoreParentLookupAdapter implements OrbitAgentParentLookup {
   private readonly owner: OrbitHarmonyStore;
@@ -813,12 +664,6 @@ class OrbitStoreEventFlushAdapter implements OrbitEventFlushHandler {
   }
 }
 
-interface OrbitTimelinePrewarmTarget {
-  readonly hostId: string;
-  readonly agentId: string;
-  readonly fetchRemote: boolean;
-}
-
 class OrbitStoreStageDeltaAdapter implements OrbitStageDeltaAppliedCallback {
   private readonly owner: OrbitHarmonyStore;
 
@@ -845,41 +690,6 @@ class OrbitStoreComposerToastAdapter implements OrbitComposerToastSink {
   onDraftTruncated(): void {
     this.owner.showToastResource($r('app.string.composer_draft_truncated_toast'), false);
   }
-}
-
-export interface FrozenAttachmentScope {
-  hostId: string;
-  agentId: string;
-  cwd: string;
-  attachmentGen: number;
-}
-
-interface ComposedPromptWithActionsDto extends ComposedPromptDto {
-  is_fork?: boolean;
-  fork_worktree?: boolean;
-  fork_branch?: string | null;
-  fork_prompt?: string | null;
-  fast_mode_action?: string | null;
-}
-
-interface ComposerDraftExtras {
-  badges: PromptBadgeDto[];
-  quotedSnippets: QuotedDiffSnippet[];
-  stagedAttachments: ComposerAttachmentItem[];
-  inlineMentions: InlineMentionRegistration[];
-  worktreeBranch: string;
-}
-
-interface PendingIdleDraftSnapshot {
-  hostId: string;
-  agentId: string;
-  rawText: string;
-  slashDirective: string;
-  badges: PromptBadgeDto[];
-  quotedSnippets: QuotedDiffSnippet[];
-  stagedAttachments: ComposerAttachmentItem[];
-  inlineMentions: InlineMentionRegistration[];
-  worktreeBranch: string;
 }
 
 class OrbitStoreBriefingAppliedAdapter implements OrbitBriefingAppliedCallback {
@@ -910,9 +720,141 @@ class OrbitStorePaVisitStorageAdapter implements OrbitPersonalAgentVisitStorage 
   }
 }
 
-interface ScopedSubagentCacheEntry {
-  sig: string;
-  entries: SessionSubagentEntryDto[];
+class OrbitStoreVoiceDictationHostAdapter implements OrbitVoiceDictationHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getSelectedAgentId(): string { return this.owner.selectedAgentId; }
+  getActiveDraftScopeKey(): string { return this.owner.activeComposerDraftScopeKey(); }
+  appendTranscriptToComposer(text: string): void { this.owner.appendVoiceTranscriptToComposer(text); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+  showToastResource(res: Resource, isError: boolean, detail?: string): void { this.owner.showToastResource(res, isError, detail); }
+}
+
+class OrbitStoreSideQuestionHostAdapter implements OrbitSideQuestionHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getSidePanelStore(): OrbitSidePanelStore { return this.owner.sidePanelStore; }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getSelectedAgentId(): string { return this.owner.selectedAgentId; }
+  isNewSessionDraft(): boolean { return this.owner.isNewSessionDraft; }
+  getActiveCwd(): string { return this.owner.activeCwd; }
+  getComposerProvider(): string { return this.owner.composerProvider; }
+  getComposerModel(): string { return this.owner.composerModel; }
+  getHosts(): HostCardDto[] { return this.owner.hosts; }
+  getHostRemovalEpoch(hostId: string): number { return this.owner.getHostRemovalEpoch(hostId); }
+  resolveCurrentScopeTuple(): [string, string | null, string] { return this.owner.resolveCurrentSideQuestionScopeTuple(); }
+  resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] { return this.owner.resolveModelSnapshotForScope(hostId, agentId); }
+  reloadHostAfterPromote(hostId: string): void { this.owner.reloadHost(hostId); }
+  selectAgentAfterPromote(agentId: string): void { this.owner.selectAgent(agentId); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+}
+
+class OrbitStoreSettingsExtHostAdapter implements OrbitSettingsExtensionsHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  reloadFleetAfterMutation(): void { this.owner.reloadFleet(); }
+  reloadHostAfterMutationAsync(hostId: string): Promise<void> { return this.owner.reloadHostAndApplyAsync(hostId); }
+}
+
+class OrbitStoreCloudSyncHostAdapter implements OrbitCloudSyncAndPushHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getPrefsStore(): OrbitPreferencesStore { return this.owner.getPrefsStoreRef(); }
+  getHosts(): HostCardDto[] { return this.owner.hosts; }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getHostSelectionEpoch(): number { return this.owner.hostSelectionEpoch; }
+  isFoldableDevice(): boolean { return this.owner.isFoldableDevice; }
+  reloadFleet(): void { this.owner.reloadFleet(); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  showToastResource(res: Resource, isError: boolean, detail?: string): void { this.owner.showToastResource(res, isError, detail); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+  copyToClipboard(text: string, message?: string): void { this.owner.copyToClipboard(text, message); }
+  onCloudSyncStatusChanged(status: CloudSyncStatusDto | null): void { this.owner.syncCloudSyncStatusFromStore(status); }
+}
+
+class OrbitStoreGitReviewHostAdapter implements OrbitGitReviewHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getActiveCwd(): string { return this.owner.activeCwd; }
+  isSidePanelActuallyVisible(): boolean { return this.owner.isSidePanelActuallyVisible(); }
+  getSidePanelStore(): OrbitSidePanelStore { return this.owner.sidePanelStore; }
+  bumpPanelDataRevision(): void { this.owner.bumpPanelDataRevisionFromStore(); }
+  onGitPanelRevisionBumped(rev: number): void { this.owner.syncGitPanelRevisionFromStore(rev); }
+  onGitStatusSynced(status: GitStatusSnapshotDto | null): void { this.owner.syncGitStatusFromStore(status); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  showToastResource(res: Resource, isError: boolean, detail?: string): void { this.owner.showToastResource(res, isError, detail); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+}
+
+class OrbitStoreWorkspaceToolsHostAdapter implements OrbitWorkspaceToolsHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getFleetStore(): OrbitFleetStore { return this.owner.fleetStore; }
+  getShellStore(): OrbitShellStore { return this.owner.shellStore; }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getActiveCwd(): string { return this.owner.activeCwd; }
+  getCurrentAgent(): AgentCardDto | null { return this.owner.currentAgent; }
+  getComposerProvider(): string { return this.owner.composerProvider; }
+  getScopedHostDetail(hostId: string): HostDetailDto | null { return this.owner.getScopedHostDetail(hostId); }
+  ensureScopedHostDetailAsync(hostId: string): void { this.owner.ensureScopedHostDetailAsync(hostId); }
+  reloadHostAsync(hostId: string): void { this.owner.reloadHostAsync(hostId); }
+  resolveInheritedNonPlanMode(): string { return this.owner.resolveInheritedNonPlanMode(); }
+  bumpGitPanelRevision(): void { this.owner.bumpGitPanelRevisionFromStore(); }
+  bumpTerminalPanelRevision(): void { this.owner.bumpTerminalPanelRevisionFromStore(); }
+  bumpPanelDataRevision(): void { this.owner.bumpPanelDataRevisionFromStore(); }
+  attachFileBadge(relPath: string): void { this.owner.attachFileBadge(relPath); }
+  appendQuotedSnippet(snippet: QuotedDiffSnippet): void { this.owner.appendQuotedSnippetToComposer(snippet); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  showToastResource(res: Resource, isError: boolean, detail?: string): void { this.owner.showToastResource(res, isError, detail); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+}
+
+class OrbitStoreAutomationsHostAdapter implements OrbitAutomationsHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getScopedHostDetail(hostId: string): HostDetailDto | null { return this.owner.getScopedHostDetail(hostId); }
+  ensureScopedHostDetailAsync(hostId: string): void { this.owner.ensureScopedHostDetailAsync(hostId); }
+  reloadHostAsync(hostId: string, force?: boolean): void { this.owner.reloadHostAsync(hostId, force); }
+  resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] { return this.owner.resolveModelSnapshotForScope(hostId, agentId); }
+  resolveInheritedNonPlanMode(): string { return this.owner.resolveInheritedNonPlanMode(); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  showToastResource(res: Resource, isError: boolean, detail?: string): void { this.owner.showToastResource(res, isError, detail); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
+  onAutomationSubmitRevisionBumped(rev: number): void { this.owner.syncAutomationSubmitRevisionFromStore(rev); }
+}
+
+class OrbitStoreSubagentCrewHostAdapter implements OrbitSubagentCrewHost {
+  private readonly owner: OrbitHarmonyStore;
+  constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
+  getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
+  getFleetStore(): OrbitFleetStore { return this.owner.fleetStore; }
+  getStageStore(): OrbitStageStore { return this.owner.stageStore; }
+  getSidePanelStore(): OrbitSidePanelStore { return this.owner.sidePanelStore; }
+  getShellStore(): OrbitShellStore { return this.owner.shellStore; }
+  getSelectedHostId(): string { return this.owner.selectedHostId; }
+  getSelectedAgentId(): string { return this.owner.selectedAgentId; }
+  getCurrentAgent(): AgentCardDto | null { return this.owner.currentAgent; }
+  isNewSessionDraft(): boolean { return this.owner.isNewSessionDraft; }
+  isAppInBackground(): boolean { return this.owner.isAppInBackground; }
+  isNetworkOffline(): boolean { return this.owner.isNetworkOffline; }
+  getProviderSubagentRevision(): number { return this.owner.providerSubagentRevision; }
+  stageTailLimit(): number { return this.owner.stageTailLimit(); }
+  findAgentCardOnHost(hostId: string, agentId: string): AgentCardDto | null { return this.owner.findAgentCardOnHost(hostId, agentId); }
+  getScopedHostDetail(hostId: string): HostDetailDto | null { return this.owner.getScopedHostDetail(hostId); }
+  reloadHostAsync(hostId: string): void { this.owner.reloadHostAsync(hostId); }
+  refreshSidebarAsync(): void { this.owner.refreshSidebarAsync(); }
+  bumpPanelDataRevision(): void { this.owner.bumpPanelDataRevisionFromStore(); }
+  showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
+  triggerHapticPreset(preset: OrbitHapticPreset): void { this.owner.triggerHapticPreset(preset); }
 }
 
 @ObservedV2
@@ -920,14 +862,11 @@ export class OrbitHarmonyStore {
   private static instance: OrbitHarmonyStore | null = null;
   private bridge: OrbitCoreBridge | null = null;
   private abilityContext: common.Context | undefined = undefined;
-  private isAppInBackground: boolean = false;
+  @Trace public isAppInBackground: boolean = false;
   private notificationSeq: number = 1000;
   private readonly notificationEngine: OrbitNotificationEngine = new OrbitNotificationEngine();
-  private readonly pushPrefsByHost: Map<string, PushPreferencesDto> = new Map<string, PushPreferencesDto>();
   private routerDiscoveryInFlight: Promise<void> | null = null;
   private prefsStore: OrbitPreferencesStore = new OrbitPreferencesStore();
-  private voiceController: OrbitVoiceInputController = new OrbitVoiceInputController();
-  private voiceTimerId: number = -1;
   private pendingDeepLink: string = '';
   private pendingDeepLinkEventKind: string = '';
   private pendingDeepLinkNavSeq: number = 0;
@@ -949,6 +888,7 @@ export class OrbitHarmonyStore {
   private pendingReplayAgentId: string = '';
   private pendingReplayFramesJson: string = '';
   private replayFinishTimerId: number = -1;
+  private pullRefreshSettleTimerId: number = -1;
   private gitDirty: boolean = false;
   private gitCollabRequestSeq: number = 0;
   private briefingDismissedByUserForPaKey: string = '';
@@ -963,6 +903,15 @@ export class OrbitHarmonyStore {
   public readonly composerStore: OrbitComposerStore = new OrbitComposerStore();
   public readonly sidePanelStore: OrbitSidePanelStore = new OrbitSidePanelStore();
   public readonly shellStore: OrbitShellStore = new OrbitShellStore();
+  public readonly liveClock: OrbitLiveClockController = new OrbitLiveClockController();
+  public readonly voiceDictation: OrbitVoiceDictationController;
+  public readonly sideQuestionStore: OrbitSideQuestionStore;
+  public readonly settingsExtService: OrbitSettingsExtensionsService;
+  public readonly cloudSyncStore: OrbitCloudSyncAndPushStore;
+  public readonly gitReviewStore: OrbitGitReviewStore;
+  public readonly workspaceToolsStore: OrbitWorkspaceToolsStore;
+  public readonly automationsStore: OrbitAutomationsStore;
+  public readonly subagentCrewStore: OrbitSubagentCrewStore;
   public readonly eventScheduler: OrbitEventFrameScheduler;
 
   @Trace public isNewSessionDraft: boolean = false;
@@ -985,31 +934,19 @@ export class OrbitHarmonyStore {
   @Trace public terminalPanelRevision: number = 0;
   @Trace public providerSubagentRevision: number = 0;
   @Trace public providerSubagentResyncRevision: number = 0;
-  @Trace public sideQuestionRevision: number = 0;
   @Trace public automationSubmitRevision: number = 0;
-  @Trace public archivedSubagentKeys: string[] = [];
-  private readonly archivedSubagentIndex: Set<string> = new Set<string>();
-  private readonly archivedManagedMarkRevByKey: Map<string, number> = new Map<string, number>();
-  private readonly sideQuestionByScope: Map<string, OrbitScopedSideQuestionState> =
-    new Map<string, OrbitScopedSideQuestionState>();
-  private readonly activeSideQuestionScopeByToken: Map<number, string> = new Map<number, string>();
-  private sideQuestionTokenSeq: number = 0;
-  private promotingSideQuestion: boolean = false;
   private navigationSeq: number = 0;
   private inFlightAgentHydrationNavSeq: number = 0;
   private readonly createdOptimisticAgentKeys: Set<string> = new Set<string>();
-  private readonly automationSubmitTokenByKey: Map<string, number> = new Map<string, number>();
-  private automationSubmitSeq: number = 0;
-  private readonly gitDiffModeTrackers: Map<string, OrbitGitDiffModeTracker> =
-    new Map<string, OrbitGitDiffModeTracker>();
-  private gitDiffTrackerClock: number = 0;
-  private readonly scopedTerminalGridByKey: Map<string, string> = new Map<string, string>();
   private draftSelectionByProvider: Map<string, DraftModelSelection> = new Map<string, DraftModelSelection>();
   private hasUserCustomizedDraftModel: boolean = false;
   private cachedLocalNotificationCopy: LocalNotificationCopyStrings | null = null;
   private readonly effortDescriptionCache: Map<string, string> = new Map<string, string>();
-  private readonly scopedSubagentsCache: Map<string, ScopedSubagentCacheEntry> =
-    new Map<string, ScopedSubagentCacheEntry>();
+  private readonly modelSelectionCache: Map<string, ResolvedModelSelectionDto> = new Map<string, ResolvedModelSelectionDto>();
+  private composerDraftPublishTimerId: number = -1;
+  private pendingComposerDraftHostId: string = '';
+  private pendingComposerDraftAgentId: string = '';
+  private pendingComposerDraftText: string = '';
   private hostDefaultPrefsByHost: Map<string, OrbitHostDefaultAgentPrefs> = new Map<string, OrbitHostDefaultAgentPrefs>();
   @Trace public hostDefaultPrefsRevision: number = 0;
 
@@ -1038,9 +975,6 @@ export class OrbitHarmonyStore {
   @Trace public inspectedSubagentId: string = '';
   @Trace public inspectedSubagentTitle: string = '';
   @Trace public inspectedSubagentItems: TimelineItemDto[] = [];
-  @Trace public isVoiceRecording: boolean = false;
-  @Trace public voiceInterimTranscript: string = '';
-  @Trace public voiceElapsedSeconds: number = 0;
   @Trace public terminalRawMode: boolean = true;
   @Trace public inspectedFilePath: string = '';
   @Trace public inspectedFileView: WorkspaceFileViewDto | null = null;
@@ -1057,60 +991,26 @@ export class OrbitHarmonyStore {
   @Trace public globalSearchRemoteFailed: number = 0;
   public globalSearchScopedAgentId: string = '';
   private globalSearchSeq: number = 0;
-  @Trace public deviceLinkUri: string = '';
-  @Trace public githubDeviceFlow: GithubDeviceFlowStartDto | null = null;
-  @Trace public pushSyncedHostIds: string[] = [];
-  @Trace public pushPrefs: PushPreferencesDto = {
-    enabled: true,
-    notify_permission_required: true,
-    notify_turn_completed: true,
-    notify_agent_error: true,
-    notify_goal_finished: true,
-    notify_timer_fired: true,
-    include_message_preview: false
-  };
   @Trace public scheduleRunsById: Record<string, ScheduleRunRecordDto[]> = {};
   @Trace public collapsedProjectIds: string[] = [];
   @Trace public collapsedWorkspaceIds: string[] = [];
   private applyingUiPreferences: boolean = false;
   @Trace public slashCommands: SlashCommandDto[] = [];
+  private baseSlashCommands: SlashCommandDto[] = [];
   private slashCommandsByScope: Map<string, SlashCommandDto[]> = new Map<string, SlashCommandDto[]>();
   private cachedFallbackCatalogs: ProviderModelCatalogDto[] = [];
   private diagramRenderCache: Map<string, RenderDiagramViewDto> = new Map<string, RenderDiagramViewDto>();
   private diagramRenderOrder: string[] = [];
-  // R2-P1-1: Persist unfinished BOARD.md drafts (content + original baseRevision) in Store
-  // keyed by verified `(hostId, workspaceId)` so drafts survive component unmount/remount.
-  private workspaceBoardDrafts: Map<string, OrbitWorkspaceBoardDraft> = new Map<string, OrbitWorkspaceBoardDraft>();
   private pinnedThreadsFilePath: string = '';
   private draftPrefsFilePath: string = '';
+  private draftPrefsLoaded: boolean = false;
+  private deferredCloudSyncTimerId: number = -1;
+  private readonly lastSilentQuotaRefreshMsByHost: Map<string, number> = new Map<string, number>();
   private appCacheDir: string = '';
 
   // PR-3 Stage & Composer State (Clock, Occupancy, Goal Shelf)
   private static readonly PERMISSION_RESOLVE_TIMEOUT_MS: number = 15_000;
-  private static readonly SUBAGENT_TAP_DEDUPE_MS: number = 600;
-  private static readonly CREW_PREWARM_SETTLED_TTL_MS: number = 30_000;
-  private static readonly CREW_PREWARM_MAX_PROVIDER_COUNT: number = 4;
-  private static readonly CREW_PREWARM_MAX_MANAGED_COUNT: number = 4;
-  private static readonly SIDEBAR_PREWARM_DELAY_MS: number = 140;
-  private static readonly SIDEBAR_PREWARM_MAX_LOCAL_COUNT: number = 4;
-  private static readonly SIDEBAR_PREWARM_MAX_REMOTE_IDLE_COUNT: number = 3;
-  private static readonly SIDEBAR_PREWARM_REMOTE_TTL_MS: number = 60_000;
-  private static readonly SIDEBAR_REFRESH_AFTER_SWITCH_MS: number = 160;
-  private static readonly STAGE_SUBAGENT_PREWARM_DELAY_MS: number = 450;
-  private static readonly STAGE_SUBAGENT_PREWARM_MAX_PROVIDER_COUNT: number = 3;
-  private static readonly STAGE_SUBAGENT_PREWARM_MAX_MANAGED_COUNT: number = 3;
-  private static readonly STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS: number = 120_000;
-  private readonly recentScopedSubscribeAtMs: Map<string, number> = new Map<string, number>();
-  private sidebarPrewarmTimerId: number = -1;
-  private sidebarPrewarmGen: number = 0;
-  private crewManagedPrewarmGen: number = 0;
-  private activeSubagentPrewarmTimerId: number = -1;
-  private activeSubagentPrewarmGen: number = 0;
-  private lastActiveSubagentPrewarmSig: string = '';
-  private deferredSidebarRefreshTimerId: number = -1;
   @Trace public appBackgroundSeq: number = 0;
-  @Trace public liveClockSec: number = Math.floor(Date.now() / 1000);
-  @Trace public liveClockMin: number = Math.floor(Date.now() / 60000);
   @Trace public dismissedGoalIds: string[] = [];
   @Trace public contextOccupancy: ContextOccupancyBreakdownDto | null = null;
   @Trace public contextOccupancyHostId: string = '';
@@ -1123,16 +1023,8 @@ export class OrbitHarmonyStore {
   @Trace public goalControlBusyId: string = '';
   @Trace public resolvingPermissionKeysRevision: number = 0;
   @Trace public composerHasVoiceOrigin: boolean = false;
-  private liveClockTimerId: number = -1;
-  private liveClockMinTimerId: number = -1;
-  private readonly activeScopedRunningKeys: Set<string> = new Set<string>();
   private resolvingPermissions: Map<string, string> = new Map<string, string>();
   private resolvingPermissionTimers: Map<string, number> = new Map<string, number>();
-  private voiceOriginHostId: string = '';
-  private voiceOriginAgentId: string = '';
-  private voiceOriginScopeKey: string = '';
-  private voiceSessionSeq: number = 0;
-  private voiceFinalDeliveredSeq: number = -1;
   private contextOccupancySeq: number = 0;
   private composerAttachmentGeneration: number = 0;
   private activeStagingCount: number = 0;
@@ -1157,10 +1049,6 @@ export class OrbitHarmonyStore {
   @Trace public workspaceBoardPath: string = '';
   @Trace public workspaceEvents: WorkspaceEventRecordDto[] = [];
   @Trace public cloudSyncStatus: CloudSyncStatusDto | null = null;
-  @Trace public cloudSyncBusy: boolean = false;
-  @Trace public pushToken: string = '';
-  @Trace public pushStatusMessage: string = '';
-  @Trace public notificationsEnabled: boolean = false;
 
   // Multi-Host Fleet & Workspace Facade State
   @Trace public nativeAvailable: boolean = false;
@@ -1257,10 +1145,17 @@ export class OrbitHarmonyStore {
   private workspaceImagePreviewReqSeq: number = 0;
   private routerStatusReqSeq: number = 0;
   private hostRemovalEpochByHost: Map<string, number> = new Map<string, number>();
-  private inFlightAutomationOps: Set<string> = new Set<string>();
 
   constructor() {
     this.eventScheduler = new OrbitEventFrameScheduler(new OrbitStoreEventFlushAdapter(this));
+    this.voiceDictation = new OrbitVoiceDictationController(new OrbitStoreVoiceDictationHostAdapter(this));
+    this.sideQuestionStore = new OrbitSideQuestionStore(new OrbitStoreSideQuestionHostAdapter(this));
+    this.settingsExtService = new OrbitSettingsExtensionsService(new OrbitStoreSettingsExtHostAdapter(this));
+    this.cloudSyncStore = new OrbitCloudSyncAndPushStore(new OrbitStoreCloudSyncHostAdapter(this));
+    this.gitReviewStore = new OrbitGitReviewStore(new OrbitStoreGitReviewHostAdapter(this));
+    this.workspaceToolsStore = new OrbitWorkspaceToolsStore(new OrbitStoreWorkspaceToolsHostAdapter(this));
+    this.automationsStore = new OrbitAutomationsStore(new OrbitStoreAutomationsHostAdapter(this));
+    this.subagentCrewStore = new OrbitSubagentCrewStore(new OrbitStoreSubagentCrewHostAdapter(this));
     this.stageStore.setDeltaAppliedCallback(new OrbitStoreStageDeltaAdapter(this));
     this.stageStore.setRefetchScheduler((hostId: string, agentId: string, _limit: number): void => {
       if (hostId.length === 0 || agentId.length === 0) {
@@ -1276,6 +1171,100 @@ export class OrbitHarmonyStore {
     this.personalAgentStore.setBriefingAppliedCallback(new OrbitStoreBriefingAppliedAdapter(this));
     this.personalAgentStore.bindVisitStorage(new OrbitStorePaVisitStorageAdapter(this));
   }
+
+  // --- Sub-Store Composition Facade Bridge Accessors ---
+
+  public getBridgeRef(): OrbitCoreBridge | null {
+    return this.bridge;
+  }
+
+  public getPrefsStoreRef(): OrbitPreferencesStore {
+    return this.prefsStore;
+  }
+
+  public getHostRemovalEpoch(hostId: string): number {
+    return this.hostRemovalEpochByHost.get(hostId) ?? 0;
+  }
+
+  public appendVoiceTranscriptToComposer(clean: string): void {
+    const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
+    this.composerText = `${prefix}${clean}`;
+    this.composerHasVoiceOrigin = true;
+  }
+
+  public appendQuotedSnippetToComposer(next: QuotedDiffSnippet): void {
+    this.quotedSnippets = this.quotedSnippets.concat([next]);
+    this.syncActiveDraftExtrasToComposerStore();
+  }
+
+  public resolveCurrentSideQuestionScopeTuple(): [string, string | null, string] {
+    const hostId = this.selectedHostId.trim();
+    const agentId = !this.isNewSessionDraft && this.selectedAgentId.trim().length > 0
+      ? this.selectedAgentId.trim()
+      : null;
+    const cwd = this.activeCwd;
+    return [hostId, agentId, cwd];
+  }
+
+  public syncCloudSyncStatusFromStore(status: CloudSyncStatusDto | null): void {
+    this.cloudSyncStatus = status;
+  }
+
+  public bumpGitPanelRevisionFromStore(): void {
+    this.gitPanelRevision += 1;
+  }
+
+  public syncGitPanelRevisionFromStore(rev: number): void {
+    this.gitPanelRevision = Math.max(this.gitPanelRevision + 1, rev);
+  }
+
+  public syncGitStatusFromStore(status: GitStatusSnapshotDto | null): void {
+    this.gitStatus = status;
+  }
+
+  public bumpTerminalPanelRevisionFromStore(): void {
+    this.terminalPanelRevision += 1;
+  }
+
+  public bumpPanelDataRevisionFromStore(): void {
+    this.panelDataRevision += 1;
+  }
+
+  public syncAutomationSubmitRevisionFromStore(rev: number): void {
+    this.automationSubmitRevision = Math.max(this.automationSubmitRevision + 1, rev);
+  }
+
+  // Delegating accessors preserving existing public OrbitHarmonyStore API
+  public get liveClockSec(): number { return this.liveClock.liveClockSec; }
+  public set liveClockSec(val: number) { this.liveClock.liveClockSec = val; }
+  public get liveClockMin(): number { return this.liveClock.liveClockMin; }
+  public set liveClockMin(val: number) { this.liveClock.liveClockMin = val; }
+  public get isVoiceRecording(): boolean { return this.voiceDictation.isVoiceRecording; }
+  public set isVoiceRecording(val: boolean) { this.voiceDictation.isVoiceRecording = val; }
+  public get voiceInterimTranscript(): string { return this.voiceDictation.voiceInterimTranscript; }
+  public set voiceInterimTranscript(val: string) { this.voiceDictation.voiceInterimTranscript = val; }
+  public get voiceElapsedSeconds(): number { return this.voiceDictation.voiceElapsedSeconds; }
+  public set voiceElapsedSeconds(val: number) { this.voiceDictation.voiceElapsedSeconds = val; }
+  public get sideQuestionRevision(): number { return this.sideQuestionStore.revision; }
+  public set sideQuestionRevision(val: number) { this.sideQuestionStore.revision = val; }
+  public get archivedSubagentKeys(): string[] { return this.subagentCrewStore.archivedSubagentKeys; }
+  public set archivedSubagentKeys(val: string[]) { this.subagentCrewStore.archivedSubagentKeys = val; }
+  public get cloudSyncBusy(): boolean { return this.cloudSyncStore.cloudSyncBusy; }
+  public set cloudSyncBusy(val: boolean) { this.cloudSyncStore.cloudSyncBusy = val; }
+  public get deviceLinkUri(): string { return this.cloudSyncStore.deviceLinkUri; }
+  public set deviceLinkUri(val: string) { this.cloudSyncStore.deviceLinkUri = val; }
+  public get githubDeviceFlow(): GithubDeviceFlowStartDto | null { return this.cloudSyncStore.githubDeviceFlow; }
+  public set githubDeviceFlow(val: GithubDeviceFlowStartDto | null) { this.cloudSyncStore.githubDeviceFlow = val; }
+  public get pushToken(): string { return this.cloudSyncStore.pushToken; }
+  public set pushToken(val: string) { this.cloudSyncStore.pushToken = val; }
+  public get pushStatusMessage(): string { return this.cloudSyncStore.pushStatusMessage; }
+  public set pushStatusMessage(val: string) { this.cloudSyncStore.pushStatusMessage = val; }
+  public get pushSyncedHostIds(): string[] { return this.cloudSyncStore.pushSyncedHostIds; }
+  public set pushSyncedHostIds(val: string[]) { this.cloudSyncStore.pushSyncedHostIds = val; }
+  public get notificationsEnabled(): boolean { return this.cloudSyncStore.notificationsEnabled; }
+  public set notificationsEnabled(val: boolean) { this.cloudSyncStore.notificationsEnabled = val; }
+  public get pushPrefs(): PushPreferencesDto { return this.cloudSyncStore.pushPrefs; }
+  public set pushPrefs(val: PushPreferencesDto) { this.cloudSyncStore.pushPrefs = val; }
 
   public isSidePanelActuallyVisible(): boolean {
     if (!this.sidePanelStore.isOpen) {
@@ -1473,29 +1462,11 @@ export class OrbitHarmonyStore {
   }
 
   private hydratePushPreferencesFromStorage(): void {
-    const persisted = this.prefsStore.getPushPreferencesMap();
-    this.pushPrefsByHost.clear();
-    const keys = Object.keys(persisted);
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      this.pushPrefsByHost.set(k, clonePushPreferences(persisted[k]));
-    }
-    this.pushPrefs = clonePushPreferences(this.getPushPreferencesForHost(this.selectedHostId));
+    this.cloudSyncStore.hydratePushPreferencesFromStorage();
   }
 
   public getPushPreferencesForHost(hostId: string): PushPreferencesDto {
-    const cleanHost = hostId.trim();
-    if (cleanHost.length > 0) {
-      const hostScoped = this.pushPrefsByHost.get(cleanHost);
-      if (hostScoped !== undefined) {
-        return hostScoped;
-      }
-    }
-    const fallback = this.pushPrefsByHost.get('__default__');
-    if (fallback !== undefined) {
-      return fallback;
-    }
-    return defaultPushPreferences();
+    return this.cloudSyncStore.getPushPreferencesForHost(hostId);
   }
 
   private isBriefingSurfaceActive(): boolean {
@@ -1533,6 +1504,12 @@ export class OrbitHarmonyStore {
 
   public registerFileViewerBackHandler(handler: (() => boolean) | null): void {
     this.fileViewerBackHandler = handler;
+  }
+
+  public clearFileViewerBackHandler(handler: () => boolean): void {
+    if (this.fileViewerBackHandler === handler) {
+      this.fileViewerBackHandler = null;
+    }
   }
 
   public tryConsumeFileViewerBack(): boolean {
@@ -2251,7 +2228,7 @@ export class OrbitHarmonyStore {
     };
   }
 
-  private publishLiveComposerDraftForScope(
+  private sendLiveComposerDraftToBridge(
     hostId: string,
     agentId: string,
     text: string,
@@ -2282,6 +2259,75 @@ export class OrbitHarmonyStore {
     } catch (err) {
       orbitLogWarn('OrbitStore', 'publishLiveComposerDraftForScope failed', err as Object);
     }
+  }
+
+  private flushPendingComposerDraftPublish(immediate: boolean = true): void {
+    if (this.composerDraftPublishTimerId !== -1) {
+      clearTimeout(this.composerDraftPublishTimerId);
+      this.composerDraftPublishTimerId = -1;
+    }
+    const pendingHost = this.pendingComposerDraftHostId;
+    const pendingAgent = this.pendingComposerDraftAgentId;
+    const pendingText = this.pendingComposerDraftText;
+    this.pendingComposerDraftHostId = '';
+    this.pendingComposerDraftAgentId = '';
+    this.pendingComposerDraftText = '';
+    if (pendingHost.length > 0) {
+      this.sendLiveComposerDraftToBridge(pendingHost, pendingAgent, pendingText, immediate);
+    }
+  }
+
+  private publishLiveComposerDraftForScope(
+    hostId: string,
+    agentId: string,
+    text: string,
+    immediate: boolean
+  ): void {
+    if (this.applyingRemoteComposerDraft || this.bridge === null) {
+      return;
+    }
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return;
+    }
+    const cleanAgent = agentId.trim();
+    if (cleanAgent.startsWith('opt_')) {
+      return;
+    }
+    if (immediate) {
+      if (
+        this.pendingComposerDraftHostId.length > 0 &&
+        (this.pendingComposerDraftHostId !== cleanHost || this.pendingComposerDraftAgentId !== cleanAgent)
+      ) {
+        this.flushPendingComposerDraftPublish(false);
+      } else {
+        if (this.composerDraftPublishTimerId !== -1) {
+          clearTimeout(this.composerDraftPublishTimerId);
+          this.composerDraftPublishTimerId = -1;
+        }
+        this.pendingComposerDraftHostId = '';
+        this.pendingComposerDraftAgentId = '';
+        this.pendingComposerDraftText = '';
+      }
+      this.sendLiveComposerDraftToBridge(cleanHost, cleanAgent, text, true);
+      return;
+    }
+    if (
+      this.pendingComposerDraftHostId.length > 0 &&
+      (this.pendingComposerDraftHostId !== cleanHost || this.pendingComposerDraftAgentId !== cleanAgent)
+    ) {
+      this.flushPendingComposerDraftPublish(false);
+    }
+    this.pendingComposerDraftHostId = cleanHost;
+    this.pendingComposerDraftAgentId = cleanAgent;
+    this.pendingComposerDraftText = text;
+    if (this.composerDraftPublishTimerId !== -1) {
+      clearTimeout(this.composerDraftPublishTimerId);
+    }
+    this.composerDraftPublishTimerId = setTimeout((): void => {
+      this.composerDraftPublishTimerId = -1;
+      this.flushPendingComposerDraftPublish(false);
+    }, 120);
   }
 
   private publishLiveComposerDraft(text: string, immediate: boolean): void {
@@ -2762,6 +2808,7 @@ export class OrbitHarmonyStore {
   }
 
   public flushComposerDraftNow(): void {
+    this.flushPendingComposerDraftPublish(true);
     this.composerStore.flushNow();
   }
 
@@ -2805,7 +2852,9 @@ export class OrbitHarmonyStore {
     }
     if (this.draftPrefsFilePath.length === 0 && dbPath.length > 0) {
       this.draftPrefsFilePath = `${dbPath}.draft_prefs.json`;
-      this.loadDraftPrefsFromDisk();
+      if (!this.draftPrefsLoaded) {
+        this.loadDraftPrefsFromDisk();
+      }
     }
     if (this.bridge !== null) {
       if (this.pendingDeepLink.length > 0) {
@@ -2845,13 +2894,36 @@ export class OrbitHarmonyStore {
     this.fleetStore.bindBridge(this.bridge);
     this.personalAgentStore.bindBridge(this.bridge);
     this.composerStore.bindBridge(this.bridge);
+
+    // Subscribe to Rust core events and launch TCP/TLS/Noise host handshakes IMMEDIATELY
+    // so network latency overlaps completely with local SQLite/catalog/UI-prefs hydration.
+    this.bridge.subscribeEvents((err: Error | null, payloadJson: string) => {
+      if (err !== null || payloadJson.length === 0) {
+        return;
+      }
+      this.eventScheduler.enqueue(payloadJson);
+    });
+    if (!this.draftPrefsLoaded) {
+      this.loadDraftPrefsFromDisk();
+    }
+    this.seedLegacyUiPreferencesToCore();
+    this.hydrateUiPreferencesFromCore(false);
+    if (this.defaultPermissionMode !== 'plan') {
+      try {
+        this.bridge.setAccountDefaultMode(
+          this.defaultPermissionMode,
+          this.defaultPermissionModeUpdatedAtMs
+        );
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'Failed to sync default permission mode on bootstrap', err as Object);
+      }
+    }
+    this.bridge.connectAllHosts();
+
     this.composerStore.hydrate();
     if (this.composerStore.consumeLastSanitizeTruncated()) {
       this.showToastResource($r('app.string.composer_draft_truncated_toast'), false);
     }
-    this.loadDraftPrefsFromDisk();
-    this.seedLegacyUiPreferencesToCore();
-    this.hydrateUiPreferencesFromCore(false);
 
     if (migrateLegacyPrefs && !this.prefsStore.hasMigratedThreadPrefsV1()) {
       const legacyPinned = this.prefsStore.loadPinnedThreads(this.pinnedThreadsFilePath);
@@ -2887,36 +2959,28 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'Failed to parse fallback catalogs', err as Object);
     }
     try {
-      this.slashCommands = JSON.parse(
+      const fetchedSlash = JSON.parse(
         this.bridge.slashCommandsJson('harmony', null)
       ) as SlashCommandDto[];
+      this.baseSlashCommands = fetchedSlash;
+      this.slashCommands = fetchedSlash;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'Failed to parse slash commands', err as Object);
     }
-    this.preloadSlashCommandsForCurrentScope();
 
-    this.bridge.subscribeEvents((err: Error | null, payloadJson: string) => {
-      if (err !== null || payloadJson.length === 0) {
-        return;
-      }
-      this.eventScheduler.enqueue(payloadJson);
-    });
     this.reloadFleet();
     this.refreshSidebar();
     this.hydratePrimaryRouterSelection(true);
     this.personalAgentStore.refreshBriefing(true);
-    this.refreshCloudSyncStatus();
-    if (this.defaultPermissionMode !== 'plan') {
-      try {
-        this.bridge.setAccountDefaultMode(
-          this.defaultPermissionMode,
-          this.defaultPermissionModeUpdatedAtMs
-        );
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'Failed to sync default permission mode on bootstrap', err as Object);
-      }
+    if (this.deferredCloudSyncTimerId !== -1) {
+      clearTimeout(this.deferredCloudSyncTimerId);
     }
-    this.bridge.connectAllHosts();
+    this.deferredCloudSyncTimerId = setTimeout((): void => {
+      this.deferredCloudSyncTimerId = -1;
+      if (!this.isAppInBackground) {
+        this.refreshCloudSyncStatus();
+      }
+    }, 120);
     if (this.pushToken.length > 0) {
       this.syncPushTokenToAllHosts(false);
     }
@@ -2953,6 +3017,7 @@ export class OrbitHarmonyStore {
 
   public bindPreferencesBackendForTest(backend: OrbitKeyValuePrefsBackend | null): void {
     this.prefsStore.bindTestBackend(backend);
+    this.draftPrefsLoaded = false;
     this.loadDraftPrefsFromDisk();
   }
 
@@ -3340,7 +3405,7 @@ export class OrbitHarmonyStore {
     }
   }
 
-  private resolveInheritedNonPlanMode(): string {
+  public resolveInheritedNonPlanMode(): string {
     if (this.composerMode !== 'plan' && this.composerMode.trim().length > 0) {
       return normalizeModeSlug(this.composerMode);
     }
@@ -3415,8 +3480,8 @@ export class OrbitHarmonyStore {
   }
 
   public onMemoryPressure(isCritical: boolean = false, keepRecentSessions: number = 0): void {
-    this.cancelSidebarSessionPrewarm();
-    this.cancelActiveSessionSubagentPrewarm();
+    this.subagentCrewStore.cancelSidebarSessionPrewarm();
+    this.subagentCrewStore.cancelActiveSessionSubagentPrewarm();
     this.stageStore.trimBackgroundCaches(isCritical ? 0 : keepRecentSessions);
     if (this.stageStore.activeSession !== null) {
       this.stageStore.rewindowExpandedSessions(this.stageStore.activeSession.key);
@@ -3424,20 +3489,23 @@ export class OrbitHarmonyStore {
       this.stageStore.rewindowExpandedSessions();
     }
     OrbitDiagramSvgCache.getInstance().trimOnMemoryPressure();
-    trimDiagramMemCache(8);
+    trimDiagramMemCache(isCritical ? 0 : 8);
     if (isCritical) {
       trimPromptImageCache(0);
+      releaseAuroraTextureAtlas();
     } else {
       trimPromptImageCache();
     }
     clearStyledTextCaches();
-    this.scopedSubagentsCache.clear();
+    clearTableMetricsFallbackCache();
+    this.modelSelectionCache.clear();
+    this.subagentCrewStore.onMemoryPressure();
     this.markdownPreviewCache.clear();
     this.diagramRenderCache.clear();
     this.diagramRenderOrder = [];
     trimMapRetainingKey(this.slashCommandsByScope, this.sidePanelStore.activeScopeKey);
-    evictInactiveSideQuestions(this.sideQuestionByScope, this.sidePanelStore.activeScopeKey);
-    this.evictInactiveGitDiffTrackersOnMemoryPressure();
+    this.sideQuestionStore.evictInactiveOnMemoryPressure(this.sidePanelStore.activeScopeKey);
+    this.gitReviewStore.onMemoryPressure();
     if (isCritical) {
       this.fleetStore.trimBackgroundHosts(this.selectedHostId);
     }
@@ -3447,53 +3515,42 @@ export class OrbitHarmonyStore {
     if (!this.showPtySheet) {
       this.terminalRows = [];
     }
-  }
-
-  private evictInactiveGitDiffTrackersOnMemoryPressure(): void {
-    const toDelete: string[] = [];
-    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker, key: string): void => {
-      if (!this.isTrackerCurrentlyVisibleReviewTab(tracker)) {
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.cachedSnapshot = null;
-        tracker.lastStatus = null;
-        toDelete.push(key);
+    if (this.bridge !== null) {
+      try {
+        this.bridge.onMemoryPressure(isCritical ? 2 : 1);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'onMemoryPressure native trim failed', err as Object);
       }
-    });
-    for (let i = 0; i < toDelete.length; i++) {
-      this.gitDiffModeTrackers.delete(toDelete[i]);
     }
   }
 
   public dispose(): void {
-    this.stopLiveClock();
-    this.stopLiveClockMinuteTimer();
-    this.cancelSidebarSessionPrewarm();
-    this.cancelActiveSessionSubagentPrewarm();
-    this.cancelDeferredSidebarRefresh();
-    this.crewManagedPrewarmGen += 1;
+    if (this.deferredCloudSyncTimerId !== -1) {
+      clearTimeout(this.deferredCloudSyncTimerId);
+      this.deferredCloudSyncTimerId = -1;
+    }
+    this.flushPendingComposerDraftPublish(false);
+    this.modelSelectionCache.clear();
+    this.liveClock.dispose();
+    this.voiceDictation.dispose();
+    this.sideQuestionStore.dispose();
+    this.gitReviewStore.dispose();
+    this.subagentCrewStore.dispose();
     this.clearAllResolvingPermissions();
-    this.activeScopedRunningKeys.clear();
     if (this.toastTimerId !== -1) {
       clearTimeout(this.toastTimerId);
       this.toastTimerId = -1;
-    }
-    if (this.voiceTimerId !== -1) {
-      clearInterval(this.voiceTimerId);
-      this.voiceTimerId = -1;
     }
     if (this.replayFinishTimerId !== -1) {
       clearTimeout(this.replayFinishTimerId);
       this.replayFinishTimerId = -1;
     }
-    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker): void => {
-      if (tracker.settleTimerId !== -1) {
-        clearTimeout(tracker.settleTimerId);
-        tracker.settleTimerId = -1;
-      }
-    });
-    this.voiceController.cancel();
+    if (this.pullRefreshSettleTimerId !== -1) {
+      clearTimeout(this.pullRefreshSettleTimerId);
+      this.pullRefreshSettleTimerId = -1;
+    }
     OrbitDiagramSvgCache.getInstance().dispose();
-    this.scopedSubagentsCache.clear();
+    releaseAuroraTextureAtlas();
     this.stageStore.dispose();
     this.sidePanelStore.dispose();
     this.composerStore.dispose();
@@ -3589,6 +3646,7 @@ export class OrbitHarmonyStore {
   }
 
   private loadDraftPrefsFromDisk(): void {
+    this.draftPrefsLoaded = true;
     const perHostMap = this.prefsStore.getHostDefaultAgentPrefsMap();
     const hostKeys = Object.keys(perHostMap);
     for (let i = 0; i < hostKeys.length; i++) {
@@ -3931,8 +3989,8 @@ export class OrbitHarmonyStore {
 
   public onAppForeground(): void {
     this.isAppInBackground = false;
-    this.recentScopedSubscribeAtMs.clear();
-    this.lastActiveSubagentPrewarmSig = '';
+    this.appBackgroundSeq += 1;
+    this.subagentCrewStore.resetPrewarmCooldowns();
     this.eventScheduler.setBackgroundMode(false);
     this.syncLiveClockState();
     if (this.bridge !== null) {
@@ -3956,13 +4014,10 @@ export class OrbitHarmonyStore {
     notifyOrbitAppForeground();
   }
 
-  public onAppBackground(): void {
-    this.stopLiveClock();
-    this.stopLiveClockMinuteTimer();
-    this.cancelSidebarSessionPrewarm();
-    this.cancelActiveSessionSubagentPrewarm();
-    this.cancelDeferredSidebarRefresh();
-    this.crewManagedPrewarmGen += 1;
+  private flushArkTsBackgroundState(): void {
+    this.liveClock.stopAll();
+    this.voiceDictation.stopOnBackground();
+    this.subagentCrewStore.onAppBackground();
     this.isAppInBackground = true;
     notifyOrbitAppBackground();
     this.appBackgroundSeq += 1;
@@ -3971,13 +4026,30 @@ export class OrbitHarmonyStore {
     if (this.isCurrentSessionPersonalAgent()) {
       this.markPersonalAgentVisitedNow(this.selectedHostId, this.selectedAgentId);
     }
+    this.flushPendingComposerDraftPublish(true);
     this.composerStore.flushNow();
     this.sidePanelStore.flushNow();
+    this.prefsStore.flushNow();
+  }
+
+  public onAppBackground(): void {
+    this.flushArkTsBackgroundState();
     if (this.bridge !== null) {
       try {
         this.bridge.onAppBackground();
       } catch (err) {
         orbitLogWarn('OrbitStore', 'onAppBackground failed', err as Object);
+      }
+    }
+  }
+
+  public async onAppBackgroundAsync(): Promise<void> {
+    this.flushArkTsBackgroundState();
+    if (this.bridge !== null) {
+      try {
+        await this.bridge.onAppBackgroundAsync();
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'onAppBackgroundAsync failed', err as Object);
       }
     }
   }
@@ -3992,6 +4064,16 @@ export class OrbitHarmonyStore {
         this.bridge.onNetworkChanged();
       } catch (err) {
         orbitLogWarn('OrbitStore', 'onNetworkChanged failed', err as Object);
+      }
+    }
+  }
+
+  public onNetworkStateChanged(isOnline: boolean, isCellular: boolean): void {
+    if (this.bridge !== null) {
+      try {
+        this.bridge.onNetworkStateChanged(isOnline, isCellular);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'onNetworkStateChanged failed', err as Object);
       }
     }
   }
@@ -4440,6 +4522,24 @@ export class OrbitHarmonyStore {
         imageRetryCwd: entry.detailStatus === 'too_large' ? '' : cwd,
         imageRetryPath: entry.detailStatus === 'too_large' ? '' : filePath
       };
+    }).catch((err: Object): void => {
+      orbitLogWarn('OrbitStore', 'fetchWorkspaceImageIntoLightbox failed', err);
+      if (
+        reqSeq !== this.workspaceImagePreviewReqSeq ||
+        !this.shellStore.isLightboxPresented ||
+        this.shellStore.activeLightboxPresentationId !== presId
+      ) {
+        return;
+      }
+      this.shellStore.modalRoute = {
+        kind: 'image_viewer',
+        imageUri: '',
+        imageLabel: label,
+        imageError: $r('app.string.files_image_load_failed'),
+        imageRetryHostId: hostId,
+        imageRetryCwd: cwd,
+        imageRetryPath: filePath
+      };
     });
   }
 
@@ -4618,8 +4718,7 @@ export class OrbitHarmonyStore {
   // Core Event Loop & Performance Replay Hooks
 
   private handleFullResync(): void {
-    this.recentScopedSubscribeAtMs.clear();
-    this.lastActiveSubagentPrewarmSig = '';
+    this.subagentCrewStore.resetPrewarmCooldowns();
     this.reloadFleetAsync();
     this.personalAgentStore.refreshBriefing(true);
     if (this.selectedHostId.length > 0) {
@@ -4641,7 +4740,7 @@ export class OrbitHarmonyStore {
         const tabCwd = tab.cwd !== null ? tab.cwd : '';
         if (tab.kind === 'review' && tabCwd.length > 0 && this.bridge !== null) {
           const staged = tab.gitStaged === true;
-          this.requestScopedGitReviewFetch(tab.hostId, tabCwd, staged, tab.path);
+          this.gitReviewStore.requestScopedGitReviewFetch(tab.hostId, tabCwd, staged, tab.path);
           this.gitPanelRevision += 1;
         } else if (tab.kind === 'files' && tabCwd.length > 0 && this.bridge !== null) {
           try {
@@ -5280,7 +5379,7 @@ export class OrbitHarmonyStore {
         this.bridge.connectHost(hostId);
       }
       this.bridge.refreshHost(hostId);
-      this.bridge.refreshQuotas(hostId);
+      this.refreshQuotasForHostSilent(hostId, false, false);
       this.bridge.refreshProviderModels(hostId, false);
     }
   }
@@ -5292,7 +5391,13 @@ export class OrbitHarmonyStore {
     const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
     const detail = this.fleetStore.reloadHostSync(hostId);
     if (detail !== null) {
-      this.onHostDetailLoaded(hostId, detail, true, goalReadStart);
+      this.applyReplacedOptimisticMappings(hostId, detail);
+      if (hostId === this.selectedHostId) {
+        this.onHostDetailLoaded(hostId, detail, true, goalReadStart);
+      }
+      if (this.isHostVisibleInSidePanel(hostId)) {
+        this.panelDataRevision += 1;
+      }
     }
   }
 
@@ -6080,9 +6185,9 @@ export class OrbitHarmonyStore {
 
   private selectRootAgentDirectly(hostId: string, agentId: string): void {
     const prevWasPa = this.isCurrentSessionPersonalAgent();
-    const prevHostId = hostId;
+    const prevHostId = this.selectedHostId;
     const prevAgentId = this.selectedAgentId;
-    const sameSession = !this.isNewSessionDraft && prevAgentId === agentId;
+    const sameSession = !this.isNewSessionDraft && prevHostId === hostId && prevAgentId === agentId;
     const prevScopeKey = this.currentComposerDraftExtrasScopeKey();
     if (!sameSession) {
       this.saveActiveDraftExtrasToScopeKey(prevScopeKey);
@@ -6283,7 +6388,7 @@ export class OrbitHarmonyStore {
     if (session.hostId !== this.selectedHostId || session.agentId !== this.selectedAgentId) {
       if (
         this.hasVisibleScopedRunningSession() ||
-        this.liveClockTimerId !== -1 ||
+        this.liveClock.isSecondTimerRunning() ||
         (delta.agent !== null &&
           (isAgentForegroundRunning(
             delta.agent.is_running,
@@ -6521,7 +6626,7 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.connectHost(hostId);
       this.bridge.refreshHost(hostId);
-      this.bridge.refreshQuotas(hostId);
+      this.refreshQuotasForHostSilent(hostId, false, false);
       this.bridge.refreshProviderModels(hostId, false);
       this.reloadFleet();
       if (hostId === this.selectedHostId) {
@@ -6534,14 +6639,28 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public refreshQuotasForHostSilent(hostId: string): void {
+  public refreshQuotasForHostSilent(
+    hostId: string,
+    force: boolean = false,
+    reloadAfter: boolean = true
+  ): void {
     const clean = hostId.trim();
     if (this.bridge === null || clean.length === 0) {
       return;
     }
+    const nowMs = Date.now();
+    const cachedDetail = this.hostDetailFor(clean);
+    const hasQuotas = cachedDetail !== null && Array.isArray(cachedDetail.quotas) && cachedDetail.quotas.length > 0;
+    const lastMs = this.lastSilentQuotaRefreshMsByHost.get(clean) ?? 0;
+    if (!force && hasQuotas && (nowMs - lastMs) < 60_000) {
+      return;
+    }
+    this.lastSilentQuotaRefreshMsByHost.set(clean, nowMs);
     try {
       this.bridge.refreshQuotas(clean);
-      this.reloadHost(clean);
+      if (reloadAfter) {
+        this.reloadHost(clean);
+      }
     } catch (_e) {
       // Best-effort silent refresh for settings scope.
     }
@@ -6615,20 +6734,58 @@ export class OrbitHarmonyStore {
     if (clean.length === 0) {
       return;
     }
+    this.notificationEngine.evictHost(clean);
+    if (this.liveClock.evictHost(clean)) {
+      this.syncLiveClockState();
+    }
+    this.cloudSyncStore.evictHost(clean);
+    this.gitReviewStore.evictHost(clean);
+    this.workspaceToolsStore.evictHost(clean);
+    this.automationsStore.evictHost(clean);
+    this.subagentCrewStore.evictHost(clean);
     this.hostActiveCwdMap.delete(clean);
     this.hostDefaultPrefsByHost.delete(clean);
+    this.modelSelectionCache.clear();
     this.remoteSyncedComposerScopesByHost.delete(clean);
     this.lastAppliedGoalListReadSeqByHost.delete(clean);
     evictMapByHost(this.slashCommandsByScope, clean);
-    evictMapByHost(this.scopedSubagentsCache, clean);
-    evictMapByHost(this.workspaceBoardDrafts, clean);
     evictMapByHost(this.fileEditDrafts, clean);
     evictMapByHost(this.gitCommitMessageDrafts, clean);
     evictMapByHost(this.terminalLineInputDrafts, clean);
     evictMapByHost(this.filesSearchQueryByScope, clean);
     evictMapByHost(this.filesCurrentDirByScope, clean);
+    evictMapByHost(this.lastMarkedSeenSeqByScope, clean);
+    evictMapByHost(this.serverQueueSyncStateByKey, clean);
+    evictMapByHost(this.queueReorderGenByAgent, clean);
+    evictMapByHost(this.goalWriteVersionByKey, clean);
+    evictMapByHost(this.goalCommittedVersionByKey, clean);
+    evictMapByHost(this.inFlightGoalWritesByKey, clean);
     evictMapByHost(this.pendingServerGoalByKey, clean);
-    evictSetByHost(this.inFlightAutomationOps, clean);
+    evictSetByHost(this.inFlightFlushQueueKeys, clean);
+    evictSetByHost(this.inFlightRemoveQueueKeys, clean);
+    evictSetByHost(this.inFlightLegacyDrainAgents, clean);
+    evictSetByHost(this.inFlightQuestionAnswerKeys, clean);
+    const queuedKeysToDelete: string[] = [];
+    const attachmentsToClean: ComposerAttachmentItem[] = [];
+    this.queuedPromptsByAgent.forEach((items: QueuedPromptItem[], qk: string): void => {
+      if (qk === clean || qk.startsWith(`${clean}::`)) {
+        queuedKeysToDelete.push(qk);
+        for (let i = 0; i < items.length; i += 1) {
+          const itemAtts = items[i].stagedAttachments;
+          if (itemAtts !== undefined && itemAtts.length > 0) {
+            for (let j = 0; j < itemAtts.length; j += 1) {
+              attachmentsToClean.push(itemAtts[j]);
+            }
+          }
+        }
+      }
+    });
+    for (let i = 0; i < queuedKeysToDelete.length; i += 1) {
+      this.queuedPromptsByAgent.delete(queuedKeysToDelete[i]);
+    }
+    if (attachmentsToClean.length > 0) {
+      this.cleanupStagedAttachmentTempPreviews(attachmentsToClean);
+    }
   }
 
   public pinDirectoryAsProject(dirPath: string, hostId?: string): void {
@@ -6987,11 +7144,17 @@ export class OrbitHarmonyStore {
       this.slashCommands = cached;
       return;
     }
+    if (this.baseSlashCommands.length > 0) {
+      this.slashCommandsByScope.set(scopeKey, this.baseSlashCommands);
+      this.slashCommands = this.baseSlashCommands;
+      return;
+    }
     if (this.bridge !== null) {
       try {
         const fetched = JSON.parse(
           this.bridge.slashCommandsJson('harmony', null)
         ) as SlashCommandDto[];
+        this.baseSlashCommands = fetched;
         this.slashCommandsByScope.set(scopeKey, fetched);
         this.slashCommands = fetched;
         return;
@@ -7829,20 +7992,8 @@ export class OrbitHarmonyStore {
     this.activeStagingCount = 0;
     this.isStagingAttachment = false;
     this.composerHasVoiceOrigin = false;
-    if (
-      this.isVoiceRecording ||
-      this.voiceController.isActive() ||
-      this.voiceOriginScopeKey.length > 0
-    ) {
-      this.voiceSessionSeq += 1;
-      this.voiceOriginHostId = '';
-      this.voiceOriginAgentId = '';
-      this.voiceOriginScopeKey = '';
-      this.voiceController.cancel();
-      this.stopVoiceTimer();
-      this.isVoiceRecording = false;
-      this.voiceInterimTranscript = '';
-      this.voiceElapsedSeconds = 0;
+    if (this.voiceDictation.isActive()) {
+      this.voiceDictation.cancel(false);
     }
     if (clearStaged && this.stagedAttachments.length > 0) {
       const toClean = this.stagedAttachments.slice();
@@ -8095,18 +8246,28 @@ export class OrbitHarmonyStore {
     if (this.bridge === null) {
       return null;
     }
+    const cleanModel = desiredModel.trim();
+    const cleanEffort = desiredEffort.trim();
+    const cacheKey = `${this.selectedHostId}|${this.fleetStore.hostDetailRevision}|${provider}|${cleanModel}|${cleanEffort}`;
+    const cached = this.modelSelectionCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
     try {
-      const cleanModel = desiredModel.trim();
-      const cleanEffort = desiredEffort.trim();
       const req: ModelSelectionRequestDto = {
         host_id: this.selectedHostId.length > 0 ? this.selectedHostId : null,
         provider: provider,
         desired_model: cleanModel.length > 0 ? cleanModel : null,
         desired_effort: cleanEffort.length > 0 ? cleanEffort : null
       };
-      return JSON.parse(
+      const resolved = JSON.parse(
         this.bridge.resolveModelSelectionJson(JSON.stringify(req))
       ) as ResolvedModelSelectionDto;
+      if (this.modelSelectionCache.size >= 32) {
+        this.modelSelectionCache.clear();
+      }
+      this.modelSelectionCache.set(cacheKey, resolved);
+      return resolved;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'resolveModelSelectionJson failed', err as Object);
       return null;
@@ -9919,7 +10080,7 @@ export class OrbitHarmonyStore {
     }
   }
 
-  private async reloadHostAndApplyAsync(
+  public async reloadHostAndApplyAsync(
     hostId: string,
     autoSelectFirstAgent: boolean = true
   ): Promise<void> {
@@ -9950,7 +10111,11 @@ export class OrbitHarmonyStore {
       return;
     }
     await new Promise<void>((resolve: () => void): void => {
-      setTimeout((): void => {
+      if (this.pullRefreshSettleTimerId !== -1) {
+        clearTimeout(this.pullRefreshSettleTimerId);
+      }
+      this.pullRefreshSettleTimerId = setTimeout((): void => {
+        this.pullRefreshSettleTimerId = -1;
         resolve();
       }, delayMs);
     });
@@ -11043,31 +11208,37 @@ export class OrbitHarmonyStore {
     ) {
       return null;
     }
+    const originHostId = this.selectedHostId;
+    const originAgentId = this.selectedAgentId;
     this.rewindInFlight = true;
     try {
       const json = await this.bridge.rewindAgentJson(
-        this.selectedHostId,
-        this.selectedAgentId,
+        originHostId,
+        originAgentId,
         toBeforeSeq,
         restoreFiles
       );
       const result = JSON.parse(json) as RewindAgentResultDto;
-      this.reloadHost(this.selectedHostId);
-      this.reloadStage();
-      if (result.restored_prompt !== null && result.restored_prompt.length > 0) {
-        this.composerText = result.restored_prompt;
-      }
-      if (result.notice !== null && result.notice.length > 0) {
-        this.showToast(result.notice, false);
+      this.reloadHostAsync(originHostId);
+      if (this.selectedHostId === originHostId && this.selectedAgentId === originAgentId) {
+        this.reloadStage();
+        if (result.restored_prompt !== null && result.restored_prompt.length > 0) {
+          this.composerText = result.restored_prompt;
+        }
+        if (result.notice !== null && result.notice.length > 0) {
+          this.showToast(result.notice, false);
+        }
       }
       return result;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'rewindAgentJson failed', err as Object);
-      const errMsg = ((err as Error).message ?? '').trim();
-      if (errMsg.length > 0) {
-        this.showToast(errMsg, true);
-      } else {
-        this.showToastResource($r('app.string.stage_rewind_failed'), true);
+      if (this.selectedHostId === originHostId && this.selectedAgentId === originAgentId) {
+        const errMsg = ((err as Error).message ?? '').trim();
+        if (errMsg.length > 0) {
+          this.showToast(errMsg, true);
+        } else {
+          this.showToastResource($r('app.string.stage_rewind_failed'), true);
+        }
       }
       return null;
     } finally {
@@ -11322,13 +11493,7 @@ export class OrbitHarmonyStore {
       this.sidebarOpen = false;
     }
     if (this.bridge !== null) {
-      if (this.hosts.length > 0) {
-        for (let i = 0; i < this.hosts.length; i += 1) {
-          this.reloadHost(this.hosts[i].host_id);
-        }
-      } else if (this.selectedHostId.length > 0) {
-        this.reloadHost(this.selectedHostId);
-      }
+      void this.refreshAllHostsForArchivedAsync();
     }
     this.shellStore.openModal({
       kind: 'archived',
@@ -12251,241 +12416,52 @@ export class OrbitHarmonyStore {
     }
   }
 
-  // 6. Cloud Sync (GitHub Gist E2EE)
+  // 6. Cloud Sync (GitHub Gist E2EE) & 7. Push Kit (delegated to OrbitCloudSyncAndPushStore)
 
   public refreshCloudSyncStatus(): void {
-    if (this.bridge === null) {
-      return;
-    }
-    try {
-      this.cloudSyncStatus = JSON.parse(this.bridge.cloudSyncStatusJson()) as CloudSyncStatusDto;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncStatusJson failed', err as Object);
-    }
+    this.cloudSyncStore.refreshCloudSyncStatus();
   }
 
   public generateCloudSyncPassphrase(): string {
-    if (this.bridge === null) {
-      return '';
-    }
-    try {
-      return this.bridge.cloudSyncGeneratePassphrase();
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncGeneratePassphrase failed', err as Object);
-      return '';
-    }
+    return this.cloudSyncStore.generateCloudSyncPassphrase();
   }
 
   public async cloudSyncLoginWithToken(token: string): Promise<boolean> {
-    const clean = token.trim();
-    if (this.bridge === null || clean.length === 0) {
-      return false;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      const json = await this.bridge.cloudSyncLoginWithTokenJson(clean);
-      this.cloudSyncStatus = JSON.parse(json) as CloudSyncStatusDto;
-      this.showToast('Connected GitHub account', false);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncLoginWithTokenJson failed', err as Object);
-      this.showToast((err as Error).message || 'GitHub sign-in failed', true);
-      return false;
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    return await this.cloudSyncStore.cloudSyncLoginWithToken(token);
   }
 
   public async cloudSyncUnlockWithPassphrase(passphrase: string): Promise<boolean> {
-    const clean = passphrase.trim();
-    if (this.bridge === null || clean.length === 0) {
-      return false;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      const json = await this.bridge.cloudSyncUnlockWithPassphraseJson(clean);
-      const res = JSON.parse(json) as CloudSyncResultDto;
-      this.refreshCloudSyncStatus();
-      this.reloadFleet();
-      this.showToast(
-        `Vault unlocked (rev ${res.vault_revision})`,
-        false
-      );
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncUnlockWithPassphraseJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to unlock vault', true);
-      return false;
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    return await this.cloudSyncStore.cloudSyncUnlockWithPassphrase(passphrase);
   }
 
   public async cloudSyncNow(): Promise<void> {
-    if (this.bridge === null) {
-      return;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      const json = await this.bridge.cloudSyncNowJson();
-      const res = JSON.parse(json) as CloudSyncResultDto;
-      this.refreshCloudSyncStatus();
-      this.reloadFleet();
-      this.showToast(`Synced vault rev ${res.vault_revision}`, false);
-      this.triggerHapticPreset('success');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncNowJson failed', err as Object);
-      this.showToast((err as Error).message || 'Cloud sync failed', true);
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    await this.cloudSyncStore.cloudSyncNow();
   }
 
   public cloudSyncSetAutoSync(enabled: boolean): void {
-    if (this.bridge === null) {
-      return;
-    }
-    try {
-      this.cloudSyncStatus = JSON.parse(
-        this.bridge.cloudSyncSetAutoSyncJson(enabled)
-      ) as CloudSyncStatusDto;
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncSetAutoSyncJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to update auto-sync', true);
-    }
+    this.cloudSyncStore.cloudSyncSetAutoSync(enabled);
   }
 
   public cloudSyncDisconnect(clearLocalHosts: boolean): void {
-    if (this.bridge === null) {
-      return;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      this.cloudSyncStatus = JSON.parse(
-        this.bridge.cloudSyncLogoutJson(clearLocalHosts)
-      ) as CloudSyncStatusDto;
-      this.reloadFleet();
-      this.showToast('Disconnected Cloud Sync', false);
-      this.triggerHapticPreset('warning');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncLogoutJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to disconnect', true);
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    this.cloudSyncStore.cloudSyncDisconnect(clearLocalHosts);
   }
-
-  // 7. HarmonyOS Push Kit Host Registration & Deep-Link Notifications
 
   public registerPushTokenSilently(): void {
-    registerHarmonyPushToken().then((outcome) => {
-      if (outcome.token.length > 0) {
-        this.pushToken = outcome.token;
-        this.pushStatusMessage = 'Push Kit token ready';
-        this.registerPushTokenInCore(outcome.token);
-        this.syncPushTokenToAllHosts(false);
-      } else {
-        this.pushStatusMessage = outcome.errorMessage;
-      }
-    }).catch((err: Object) => {
-      orbitLogWarn('OrbitStore', 'registerPushTokenSilently failed', err);
-    });
-  }
-
-  private registerPushTokenInCore(token: string): void {
-    if (this.bridge === null || token.trim().length === 0) {
-      return;
-    }
-    try {
-      this.bridge.registerPushTokenJson('harmony_push_kit', token.trim());
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'registerPushTokenJson failed', err as Object);
-    }
+    this.cloudSyncStore.registerPushTokenSilently();
   }
 
   public async syncPushTokenToAllHosts(force: boolean = false): Promise<void> {
-    if (this.bridge === null || this.pushToken.trim().length === 0) {
-      return;
-    }
-    const deviceId = this.prefsStore.getOrCreateDeviceId();
-    const req: RegisterPushDeviceRequestDto = {
-      device_id: deviceId,
-      platform: 'harmony_push_kit',
-      device_name: this.isFoldableDevice ? 'HarmonyOS Foldable' : 'HarmonyOS Device',
-      device_token: this.pushToken.trim(),
-      live_activity_token: null,
-      sandbox: false
-    };
-    const reqJson = JSON.stringify(req);
-    let syncedCount = 0;
-    const nextSynced: string[] = force ? [] : this.pushSyncedHostIds.slice();
-    for (let i = 0; i < this.hosts.length; i++) {
-      const host = this.hosts[i];
-      const online = host.connection_state === 'online_direct' || host.connection_state === 'online_relay';
-      if (!online) {
-        continue;
-      }
-      if (!force && nextSynced.indexOf(host.host_id) >= 0) {
-        continue;
-      }
-      try {
-        await this.bridge.registerPushDeviceJson(host.host_id, reqJson);
-        if (nextSynced.indexOf(host.host_id) < 0) {
-          nextSynced.push(host.host_id);
-        }
-        syncedCount += 1;
-      } catch (err) {
-        orbitLogWarn('OrbitStore', `registerPushDeviceJson failed for ${host.host_id}`, err as Object);
-      }
-    }
-    this.pushSyncedHostIds = nextSynced;
-    if (syncedCount > 0) {
-      this.pushStatusMessage = `Synced to ${nextSynced.length} host${nextSynced.length === 1 ? '' : 's'}`;
-      orbitLogInfo('OrbitStore', `Registered HarmonyOS Push Kit token on ${syncedCount} host(s)`);
-    }
+    await this.cloudSyncStore.syncPushTokenToAllHosts(force);
   }
 
   public async updatePushPreferences(nextPrefs: PushPreferencesDto): Promise<void> {
-    const copy = clonePushPreferences(nextPrefs);
-    this.pushPrefs = copy;
-    const scopeKey = this.selectedHostId.trim().length > 0 ? this.selectedHostId.trim() : '__default__';
-    this.pushPrefsByHost.set(scopeKey, copy);
-    this.prefsStore.savePushPreferencesForHost(scopeKey, copy);
-    if (this.bridge === null || this.selectedHostId.length === 0) {
-      return;
-    }
-    try {
-      await this.bridge.updatePushPreferencesJson(this.selectedHostId, JSON.stringify(copy));
-      this.showToast('Push preferences updated', false);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'updatePushPreferencesJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to update push preferences', true);
-    }
+    await this.cloudSyncStore.updatePushPreferences(nextPrefs);
   }
 
   public async sendTestPushNotificationScoped(
     hostId: string
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Connect a host first' };
-    }
-    try {
-      const deviceId = this.prefsStore.getOrCreateDeviceId();
-      await this.bridge.testPushNotificationJson(cleanHost, deviceId);
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'testPushNotificationJson failed', err as Object);
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Test push failed'
-      };
-    }
+    return await this.cloudSyncStore.sendTestPushNotificationScoped(hostId);
   }
 
   public async sendTestPushNotification(): Promise<void> {
@@ -12495,7 +12471,7 @@ export class OrbitHarmonyStore {
       this.showToastResource($r('app.string.toast_connect_host_first'), true);
       return;
     }
-    const res = await this.sendTestPushNotificationScoped(targetHost);
+    const res = await this.cloudSyncStore.sendTestPushNotificationScoped(targetHost);
     if (this.selectedHostId.trim() !== targetHost || this.hostSelectionEpoch !== originEpoch) {
       return;
     }
@@ -12509,38 +12485,11 @@ export class OrbitHarmonyStore {
   }
 
   public async probeNotificationPermission(): Promise<void> {
-    this.notificationsEnabled = await checkHarmonyNotificationEnabled();
+    await this.cloudSyncStore.probeNotificationPermission();
   }
 
   public async configurePushAndNotifications(context: common.Context | undefined): Promise<void> {
-    const notifOk = await requestHarmonyNotificationPermission(context);
-    this.notificationsEnabled = notifOk;
-    const outcome = await registerHarmonyPushToken();
-    if (outcome.token.length > 0) {
-      this.pushToken = outcome.token;
-      this.registerPushTokenInCore(outcome.token);
-      await this.syncPushTokenToAllHosts(true);
-      this.pushStatusMessage = this.pushSyncedHostIds.length > 0
-        ? `Registered on ${this.pushSyncedHostIds.length} host(s)`
-        : 'Push Kit token registered';
-    } else {
-      this.pushStatusMessage = outcome.errorMessage;
-    }
-    if (notifOk && outcome.token.length > 0) {
-      this.showToast('Push Kit synced & notifications ready', false);
-    } else if (notifOk) {
-      this.showToast(
-        outcome.errorMessage.length > 0
-          ? `Notifications enabled · ${outcome.errorMessage}`
-          : 'Notifications enabled',
-        false
-      );
-    } else if (outcome.token.length > 0) {
-      this.showToast('Push Kit synced · enable notifications in Settings', false);
-    } else {
-      this.showToast(outcome.errorMessage || 'Notifications unavailable', true);
-    }
-    this.triggerHapticPreset('success');
+    await this.cloudSyncStore.configurePushAndNotifications(context);
   }
 
   public async notifyDeepLinkForActiveSession(
@@ -12548,20 +12497,7 @@ export class OrbitHarmonyStore {
     title: string,
     body: string
   ): Promise<void> {
-    if (this.selectedHostId.length === 0) {
-      return;
-    }
-    const ok = await publishOrbitDeepLinkNotification(
-      context,
-      Math.floor(Date.now() % 1000000),
-      title,
-      body,
-      this.selectedHostId,
-      this.selectedAgentId
-    );
-    if (ok) {
-      this.showToast('Notification dispatched', false);
-    }
+    await this.cloudSyncStore.notifyDeepLinkForActiveSession(context, title, body, this.selectedAgentId);
   }
 
   // 8. Global Personal Agent Briefing & Safe Batch Approval
@@ -12917,192 +12853,16 @@ export class OrbitHarmonyStore {
 
   // 9. Codex-Style Voice Dictation in Composer
 
-  private voiceErrorKeyToResource(key: OrbitVoiceErrorKey): Resource {
-    if (key === 'voice_permission_denied') {
-      return $r('app.string.voice_permission_denied');
-    }
-    if (key === 'voice_interrupted') {
-      return $r('app.string.voice_interrupted');
-    }
-    return $r('app.string.voice_unavailable');
-  }
-
   public startVoiceDictation(context: common.Context | undefined): void {
-    if (this.isVoiceRecording) {
-      this.finishVoiceDictation();
-      return;
-    }
-    const originHostId = this.selectedHostId;
-    const originAgentId = this.selectedAgentId;
-    const originScopeKey = this.activeComposerDraftScopeKey();
-    this.voiceSessionSeq += 1;
-    const myVoiceSeq = this.voiceSessionSeq;
-    this.voiceOriginHostId = originHostId;
-    this.voiceOriginAgentId = originAgentId;
-    this.voiceOriginScopeKey = originScopeKey;
-    let handledErrorKey = false;
-    const isOriginScopeCurrent = (): boolean => {
-      return (
-        myVoiceSeq === this.voiceSessionSeq &&
-        this.selectedHostId === originHostId &&
-        this.selectedAgentId === originAgentId &&
-        this.activeComposerDraftScopeKey() === originScopeKey
-      );
-    };
-    this.voiceInterimTranscript = '';
-    this.voiceElapsedSeconds = 0;
-    this.triggerHapticPreset('action');
-    this.voiceController.start(context, {
-      onPartialResult: (partial: string): void => {
-        if (!isOriginScopeCurrent()) {
-          return;
-        }
-        this.voiceInterimTranscript = partial;
-      },
-      onFinalResult: (finalText: string): void => {
-        if (myVoiceSeq !== this.voiceSessionSeq) {
-          return;
-        }
-        this.voiceFinalDeliveredSeq = myVoiceSeq;
-        this.stopVoiceTimer();
-        this.isVoiceRecording = false;
-        this.voiceInterimTranscript = '';
-        const scopeMatches = isOriginScopeCurrent();
-        this.voiceOriginHostId = '';
-        this.voiceOriginAgentId = '';
-        this.voiceOriginScopeKey = '';
-        if (!scopeMatches) {
-          return;
-        }
-        const clean = finalText.trim();
-        if (clean.length > 0) {
-          const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
-          this.composerText = `${prefix}${clean}`;
-          this.composerHasVoiceOrigin = true;
-          this.triggerHapticPreset('selection');
-        }
-      },
-      onStateChanged: (recording: boolean): void => {
-        if (recording && !isOriginScopeCurrent()) {
-          this.voiceSessionSeq += 1;
-          this.voiceOriginHostId = '';
-          this.voiceOriginAgentId = '';
-          this.voiceOriginScopeKey = '';
-          this.voiceController.cancel();
-          this.stopVoiceTimer();
-          this.isVoiceRecording = false;
-          this.voiceInterimTranscript = '';
-          return;
-        }
-        if (myVoiceSeq !== this.voiceSessionSeq) {
-          return;
-        }
-        this.isVoiceRecording = recording;
-        if (recording) {
-          this.startVoiceTimer();
-        } else {
-          this.stopVoiceTimer();
-        }
-      },
-      onErrorKey: (key: OrbitVoiceErrorKey, message: string): void => {
-        if (myVoiceSeq !== this.voiceSessionSeq) {
-          return;
-        }
-        handledErrorKey = true;
-        this.stopVoiceTimer();
-        this.isVoiceRecording = false;
-        this.voiceInterimTranscript = '';
-        this.voiceOriginHostId = '';
-        this.voiceOriginAgentId = '';
-        this.voiceOriginScopeKey = '';
-        this.showToastResource(this.voiceErrorKeyToResource(key), true, message);
-      },
-      onError: (msg: string): void => {
-        const alreadyHandled = handledErrorKey;
-        handledErrorKey = false;
-        if (myVoiceSeq !== this.voiceSessionSeq) {
-          return;
-        }
-        this.stopVoiceTimer();
-        this.isVoiceRecording = false;
-        this.voiceInterimTranscript = '';
-        this.voiceOriginHostId = '';
-        this.voiceOriginAgentId = '';
-        this.voiceOriginScopeKey = '';
-        if (!alreadyHandled) {
-          this.showToastResource($r('app.string.voice_unavailable'), true, msg);
-        }
-      }
-    }).catch((err: Object) => {
-      if (myVoiceSeq === this.voiceSessionSeq) {
-        this.stopVoiceTimer();
-        this.isVoiceRecording = false;
-        this.voiceInterimTranscript = '';
-        this.voiceOriginHostId = '';
-        this.voiceOriginAgentId = '';
-        this.voiceOriginScopeKey = '';
-      }
-      orbitLogWarn('OrbitStore', 'startVoiceDictation error', err);
-    });
+    this.voiceDictation.start(context);
   }
 
   public finishVoiceDictation(): void {
-    this.stopVoiceTimer();
-    this.isVoiceRecording = false;
-    // Allow CoreSpeechKit to flush its trailing acoustic/LM buffer via `onResult(isLast)` /
-    // `onComplete` before finalizing, preventing silent truncation of the final spoken words.
-    if (this.voiceController.requestFinishGraceful(1200)) {
-      this.triggerHapticPreset('selection');
-      return;
-    }
-    const scopeMatches =
-      this.voiceOriginScopeKey.length === 0 ||
-      (this.selectedHostId === this.voiceOriginHostId &&
-        this.selectedAgentId === this.voiceOriginAgentId &&
-        this.activeComposerDraftScopeKey() === this.voiceOriginScopeKey);
-    const alreadyDelivered = this.voiceFinalDeliveredSeq === this.voiceSessionSeq;
-    const pending = this.voiceController.finish().trim();
-    const fallbackInterim = alreadyDelivered ? '' : this.voiceInterimTranscript.trim();
-    const candidate = pending.length > 0 ? pending : fallbackInterim;
-    this.voiceFinalDeliveredSeq = this.voiceSessionSeq;
-    this.voiceOriginHostId = '';
-    this.voiceOriginAgentId = '';
-    this.voiceOriginScopeKey = '';
-    this.voiceInterimTranscript = '';
-    if (scopeMatches && candidate.length > 0) {
-      const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
-      this.composerText = `${prefix}${candidate}`;
-      this.composerHasVoiceOrigin = true;
-      this.triggerHapticPreset('action');
-    }
+    this.voiceDictation.finish();
   }
 
   public cancelVoiceDictation(): void {
-    this.voiceSessionSeq += 1;
-    this.voiceOriginHostId = '';
-    this.voiceOriginAgentId = '';
-    this.voiceOriginScopeKey = '';
-    this.voiceController.cancel();
-    this.stopVoiceTimer();
-    this.isVoiceRecording = false;
-    this.voiceInterimTranscript = '';
-    this.voiceElapsedSeconds = 0;
-    this.triggerHapticPreset('selection');
-  }
-
-  private startVoiceTimer(): void {
-    this.stopVoiceTimer();
-    this.voiceElapsedSeconds = 0;
-    this.voiceTimerId = setInterval(() => {
-      this.voiceElapsedSeconds += 1;
-    }, 1000);
-  }
-
-  private stopVoiceTimer(): void {
-    if (this.voiceTimerId !== -1) {
-      clearInterval(this.voiceTimerId);
-      this.voiceTimerId = -1;
-    }
+    this.voiceDictation.cancel(true);
   }
 
   // 10. Stage Tail Pagination, Plan Approval, Subagents, Stall Recovery & Usage
@@ -14186,6 +13946,7 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || hostId.length === 0) {
       return false;
     }
+    const originRemovalEpoch = this.hostRemovalEpochByHost.get(hostId) ?? 0;
     this.routerStatusReqSeq += 1;
     const reqSeq = this.routerStatusReqSeq;
     this.routerMeshBusy = true;
@@ -14196,7 +13957,10 @@ export class OrbitHarmonyStore {
         null,
         activate
       );
-      if (reqSeq !== this.routerStatusReqSeq) {
+      if (
+        reqSeq !== this.routerStatusReqSeq ||
+        (this.hostRemovalEpochByHost.get(hostId) ?? 0) !== originRemovalEpoch
+      ) {
         return true;
       }
       const snap = JSON.parse(json) as RouterStatusSnapshotDto;
@@ -14243,136 +14007,31 @@ export class OrbitHarmonyStore {
   // 15. Zero-Passphrase Cloud Sync + Device Link QR + GitHub Device Flow + Daemon Upgrade
 
   public exportCloudSyncDeviceLinkUri(): string {
-    if (this.bridge === null) {
-      return '';
-    }
-    try {
-      const uri = this.bridge.cloudSyncExportDeviceLinkUri();
-      this.deviceLinkUri = uri;
-      return uri;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncExportDeviceLinkUri failed', err as Object);
-      this.showToast((err as Error).message || 'Device Link QR unavailable', true);
-      return '';
-    }
+    return this.cloudSyncStore.exportCloudSyncDeviceLinkUri();
   }
 
   public async importCloudSyncDeviceLinkUri(uri: string): Promise<boolean> {
-    const clean = uri.trim();
-    if (this.bridge === null || clean.length === 0) {
-      return false;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      await this.bridge.cloudSyncImportDeviceLinkUriJson(clean);
-      this.refreshCloudSyncStatus();
-      this.reloadFleet();
-      this.showToast('Device linked & vault synced', false);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncImportDeviceLinkUriJson failed', err as Object);
-      this.showToast((err as Error).message || 'Device Link failed', true);
-      return false;
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    return await this.cloudSyncStore.importCloudSyncDeviceLinkUri(uri);
   }
 
   public scanDeviceLinkQr(context: common.Context | undefined): void {
-    scanPairingQrCode(context).then((outcome) => {
-      if (outcome.cancelled) {
-        return;
-      }
-      if (outcome.uri.length > 0) {
-        this.importCloudSyncDeviceLinkUri(outcome.uri);
-      } else if (outcome.errorMessage.length > 0) {
-        this.showToast(outcome.errorMessage, true);
-      }
-    }).catch((err: Object) => {
-      orbitLogWarn('OrbitStore', 'scanDeviceLinkQr failed', err);
-    });
+    this.cloudSyncStore.scanDeviceLinkQr(context);
   }
 
   public async setCloudSyncManualPassphraseMode(requireManual: boolean): Promise<void> {
-    if (this.bridge === null) {
-      return;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      const json = await this.bridge.cloudSyncSetManualPassphraseModeJson(requireManual);
-      this.cloudSyncStatus = JSON.parse(json) as CloudSyncStatusDto;
-      this.showToast(
-        requireManual ? 'Manual passphrase required' : 'Zero-passphrase instant unlock enabled',
-        false
-      );
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncSetManualPassphraseModeJson failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to update unlock mode', true);
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    await this.cloudSyncStore.setCloudSyncManualPassphraseMode(requireManual);
   }
 
   public async startGithubDeviceFlow(): Promise<void> {
-    if (this.bridge === null) {
-      return;
-    }
-    this.cloudSyncBusy = true;
-    try {
-      const json = await this.bridge.cloudSyncStartGithubDeviceFlowJson(null);
-      this.githubDeviceFlow = JSON.parse(json) as GithubDeviceFlowStartDto;
-      this.copyToClipboard(this.githubDeviceFlow.user_code, `Copied code ${this.githubDeviceFlow.user_code}`);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncStartGithubDeviceFlowJson failed', err as Object);
-      this.showToast((err as Error).message || 'GitHub sign-in unavailable', true);
-    } finally {
-      this.cloudSyncBusy = false;
-    }
+    await this.cloudSyncStore.startGithubDeviceFlow();
   }
 
   public async pollGithubDeviceFlow(): Promise<string> {
-    if (this.bridge === null || this.githubDeviceFlow === null) {
-      return 'idle';
-    }
-    try {
-      const json = await this.bridge.cloudSyncPollGithubDeviceFlowJson(
-        this.githubDeviceFlow.device_code,
-        null
-      );
-      const polled = JSON.parse(json) as GithubDeviceFlowPollDto;
-      if (polled.status === 'authorized') {
-        this.githubDeviceFlow = null;
-        this.refreshCloudSyncStatus();
-        this.reloadFleet();
-        this.showToast('Signed in with GitHub', false);
-        this.triggerHapticPreset('success');
-      } else if (polled.status === 'expired' || polled.status === 'denied') {
-        this.githubDeviceFlow = null;
-        this.showToast(`GitHub sign-in ${polled.status}`, true);
-      }
-      return polled.status;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncPollGithubDeviceFlowJson failed', err as Object);
-      return 'error';
-    }
+    return await this.cloudSyncStore.pollGithubDeviceFlow();
   }
 
   public async upgradeHostDaemon(hostId: string): Promise<void> {
-    if (this.bridge === null || hostId.length === 0) {
-      return;
-    }
-    try {
-      this.showToast('Upgrading host daemon…', false);
-      const summary = await this.bridge.upgradeHostDaemonOverWire(hostId, null);
-      this.showToast(summary.length > 0 ? summary : 'Host daemon upgraded', false);
-      this.reloadFleet();
-      this.triggerHapticPreset('success');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'upgradeHostDaemonOverWire failed', err as Object);
-      this.showToast((err as Error).message || 'Daemon upgrade failed', true);
-    }
+    await this.cloudSyncStore.upgradeHostDaemon(hostId);
   }
 
   // 16. Automations Creation & Schedule Run History
@@ -14415,10 +14074,10 @@ export class OrbitHarmonyStore {
     const targetHost = this.selectedHostId;
     const targetAgent = this.selectedAgentId;
     const opKey = `${targetHost}::timer_create::${targetAgent}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
+    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
       return false;
     }
-    this.inFlightAutomationOps.add(opKey);
+    this.automationsStore.inFlightAutomationOps.add(opKey);
     try {
       const condObj: TimerConditionDto = { kind: conditionKind };
       const condJson = JSON.stringify(condObj);
@@ -14438,7 +14097,7 @@ export class OrbitHarmonyStore {
       this.showToast((err as Error).message || 'Failed to arm timer', true);
       return false;
     } finally {
-      this.inFlightAutomationOps.delete(opKey);
+      this.automationsStore.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14461,10 +14120,10 @@ export class OrbitHarmonyStore {
     const targetHost = this.selectedHostId;
     const targetAgent = this.selectedAgentId;
     const opKey = `${targetHost}::goal_start::${targetAgent}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
+    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
       return false;
     }
-    this.inFlightAutomationOps.add(opKey);
+    this.automationsStore.inFlightAutomationOps.add(opKey);
     try {
       const req: StartGoalRunRequestDto = {
         host_id: targetHost,
@@ -14485,7 +14144,7 @@ export class OrbitHarmonyStore {
       this.showToast((err as Error).message || 'Failed to start goal', true);
       return false;
     } finally {
-      this.inFlightAutomationOps.delete(opKey);
+      this.automationsStore.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14510,10 +14169,10 @@ export class OrbitHarmonyStore {
     const targetHost = this.selectedHostId;
     const targetAgent = this.selectedAgentId;
     const opKey = `${targetHost}::monitor_create::${targetAgent}::${cleanName}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
+    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
       return false;
     }
-    this.inFlightAutomationOps.add(opKey);
+    this.automationsStore.inFlightAutomationOps.add(opKey);
     try {
       const req: StartMonitorWatchRequestDto = {
         host_id: targetHost,
@@ -14536,7 +14195,7 @@ export class OrbitHarmonyStore {
       this.showToast((err as Error).message || 'Failed to start monitor', true);
       return false;
     } finally {
-      this.inFlightAutomationOps.delete(opKey);
+      this.automationsStore.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -14553,10 +14212,10 @@ export class OrbitHarmonyStore {
     }
     const targetHost = this.selectedHostId;
     const opKey = `${targetHost}::workflow_start::${cleanName}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
+    if (this.automationsStore.inFlightAutomationOps.has(opKey)) {
       return false;
     }
-    this.inFlightAutomationOps.add(opKey);
+    this.automationsStore.inFlightAutomationOps.add(opKey);
     try {
       const step: DagStepSpecDto = {
         step_id: 'step_1',
@@ -14583,7 +14242,7 @@ export class OrbitHarmonyStore {
       this.showToast((err as Error).message || 'Failed to start workflow', true);
       return false;
     } finally {
-      this.inFlightAutomationOps.delete(opKey);
+      this.automationsStore.inFlightAutomationOps.delete(opKey);
     }
   }
 
@@ -15013,309 +14672,10 @@ export class OrbitHarmonyStore {
     return verified !== null ? verified.workspace_id : '';
   }
 
-  // --- Scoped Git Review, Collab & Write Helpers ---
-
-  /**
-   * Normalizes a cwd-relative Git path by stripping redundant `./` and empty segments while
-   * preserving every literal character including leading/trailing spaces (e.g. `report.txt `).
-   */
-  private normalizeGitRelPath(raw: string): string {
-    if (raw.length === 0) {
-      return '';
-    }
-    if (raw.startsWith('/')) {
-      return raw;
-    }
-    const segs = raw.split('/');
-    const out: string[] = [];
-    for (let i = 0; i < segs.length; i++) {
-      const s = segs[i];
-      if (s.length === 0 || s === '.') {
-        continue;
-      }
-      out.push(s);
-    }
-    return out.join('/');
-  }
+  // --- Scoped Git Review, Collab & Write Helpers (delegated to OrbitGitReviewStore) ---
 
   private normalizeGitFocusPath(focusPath: string | null): string | null {
-    if (focusPath === null) {
-      return null;
-    }
-    const norm = this.normalizeGitRelPath(focusPath);
-    return norm.length > 0 ? norm : null;
-  }
-
-  private safeReadGitReviewSnapshot(
-    hostId: string,
-    cwd: string,
-    focusPath: string | null,
-    staged: boolean
-  ): GitReviewDto | null {
-    if (this.bridge === null) {
-      return null;
-    }
-    try {
-      const normPath = this.normalizeGitFocusPath(focusPath);
-      const raw = this.bridge.gitReviewJson(hostId, cwd, normPath, staged);
-      if (raw === undefined || raw === null || raw.trim().length === 0) {
-        return null;
-      }
-      return JSON.parse(raw) as GitReviewDto | null;
-    } catch (_err) {
-      return null;
-    }
-  }
-
-  private clearGitDiffSettleTimer(tracker: OrbitGitDiffModeTracker): void {
-    if (tracker.settleTimerId !== -1) {
-      clearTimeout(tracker.settleTimerId);
-      tracker.settleTimerId = -1;
-    }
-  }
-
-  private gitDiffTrackerKey(
-    hostId: string,
-    cwd: string,
-    focusPath: string | null,
-    staged: boolean
-  ): string {
-    const normPath = this.normalizeGitFocusPath(focusPath);
-    return encodeSidePanelKeyTuple([
-      'git_diff_mode',
-      hostId.trim(),
-      normalizeAbsoluteCwd(cwd),
-      normPath === null ? 'all:' : `file:${normPath}`,
-      staged ? 'S' : 'U'
-    ]);
-  }
-
-  private isTrackerCurrentlyVisibleReviewTab(tracker: OrbitGitDiffModeTracker): boolean {
-    if (!this.isSidePanelActuallyVisible()) {
-      return false;
-    }
-    const activeTab = this.sidePanelStore.activeTab;
-    if (activeTab === null || activeTab.kind !== 'review') {
-      return false;
-    }
-    if (activeTab.hostId.trim() !== tracker.hostId) {
-      return false;
-    }
-    const tabCwd = nonBlankPath(activeTab.cwd);
-    if (tabCwd.length === 0 || normalizeAbsoluteCwd(tabCwd) !== tracker.normCwd) {
-      return false;
-    }
-    if ((activeTab.gitStaged === true) !== tracker.staged) {
-      return false;
-    }
-    return this.normalizeGitFocusPath(activeTab.path) === tracker.focusPath;
-  }
-
-  private evictInactiveGitDiffTrackersIfNeeded(keepKey: string): void {
-    if (this.gitDiffModeTrackers.size <= ORBIT_MAX_GIT_DIFF_TRACKERS) {
-      return;
-    }
-    while (this.gitDiffModeTrackers.size > ORBIT_MAX_GIT_DIFF_TRACKERS) {
-      let oldestIdleKey = '';
-      let oldestIdleClock = Number.MAX_SAFE_INTEGER;
-      let oldestAnyInactiveKey = '';
-      let oldestAnyInactiveClock = Number.MAX_SAFE_INTEGER;
-      this.gitDiffModeTrackers.forEach((tr: OrbitGitDiffModeTracker, key: string): void => {
-        if (key === keepKey || this.isTrackerCurrentlyVisibleReviewTab(tr)) {
-          return;
-        }
-        if (tr.modeState !== 'loading' && tr.lastTouchedAt < oldestIdleClock) {
-          oldestIdleClock = tr.lastTouchedAt;
-          oldestIdleKey = key;
-        }
-        if (tr.lastTouchedAt < oldestAnyInactiveClock) {
-          oldestAnyInactiveClock = tr.lastTouchedAt;
-          oldestAnyInactiveKey = key;
-        }
-      });
-      const victimKey = oldestIdleKey.length > 0 ? oldestIdleKey : oldestAnyInactiveKey;
-      if (victimKey.length === 0) {
-        break;
-      }
-      const victim = this.gitDiffModeTrackers.get(victimKey);
-      if (victim !== undefined) {
-        this.clearGitDiffSettleTimer(victim);
-        victim.cachedSnapshot = null;
-        victim.lastStatus = null;
-      }
-      this.gitDiffModeTrackers.delete(victimKey);
-    }
-  }
-
-  public releaseGitDiffTrackerIfUnused(
-    hostId: string,
-    cwd: string | null,
-    focusPath: string | null
-  ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (cleanHost.length === 0 || cleanCwd.length === 0) {
-      return;
-    }
-    const modes: boolean[] = [false, true];
-    for (let i = 0; i < modes.length; i++) {
-      const key = this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, modes[i]);
-      const tracker = this.gitDiffModeTrackers.get(key);
-      if (tracker === undefined || this.isTrackerCurrentlyVisibleReviewTab(tracker)) {
-        continue;
-      }
-      // R5-P1-1: Immediately drop large diff body cache & remove inactive tracker on close,
-      // unmount, or same-kind Review tab takeover.
-      this.clearGitDiffSettleTimer(tracker);
-      tracker.cachedSnapshot = null;
-      tracker.lastStatus = null;
-      this.gitDiffModeTrackers.delete(key);
-    }
-  }
-
-  private releaseGitDiffTrackersForHost(hostId: string): void {
-    const cleanHost = hostId.trim();
-    if (cleanHost.length === 0) {
-      return;
-    }
-    const toDelete: string[] = [];
-    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker, key: string): void => {
-      if (tracker.hostId === cleanHost) {
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.cachedSnapshot = null;
-        tracker.lastStatus = null;
-        toDelete.push(key);
-      }
-    });
-    for (let i = 0; i < toDelete.length; i++) {
-      this.gitDiffModeTrackers.delete(toDelete[i]);
-    }
-  }
-
-  public get gitDiffTrackerCount(): number {
-    return this.gitDiffModeTrackers.size;
-  }
-
-  public hasCachedGitDiffPayload(
-    hostId: string,
-    cwd: string,
-    focusPath: string | null,
-    staged?: boolean
-  ): boolean {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    if (staged !== undefined) {
-      const tracker = this.gitDiffModeTrackers.get(
-        this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, staged)
-      );
-      return tracker !== undefined && tracker.cachedSnapshot !== null;
-    }
-    const uTracker = this.gitDiffModeTrackers.get(
-      this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, false)
-    );
-    const sTracker = this.gitDiffModeTrackers.get(
-      this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, true)
-    );
-    return (
-      (uTracker !== undefined && uTracker.cachedSnapshot !== null) ||
-      (sTracker !== undefined && sTracker.cachedSnapshot !== null)
-    );
-  }
-
-  private markHiddenGitTrackersDirty(hostId: string, cwd: string): void {
-    const cleanHost = hostId.trim();
-    const normCwd = normalizeAbsoluteCwd(cwd);
-    if (cleanHost.length === 0 || normCwd.length === 0) {
-      return;
-    }
-    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker): void => {
-      if (tracker.hostId !== cleanHost || tracker.normCwd !== normCwd) {
-        return;
-      }
-      tracker.dirtyWhileHidden = true;
-      tracker.cachedSnapshot = null;
-    });
-  }
-
-  private getOrCreateGitDiffTracker(
-    hostId: string,
-    cwd: string,
-    focusPath: string | null,
-    staged: boolean
-  ): OrbitGitDiffModeTracker {
-    const key = this.gitDiffTrackerKey(hostId, cwd, focusPath, staged);
-    this.gitDiffTrackerClock += 1;
-    const existing = this.gitDiffModeTrackers.get(key);
-    if (existing !== undefined) {
-      existing.rawCwd = nonBlankPath(cwd);
-      existing.lastTouchedAt = this.gitDiffTrackerClock;
-      return existing;
-    }
-    const created: OrbitGitDiffModeTracker = {
-      hostId: hostId.trim(),
-      normCwd: normalizeAbsoluteCwd(cwd),
-      rawCwd: nonBlankPath(cwd),
-      focusPath: this.normalizeGitFocusPath(focusPath),
-      staged: staged,
-      requestSeq: 0,
-      modeState: 'idle',
-      baselineDiffRevision: 0,
-      confirmedDiffRevision: 0,
-      dirtyWhileHidden: false,
-      lastStatus: null,
-      cachedSnapshot: null,
-      settleTimerId: -1,
-      lastTouchedAt: this.gitDiffTrackerClock,
-      nonErrorLoadingRecoveryBudget: 1,
-      lastObservedIdentityEpoch: 0,
-      lastObservedStatusRevision: 0,
-      lastHandledErrorRevision: 0,
-      pendingErrorRecovery: false,
-      errorObservedStatusRevision: 0
-    };
-    this.gitDiffModeTrackers.set(key, created);
-    this.evictInactiveGitDiffTrackersIfNeeded(key);
-    return created;
-  }
-
-  private readSnapStatusRevision(snap: GitReviewDto | null): number {
-    return snap !== null && typeof snap.status_revision === 'number' && snap.status_revision > 0
-      ? snap.status_revision
-      : 0;
-  }
-
-  private readSnapIdentityEpoch(snap: GitReviewDto | null): number {
-    return snap !== null && typeof snap.cwd_identity_epoch === 'number' && snap.cwd_identity_epoch > 0
-      ? snap.cwd_identity_epoch
-      : 0;
-  }
-
-  private readSnapStatusIdentityEpoch(snap: GitReviewDto | null): number {
-    if (snap === null || snap.status === null || snap.status === undefined) {
-      return -1;
-    }
-    if (typeof snap.status_identity_epoch === 'number') {
-      return snap.status_identity_epoch;
-    }
-    return this.readSnapIdentityEpoch(snap);
-  }
-
-  private readSnapDiffErrorRevision(snap: GitReviewDto | null): number {
-    return snap !== null &&
-      typeof snap.last_diff_error_revision === 'number' &&
-      snap.last_diff_error_revision > 0
-      ? snap.last_diff_error_revision
-      : 0;
-  }
-
-  private readSnapDiffErrorStatusRevision(snap: GitReviewDto | null, fallbackStatusRev: number): number {
-    if (snap !== null && typeof snap.last_diff_error_status_revision === 'number') {
-      return snap.last_diff_error_status_revision;
-    }
-    return fallbackStatusRev;
+    return this.gitReviewStore.normalizeGitFocusPath(focusPath);
   }
 
   private requestScopedGitReviewFetch(
@@ -15323,484 +14683,33 @@ export class OrbitHarmonyStore {
     cwd: string,
     staged: boolean,
     focusPath: string | null,
-    includeStatus: boolean = true,
-    preloadedSnap: GitReviewDto | null = null,
-    resetRetryBudget: boolean = true
+    includeStatus: boolean = true
   ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return;
-    }
-    const tracker = this.getOrCreateGitDiffTracker(cleanHost, cleanCwd, focusPath, staged);
-    this.clearGitDiffSettleTimer(tracker);
-
-    const preSnap =
-      preloadedSnap !== null
-        ? preloadedSnap
-        : this.safeReadGitReviewSnapshot(cleanHost, cleanCwd, tracker.focusPath, staged);
-    const preDiffRev =
-      preSnap !== null && typeof preSnap.diff_revision === 'number' && preSnap.diff_revision > 0
-        ? preSnap.diff_revision
-        : 0;
-    if (preSnap !== null) {
-      if (preSnap.status !== undefined) {
-        tracker.lastStatus = preSnap.status;
-      }
-      const preEpoch = this.readSnapIdentityEpoch(preSnap);
-      const preStatusEpoch = this.readSnapStatusIdentityEpoch(preSnap);
-      if (preEpoch > tracker.lastObservedIdentityEpoch && preStatusEpoch === preEpoch) {
-        tracker.lastObservedIdentityEpoch = preEpoch;
-      }
-      const preStatusRev = this.readSnapStatusRevision(preSnap);
-      if (preStatusEpoch === preEpoch && preStatusRev > tracker.lastObservedStatusRevision) {
-        tracker.lastObservedStatusRevision = preStatusRev;
-      }
-      const preErrRev = this.readSnapDiffErrorRevision(preSnap);
-      if (preErrRev > tracker.lastHandledErrorRevision) {
-        tracker.lastHandledErrorRevision = preErrRev;
-      }
-    }
-
-    tracker.dirtyWhileHidden = false;
-    tracker.cachedSnapshot = null;
-    tracker.pendingErrorRecovery = false;
-    if (resetRetryBudget) {
-      tracker.nonErrorLoadingRecoveryBudget = 1;
-    }
-    tracker.requestSeq += 1;
-    const reqSeq = tracker.requestSeq;
-    tracker.modeState = 'loading';
-    tracker.baselineDiffRevision = preDiffRev;
-
-    tracker.settleTimerId = setTimeout((): void => {
-      if (tracker.requestSeq === reqSeq && tracker.modeState === 'loading') {
-        tracker.settleTimerId = -1;
-        tracker.modeState = 'unverified';
-        tracker.cachedSnapshot = null;
-        this.gitPanelRevision += 1;
-        this.panelDataRevision += 1;
-      }
-    }, 1500);
-
-    try {
-      if (includeStatus) {
-        this.bridge.fetchGitStatus(cleanHost, cleanCwd);
-      }
-      this.bridge.fetchGitDiff(cleanHost, cleanCwd, tracker.focusPath, staged);
-    } catch (err) {
-      this.clearGitDiffSettleTimer(tracker);
-      tracker.modeState = 'unverified';
-      tracker.cachedSnapshot = null;
-      orbitLogWarn('OrbitStore', 'fetchScopedGitReview failed', err as Object);
-    }
+    this.gitReviewStore.requestScopedGitReviewFetch(hostId, cwd, staged, focusPath, includeStatus);
   }
 
-  private adoptInFlightGitReviewFetch(
-    tracker: OrbitGitDiffModeTracker,
-    snap: GitReviewDto
-  ): void {
-    this.clearGitDiffSettleTimer(tracker);
-    if (snap.status !== undefined) {
-      tracker.lastStatus = snap.status;
-    }
-    const snapEpoch = this.readSnapIdentityEpoch(snap);
-    const snapStatusEpoch = this.readSnapStatusIdentityEpoch(snap);
-    if (snapEpoch > tracker.lastObservedIdentityEpoch && snapStatusEpoch === snapEpoch) {
-      tracker.lastObservedIdentityEpoch = snapEpoch;
-    }
-    const snapStatusRev = this.readSnapStatusRevision(snap);
-    if (snapStatusEpoch === snapEpoch && snapStatusRev > tracker.lastObservedStatusRevision) {
-      tracker.lastObservedStatusRevision = snapStatusRev;
-    }
-    const snapErrRev = this.readSnapDiffErrorRevision(snap);
-    if (snapErrRev > tracker.lastHandledErrorRevision) {
-      tracker.lastHandledErrorRevision = snapErrRev;
-    }
-    tracker.dirtyWhileHidden = false;
-    tracker.cachedSnapshot = null;
-    tracker.confirmedDiffRevision = 0;
-    tracker.baselineDiffRevision = 0;
-    tracker.pendingErrorRecovery = false;
-    tracker.requestSeq += 1;
-    const reqSeq = tracker.requestSeq;
-    tracker.modeState = 'loading';
-    tracker.settleTimerId = setTimeout((): void => {
-      if (tracker.requestSeq === reqSeq && tracker.modeState === 'loading') {
-        tracker.settleTimerId = -1;
-        tracker.modeState = 'unverified';
-        tracker.cachedSnapshot = null;
-        this.gitPanelRevision += 1;
-        this.panelDataRevision += 1;
-      }
-    }, 1500);
+  public releaseGitDiffTrackerIfUnused(hostId: string, cwd: string | null, focusPath: string | null): void {
+    this.gitReviewStore.releaseGitDiffTrackerIfUnused(hostId, cwd, focusPath);
   }
 
-  /**
-   * Reconciles a post-mutation scoped Git Review refresh (`R19-N2`, `R24-P1-1`):
-   * - Prioritizes returning an already-confirmed positive-revision snapshot (`diff_revision > 0`)
-   *   whose `(identity, path, staged)` matches the slot — even when a concurrent same-slot
-   *   `diff_in_flight === true` coexists with `status_reverify_pending === true` — so confirmed
-   *   diff lines and revision stay stably rendered without clearing cache or arming a wipe timer
-   *   while reusing the in-flight request.
-   * - Otherwise reuses the single live native in-flight request when `preSnap.diff_in_flight === true`
-   *   (zero duplicate UUIDs across core routine refresh, Store callback, and component callback).
-   * - Stays silent during `status_reverify_pending === true` when no positive diff is cached yet.
-   * - Settles to `unverified` with 0 fetches if status already proves the slot clean.
-   * - Otherwise dispatches a single targeted fetch.
-   */
-  private syncPostMutationGitReview(
-    hostId: string,
-    cwd: string,
-    staged: boolean,
-    focusPath: string | null,
-    includeStatusIfFetching: boolean = false
-  ): GitReviewDto | null {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return null;
-    }
-    const tracker = this.getOrCreateGitDiffTracker(cleanHost, cleanCwd, focusPath, staged);
-    const preSnap = this.safeReadGitReviewSnapshot(cleanHost, cleanCwd, tracker.focusPath, staged);
-    if (preSnap !== null) {
-      if (preSnap.status !== undefined) {
-        tracker.lastStatus = preSnap.status;
-      }
-      const preEpoch = this.readSnapIdentityEpoch(preSnap);
-      const preStatusEpoch = this.readSnapStatusIdentityEpoch(preSnap);
-      if (preEpoch > tracker.lastObservedIdentityEpoch && preStatusEpoch === preEpoch) {
-        tracker.lastObservedIdentityEpoch = preEpoch;
-      }
-      const preStatusRev = this.readSnapStatusRevision(preSnap);
-      if (preStatusEpoch === preEpoch && preStatusRev > tracker.lastObservedStatusRevision) {
-        tracker.lastObservedStatusRevision = preStatusRev;
-      }
-      const preErrRev = this.readSnapDiffErrorRevision(preSnap);
-      if (preErrRev > tracker.lastHandledErrorRevision) {
-        tracker.lastHandledErrorRevision = preErrRev;
-      }
-      const preDiffRev =
-        typeof preSnap.diff_revision === 'number' && preSnap.diff_revision > 0
-          ? preSnap.diff_revision
-          : 0;
-      const preFocusPath = this.normalizeGitFocusPath(preSnap.selected_path ?? null);
-      const slotMatched =
-        preSnap.staged === staged &&
-        preFocusPath === tracker.focusPath &&
-        preEpoch >= tracker.lastObservedIdentityEpoch;
-      if (slotMatched && preDiffRev > 0) {
-        if (preEpoch > tracker.lastObservedIdentityEpoch) {
-          tracker.lastObservedIdentityEpoch = preEpoch;
-        }
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.dirtyWhileHidden = false;
-        tracker.modeState = 'confirmed';
-        tracker.baselineDiffRevision = preDiffRev;
-        tracker.confirmedDiffRevision = preDiffRev;
-        tracker.cachedSnapshot = preSnap;
-        tracker.nonErrorLoadingRecoveryBudget = 1;
-        tracker.pendingErrorRecovery = false;
-        return preSnap;
-      }
-      if (preSnap.diff_in_flight === true) {
-        if (tracker.modeState !== 'loading' || tracker.baselineDiffRevision !== 0) {
-          this.adoptInFlightGitReviewFetch(tracker, preSnap);
-        }
-        return null;
-      }
-      if (preSnap.status_reverify_pending === true) {
-        return null;
-      }
-      if (
-        preSnap.status !== null &&
-        preSnap.status !== undefined &&
-        !gitStatusMayHaveDiffForSlot(preSnap.status, tracker.focusPath, staged)
-      ) {
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.dirtyWhileHidden = false;
-        tracker.modeState = 'unverified';
-        tracker.confirmedDiffRevision = 0;
-        tracker.baselineDiffRevision = 0;
-        tracker.cachedSnapshot = null;
-        tracker.pendingErrorRecovery = false;
-        return null;
-      }
-    }
-    this.requestScopedGitReviewFetch(
-      cleanHost,
-      cleanCwd,
-      staged,
-      focusPath,
-      includeStatusIfFetching,
-      preSnap
-    );
-    return null;
+  private releaseGitDiffTrackersForHost(hostId: string): void {
+    this.gitReviewStore.releaseGitDiffTrackersForHost(hostId);
+  }
+
+  public get gitDiffTrackerCount(): number {
+    return this.gitReviewStore.gitDiffTrackerCount;
+  }
+
+  public hasCachedGitDiffPayload(hostId: string, cwd: string, focusPath: string | null, staged?: boolean): boolean {
+    return this.gitReviewStore.hasCachedGitDiffPayload(hostId, cwd, focusPath, staged);
+  }
+
+  private markHiddenGitTrackersDirty(hostId: string, cwd: string): void {
+    this.gitReviewStore.markHiddenGitTrackersDirty(hostId, cwd);
   }
 
   private onScopedGitDirtyArrived(hostId: string, cwd: string): void {
-    const cleanHost = hostId.trim();
-    const normCwd = normalizeAbsoluteCwd(cwd);
-    if (cleanHost.length === 0 || normCwd.length === 0) {
-      return;
-    }
-    // Visibility-scoped evaluation (R5-P1-1): ONLY read `gitReviewJson` for the currently active,
-    // visible Review tab's exact `(hostId, normCwd, focusPath, staged)` slot; mark all other
-    // trackers dirty with zero synchronous FFI calls.
-    this.gitDiffModeTrackers.forEach((tracker: OrbitGitDiffModeTracker): void => {
-      if (tracker.hostId !== cleanHost || tracker.normCwd !== normCwd) {
-        return;
-      }
-      if (!this.isTrackerCurrentlyVisibleReviewTab(tracker)) {
-        tracker.dirtyWhileHidden = true;
-        tracker.cachedSnapshot = null;
-        return;
-      }
-      tracker.dirtyWhileHidden = false;
-      const snap = this.safeReadGitReviewSnapshot(
-        cleanHost,
-        tracker.rawCwd,
-        tracker.focusPath,
-        tracker.staged
-      );
-      if (snap === null) {
-        return;
-      }
-      if (snap.status !== undefined) {
-        tracker.lastStatus = snap.status;
-        if (cleanHost === this.selectedHostId && cwdPathsEquivalent(tracker.rawCwd, this.activeCwd)) {
-          this.gitStatus = snap.status;
-        }
-      }
-      const snapDiffRev =
-        typeof snap.diff_revision === 'number' && snap.diff_revision > 0 ? snap.diff_revision : 0;
-      const snapStatusRev = this.readSnapStatusRevision(snap);
-      const snapIdentityEpoch = this.readSnapIdentityEpoch(snap);
-      const snapStatusIdentityEpoch = this.readSnapStatusIdentityEpoch(snap);
-      const snapErrorRev = this.readSnapDiffErrorRevision(snap);
-      const prevObservedStatusRev = tracker.lastObservedStatusRevision;
-      if (
-        snapStatusIdentityEpoch === snapIdentityEpoch &&
-        snapStatusRev > tracker.lastObservedStatusRevision
-      ) {
-        tracker.lastObservedStatusRevision = snapStatusRev;
-      }
-
-      // Rule A (R20-P1-1 / R20-P1-2 / R21-P1-1): Directory identity `(repo_root, repo_prefix)`
-      // switched! Immediately drop stale cached payload. Only advance `lastObservedIdentityEpoch`
-      // and judge clean-vs-dirty once a matching `GitStatusSnapshot` for `snapIdentityEpoch` has
-      // arrived (`snapStatusIdentityEpoch === snapIdentityEpoch`)—so if a whole-repo diff revealed
-      // the switch before the new directory's status arrived, this visible slot stays pending
-      // until the real new-identity status lands (and still confirms immediately if THIS slot
-      // already received a valid post-switch diff).
-      if (snapIdentityEpoch > tracker.lastObservedIdentityEpoch) {
-        if (snapErrorRev > tracker.lastHandledErrorRevision) {
-          tracker.lastHandledErrorRevision = snapErrorRev;
-        }
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.confirmedDiffRevision = 0;
-        tracker.baselineDiffRevision = 0;
-        tracker.cachedSnapshot = null;
-        tracker.pendingErrorRecovery = false;
-        tracker.nonErrorLoadingRecoveryBudget = 1;
-        if (snap.staged === tracker.staged && snapDiffRev > 0) {
-          tracker.lastObservedIdentityEpoch = snapIdentityEpoch;
-          tracker.modeState = 'confirmed';
-          tracker.baselineDiffRevision = snapDiffRev;
-          tracker.confirmedDiffRevision = snapDiffRev;
-          tracker.cachedSnapshot = snap;
-          return;
-        }
-        if (snap.diff_in_flight === true) {
-          if (snapStatusIdentityEpoch === snapIdentityEpoch) {
-            tracker.lastObservedIdentityEpoch = snapIdentityEpoch;
-          }
-          this.adoptInFlightGitReviewFetch(tracker, snap);
-          return;
-        }
-        if (snapStatusIdentityEpoch !== snapIdentityEpoch) {
-          tracker.modeState = 'unverified';
-          return;
-        }
-        tracker.lastObservedIdentityEpoch = snapIdentityEpoch;
-        if (gitStatusMayHaveDiffForSlot(snap.status, tracker.focusPath, tracker.staged)) {
-          this.requestScopedGitReviewFetch(
-            cleanHost,
-            tracker.rawCwd,
-            tracker.staged,
-            tracker.focusPath,
-            false,
-            snap
-          );
-        } else {
-          tracker.modeState = 'unverified';
-        }
-        return;
-      }
-
-      // Rule B (R20-P1-5 / R21-P1-3): Native recorded a new terminal `RpcError` for this exact
-      // slot. Register pending recovery unconditionally—decoupled from 1.5s UI timeout AND
-      // non-zero prior `diff_revision`—anchoring `errorObservedStatusRevision` to native
-      // `last_diff_error_status_revision` (recorded at the exact moment `RpcError` settled in
-      // Rust). Fall through directly into Rule C in the SAME coalesced frame so an error +
-      // post-error status flushed together immediately trigger the single recovery fetch, while a
-      // pre-error status + error flushed together (`status_revision === errorObservedStatusRevision`)
-      // stay unverified and wait for the next status!
-      let errorJustRegistered = false;
-      if (snapErrorRev > tracker.lastHandledErrorRevision) {
-        tracker.lastHandledErrorRevision = snapErrorRev;
-        tracker.errorObservedStatusRevision = this.readSnapDiffErrorStatusRevision(
-          snap,
-          snapStatusRev
-        );
-        tracker.pendingErrorRecovery = true;
-        errorJustRegistered = true;
-        if (tracker.modeState === 'loading' && snap.diff_in_flight !== true) {
-          this.clearGitDiffSettleTimer(tracker);
-          tracker.modeState = 'unverified';
-          tracker.cachedSnapshot = null;
-        }
-      }
-
-      // Fresh diff confirmation strictly newer than baseline.
-      if (snap.staged === tracker.staged && snapDiffRev > tracker.baselineDiffRevision) {
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.modeState = 'confirmed';
-        tracker.baselineDiffRevision = snapDiffRev;
-        tracker.confirmedDiffRevision = snapDiffRev;
-        tracker.cachedSnapshot = snap;
-        tracker.nonErrorLoadingRecoveryBudget = 1;
-        tracker.pendingErrorRecovery = false;
-        return;
-      }
-
-      // Rule C (R20-P1-5 / R20-P1-6 / R21-P1-3): Consume the single post-error recovery opportunity
-      // IF AND ONLY IF a strictly newer valid `GitStatusSnapshot` arrived AFTER the error settled
-      // (`snap.status_revision > tracker.errorObservedStatusRevision`). Works identically across
-      // separate frames, same-frame coalesced flushes, post-1.5s timeout, and non-zero prior diff.
-      if (tracker.pendingErrorRecovery && snapStatusRev > tracker.errorObservedStatusRevision) {
-        tracker.pendingErrorRecovery = false;
-        if (gitStatusMayHaveDiffForSlot(snap.status, tracker.focusPath, tracker.staged)) {
-          if (snap.diff_in_flight === true) {
-            this.adoptInFlightGitReviewFetch(tracker, snap);
-          } else {
-            this.requestScopedGitReviewFetch(
-              cleanHost,
-              tracker.rawCwd,
-              tracker.staged,
-              tracker.focusPath,
-              false,
-              snap,
-              false
-            );
-          }
-        } else {
-          this.clearGitDiffSettleTimer(tracker);
-          tracker.modeState = 'unverified';
-          tracker.cachedSnapshot = null;
-        }
-        return;
-      }
-
-      if (errorJustRegistered) {
-        return;
-      }
-
-      if (
-        tracker.modeState === 'confirmed' &&
-        snap.staged === tracker.staged &&
-        snapDiffRev > 0 &&
-        snapDiffRev >= tracker.confirmedDiffRevision
-      ) {
-        tracker.cachedSnapshot = snap;
-        return;
-      }
-
-      if (tracker.modeState === 'confirmed' && snapDiffRev === 0) {
-        // R17-P1-3 / R17-P1-4 / R17-P1-5 / R18-N1 / R19-P1-1: Native core invalidated this
-        // visible slot's cached diff. Drop stale body immediately; reuse native re-dispatch when
-        // `diff_in_flight === true`, or dispatch once if status may have a diff; else `unverified`.
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.confirmedDiffRevision = 0;
-        tracker.baselineDiffRevision = 0;
-        tracker.cachedSnapshot = null;
-        tracker.pendingErrorRecovery = false;
-        if (gitStatusMayHaveDiffForSlot(snap.status, tracker.focusPath, tracker.staged)) {
-          if (snap.diff_in_flight === true) {
-            this.adoptInFlightGitReviewFetch(tracker, snap);
-          } else {
-            this.requestScopedGitReviewFetch(
-              cleanHost,
-              tracker.rawCwd,
-              tracker.staged,
-              tracker.focusPath,
-              false,
-              snap
-            );
-          }
-        } else {
-          tracker.modeState = 'unverified';
-        }
-        return;
-      }
-
-      if (tracker.modeState === 'loading' && snapDiffRev === 0 && snap.diff_in_flight === false) {
-        // R18-P1-3: Non-error invalidation of a visible `loading` slot with no live native
-        // re-dispatch: allow at most 1 bounded recovery fetch when status still has changes.
-        this.clearGitDiffSettleTimer(tracker);
-        tracker.confirmedDiffRevision = 0;
-        tracker.baselineDiffRevision = 0;
-        tracker.cachedSnapshot = null;
-        if (
-          gitStatusMayHaveDiffForSlot(snap.status, tracker.focusPath, tracker.staged) &&
-          tracker.nonErrorLoadingRecoveryBudget > 0
-        ) {
-          tracker.nonErrorLoadingRecoveryBudget -= 1;
-          this.requestScopedGitReviewFetch(
-            cleanHost,
-            tracker.rawCwd,
-            tracker.staged,
-            tracker.focusPath,
-            false,
-            snap,
-            false
-          );
-        } else {
-          tracker.modeState = 'unverified';
-        }
-        return;
-      }
-
-      // Rule D (R22-P1-2): A previously cleared/unverified visible slot (`diff_revision === 0`,
-      // no pending error recovery) receives a strictly newer matching-identity `GitStatusSnapshot`
-      // (`snapStatusRev > prevObservedStatusRev`, e.g. post-completion `GetGitStatus` recheck
-      // after a delayed Stage ack temporarily overwrote `[true, false]` with `[true]`): adopt any
-      // live in-flight request or dispatch strictly ONE targeted fetch if this slot now has a diff
-      // (while clean statuses stay `unverified` with 0 fetches and non-advancing `status_revision`
-      // events stay silent).
-      if (
-        (tracker.modeState === 'unverified' || tracker.modeState === 'idle') &&
-        !tracker.pendingErrorRecovery &&
-        snapDiffRev === 0 &&
-        snapStatusIdentityEpoch === snapIdentityEpoch &&
-        snapStatusRev > prevObservedStatusRev &&
-        gitStatusMayHaveDiffForSlot(snap.status, tracker.focusPath, tracker.staged)
-      ) {
-        if (snap.diff_in_flight === true) {
-          this.adoptInFlightGitReviewFetch(tracker, snap);
-        } else {
-          this.requestScopedGitReviewFetch(
-            cleanHost,
-            tracker.rawCwd,
-            tracker.staged,
-            tracker.focusPath,
-            false,
-            snap,
-            false
-          );
-        }
-      }
-    });
+    this.gitReviewStore.onScopedGitDirtyArrived(hostId, cwd);
   }
 
   public getScopedGitDiffModeState(
@@ -15809,15 +14718,7 @@ export class OrbitHarmonyStore {
     staged: boolean,
     focusPath: string | null
   ): OrbitGitDiffModeState {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (cleanHost.length === 0 || cleanCwd.length === 0) {
-      return 'idle';
-    }
-    const tracker = this.gitDiffModeTrackers.get(
-      this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, staged)
-    );
-    return tracker !== undefined ? tracker.modeState : 'idle';
+    return this.gitReviewStore.getScopedGitDiffModeState(hostId, cwd, staged, focusPath);
   }
 
   public isScopedGitDiffConfirmed(
@@ -15826,15 +14727,7 @@ export class OrbitHarmonyStore {
     staged: boolean,
     focusPath: string | null
   ): boolean {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    const tracker = this.gitDiffModeTrackers.get(
-      this.gitDiffTrackerKey(cleanHost, cleanCwd, focusPath, staged)
-    );
-    return tracker !== undefined && !tracker.dirtyWhileHidden && tracker.modeState === 'confirmed';
+    return this.gitReviewStore.isScopedGitDiffConfirmed(hostId, cwd, staged, focusPath);
   }
 
   public loadScopedGitReview(
@@ -15846,252 +14739,35 @@ export class OrbitHarmonyStore {
     includeStatus: boolean = true,
     reuseInFlight: boolean = false
   ): GitReviewDto | null {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return null;
-    }
-    const tracker = this.getOrCreateGitDiffTracker(cleanHost, cleanCwd, focusPath, staged);
-    const emptySnapshot: GitReviewDto = {
-      revision: 0,
-      host_id: cleanHost,
-      cwd: cleanCwd,
-      status: tracker.lastStatus,
-      selected_path: tracker.focusPath,
-      staged: staged,
-      diff_revision: 0,
-      raw_diff: '',
-      diff_files: []
-    };
-    if (triggerRemoteFetch || tracker.dirtyWhileHidden) {
-      if (reuseInFlight && !tracker.dirtyWhileHidden) {
-        const adoptedOrConfirmed = this.syncPostMutationGitReview(
-          cleanHost,
-          cleanCwd,
-          staged,
-          focusPath,
-          includeStatus
-        );
-        return adoptedOrConfirmed !== null ? adoptedOrConfirmed : emptySnapshot;
-      }
-      this.requestScopedGitReviewFetch(
-        cleanHost,
-        cleanCwd,
-        staged,
-        focusPath,
-        includeStatus || tracker.dirtyWhileHidden
-      );
-      return emptySnapshot;
-    }
-    if (tracker.modeState !== 'confirmed') {
-      return emptySnapshot;
-    }
-    if (tracker.cachedSnapshot !== null) {
-      return tracker.cachedSnapshot;
-    }
-    const parsed = this.safeReadGitReviewSnapshot(cleanHost, cleanCwd, tracker.focusPath, staged);
-    if (parsed !== null) {
-      tracker.lastStatus = parsed.status;
-      if (parsed.staged === staged && parsed.diff_revision > 0) {
-        tracker.cachedSnapshot = parsed;
-        return parsed;
-      }
-    }
-    return emptySnapshot;
+    return this.gitReviewStore.loadScopedGitReview(
+      hostId,
+      cwd,
+      staged,
+      focusPath,
+      triggerRemoteFetch,
+      includeStatus,
+      reuseInFlight
+    );
   }
 
-  public async loadScopedGitCollabStatus(
-    hostId: string,
-    cwd: string
-  ): Promise<OrbitScopedGitCollabData> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const empty: OrbitScopedGitCollabData = {
-      prStatus: null,
-      stashes: [],
-      conflicts: [],
-      rebaseStatus: null
-    };
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return empty;
-    }
-    let prStatus: GitPrStatusDto | null = null;
-    let stashes: GitStashEntryDto[] = [];
-    let conflicts: GitConflictEntryDto[] = [];
-    let rebaseStatus: GitRebaseStatusDto | null = null;
-    try {
-      prStatus = JSON.parse(await this.bridge.gitPrStatusJson(cleanHost, cleanCwd)) as GitPrStatusDto;
-    } catch (_e) {
-      prStatus = null;
-    }
-    try {
-      stashes = JSON.parse(await this.bridge.gitStashListJson(cleanHost, cleanCwd)) as GitStashEntryDto[];
-    } catch (_e) {
-      stashes = [];
-    }
-    try {
-      conflicts = JSON.parse(await this.bridge.gitConflictsJson(cleanHost, cleanCwd)) as GitConflictEntryDto[];
-    } catch (_e) {
-      conflicts = [];
-    }
-    try {
-      rebaseStatus = JSON.parse(await this.bridge.gitRebaseStatusJson(cleanHost, cleanCwd)) as GitRebaseStatusDto;
-    } catch (_e) {
-      rebaseStatus = null;
-    }
-    return {
-      prStatus: prStatus,
-      stashes: stashes,
-      conflicts: conflicts,
-      rebaseStatus: rebaseStatus
-    };
+  public async loadScopedGitCollabStatus(hostId: string, cwd: string): Promise<OrbitScopedGitCollabData> {
+    return await this.gitReviewStore.loadScopedGitCollabStatus(hostId, cwd);
   }
 
-  private resolveActiveReviewStagedMode(hostId: string, cwd: string, fallback: boolean): boolean {
-    const activeTab = this.sidePanelStore.activeTab;
-    if (
-      activeTab !== null &&
-      activeTab.kind === 'review' &&
-      activeTab.hostId === hostId &&
-      activeTab.cwd !== null &&
-      cwdPathsEquivalent(activeTab.cwd, cwd)
-    ) {
-      return activeTab.gitStaged === true;
-    }
-    return fallback;
+  public async gitStageScopedPaths(hostId: string, cwd: string, paths: string[], all: boolean): Promise<boolean> {
+    return await this.gitReviewStore.gitStageScopedPaths(hostId, cwd, paths, all);
   }
 
-  private resolveActiveReviewFocusPath(hostId: string, cwd: string): string | null {
-    const activeTab = this.sidePanelStore.activeTab;
-    if (
-      activeTab !== null &&
-      activeTab.kind === 'review' &&
-      activeTab.hostId === hostId &&
-      activeTab.cwd !== null &&
-      cwdPathsEquivalent(activeTab.cwd, cwd)
-    ) {
-      return activeTab.path;
-    }
-    return null;
-  }
-
-  public async gitStageScopedPaths(
-    hostId: string,
-    cwd: string,
-    paths: string[],
-    all: boolean
-  ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitStagePathsJson(cleanHost, cleanCwd, paths, all);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToast(all ? 'Staged all changes' : 'Staged file', false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitStageScopedPaths failed', err as Object);
-      this.showToast((err as Error).message || 'Stage failed', true);
-      return false;
-    }
-  }
-
-  public async gitUnstageScopedPaths(
-    hostId: string,
-    cwd: string,
-    paths: string[],
-    all: boolean
-  ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitUnstagePathsJson(cleanHost, cleanCwd, paths, all);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, true),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToast(all ? 'Unstaged all changes' : 'Unstaged file', false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitUnstageScopedPaths failed', err as Object);
-      this.showToast((err as Error).message || 'Unstage failed', true);
-      return false;
-    }
+  public async gitUnstageScopedPaths(hostId: string, cwd: string, paths: string[], all: boolean): Promise<boolean> {
+    return await this.gitReviewStore.gitUnstageScopedPaths(hostId, cwd, paths, all);
   }
 
   public async gitGenerateScopedCommitMessage(hostId: string, cwd: string): Promise<string> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return '';
-    }
-    try {
-      const json = await this.bridge.gitGenerateCommitMessageJson(cleanHost, cleanCwd);
-      const parsed = JSON.parse(json) as GitGeneratedCommitMessageDto;
-      if (parsed.message !== undefined && parsed.message.trim().length > 0) {
-        return parsed.message.trim();
-      }
-      if (parsed.subject !== undefined && parsed.subject.trim().length > 0) {
-        const body = (parsed.body ?? '').trim();
-        return body.length > 0 ? `${parsed.subject.trim()}\n\n${body}` : parsed.subject.trim();
-      }
-      return '';
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitGenerateScopedCommitMessage failed', err as Object);
-      this.showToast((err as Error).message || 'Unable to generate commit message', true);
-      return '';
-    }
+    return await this.gitReviewStore.gitGenerateScopedCommitMessage(hostId, cwd);
   }
 
-  public async gitCommitScoped(
-    hostId: string,
-    cwd: string,
-    message: string,
-    amend: boolean
-  ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanMsg = message.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanMsg.length === 0) {
-      return false;
-    }
-    try {
-      const json = await this.bridge.gitCommitJson(cleanHost, cleanCwd, cleanMsg, amend);
-      const res = JSON.parse(json) as GitCommitResultDto;
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToast(`Committed ${res.short_sha}`, false);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitCommitScoped failed', err as Object);
-      this.showToast((err as Error).message || 'Commit failed', true);
-      return false;
-    }
+  public async gitCommitScoped(hostId: string, cwd: string, message: string, amend: boolean): Promise<boolean> {
+    return await this.gitReviewStore.gitCommitScoped(hostId, cwd, message, amend);
   }
 
   public async gitCreateScopedPr(
@@ -16102,31 +14778,7 @@ export class OrbitHarmonyStore {
     base: string | null,
     draft: boolean
   ): Promise<GitCreatePrResultDto | null> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanTitle = title.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanTitle.length === 0) {
-      return null;
-    }
-    try {
-      const json = await this.bridge.gitCreatePrJson(
-        cleanHost,
-        cleanCwd,
-        cleanTitle,
-        body.trim(),
-        base !== null && base.trim().length > 0 ? base.trim() : null,
-        draft
-      );
-      const res = JSON.parse(json) as GitCreatePrResultDto;
-      this.gitPanelRevision += 1;
-      this.showToast(`Created PR: ${res.title}`, false);
-      this.triggerHapticPreset('success');
-      return res;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitCreateScopedPr failed', err as Object);
-      this.showToast((err as Error).message || 'Create PR failed', true);
-      return null;
-    }
+    return await this.gitReviewStore.gitCreateScopedPr(hostId, cwd, title, body, base, draft);
   }
 
   public async gitSaveScopedStash(
@@ -16135,32 +14787,7 @@ export class OrbitHarmonyStore {
     message: string | null,
     includeUntracked: boolean
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitStashSaveJson(cleanHost, cleanCwd, message, includeUntracked);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToastResource($r('app.string.git_stash_saved_toast'), false);
-      return true;
-    } catch (err) {
-      const rawMsg = ((err as Error).message ?? '').toLowerCase();
-      if (rawMsg.indexOf('no local changes') >= 0) {
-        this.showToastResource($r('app.string.git_stash_no_changes_toast'), true);
-      } else {
-        this.showToastResource($r('app.string.git_stash_failed_toast'), true);
-      }
-      return false;
-    }
+    return await this.gitReviewStore.gitSaveScopedStash(hostId, cwd, message, includeUntracked);
   }
 
   public async gitPopScopedStash(
@@ -16169,75 +14796,15 @@ export class OrbitHarmonyStore {
     stashRef: string,
     expectedOid: string | null
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || stashRef.trim().length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitStashPopJson(cleanHost, cleanCwd, stashRef, expectedOid);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToast(`Popped ${stashRef}`, false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Pop stash failed', true);
-      return false;
-    }
+    return await this.gitReviewStore.gitPopScopedStash(hostId, cwd, stashRef, expectedOid);
   }
 
   public async gitRebaseContinueScoped(hostId: string, cwd: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitRebaseContinueJson(cleanHost, cleanCwd);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToastResource($r('app.string.toast_rebase_continued'), false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Rebase continue failed', true);
-      return false;
-    }
+    return await this.gitReviewStore.gitRebaseContinueScoped(hostId, cwd);
   }
 
   public async gitRebaseAbortScoped(hostId: string, cwd: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.gitRebaseAbortJson(cleanHost, cleanCwd);
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        false
-      );
-      this.gitPanelRevision += 1;
-      this.showToastResource($r('app.string.toast_rebase_aborted'), false);
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Rebase abort failed', true);
-      return false;
-    }
+    return await this.gitReviewStore.gitRebaseAbortScoped(hostId, cwd);
   }
 
   public async gitPushScoped(
@@ -16247,37 +14814,7 @@ export class OrbitHarmonyStore {
     branch: string | null,
     setUpstream: boolean
   ): Promise<OrbitScopedActionOutcome<GitPushResultDto>> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const cleanRemote = remote !== null && remote.trim().length > 0 ? remote.trim() : null;
-      const cleanBranch = branch !== null && branch.trim().length > 0 ? branch.trim() : null;
-      const req: GitPushRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        remote: cleanRemote,
-        branch: cleanBranch,
-        set_upstream: setUpstream
-      };
-      const raw = await this.bridge.gitPushJson(JSON.stringify(req));
-      const res = JSON.parse(raw) as GitPushResultDto;
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        true
-      );
-      this.gitPanelRevision += 1;
-      return { ok: true, data: res, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitPushScoped failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.gitReviewStore.gitPushScoped(hostId, cwd, remote, branch, setUpstream);
   }
 
   public async gitDiscardScopedFiles(
@@ -16286,43 +14823,7 @@ export class OrbitHarmonyStore {
     paths: string[],
     includeUntracked: boolean
   ): Promise<OrbitScopedActionOutcome<number>> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || paths.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    const validPaths: string[] = [];
-    for (let i = 0; i < paths.length; i++) {
-      // Preserve literal trailing spaces on paths (never call .trim() on non-empty file paths).
-      if (paths[i].length > 0 && paths[i].trim().length > 0) {
-        validPaths.push(paths[i]);
-      }
-    }
-    if (validPaths.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const req: GitDiscardFilesRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        paths: validPaths,
-        include_untracked: includeUntracked
-      };
-      await this.bridge.gitDiscardFilesJson(JSON.stringify(req));
-      this.syncPostMutationGitReview(
-        cleanHost,
-        cleanCwd,
-        this.resolveActiveReviewStagedMode(cleanHost, cleanCwd, false),
-        this.resolveActiveReviewFocusPath(cleanHost, cleanCwd),
-        true
-      );
-      this.gitPanelRevision += 1;
-      return { ok: true, data: validPaths.length, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'gitDiscardScopedFiles failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.gitReviewStore.gitDiscardScopedFiles(hostId, cwd, paths, includeUntracked);
   }
 
   public highlightScopedWorkspaceCode(
@@ -16330,44 +14831,7 @@ export class OrbitHarmonyStore {
     code: string,
     maxLines: number = 250
   ): HighlightedCodeDto | null {
-    if (this.bridge === null) {
-      return null;
-    }
-    try {
-      const capped = Math.max(1, Math.min(250, Math.floor(maxLines)));
-      // R2-P1-3: Pre-clip oversized inputs on safe UTF-16 surrogate boundaries BEFORE
-      // JSON.stringify so 16 MiB single-line bundles complete in < 5 ms without copying 16 MiB JSON.
-      const clipped = clipCodeForSyncHighlightPreview(code, capped);
-      const req: HighlightWorkspaceCodeRequestDto = {
-        language: language,
-        code: clipped.clippedCode,
-        max_lines: capped,
-        plain_line_numbers: clipped.plainLineNumbers.length > 0 ? clipped.plainLineNumbers : undefined
-      };
-      const raw = this.bridge.highlightWorkspaceCodeJson(JSON.stringify(req));
-      const parsed = JSON.parse(raw) as HighlightedCodeDto;
-      if (clipped.preTruncated) {
-        return {
-          language: parsed.language,
-          lines: parsed.lines,
-          total_lines: clipped.totalLines > 0
-            ? Math.max(parsed.total_lines, clipped.totalLines)
-            : parsed.total_lines,
-          total_lines_exact: clipped.totalLinesExact && parsed.total_lines_exact !== false,
-          truncated: true
-        };
-      }
-      return {
-        language: parsed.language,
-        lines: parsed.lines,
-        total_lines: parsed.total_lines,
-        total_lines_exact: parsed.total_lines_exact !== false,
-        truncated: parsed.truncated
-      };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'highlightScopedWorkspaceCode failed', err as Object);
-      return null;
-    }
+    return this.gitReviewStore.highlightScopedWorkspaceCode(language, code, maxLines);
   }
 
   public async highlightScopedWorkspaceCodeAsync(
@@ -16375,80 +14839,17 @@ export class OrbitHarmonyStore {
     code: string,
     maxLines: number = 250
   ): Promise<HighlightedCodeDto | null> {
-    if (this.bridge === null) {
-      return null;
-    }
-    try {
-      const capped = Math.max(1, Math.min(250, Math.floor(maxLines)));
-      const clipped = clipCodeForSyncHighlightPreview(code, capped);
-      const req: HighlightWorkspaceCodeRequestDto = {
-        language: language,
-        code: clipped.clippedCode,
-        max_lines: capped,
-        plain_line_numbers: clipped.plainLineNumbers.length > 0 ? clipped.plainLineNumbers : undefined
-      };
-      const raw = await this.bridge.highlightWorkspaceCodeJsonAsync(JSON.stringify(req));
-      const parsed = JSON.parse(raw) as HighlightedCodeDto;
-      if (clipped.preTruncated) {
-        return {
-          language: parsed.language,
-          lines: parsed.lines,
-          total_lines: clipped.totalLines > 0
-            ? Math.max(parsed.total_lines, clipped.totalLines)
-            : parsed.total_lines,
-          total_lines_exact: clipped.totalLinesExact && parsed.total_lines_exact !== false,
-          truncated: true
-        };
-      }
-      return {
-        language: parsed.language,
-        lines: parsed.lines,
-        total_lines: parsed.total_lines,
-        total_lines_exact: parsed.total_lines_exact !== false,
-        truncated: parsed.truncated
-      };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'highlightScopedWorkspaceCodeAsync failed', err as Object);
-      return null;
-    }
+    return await this.gitReviewStore.highlightScopedWorkspaceCodeAsync(language, code, maxLines);
   }
 
-  // --- Scoped Workspace Files & Protected File Save Helpers ---
+  // --- Scoped Workspace Files, PTY, Board & Worktree Helpers (delegated to OrbitWorkspaceToolsStore) ---
 
   public loadScopedWorkspaceFiles(
     hostId: string,
     cwd: string,
     triggerRemoteFetch: boolean = false
   ): string[] {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return [];
-    }
-    if (triggerRemoteFetch) {
-      try {
-        this.bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'fetchScopedWorkspaceFiles failed', err as Object);
-      }
-    }
-    try {
-      return JSON.parse(this.bridge.workspaceFilesJson(cleanHost, cleanCwd)) as string[];
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedWorkspaceFiles failed', err as Object);
-      return [];
-    }
-  }
-
-  private isNotFoundWorkspaceFileError(err: Object): boolean {
-    const msg = ((err as Error).message ?? '').toLowerCase();
-    return (
-      msg.indexOf('not found') >= 0 ||
-      msg.indexOf('no such file') >= 0 ||
-      msg.indexOf('enoent') >= 0 ||
-      msg.indexOf('does not exist') >= 0 ||
-      msg.indexOf('is a directory') >= 0
-    );
+    return this.workspaceToolsStore.loadScopedWorkspaceFiles(hostId, cwd, triggerRemoteFetch);
   }
 
   public async readScopedWorkspaceFile(
@@ -16457,22 +14858,7 @@ export class OrbitHarmonyStore {
     path: string,
     rethrowTransient: boolean = false
   ): Promise<WorkspaceFileViewDto | null> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return null;
-    }
-    try {
-      const json = await this.bridge.readWorkspaceFileJson(cleanHost, cleanCwd, cleanPath);
-      return JSON.parse(json) as WorkspaceFileViewDto;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'readScopedWorkspaceFile failed', err as Object);
-      if (rethrowTransient && !this.isNotFoundWorkspaceFileError(err as Object)) {
-        throw err as Error;
-      }
-      return null;
-    }
+    return await this.workspaceToolsStore.readScopedWorkspaceFile(hostId, cwd, path, rethrowTransient);
   }
 
   public async readScopedWorkspaceFileOutcome(
@@ -16480,128 +14866,22 @@ export class OrbitHarmonyStore {
     cwd: string,
     path: string
   ): Promise<OrbitScopedActionOutcome<WorkspaceFileViewDto>> {
-    const cleanHost = hostId.trim();
-    const rawCwd = nonBlankPath(cwd);
-    const cleanCwd = rawCwd.length > 0 ? rawCwd : '~';
-    const cleanPath = nonBlankPath(path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanPath.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const json = await this.bridge.readWorkspaceFileJson(cleanHost, cleanCwd, cleanPath);
-      return {
-        ok: true,
-        data: JSON.parse(json) as WorkspaceFileViewDto,
-        errorDetail: ''
-      };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'readScopedWorkspaceFileOutcome failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.readScopedWorkspaceFileOutcome(hostId, cwd, path);
   }
 
   public resolveUniqueCrossHostFileTargetForPath(
     rawPath: string,
     excludeHostId?: string
   ): OrbitCrossHostFileTarget | null {
-    const rootsByHost: Map<string, Set<string>> = new Map<string, Set<string>>();
-    const pushRoot = (hid: string | null | undefined, candidate: string | null | undefined): void => {
-      if (hid === null || hid === undefined || candidate === null || candidate === undefined) {
-        return;
-      }
-      const h = hid.trim();
-      const c = nonBlankPath(candidate);
-      if (h.length === 0 || c.length === 0 || c === '~' || c.startsWith('~/')) {
-        return;
-      }
-      let set = rootsByHost.get(h);
-      if (set === undefined) {
-        set = new Set<string>();
-        rootsByHost.set(h, set);
-      }
-      set.add(c);
-    };
-
-    const projects = this.fleetStore.projects;
-    for (let i = 0; i < projects.length; i++) {
-      const project = projects[i];
-      for (let j = 0; j < project.directories.length; j++) {
-        pushRoot(project.host_id, project.directories[j]);
-      }
-    }
-
-    const hosts = this.fleetStore.hosts;
-    for (let i = 0; i < hosts.length; i++) {
-      const hid = hosts[i].host_id;
-      const detail = this.fleetStore.getCachedHostDetail(hid);
-      if (detail === null) {
-        continue;
-      }
-      for (let j = 0; j < detail.discovered_projects.length; j++) {
-        pushRoot(hid, detail.discovered_projects[j].path);
-      }
-      for (let j = 0; j < detail.workspaces.length; j++) {
-        const ws = detail.workspaces[j];
-        pushRoot(hid, ws.cwd);
-        pushRoot(hid, ws.source_cwd);
-        pushRoot(hid, ws.project_root);
-      }
-      for (let j = 0; j < detail.agents.length; j++) {
-        pushRoot(hid, detail.agents[j].cwd);
-      }
-    }
-
-    const entries: OrbitHostRootEntry[] = [];
-    rootsByHost.forEach((set: Set<string>, hid: string): void => {
-      const roots: string[] = [];
-      set.forEach((r: string): void => {
-        roots.push(r);
-      });
-      entries.push({ hostId: hid, roots: roots });
-    });
-    return resolveUniqueCrossHostFileTarget(rawPath, entries, excludeHostId);
+    return this.workspaceToolsStore.resolveUniqueCrossHostFileTargetForPath(rawPath, excludeHostId);
   }
 
   public async readScopedWorkspaceFileChunk(
     req: ReadWorkspaceFileRequestDto
   ): Promise<OrbitScopedActionOutcome<WorkspaceFileViewDto>> {
-    const cleanHost = req.host_id.trim();
-    const cleanCwd = nonBlankPath(req.cwd);
-    const cleanPath = nonBlankPath(req.path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const payload: ReadWorkspaceFileRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath,
-        offset_bytes: req.offset_bytes !== undefined && req.offset_bytes !== null && req.offset_bytes >= 0
-          ? Math.floor(req.offset_bytes)
-          : null,
-        max_bytes: req.max_bytes !== undefined && req.max_bytes !== null && req.max_bytes > 0
-          ? Math.floor(req.max_bytes)
-          : null,
-        expected_etag: req.expected_etag !== undefined && req.expected_etag !== null && req.expected_etag.trim().length > 0
-          ? req.expected_etag.trim()
-          : null
-      };
-      const json = await this.bridge.readWorkspaceFileRequestJson(JSON.stringify(payload));
-      const view = JSON.parse(json) as WorkspaceFileViewDto;
-      return { ok: true, data: view, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'readScopedWorkspaceFileChunk failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.readScopedWorkspaceFileChunk(req);
   }
 
-  /**
-   * Concurrency-safe workspace file write (P0-2):
-   * Sends `expected_etag` with `force: false` by default and inspects `WorkspaceFileWriteResultDto.conflict`.
-   * Only passes `force: true` when the user explicitly confirms overwriting a detected conflict.
-   */
   public async saveScopedWorkspaceFile(
     hostId: string,
     cwd: string,
@@ -16610,148 +14890,14 @@ export class OrbitHarmonyStore {
     expectedEtag: string | null = null,
     force: boolean = false
   ): Promise<OrbitWorkspaceFileWriteOutcome> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return {
-        ok: false,
-        conflict: false,
-        etag: '',
-        currentContent: null,
-        errorMessage: 'Target file is unavailable'
-      };
-    }
-    try {
-      const req: WriteWorkspaceFileRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath,
-        content: content,
-        expected_etag: expectedEtag,
-        force: force
-      };
-      const rawResult = await this.bridge.writeWorkspaceFileJson(JSON.stringify(req));
-      if (rawResult === undefined || rawResult === null || rawResult.trim().length === 0) {
-        this.showToast('Save failed: empty write receipt from host', true);
-        return {
-          ok: false,
-          conflict: false,
-          etag: '',
-          currentContent: null,
-          errorMessage: 'Empty write receipt from host.'
-        };
-      }
-      let parsed: WorkspaceFileWriteResultDto | null = null;
-      try {
-        const candidate: Object | null = JSON.parse(rawResult) as Object | null;
-        if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
-          parsed = candidate as WorkspaceFileWriteResultDto;
-        }
-      } catch (_parseErr) {
-        parsed = null;
-      }
-      if (parsed === null) {
-        this.showToast('Save failed: invalid write receipt from host', true);
-        return {
-          ok: false,
-          conflict: false,
-          etag: '',
-          currentContent: null,
-          errorMessage: 'Invalid write receipt from host.'
-        };
-      }
-      // Validate common receipt target `(host_id, cwd, path)` AND u64-safe `size_bytes` FIRST
-      // BEFORE branching on `conflict` vs success so wrong-target or malformed conflict receipts
-      // NEVER surface a conflict banner or unlock force-overwrite (R3-P1-1).
-      const receiptHost = typeof parsed.host_id === 'string' ? parsed.host_id.trim() : '';
-      const receiptCwd = typeof parsed.cwd === 'string' ? nonBlankPath(parsed.cwd) : '';
-      const receiptPath = typeof parsed.path === 'string' ? nonBlankPath(parsed.path) : '';
-      const receiptSizeValid = typeof parsed.size_bytes === 'number' &&
-        Number.isSafeInteger(parsed.size_bytes) &&
-        parsed.size_bytes >= 0;
-      const targetMatches =
-        receiptHost.length > 0 &&
-        receiptCwd.length > 0 &&
-        receiptPath.length > 0 &&
-        receiptHost === cleanHost &&
-        cwdPathsEquivalent(receiptCwd, cleanCwd) &&
-        normalizeWorkspaceRelPath(receiptPath, cleanCwd) === normalizeWorkspaceRelPath(cleanPath, cleanCwd);
-      if (!targetMatches || !receiptSizeValid) {
-        const reason = !targetMatches && receiptHost.length > 0
-          ? 'Write receipt target mismatch.'
-          : 'Invalid write receipt from host.';
-        this.showToast(`Save failed: ${reason}`, true);
-        return {
-          ok: false,
-          conflict: false,
-          etag: '',
-          currentContent: null,
-          errorMessage: reason
-        };
-      }
-      if (parsed.conflict !== undefined && parsed.conflict !== null) {
-        const conflictObj: Object = parsed.conflict as Object;
-        const conflictIsObj = typeof conflictObj === 'object' && !Array.isArray(conflictObj);
-        const conflictEtag = conflictIsObj && typeof parsed.conflict.current_etag === 'string'
-          ? parsed.conflict.current_etag.trim()
-          : '';
-        const conflictSizeValid = conflictIsObj &&
-          typeof parsed.conflict.current_size_bytes === 'number' &&
-          Number.isSafeInteger(parsed.conflict.current_size_bytes) &&
-          parsed.conflict.current_size_bytes >= 0;
-        if (!conflictIsObj || conflictEtag.length === 0 || !conflictSizeValid) {
-          this.showToast('Save failed: malformed conflict receipt from host', true);
-          return {
-            ok: false,
-            conflict: false,
-            etag: '',
-            currentContent: null,
-            errorMessage: 'Malformed conflict receipt from host.'
-          };
-        }
-        this.showToast('Save conflict: file modified on host', true);
-        return {
-          ok: false,
-          conflict: true,
-          etag: conflictEtag,
-          currentContent: parsed.conflict.current_content ?? null,
-          errorMessage: 'File changed on host since it was opened.'
-        };
-      }
-      const receiptEtag = typeof parsed.etag === 'string' ? parsed.etag.trim() : '';
-      if (receiptEtag.length === 0) {
-        const reason = 'Incomplete write receipt from host.';
-        this.showToast(`Save failed: ${reason}`, true);
-        return {
-          ok: false,
-          conflict: false,
-          etag: '',
-          currentContent: null,
-          errorMessage: reason
-        };
-      }
-      this.showToast(`Saved ${basenameOfPath(cleanPath)}`, false);
-      this.triggerHapticPreset('success');
-      return {
-        ok: true,
-        conflict: false,
-        etag: receiptEtag,
-        currentContent: null,
-        errorMessage: ''
-      };
-    } catch (err) {
-      const msg = (err as Error).message || 'Save failed';
-      orbitLogWarn('OrbitStore', 'saveScopedWorkspaceFile failed', err as Object);
-      this.showToast(msg, true);
-      return {
-        ok: false,
-        conflict: false,
-        etag: '',
-        currentContent: null,
-        errorMessage: msg
-      };
-    }
+    return await this.workspaceToolsStore.saveScopedWorkspaceFile(
+      hostId,
+      cwd,
+      path,
+      content,
+      expectedEtag,
+      force
+    );
   }
 
   public async createScopedWorkspaceEntry(
@@ -16761,31 +14907,7 @@ export class OrbitHarmonyStore {
     isDir: boolean,
     initialContent: string | null
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return false;
-    }
-    try {
-      const req: CreateWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath,
-        is_dir: isDir,
-        initial_content: initialContent
-      };
-      await this.bridge.createWorkspaceEntryJson(JSON.stringify(req));
-      this.bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.gitPanelRevision += 1;
-      this.showToast(`Created ${basenameOfPath(cleanPath)}`, false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createScopedWorkspaceEntry failed', err as Object);
-      this.showToast((err as Error).message || 'Create failed', true);
-      return false;
-    }
+    return await this.workspaceToolsStore.createScopedWorkspaceEntry(hostId, cwd, path, isDir, initialContent);
   }
 
   public async renameScopedWorkspaceEntry(
@@ -16794,135 +14916,24 @@ export class OrbitHarmonyStore {
     oldPath: string,
     newPath: string
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanOld = nonBlankPath(oldPath);
-    const cleanNew = nonBlankPath(newPath);
-    if (
-      this.bridge === null ||
-      cleanHost.length === 0 ||
-      cleanCwd.length === 0 ||
-      cleanOld.length === 0 ||
-      cleanNew.length === 0
-    ) {
-      return false;
-    }
-    try {
-      const req: RenameWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        old_path: cleanOld,
-        new_path: cleanNew
-      };
-      await this.bridge.renameWorkspaceEntryJson(JSON.stringify(req));
-      this.bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.gitPanelRevision += 1;
-      this.showToast(`Renamed to ${basenameOfPath(cleanNew)}`, false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'renameScopedWorkspaceEntry failed', err as Object);
-      this.showToast((err as Error).message || 'Rename failed', true);
-      return false;
-    }
+    return await this.workspaceToolsStore.renameScopedWorkspaceEntry(hostId, cwd, oldPath, newPath);
   }
 
-  public async deleteScopedWorkspaceEntry(
-    hostId: string,
-    cwd: string,
-    path: string
-  ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(path);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0 || cleanPath.length === 0) {
-      return false;
-    }
-    try {
-      const req: DeleteWorkspaceEntryRequestDto = {
-        host_id: cleanHost,
-        cwd: cleanCwd,
-        path: cleanPath
-      };
-      await this.bridge.deleteWorkspaceEntryJson(JSON.stringify(req));
-      this.bridge.fetchWorkspaceFiles(cleanHost, cleanCwd);
-      this.gitPanelRevision += 1;
-      this.showToast(`Deleted ${basenameOfPath(cleanPath)}`, false);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'deleteScopedWorkspaceEntry failed', err as Object);
-      this.showToast((err as Error).message || 'Delete failed', true);
-      return false;
-    }
+  public async deleteScopedWorkspaceEntry(hostId: string, cwd: string, path: string): Promise<boolean> {
+    return await this.workspaceToolsStore.deleteScopedWorkspaceEntry(hostId, cwd, path);
   }
 
-  /**
-   * Quotes a file viewed inside a scoped side-panel tab into the composer (P1-6):
-   * - When the file belongs to the active session's exact `(selectedHostId, activeCwd)`, attaches it as a
-   *   regular workspace file badge.
-   * - When the file comes from a different host or project directory, inserts an explicit `file_quote`
-   *   carrying the already-loaded file content and `(hostId, cwd, path)` origin so `composePromptViaCore`
-   *   never resolves a same-named file from the current project!
-   */
   public quoteScopedFileIntoComposer(
     hostId: string,
     cwd: string,
     filePath: string,
     loadedContent: string
   ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanPath = nonBlankPath(filePath);
-    if (cleanHost.length === 0 || cleanPath.length === 0) {
-      return;
-    }
-    const relPath = cleanCwd.length > 0 && cleanPath.startsWith(`${cleanCwd}/`)
-      ? cleanPath.slice(cleanCwd.length + 1)
-      : cleanPath;
-    if (
-      cleanHost === this.selectedHostId &&
-      cleanCwd.length > 0 &&
-      this.activeCwd.trim().length > 0 &&
-      cwdPathsEquivalent(cleanCwd, this.activeCwd)
-    ) {
-      this.attachFileBadge(relPath);
-      return;
-    }
-    const originPath = cleanCwd.length > 0
-      ? `${cleanHost}:${cleanCwd.replace(/\/+$/, '')}/${relPath.replace(/^\/+/, '')}`
-      : `${cleanHost}:${relPath}`;
-    const trimmedContent = loadedContent.length > 6000
-      ? `${loadedContent.slice(0, 6000)}\n/* … truncated … */`
-      : loadedContent;
-    const next: QuotedDiffSnippet = {
-      id: `file_quote_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-      path: originPath,
-      lineLabel: basenameOfPath(relPath),
-      content: trimmedContent.length > 0 ? trimmedContent : `(empty file: ${originPath})`,
-      kind: 'file_quote'
-    };
-    this.quotedSnippets = this.quotedSnippets.concat([next]);
-    this.syncActiveDraftExtrasToComposerStore();
-    this.showToast(`Quoted ${basenameOfPath(relPath)} into composer`, false);
-    this.triggerHapticPreset('selection');
+    this.workspaceToolsStore.quoteScopedFileIntoComposer(hostId, cwd, filePath, loadedContent);
   }
 
-  // --- Scoped PTY Terminal Helpers ---
-
   public loadScopedTerminalScreen(hostId: string, slot: number): TerminalScreenDto | null {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return null;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      const raw = this.bridge.terminalScreenSlotJson(cleanHost, normalizedSlot);
-      return JSON.parse(raw) as TerminalScreenDto | null;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedTerminalScreen failed', err as Object);
-      return null;
-    }
+    return this.workspaceToolsStore.loadScopedTerminalScreen(hostId, slot);
   }
 
   public loadScopedTerminalDelta(
@@ -16930,96 +14941,19 @@ export class OrbitHarmonyStore {
     slot: number,
     sinceRevision: number
   ): TerminalScreenDeltaDto | null {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return null;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      const safeSince = sinceRevision > 0 ? Math.floor(sinceRevision) : 0;
-      const raw = this.bridge.terminalScreenDeltaSlotJson(cleanHost, normalizedSlot, safeSince);
-      return JSON.parse(raw) as TerminalScreenDeltaDto | null;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedTerminalDelta failed', err as Object);
-      return null;
-    }
+    return this.workspaceToolsStore.loadScopedTerminalDelta(hostId, slot, sinceRevision);
   }
 
   public sendScopedTerminalBytes(hostId: string, slot: number, bytes: Uint8Array): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || bytes.length === 0) {
-      return;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      this.bridge.sendTerminalBytes(cleanHost, normalizedSlot, bytes);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'sendScopedTerminalBytes failed', err as Object);
-    }
+    this.workspaceToolsStore.sendScopedTerminalBytes(hostId, slot, bytes);
   }
 
   public sendScopedTerminalUtf8(hostId: string, slot: number, raw: string): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || raw.length === 0) {
-      return;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      const encoder = new util.TextEncoder();
-      const bytes = encoder.encodeInto(raw);
-      this.bridge.sendTerminalBytes(cleanHost, normalizedSlot, bytes);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'sendScopedTerminalUtf8 failed', err as Object);
-    }
+    this.workspaceToolsStore.sendScopedTerminalUtf8(hostId, slot, raw);
   }
 
-  private clearScopedTerminalGridCache(hostId: string, slot?: number): void {
-    const cleanHost = hostId.trim();
-    if (cleanHost.length === 0) {
-      return;
-    }
-    if (slot !== undefined) {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      this.scopedTerminalGridByKey.delete(encodeSidePanelKeyTuple(['pty_grid', cleanHost, `${normalizedSlot}`]));
-      return;
-    }
-    const prefix = encodeSidePanelKeyTuple(['pty_grid', cleanHost, '']).slice(0, -3);
-    const toDelete: string[] = [];
-    this.scopedTerminalGridByKey.forEach((_v: string, k: string): void => {
-      if (k.startsWith(prefix)) {
-        toDelete.push(k);
-      }
-    });
-    for (let i = 0; i < toDelete.length; i++) {
-      this.scopedTerminalGridByKey.delete(toDelete[i]);
-    }
-  }
-
-  public resizeScopedTerminalIfChanged(
-    hostId: string,
-    slot: number,
-    cols: number,
-    rows: number
-  ): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return;
-    }
-    const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-    const clampedCols = Math.max(24, Math.min(240, Math.floor(cols)));
-    const clampedRows = Math.max(8, Math.min(120, Math.floor(rows)));
-    const key = encodeSidePanelKeyTuple(['pty_grid', cleanHost, `${normalizedSlot}`]);
-    const sig = `${clampedCols}x${clampedRows}`;
-    if (this.scopedTerminalGridByKey.get(key) === sig) {
-      return;
-    }
-    try {
-      this.bridge.resizeTerminalSlot(cleanHost, normalizedSlot, clampedCols, clampedRows);
-      // Cache dimensions ONLY after native resize succeeds so a failed attempt can be retried (P1-8).
-      this.scopedTerminalGridByKey.set(key, sig);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'resizeScopedTerminalIfChanged failed', err as Object);
-    }
+  public resizeScopedTerminalIfChanged(hostId: string, slot: number, cols: number, rows: number): void {
+    this.workspaceToolsStore.resizeScopedTerminalIfChanged(hostId, slot, cols, rows);
   }
 
   public startScopedTerminal(
@@ -17029,104 +14963,24 @@ export class OrbitHarmonyStore {
     rows?: number,
     slot: number = 1
   ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    if (this.bridge === null || cleanHost.length === 0) {
-      return;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      this.bridge.startTerminalSlot(
-        cleanHost,
-        cleanCwd.length > 0 ? cleanCwd : '~',
-        cols !== undefined && cols >= 24 ? Math.floor(cols) : this.terminalCols,
-        rows !== undefined && rows >= 8 ? Math.floor(rows) : this.terminalGridRows,
-        normalizedSlot
-      );
-      this.clearScopedTerminalGridCache(cleanHost, normalizedSlot);
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'startScopedTerminal failed', err as Object);
-      this.showToastResource($r('app.string.terminal_start_failed'), true);
-    }
+    this.workspaceToolsStore.startScopedTerminal(hostId, cwd, cols, rows, slot);
   }
 
   public attachScopedTerminal(hostId: string, terminalId: string, slot: number): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || terminalId.trim().length === 0) {
-      return;
-    }
-    try {
-      const normalizedSlot = Math.max(1, Math.min(3, Math.floor(slot)));
-      this.bridge.attachTerminal(cleanHost, terminalId, normalizedSlot);
-      this.clearScopedTerminalGridCache(cleanHost, normalizedSlot);
-      this.terminalPanelRevision += 1;
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'attachScopedTerminal failed', err as Object);
-    }
+    this.workspaceToolsStore.attachScopedTerminal(hostId, terminalId, slot);
   }
 
   public killScopedTerminal(hostId: string, terminalId: string): void {
-    const cleanHost = hostId.trim();
-    const cleanTermId = terminalId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanTermId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.killTerminal(cleanHost, cleanTermId);
-      this.clearScopedTerminalGridCache(cleanHost);
-      this.reloadHostAsync(cleanHost);
-      this.terminalPanelRevision += 1;
-      this.showToastResource($r('app.string.terminal_closed_toast'), false);
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'killScopedTerminal failed', err as Object);
-      this.showToastResource($r('app.string.terminal_close_failed'), true);
-    }
+    this.workspaceToolsStore.killScopedTerminal(hostId, terminalId);
   }
 
   public extractTerminalScreenPlainText(screen: TerminalScreenDto | null): string {
-    if (screen === null || screen.rows_data.length === 0) {
-      return '';
-    }
-    const lines: string[] = [];
-    for (let i = 0; i < screen.rows_data.length; i++) {
-      let line = '';
-      const spans = screen.rows_data[i].spans;
-      for (let j = 0; j < spans.length; j++) {
-        line += spans[j].text;
-      }
-      lines.push(line.replace(/\s+$/, ''));
-    }
-    while (lines.length > 0 && lines[lines.length - 1].length === 0) {
-      lines.pop();
-    }
-    return lines.join('\n');
+    return this.workspaceToolsStore.extractTerminalScreenPlainText(screen);
   }
 
   public quoteScopedTerminalIntoComposer(screen: TerminalScreenDto | null, cwd: string): void {
-    const snapshot = this.extractTerminalScreenPlainText(screen);
-    if (snapshot.length === 0) {
-      this.showToast('Terminal buffer is empty', true);
-      return;
-    }
-    const cleanCwd = nonBlankPath(cwd);
-    const label = cleanCwd.length > 0 ? `terminal:${basenameOfPath(cleanCwd)}` : 'terminal';
-    const next: QuotedDiffSnippet = {
-      id: `term_${Date.now()}`,
-      path: label,
-      lineLabel: label,
-      content: snapshot,
-      kind: 'terminal'
-    };
-    this.quotedSnippets = this.quotedSnippets.concat([next]);
-    this.syncActiveDraftExtrasToComposerStore();
-    this.showToast('Quoted terminal output into composer', false);
-    this.triggerHapticPreset('selection');
+    this.workspaceToolsStore.quoteScopedTerminalIntoComposer(screen, cwd);
   }
-
-  // --- Scoped Mission Workspace Board & Peers Helpers (P0-3 + R2-P0-2 + P1-8) ---
 
   private verifyScopedWorkspace(
     detail: HostDetailDto,
@@ -17134,100 +14988,7 @@ export class OrbitHarmonyStore {
     explicitWorkspaceId: string,
     agentId: string | null
   ): WorkspaceDto | null {
-    const cleanCwd = nonBlankPath(cwd);
-    const cleanAgent = agentId !== null ? agentId.trim() : '';
-    const explicitWs = explicitWorkspaceId.trim();
-
-    let agentFound = false;
-    let agentWorkspaceId = '';
-    let agentWorkspace: WorkspaceDto | null = null;
-    if (cleanAgent.length > 0) {
-      for (let i = 0; i < detail.agents.length; i++) {
-        const ag = detail.agents[i];
-        if (ag.agent_id === cleanAgent) {
-          agentFound = true;
-          if (ag.workspace_id !== null && ag.workspace_id.trim().length > 0) {
-            agentWorkspaceId = ag.workspace_id.trim();
-          }
-          break;
-        }
-      }
-      // If a tab declares an agentId, that agent card MUST be present in authoritative host detail
-      // so ownership can be verified — NEVER let a persisted explicitWorkspaceId bypass missing agent cards (R3-P0-1).
-      if (!agentFound) {
-        return null;
-      }
-      if (agentWorkspaceId.length > 0) {
-        for (let i = 0; i < detail.workspaces.length; i++) {
-          if (detail.workspaces[i].workspace_id === agentWorkspaceId) {
-            agentWorkspace = detail.workspaces[i];
-            break;
-          }
-        }
-        // Fail closed if agent references a workspace ID missing from authoritative host detail.
-        if (agentWorkspace === null) {
-          return null;
-        }
-      }
-    }
-
-    // Collect ALL exact full-normalized-cwd candidates (NEVER stripping /home/<user> prefixes, R3-P0-1).
-    const cwdMatches: WorkspaceDto[] = [];
-    if (cleanCwd.length > 0) {
-      for (let i = 0; i < detail.workspaces.length; i++) {
-        if (cwdPathsEquivalent(detail.workspaces[i].cwd, cleanCwd, null)) {
-          cwdMatches.push(detail.workspaces[i]);
-        }
-      }
-    }
-
-    // Independent agent ownership proof: verify cwd & explicitWorkspaceId agree without conflict.
-    if (agentWorkspace !== null) {
-      if (explicitWs.length > 0 && explicitWs !== agentWorkspace.workspace_id) {
-        return null;
-      }
-      if (cleanCwd.length > 0 && !cwdPathsEquivalent(agentWorkspace.cwd, cleanCwd, null)) {
-        return null;
-      }
-      return agentWorkspace;
-    }
-
-    // Without independent agent ownership proof (draft tab or standalone non-workspace agent):
-    // persisted `explicitWorkspaceId` MUST NOT break ties among multiple same-cwd workspaces (R3-P0-1).
-    if (cleanCwd.length > 0) {
-      if (cwdMatches.length !== 1) {
-        return null;
-      }
-      const uniqueMatch = cwdMatches[0];
-      if (explicitWs.length > 0 && uniqueMatch.workspace_id !== explicitWs) {
-        return null;
-      }
-      return uniqueMatch;
-    }
-
-    // No agent ownership AND no cwd: allow explicitWs ONLY when the host has a single unambiguous workspace
-    // sharing that workspace's cwd.
-    if (explicitWs.length > 0) {
-      let explicitMatch: WorkspaceDto | null = null;
-      for (let i = 0; i < detail.workspaces.length; i++) {
-        if (detail.workspaces[i].workspace_id === explicitWs) {
-          explicitMatch = detail.workspaces[i];
-          break;
-        }
-      }
-      if (explicitMatch === null) {
-        return null;
-      }
-      let sameCwdCount = 0;
-      for (let i = 0; i < detail.workspaces.length; i++) {
-        if (cwdPathsEquivalent(detail.workspaces[i].cwd, explicitMatch.cwd, null)) {
-          sameCwdCount += 1;
-        }
-      }
-      return sameCwdCount === 1 ? explicitMatch : null;
-    }
-
-    return null;
+    return this.workspaceToolsStore.verifyScopedWorkspace(detail, cwd, explicitWorkspaceId, agentId);
   }
 
   public loadScopedWorkspaceBoard(
@@ -17237,157 +14998,29 @@ export class OrbitHarmonyStore {
     agentId: string | null,
     triggerRemoteFetch: boolean = false
   ): OrbitScopedBoardData {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(cwd);
-    const detail = this.getScopedHostDetail(cleanHost);
-
-    // R2-P0-2: Never trust a persisted/stale explicit workspaceId while host detail is missing (cold cache).
-    if (detail === null) {
-      if (triggerRemoteFetch && cleanHost.length > 0) {
-        this.ensureScopedHostDetailAsync(cleanHost);
-      }
-      return {
-        workspace: null,
-        workspaceId: '',
-        workspaceVerified: false,
-        snapshotLoaded: false,
-        content: '',
-        revision: 0,
-        updatedBy: '',
-        boardPath: '',
-        peers: [],
-        events: []
-      };
-    }
-
-    const workspace = this.verifyScopedWorkspace(detail, cleanCwd, workspaceId, agentId);
-    const resolvedWsId = workspace !== null ? workspace.workspace_id : '';
-    const workspaceVerified = workspace !== null && resolvedWsId.length > 0;
-
-    const peers: AgentCardDto[] = [];
-    if (workspaceVerified) {
-      for (let i = 0; i < detail.agents.length; i++) {
-        const ag = detail.agents[i];
-        const archived = ag.archived_at_rfc3339 !== undefined &&
-          ag.archived_at_rfc3339 !== null &&
-          ag.archived_at_rfc3339.length > 0;
-        if (ag.workspace_id === resolvedWsId && !archived && ag.status.state !== 'closed') {
-          peers.push(ag);
-        }
-      }
-    }
-
-    let snapshotLoaded = false;
-    let content = '';
-    let revision = 0;
-    let updatedBy = '';
-    let boardPath = '';
-    let events: WorkspaceEventRecordDto[] = [];
-
-    if (this.bridge !== null && cleanHost.length > 0 && workspaceVerified) {
-      if (triggerRemoteFetch) {
-        try {
-          this.bridge.fetchWorkspaceBoard(cleanHost, resolvedWsId);
-          this.bridge.fetchWorkspaceEvents(cleanHost, resolvedWsId, 30);
-        } catch (err) {
-          orbitLogWarn('OrbitStore', 'fetchScopedWorkspaceBoard failed', err as Object);
-        }
-      }
-      try {
-        const snapJson = this.bridge.workspaceBoardJson(cleanHost, resolvedWsId);
-        if (snapJson !== undefined && snapJson !== null && snapJson.trim().length > 0) {
-          const parsedSnap: Object | null = JSON.parse(snapJson) as Object | null;
-          if (parsedSnap !== null && typeof parsedSnap === 'object') {
-            const snap = parsedSnap as WorkspaceBoardSnapshotDto;
-            if (typeof snap.content === 'string') {
-              snapshotLoaded = true;
-              content = snap.content;
-              revision = typeof snap.revision === 'number' ? snap.revision : 0;
-              updatedBy = snap.updated_by ?? '';
-              boardPath = snap.board_path ?? '';
-            }
-          }
-        }
-      } catch (err) {
-        snapshotLoaded = false;
-        orbitLogWarn('OrbitStore', 'loadScopedWorkspaceBoard snapshot failed', err as Object);
-      }
-      try {
-        const eventsJson = this.bridge.workspaceEventsJson(cleanHost, resolvedWsId);
-        if (eventsJson !== undefined && eventsJson !== null && eventsJson.trim().length > 0) {
-          const parsedEvents: Object | null = JSON.parse(eventsJson) as Object | null;
-          if (Array.isArray(parsedEvents)) {
-            events = parsedEvents as WorkspaceEventRecordDto[];
-          }
-        }
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'loadScopedWorkspaceBoard events failed', err as Object);
-      }
-    }
-
-    return {
-      workspace: workspace,
-      workspaceId: resolvedWsId,
-      workspaceVerified: workspaceVerified,
-      snapshotLoaded: snapshotLoaded,
-      content: content,
-      revision: revision,
-      updatedBy: updatedBy,
-      boardPath: boardPath,
-      peers: peers,
-      events: events
-    };
+    return this.workspaceToolsStore.loadScopedWorkspaceBoard(
+      hostId,
+      cwd,
+      workspaceId,
+      agentId,
+      triggerRemoteFetch
+    );
   }
 
   public getWorkspaceBoardDraft(targetKey: string): OrbitWorkspaceBoardDraft | null {
-    const clean = targetKey.trim();
-    if (clean.length === 0) {
-      return null;
-    }
-    const found = this.workspaceBoardDrafts.get(clean);
-    if (found === undefined) {
-      return null;
-    }
-    return {
-      content: found.content,
-      baseRevision: found.baseRevision
-    };
+    return this.workspaceToolsStore.getWorkspaceBoardDraft(targetKey);
   }
 
   public setWorkspaceBoardDraft(targetKey: string, content: string, baseRevision: number): void {
-    const clean = targetKey.trim();
-    if (clean.length === 0) {
-      return;
-    }
-    this.workspaceBoardDrafts.set(clean, {
-      content: content,
-      baseRevision: Math.max(0, Math.floor(baseRevision))
-    });
+    this.workspaceToolsStore.setWorkspaceBoardDraft(targetKey, content, baseRevision);
   }
 
   public clearWorkspaceBoardDraft(targetKey: string): void {
-    const clean = targetKey.trim();
-    if (clean.length === 0) {
-      return;
-    }
-    this.workspaceBoardDrafts.delete(clean);
+    this.workspaceToolsStore.clearWorkspaceBoardDraft(targetKey);
   }
 
   public isHostBoardCasSupported(hostId: string): boolean {
-    const cleanHost = hostId.trim();
-    if (cleanHost.length === 0) {
-      return false;
-    }
-    const detail = this.getScopedHostDetail(cleanHost);
-    if (detail !== null && detail.host !== undefined && detail.host !== null) {
-      return detail.host.board_cas_supported === true;
-    }
-    for (let i = 0; i < this.hosts.length; i++) {
-      if (this.hosts[i].host_id === cleanHost) {
-        return this.hosts[i].board_cas_supported === true;
-      }
-    }
-    return false;
+    return this.workspaceToolsStore.isHostBoardCasSupported(hostId);
   }
 
   public async saveScopedWorkspaceBoardWithCas(
@@ -17399,160 +15032,15 @@ export class OrbitHarmonyStore {
     expectedCwd: string = '',
     expectedAgentId: string | null = null
   ): Promise<OrbitScopedBoardSaveOutcome> {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: 0,
-        currentContent: '',
-        errorMessage: '',
-        errorCode: 'unbound'
-      };
-    }
-    const detail = this.getScopedHostDetail(cleanHost);
-    if (detail === null) {
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: 0,
-        currentContent: '',
-        errorMessage: '',
-        errorCode: 'loading'
-      };
-    }
-    const verified = this.verifyScopedWorkspace(detail, expectedCwd, cleanWs, expectedAgentId);
-    if (verified === null || verified.workspace_id !== cleanWs) {
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: 0,
-        currentContent: '',
-        errorMessage: '',
-        errorCode: 'changed'
-      };
-    }
-    let hasLoadedSnapshot = false;
-    let liveRevision = 0;
-    let liveContent = '';
-    try {
-      const snapJson = this.bridge.workspaceBoardJson(cleanHost, cleanWs);
-      if (snapJson !== undefined && snapJson !== null && snapJson.trim().length > 0) {
-        const parsedSnap: Object | null = JSON.parse(snapJson) as Object | null;
-        if (parsedSnap !== null && typeof parsedSnap === 'object') {
-          const snap = parsedSnap as WorkspaceBoardSnapshotDto;
-          if (typeof snap.content === 'string') {
-            hasLoadedSnapshot = true;
-            liveContent = snap.content;
-            liveRevision = typeof snap.revision === 'number' ? snap.revision : 0;
-          }
-        }
-      }
-    } catch (_err) {
-      hasLoadedSnapshot = false;
-    }
-    if (!hasLoadedSnapshot) {
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: 0,
-        currentContent: '',
-        errorMessage: '',
-        errorCode: 'snapshot_not_loaded'
-      };
-    }
-    const detailBoard = detail.workspace_boards !== undefined && detail.workspace_boards !== null
-      ? detail.workspace_boards[cleanWs]
-      : undefined;
-    if (detailBoard !== undefined && typeof detailBoard.revision === 'number' && detailBoard.revision > liveRevision) {
-      liveRevision = detailBoard.revision;
-      if (typeof detailBoard.content === 'string') {
-        liveContent = detailBoard.content;
-      }
-    }
-    // R2-P0-A: Refuse guarded CAS writes locally BEFORE calling native RPC when the connected
-    // daemon did not advertise `board_cas_supported === true`, preserving both daemon & draft.
-    if (!force && detail.host.board_cas_supported !== true) {
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: liveRevision,
-        currentContent: liveContent,
-        errorMessage: '',
-        errorCode: 'cas_unsupported'
-      };
-    }
-    if (!force && hasBoardCasConflict(expectedRevision, liveRevision)) {
-      return {
-        ok: false,
-        conflict: true,
-        currentRevision: liveRevision,
-        currentContent: liveContent,
-        errorMessage: '',
-        errorCode: 'cas_conflict'
-      };
-    }
-    try {
-      const req: UpdateWorkspaceBoardCasRequestDto = {
-        host_id: cleanHost,
-        workspace_id: cleanWs,
-        content: content,
-        section: null,
-        updated_by: 'harmony-user',
-        expected_revision: force ? null : Math.max(0, Math.floor(expectedRevision))
-      };
-      const raw = await this.bridge.updateWorkspaceBoardCasJson(JSON.stringify(req));
-      const parsed = JSON.parse(raw) as WorkspaceBoardCasResultDto;
-      const returnedBoard = parsed.board;
-      const returnedRev = returnedBoard !== undefined && returnedBoard !== null && typeof returnedBoard.revision === 'number'
-        ? returnedBoard.revision
-        : liveRevision;
-      const returnedContent = returnedBoard !== undefined && returnedBoard !== null && typeof returnedBoard.content === 'string'
-        ? returnedBoard.content
-        : liveContent;
-      this.panelDataRevision += 1;
-      if (parsed.conflict) {
-        return {
-          ok: false,
-          conflict: true,
-          currentRevision: returnedRev,
-          currentContent: returnedContent,
-          errorMessage: '',
-          errorCode: 'cas_conflict'
-        };
-      }
-      if (parsed.ok) {
-        return {
-          ok: true,
-          conflict: false,
-          currentRevision: returnedRev,
-          currentContent: returnedContent,
-          errorMessage: '',
-          errorCode: ''
-        };
-      }
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: returnedRev,
-        currentContent: returnedContent,
-        errorMessage: '',
-        errorCode: 'rpc_error'
-      };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'saveScopedWorkspaceBoardWithCas failed', err as Object);
-      const detailMsg = err instanceof Error ? err.message.trim() : String(err).trim();
-      const isCasUnsupported = detailMsg.toLowerCase().indexOf('board_cas_unsupported') >= 0;
-      return {
-        ok: false,
-        conflict: false,
-        currentRevision: liveRevision,
-        currentContent: liveContent,
-        errorMessage: detailMsg,
-        errorCode: isCasUnsupported ? 'cas_unsupported' : 'rpc_error'
-      };
-    }
+    return await this.workspaceToolsStore.saveScopedWorkspaceBoardWithCas(
+      hostId,
+      workspaceId,
+      content,
+      expectedRevision,
+      force,
+      expectedCwd,
+      expectedAgentId
+    );
   }
 
   public async saveScopedWorkspaceBoard(
@@ -17562,131 +15050,29 @@ export class OrbitHarmonyStore {
     expectedCwd: string = '',
     expectedAgentId: string | null = null
   ): Promise<boolean> {
-    const res = await this.saveScopedWorkspaceBoardWithCas(
+    return await this.workspaceToolsStore.saveScopedWorkspaceBoard(
       hostId,
       workspaceId,
       content,
-      0,
-      true,
       expectedCwd,
       expectedAgentId
     );
-    return res.ok;
   }
-
-  // --- Worktree Handoff, Workspace v2 & Dev Scripts Helpers (PR-5) ---
 
   public async previewScopedWorktreeHandoff(
     req: PreviewWorktreeHandoffRequestDto
   ): Promise<OrbitScopedActionOutcome<WorktreeHandoffPreviewDto>> {
-    const cleanHost = req.host_id.trim();
-    const cleanWs = req.workspace_id.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const payload: PreviewWorktreeHandoffRequestDto = {
-        host_id: cleanHost,
-        workspace_id: cleanWs,
-        source_agent_id: req.source_agent_id !== undefined && req.source_agent_id !== null && req.source_agent_id.trim().length > 0
-          ? req.source_agent_id.trim()
-          : null,
-        direction: req.direction,
-        target_workspace_id: req.target_workspace_id !== undefined && req.target_workspace_id !== null && req.target_workspace_id.trim().length > 0
-          ? req.target_workspace_id.trim()
-          : null,
-        include_committed: req.include_committed
-      };
-      const raw = await this.bridge.previewWorktreeHandoffJson(JSON.stringify(payload));
-      const preview = JSON.parse(raw) as WorktreeHandoffPreviewDto;
-      return { ok: true, data: preview, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'previewScopedWorktreeHandoff failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.previewScopedWorktreeHandoff(req);
   }
 
   public async executeScopedWorktreeHandoff(
     req: ExecuteWorktreeHandoffRequestDto
   ): Promise<OrbitScopedActionOutcome<WorktreeHandoffOutcomeDto>> {
-    const cleanHost = req.host_id.trim();
-    const cleanWs = req.workspace_id.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      const payload: ExecuteWorktreeHandoffRequestDto = {
-        host_id: cleanHost,
-        workspace_id: cleanWs,
-        source_agent_id: req.source_agent_id !== undefined && req.source_agent_id !== null && req.source_agent_id.trim().length > 0
-          ? req.source_agent_id.trim()
-          : null,
-        direction: req.direction,
-        mode: req.mode,
-        target_workspace_id: req.target_workspace_id !== undefined && req.target_workspace_id !== null && req.target_workspace_id.trim().length > 0
-          ? req.target_workspace_id.trim()
-          : null,
-        include_committed: req.include_committed,
-        branch: req.branch !== undefined && req.branch !== null && req.branch.trim().length > 0
-          ? req.branch.trim()
-          : null,
-        allow_three_way_conflicts: req.allow_three_way_conflicts
-      };
-      const raw = await this.bridge.executeWorktreeHandoffJson(JSON.stringify(payload));
-      const outcome = JSON.parse(raw) as WorktreeHandoffOutcomeDto;
-      this.reloadHostAsync(cleanHost);
-      this.gitPanelRevision += 1;
-      this.panelDataRevision += 1;
-      return { ok: true, data: outcome, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'executeScopedWorktreeHandoff failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.executeScopedWorktreeHandoff(req);
   }
 
   public createWorkspaceV2(req: CreateWorkspaceV2RequestDto): boolean {
-    const cleanHost = req.host_id.trim();
-    const cleanCwd = nonBlankPath(req.source_cwd);
-    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
-      return false;
-    }
-    try {
-      const payload: CreateWorkspaceV2RequestDto = {
-        host_id: cleanHost,
-        source_cwd: cleanCwd,
-        title: req.title !== undefined && req.title !== null && req.title.trim().length > 0 ? req.title.trim() : null,
-        isolation: req.isolation ?? 'local',
-        worktree_mode: req.worktree_mode ?? 'branch_off',
-        worktree_branch: req.worktree_branch !== undefined && req.worktree_branch !== null && req.worktree_branch.trim().length > 0
-          ? req.worktree_branch.trim()
-          : null,
-        base_ref: req.base_ref !== undefined && req.base_ref !== null && req.base_ref.trim().length > 0
-          ? req.base_ref.trim()
-          : null,
-        pr_number: req.pr_number !== undefined && req.pr_number !== null && req.pr_number > 0
-          ? Math.floor(req.pr_number)
-          : null
-      };
-      this.bridge.createWorkspaceV2Json(JSON.stringify(payload));
-      this.reloadHostAsync(cleanHost);
-      this.panelDataRevision += 1;
-      this.showToastResource($r('app.string.workspace_create_dispatched'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createWorkspaceV2 failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      this.showToastResource(
-        detail.length > 0
-          ? $r('app.string.workspace_create_failed_detail', detail)
-          : $r('app.string.workspace_create_failed'),
-        true,
-        detail
-      );
-      return false;
-    }
+    return this.workspaceToolsStore.createWorkspaceV2(req);
   }
 
   public async archiveWorkspaceV2(
@@ -17694,42 +15080,14 @@ export class OrbitHarmonyStore {
     workspaceId: string,
     keepAgentsUnclassified: boolean
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      await this.bridge.archiveWorkspaceV2Json(cleanHost, cleanWs, keepAgentsUnclassified);
-      this.reloadHostAsync(cleanHost);
-      this.panelDataRevision += 1;
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'archiveWorkspaceV2 failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.archiveWorkspaceV2(hostId, workspaceId, keepAgentsUnclassified);
   }
 
   public async unarchiveWorkspace(
     hostId: string,
     workspaceId: string
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      await this.bridge.unarchiveWorkspaceJson(cleanHost, cleanWs);
-      this.reloadHostAsync(cleanHost);
-      this.panelDataRevision += 1;
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'unarchiveWorkspace failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.unarchiveWorkspace(hostId, workspaceId);
   }
 
   public async renameWorkspace(
@@ -17737,101 +15095,23 @@ export class OrbitHarmonyStore {
     workspaceId: string,
     title: string
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    const cleanTitle = title.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0 || cleanTitle.length === 0) {
-      return { ok: false, data: null, errorDetail: '' };
-    }
-    try {
-      await this.bridge.renameWorkspaceConfirmedJson(cleanHost, cleanWs, cleanTitle);
-      this.reloadHostAsync(cleanHost);
-      this.panelDataRevision += 1;
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'renameWorkspace failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      return { ok: false, data: null, errorDetail: detail };
-    }
+    return await this.workspaceToolsStore.renameWorkspace(hostId, workspaceId, title);
   }
 
   public requestWorkspaceScripts(hostId: string, workspaceId: string): boolean {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0) {
-      return false;
-    }
-    try {
-      this.bridge.requestWorkspaceScripts(cleanHost, cleanWs);
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'requestWorkspaceScripts failed', err as Object);
-      return false;
-    }
+    return this.workspaceToolsStore.requestWorkspaceScripts(hostId, workspaceId);
   }
 
   public getWorkspaceScripts(hostId: string, workspaceId: string): WorkspaceScriptInfoDto[] {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (cleanHost.length === 0 || cleanWs.length === 0) {
-      return [];
-    }
-    const detail = this.getScopedHostDetail(cleanHost);
-    if (detail === null || detail.workspace_scripts === undefined || detail.workspace_scripts === null) {
-      return [];
-    }
-    const list = detail.workspace_scripts[cleanWs];
-    return Array.isArray(list) ? list : [];
+    return this.workspaceToolsStore.getWorkspaceScripts(hostId, workspaceId);
   }
 
   public startWorkspaceScript(hostId: string, workspaceId: string, scriptName: string): boolean {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    const cleanName = scriptName.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0 || cleanName.length === 0) {
-      return false;
-    }
-    try {
-      this.bridge.startWorkspaceScriptJson(cleanHost, cleanWs, cleanName);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'startWorkspaceScript failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      this.showToastResource(
-        detail.length > 0
-          ? $r('app.string.scripts_start_failed_detail', detail)
-          : $r('app.string.scripts_start_failed'),
-        true,
-        detail
-      );
-      return false;
-    }
+    return this.workspaceToolsStore.startWorkspaceScript(hostId, workspaceId, scriptName);
   }
 
   public stopWorkspaceScript(hostId: string, workspaceId: string, scriptName: string): boolean {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    const cleanName = scriptName.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0 || cleanName.length === 0) {
-      return false;
-    }
-    try {
-      this.bridge.stopWorkspaceScriptJson(cleanHost, cleanWs, cleanName);
-      this.triggerHapticPreset('selection');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'stopWorkspaceScript failed', err as Object);
-      const detail = err instanceof Error ? err.message.trim() : String(err).trim();
-      this.showToastResource(
-        detail.length > 0
-          ? $r('app.string.scripts_stop_failed_detail', detail)
-          : $r('app.string.scripts_stop_failed'),
-        true,
-        detail
-      );
-      return false;
-    }
+    return this.workspaceToolsStore.stopWorkspaceScript(hostId, workspaceId, scriptName);
   }
 
   public resolveProjectWorkspaces(
@@ -17840,119 +15120,16 @@ export class OrbitHarmonyStore {
     projectDirectories?: string[],
     targetGroupId?: string
   ): WorkspaceDto[] {
-    const cleanHost = hostId.trim();
-    const detail = this.getScopedHostDetail(cleanHost);
-    if (detail === null) {
-      return [];
-    }
-    const primary = nonBlankPath(projectCwd);
-    const fallbackDirs: string[] = [];
-    if (primary.length > 0) {
-      fallbackDirs.push(primary);
-    }
-    if (projectDirectories !== undefined && projectDirectories !== null) {
-      for (let i = 0; i < projectDirectories.length; i++) {
-        const d = nonBlankPath(projectDirectories[i]);
-        if (d.length > 0 && fallbackDirs.indexOf(d) < 0) {
-          fallbackDirs.push(d);
-        }
-      }
-    }
-    const hostGroups: OrbitProjectDirectoryGroupInput[] = [];
-    let resolvedTargetId = (targetGroupId ?? '').trim();
-    const groups = this.sidebarView !== null && Array.isArray(this.sidebarView.projects)
-      ? this.sidebarView.projects
-      : [];
-    let matchedSidebarGroupWorkspaceIds: string[] | null = null;
-    for (let i = 0; i < groups.length; i++) {
-      const g = groups[i];
-      if (g.host_id !== cleanHost) {
-        continue;
-      }
-      hostGroups.push({
-        id: g.id,
-        primaryCwd: g.primary_cwd,
-        directories: g.directories
-      });
-      const isTargetMatch = resolvedTargetId.length > 0
-        ? g.id === resolvedTargetId
-        : (primary.length > 0 && cwdPathsEquivalent(g.primary_cwd, primary, null));
-      if (isTargetMatch) {
-        if (resolvedTargetId.length === 0) {
-          resolvedTargetId = g.id;
-        }
-        if (Array.isArray(g.workspace_ids)) {
-          matchedSidebarGroupWorkspaceIds = g.workspace_ids;
-        }
-      }
-    }
-    // R3-P1-2: Prefer authoritative Core `SidebarProjectGroupView.workspace_ids` projection
-    // directly when available so HarmonyOS project menus NEVER drift from Rust `sidebar.rs`.
-    if (matchedSidebarGroupWorkspaceIds !== null) {
-      const idSet = new Set<string>(matchedSidebarGroupWorkspaceIds);
-      const projected: WorkspaceDto[] = [];
-      for (let i = 0; i < detail.workspaces.length; i++) {
-        const ws = detail.workspaces[i];
-        if (idSet.has(ws.workspace_id)) {
-          projected.push(ws);
-        }
-      }
-      return projected;
-    }
-    if (resolvedTargetId.length === 0) {
-      if (fallbackDirs.length === 0) {
-        return [];
-      }
-      resolvedTargetId = `__fallback__::${cleanHost}::${fallbackDirs[0]}`;
-      hostGroups.push({
-        id: resolvedTargetId,
-        primaryCwd: fallbackDirs[0],
-        directories: fallbackDirs
-      });
-    } else {
-      let targetExists = false;
-      for (let i = 0; i < hostGroups.length; i++) {
-        if (hostGroups[i].id === resolvedTargetId) {
-          targetExists = true;
-          break;
-        }
-      }
-      if (!targetExists && fallbackDirs.length > 0) {
-        hostGroups.push({
-          id: resolvedTargetId,
-          primaryCwd: fallbackDirs[0],
-          directories: fallbackDirs
-        });
-      }
-    }
-    return resolveAuthoritativeProjectWorkspaces(detail.workspaces, hostGroups, resolvedTargetId);
+    return this.workspaceToolsStore.resolveProjectWorkspaces(
+      hostId,
+      projectCwd,
+      projectDirectories,
+      targetGroupId
+    );
   }
 
   public resolveActiveWorktreeWorkspace(): OrbitWorktreeHandoffContext | null {
-    const hostId = this.selectedHostId.trim();
-    if (hostId.length === 0) {
-      return null;
-    }
-    const detail = this.getScopedHostDetail(hostId);
-    if (detail === null) {
-      return null;
-    }
-    const agent = this.currentAgent;
-    const explicitWs = agent !== null && agent.workspace_id !== null ? agent.workspace_id.trim() : '';
-    const cwd = agent !== null && nonBlankPath(agent.cwd).length > 0 ? agent.cwd : this.activeCwd;
-    const ws = this.verifyScopedWorkspace(detail, cwd, explicitWs, agent !== null ? agent.agent_id : null);
-    if (ws === null) {
-      return null;
-    }
-    return {
-      hostId: hostId,
-      workspaceId: ws.workspace_id,
-      sourceAgentId: agent !== null ? agent.agent_id : null,
-      cwd: ws.cwd,
-      branch: ws.git_branch ?? '',
-      isWorktree: ws.is_worktree,
-      title: ws.title
-    };
+    return this.workspaceToolsStore.resolveActiveWorktreeWorkspace();
   }
 
   public openWorktreeHandoffSheet(
@@ -17962,74 +15139,19 @@ export class OrbitHarmonyStore {
     cwd: string,
     title: string = ''
   ): void {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (cleanHost.length === 0 || cleanWs.length === 0) {
-      return;
-    }
-    this.shellStore.openModal({
-      kind: 'worktree_handoff',
-      hostId: cleanHost,
-      workspaceId: cleanWs,
-      agentId: sourceAgentId !== null ? sourceAgentId : undefined,
-      cwd: cwd,
-      title: title
-    });
+    this.workspaceToolsStore.openWorktreeHandoffSheet(hostId, workspaceId, sourceAgentId, cwd, title);
   }
 
-  public openWorkspaceScriptsSheet(
-    hostId: string,
-    workspaceId: string,
-    title: string = ''
-  ): void {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (cleanHost.length === 0 || cleanWs.length === 0) {
-      return;
-    }
-    // WorkspaceScriptsSheet owns automatic ListWorkspaceScripts dispatch on appear / target change (P1-6).
-    this.shellStore.openModal({
-      kind: 'workspace_scripts',
-      hostId: cleanHost,
-      workspaceId: cleanWs,
-      title: title
-    });
+  public openWorkspaceScriptsSheet(hostId: string, workspaceId: string, title: string = ''): void {
+    this.workspaceToolsStore.openWorkspaceScriptsSheet(hostId, workspaceId, title);
   }
 
-  public openCreateWorkspaceV2Sheet(
-    hostId: string,
-    sourceCwd: string,
-    title: string = ''
-  ): void {
-    const cleanHost = hostId.trim();
-    const cleanCwd = nonBlankPath(sourceCwd);
-    if (cleanHost.length === 0 || cleanCwd.length === 0) {
-      return;
-    }
-    this.shellStore.openModal({
-      kind: 'create_workspace_v2',
-      hostId: cleanHost,
-      cwd: cleanCwd,
-      title: title
-    });
+  public openCreateWorkspaceV2Sheet(hostId: string, sourceCwd: string, title: string = ''): void {
+    this.workspaceToolsStore.openCreateWorkspaceV2Sheet(hostId, sourceCwd, title);
   }
 
-  public openRenameWorkspaceSheet(
-    hostId: string,
-    workspaceId: string,
-    currentTitle: string = ''
-  ): void {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    if (cleanHost.length === 0 || cleanWs.length === 0) {
-      return;
-    }
-    this.shellStore.openModal({
-      kind: 'rename_workspace',
-      hostId: cleanHost,
-      workspaceId: cleanWs,
-      title: currentTitle
-    });
+  public openRenameWorkspaceSheet(hostId: string, workspaceId: string, currentTitle: string = ''): void {
+    this.workspaceToolsStore.openRenameWorkspaceSheet(hostId, workspaceId, currentTitle);
   }
 
   public spawnScopedWorkspacePeer(
@@ -18040,80 +15162,12 @@ export class OrbitHarmonyStore {
     prompt: string,
     provider: string = ''
   ): boolean {
-    const cleanHost = hostId.trim();
-    const cleanWs = workspaceId.trim();
-    const cleanPrompt = prompt.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanWs.length === 0 || cleanPrompt.length === 0) {
-      this.showToast(cleanWs.length === 0 ? 'No workspace bound to this tab' : 'Enter instructions for the peer', true);
-      return false;
-    }
-    const cleanHandle = handle.trim();
-    const detail = this.getScopedHostDetail(cleanHost);
-    let resolvedProvider = provider.trim();
-    if (resolvedProvider.length === 0 && detail !== null && detail.host.available_providers.length > 0) {
-      resolvedProvider = detail.host.available_providers[0];
-    }
-    if (resolvedProvider.length === 0) {
-      resolvedProvider = this.composerProvider;
-    }
-    const req: SpawnWorkspacePeerRequestDto = {
-      host_id: cleanHost,
-      workspace_id: cleanWs,
-      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
-      provider: resolvedProvider,
-      model: null,
-      effort: null,
-      mode: this.resolveInheritedNonPlanMode(),
-      initial_prompt: cleanPrompt,
-      handle: cleanHandle.length > 0 ? cleanHandle : null
-    };
-    try {
-      const optId = this.bridge.spawnWorkspacePeerJson(JSON.stringify(req));
-      this.reloadHostAsync(cleanHost);
-      if (optId.length > 0) {
-        this.showToast(
-          cleanHandle.length > 0 ? `Spawned @${cleanHandle}` : 'Spawned workspace peer',
-          false
-        );
-      }
-      this.panelDataRevision += 1;
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'spawnScopedWorkspacePeer failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to spawn peer', true);
-      return false;
-    }
+    return this.workspaceToolsStore.spawnScopedWorkspacePeer(hostId, workspaceId, cwd, handle, prompt, provider);
   }
 
-  // --- Unified Scoped Side Question (/btw) State Machine (P1-2) ---
+  // --- Unified Scoped Side Question (/btw) State Machine (delegated to OrbitSideQuestionStore) ---
 
-  private allocateSideQuestionToken(): number {
-    this.sideQuestionTokenSeq += 1;
-    return this.sideQuestionTokenSeq;
-  }
-
-  private buildSideQuestionTab(
-    scopeKey: string,
-    hostId: string,
-    agentId: string | null,
-    cwd: string
-  ): OrbitSidePanelTab {
-    return {
-      tabId: canonicalSideQuestionTabId(scopeKey),
-      kind: 'side_question',
-      hostId: hostId,
-      agentId: agentId,
-      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : null,
-      path: null,
-      parentHostId: hostId,
-      title: 'Side Q&A',
-      closable: true,
-      parentAgentId: agentId
-    };
-  }
-
-  private resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] {
+  public resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] {
     if (agentId !== null && agentId.trim().length > 0) {
       const card = this.findAgentCardOnHost(hostId, agentId.trim());
       if (card !== null && card.provider.trim().length > 0) {
@@ -18141,34 +15195,7 @@ export class OrbitHarmonyStore {
     agentId: string | null,
     cwd: string
   ): OrbitScopedSideQuestionState {
-    const _rev = this.sideQuestionRevision;
-    if (_rev < 0) {
-      // keep reactive subscription
-    }
-    const existing = this.sideQuestionByScope.get(scopeKey);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const modelSnap = this.resolveModelSnapshotForScope(hostId, agentId);
-    return {
-      scopeKey: scopeKey,
-      hostId: hostId,
-      agentId: agentId,
-      cwd: cwd,
-      provider: modelSnap[0],
-      model: modelSnap[1],
-      draft: '',
-      prompt: '',
-      answer: '',
-      error: '',
-      streaming: false,
-      cancelled: false,
-      strategy: '',
-      entries: [],
-      requestId: '',
-      requestToken: 0,
-      generation: 0
-    };
+    return this.sideQuestionStore.getState(scopeKey, hostId, agentId, cwd);
   }
 
   public hydrateAndWarmScopedSideQuestion(
@@ -18177,230 +15204,22 @@ export class OrbitHarmonyStore {
     agentId: string | null,
     cwd: string
   ): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return;
-    }
-    const cleanAgent = agentId !== null && agentId.trim().length > 0 ? agentId.trim() : null;
-    const effectiveScopeKey = scopeKey.trim().length > 0
-      ? scopeKey.trim()
-      : this.sidePanelStore.scopeKeyFor(cleanHost, cleanAgent);
-    const effectiveCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~';
-    const bridgeRef = this.bridge;
-    const modelSnap = this.resolveModelSnapshotForScope(cleanHost, cleanAgent);
-    const removalEpoch = this.hostRemovalEpochByHost.get(cleanHost) ?? 0;
-    const initialSnap = this.sideQuestionByScope.get(effectiveScopeKey);
-    const expectedGen = initialSnap !== undefined ? initialSnap.generation : 0;
-
-    bridgeRef.getSideQuestionThreadJson(cleanHost, cleanAgent, effectiveCwd)
-      .then((raw: string | null): void => {
-        if (
-          raw === null ||
-          raw.length === 0 ||
-          this.bridge !== bridgeRef ||
-          (this.hostRemovalEpochByHost.get(cleanHost) ?? 0) !== removalEpoch
-        ) {
-          return;
-        }
-        const latestSnap = this.sideQuestionByScope.get(effectiveScopeKey);
-        if (latestSnap !== undefined && latestSnap.generation !== expectedGen) {
-          return;
-        }
-        try {
-          const parsed = JSON.parse(raw) as SideQuestionThreadDto;
-          const items: OrbitSideQuestionEntryItem[] = [];
-          for (let i = 0; i < parsed.entries.length; i++) {
-            const e: SideQuestionEntryDto = parsed.entries[i];
-            const blocks: string[] = [];
-            if (e.write_blocks !== undefined) {
-              for (let j = 0; j < e.write_blocks.length; j++) {
-                blocks.push(`${e.write_blocks[j].tool_name}: ${e.write_blocks[j].reason}`);
-              }
-            }
-            items.push({
-              id: e.entry_id,
-              question: e.question,
-              answer: e.answer,
-              error: e.error ?? '',
-              streaming: e.status === 'streaming',
-              cancelled: e.status === 'cancelled',
-              strategy: e.strategy ?? (parsed.strategy ?? ''),
-              steps: e.steps !== undefined ? e.steps.slice() : [],
-              writeBlocks: blocks
-            });
-          }
-          const cur = this.getScopedSideQuestionState(effectiveScopeKey, cleanHost, cleanAgent, effectiveCwd);
-          const merged: OrbitSideQuestionEntryItem[] = items.slice();
-          for (let i = 0; i < cur.entries.length; i++) {
-            const local = cur.entries[i];
-            if (local.streaming && !merged.some((x: OrbitSideQuestionEntryItem): boolean => x.id === local.id)) {
-              merged.push(local);
-            }
-          }
-          const lastItem = merged.length > 0 ? merged[merged.length - 1] : null;
-          const next: OrbitScopedSideQuestionState = {
-            scopeKey: effectiveScopeKey,
-            hostId: cleanHost,
-            agentId: cleanAgent,
-            cwd: effectiveCwd,
-            provider: cur.provider,
-            model: cur.model,
-            draft: cur.draft,
-            prompt: lastItem !== null ? lastItem.question : cur.prompt,
-            answer: lastItem !== null ? lastItem.answer : cur.answer,
-            error: lastItem !== null ? lastItem.error : cur.error,
-            streaming: cur.streaming,
-            cancelled: lastItem !== null ? lastItem.cancelled : cur.cancelled,
-            strategy: parsed.strategy ?? cur.strategy,
-            entries: merged,
-            requestId: cur.requestId,
-            requestToken: cur.requestToken,
-            generation: cur.generation
-          };
-          this.sideQuestionByScope.set(effectiveScopeKey, next);
-          this.sideQuestionRevision += 1;
-        } catch (parseErr) {
-          orbitLogWarn('OrbitStore', 'getSideQuestionThreadJson parse failed', parseErr as Object);
-        }
-      })
-      .catch((_err: Object): void => {
-        // Best-effort hydration for upgraded daemons
-      });
-
-    const warmReq: WarmSideSessionRequestDto = {
-      host_id: cleanHost,
-      agent_id: cleanAgent,
-      cwd: effectiveCwd,
-      provider: modelSnap[0],
-      model: modelSnap[1]
-    };
-    bridgeRef.warmSideSessionJson(JSON.stringify(warmReq)).catch((_err: Object): void => {
-      // Best-effort 0-token pre-warm
-    });
+    this.sideQuestionStore.hydrateAndWarm(scopeKey, hostId, agentId, cwd);
   }
 
   public cancelScopedSideQuestion(scopeKey: string): void {
-    const cur = this.sideQuestionByScope.get(scopeKey);
-    if (cur === undefined || !cur.streaming) {
-      return;
-    }
-    if (cur.requestToken > 0) {
-      this.activeSideQuestionScopeByToken.delete(cur.requestToken);
-    }
-    const reqId = cur.requestId;
-    const hostId = cur.hostId;
-    const nextEntries: OrbitSideQuestionEntryItem[] = [];
-    for (let i = 0; i < cur.entries.length; i++) {
-      const e = cur.entries[i];
-      if (e.streaming) {
-        nextEntries.push({
-          id: e.id,
-          question: e.question,
-          answer: e.answer,
-          error: '',
-          streaming: false,
-          cancelled: true,
-          strategy: e.strategy,
-          steps: e.steps,
-          writeBlocks: e.writeBlocks
-        });
-      } else {
-        nextEntries.push(e);
-      }
-    }
-    const updated: OrbitScopedSideQuestionState = {
-      scopeKey: cur.scopeKey,
-      hostId: cur.hostId,
-      agentId: cur.agentId,
-      cwd: cur.cwd,
-      provider: cur.provider,
-      model: cur.model,
-      draft: cur.draft,
-      prompt: cur.prompt,
-      answer: cur.answer,
-      error: '',
-      streaming: false,
-      cancelled: true,
-      strategy: cur.strategy,
-      entries: nextEntries,
-      requestId: '',
-      requestToken: 0,
-      generation: cur.generation + 1
-    };
-    this.sideQuestionByScope.set(scopeKey, updated);
-    this.sideQuestionRevision += 1;
-    if (scopeKey === this.sidePanelStore.activeScopeKey) {
-      this.sideQuestionStreaming = false;
-    }
-    if (this.bridge !== null && reqId.length > 0 && hostId.length > 0) {
-      this.bridge.cancelSideQuestion(hostId, reqId).catch((_err: Object): void => {});
-    }
+    this.sideQuestionStore.cancel(scopeKey);
   }
 
   public hostSupportsRichSideSessions(hostId: string): boolean {
-    const clean = hostId.trim();
-    if (clean.length === 0) {
-      return false;
-    }
-    const card = this.hosts.find((h: HostCardDto): boolean => h.host_id === clean);
-    return card !== undefined && card.supports_rich_side_sessions === true;
+    return this.sideQuestionStore.hostSupportsRichSideSessions(hostId);
   }
 
   public async promoteScopedSideQuestionToSession(
     scopeKey: string,
     useWorktree: boolean
   ): Promise<void> {
-    if (this.promotingSideQuestion) {
-      return;
-    }
-    if (this.bridge === null) {
-      this.showToast('Native core unavailable', true);
-      return;
-    }
-    const cur = this.sideQuestionByScope.get(scopeKey);
-    const hostId = cur !== undefined && cur.hostId.length > 0 ? cur.hostId : this.selectedHostId;
-    const agentId = cur !== undefined
-      ? cur.agentId
-      : (this.isNewSessionDraft || this.selectedAgentId.length === 0 ? null : this.selectedAgentId);
-    const cwd = cur !== undefined && cur.cwd.length > 0 ? cur.cwd : this.activeCwd;
-    if (hostId.length === 0) {
-      this.showToast('Connect an Orbit host first', true);
-      return;
-    }
-    const req: PromoteSideQuestionRequestDto = {
-      host_id: hostId,
-      agent_id: agentId,
-      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
-      target: useWorktree
-        ? { kind: 'new_worktree', branch: null, base_ref: null }
-        : { kind: 'same_directory' },
-      title: null,
-      initial_prompt: null
-    };
-    this.promotingSideQuestion = true;
-    try {
-      const raw = await this.bridge.promoteSideQuestionToSessionJson(JSON.stringify(req));
-      const res = JSON.parse(raw) as ForkAgentResultDto;
-      if (this.selectedHostId !== hostId) {
-        return;
-      }
-      this.reloadHost(hostId);
-      if (res.agent !== undefined && res.agent.agent_id.length > 0) {
-        this.selectAgent(res.agent.agent_id);
-      }
-      this.showToast(
-        useWorktree ? 'Promoted in new Git worktree' : 'Promoted to session',
-        false
-      );
-      this.triggerHapticPreset('success');
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'promoteSideQuestionToSessionJson failed', err as Object);
-      if (this.selectedHostId === hostId) {
-        this.showToast((err as Error).message || 'Promote failed', true);
-      }
-    } finally {
-      this.promotingSideQuestion = false;
-    }
+    await this.sideQuestionStore.promoteToSession(scopeKey, useWorktree);
   }
 
   public setScopedSideQuestionDraft(
@@ -18410,114 +15229,24 @@ export class OrbitHarmonyStore {
     cwd: string,
     draft: string
   ): void {
-    const cur = this.getScopedSideQuestionState(scopeKey, hostId, agentId, cwd);
-    if (cur.draft === draft && this.sideQuestionByScope.has(scopeKey)) {
-      return;
-    }
-    const next: OrbitScopedSideQuestionState = {
-      scopeKey: scopeKey,
-      hostId: hostId,
-      agentId: agentId,
-      cwd: cwd,
-      provider: cur.provider,
-      model: cur.model,
-      draft: draft,
-      prompt: cur.prompt,
-      answer: cur.answer,
-      error: cur.error,
-      streaming: cur.streaming,
-      cancelled: cur.cancelled,
-      strategy: cur.strategy,
-      entries: cur.entries,
-      requestId: cur.requestId,
-      requestToken: cur.requestToken,
-      generation: cur.generation
-    };
-    this.sideQuestionByScope.set(scopeKey, next);
-    this.sideQuestionRevision += 1;
+    this.sideQuestionStore.setDraft(scopeKey, hostId, agentId, cwd, draft);
   }
 
   public clearScopedSideQuestion(scopeKey: string): void {
-    const cur = this.sideQuestionByScope.get(scopeKey);
-    if (cur === undefined) {
-      return;
-    }
-    if (cur.requestToken > 0) {
-      this.activeSideQuestionScopeByToken.delete(cur.requestToken);
-    }
-    if (this.bridge !== null && cur.streaming && cur.requestId.length > 0 && cur.hostId.length > 0) {
-      this.bridge.cancelSideQuestion(cur.hostId, cur.requestId).catch((_err: Object): void => {});
-    }
-    if (this.bridge !== null && cur.hostId.length > 0) {
-      const effectiveCwd = nonBlankPath(cur.cwd).length > 0 ? nonBlankPath(cur.cwd) : '~';
-      this.bridge.resetSideQuestionThread(cur.hostId, cur.agentId, effectiveCwd, true)
-        .catch((_err: Object): void => {});
-    }
-    const cleared: OrbitScopedSideQuestionState = {
-      scopeKey: cur.scopeKey,
-      hostId: cur.hostId,
-      agentId: cur.agentId,
-      cwd: cur.cwd,
-      provider: cur.provider,
-      model: cur.model,
-      draft: '',
-      prompt: '',
-      answer: '',
-      error: '',
-      streaming: false,
-      cancelled: false,
-      strategy: '',
-      entries: [],
-      requestId: '',
-      requestToken: 0,
-      generation: cur.generation + 1
-    };
-    this.sideQuestionByScope.set(scopeKey, cleared);
-    this.sideQuestionRevision += 1;
+    this.sideQuestionStore.clear(scopeKey);
   }
 
   public revokeScopedSideQuestion(scopeKey: string): void {
-    const cleanScope = scopeKey.trim();
-    if (cleanScope.length === 0) {
-      return;
-    }
-    const cur = this.sideQuestionByScope.get(cleanScope);
-    if (cur !== undefined && cur.requestToken > 0) {
-      this.activeSideQuestionScopeByToken.delete(cur.requestToken);
-    }
-    const staleTokens: number[] = [];
-    this.activeSideQuestionScopeByToken.forEach((ownerKey: string, tok: number): void => {
-      if (ownerKey === cleanScope) {
-        staleTokens.push(tok);
-      }
-    });
-    for (let i = 0; i < staleTokens.length; i++) {
-      this.activeSideQuestionScopeByToken.delete(staleTokens[i]);
-    }
-    if (this.sideQuestionByScope.delete(cleanScope)) {
-      this.sideQuestionRevision += 1;
-    }
+    this.sideQuestionStore.revoke(scopeKey);
   }
 
   public dropScopeAndRevokeSideQuestion(scopeKey: string): void {
-    this.revokeScopedSideQuestion(scopeKey);
+    this.sideQuestionStore.revoke(scopeKey);
     this.sidePanelStore.dropScope(scopeKey);
   }
 
   private revokeSideQuestionsForHost(hostId: string): void {
-    const cleanHost = hostId.trim();
-    if (cleanHost.length === 0) {
-      return;
-    }
-    const targetScopes: string[] = [];
-    this.sideQuestionByScope.forEach((state: OrbitScopedSideQuestionState, sk: string): void => {
-      if (state.hostId === cleanHost || sk === `draft::${cleanHost}` || sk.startsWith(`${cleanHost}::`)) {
-        targetScopes.push(sk);
-      }
-    });
-    for (let i = 0; i < targetScopes.length; i++) {
-      this.revokeScopedSideQuestion(targetScopes[i]);
-    }
+    this.sideQuestionStore.revokeForHost(hostId);
   }
 
   private remapScopedSideQuestion(
@@ -18526,72 +15255,11 @@ export class OrbitHarmonyStore {
     newAgentId: string,
     newCwd?: string
   ): void {
-    if (oldScopeKey === newScopeKey) {
-      return;
-    }
-    const cur = this.sideQuestionByScope.get(oldScopeKey);
-    if (cur === undefined) {
-      return;
-    }
-    this.sideQuestionByScope.delete(oldScopeKey);
-    if (!this.sideQuestionByScope.has(newScopeKey)) {
-      const moved: OrbitScopedSideQuestionState = {
-        scopeKey: newScopeKey,
-        hostId: cur.hostId,
-        agentId: newAgentId,
-        cwd: newCwd !== undefined && newCwd.length > 0 ? newCwd : cur.cwd,
-        provider: cur.provider,
-        model: cur.model,
-        draft: cur.draft,
-        prompt: cur.prompt,
-        answer: cur.answer,
-        error: cur.error,
-        streaming: cur.streaming,
-        cancelled: cur.cancelled,
-        strategy: cur.strategy,
-        entries: cur.entries,
-        requestId: cur.requestId,
-        requestToken: cur.requestToken,
-        generation: cur.generation
-      };
-      this.sideQuestionByScope.set(newScopeKey, moved);
-      // Migrate active request token ownership to the promoted/remapped scope (P1-2).
-      if (cur.requestToken > 0 && this.activeSideQuestionScopeByToken.get(cur.requestToken) === oldScopeKey) {
-        this.activeSideQuestionScopeByToken.set(cur.requestToken, newScopeKey);
-      }
-      this.sideQuestionRevision += 1;
-    } else if (cur.requestToken > 0) {
-      // Target scope already owns its own Q&A state; revoke the superseded request token so it cannot leak back.
-      this.activeSideQuestionScopeByToken.delete(cur.requestToken);
-    }
+    this.sideQuestionStore.remapScope(oldScopeKey, newScopeKey, newAgentId, newCwd);
   }
 
-  /**
-   * Entry point for Composer `/btw <question>` submission (P1-2):
-   * - Opens `side_question` tab in the originating scope with `source: 'auto'` (desktop parity:
-   *   on `sm` adds tab + unread dot without hijacking screen; on `md`/`lg` opens when not dismissed).
-   * - Routes request & streaming updates into the unified per-scope side-question state.
-   */
   public submitBtwFromComposer(question: string): string {
-    const tuple = this.resolveCurrentScopeTuple();
-    const hostId = tuple[0];
-    const rootAgentId = tuple[1];
-    const cwd = tuple[2];
-    if (hostId.length === 0) {
-      return '';
-    }
-    const scopeKey = this.sidePanelStore.scopeKeyFor(hostId, rootAgentId);
-    const sideTab = this.buildSideQuestionTab(scopeKey, hostId, rootAgentId, cwd);
-    this.sidePanelStore.openTabInScope(scopeKey, sideTab, { source: 'auto', activate: true });
-    const cleanQ = question.trim();
-    if (cleanQ.length === 0) {
-      return '';
-    }
-    const modelSnap: [string, string | null] = [
-      this.composerProvider,
-      this.composerModel.trim().length > 0 ? this.composerModel.trim() : null
-    ];
-    return this.submitScopedSideQuestion(scopeKey, hostId, rootAgentId, cwd, cleanQ, 'auto', modelSnap);
+    return this.sideQuestionStore.submitFromComposer(question);
   }
 
   public submitScopedSideQuestion(
@@ -18603,380 +15271,13 @@ export class OrbitHarmonyStore {
     source: 'user' | 'auto' = 'user',
     modelSnapshot?: [string, string | null]
   ): string {
-    const cleanHost = hostId.trim();
-    const cleanQ = question.trim();
-    if (cleanHost.length === 0 || cleanQ.length === 0) {
-      return '';
-    }
-    const cleanAgent = agentId !== null && agentId.trim().length > 0 ? agentId.trim() : null;
-    const effectiveScopeKey = scopeKey.trim().length > 0
-      ? scopeKey.trim()
-      : this.sidePanelStore.scopeKeyFor(cleanHost, cleanAgent);
-    const prev = this.getScopedSideQuestionState(effectiveScopeKey, cleanHost, cleanAgent, cwd);
-    if (prev.requestToken > 0) {
-      this.activeSideQuestionScopeByToken.delete(prev.requestToken);
-    }
-    const nextGen = prev.generation + 1;
-    const requestToken = this.allocateSideQuestionToken();
-    const snapModel = modelSnapshot !== undefined
-      ? modelSnapshot
-      : this.resolveModelSnapshotForScope(cleanHost, cleanAgent);
-
-    const sideTab = this.buildSideQuestionTab(effectiveScopeKey, cleanHost, cleanAgent, cwd);
-
-    if (this.bridge === null) {
-      const errEntry: OrbitSideQuestionEntryItem = {
-        id: `sq_${Date.now()}_${nextGen}`,
-        question: cleanQ,
-        answer: '',
-        error: 'Native core unavailable',
-        streaming: false,
-        cancelled: false,
-        strategy: '',
-        steps: [],
-        writeBlocks: []
-      };
-      this.sideQuestionByScope.set(effectiveScopeKey, {
-        scopeKey: effectiveScopeKey,
-        hostId: cleanHost,
-        agentId: cleanAgent,
-        cwd: cwd,
-        provider: snapModel[0],
-        model: snapModel[1],
-        draft: '',
-        prompt: cleanQ,
-        answer: '',
-        error: 'Native core unavailable',
-        streaming: false,
-        cancelled: false,
-        strategy: prev.strategy,
-        entries: prev.entries.concat([errEntry]),
-        requestId: '',
-        requestToken: 0,
-        generation: nextGen
-      });
-      this.sideQuestionRevision += 1;
-      return '';
-    }
-
-    const entryId = `sq_${Date.now()}_${requestToken}`;
-    const pendingEntry: OrbitSideQuestionEntryItem = {
-      id: entryId,
-      question: cleanQ,
-      answer: '',
-      error: '',
-      streaming: true,
-      cancelled: false,
-      strategy: prev.strategy,
-      steps: [],
-      writeBlocks: []
-    };
-
-    const activeState: OrbitScopedSideQuestionState = {
-      scopeKey: effectiveScopeKey,
-      hostId: cleanHost,
-      agentId: cleanAgent,
-      cwd: cwd,
-      provider: snapModel[0],
-      model: snapModel[1],
-      draft: '',
-      prompt: cleanQ,
-      answer: '',
-      error: '',
-      streaming: true,
-      cancelled: false,
-      strategy: prev.strategy,
-      entries: prev.entries.concat([pendingEntry]),
-      requestId: '',
-      requestToken: requestToken,
-      generation: nextGen
-    };
-    this.sideQuestionByScope.set(effectiveScopeKey, activeState);
-    this.activeSideQuestionScopeByToken.set(requestToken, effectiveScopeKey);
-    this.sideQuestionRevision += 1;
-
-    // Keep legacy mirrors synced for any callers still observing them on the active scope.
-    if (effectiveScopeKey === this.sidePanelStore.activeScopeKey) {
-      this.sideQuestionActive = true;
-      this.sideQuestionStreaming = true;
-      this.sideQuestionPrompt = cleanQ;
-      this.sideQuestionAnswer = '';
-      this.sideQuestionError = '';
-    }
-
-    const hostCard = this.hosts.find((h: HostCardDto): boolean => h.host_id === cleanHost);
-    const supportsRich = hostCard !== undefined && hostCard.supports_rich_side_sessions === true;
-    let ctxSummary = '';
-    if (!supportsRich && cleanAgent !== null) {
-      try {
-        ctxSummary = this.bridge.buildSideQuestionContext(cleanHost, cleanAgent, 4000);
-      } catch (_err) {
-        ctxSummary = '';
-      }
-    }
-    const req: AskSideQuestionRequestDto = {
-      host_id: cleanHost,
-      agent_id: cleanAgent,
-      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
-      provider: snapModel[0],
-      model: snapModel[1],
-      question: cleanQ,
-      context_summary: ctxSummary.length > 0 ? ctxSummary : null,
-      entry_id: entryId
-    };
-
-    const mutateEntry = (
-      mutator: (entry: OrbitSideQuestionEntryItem) => OrbitSideQuestionEntryItem,
-      finished: boolean,
-      strategyOverride?: string
-    ): void => {
-      const ownerScopeKey = this.activeSideQuestionScopeByToken.get(requestToken);
-      if (ownerScopeKey === undefined) {
-        return;
-      }
-      const current = this.sideQuestionByScope.get(ownerScopeKey);
-      if (current === undefined || current.requestToken !== requestToken) {
-        this.activeSideQuestionScopeByToken.delete(requestToken);
-        return;
-      }
-      if (finished) {
-        this.activeSideQuestionScopeByToken.delete(requestToken);
-      }
-      const nextEntries: OrbitSideQuestionEntryItem[] = [];
-      let latestTarget: OrbitSideQuestionEntryItem | null = null;
-      for (let i = 0; i < current.entries.length; i++) {
-        const item = current.entries[i];
-        if (item.id === entryId) {
-          const updatedItem = mutator(item);
-          latestTarget = updatedItem;
-          nextEntries.push(updatedItem);
-        } else {
-          nextEntries.push(item);
-        }
-      }
-      const nextAnswer = latestTarget !== null ? latestTarget.answer : current.answer;
-      const nextErr = latestTarget !== null ? latestTarget.error : current.error;
-      const nextCancelled = latestTarget !== null ? latestTarget.cancelled : current.cancelled;
-      const nextStrategy = strategyOverride !== undefined && strategyOverride.length > 0
-        ? strategyOverride
-        : current.strategy;
-      const updated: OrbitScopedSideQuestionState = {
-        scopeKey: current.scopeKey,
-        hostId: current.hostId,
-        agentId: current.agentId,
-        cwd: current.cwd,
-        provider: current.provider,
-        model: current.model,
-        draft: current.draft,
-        prompt: current.prompt,
-        answer: nextAnswer,
-        error: nextErr,
-        streaming: finished ? false : current.streaming,
-        cancelled: nextCancelled,
-        strategy: nextStrategy,
-        entries: nextEntries,
-        requestId: current.requestId,
-        requestToken: finished ? 0 : current.requestToken,
-        generation: current.generation
-      };
-      this.sideQuestionByScope.set(ownerScopeKey, updated);
-      this.sideQuestionRevision += 1;
-
-      if (ownerScopeKey === this.sidePanelStore.activeScopeKey) {
-        this.sideQuestionAnswer = nextAnswer;
-        this.sideQuestionError = nextErr;
-        if (finished) {
-          this.sideQuestionStreaming = false;
-        }
-      }
-      if (finished) {
-        const ownerTab = this.buildSideQuestionTab(
-          ownerScopeKey,
-          current.hostId,
-          current.agentId,
-          current.cwd
-        );
-        this.sidePanelStore.openTabInScope(ownerScopeKey, ownerTab, { source: 'auto', activate: false });
-      }
-    };
-
-    const applyUpdate = (
-      deltaText: string,
-      fullText: string | null,
-      errMsg: string | null,
-      finished: boolean,
-      cancelled: boolean = false
-    ): void => {
-      mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
-        const nextAnswer = fullText !== null && fullText.length > 0
-          ? fullText
-          : (deltaText.length > 0 ? `${item.answer}${deltaText}` : item.answer);
-        const nextErr = cancelled ? '' : (errMsg !== null && errMsg.length > 0 ? errMsg : item.error);
-        return {
-          id: item.id,
-          question: item.question,
-          answer: nextAnswer,
-          error: nextErr,
-          streaming: finished ? false : item.streaming,
-          cancelled: cancelled ? true : item.cancelled,
-          strategy: item.strategy,
-          steps: item.steps,
-          writeBlocks: item.writeBlocks
-        };
-      }, finished);
-    };
-
-    try {
-      const reqId = this.bridge.askSideQuestion(JSON.stringify(req), (err: Error | null, eventJson: string) => {
-        if (err !== null && err !== undefined) {
-          applyUpdate('', null, err.message || 'Side question failed', true);
-          return;
-        }
-        if (eventJson === undefined || eventJson === null || eventJson.length === 0) {
-          return;
-        }
-        try {
-          const ev = JSON.parse(eventJson) as SideQuestionEnvelopeDto;
-          if (ev.kind === 'session_meta') {
-            const strat = ev.strategy ?? '';
-            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => ({
-              id: item.id,
-              question: item.question,
-              answer: item.answer,
-              error: item.error,
-              streaming: item.streaming,
-              cancelled: item.cancelled,
-              strategy: strat.length > 0 ? strat : item.strategy,
-              steps: item.steps,
-              writeBlocks: item.writeBlocks
-            }), false, strat);
-          } else if ((ev.kind === 'step_started' || ev.kind === 'step_updated') && ev.step !== undefined) {
-            const stepItem: SideQuestionStepDto = ev.step;
-            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
-              const nextSteps: SideQuestionStepDto[] = [];
-              let replaced = false;
-              for (let i = 0; i < item.steps.length; i++) {
-                if (item.steps[i].step_id === stepItem.step_id) {
-                  nextSteps.push(stepItem);
-                  replaced = true;
-                } else {
-                  nextSteps.push(item.steps[i]);
-                }
-              }
-              if (!replaced) {
-                nextSteps.push(stepItem);
-              }
-              return {
-                id: item.id,
-                question: item.question,
-                answer: item.answer,
-                error: item.error,
-                streaming: item.streaming,
-                cancelled: item.cancelled,
-                strategy: item.strategy,
-                steps: nextSteps,
-                writeBlocks: item.writeBlocks
-              };
-            }, false);
-          } else if (ev.kind === 'write_blocked' && ev.notice !== undefined) {
-            const msg = `${ev.notice.tool_name}: ${ev.notice.reason}`;
-            mutateEntry((item: OrbitSideQuestionEntryItem): OrbitSideQuestionEntryItem => {
-              const nextBlocks = item.writeBlocks.includes(msg)
-                ? item.writeBlocks
-                : item.writeBlocks.concat([msg]);
-              return {
-                id: item.id,
-                question: item.question,
-                answer: item.answer,
-                error: item.error,
-                streaming: item.streaming,
-                cancelled: item.cancelled,
-                strategy: item.strategy,
-                steps: item.steps,
-                writeBlocks: nextBlocks
-              };
-            }, false);
-          } else if (ev.kind === 'thinking_delta' || ev.kind === 'blocks') {
-            // Streamed prose/steps cover display cleanly on HarmonyOS.
-          } else if (ev.Delta !== undefined) {
-            applyUpdate(ev.Delta.text_delta ?? '', null, null, false);
-          } else if (ev.Done !== undefined) {
-            applyUpdate('', ev.Done.full_text ?? '', ev.Done.error ?? '', true, ev.Done.cancelled === true);
-          } else {
-            const delta = ev.text_delta ?? '';
-            const hasFull = ev.full_text !== undefined && ev.full_text !== null;
-            const hasErr = ev.error !== undefined && ev.error !== null && ev.error.length > 0;
-            const isDone = hasFull || hasErr || ev.kind === 'done';
-            applyUpdate(
-              delta,
-              hasFull ? (ev.full_text ?? '') : null,
-              hasErr ? (ev.error ?? '') : null,
-              isDone,
-              ev.cancelled === true
-            );
-          }
-        } catch (parseErr) {
-          orbitLogWarn('OrbitStore', 'submitScopedSideQuestion event parse failed', parseErr as Object);
-        }
-      });
-
-      if (reqId === undefined || reqId === null || reqId.trim().length === 0) {
-        applyUpdate('', null, 'Unable to start side question on this host', true);
-        return '';
-      }
-      const ownerScopeKey = this.activeSideQuestionScopeByToken.get(requestToken);
-      if (ownerScopeKey !== undefined) {
-        const latest = this.sideQuestionByScope.get(ownerScopeKey);
-        if (latest !== undefined && latest.requestToken === requestToken) {
-          latest.requestId = reqId;
-          this.sideQuestionRevision += 1;
-        }
-      }
-      if (source === 'user') {
-        const currentOwner = this.activeSideQuestionScopeByToken.get(requestToken) ?? effectiveScopeKey;
-        const currentState = this.sideQuestionByScope.get(currentOwner);
-        const tabToOpen = currentState !== undefined
-          ? this.buildSideQuestionTab(currentOwner, currentState.hostId, currentState.agentId, currentState.cwd)
-          : sideTab;
-        this.sidePanelStore.openTabInScope(currentOwner, tabToOpen, { source: 'user', activate: true });
-      }
-      return reqId;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'submitScopedSideQuestion failed', err as Object);
-      applyUpdate('', null, (err as Error).message || 'Side question failed', true);
-      return '';
-    }
+    return this.sideQuestionStore.submit(scopeKey, hostId, agentId, cwd, question, source, modelSnapshot);
   }
 
-  // --- Cross-Host Subagent Crew, Timelines, Steer & Fail-Closed Archive (P0-4, P1-4, P1-13) ---
+  // --- Cross-Host Subagent Crew, Timelines, Steer & Archive (delegated to OrbitSubagentCrewStore) ---
 
   public clearArchivedSubagentLocalMark(hostId: string, agentId: string): void {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (cleanHost.length === 0 || cleanAgent.length === 0) {
-      return;
-    }
-    const managedKey = encodeSidePanelKeyTuple(['managed_archive', cleanHost, cleanAgent]);
-    let changed = this.archivedSubagentIndex.delete(managedKey);
-    if (this.archivedSubagentIndex.delete(`managed::${cleanHost}::${cleanAgent}`)) {
-      changed = true;
-    }
-    this.archivedManagedMarkRevByKey.delete(managedKey);
-    const toRemove: string[] = [];
-    const legacySuffix = `::${cleanHost}::${cleanAgent}`;
-    this.archivedSubagentIndex.forEach((k: string): void => {
-      if (k.endsWith(legacySuffix) && k.indexOf('::provider::') < 0) {
-        toRemove.push(k);
-      }
-    });
-    for (let i = 0; i < toRemove.length; i++) {
-      this.archivedSubagentIndex.delete(toRemove[i]);
-      changed = true;
-    }
-    if (changed) {
-      this.syncArchivedSubagentKeys();
-      this.panelDataRevision += 1;
-    }
+    this.subagentCrewStore.clearArchivedSubagentLocalMark(hostId, agentId);
   }
 
   public isSubagentArchivedLocally(
@@ -18984,555 +15285,19 @@ export class OrbitHarmonyStore {
     rootAgentId: string,
     sub: SessionSubagentEntryDto
   ): boolean {
-    const actualHost = resolveSubagentActualHostId(sub, rootHostId);
-    const directParentHost = resolveSubagentDirectParentHostId(sub, rootHostId);
-    const directParentAgent = resolveSubagentDirectParentAgentId(sub, rootAgentId);
-
-    if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
-      const cid = sub.child_agent_id.trim();
-      const managedKey = encodeSidePanelKeyTuple(['managed_archive', actualHost, cid]);
-      const card = this.findAgentCardOnHost(actualHost, cid);
-      if (card !== null) {
-        const archived = card.archived_at_rfc3339 !== undefined &&
-          card.archived_at_rfc3339 !== null &&
-          card.archived_at_rfc3339.length > 0;
-        if (archived || card.status.state === 'closed') {
-          return true;
-        }
-        // Authoritative fresher HostDetail for THIS child's actual host shows the session is open & unarchived (R3-P1-9).
-        const markedRev = this.archivedManagedMarkRevByKey.get(managedKey);
-        if (markedRev !== undefined && this.fleetStore.getHostDetailRevision(actualHost) > markedRev) {
-          return false;
-        }
-      }
-      if (
-        this.archivedSubagentIndex.has(managedKey) ||
-        this.archivedSubagentIndex.has(`managed::${actualHost}::${cid}`) ||
-        this.archivedSubagentIndex.has(`${rootHostId}::${rootAgentId}::${actualHost}::${cid}`)
-      ) {
-        return true;
-      }
-      return false;
-    }
-
-    const provKey = (
-      sub.provider_subagent_id !== undefined &&
-      sub.provider_subagent_id !== null &&
-      sub.provider_subagent_id.trim().length > 0
-    )
-      ? sub.provider_subagent_id.trim()
-      : sub.id.trim();
-    if (provKey.length > 0) {
-      const providerKey = encodeSidePanelKeyTuple([
-        'provider_archive',
-        rootHostId,
-        rootAgentId,
-        directParentHost,
-        directParentAgent,
-        provKey
-      ]);
-      if (
-        this.archivedSubagentIndex.has(providerKey) ||
-        this.archivedSubagentIndex.has(
-          `${rootHostId}::${rootAgentId}::provider::${directParentHost}::${directParentAgent}::${provKey}`
-        )
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return this.subagentCrewStore.isSubagentArchivedLocally(rootHostId, rootAgentId, sub);
   }
 
-  private deriveManagedSubagentLiveStatus(card: AgentCardDto, subStatus: string = ''): string {
-    const lowerSub = subStatus.trim().toLowerCase();
-    if (lowerSub === 'denied') {
-      return 'denied';
-    }
-    const cardState = (card.status?.state ?? '').trim().toLowerCase();
-    if (card.is_awaiting_permission || cardState === 'awaiting_permission') {
-      return 'awaiting_permission';
-    }
-    if (cardState === 'error' || cardState === 'crashed' || cardState === 'failed') {
-      return 'failed';
-    }
-    if (cardState === 'closed') {
-      return 'canceled';
-    }
-    const wakeupWaiting =
-      cardState === 'waiting' ||
-      (cardState === 'autonomous_wakeup' &&
-        typeof card.status?.source === 'string' &&
-        card.status.source.trim().startsWith('waiting:'));
-    const fgRunning =
-      !wakeupWaiting &&
-      (typeof card.is_foreground_running === 'boolean'
-        ? card.is_foreground_running
-        : isAgentForegroundRunning(card.is_running, card.has_background_tasks, card.status_label) ||
-          cardState === 'initializing');
-    const inFlightAsync =
-      wakeupWaiting ||
-      card.is_background_waiting === true ||
-      card.has_running_subagents === true ||
-      card.has_armed_timers === true ||
-      card.has_pending_async_work === true ||
-      isAgentBackgroundWaiting(card.has_background_tasks, card.status_label);
-    if (fgRunning || inFlightAsync) {
-      return 'running';
-    }
-    const lowerLabel = (card.status_label ?? '').trim().toLowerCase();
-    if (
-      lowerSub === 'failed' ||
-      lowerSub === 'error' ||
-      lowerLabel.includes('error') ||
-      lowerLabel.includes('fail')
-    ) {
-      return 'failed';
-    }
-    if (
-      lowerSub === 'canceled' ||
-      lowerSub === 'cancelled' ||
-      lowerLabel.includes('cancel') ||
-      lowerLabel.includes('interrupt') ||
-      lowerLabel.includes('stopped') ||
-      lowerLabel.includes('closed')
-    ) {
-      return 'canceled';
-    }
-    if (
-      card.latest_seq > 0 ||
-      lowerSub === 'running' ||
-      lowerSub === 'working' ||
-      lowerSub === 'streaming' ||
-      lowerSub === 'initializing' ||
-      lowerSub === 'awaiting_permission' ||
-      lowerSub === 'completed' ||
-      lowerSub === 'done' ||
-      lowerSub === 'succeeded'
-    ) {
-      return 'completed';
-    }
-    return 'idle';
-  }
-
-  private findProviderSubagentDescriptorForParent(
-    parentHostId: string,
-    parentAgentId: string,
-    providerSubagentId: string
-  ): ProviderSubagentDescriptorDto | null {
-    const cleanHost = parentHostId.trim();
-    const cleanParent = parentAgentId.trim();
-    const cleanSubId = providerSubagentId.trim();
-    if (cleanHost.length === 0 || cleanParent.length === 0 || cleanSubId.length === 0) {
-      return null;
-    }
-    const detail = this.fleetStore.getCachedHostDetail(cleanHost);
-    const map = detail !== null ? detail.provider_subagents : undefined;
-    const list = map !== undefined && map !== null ? map[cleanParent] : undefined;
-    if (list === undefined || list === null) {
-      return null;
-    }
-    for (let i = 0; i < list.length; i += 1) {
-      if (list[i].subagent_id.trim() === cleanSubId) {
-        return list[i];
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Walks up `(parent_host_id, parent_agent_id)` from a candidate managed agent up to depth 8
-   * (cycle-safe) to determine whether it descends from `(targetHostId, targetAgentId)`.
-   * Returns its relative nesting depth (`1..8`), or `0` when not a descendant.
-   */
-  private resolveDescendantDepthFromScope(
-    candidateHostId: string,
-    candidateCard: AgentCardDto,
-    targetHostId: string,
-    targetAgentId: string
-  ): number {
-    let curHost = candidateHostId.trim();
-    let curCard: AgentCardDto | null = candidateCard;
-    const visited: Set<string> = new Set<string>();
-    visited.add(`${curHost}::${candidateCard.agent_id}`);
-    for (let depth = 1; depth <= 8 && curCard !== null; depth += 1) {
-      const parentAgent =
-        curCard.parent_agent_id !== null ? curCard.parent_agent_id.trim() : '';
-      if (parentAgent.length === 0) {
-        return 0;
-      }
-      const parentHost = (
-        curCard.parent_host_id !== undefined &&
-        curCard.parent_host_id !== null &&
-        curCard.parent_host_id.trim().length > 0
-      )
-        ? curCard.parent_host_id.trim()
-        : curHost;
-      if (parentHost === targetHostId && parentAgent === targetAgentId) {
-        return depth;
-      }
-      const visitKey = `${parentHost}::${parentAgent}`;
-      if (visited.has(visitKey)) {
-        return 0;
-      }
-      visited.add(visitKey);
-      curHost = parentHost;
-      curCard = this.findAgentCardOnHost(parentHost, parentAgent);
-    }
-    return 0;
-  }
-
-  /**
-   * Pure projection of Subagent Crew for `(rootHostId, rootAgentId)` across ALL cached hosts (P0-4, P1-12, P1-13):
-   * - Preserves actual `host_id`, `parent_host_id`, `parent_agent_id` for cross-host & nested descendants.
-   * - Propagates live `awaiting_permission` from managed AgentCards and live status from `detail.provider_subagents`.
-   * - Merges `detail.provider_subagents` descriptors for both the target scope and nested managed descendants.
-   * - Applies local archive filtering uniformly across insights entries, managed cards, and provider descriptors.
-   */
   public isSessionFocusedOnMainStage(hostId: string, agentId: string): boolean {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (cleanHost.length === 0 || cleanAgent.length === 0) {
-      return false;
-    }
-    return this.selectedHostId === cleanHost && this.selectedAgentId === cleanAgent;
+    return this.subagentCrewStore.isSessionFocusedOnMainStage(hostId, agentId);
   }
 
   public getScopedSubagentsForSession(hostId: string, agentId: string): SessionSubagentEntryDto[] {
-    const cleanRootHost = hostId.trim();
-    const cleanRootAgent = agentId.trim();
-    if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
-      return EMPTY_SUBAGENTS;
-    }
-    const hostRev = this.fleetStore.hostDetailRevision;
-    const provRev = this.providerSubagentRevision;
-    const archLen = this.archivedSubagentKeys.length;
-    const sess = this.stageStore.getSession(cleanRootHost, cleanRootAgent);
-    const sessRev = sess !== null ? sess.revision : -1;
-    const sessTurnKey = sess !== null ? sess.activeTurnKey : '';
-    const cacheKey = `${cleanRootHost}::${cleanRootAgent}`;
-    const cacheSig = `${hostRev}|${provRev}|${archLen}|${sessRev}|${sessTurnKey}`;
-    const cached = this.scopedSubagentsCache.get(cacheKey);
-    if (cached !== undefined && cached.sig === cacheSig) {
-      return cached.entries;
-    }
-    const rawList: SessionSubagentEntryDto[] = (
-      sess !== null &&
-      sess.insights !== null &&
-      sess.insights.subagents !== undefined
-    )
-      ? sess.insights.subagents
-      : EMPTY_SUBAGENTS;
-
-    const rootCard = this.findAgentCardOnHost(cleanRootHost, cleanRootAgent) ?? sess?.agent ?? null;
-    const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
-    const rootIsActive =
-      rootHasActiveTurn ||
-      (rootCard !== null &&
-        (isAgentCardForegroundRunning(rootCard) ||
-          rootCard.is_awaiting_permission ||
-          rootCard.status.state === 'awaiting_permission' ||
-          rootCard.is_background_waiting === true ||
-          rootCard.has_running_subagents === true ||
-          rootCard.has_armed_timers === true ||
-          rootCard.has_pending_async_work === true ||
-          isAgentBackgroundWaiting(rootCard.has_background_tasks, rootCard.status_label)));
-    const rootParentSettled = !rootIsActive && (rootCard !== null || sess !== null);
-
-    const result: SessionSubagentEntryDto[] = [];
-    const seenChildKeys: Set<string> = new Set<string>();
-    const seenProviderKeys: Set<string> = new Set<string>();
-    const subtreeParentKeys: Set<string> = new Set<string>();
-    const subtreeParents: ScopedSubtreeParentNode[] = [
-      { hostId: cleanRootHost, agentId: cleanRootAgent, depth: 0 }
-    ];
-    subtreeParentKeys.add(`${cleanRootHost}::${cleanRootAgent}`);
-
-    const registerSubtreeParent = (pHost: string, pAgent: string, pDepth: number): void => {
-      const key = `${pHost}::${pAgent}`;
-      if (!subtreeParentKeys.has(key)) {
-        subtreeParentKeys.add(key);
-        subtreeParents.push({ hostId: pHost, agentId: pAgent, depth: pDepth });
-      }
-    };
-
-    for (let i = 0; i < rawList.length; i++) {
-      const sub = rawList[i];
-      if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, sub)) {
-        continue;
-      }
-      const directParentHost = resolveSubagentDirectParentHostId(sub, cleanRootHost);
-      const directParentAgent = resolveSubagentDirectParentAgentId(sub, cleanRootAgent);
-      const rawProvId =
-        sub.provider_subagent_id !== undefined && sub.provider_subagent_id !== null
-          ? sub.provider_subagent_id.trim()
-          : '';
-      if (rawProvId.length > 0) {
-        seenProviderKeys.add(`${directParentHost}::${directParentAgent}::${rawProvId}`);
-      }
-
-      if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
-        const actualHost = resolveSubagentActualHostId(sub, cleanRootHost);
-        const childId = sub.child_agent_id.trim();
-        const childKey = `${actualHost}::${childId}`;
-        seenChildKeys.add(childKey);
-        const card = this.findAgentCardOnHost(actualHost, childId);
-        if (card !== null) {
-          const isCardArchived =
-            card.archived_at_rfc3339 !== undefined &&
-            card.archived_at_rfc3339 !== null &&
-            card.archived_at_rfc3339.trim().length > 0;
-          if (isCardArchived || card.status.state === 'closed') {
-            continue;
-          }
-          const subDepth = sub.depth !== undefined && sub.depth > 0 ? sub.depth : 1;
-          registerSubtreeParent(actualHost, childId, subDepth);
-          const derivedStatus = this.deriveManagedSubagentLiveStatus(card, sub.status);
-          const enriched: SessionSubagentEntryDto = {
-            id: sub.id,
-            role: sub.role,
-            prompt_preview: sub.prompt_preview,
-            status: derivedStatus,
-            child_agent_id: childId,
-            provider_subagent_id: sub.provider_subagent_id ?? null,
-            last_seq: Math.max(sub.last_seq, card.latest_seq),
-            host_id: actualHost,
-            host_name: sub.host_name ?? null,
-            parent_agent_id: directParentAgent,
-            parent_host_id: directParentHost,
-            depth: sub.depth,
-            lineage: sub.lineage,
-            avatar_slug: sub.avatar_slug ?? null,
-            provider: card.provider,
-            model: card.model ?? sub.model ?? null,
-            updated_at_ms: sub.updated_at_ms ?? null
-          };
-          result.push(enriched);
-          continue;
-        }
-        if (
-          childId.startsWith('ag_') &&
-          rootParentSettled &&
-          !isSubagentSettledStatus(sub.status)
-        ) {
-          const settledMissing: SessionSubagentEntryDto = {
-            id: sub.id,
-            role: sub.role,
-            prompt_preview: sub.prompt_preview,
-            status: 'completed',
-            child_agent_id: childId,
-            provider_subagent_id: sub.provider_subagent_id ?? null,
-            last_seq: sub.last_seq,
-            host_id: actualHost,
-            host_name: sub.host_name ?? null,
-            parent_agent_id: directParentAgent,
-            parent_host_id: directParentHost,
-            depth: sub.depth,
-            lineage: sub.lineage,
-            avatar_slug: sub.avatar_slug ?? null,
-            provider: sub.provider ?? null,
-            model: sub.model ?? null,
-            updated_at_ms: sub.updated_at_ms ?? null
-          };
-          result.push(settledMissing);
-          continue;
-        }
-      } else if (rawProvId.length > 0) {
-        const desc = this.findProviderSubagentDescriptorForParent(
-          directParentHost,
-          directParentAgent,
-          rawProvId
-        );
-        if (desc !== null) {
-          const liveStatus = mapProviderSubagentStatus(desc.status);
-          const descUpdatedMs = parseRfc3339Ms(desc.updated_at);
-          const enrichedProv: SessionSubagentEntryDto = {
-            id: sub.id,
-            role: sub.role.trim().length > 0 ? sub.role : desc.title,
-            prompt_preview: sub.prompt_preview.trim().length > 0
-              ? sub.prompt_preview
-              : (desc.subtitle ?? ''),
-            status: liveStatus !== 'idle' ? liveStatus : sub.status,
-            child_agent_id: null,
-            provider_subagent_id: rawProvId,
-            last_seq: sub.last_seq,
-            host_id: resolveSubagentActualHostId(sub, directParentHost),
-            host_name: sub.host_name ?? null,
-            parent_agent_id: directParentAgent,
-            parent_host_id: directParentHost,
-            depth: sub.depth,
-            lineage: sub.lineage,
-            avatar_slug: sub.avatar_slug ?? null,
-            provider: sub.provider ?? null,
-            model: desc.model ?? sub.model ?? null,
-            updated_at_ms: descUpdatedMs > 0 ? descUpdatedMs : (sub.updated_at_ms ?? null)
-          };
-          result.push(enrichedProv);
-          continue;
-        }
-      }
-      result.push(sub);
-    }
-
-    // Scan ALL cached host details so cross-host and nested managed descendants are discovered
-    // without touching synchronous N-API, working uniformly for both depth-0 roots and focused
-    // child subagent scopes.
-    const hostIds = this.fleetStore.getAllCachedHostIds();
-    for (let hIdx = 0; hIdx < hostIds.length; hIdx++) {
-      const candidateHostId = hostIds[hIdx];
-      const detail = this.fleetStore.getCachedHostDetail(candidateHostId);
-      if (detail === null) {
-        continue;
-      }
-      for (let i = 0; i < detail.agents.length; i++) {
-        const ag = detail.agents[i];
-        if (ag.parent_agent_id === null || ag.parent_agent_id.trim().length === 0) {
-          continue;
-        }
-        const archived = ag.archived_at_rfc3339 !== undefined &&
-          ag.archived_at_rfc3339 !== null &&
-          ag.archived_at_rfc3339.trim().length > 0;
-        if (archived || ag.status.state === 'closed') {
-          continue;
-        }
-        const childKey = `${candidateHostId}::${ag.agent_id}`;
-        if (seenChildKeys.has(childKey)) {
-          continue;
-        }
-        const relDepth = this.resolveDescendantDepthFromScope(
-          candidateHostId,
-          ag,
-          cleanRootHost,
-          cleanRootAgent
-        );
-        if (relDepth <= 0) {
-          continue;
-        }
-        const directParentHost = (
-          ag.parent_host_id !== undefined &&
-          ag.parent_host_id !== null &&
-          ag.parent_host_id.trim().length > 0
-        )
-          ? ag.parent_host_id.trim()
-          : candidateHostId;
-        const statusSlug = this.deriveManagedSubagentLiveStatus(ag, '');
-        const entry: SessionSubagentEntryDto = {
-          id: ag.agent_id,
-          role: ag.title.trim().length > 0 ? ag.title.trim() : ag.provider_label,
-          prompt_preview: ag.status_label,
-          status: statusSlug,
-          child_agent_id: ag.agent_id,
-          provider_subagent_id: null,
-          last_seq: ag.latest_seq,
-          host_id: candidateHostId,
-          host_name: detail.host.display_name,
-          parent_agent_id: ag.parent_agent_id,
-          parent_host_id: directParentHost,
-          depth: relDepth,
-          avatar_slug: null,
-          provider: ag.provider,
-          model: ag.model ?? null,
-          updated_at_ms: null
-        };
-        if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, entry)) {
-          continue;
-        }
-        seenChildKeys.add(childKey);
-        registerSubtreeParent(candidateHostId, ag.agent_id, relDepth);
-        result.push(entry);
-      }
-    }
-
-    // Merge live provider-native subagents (`detail.provider_subagents[parentAgentId]`) for the
-    // scope root and every active managed descendant in its subtree so native subagents running
-    // outside or ahead of the loaded stage tail always surface in StageActivityWave & Crew.
-    for (let pIdx = 0; pIdx < subtreeParents.length; pIdx += 1) {
-      const pNode = subtreeParents[pIdx];
-      const detail = this.fleetStore.getCachedHostDetail(pNode.hostId);
-      const map = detail !== null ? detail.provider_subagents : undefined;
-      const list = map !== undefined && map !== null ? map[pNode.agentId] : undefined;
-      if (detail === null || list === undefined || list === null || list.length === 0) {
-        continue;
-      }
-      const parentCard = this.findAgentCardOnHost(pNode.hostId, pNode.agentId);
-      for (let i = 0; i < list.length; i += 1) {
-        const desc = list[i];
-        const subId = desc.subagent_id.trim();
-        if (subId.length === 0) {
-          continue;
-        }
-        const provKey = `${pNode.hostId}::${pNode.agentId}::${subId}`;
-        if (seenProviderKeys.has(provKey) || seenChildKeys.has(`${pNode.hostId}::${subId}`)) {
-          continue;
-        }
-        const descStatus = mapProviderSubagentStatus(desc.status);
-        const updatedMs = parseRfc3339Ms(desc.updated_at);
-        const entry: SessionSubagentEntryDto = {
-          id: subId,
-          role: desc.title.trim().length > 0 ? desc.title.trim() : subId,
-          prompt_preview: (desc.subtitle ?? '').trim(),
-          status: descStatus,
-          child_agent_id: null,
-          provider_subagent_id: subId,
-          last_seq: 0,
-          host_id: pNode.hostId,
-          host_name: detail.host.display_name,
-          parent_agent_id: pNode.agentId,
-          parent_host_id: pNode.hostId,
-          depth: pNode.depth + 1,
-          avatar_slug: null,
-          provider: parentCard !== null ? parentCard.provider : null,
-          model: desc.model ?? null,
-          updated_at_ms: updatedMs > 0 ? updatedMs : null
-        };
-        if (this.isSubagentArchivedLocally(cleanRootHost, cleanRootAgent, entry)) {
-          continue;
-        }
-        seenProviderKeys.add(provKey);
-        result.push(entry);
-      }
-    }
-
-    if (this.scopedSubagentsCache.size >= 32) {
-      this.scopedSubagentsCache.clear();
-    }
-    this.scopedSubagentsCache.set(cacheKey, {
-      sig: cacheSig,
-      entries: result
-    });
-    return result;
+    return this.subagentCrewStore.getScopedSubagentsForSession(hostId, agentId);
   }
 
   public isHostOnlineForHydration(hostId: string): boolean {
-    const cleanHost = hostId.trim();
-    if (this.isNetworkOffline || cleanHost.length === 0) {
-      return false;
-    }
-    const detail = this.getScopedHostDetail(cleanHost);
-    if (detail !== null) {
-      return isHostConnectionOnline(detail.host.connection_state);
-    }
-    const list = this.hosts;
-    for (let i = 0; i < list.length; i += 1) {
-      if (list[i].host_id === cleanHost) {
-        return isHostConnectionOnline(list[i].connection_state);
-      }
-    }
-    return false;
-  }
-
-  private tryClaimScopedSubscribe(key: string, minIntervalMs: number, force: boolean): boolean {
-    const now = Date.now();
-    if (!force) {
-      const prev = this.recentScopedSubscribeAtMs.get(key);
-      if (prev !== undefined && now - prev < minIntervalMs) {
-        return false;
-      }
-    }
-    if (this.recentScopedSubscribeAtMs.size >= 128) {
-      this.recentScopedSubscribeAtMs.clear();
-    }
-    this.recentScopedSubscribeAtMs.set(key, now);
-    return true;
+    return this.subagentCrewStore.isHostOnlineForHydration(hostId);
   }
 
   private prewarmSubagentTimelineOnTap(
@@ -19542,517 +15307,59 @@ export class OrbitHarmonyStore {
     directParentAgent: string,
     providerSubId: string | null
   ): void {
-    if (this.bridge === null) {
-      return;
-    }
-    if (managedChildId !== null && managedChildId.trim().length > 0 && actualChildHost.trim().length > 0) {
-      if (this.isHostOnlineForHydration(actualChildHost)) {
-        this.bindScopedManagedSession(actualChildHost, managedChildId, false);
-      }
-      return;
-    }
-    const cleanHost = directParentHost.trim();
-    const cleanParent = directParentAgent.trim();
-    const cleanSub = providerSubId !== null ? providerSubId.trim() : '';
-    if (
-      cleanHost.length === 0 ||
-      cleanParent.length === 0 ||
-      cleanSub.length === 0 ||
-      !this.isHostOnlineForHydration(cleanHost)
-    ) {
-      return;
-    }
-    const key = `prov::${cleanHost}::${cleanParent}::${cleanSub}`;
-    if (!this.tryClaimScopedSubscribe(key, OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS, false)) {
-      return;
-    }
-    try {
-      this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'prewarmSubagentTimelineOnTap failed', err as Object);
-    }
+    this.subagentCrewStore.prewarmSubagentTimelineOnTap(
+      actualChildHost,
+      managedChildId,
+      directParentHost,
+      directParentAgent,
+      providerSubId
+    );
   }
 
   private cancelDeferredSidebarRefresh(): void {
-    if (this.deferredSidebarRefreshTimerId !== -1) {
-      clearTimeout(this.deferredSidebarRefreshTimerId);
-      this.deferredSidebarRefreshTimerId = -1;
-    }
+    this.subagentCrewStore.cancelDeferredSidebarRefresh();
   }
 
   private scheduleDeferredSidebarRefresh(): void {
-    this.cancelDeferredSidebarRefresh();
-    this.deferredSidebarRefreshTimerId = setTimeout((): void => {
-      this.deferredSidebarRefreshTimerId = -1;
-      if (!this.isAppInBackground) {
-        this.refreshSidebarAsync();
-      }
-    }, OrbitHarmonyStore.SIDEBAR_REFRESH_AFTER_SWITCH_MS);
+    this.subagentCrewStore.scheduleDeferredSidebarRefresh();
   }
 
   public cancelSidebarSessionPrewarm(): void {
-    this.sidebarPrewarmGen += 1;
-    if (this.sidebarPrewarmTimerId !== -1) {
-      clearTimeout(this.sidebarPrewarmTimerId);
-      this.sidebarPrewarmTimerId = -1;
-    }
+    this.subagentCrewStore.cancelSidebarSessionPrewarm();
   }
 
-  /**
-   * Passively warms the top visible sidebar sessions in Rust Core after the drawer opens:
-   * - Runs strictly off the ArkUI main thread (one job at a time) after a 140ms spring lead-in.
-   * - Warms local SQLite replica + `stage_cache` for up to 4 visible non-active sessions.
-   * - Sends bounded remote catchup ONLY for up to 3 online, idle (`!is_running`) sessions with a
-   *   60s cooldown so zero ongoing streaming traffic or active-pin churn is introduced (§3.3).
-   */
   public scheduleSidebarSessionPrewarm(): void {
-    this.cancelSidebarSessionPrewarm();
-    if (this.bridge === null || this.isAppInBackground) {
-      return;
-    }
-    const gen = this.sidebarPrewarmGen;
-    this.sidebarPrewarmTimerId = setTimeout((): void => {
-      this.sidebarPrewarmTimerId = -1;
-      if (gen !== this.sidebarPrewarmGen || this.isAppInBackground || this.bridge === null) {
-        return;
-      }
-      if (this.shellStore.breakpoint === 'sm' && !this.shellStore.sidebarOpen) {
-        return;
-      }
-      const rows = this.fleetStore.sidebarRows;
-      if (rows.length === 0) {
-        return;
-      }
-      const targets: OrbitTimelinePrewarmTarget[] = [];
-      const seenKeys: Set<string> = new Set<string>();
-      let remoteBudget = OrbitHarmonyStore.SIDEBAR_PREWARM_MAX_REMOTE_IDLE_COUNT;
-      for (
-        let i = 0;
-        i < rows.length && targets.length < OrbitHarmonyStore.SIDEBAR_PREWARM_MAX_LOCAL_COUNT;
-        i += 1
-      ) {
-        const row = rows[i];
-        if (row.kind !== 'conv' || row.conv === null) {
-          continue;
-        }
-        const hostId = row.conv.host_id.trim();
-        const agent = row.conv.agent;
-        const agentId = agent.agent_id.trim();
-        if (hostId.length === 0 || agentId.length === 0 || agentId.startsWith('opt_')) {
-          continue;
-        }
-        if (!this.isNewSessionDraft && hostId === this.selectedHostId && agentId === this.selectedAgentId) {
-          continue;
-        }
-        const compKey = `${hostId}::${agentId}`;
-        if (seenKeys.has(compKey)) {
-          continue;
-        }
-        seenKeys.add(compKey);
-        const cached = this.stageStore.getSession(hostId, agentId);
-        if (
-          cached !== null &&
-          cached.stageRows.length > 0 &&
-          (agent.latest_seq === 0 || cached.latestSeq >= agent.latest_seq)
-        ) {
-          continue;
-        }
-        let fetchRemote = false;
-        if (
-          remoteBudget > 0 &&
-          !agent.is_running &&
-          agent.latest_seq > 0 &&
-          this.isHostOnlineForHydration(hostId)
-        ) {
-          const ttlKey = `sidebar::${compKey}`;
-          if (this.tryClaimScopedSubscribe(ttlKey, OrbitHarmonyStore.SIDEBAR_PREWARM_REMOTE_TTL_MS, false)) {
-            fetchRemote = true;
-            remoteBudget -= 1;
-          }
-        }
-        targets.push({
-          hostId: hostId,
-          agentId: agentId,
-          fetchRemote: fetchRemote
-        });
-      }
-      if (targets.length === 0) {
-        return;
-      }
-      void this.runSequentialAgentPrewarm(targets, (): boolean => {
-        if (gen !== this.sidebarPrewarmGen || this.isAppInBackground || this.bridge === null) {
-          return false;
-        }
-        return this.shellStore.breakpoint !== 'sm' || this.shellStore.sidebarOpen;
-      });
-    }, OrbitHarmonyStore.SIDEBAR_PREWARM_DELAY_MS);
+    this.subagentCrewStore.scheduleSidebarSessionPrewarm();
   }
 
   private cancelActiveSessionSubagentPrewarm(): void {
-    this.activeSubagentPrewarmGen += 1;
-    if (this.activeSubagentPrewarmTimerId !== -1) {
-      clearTimeout(this.activeSubagentPrewarmTimerId);
-      this.activeSubagentPrewarmTimerId = -1;
-    }
+    this.subagentCrewStore.cancelActiveSessionSubagentPrewarm();
   }
 
-  /**
-   * When the active root session settles (idle), quietly pre-warms up to 3 most recent *settled*
-   * provider-native subagents (`only_if_empty = true`, 0 ongoing live `HostChanged` frames) and
-   * up to 3 *settled* managed child subagents so direct taps from `StageToolRow` open instantly.
-   */
   private scheduleActiveSessionSubagentPrewarm(hostId: string, agentId: string): void {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (
-      this.bridge === null ||
-      this.isAppInBackground ||
-      this.isNetworkOffline ||
-      cleanHost.length === 0 ||
-      cleanAgent.length === 0
-    ) {
-      return;
-    }
-    const list = this.getScopedSubagentsForSession(cleanHost, cleanAgent);
-    if (list.length === 0) {
-      return;
-    }
-    let settledCount = 0;
-    for (let i = 0; i < list.length; i += 1) {
-      if (isSubagentSettledStatus(list[i].status)) {
-        settledCount += 1;
-      }
-    }
-    if (settledCount === 0) {
-      return;
-    }
-    const sig = `${cleanHost}|${cleanAgent}|${list.length}|${settledCount}|${list[list.length - 1].id}|${list[list.length - 1].status}`;
-    if (sig === this.lastActiveSubagentPrewarmSig) {
-      return;
-    }
-    this.cancelActiveSessionSubagentPrewarm();
-    const gen = this.activeSubagentPrewarmGen;
-    this.activeSubagentPrewarmTimerId = setTimeout((): void => {
-      this.activeSubagentPrewarmTimerId = -1;
-      if (
-        gen !== this.activeSubagentPrewarmGen ||
-        this.bridge === null ||
-        this.isAppInBackground ||
-        this.isNetworkOffline ||
-        this.isNewSessionDraft ||
-        this.selectedHostId !== cleanHost ||
-        this.selectedAgentId !== cleanAgent
-      ) {
-        return;
-      }
-      if (this.currentAgent !== null && this.currentAgent.agent_id === cleanAgent && this.currentAgent.is_running) {
-        return;
-      }
-      const latestList = this.getScopedSubagentsForSession(cleanHost, cleanAgent);
-      if (latestList.length === 0) {
-        return;
-      }
-      this.lastActiveSubagentPrewarmSig = sig;
-      let warmedProvider = 0;
-      const managedTargets: OrbitTimelinePrewarmTarget[] = [];
-      for (let i = latestList.length - 1; i >= 0; i -= 1) {
-        const sub = latestList[i];
-        if (!isSubagentSettledStatus(sub.status)) {
-          continue;
-        }
-        const childId = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
-        if (childId.length > 0) {
-          if (managedTargets.length >= OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_MAX_MANAGED_COUNT) {
-            continue;
-          }
-          const actualHost = resolveSubagentActualHostId(sub, cleanHost).trim();
-          if (actualHost.length === 0 || !this.isHostOnlineForHydration(actualHost)) {
-            continue;
-          }
-          const cached = this.stageStore.getSession(actualHost, childId);
-          if (
-            cached !== null &&
-            cached.stageRows.length > 0 &&
-            sub.last_seq > 0 &&
-            cached.latestSeq >= sub.last_seq
-          ) {
-            continue;
-          }
-          const ttlKey = `stage_sub_m::${actualHost}::${childId}`;
-          if (
-            this.tryClaimScopedSubscribe(
-              ttlKey,
-              OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS,
-              false
-            )
-          ) {
-            managedTargets.push({ hostId: actualHost, agentId: childId, fetchRemote: true });
-          }
-          continue;
-        }
-        if (warmedProvider >= OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_MAX_PROVIDER_COUNT) {
-          continue;
-        }
-        const provId = (
-          sub.provider_subagent_id !== undefined &&
-          sub.provider_subagent_id !== null &&
-          sub.provider_subagent_id.trim().length > 0
-        )
-          ? sub.provider_subagent_id.trim()
-          : sub.id.trim();
-        const parentHost = resolveSubagentDirectParentHostId(sub, cleanHost).trim();
-        const parentAgent = resolveSubagentDirectParentAgentId(sub, cleanAgent).trim();
-        if (
-          provId.length === 0 ||
-          parentHost.length === 0 ||
-          parentAgent.length === 0 ||
-          !this.isHostOnlineForHydration(parentHost)
-        ) {
-          continue;
-        }
-        const ttlKey = `prov::${parentHost}::${parentAgent}::${provId}`;
-        if (
-          !this.tryClaimScopedSubscribe(
-            ttlKey,
-            OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_SETTLED_TTL_MS,
-            false
-          )
-        ) {
-          warmedProvider += 1;
-          continue;
-        }
-        try {
-          this.bridge.prewarmProviderSubagentTimeline(parentHost, parentAgent, provId, true);
-          warmedProvider += 1;
-        } catch (err) {
-          orbitLogWarn('OrbitStore', 'scheduleActiveSessionSubagentPrewarm failed', err as Object);
-        }
-      }
-      if (managedTargets.length > 0) {
-        void this.runSequentialAgentPrewarm(managedTargets, (): boolean => {
-          return (
-            gen === this.activeSubagentPrewarmGen &&
-            !this.isAppInBackground &&
-            this.bridge !== null &&
-            this.selectedHostId === cleanHost &&
-            this.selectedAgentId === cleanAgent
-          );
-        });
-      }
-    }, OrbitHarmonyStore.STAGE_SUBAGENT_PREWARM_DELAY_MS);
-  }
-
-  private async runSequentialAgentPrewarm(
-    targets: readonly OrbitTimelinePrewarmTarget[],
-    shouldContinue: () => boolean
-  ): Promise<void> {
-    for (let i = 0; i < targets.length; i += 1) {
-      if (!shouldContinue() || this.bridge === null) {
-        return;
-      }
-      const target = targets[i];
-      try {
-        await this.bridge.prewarmAgentTimelineAsync(
-          target.hostId,
-          target.agentId,
-          target.fetchRemote,
-          true
-        );
-      } catch (_err) {
-        // Best-effort passive prewarm never surfaces errors to the user.
-      }
-    }
+    this.subagentCrewStore.scheduleActiveSessionSubagentPrewarm(hostId, agentId);
   }
 
   private prewarmCrewSubagentsForScope(rootHostId: string, rootAgentId: string): void {
-    const cleanRootHost = rootHostId.trim();
-    const cleanRootAgent = rootAgentId.trim();
-    if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
-      return;
-    }
-    const list = this.getScopedSubagentsForSession(cleanRootHost, cleanRootAgent);
-    if (list.length > 0) {
-      this.prewarmCrewProviderSubagents(cleanRootHost, cleanRootAgent, list);
-    }
+    this.subagentCrewStore.prewarmCrewSubagentsForScope(rootHostId, rootAgentId);
   }
 
-  /**
-   * Silently pre-warms up to 4 provider-native subagents (using passive `only_if_empty` for
-   * settled entries so already-cached transcripts send zero wire traffic and never overwrite
-   * `active_provider_subagent`) AND up to 4 managed child subagents via off-thread
-   * `prewarmAgentTimelineAsync` (never touching `active_timeline_agent_id`).
-   */
   public prewarmCrewProviderSubagents(
     rootHostId: string,
     rootAgentId: string,
     subagents: SessionSubagentEntryDto[]
   ): void {
-    const cleanRootHost = rootHostId.trim();
-    const cleanRootAgent = rootAgentId.trim();
-    if (
-      this.bridge === null ||
-      this.isNetworkOffline ||
-      cleanRootHost.length === 0 ||
-      cleanRootAgent.length === 0 ||
-      subagents.length === 0
-    ) {
-      return;
-    }
-    const prioritizedProvider: SessionSubagentEntryDto[] = [];
-    const prioritizedManaged: SessionSubagentEntryDto[] = [];
-    for (let i = 0; i < subagents.length; i += 1) {
-      const sub = subagents[i];
-      if (!isSubagentSettledStatus(sub.status)) {
-        if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
-          prioritizedManaged.push(sub);
-        } else {
-          prioritizedProvider.push(sub);
-        }
-      }
-    }
-    for (let i = 0; i < subagents.length; i += 1) {
-      const sub = subagents[i];
-      if (isSubagentSettledStatus(sub.status)) {
-        if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
-          prioritizedManaged.push(sub);
-        } else {
-          prioritizedProvider.push(sub);
-        }
-      }
-    }
-    let warmedProvider = 0;
-    for (
-      let i = 0;
-      i < prioritizedProvider.length && warmedProvider < OrbitHarmonyStore.CREW_PREWARM_MAX_PROVIDER_COUNT;
-      i += 1
-    ) {
-      const sub = prioritizedProvider[i];
-      const provId = (
-        sub.provider_subagent_id !== undefined &&
-        sub.provider_subagent_id !== null &&
-        sub.provider_subagent_id.trim().length > 0
-      )
-        ? sub.provider_subagent_id.trim()
-        : sub.id.trim();
-      const parentHost = resolveSubagentDirectParentHostId(sub, cleanRootHost).trim();
-      const parentAgent = resolveSubagentDirectParentAgentId(sub, cleanRootAgent).trim();
-      if (
-        provId.length === 0 ||
-        parentHost.length === 0 ||
-        parentAgent.length === 0 ||
-        !this.isHostOnlineForHydration(parentHost)
-      ) {
-        continue;
-      }
-      const isSettled = isSubagentSettledStatus(sub.status);
-      const key = `prov::${parentHost}::${parentAgent}::${provId}`;
-      const minInterval = isSettled
-        ? OrbitHarmonyStore.CREW_PREWARM_SETTLED_TTL_MS
-        : OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS;
-      if (!this.tryClaimScopedSubscribe(key, minInterval, false)) {
-        warmedProvider += 1;
-        continue;
-      }
-      try {
-        this.bridge.prewarmProviderSubagentTimeline(parentHost, parentAgent, provId, isSettled);
-        warmedProvider += 1;
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'prewarmCrewProviderSubagents failed', err as Object);
-      }
-    }
-
-    const managedTargets: OrbitTimelinePrewarmTarget[] = [];
-    for (
-      let i = 0;
-      i < prioritizedManaged.length && managedTargets.length < OrbitHarmonyStore.CREW_PREWARM_MAX_MANAGED_COUNT;
-      i += 1
-    ) {
-      const sub = prioritizedManaged[i];
-      const childId = sub.child_agent_id !== null ? sub.child_agent_id.trim() : '';
-      const actualHost = resolveSubagentActualHostId(sub, cleanRootHost).trim();
-      if (childId.length === 0 || actualHost.length === 0 || !this.isHostOnlineForHydration(actualHost)) {
-        continue;
-      }
-      const cached = this.stageStore.getSession(actualHost, childId);
-      if (
-        cached !== null &&
-        cached.stageRows.length > 0 &&
-        sub.last_seq > 0 &&
-        cached.latestSeq >= sub.last_seq
-      ) {
-        continue;
-      }
-      const isSettled = isSubagentSettledStatus(sub.status);
-      const key = `crew_m::${actualHost}::${childId}`;
-      const minInterval = isSettled
-        ? OrbitHarmonyStore.CREW_PREWARM_SETTLED_TTL_MS
-        : OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS;
-      if (!this.tryClaimScopedSubscribe(key, minInterval, false)) {
-        continue;
-      }
-      managedTargets.push({ hostId: actualHost, agentId: childId, fetchRemote: true });
-    }
-    if (managedTargets.length > 0) {
-      this.crewManagedPrewarmGen += 1;
-      const crewGen = this.crewManagedPrewarmGen;
-      void this.runSequentialAgentPrewarm(managedTargets, (): boolean => {
-        return crewGen === this.crewManagedPrewarmGen && !this.isAppInBackground && this.bridge !== null;
-      });
-    }
+    this.subagentCrewStore.prewarmCrewProviderSubagents(rootHostId, rootAgentId, subagents);
   }
 
-  /**
-   * Subscribes once to a managed subagent or peer session and triggers an incremental stage fetch.
-   * Returns the `@ObservedV2 OrbitStageSession` so views observe `session.commitRevision` directly
-   * instead of re-opening timelines or copying all turns on every global revision (P1-4).
-   */
   public bindScopedManagedSession(
     hostId: string,
     agentId: string,
     forceSubscribe: boolean = false
   ): OrbitStageSession | null {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (cleanHost.length === 0 || cleanAgent.length === 0) {
-      return null;
-    }
-    const sess = this.stageStore.getOrCreateSession(cleanHost, cleanAgent);
-    if (this.bridge !== null) {
-      const subKey = `managed::${cleanHost}::${cleanAgent}`;
-      const shouldSubscribe = this.tryClaimScopedSubscribe(
-        subKey,
-        OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS,
-        forceSubscribe
-      );
-      if (shouldSubscribe) {
-        const expectedGen = sess.generation;
-        this.bridge.openAgentTimelineAsync(cleanHost, cleanAgent).then((): void => {
-          if (this.bridge !== null && sess.generation === expectedGen) {
-            this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((err: Object) => {
-              orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', err);
-            });
-          }
-        }).catch((err: Object): void => {
-          orbitLogWarn('OrbitStore', 'openAgentTimelineAsync failed for scoped session', err);
-          if (this.bridge !== null && sess.generation === expectedGen) {
-            this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((fetchErr: Object) => {
-              orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', fetchErr);
-            });
-          }
-        });
-      } else if (sess.revision === 0) {
-        this.stageStore.fetchIncremental(sess, this.stageTailLimit()).catch((err: Object) => {
-          orbitLogWarn('OrbitStore', 'fetchIncremental failed for scoped session', err);
-        });
-      }
-    }
-    return sess;
+    return this.subagentCrewStore.bindScopedManagedSession(hostId, agentId, forceSubscribe);
   }
 
-  /**
-   * Fetches provider-native subagent turns projected by Rust Core through the exact same
-   * markdown / thinking / tool-coalescing pipeline as primary conversations (`provider_subagent_turns_json`).
-   */
   public loadScopedProviderSubagentTurnsJson(
     directParentHostId: string,
     directParentAgentId: string,
@@ -20061,27 +15368,14 @@ export class OrbitHarmonyStore {
     subscribe: boolean = false,
     forceSubscribe: boolean = false
   ): string {
-    const cleanHost = directParentHostId.trim();
-    const cleanParent = directParentAgentId.trim();
-    const cleanSub = providerSubagentId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanParent.length === 0 || cleanSub.length === 0) {
-      return '[]';
-    }
-    try {
-      if (subscribe) {
-        const subKey = `prov::${cleanHost}::${cleanParent}::${cleanSub}`;
-        if (this.tryClaimScopedSubscribe(subKey, OrbitHarmonyStore.SUBAGENT_TAP_DEDUPE_MS, forceSubscribe)) {
-          this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
-        }
-      }
-      const cleanFallback = fallbackPrompt !== null && fallbackPrompt.trim().length > 0
-        ? fallbackPrompt.trim()
-        : null;
-      return this.bridge.providerSubagentTurnsJson(cleanHost, cleanParent, cleanSub, cleanFallback);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTurnsJson failed', err as Object);
-      return '[]';
-    }
+    return this.subagentCrewStore.loadScopedProviderSubagentTurnsJson(
+      directParentHostId,
+      directParentAgentId,
+      providerSubagentId,
+      fallbackPrompt,
+      subscribe,
+      forceSubscribe
+    );
   }
 
   public loadScopedProviderSubagentTurns(
@@ -20091,164 +15385,39 @@ export class OrbitHarmonyStore {
     fallbackPrompt: string | null = null,
     subscribe: boolean = false
   ): StageTurnDto[] {
-    try {
-      const raw = this.loadScopedProviderSubagentTurnsJson(
-        directParentHostId,
-        directParentAgentId,
-        providerSubagentId,
-        fallbackPrompt,
-        subscribe
-      );
-      const parsed = JSON.parse(raw) as StageTurnDto[];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTurns failed', err as Object);
-      return [];
-    }
+    return this.subagentCrewStore.loadScopedProviderSubagentTurns(
+      directParentHostId,
+      directParentAgentId,
+      providerSubagentId,
+      fallbackPrompt,
+      subscribe
+    );
   }
 
-  /**
-   * Fetches provider-native subagent events using the direct parent `(directParentHostId, directParentAgentId)`
-   * and parses the real `Vec<ProviderSubagentEvent>` JSON array serialized by Rust N-API (P1-4).
-   */
   public loadScopedProviderSubagentTimeline(
     directParentHostId: string,
     directParentAgentId: string,
     providerSubagentId: string,
     subscribe: boolean = false
   ): TimelineItemDto[] {
-    const cleanHost = directParentHostId.trim();
-    const cleanParent = directParentAgentId.trim();
-    const cleanSub = providerSubagentId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanParent.length === 0 || cleanSub.length === 0) {
-      return [];
-    }
-    try {
-      if (subscribe) {
-        this.bridge.openProviderSubagentTimeline(cleanHost, cleanParent, cleanSub);
-      }
-      const raw = this.bridge.providerSubagentTimelineJson(cleanHost, cleanParent, cleanSub);
-      return parseProviderSubagentTimelineJson(raw);
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedProviderSubagentTimeline failed', err as Object);
-      return [];
-    }
+    return this.subagentCrewStore.loadScopedProviderSubagentTimeline(
+      directParentHostId,
+      directParentAgentId,
+      providerSubagentId,
+      subscribe
+    );
   }
 
   public steerScopedAgent(hostId: string, agentId: string, prompt: string): boolean {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    const cleanPrompt = prompt.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanPrompt.length === 0) {
-      return false;
-    }
-    try {
-      this.bridge.sendPromptWithMeta(cleanHost, cleanAgent, cleanPrompt, cleanPrompt, null);
-      this.showToast('Sent steer message', false);
-      const sess = this.stageStore.getSession(cleanHost, cleanAgent);
-      if (sess !== null) {
-        this.stageStore.fetchIncremental(sess, 24).catch((_e: Object) => {
-          // Best-effort refresh
-        });
-      }
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'steerScopedAgent failed', err as Object);
-      this.showToast((err as Error).message || 'Steer failed', true);
-      return false;
-    }
+    return this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
   }
 
-  /**
-   * Archives a single subagent on its ACTUAL host (`sub.host_id ?? rootHostId`).
-   * Fail-closed (P0-4 + P1-7 + P1-13):
-   * - For managed children, queues `archiveAgent` on the child's actual host and records the current
-   *   `hostDetailRevision` so subsequent authoritative unarchive updates clear the optimistic local hide mark.
-   * - For provider-native subagents, scopes tab removal strictly by `(directParentHost, directParentAgent, provId)`
-   *   across both open and closed tab stacks so sibling parents sharing a provider ID never collide.
-   */
   public archiveScopedSubagent(
     rootHostId: string,
     rootAgentId: string,
     sub: SessionSubagentEntryDto
   ): boolean {
-    const cleanRootHost = rootHostId.trim();
-    const cleanRootAgent = rootAgentId.trim();
-    if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
-      return false;
-    }
-    const rootScopeKey = this.sidePanelStore.scopeKeyFor(cleanRootHost, cleanRootAgent);
-    const actualChildHost = resolveSubagentActualHostId(sub, cleanRootHost);
-    const directParentHost = resolveSubagentDirectParentHostId(sub, cleanRootHost);
-    const directParentAgent = resolveSubagentDirectParentAgentId(sub, cleanRootAgent);
-
-    if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
-      const childId = sub.child_agent_id.trim();
-      if (this.bridge === null) {
-        this.showToast('Native core unavailable; archive request failed', true);
-        return false;
-      }
-      try {
-        this.bridge.archiveAgent(actualChildHost, childId);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'archiveScopedSubagent bridge call failed', err as Object);
-        this.showToast((err as Error).message || 'Failed to queue subagent archive', true);
-        return false;
-      }
-      // Only mutate local state & tabs AFTER native RPC accepts/queues the request.
-      this.sidePanelStore.removeSubagentTabs(actualChildHost, childId, undefined, false);
-      const managedKey = encodeSidePanelKeyTuple(['managed_archive', actualChildHost, childId]);
-      this.archivedSubagentIndex.add(managedKey);
-      this.archivedManagedMarkRevByKey.set(managedKey, this.fleetStore.getHostDetailRevision(actualChildHost));
-      this.syncArchivedSubagentKeys();
-      this.panelDataRevision += 1;
-      this.reloadHostAsync(actualChildHost);
-      this.triggerHapticPreset('success');
-      return true;
-    }
-
-    // Provider-native subagent (local dismissal scoped strictly to its direct parent).
-    const provId = (
-      sub.provider_subagent_id !== undefined &&
-      sub.provider_subagent_id !== null &&
-      sub.provider_subagent_id.trim().length > 0
-    )
-      ? sub.provider_subagent_id.trim()
-      : sub.id.trim();
-    if (provId.length === 0) {
-      return false;
-    }
-    this.sidePanelStore.removeSubagentTabs(
-      directParentHost,
-      provId,
-      rootScopeKey,
-      true,
-      directParentHost,
-      directParentAgent
-    );
-    this.archivedSubagentIndex.add(
-      encodeSidePanelKeyTuple([
-        'provider_archive',
-        cleanRootHost,
-        cleanRootAgent,
-        directParentHost,
-        directParentAgent,
-        provId
-      ])
-    );
-    this.syncArchivedSubagentKeys();
-    this.panelDataRevision += 1;
-    this.triggerHapticPreset('success');
-    return true;
-  }
-
-  private syncArchivedSubagentKeys(): void {
-    const nextKeys: string[] = [];
-    this.archivedSubagentIndex.forEach((k: string): void => {
-      nextKeys.push(k);
-    });
-    this.archivedSubagentKeys = nextKeys;
+    return this.subagentCrewStore.archiveScopedSubagent(rootHostId, rootAgentId, sub);
   }
 
   public archiveSettledSubagentsForSession(
@@ -20256,113 +15425,16 @@ export class OrbitHarmonyStore {
     rootAgentId: string,
     subagents: SessionSubagentEntryDto[]
   ): OrbitSubagentBatchArchiveOutcome {
-    let queuedCount = 0;
-    let dismissedCount = 0;
-    let failedCount = 0;
-    for (let i = 0; i < subagents.length; i++) {
-      const sub = subagents[i];
-      if (!isSubagentSettledStatus(sub.status)) {
-        continue;
-      }
-      const isManaged = sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0;
-      if (this.archiveScopedSubagent(rootHostId, rootAgentId, sub)) {
-        if (isManaged) {
-          queuedCount += 1;
-        } else {
-          dismissedCount += 1;
-        }
-      } else {
-        failedCount += 1;
-      }
-    }
-    const acceptedTotal = queuedCount + dismissedCount;
-    if (failedCount > 0 && acceptedTotal > 0) {
-      this.showToast(`Accepted ${acceptedTotal}, ${failedCount} failed — tap to retry`, true);
-    } else if (failedCount > 0) {
-      this.showToast(`Failed to archive ${failedCount} subagent${failedCount === 1 ? '' : 's'}`, true);
-    } else if (queuedCount > 0 && dismissedCount > 0) {
-      this.showToast(`Archive requested (${queuedCount}) · dismissed (${dismissedCount})`, false);
-    } else if (queuedCount > 0) {
-      this.showToast(`Archive requested for ${queuedCount} subagent${queuedCount === 1 ? '' : 's'}`, false);
-    } else if (dismissedCount > 0) {
-      this.showToast(`Dismissed ${dismissedCount} finished subagent${dismissedCount === 1 ? '' : 's'}`, false);
-    }
-    return {
-      archivedCount: acceptedTotal,
-      queuedCount: queuedCount,
-      dismissedCount: dismissedCount,
-      failedCount: failedCount
-    };
+    return this.subagentCrewStore.archiveSettledSubagentsForSession(rootHostId, rootAgentId, subagents);
   }
 
-  // --- Scoped Automations Helpers (Full Parity for All 5 Automation Kinds — P1-8) ---
+  // --- Scoped Automations Helpers (delegated to OrbitAutomationsStore) ---
 
   public async loadScopedAutomations(
     hostId: string,
     refreshHostDetail: boolean = false
   ): Promise<OrbitScopedAutomationsData> {
-    const cleanHost = hostId.trim();
-    const empty: OrbitScopedAutomationsData = {
-      schedules: [],
-      timers: [],
-      goals: [],
-      monitors: [],
-      workflows: []
-    };
-    if (this.bridge === null || cleanHost.length === 0) {
-      return empty;
-    }
-    try {
-      const bridgeRef = this.bridge;
-      const existingDetail = this.getScopedHostDetail(cleanHost);
-      if (refreshHostDetail) {
-        try {
-          bridgeRef.refreshHost(cleanHost);
-        } catch (err) {
-          orbitLogWarn('OrbitStore', 'loadScopedAutomations refreshHost failed', err as Object);
-        }
-        this.reloadHostAsync(cleanHost, false);
-      } else if (existingDetail === null) {
-        this.ensureScopedHostDetailAsync(cleanHost);
-      }
-      const settled: (string | null)[] = await Promise.all<string | null>([
-        this.settleAutomationJson(
-          bridgeRef.listConditionalTimersJson(cleanHost, null, true),
-          'scoped.listConditionalTimersJson'
-        ),
-        this.settleAutomationJson(
-          bridgeRef.listGoalRunsJson(cleanHost, null),
-          'scoped.listGoalRunsJson'
-        ),
-        this.settleAutomationJson(
-          bridgeRef.listMonitorWatchesJson(cleanHost, null),
-          'scoped.listMonitorWatchesJson'
-        ),
-        this.settleAutomationJson(
-          bridgeRef.listWorkflowRunsJson(cleanHost, true),
-          'scoped.listWorkflowRunsJson'
-        )
-      ]);
-      const detail = this.getScopedHostDetail(cleanHost) ?? existingDetail;
-      return {
-        schedules: detail !== null && detail.schedules !== undefined ? detail.schedules : [],
-        timers: settled[0] !== null
-          ? (JSON.parse(settled[0]) as ConditionalTimerRecordDto[])
-          : (detail !== null && detail.conditional_timers !== undefined ? detail.conditional_timers : []),
-        goals: settled[1] !== null
-          ? (JSON.parse(settled[1]) as GoalRunRecordDto[])
-          : (detail !== null && detail.goal_runs !== undefined ? detail.goal_runs : []),
-        monitors: settled[2] !== null
-          ? (JSON.parse(settled[2]) as MonitorWatchRecordDto[])
-          : (detail !== null && detail.monitor_watches !== undefined ? detail.monitor_watches : []),
-        workflows: settled[3] !== null
-          ? (JSON.parse(settled[3]) as WorkflowRunRecordDto[])
-          : (detail !== null && detail.workflow_runs !== undefined ? detail.workflow_runs : [])
-      };
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedAutomations failed', err as Object);
-      return empty;
-    }
+    return await this.automationsStore.loadScopedAutomations(hostId, refreshHostDetail);
   }
 
   public createScopedSchedule(
@@ -20373,100 +15445,23 @@ export class OrbitHarmonyStore {
     prompt: string,
     useWorktree: boolean
   ): boolean {
-    const cleanHost = hostId.trim();
-    const cleanName = name.trim();
-    const cleanCron = cronExpr.trim();
-    const cleanPrompt = prompt.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanName.length === 0 || cleanCron.length === 0 || cleanPrompt.length === 0) {
-      this.showToastResource($r('app.string.automations_toast_schedule_required'), true);
-      return false;
-    }
-    const modelSnap = this.resolveModelSnapshotForScope(cleanHost, null);
-    const payload: CreateSchedulePayloadDto = {
-      host_id: cleanHost,
-      name: cleanName,
-      cron_expr: cleanCron,
-      prompt: cleanPrompt,
-      cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
-      provider: modelSnap[0],
-      model: modelSnap[1],
-      effort: null,
-      mode: this.resolveInheritedNonPlanMode(),
-      worktree: useWorktree,
-      archive_on_finish: true,
-      max_runs: null
-    };
-    try {
-      this.bridge.createScheduleJson(JSON.stringify(payload));
-      this.bridge.refreshHost(cleanHost);
-      this.reloadHostAsync(cleanHost);
-      this.showToastResource($r('app.string.automations_toast_schedule_created', cleanName), false);
-      this.triggerHapticPreset('success');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'createScopedSchedule failed', err as Object);
-      this.showToast((err as Error).message || 'Failed to create schedule', true);
-      return false;
-    }
+    return this.automationsStore.createScopedSchedule(hostId, cwd, name, cronExpr, prompt, useWorktree);
   }
 
   public pauseScopedSchedule(hostId: string, scheduleId: string): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.pauseSchedule(cleanHost, scheduleId);
-      this.reloadHostAsync(cleanHost);
-      this.showToastResource($r('app.string.automations_toast_schedule_paused'), false);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to pause schedule', true);
-    }
+    this.automationsStore.pauseScopedSchedule(hostId, scheduleId);
   }
 
   public resumeScopedSchedule(hostId: string, scheduleId: string): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.resumeSchedule(cleanHost, scheduleId);
-      this.reloadHostAsync(cleanHost);
-      this.showToastResource($r('app.string.automations_toast_schedule_resumed'), false);
-      this.triggerHapticPreset('selection');
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to resume schedule', true);
-    }
+    this.automationsStore.resumeScopedSchedule(hostId, scheduleId);
   }
 
   public runScopedScheduleOnce(hostId: string, scheduleId: string): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.runScheduleOnce(cleanHost, scheduleId);
-      this.showToastResource($r('app.string.automations_toast_schedule_triggered'), false);
-      this.triggerHapticPreset('action');
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to trigger schedule', true);
-    }
+    this.automationsStore.runScopedScheduleOnce(hostId, scheduleId);
   }
 
   public deleteScopedSchedule(hostId: string, scheduleId: string): void {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
-      return;
-    }
-    try {
-      this.bridge.deleteSchedule(cleanHost, scheduleId);
-      this.reloadHostAsync(cleanHost);
-      this.showToastResource($r('app.string.automations_toast_schedule_deleted'), false);
-      this.triggerHapticPreset('warning');
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to delete schedule', true);
-    }
+    this.automationsStore.deleteScopedSchedule(hostId, scheduleId);
   }
 
   public loadScopedScheduleRuns(
@@ -20474,20 +15469,7 @@ export class OrbitHarmonyStore {
     scheduleId: string,
     fetchRemote: boolean = true
   ): ScheduleRunRecordDto[] {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
-      return [];
-    }
-    try {
-      if (fetchRemote) {
-        this.bridge.fetchScheduleRuns(cleanHost, scheduleId, 10);
-      }
-      const raw = this.bridge.scheduleRunsJson(cleanHost, scheduleId);
-      return JSON.parse(raw) as ScheduleRunRecordDto[];
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'loadScopedScheduleRuns failed', err as Object);
-      return [];
-    }
+    return this.automationsStore.loadScopedScheduleRuns(hostId, scheduleId, fetchRemote);
   }
 
   public async createScopedConditionalTimer(
@@ -20497,68 +15479,21 @@ export class OrbitHarmonyStore {
     prompt: string,
     conditionKind: string
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId !== null ? agentId.trim() : '';
-    const cleanPrompt = prompt.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanPrompt.length === 0) {
-      this.showToastResource($r('app.string.automations_toast_timer_required'), true);
-      return false;
-    }
-    const opKey = `${cleanHost}::scoped_timer::${cleanAgent}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.inFlightAutomationOps.add(opKey);
-    try {
-      const condObj: TimerConditionDto = { kind: conditionKind };
-      await this.bridge.createTimerJson(
-        cleanHost,
-        cleanAgent,
-        Math.max(10, Math.round(durationSeconds)),
-        cleanPrompt,
-        JSON.stringify(condObj)
-      );
-      this.showToastResource($r('app.string.automations_toast_timer_armed'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to arm timer', true);
-      return false;
-    } finally {
-      this.inFlightAutomationOps.delete(opKey);
-    }
+    return await this.automationsStore.createScopedConditionalTimer(
+      hostId,
+      agentId,
+      durationSeconds,
+      prompt,
+      conditionKind
+    );
   }
 
   public async cancelScopedConditionalTimer(hostId: string, timerId: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || timerId.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.cancelConditionalTimerJson(cleanHost, timerId);
-      this.showToastResource($r('app.string.automations_toast_timer_canceled'), false);
-      this.triggerHapticPreset('warning');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to cancel timer', true);
-      return false;
-    }
+    return await this.automationsStore.cancelScopedConditionalTimer(hostId, timerId);
   }
 
   public async fireScopedConditionalTimerNow(hostId: string, timerId: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || timerId.length === 0) {
-      return false;
-    }
-    try {
-      await this.bridge.fireConditionalTimerNowJson(cleanHost, timerId);
-      this.showToastResource($r('app.string.automations_toast_timer_fired'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to fire timer', true);
-      return false;
-    }
+    return await this.automationsStore.fireScopedConditionalTimerNow(hostId, timerId);
   }
 
   public async startScopedGoalRun(
@@ -20568,73 +15503,17 @@ export class OrbitHarmonyStore {
     verifyCmd: string | null,
     maxIterations: number
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId !== null ? agentId.trim() : '';
-    const cleanObj = objective.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanObj.length === 0) {
-      this.showToastResource($r('app.string.automations_toast_goal_required'), true);
-      return false;
-    }
-    const opKey = `${cleanHost}::scoped_goal::${cleanAgent}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.inFlightAutomationOps.add(opKey);
-    try {
-      const req: StartGoalRunRequestDto = {
-        host_id: cleanHost,
-        agent_id: cleanAgent,
-        objective: cleanObj,
-        criteria: [],
-        verify_command: verifyCmd !== null && verifyCmd.trim().length > 0 ? verifyCmd.trim() : null,
-        max_iterations: Math.max(1, maxIterations),
-        max_duration_secs: 7200
-      };
-      await this.bridge.startGoalJson(JSON.stringify(req));
-      this.showToastResource($r('app.string.automations_toast_goal_started'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to start goal', true);
-      return false;
-    } finally {
-      this.inFlightAutomationOps.delete(opKey);
-    }
+    return await this.automationsStore.startScopedGoalRun(
+      hostId,
+      agentId,
+      objective,
+      verifyCmd,
+      maxIterations
+    );
   }
 
   public async controlScopedGoalRun(hostId: string, goalId: string, action: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || goalId.length === 0) {
-      return false;
-    }
-    const opKey = `${cleanHost}::scoped_goal_ctrl::${goalId}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.inFlightAutomationOps.add(opKey);
-    try {
-      const req: ControlGoalRunRequestDto = {
-        host_id: cleanHost,
-        goal_id: goalId,
-        action: action
-      };
-      await this.bridge.controlGoalRunJson(JSON.stringify(req));
-      const labelRes: Resource = action === 'pause'
-        ? $r('app.string.automations_toast_goal_paused')
-        : (action === 'resume'
-          ? $r('app.string.automations_toast_goal_resumed')
-          : (action === 'cancel'
-            ? $r('app.string.automations_toast_goal_stopped')
-            : $r('app.string.automations_toast_goal_verifying')));
-      this.showToastResource(labelRes, false);
-      this.triggerHapticPreset('warning');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to update goal', true);
-      return false;
-    } finally {
-      this.inFlightAutomationOps.delete(opKey);
-    }
+    return await this.automationsStore.controlScopedGoalRun(hostId, goalId, action);
   }
 
   public async createScopedMonitorWatch(
@@ -20645,67 +15524,11 @@ export class OrbitHarmonyStore {
     target: string,
     pattern: string | null
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId !== null ? agentId.trim() : '';
-    const cleanName = name.trim();
-    const cleanTarget = target.trim();
-    if (
-      this.bridge === null ||
-      cleanHost.length === 0 ||
-      cleanAgent.length === 0 ||
-      cleanName.length === 0 ||
-      cleanTarget.length === 0
-    ) {
-      this.showToastResource($r('app.string.automations_toast_monitor_required'), true);
-      return false;
-    }
-    const opKey = `${cleanHost}::scoped_monitor::${cleanAgent}::${cleanName}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.inFlightAutomationOps.add(opKey);
-    try {
-      const req: StartMonitorWatchRequestDto = {
-        host_id: cleanHost,
-        agent_id: cleanAgent,
-        name: cleanName,
-        kind: kind === 'http_health'
-          ? { kind: 'http_health', url: cleanTarget }
-          : (kind === 'log_file_tail'
-            ? { kind: 'log_file_tail', path: cleanTarget, pattern: pattern }
-            : { kind: 'command_stream', command: cleanTarget, pattern: pattern }),
-        expires_in_secs: 3600
-      };
-      await this.bridge.createMonitorJson(JSON.stringify(req));
-      this.showToastResource($r('app.string.automations_toast_monitor_started'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to start monitor', true);
-      return false;
-    } finally {
-      this.inFlightAutomationOps.delete(opKey);
-    }
+    return await this.automationsStore.createScopedMonitorWatch(hostId, agentId, name, kind, target, pattern);
   }
 
   public async stopScopedMonitorWatch(hostId: string, monitorId: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || monitorId.length === 0) {
-      return false;
-    }
-    try {
-      const req: StopMonitorWatchRequestDto = {
-        host_id: cleanHost,
-        monitor_id: monitorId
-      };
-      await this.bridge.stopMonitorWatchJson(JSON.stringify(req));
-      this.showToastResource($r('app.string.automations_toast_monitor_stopped'), false);
-      this.triggerHapticPreset('warning');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to stop monitor', true);
-      return false;
-    }
+    return await this.automationsStore.stopScopedMonitorWatch(hostId, monitorId);
   }
 
   public async startScopedDagWorkflow(
@@ -20714,68 +15537,12 @@ export class OrbitHarmonyStore {
     name: string,
     stepPrompt: string
   ): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    const cleanName = name.trim();
-    const cleanPrompt = stepPrompt.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanName.length === 0 || cleanPrompt.length === 0) {
-      this.showToastResource($r('app.string.automations_toast_workflow_required'), true);
-      return false;
-    }
-    const opKey = `${cleanHost}::scoped_workflow::${cleanName}`;
-    if (this.inFlightAutomationOps.has(opKey)) {
-      return false;
-    }
-    this.inFlightAutomationOps.add(opKey);
-    try {
-      const modelSnap = this.resolveModelSnapshotForScope(cleanHost, null);
-      const step: DagStepSpecDto = {
-        step_id: 'step_1',
-        name: cleanName,
-        prompt: cleanPrompt,
-        depends_on: []
-      };
-      const req: StartDagWorkflowRequestDto = {
-        host_id: cleanHost,
-        name: cleanName,
-        cwd: nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : '~',
-        steps: [step],
-        default_provider: modelSnap[0],
-        default_mode: this.resolveInheritedNonPlanMode(),
-        max_concurrency: 2
-      };
-      await this.bridge.startWorkflowJson(JSON.stringify(req));
-      this.showToastResource($r('app.string.automations_toast_workflow_started'), false);
-      this.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to start workflow', true);
-      return false;
-    } finally {
-      this.inFlightAutomationOps.delete(opKey);
-    }
+    return await this.automationsStore.startScopedDagWorkflow(hostId, cwd, name, stepPrompt);
   }
 
   public async cancelScopedWorkflowRun(hostId: string, runId: string): Promise<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || runId.length === 0) {
-      return false;
-    }
-    try {
-      const req: CancelWorkflowRunRequestDto = {
-        host_id: cleanHost,
-        run_id: runId
-      };
-      await this.bridge.cancelWorkflowRunJson(JSON.stringify(req));
-      this.showToastResource($r('app.string.automations_toast_workflow_canceled'), false);
-      this.triggerHapticPreset('warning');
-      return true;
-    } catch (err) {
-      this.showToast((err as Error).message || 'Failed to cancel workflow', true);
-      return false;
-    }
+    return await this.automationsStore.cancelScopedWorkflowRun(hostId, runId);
   }
-
-  // --- Store-backed Automations In-Flight Submission Locks (R3-P1-10) ---
 
   public automationSubmitLockKey(
     scopeKey: string,
@@ -20785,42 +15552,19 @@ export class OrbitHarmonyStore {
     cwd: string | null,
     formKind: string
   ): string {
-    return encodeSidePanelKeyTuple([
-      'auto_submit',
-      scopeKey.trim(),
-      tabId.trim(),
-      hostId.trim(),
-      agentId !== null ? agentId.trim() : '',
-      nonBlankPath(cwd),
-      formKind.trim()
-    ]);
+    return this.automationsStore.automationSubmitLockKey(scopeKey, tabId, hostId, agentId, cwd, formKind);
   }
 
   public isAutomationFormSubmitting(lockKey: string): boolean {
-    return lockKey.length > 0 && this.automationSubmitTokenByKey.has(lockKey);
+    return this.automationsStore.isAutomationFormSubmitting(lockKey);
   }
 
   public acquireAutomationSubmitToken(lockKey: string): number {
-    if (lockKey.length === 0 || this.automationSubmitTokenByKey.has(lockKey)) {
-      return 0;
-    }
-    this.automationSubmitSeq += 1;
-    const token = this.automationSubmitSeq;
-    this.automationSubmitTokenByKey.set(lockKey, token);
-    this.automationSubmitRevision += 1;
-    return token;
+    return this.automationsStore.acquireAutomationSubmitToken(lockKey);
   }
 
   public releaseAutomationSubmitToken(lockKey: string, token: number): boolean {
-    if (lockKey.length === 0 || token <= 0) {
-      return false;
-    }
-    if (this.automationSubmitTokenByKey.get(lockKey) !== token) {
-      return false;
-    }
-    this.automationSubmitTokenByKey.delete(lockKey);
-    this.automationSubmitRevision += 1;
-    return true;
+    return this.automationsStore.releaseAutomationSubmitToken(lockKey, token);
   }
 
   public exportCurrentSessionTranscript(
@@ -20867,22 +15611,13 @@ export class OrbitHarmonyStore {
   }
 
   public setScopedRunningTickActive(key: string, running: boolean): void {
-    const clean = key.trim();
-    if (clean.length === 0) {
-      return;
-    }
-    if (running) {
-      if (!this.activeScopedRunningKeys.has(clean)) {
-        this.activeScopedRunningKeys.add(clean);
-        this.syncLiveClockState();
-      }
-    } else if (this.activeScopedRunningKeys.delete(clean)) {
+    if (this.liveClock.setScopedRunningTickActive(key, running)) {
       this.syncLiveClockState();
     }
   }
 
   private hasVisibleScopedRunningSession(): boolean {
-    if (this.activeScopedRunningKeys.size > 0) {
+    if (this.liveClock.hasScopedRunningRegistrations()) {
       return true;
     }
     if (this.isSidePanelActuallyVisible()) {
@@ -20918,71 +15653,13 @@ export class OrbitHarmonyStore {
     return goal !== null && (goal.status === 'running' || goal.status === 'verifying');
   }
 
-  private ensureLiveClockMinuteTimer(nowMs: number): void {
-    if (this.isAppInBackground || this.liveClockMinTimerId !== -1) {
-      return;
-    }
-    const delayMs = Math.max(1000, 60000 - (nowMs % 60000) + 50);
-    this.liveClockMinTimerId = setTimeout((): void => {
-      this.liveClockMinTimerId = -1;
-      const tickMs = Date.now();
-      const tickMin = Math.floor(tickMs / 60000);
-      if (this.liveClockMin !== tickMin) {
-        this.liveClockMin = tickMin;
-      }
-      if (!this.isAppInBackground) {
-        this.ensureLiveClockMinuteTimer(tickMs);
-      }
-    }, delayMs);
-  }
-
-  private stopLiveClockMinuteTimer(): void {
-    if (this.liveClockMinTimerId !== -1) {
-      clearTimeout(this.liveClockMinTimerId);
-      this.liveClockMinTimerId = -1;
-    }
-  }
-
   public syncLiveClockState(): void {
-    const nowMs = Date.now();
-    const nowSec = Math.floor(nowMs / 1000);
-    const nowMin = Math.floor(nowSec / 60);
-    if (this.liveClockMin !== nowMin) {
-      this.liveClockMin = nowMin;
-    }
-    if (this.isAppInBackground) {
-      this.stopLiveClock();
-      this.stopLiveClockMinuteTimer();
-      return;
-    }
-    this.ensureLiveClockMinuteTimer(nowMs);
     const shouldTick =
       this.isActiveAgentRunning() ||
       this.isActiveAgentAwaitingPermission() ||
       this.hasVisibleScopedRunningSession() ||
       this.hasActiveRunningGoal();
-    if (shouldTick) {
-      this.liveClockSec = nowSec;
-      if (this.liveClockTimerId === -1) {
-        this.liveClockTimerId = setInterval(() => {
-          const tickSec = Math.floor(Date.now() / 1000);
-          this.liveClockSec = tickSec;
-          const tickMin = Math.floor(tickSec / 60);
-          if (this.liveClockMin !== tickMin) {
-            this.liveClockMin = tickMin;
-          }
-        }, 1000);
-      }
-    } else {
-      this.stopLiveClock();
-    }
-  }
-
-  private stopLiveClock(): void {
-    if (this.liveClockTimerId !== -1) {
-      clearInterval(this.liveClockTimerId);
-      this.liveClockTimerId = -1;
-    }
+    this.liveClock.sync(shouldTick, this.isAppInBackground);
   }
 
   public findRouterRecommendation(
@@ -21974,86 +16651,28 @@ export class OrbitHarmonyStore {
     }
   }
 
-  // --- PR-6 Settings & Tier-2 Extensions Scoped Actions (Zero Global Toast Side-Effects) ---
+  // --- PR-6 Settings & Tier-2 Extensions Scoped Actions (delegated to OrbitSettingsExtensionsService) ---
 
   public exportHostPairingUriScoped(hostId: string): OrbitScopedActionOutcome<string> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const uri = this.bridge.exportHostPairingUri(cleanHost).trim();
-      if (uri.length === 0) {
-        return { ok: false, data: null, errorDetail: 'Pairing URI is empty' };
-      }
-      return { ok: true, data: uri, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to export pairing URI'
-      };
-    }
+    return this.settingsExtService.exportHostPairingUriScoped(hostId);
   }
 
   public applyRelayToFleetScoped(rawRelayUrl: string): OrbitScopedActionOutcome<number> {
-    if (this.bridge === null) {
-      return { ok: false, data: null, errorDetail: 'Native core unavailable' };
-    }
-    try {
-      const count = this.bridge.applyRelayToFleet(rawRelayUrl.trim());
-      this.reloadFleet();
-      return { ok: true, data: count, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to apply relay across fleet'
-      };
-    }
+    return this.settingsExtService.applyRelayToFleetScoped(rawRelayUrl);
   }
 
   public async getUsageInsightsScoped(
     hostId: string,
     days: number
   ): Promise<OrbitScopedActionOutcome<UsageInsightsSnapshotDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.getUsageInsightsJson(cleanHost, days);
-      const parsed = JSON.parse(raw) as UsageInsightsSnapshotDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load usage insights'
-      };
-    }
+    return await this.settingsExtService.getUsageInsightsScoped(hostId, days);
   }
 
   public async listExternalMcpServersScoped(
     hostId: string,
     cwd?: string | null
   ): Promise<OrbitScopedActionOutcome<ExternalMcpServerRecordDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const exactCwd = cwd !== undefined && cwd !== null && cwd.trim().length > 0 ? cwd : null;
-      const raw = await this.bridge.listExternalMcpServersJson(cleanHost, exactCwd);
-      const parsed = JSON.parse(raw) as ExternalMcpServerRecordDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load MCP servers'
-      };
-    }
+    return await this.settingsExtService.listExternalMcpServersScoped(hostId, cwd);
   }
 
   public async toggleExternalMcpServerScoped(
@@ -22062,44 +16681,14 @@ export class OrbitHarmonyStore {
     enabled: boolean,
     cwd?: string | null
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanServer = serverId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanServer.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid MCP server parameters' };
-    }
-    try {
-      const exactCwd = cwd !== undefined && cwd !== null && cwd.trim().length > 0 ? cwd : null;
-      await this.bridge.toggleExternalMcpServerJson(cleanHost, cleanServer, enabled, exactCwd);
-      return { ok: true, data: enabled, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to toggle MCP server'
-      };
-    }
+    return await this.settingsExtService.toggleExternalMcpServerScoped(hostId, serverId, enabled, cwd);
   }
 
   public async listManagedSkillsScoped(
     hostId: string,
     cwd?: string | null
   ): Promise<OrbitScopedActionOutcome<ManagedSkillRecordDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const exactCwd = cwd !== undefined && cwd !== null && cwd.trim().length > 0 ? cwd : null;
-      const raw = await this.bridge.listManagedSkillsJson(cleanHost, exactCwd);
-      const parsed = JSON.parse(raw) as ManagedSkillRecordDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load skills'
-      };
-    }
+    return await this.settingsExtService.listManagedSkillsScoped(hostId, cwd);
   }
 
   public async listProjectMemoriesScoped(
@@ -22107,21 +16696,7 @@ export class OrbitHarmonyStore {
     cwd: string,
     limit: number = 100
   ): Promise<OrbitScopedActionOutcome<ProjectMemoryItemDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cwd.trim().length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host or project directory unavailable' };
-    }
-    try {
-      const raw = await this.bridge.listProjectMemoriesJson(cleanHost, cwd, limit);
-      const parsed = JSON.parse(raw) as ProjectMemoryItemDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load project memories'
-      };
-    }
+    return await this.settingsExtService.listProjectMemoriesScoped(hostId, cwd, limit);
   }
 
   public async confirmProjectMemoryScoped(
@@ -22129,22 +16704,7 @@ export class OrbitHarmonyStore {
     memoryId: string,
     cwd?: string | null
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanId = memoryId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanId.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid memory parameters' };
-    }
-    try {
-      const exactCwd = cwd !== undefined && cwd !== null && cwd.trim().length > 0 ? cwd : null;
-      await this.bridge.confirmProjectMemoryJson(cleanHost, cleanId, exactCwd);
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to confirm project memory'
-      };
-    }
+    return await this.settingsExtService.confirmProjectMemoryScoped(hostId, memoryId, cwd);
   }
 
   public async deleteProjectMemoryScoped(
@@ -22152,42 +16712,11 @@ export class OrbitHarmonyStore {
     memoryId: string,
     cwd?: string | null
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanId = memoryId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanId.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid memory parameters' };
-    }
-    try {
-      const exactCwd = cwd !== undefined && cwd !== null && cwd.trim().length > 0 ? cwd : null;
-      await this.bridge.deleteProjectMemoryJson(cleanHost, cleanId, exactCwd);
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to delete project memory'
-      };
-    }
+    return await this.settingsExtService.deleteProjectMemoryScoped(hostId, memoryId, cwd);
   }
 
-  public async listPluginsScoped(
-    hostId: string
-  ): Promise<OrbitScopedActionOutcome<InstalledPluginDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.listPluginsJson(cleanHost);
-      const parsed = JSON.parse(raw) as InstalledPluginDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load plugins'
-      };
-    }
+  public async listPluginsScoped(hostId: string): Promise<OrbitScopedActionOutcome<InstalledPluginDto[]>> {
+    return await this.settingsExtService.listPluginsScoped(hostId);
   }
 
   public async setPluginEnabledScoped(
@@ -22195,292 +16724,20 @@ export class OrbitHarmonyStore {
     pluginId: string,
     enabled: boolean
   ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanPlugin = pluginId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanPlugin.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid plugin parameters' };
-    }
-    try {
-      await this.bridge.setPluginEnabledJson(cleanHost, cleanPlugin, enabled);
-      return { ok: true, data: enabled, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to update plugin state'
-      };
-    }
+    return await this.settingsExtService.setPluginEnabledScoped(hostId, pluginId, enabled);
   }
 
   public async getSandboxConfigScoped(
     hostId: string
   ): Promise<OrbitScopedActionOutcome<SandboxPolicyDto | null>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.getSandboxConfigJson(cleanHost);
-      const parsed = raw.trim() === 'null' ? null : (JSON.parse(raw) as SandboxPolicyDto | null);
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load sandbox config'
-      };
-    }
-  }
-
-  public async getGuardianConfigScoped(
-    hostId: string
-  ): Promise<OrbitScopedActionOutcome<GuardianPolicyConfigDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.getGuardianConfigJson(cleanHost);
-      const parsed = JSON.parse(raw) as GuardianPolicyConfigDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load Guardian policy'
-      };
-    }
-  }
-
-  public async updateGuardianConfigScoped(
-    hostId: string,
-    config: GuardianPolicyConfigDto
-  ): Promise<OrbitScopedActionOutcome<GuardianPolicyConfigDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.updateGuardianConfigJson(cleanHost, JSON.stringify(config));
-      const parsed = JSON.parse(raw) as GuardianPolicyConfigDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to save Guardian policy'
-      };
-    }
-  }
-
-  public async listPermissionRulesScoped(
-    hostId: string,
-    projectCwd?: string | null
-  ): Promise<OrbitScopedActionOutcome<PermissionRuleRecordDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const cleanCwd =
-        projectCwd !== undefined && projectCwd !== null && projectCwd.trim().length > 0
-          ? projectCwd.trim()
-          : null;
-      const raw = await this.bridge.listPermissionRulesJson(cleanHost, cleanCwd);
-      const parsed = JSON.parse(raw) as PermissionRuleRecordDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load permission rules'
-      };
-    }
-  }
-
-  public async upsertPermissionRuleScoped(
-    hostId: string,
-    input: UpsertPermissionRuleInputDto
-  ): Promise<OrbitScopedActionOutcome<PermissionRuleRecordDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.upsertPermissionRuleJson(cleanHost, JSON.stringify(input));
-      const parsed = JSON.parse(raw) as PermissionRuleRecordDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to save permission rule'
-      };
-    }
-  }
-
-  public async deletePermissionRuleScoped(
-    hostId: string,
-    ruleId: string
-  ): Promise<OrbitScopedActionOutcome<boolean>> {
-    const cleanHost = hostId.trim();
-    const cleanRule = ruleId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanRule.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid permission rule parameters' };
-    }
-    try {
-      await this.bridge.deletePermissionRuleJson(cleanHost, cleanRule);
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to delete permission rule'
-      };
-    }
-  }
-
-  public listAcpAgentsScoped(hostId: string): OrbitScopedActionOutcome<AcpAgentAvailabilityDto[]> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = this.bridge.listAcpAgentsJson(cleanHost);
-      const parsed = JSON.parse(raw) as AcpAgentAvailabilityDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to list ACP agents'
-      };
-    }
-  }
-
-  public refreshAcpAgentsScoped(hostId: string): OrbitScopedActionOutcome<boolean> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      this.bridge.refreshAcpAgents(cleanHost);
-      return { ok: true, data: true, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to refresh ACP agents'
-      };
-    }
-  }
-
-  public async refreshAcpRegistryScoped(
-    hostId: string,
-    registryUrl?: string | null
-  ): Promise<OrbitScopedActionOutcome<AcpAgentAvailabilityDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.refreshAcpRegistryJson(cleanHost, registryUrl ?? null);
-      const parsed = JSON.parse(raw) as AcpAgentAvailabilityDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to refresh ACP registry'
-      };
-    }
-  }
-
-  public async testAcpAgentScoped(
-    hostId: string,
-    agentId: string,
-    cwd?: string | null
-  ): Promise<OrbitScopedActionOutcome<AcpAgentTestResultDto>> {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid ACP agent parameters' };
-    }
-    try {
-      const raw = await this.bridge.testAcpAgentJson(cleanHost, cleanAgent, cwd ?? null);
-      const parsed = JSON.parse(raw) as AcpAgentTestResultDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'ACP agent test failed'
-      };
-    }
-  }
-
-  public async upsertCustomAcpAgentScoped(
-    hostId: string,
-    spec: AcpAgentSpecDto
-  ): Promise<OrbitScopedActionOutcome<AcpAgentAvailabilityDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.upsertCustomAcpAgentJson(cleanHost, JSON.stringify(spec));
-      const parsed = JSON.parse(raw) as AcpAgentAvailabilityDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to save custom ACP agent'
-      };
-    }
-  }
-
-  public async deleteCustomAcpAgentScoped(
-    hostId: string,
-    agentId: string
-  ): Promise<OrbitScopedActionOutcome<AcpAgentAvailabilityDto[]>> {
-    const cleanHost = hostId.trim();
-    const cleanAgent = agentId.trim();
-    if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Invalid ACP agent parameters' };
-    }
-    try {
-      const raw = await this.bridge.deleteCustomAcpAgentJson(cleanHost, cleanAgent);
-      const parsed = JSON.parse(raw) as AcpAgentAvailabilityDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to delete custom ACP agent'
-      };
-    }
+    return await this.settingsExtService.getSandboxConfigScoped(hostId);
   }
 
   public async listCliHarnessesScoped(
     hostId: string,
     includeAcp: boolean = true
   ): Promise<OrbitScopedActionOutcome<CliHarnessStatusDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.listCliHarnessesJson(cleanHost, includeAcp);
-      const parsed = JSON.parse(raw) as CliHarnessStatusDto[];
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to inspect CLI harnesses'
-      };
-    }
+    return await this.settingsExtService.listCliHarnessesScoped(hostId, includeAcp);
   }
 
   public async updateCliHarnessesScoped(
@@ -22489,94 +16746,11 @@ export class OrbitHarmonyStore {
     includeAcp: boolean,
     refreshModels: boolean
   ): Promise<OrbitScopedActionOutcome<CliHarnessUpdateReportDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.updateCliHarnessesJson(
-        cleanHost,
-        JSON.stringify(harnessIds),
-        includeAcp,
-        refreshModels
-      );
-      const parsed = JSON.parse(raw) as CliHarnessUpdateReportDto;
-      await this.fleetStore.reloadHostAsync(cleanHost).catch((_e: Object): void => {});
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to update CLI harnesses'
-      };
-    }
-  }
-
-  public async refreshProviderModelsNowScoped(
-    hostId: string,
-    forceRefresh: boolean = true
-  ): Promise<OrbitScopedActionOutcome<ProviderModelCatalogDto[]>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.refreshProviderModelsNowJson(cleanHost, forceRefresh);
-      const parsed = JSON.parse(raw) as ProviderModelCatalogDto[];
-      await this.fleetStore.reloadHostAsync(cleanHost).catch((_e: Object): void => {});
-      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to refresh provider models'
-      };
-    }
-  }
-
-  public async getTaskRoutingSnapshotScoped(
-    hostId: string
-  ): Promise<OrbitScopedActionOutcome<TaskRoutingPolicySnapshotDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.getTaskRoutingPolicyJson(cleanHost);
-      const parsed = JSON.parse(raw) as TaskRoutingPolicySnapshotDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to load task routing policy'
-      };
-    }
-  }
-
-  public async refreshRecommendedTaskRoutingScoped(
-    hostId: string,
-    sourceUrl?: string | null,
-    resetCustomOverrides: boolean = false
-  ): Promise<OrbitScopedActionOutcome<TaskRoutingPolicySnapshotDto>> {
-    const cleanHost = hostId.trim();
-    if (this.bridge === null || cleanHost.length === 0) {
-      return { ok: false, data: null, errorDetail: 'Host unavailable' };
-    }
-    try {
-      const raw = await this.bridge.refreshRecommendedTaskRoutingJson(
-        cleanHost,
-        sourceUrl ?? null,
-        resetCustomOverrides
-      );
-      const parsed = JSON.parse(raw) as TaskRoutingPolicySnapshotDto;
-      return { ok: true, data: parsed, errorDetail: '' };
-    } catch (err) {
-      return {
-        ok: false,
-        data: null,
-        errorDetail: (err as Error).message || 'Failed to pull recommended task routing'
-      };
-    }
+    return await this.settingsExtService.updateCliHarnessesScoped(
+      hostId,
+      harnessIds,
+      includeAcp,
+      refreshModels
+    );
   }
 }

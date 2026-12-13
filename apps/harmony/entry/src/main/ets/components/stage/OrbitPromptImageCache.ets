@@ -2,6 +2,13 @@ import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { WorkspaceFileViewDto, nonBlankPath } from '../../model/OrbitTypes';
 import { orbitRuntime } from '../../model/OrbitRuntime';
+import {
+  computeSha1HexString,
+  ensureDirExistsAsync,
+  fileExistsAsync,
+  tryUnlinkAsync,
+  writeAllBytesAsync
+} from '../../model/helpers/OrbitCryptoFsHelpers';
 
 export type OrbitPromptImageFailureStatus = 'too_large' | 'not_image' | 'transient_error' | 'not_found';
 export type OrbitPromptImageDetailStatus = 'ready' | OrbitPromptImageFailureStatus;
@@ -90,7 +97,6 @@ let inFlightDiskInit: Promise<void> | null = null;
 const diskLru: Map<string, OrbitDiskImageRecord> = new Map<string, OrbitDiskImageRecord>();
 const diskLruByKeyHash: Map<string, string> = new Map<string, string>();
 const inFlightDiskTmpNames: Set<string> = new Set<string>();
-let sharedUtf8Encoder: util.TextEncoder | null = null;
 let sharedBase64Helper: util.Base64Helper | null = null;
 
 function isAsciiLetter(code: number): boolean {
@@ -180,100 +186,12 @@ function bumpKeyEpoch(key: string): number {
   return next;
 }
 
-function utf8BytesOf(input: string): Uint8Array {
-  if (input.length === 0) {
-    return new Uint8Array(0);
-  }
-  if (sharedUtf8Encoder === null) {
-    sharedUtf8Encoder = new util.TextEncoder();
-  }
-  return sharedUtf8Encoder.encodeInto(input);
-}
-
-function rotl32(x: number, n: number): number {
-  return ((x << n) | (x >>> (32 - n))) >>> 0;
-}
-
 function toHex8(word: number): string {
   return (word >>> 0).toString(16).padStart(8, '0');
 }
 
 function computeSha1Hex(input: string): string {
-  const bytes: Uint8Array = utf8BytesOf(input);
-  const byteLen: number = bytes.byteLength;
-  const bitLen: number = byteLen * 8;
-  const paddedLen: number = Math.ceil((byteLen + 9) / 64) * 64;
-  const highBits: number = Math.floor(bitLen / 4294967296);
-  const lowBits: number = bitLen >>> 0;
-  const padded: Uint8Array = new Uint8Array(paddedLen);
-  padded.set(bytes, 0);
-  padded[byteLen] = 0x80;
-  const tail: number = paddedLen - 8;
-  padded[tail] = (highBits >>> 24) & 0xFF;
-  padded[tail + 1] = (highBits >>> 16) & 0xFF;
-  padded[tail + 2] = (highBits >>> 8) & 0xFF;
-  padded[tail + 3] = highBits & 0xFF;
-  padded[tail + 4] = (lowBits >>> 24) & 0xFF;
-  padded[tail + 5] = (lowBits >>> 16) & 0xFF;
-  padded[tail + 6] = (lowBits >>> 8) & 0xFF;
-  padded[tail + 7] = lowBits & 0xFF;
-
-  let h0: number = 0x67452301;
-  let h1: number = 0xEFCDAB89;
-  let h2: number = 0x98BADCFE;
-  let h3: number = 0x10325476;
-  let h4: number = 0xC3D2E1F0;
-  const w: Uint32Array = new Uint32Array(80);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) {
-      const idx: number = offset + i * 4;
-      w[i] = (
-        ((padded[idx] << 24) |
-          (padded[idx + 1] << 16) |
-          (padded[idx + 2] << 8) |
-          padded[idx + 3]) >>> 0
-      );
-    }
-    for (let i = 16; i < 80; i++) {
-      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-    let a: number = h0;
-    let b: number = h1;
-    let c: number = h2;
-    let d: number = h3;
-    let e: number = h4;
-    for (let i = 0; i < 80; i++) {
-      let f: number = 0;
-      let k: number = 0;
-      if (i < 20) {
-        f = (b & c) | ((~b) & d);
-        k = 0x5A827999;
-      } else if (i < 40) {
-        f = b ^ c ^ d;
-        k = 0x6ED9EBA1;
-      } else if (i < 60) {
-        f = (b & c) | (b & d) | (c & d);
-        k = 0x8F1BBCDC;
-      } else {
-        f = b ^ c ^ d;
-        k = 0xCA62C1D6;
-      }
-      const temp: number = (rotl32(a, 5) + f + e + k + w[i]) >>> 0;
-      e = d;
-      d = c;
-      c = rotl32(b, 30);
-      b = a;
-      a = temp;
-    }
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-  }
-
-  return `${toHex8(h0)}${toHex8(h1)}${toHex8(h2)}${toHex8(h3)}${toHex8(h4)}`;
+  return computeSha1HexString(input);
 }
 
 function computeContentFingerprintHex(bytes: Uint8Array): string {
@@ -346,77 +264,6 @@ function extractKeyHashFromDiskName(fileName: string): string {
   }
   const dotIdx: number = fileName.indexOf('.');
   return dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
-}
-
-async function tryUnlinkAsync(path: string): Promise<void> {
-  try {
-    if (await fileIo.access(path)) {
-      await fileIo.unlink(path);
-    }
-  } catch (_err) {
-    // Best-effort cache file cleanup.
-  }
-}
-
-async function fileExistsAsync(path: string): Promise<boolean> {
-  try {
-    return await fileIo.access(path);
-  } catch (_err) {
-    return false;
-  }
-}
-
-async function ensureDirExistsAsync(dirPath: string): Promise<void> {
-  try {
-    const exists: boolean = await fileIo.access(dirPath);
-    if (!exists) {
-      await fileIo.mkdir(dirPath);
-    }
-  } catch (_err) {
-    try {
-      await fileIo.mkdir(dirPath);
-    } catch (_mkErr) {
-      const existsAfter: boolean = await fileExistsAsync(dirPath);
-      if (!existsAfter) {
-        throw _mkErr as Error;
-      }
-    }
-  }
-}
-
-async function writeAllBytesAsync(fd: number, bytes: Uint8Array): Promise<void> {
-  const totalBytes: number = bytes.byteLength;
-  let writtenTotal: number = 0;
-  const canPassWholeBuffer: boolean =
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    totalBytes <= DISK_WRITE_CHUNK_BYTES;
-  while (writtenTotal < totalBytes) {
-    const remaining: number = totalBytes - writtenTotal;
-    const chunkLen: number = Math.min(remaining, DISK_WRITE_CHUNK_BYTES);
-    const chunk: ArrayBuffer = (canPassWholeBuffer && writtenTotal === 0)
-      ? (bytes.buffer as ArrayBuffer)
-      : (bytes.buffer.slice(
-          bytes.byteOffset + writtenTotal,
-          bytes.byteOffset + writtenTotal + chunkLen
-        ) as ArrayBuffer);
-    let written: number = 0;
-    try {
-      written = await fileIo.write(fd, chunk);
-    } catch (err) {
-      throw err as Error;
-    }
-    if (
-      typeof written !== 'number' ||
-      !Number.isFinite(written) ||
-      written <= 0 ||
-      written > chunkLen
-    ) {
-      throw new Error(`Short write: wrote ${writtenTotal}/${totalBytes} bytes`);
-    }
-    writtenTotal += written;
-  }
 }
 
 async function decodeBase64ImageBytesAsync(rawBase64: string): Promise<Uint8Array | null> {
@@ -675,7 +522,7 @@ async function writePromptImageToDiskAsync(
       fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
     );
     try {
-      await writeAllBytesAsync(fd.fd, bytes);
+      await writeAllBytesAsync(fd.fd, bytes, DISK_WRITE_CHUNK_BYTES);
     } finally {
       await fileIo.close(fd.fd);
     }

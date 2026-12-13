@@ -12,16 +12,6 @@ pub mod workspace_auto;
 use crate::OhosCoreFacade;
 use napi_ohos::bindgen_prelude::*;
 
-type RpcJob<T> = Box<dyn FnOnce() -> std::result::Result<T, String> + Send>;
-pub struct MobileRpcTask<T>(Option<RpcJob<T>>);
-fn run_mobile_job<T: Send + TypeName + ToNapiValue + 'static>(
-    facade: &OhosCoreFacade,
-    job: impl FnOnce(OhosCoreFacade) -> std::result::Result<T, String> + Send + 'static,
-) -> AsyncTask<MobileRpcTask<T>> {
-    let facade = facade.clone();
-    AsyncTask::new(MobileRpcTask(Some(Box::new(move || job(facade)))))
-}
-
 /// Runs a blocking or async mobile RPC on `OrbitAppCore`'s pooled 2 MiB-stack Tokio blocking
 /// executor and resolves a native JS `Promise` via `JsDeferred`, consuming **zero** libuv
 /// worker threads (avoiding 4-thread pool starvation under slow network RPCs) and spawning
@@ -38,19 +28,4 @@ fn run_mobile_deferred<'a, T: Send + ToNapiValue + 'static>(
         Err(err) => deferred.reject(Error::from_reason(err)),
     });
     Ok(PromiseRaw::new(env.raw(), raw_promise))
-}
-
-impl<T: Send + TypeName + ToNapiValue + 'static> Task for MobileRpcTask<T> {
-    type Output = T;
-    type JsValue = T;
-    fn compute(&mut self) -> Result<T> {
-        let job = self
-            .0
-            .take()
-            .ok_or_else(|| Error::from_reason("mobile RPC already completed"))?;
-        job().map_err(Error::from_reason)
-    }
-    fn resolve(&mut self, _env: Env, output: T) -> Result<T> {
-        Ok(output)
-    }
 }

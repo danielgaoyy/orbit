@@ -339,10 +339,14 @@ export class OrbitHuksMasterKey {
         let rawKey: Uint8Array;
         const legacyFallback = keyPrefs.getSync(KEY_FALLBACK_MASTER, '') as string;
         if (typeof legacyFallback === 'string' && legacyFallback.length > 0) {
-          const decoded = decodeBase64(legacyFallback);
-          rawKey = decoded.length === MASTER_KEY_BYTES
-            ? decoded
-            : generateCsprngBytes(MASTER_KEY_BYTES);
+          try {
+            const decoded = decodeBase64(legacyFallback);
+            rawKey = decoded.length === MASTER_KEY_BYTES
+              ? decoded
+              : generateCsprngBytes(MASTER_KEY_BYTES);
+          } catch (_decodeErr) {
+            rawKey = generateCsprngBytes(MASTER_KEY_BYTES);
+          }
         } else {
           rawKey = generateCsprngBytes(MASTER_KEY_BYTES);
         }

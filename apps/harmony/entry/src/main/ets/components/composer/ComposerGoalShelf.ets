@@ -198,8 +198,11 @@ export struct ComposerGoalShelf {
     this.syncGoalShelf(false);
   }
 
-  @Monitor('stageStore.activeRevision')
+  @Monitor('stageStore.activeCommitRevision')
   onStageRevisionChanged(_mon: IMonitor): void {
+    if (this.shelfState.visibleGoal === null && this.store.goalRuns.length === 0) {
+      return;
+    }
     const nextSnap = this.captureTailTurnSnapshot();
     const newTurnStarted = detectNewTurnAppendedForScope(
       this.lastTailTurn,
@@ -900,7 +903,10 @@ export struct ComposerGoalShelf {
               formatGoalDuration(
                 resolveGoalElapsedSecs(
                   this.shelfState.visibleGoal,
-                  this.store.liveClockSec * 1000
+                  (this.shelfState.visibleGoal.status === 'running' ||
+                    this.shelfState.visibleGoal.status === 'verifying')
+                    ? this.store.liveClockSec * 1000
+                    : this.shelfState.visibleGoal.updated_at_ms
                 )
               )
             )

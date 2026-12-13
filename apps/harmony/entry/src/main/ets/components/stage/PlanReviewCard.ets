@@ -169,6 +169,8 @@ export struct PlanReviewCard {
     }
   }
 
+  private lastSyncedPlanMarkdown: string = '';
+
   @Monitor('effectivePendingPlanKey')
   onPlanChanged(_mon: IMonitor): void {
     const pending = this.effectivePendingPlan;
@@ -177,6 +179,7 @@ export struct PlanReviewCard {
       this.activeRequestId = '';
       this.isEditingPlan = false;
       this.editedMarkdown = '';
+      this.lastSyncedPlanMarkdown = '';
       this.feedbackText = '';
       this.isResolving = false;
       this.resolvingAction = '';
@@ -186,10 +189,14 @@ export struct PlanReviewCard {
       this.clearEditorFocusGuard();
       this.activeRequestId = pending.request_id;
       this.editedMarkdown = pending.plan_markdown;
+      this.lastSyncedPlanMarkdown = pending.plan_markdown;
       this.feedbackText = '';
       this.isEditingPlan = false;
       this.isResolving = false;
       this.resolvingAction = '';
+    } else if (!this.isEditingPlan && this.editedMarkdown === this.lastSyncedPlanMarkdown) {
+      this.editedMarkdown = pending.plan_markdown;
+      this.lastSyncedPlanMarkdown = pending.plan_markdown;
     }
   }
 
@@ -203,6 +210,7 @@ export struct PlanReviewCard {
     if (pending !== null) {
       this.activeRequestId = pending.request_id;
       this.editedMarkdown = pending.plan_markdown;
+      this.lastSyncedPlanMarkdown = pending.plan_markdown;
     }
   }
 

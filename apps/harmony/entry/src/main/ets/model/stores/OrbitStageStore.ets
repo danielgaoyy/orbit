@@ -1297,6 +1297,7 @@ export class OrbitStageStore {
   private bridge: OrbitStageBridge | null = null;
   private readonly sessionByKey: Map<string, OrbitStageSession> = new Map<string, OrbitStageSession>();
   private readonly pinnedSessionRefCounts: Map<string, number> = new Map<string, number>();
+  private readonly gapRecoveryAttemptsByKey: Map<string, number> = new Map<string, number>();
   private accessClock: number = 0;
   private currentTailLimit: number = ORBIT_STAGE_TAIL_LIMIT_COMPACT;
   private inFlightGenByKey: Map<string, number> = new Map<string, number>();
@@ -1566,6 +1567,8 @@ export class OrbitStageStore {
 
   public dropSession(hostId: string, agentId: string): void {
     const key = stageSessionKey(hostId, agentId);
+    this.pinnedSessionRefCounts.delete(key);
+    this.gapRecoveryAttemptsByKey.delete(key);
     const existing = this.sessionByKey.get(key);
     if (existing !== undefined) {
       this.sessionByKey.delete(key);
@@ -1598,6 +1601,8 @@ export class OrbitStageStore {
       const k = keysToDrop[i];
       const sess = this.sessionByKey.get(k);
       this.sessionByKey.delete(k);
+      this.pinnedSessionRefCounts.delete(k);
+      this.gapRecoveryAttemptsByKey.delete(k);
       if (sess !== undefined) {
         this.releaseSessionResources(sess);
       } else {
@@ -1663,6 +1668,7 @@ export class OrbitStageStore {
     });
     this.sessionByKey.clear();
     this.pinnedSessionRefCounts.clear();
+    this.gapRecoveryAttemptsByKey.clear();
     this.inFlightGenByKey.clear();
     this.inFlightSessionByKey.clear();
     this.inFlightPromiseByKey.clear();
@@ -1712,7 +1718,10 @@ export class OrbitStageStore {
         session.pendingPlanApproval = delta.pending_plan_approval ?? null;
         session.applyPendingPermissions(delta.pending_permissions ?? []);
         session.applyPendingQuestions(delta.pending_questions ?? []);
-        session.sessionDiffs = delta.session_turn_diffs ?? [];
+        const nextDiffs = delta.session_turn_diffs ?? [];
+        if (nextDiffs.length > 0 || session.sessionDiffs.length > 0) {
+          session.sessionDiffs = nextDiffs;
+        }
         session.sessionDiffsStale = false;
         session.insights = delta.insights ?? null;
         session.auxRevision = incomingAuxRev;
@@ -1736,8 +1745,22 @@ export class OrbitStageStore {
       // Step 5: Gap guard — never attempt out-of-bounds local patch; do a bounded reloadFull.
       const replaceFrom = delta.replace_from_turn_index;
       if (replaceFrom > session.turns.length) {
-        this.reloadFull(session, { limit: this.currentTailLimit }, 'gap_recovery');
+        const attempts = this.gapRecoveryAttemptsByKey.get(session.key) ?? 0;
+        if (attempts < 2) {
+          this.gapRecoveryAttemptsByKey.set(session.key, attempts + 1);
+          this.reloadFull(session, { limit: this.currentTailLimit }, 'gap_recovery').catch((err: Object): void => {
+            orbitLogWarn('OrbitStageStore', 'Gap recovery reloadFull failed', err);
+          });
+        } else {
+          orbitLogWarn(
+            'OrbitStageStore',
+            `Gap recovery retry cap reached for ${session.key} (replaceFrom=${replaceFrom}, turns=${session.turns.length})`
+          );
+        }
         return false;
+      }
+      if (this.gapRecoveryAttemptsByKey.has(session.key)) {
+        this.gapRecoveryAttemptsByKey.delete(session.key);
       }
 
       // Step 6: In-place patch reusing OrbitStageTurnModel instances by turnKey + tail splice.
@@ -2003,7 +2026,10 @@ export class OrbitStageStore {
         session.applyPendingPermissions(delta.pending_permissions ?? []);
         session.applyPendingQuestions(delta.pending_questions ?? []);
         if (!sessionDiffsOmitted) {
-          session.sessionDiffs = delta.session_turn_diffs ?? [];
+          const nextDiffs = delta.session_turn_diffs ?? [];
+        if (nextDiffs.length > 0 || session.sessionDiffs.length > 0) {
+          session.sessionDiffs = nextDiffs;
+        }
           session.sessionDiffsStale = false;
         } else if (delta.session_turn_diffs !== undefined && delta.session_turn_diffs.length > 0) {
           session.sessionDiffs = delta.session_turn_diffs;

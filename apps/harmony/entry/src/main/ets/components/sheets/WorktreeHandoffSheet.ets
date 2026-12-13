@@ -97,9 +97,11 @@ export struct WorktreeHandoffSheet {
         scopeKey: `worktree_handoff:${this.targetSig()}`,
         focusCooldownMs: 12_000,
         pollIntervalMs: 30_000,
-        shouldSkip: (): boolean => this.disposed || this.executing || this.loadingPreview,
+        maxPollTicks: 8,
+        shouldSkip: (): boolean =>
+          this.disposed || this.executing || this.loadingPreview || this.outcome !== null,
         onRevalidate: async (): Promise<void> => {
-          await this.refreshPreview();
+          await this.refreshPreview(true);
         }
       });
     }
@@ -150,7 +152,7 @@ export struct WorktreeHandoffSheet {
     this.onClose();
   }
 
-  private async refreshPreview(): Promise<void> {
+  private async refreshPreview(silent: boolean = false): Promise<void> {
     if (this.executing) {
       return;
     }
@@ -168,7 +170,9 @@ export struct WorktreeHandoffSheet {
     this.loadingPreview = true;
     this.hasPreviewError = false;
     this.previewError = '';
-    this.outcome = null;
+    if (!silent) {
+      this.outcome = null;
+    }
     const req: PreviewWorktreeHandoffRequestDto = {
       host_id: cleanHost,
       workspace_id: cleanWs,
@@ -177,20 +181,25 @@ export struct WorktreeHandoffSheet {
       target_workspace_id: null,
       include_committed: this.includeCommitted
     };
-    const res = await this.store.previewScopedWorktreeHandoff(req);
-    if (!this.disposed && !this.executing && seq === this.previewReqSeq && sig === this.targetSig()) {
-      this.preview = res.ok ? res.data : null;
-      this.hasPreviewError = !res.ok;
-      this.previewError = res.ok ? '' : res.errorDetail;
-      this.loadingPreview = false;
-      if (!res.ok) {
-        this.store.showToastResource(
-          res.errorDetail.length > 0
-            ? $r('app.string.handoff_preview_failed_detail', res.errorDetail)
-            : $r('app.string.handoff_preview_failed'),
-          true,
-          res.errorDetail
-        );
+    try {
+      const res = await this.store.previewScopedWorktreeHandoff(req);
+      if (!this.disposed && !this.executing && seq === this.previewReqSeq && sig === this.targetSig()) {
+        this.preview = res.ok ? res.data : null;
+        this.hasPreviewError = !res.ok;
+        this.previewError = res.ok ? '' : res.errorDetail;
+        if (!res.ok && !silent) {
+          this.store.showToastResource(
+            res.errorDetail.length > 0
+              ? $r('app.string.handoff_preview_failed_detail', res.errorDetail)
+              : $r('app.string.handoff_preview_failed'),
+            true,
+            res.errorDetail
+          );
+        }
+      }
+    } finally {
+      if (!this.disposed && seq === this.previewReqSeq && sig === this.targetSig()) {
+        this.loadingPreview = false;
       }
     }
   }
@@ -261,21 +270,26 @@ export struct WorktreeHandoffSheet {
       branch: frozenBranch,
       allow_three_way_conflicts: frozenAllowThreeWay
     };
-    const res = await this.store.executeScopedWorktreeHandoff(req);
-    if (!this.disposed && execSeq === this.executeReqSeq && sig === this.targetSig()) {
-      this.executing = false;
-      if (res.ok && res.data !== null) {
-        this.outcome = res.data;
-        this.store.showToastResource(this.localizedOutcomeResource(res.data), false);
-        this.store.triggerHapticPreset('success');
-      } else {
-        this.store.showToastResource(
-          res.errorDetail.length > 0
-            ? $r('app.string.handoff_execute_failed_detail', res.errorDetail)
-            : $r('app.string.handoff_execute_failed'),
-          true,
-          res.errorDetail
-        );
+    try {
+      const res = await this.store.executeScopedWorktreeHandoff(req);
+      if (!this.disposed && execSeq === this.executeReqSeq && sig === this.targetSig()) {
+        if (res.ok && res.data !== null) {
+          this.outcome = res.data;
+          this.store.showToastResource(this.localizedOutcomeResource(res.data), false);
+          this.store.triggerHapticPreset('success');
+        } else {
+          this.store.showToastResource(
+            res.errorDetail.length > 0
+              ? $r('app.string.handoff_execute_failed_detail', res.errorDetail)
+              : $r('app.string.handoff_execute_failed'),
+            true,
+            res.errorDetail
+          );
+        }
+      }
+    } finally {
+      if (!this.disposed && execSeq === this.executeReqSeq && sig === this.targetSig()) {
+        this.executing = false;
       }
     }
   }

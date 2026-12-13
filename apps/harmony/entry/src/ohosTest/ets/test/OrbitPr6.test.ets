@@ -176,6 +176,10 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
   public openTimelineCalls: string[] = [];
   public fetchWorkspaceFilesCalls: string[] = [];
   public fetchGitStatusCalls: string[] = [];
+  public refreshQuotasCalls: string[] = [];
+  public backgroundAsyncCalls: number = 0;
+  public networkStateCalls: string[] = [];
+  public memoryPressureCalls: number[] = [];
 
   constructor() {
     super(null, false);
@@ -262,7 +266,18 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
     _path?: string | null,
     _staged?: boolean | null
   ): string { return 'null'; }
-  public override refreshQuotas(_hostId: string): void {}
+  public override refreshQuotas(hostId: string): void {
+    this.refreshQuotasCalls.push(hostId);
+  }
+  public override async onAppBackgroundAsync(): Promise<void> {
+    this.backgroundAsyncCalls += 1;
+  }
+  public override onNetworkStateChanged(isOnline: boolean, isCellular: boolean): void {
+    this.networkStateCalls.push(`${isOnline ? '1' : '0'}:${isCellular ? 'cell' : 'wifi'}`);
+  }
+  public override onMemoryPressure(level: number): void {
+    this.memoryPressureCalls.push(level);
+  }
   public override refreshProviderModels(_hostId: string, _force?: boolean): void {}
   public override async discoverFleetRouterHostsJson(): Promise<string> { return '[]'; }
   public override async getFleetMeshSnapshotJson(): Promise<string> { return '{}'; }
@@ -2605,6 +2620,38 @@ export default function orbitPr6Test(): void {
       const byProj = buildMobileBreakdownRows(snap, 'project');
       expect(byProj.length).assertEqual(1);
       expect(byProj[0].label).assertEqual('orbit');
+    });
+
+    it('throttles silent quota refreshes once cached and forwards lifecycle/power hooks to native core', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      bridge.hostDetailByHost.set(
+        'h1',
+        '{"host":{"host_id":"h1","hostname":"mac","custom_name":null,"route_mode":"auto","state":"online_relay","agent_count":0,"running_count":0,"attention_count":0,"rtt_ms":12,"daemon_version":"0.15.20","is_local":false,"mesh_participate":true},"agents":[],"workspaces":[],"quotas":[{"provider":"claude_code","account_label":"work","source":"oauth","windows":[],"updated_at_ms":1700000000000}],"models":[],"schedules":[],"acp_agents":[],"cli_harnesses":[],"connected_hosts":[]}'
+      );
+      const store = createPr6TestStore(bridge);
+      store.reloadHost('h1');
+
+      // First silent refresh passes through; immediate second call is throttled within 60s;
+      // explicit force=true bypasses cooldown.
+      store.refreshQuotasForHostSilent('h1');
+      store.refreshQuotasForHostSilent('h1');
+      expect(bridge.refreshQuotasCalls.length).assertEqual(1);
+      store.refreshQuotasForHostSilent('h1', true);
+      expect(bridge.refreshQuotasCalls.length).assertEqual(2);
+
+      // Lifecycle & power hooks forward to native Rust core asynchronously/typed.
+      await store.onAppBackgroundAsync();
+      expect(bridge.backgroundAsyncCalls).assertEqual(1);
+      store.onNetworkStateChanged(false, false);
+      store.onNetworkStateChanged(true, true);
+      expect(bridge.networkStateCalls.length).assertEqual(2);
+      expect(bridge.networkStateCalls[0]).assertEqual('0:wifi');
+      expect(bridge.networkStateCalls[1]).assertEqual('1:cell');
+      store.onMemoryPressure(false, 3);
+      store.onMemoryPressure(true, 0);
+      expect(bridge.memoryPressureCalls.length).assertEqual(2);
+      expect(bridge.memoryPressureCalls[0]).assertEqual(1);
+      expect(bridge.memoryPressureCalls[1]).assertEqual(2);
     });
   });
 }

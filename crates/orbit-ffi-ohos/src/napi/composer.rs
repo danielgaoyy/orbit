@@ -304,6 +304,21 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn ask_side_question_async(
+        &self,
+        env: Env,
+        req_json: String,
+        callback: ThreadsafeFunction<String, ()>,
+    ) -> Result<PromiseRaw<'_, String>> {
+        let tsfn = Arc::new(callback);
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.ask_side_question(&req_json, move |payload_json| {
+                let _ = tsfn.call(Ok(payload_json), ThreadsafeFunctionCallMode::NonBlocking);
+            })
+        })
+    }
+
+    #[napi]
     pub fn warm_side_session_json(
         &self,
         env: Env,

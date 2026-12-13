@@ -43,7 +43,7 @@ export struct StageThinkingRow {
   @Param startedAtMs: number = 0;
 
   @Local private pulseOpacity: number = 1.0;
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private isRowAttached: boolean = false;
   private pulseRunning: boolean = false;
@@ -100,7 +100,7 @@ export struct StageThinkingRow {
     this.stopPulseAnimation(false);
   }
 
-  @Monitor('item.isActiveThinking', 'isGroupActive', 'shellStore.reducedMotion')
+  @Monitor('item.isActiveThinking', 'isGroupActive', 'shellStore.reducedMotion', 'store.isAppInBackground')
   onPulseInputChanged(_mon: IMonitor): void {
     this.syncPulseAnimation();
   }
@@ -129,7 +129,10 @@ export struct StageThinkingRow {
 
   private syncPulseAnimation(): void {
     const shouldPulse: boolean =
-      this.isRowAttached && this.effectiveActiveThinking && !this.shellStore.reducedMotion;
+      this.isRowAttached &&
+      this.effectiveActiveThinking &&
+      !this.shellStore.reducedMotion &&
+      !this.store.isAppInBackground;
     if (!shouldPulse) {
       if (this.pulseRunning || this.pulseOpacity !== 1.0) {
         this.stopPulseAnimation();
@@ -160,7 +163,8 @@ export struct StageThinkingRow {
           duration: durationMs,
           curve: Curve.EaseInOut,
           iterations: -1,
-          playMode: PlayMode.Alternate
+          playMode: PlayMode.Alternate,
+          expectedFrameRateRange: { expected: 30, min: 15, max: 60 }
         },
         (): void => {
           applyThinkingSyncSafely((): void => {

@@ -585,8 +585,9 @@ export struct OrbitAutomationsPage {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: this.currentTargetKey(),
-        focusCooldownMs: 6_000,
+        focusCooldownMs: 8_000,
         pollIntervalMs: this.automationsPollIntervalMs(),
+        maxPollTicks: 10,
         shouldSkip: (): boolean => this.disposed || this.viewMode === 'create',
         onRevalidate: async (): Promise<void> => {
           const host = this.resolvedHostId;
@@ -594,7 +595,6 @@ export struct OrbitAutomationsPage {
             this.applyAutomationsData(emptyAutomationsData());
             return;
           }
-          this.store.reloadHostAsync(host, false);
           await this.refreshFromRpc(false);
           this.autoRevalidate?.update({
             pollIntervalMs: this.automationsPollIntervalMs()
@@ -769,7 +769,8 @@ export struct OrbitAutomationsPage {
     this.rpcInFlightCount = 0;
     this.pendingScheduleRunsSync = false;
     this.detachWindowLifecycleObserver();
-    orbitAutomationSecondClock.setPaused(false);
+    this.store.shellStore.setTextInputFocused(false);
+    orbitAutomationSecondClock.setPaused(this.store.isInBackgroundMode());
     this.autoRevalidate?.dispose();
     this.autoRevalidate = null;
     this.store.shellStore.clearFullScreenSubpageBackHandler(this.subpageBackHandler);

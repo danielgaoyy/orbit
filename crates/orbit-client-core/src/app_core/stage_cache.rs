@@ -2770,7 +2770,7 @@ impl OrbitAppCore {
         // Read the complete persisted local replica timeline so long virtualized conversations export in full.
         let persisted = self
             .store
-            .fetch_replica_timeline_all(agent_id)
+            .fetch_replica_timeline_all_for_host(host_id, agent_id)
             .map_err(|e| format!("failed to load replica timeline for `{agent_id}`: {e}"))?;
 
         let combined = merge_persisted_and_memory_timeline(persisted, mem_events);

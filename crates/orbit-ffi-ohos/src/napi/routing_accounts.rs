@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -8,9 +8,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_task_routing_policy_json(
         &self,
+        env: Env,
         host_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_task_routing_policy_json(&host_id)
         })
     }
@@ -18,31 +19,44 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_task_routing_policy_json(
         &self,
+        env: Env,
         host_id: String,
         policy_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_task_routing_policy_json(&host_id, &policy_json)
         })
     }
 
     #[napi]
-    pub fn resolve_task_route_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn resolve_task_route_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.resolve_task_route_json(&req_json)
         })
     }
 
     #[napi]
-    pub fn list_account_slots_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn list_account_slots_json(
+        &self,
+        env: Env,
+        host_id: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_account_slots_json(&host_id)
         })
     }
 
     #[napi]
-    pub fn create_account_slot_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn create_account_slot_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.create_account_slot_json(&req_json)
         })
     }
@@ -50,11 +64,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn delete_account_slot_json(
         &self,
+        env: Env,
         host_id: String,
         provider: String,
         slot_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.delete_account_slot_json(&host_id, &provider, &slot_id)
         })
     }
@@ -62,11 +77,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn set_default_account_slot_json(
         &self,
+        env: Env,
         host_id: String,
         provider: String,
         slot_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.set_default_account_slot_json(&host_id, &provider, &slot_id)
         })
     }
@@ -74,10 +90,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn set_account_failover_policy_json(
         &self,
+        env: Env,
         host_id: String,
         policy_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.set_account_failover_policy_json(&host_id, &policy_json)
         })
     }
@@ -85,12 +102,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn switch_conversation_account_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         target_slot_id: Option<String>,
         resume_partial_turn: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.switch_conversation_account_json(
                 &host_id,
                 &agent_id,
@@ -103,11 +121,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn reconcile_conversation_failover_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         action: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.reconcile_conversation_failover_json(&host_id, &agent_id, &action)
         })
     }
@@ -115,11 +134,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn refresh_recommended_task_routing_json(
         &self,
+        env: Env,
         host_id: String,
         source_url: Option<String>,
         reset_custom_overrides: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.refresh_recommended_task_routing_json(
                 &host_id,
                 source_url,
@@ -131,10 +151,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_cli_harnesses_json(
         &self,
+        env: Env,
         host_id: String,
         include_acp: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_cli_harnesses_json(&host_id, include_acp)
         })
     }
@@ -142,12 +163,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_cli_harnesses_json(
         &self,
+        env: Env,
         host_id: String,
         harness_ids_json: String,
         include_acp: bool,
         refresh_models: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_cli_harnesses_json(
                 &host_id,
                 &harness_ids_json,
@@ -160,10 +182,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn refresh_provider_models_now_json(
         &self,
+        env: Env,
         host_id: String,
         force_refresh: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.refresh_provider_models_now_json(&host_id, force_refresh)
         })
     }

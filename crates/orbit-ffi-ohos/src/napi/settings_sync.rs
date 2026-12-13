@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -141,12 +141,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn answer_question(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         question_request_id: String,
         answers_json: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.answer_question(&host_id, &agent_id, &question_request_id, &answers_json)
         })
     }
@@ -183,9 +184,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_start_github_device_flow_json(
         &self,
+        env: Env,
         client_id_override: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_start_github_device_flow_json(client_id_override)
         })
     }
@@ -193,10 +195,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_poll_github_device_flow_json(
         &self,
+        env: Env,
         device_code: String,
         client_id_override: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_poll_github_device_flow_json(&device_code, client_id_override)
         })
     }
@@ -204,9 +207,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_login_with_token_json(
         &self,
+        env: Env,
         token: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_login_with_token_json(&token)
         })
     }
@@ -214,16 +218,17 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_unlock_with_passphrase_json(
         &self,
+        env: Env,
         passphrase: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_unlock_with_passphrase_json(&passphrase)
         })
     }
 
     #[napi]
-    pub fn cloud_sync_now_json(&self) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, |facade| facade.cloud_sync_now_json())
+    pub fn cloud_sync_now_json(&self, env: Env) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, |facade| facade.cloud_sync_now_json())
     }
 
     #[napi]
@@ -236,9 +241,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_import_device_link_uri_json(
         &self,
+        env: Env,
         uri: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_import_device_link_uri_json(&uri)
         })
     }
@@ -246,9 +252,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_enable_manual_passphrase_json(
         &self,
+        env: Env,
         passphrase: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_enable_manual_passphrase_json(&passphrase)
         })
     }
@@ -256,9 +263,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cloud_sync_set_manual_passphrase_mode_json(
         &self,
+        env: Env,
         require_manual: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cloud_sync_set_manual_passphrase_mode_json(require_manual)
         })
     }
@@ -287,10 +295,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn register_push_device_json(
         &self,
+        env: Env,
         host_id: String,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.register_push_device_json(&host_id, &req_json)
         })
     }
@@ -298,17 +307,22 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn unregister_push_device_json(
         &self,
+        env: Env,
         host_id: String,
         device_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.unregister_push_device_json(&host_id, &device_id)
         })
     }
 
     #[napi]
-    pub fn list_push_devices_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn list_push_devices_json(
+        &self,
+        env: Env,
+        host_id: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_push_devices_json(&host_id)
         })
     }
@@ -316,10 +330,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn delete_custom_acp_agent_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.delete_custom_acp_agent_json(&host_id, &agent_id)
         })
     }
@@ -327,24 +342,33 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn delete_permission_rule_json(
         &self,
+        env: Env,
         host_id: String,
         rule_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.delete_permission_rule_json(host_id, rule_id)
         })
     }
 
     #[napi]
-    pub fn get_guardian_config_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn get_guardian_config_json(
+        &self,
+        env: Env,
+        host_id: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_guardian_config_json(host_id)
         })
     }
 
     #[napi]
-    pub fn get_router_config_json(&self, host_id: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn get_router_config_json(
+        &self,
+        env: Env,
+        host_id: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_router_config_json(host_id)
         })
     }
@@ -359,10 +383,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_permission_rules_json(
         &self,
+        env: Env,
         host_id: String,
         project_cwd: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_permission_rules_json(host_id, project_cwd)
         })
     }
@@ -382,10 +407,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn refresh_acp_registry_json(
         &self,
+        env: Env,
         host_id: String,
         registry_url: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.refresh_acp_registry_json(&host_id, registry_url)
         })
     }
@@ -393,11 +419,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn register_live_activity_token_json(
         &self,
+        env: Env,
         host_id: String,
         device_id: String,
         live_activity_token: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.register_live_activity_token_json(host_id, device_id, live_activity_token)
         })
     }
@@ -412,11 +439,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn resolve_permissions_batch_json(
         &self,
+        env: Env,
         host_id: String,
         items_json: String,
         decision: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.resolve_permissions_batch_json(host_id, items_json, decision)
         })
     }
@@ -425,6 +453,7 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn resolve_plan_approval_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         permission_request_id: String,
@@ -432,8 +461,8 @@ impl OrbitHarmonyCore {
         edited_plan_markdown: Option<String>,
         feedback: Option<String>,
         target_mode_json: String,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.resolve_plan_approval_json(
                 host_id,
                 agent_id,
@@ -449,11 +478,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn test_acp_agent_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         cwd: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.test_acp_agent_json(&host_id, &agent_id, cwd)
         })
     }
@@ -461,10 +491,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn test_push_notification_json(
         &self,
+        env: Env,
         host_id: String,
         device_id: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.test_push_notification_json(host_id, device_id)
         })
     }
@@ -502,10 +533,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_guardian_config_json(
         &self,
+        env: Env,
         host_id: String,
         config_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_guardian_config_json(host_id, config_json)
         })
     }
@@ -513,12 +545,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_mesh_peer_json(
         &self,
+        env: Env,
         host_id: String,
         registration_id: String,
         label: Option<String>,
         enabled: Option<bool>,
-    ) -> AsyncTask<MobileRpcTask<()>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, ()>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_mesh_peer_json(host_id, registration_id, label, enabled)
         })
     }
@@ -526,40 +559,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_push_preferences_json(
         &self,
+        env: Env,
         host_id: String,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_push_preferences_json(host_id, req_json)
-        })
-    }
-
-    #[napi]
-    pub fn update_router_config_json(
-        &self,
-        host_id: String,
-        config_json: String,
-        external_webhook_secret: Option<String>,
-        activate: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.update_router_config_json(
-                host_id,
-                config_json,
-                external_webhook_secret,
-                activate,
-            )
-        })
-    }
-
-    #[napi]
-    pub fn upgrade_host_daemon_over_wire(
-        &self,
-        host_id: String,
-        target_version: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.upgrade_host_daemon_over_wire(host_id, target_version)
         })
     }
 }

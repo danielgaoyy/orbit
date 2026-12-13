@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_deferred, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -27,8 +27,9 @@ impl OrbitHarmonyCore {
 
     #[napi]
     pub fn terminal_screen_slot_json(&self, host_id: String, slot: u32) -> Result<String> {
+        let normalized_slot = u8::try_from(slot.clamp(1, 250)).unwrap_or(1);
         self.facade
-            .terminal_screen_slot_json(&host_id, slot.max(1) as u8)
+            .terminal_screen_slot_json(&host_id, normalized_slot)
             .map_err(Error::from_reason)
     }
 
@@ -77,14 +78,17 @@ impl OrbitHarmonyCore {
 
     #[napi]
     pub fn start_terminal(&self, host_id: String, cwd: String, cols: u32, rows: u32) {
+        let normalized_cols = u16::try_from(cols.clamp(20, 500)).unwrap_or(80);
+        let normalized_rows = u16::try_from(rows.clamp(4, 200)).unwrap_or(24);
         self.facade
-            .start_terminal(&host_id, &cwd, cols as u16, rows as u16);
+            .start_terminal(&host_id, &cwd, normalized_cols, normalized_rows);
     }
 
     #[napi]
     pub fn attach_terminal(&self, host_id: String, terminal_id: String, slot: u32) {
+        let normalized_slot = u8::try_from(slot.clamp(1, 250)).unwrap_or(1);
         self.facade
-            .attach_terminal(&host_id, &terminal_id, slot as u8);
+            .attach_terminal(&host_id, &terminal_id, normalized_slot);
     }
 
     #[napi]
@@ -99,20 +103,30 @@ impl OrbitHarmonyCore {
 
     #[napi]
     pub fn send_terminal_keys_slot(&self, host_id: String, slot: u32, keys: String) {
+        let normalized_slot = u8::try_from(slot.clamp(1, 250)).unwrap_or(1);
         self.facade
-            .send_terminal_keys_slot(&host_id, slot.max(1) as u8, &keys);
+            .send_terminal_keys_slot(&host_id, normalized_slot, &keys);
     }
 
     #[napi]
     pub fn resize_terminal(&self, host_id: String, cols: u32, rows: u32) {
+        let normalized_cols = u16::try_from(cols.clamp(20, 500)).unwrap_or(80);
+        let normalized_rows = u16::try_from(rows.clamp(4, 200)).unwrap_or(24);
         self.facade
-            .resize_terminal(&host_id, cols as u16, rows as u16);
+            .resize_terminal(&host_id, normalized_cols, normalized_rows);
     }
 
     #[napi]
     pub fn resize_terminal_slot(&self, host_id: String, slot: u32, cols: u32, rows: u32) {
-        self.facade
-            .resize_terminal_slot(&host_id, slot.max(1) as u8, cols as u16, rows as u16);
+        let normalized_slot = u8::try_from(slot.clamp(1, 250)).unwrap_or(1);
+        let normalized_cols = u16::try_from(cols.clamp(20, 500)).unwrap_or(80);
+        let normalized_rows = u16::try_from(rows.clamp(4, 200)).unwrap_or(24);
+        self.facade.resize_terminal_slot(
+            &host_id,
+            normalized_slot,
+            normalized_cols,
+            normalized_rows,
+        );
     }
 
     #[napi]
@@ -142,9 +156,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn create_workspace_entry_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.create_workspace_entry_json(&req_json)
         })
     }
@@ -152,9 +167,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn rename_workspace_entry_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.rename_workspace_entry_json(&req_json)
         })
     }
@@ -162,9 +178,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn delete_workspace_entry_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.delete_workspace_entry_json(&req_json)
         })
     }
@@ -172,11 +189,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_artifacts_json(
         &self,
+        env: Env,
         host_id: String,
         workspace_id: Option<String>,
         agent_id: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_artifacts_json(&host_id, workspace_id, agent_id)
         })
     }
@@ -184,18 +202,23 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn get_artifact_json(
         &self,
+        env: Env,
         host_id: String,
         artifact_id: String,
         version: Option<u32>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.get_artifact_json(&host_id, &artifact_id, version)
         })
     }
 
     #[napi]
-    pub fn upsert_artifact_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn upsert_artifact_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.upsert_artifact_json(&req_json)
         })
     }
@@ -203,10 +226,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn delete_artifact(
         &self,
+        env: Env,
         host_id: String,
         artifact_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.delete_artifact(&host_id, &artifact_id)
         })
     }
@@ -226,12 +250,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_commit_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         message: String,
         amend: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_commit_json(host_id, cwd, message, amend)
         })
     }
@@ -239,10 +264,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_conflicts_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_conflicts_json(host_id, cwd)
         })
     }
@@ -250,14 +276,15 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_create_pr_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         title: String,
         body: String,
         base: Option<String>,
         draft: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_create_pr_json(host_id, cwd, title, body, base, draft)
         })
     }
@@ -265,10 +292,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_generate_commit_message_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_generate_commit_message_json(host_id, cwd)
         })
     }
@@ -276,10 +304,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_pr_status_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_pr_status_json(host_id, cwd)
         })
     }
@@ -287,10 +316,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_rebase_abort_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_rebase_abort_json(host_id, cwd)
         })
     }
@@ -298,10 +328,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_rebase_continue_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_rebase_continue_json(host_id, cwd)
         })
     }
@@ -309,11 +340,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_rebase_skip_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         expected_step: Option<u32>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_rebase_skip_json(host_id, cwd, expected_step)
         })
     }
@@ -321,11 +353,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_rebase_start_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         onto_ref: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_rebase_start_json(host_id, cwd, onto_ref)
         })
     }
@@ -333,10 +366,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_rebase_status_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_rebase_status_json(host_id, cwd)
         })
     }
@@ -352,6 +386,7 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_resolve_conflict_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         path: String,
@@ -359,8 +394,8 @@ impl OrbitHarmonyCore {
         resolution_json: String,
         auto_stage: bool,
         expected_sha256: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_resolve_conflict_json(
                 host_id,
                 cwd,
@@ -376,12 +411,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stage_paths_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         paths: Vec<String>,
         all: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stage_paths_json(host_id, cwd, paths, all)
         })
     }
@@ -389,12 +425,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stash_apply_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         stash_ref: String,
         expected_oid: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stash_apply_json(host_id, cwd, stash_ref, expected_oid)
         })
     }
@@ -402,12 +439,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stash_drop_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         stash_ref: String,
         expected_oid: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stash_drop_json(host_id, cwd, stash_ref, expected_oid)
         })
     }
@@ -415,10 +453,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stash_list_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stash_list_json(host_id, cwd)
         })
     }
@@ -426,12 +465,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stash_pop_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         stash_ref: String,
         expected_oid: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stash_pop_json(host_id, cwd, stash_ref, expected_oid)
         })
     }
@@ -439,12 +479,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_stash_save_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         message: Option<String>,
         include_untracked: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_stash_save_json(host_id, cwd, message, include_untracked)
         })
     }
@@ -452,12 +493,13 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn git_unstage_paths_json(
         &self,
+        env: Env,
         host_id: String,
         cwd: String,
         paths: Vec<String>,
         all: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_unstage_paths_json(host_id, cwd, paths, all)
         })
     }

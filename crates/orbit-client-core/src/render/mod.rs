@@ -758,6 +758,15 @@ fn code_highlight_cache() -> &'static Mutex<CodeHighlightLruCache> {
     CACHE.get_or_init(|| Mutex::new(CodeHighlightLruCache::new()))
 }
 
+/// Clear the global `syntect` highlight LRU cache (invoked on mobile memory pressure).
+pub fn clear_code_highlight_cache() {
+    if let Ok(mut guard) = code_highlight_cache().lock() {
+        guard.entries.clear();
+        guard.order.clear();
+        guard.total_entries = 0;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn code_highlight_cache_len() -> usize {
     code_highlight_cache()

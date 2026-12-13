@@ -1,8 +1,9 @@
-import { UIUtils } from '@kit.ArkUI';
+import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR } from '../../theme/OrbitTokens';
+import { applySyncUiUpdateSafely } from './OrbitSharedModifiers';
 import {
   OrbitSubagentAvatarAsset,
   resolveOrbitSubagentAvatar
@@ -23,14 +24,6 @@ export {
 const BREATH_HALF_CYCLE_MS: number = 600;
 const VISIBLE_AREA_RATIOS: number[] = [0.0, 0.01];
 
-function applyAvatarSyncSafely(mutate: () => void): void {
-  try {
-    UIUtils.applySync(mutate);
-  } catch (_err) {
-    mutate();
-  }
-}
-
 @ReusableV2
 @ComponentV2
 export struct OrbitSubagentAvatar {
@@ -42,6 +35,7 @@ export struct OrbitSubagentAvatar {
   @Param cutoutColor: ResourceColor = ORBIT_COLOR.canvas;
 
   @Local private breathOn: boolean = false;
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private shellStore: OrbitShellStore = orbitRuntime().shellStore;
   private isMounted: boolean = false;
   private isVisible: boolean = true;
@@ -100,7 +94,7 @@ export struct OrbitSubagentAvatar {
     this.stopBreathAnimation(false);
   }
 
-  @Monitor('status', 'shellStore.reducedMotion')
+  @Monitor('status', 'shellStore.reducedMotion', 'store.isAppInBackground')
   onMotionStateChanged(_mon: IMonitor): void {
     this.scheduleBreathSync();
   }
@@ -110,7 +104,7 @@ export struct OrbitSubagentAvatar {
   }
 
   private shouldAnimate(): boolean {
-    return this.isActiveStatus() && !this.shellStore.reducedMotion;
+    return this.isActiveStatus() && !this.shellStore.reducedMotion && !this.store.isAppInBackground;
   }
 
   private syncBreathAnimation(): void {
@@ -135,10 +129,11 @@ export struct OrbitSubagentAvatar {
           duration: duration,
           curve: Curve.EaseInOut,
           iterations: -1,
-          playMode: PlayMode.Alternate
+          playMode: PlayMode.Alternate,
+          expectedFrameRateRange: { expected: 30, min: 15, max: 60 }
         },
         (): void => {
-          applyAvatarSyncSafely((): void => {
+          applySyncUiUpdateSafely((): void => {
             this.breathOn = true;
           });
         }
@@ -161,7 +156,7 @@ export struct OrbitSubagentAvatar {
     try {
       const uiCtx: UIContext = this.getUIContext();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
-        applyAvatarSyncSafely((): void => {
+        applySyncUiUpdateSafely((): void => {
           this.breathOn = false;
         });
       });

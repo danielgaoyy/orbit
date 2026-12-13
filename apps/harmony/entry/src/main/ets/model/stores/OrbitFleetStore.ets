@@ -355,6 +355,74 @@ export function buildOrbitSidebarRows(
   return rows;
 }
 
+function sidebarConversationEqual(
+  a: SidebarConversationDto | null,
+  b: SidebarConversationDto | null
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  const agA = a.agent;
+  const agB = b.agent;
+  return (
+    a.host_id === b.host_id &&
+    a.is_worktree === b.is_worktree &&
+    a.is_pinned === b.is_pinned &&
+    a.is_unread === b.is_unread &&
+    a.seen_seq === b.seen_seq &&
+    agA.agent_id === agB.agent_id &&
+    agA.title === agB.title &&
+    agA.provider === agB.provider &&
+    agA.model === agB.model &&
+    agA.effort === agB.effort &&
+    agA.status.state === agB.status.state &&
+    agA.status_label === agB.status_label &&
+    agA.is_running === agB.is_running &&
+    agA.is_foreground_running === agB.is_foreground_running &&
+    agA.is_background_waiting === agB.is_background_waiting &&
+    agA.has_background_tasks === agB.has_background_tasks &&
+    agA.has_armed_timers === agB.has_armed_timers &&
+    agA.has_running_subagents === agB.has_running_subagents &&
+    agA.has_pending_async_work === agB.has_pending_async_work &&
+    agA.is_awaiting_permission === agB.is_awaiting_permission &&
+    agA.attention === agB.attention &&
+    agA.latest_seq === agB.latest_seq &&
+    agA.updated_at_rfc3339 === agB.updated_at_rfc3339 &&
+    agA.last_human_prompt_at_rfc3339 === agB.last_human_prompt_at_rfc3339 &&
+    (agA.waiting_on?.timers ?? 0) === (agB.waiting_on?.timers ?? 0) &&
+    (agA.waiting_on?.subagents ?? 0) === (agB.waiting_on?.subagents ?? 0) &&
+    (agA.waiting_on?.background_tasks ?? 0) === (agB.waiting_on?.background_tasks ?? 0) &&
+    (agA.waiting_on?.goals ?? 0) === (agB.waiting_on?.goals ?? 0)
+  );
+}
+
+function sidebarProjectEqual(
+  a: SidebarProjectGroupDto | null,
+  b: SidebarProjectGroupDto | null
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.id === b.id &&
+    a.host_id === b.host_id &&
+    a.name === b.name &&
+    a.primary_cwd === b.primary_cwd &&
+    a.git_branch === b.git_branch &&
+    a.pinned_project_id === b.pinned_project_id &&
+    a.is_home_workspace === b.is_home_workspace &&
+    a.sort_weight_ms === b.sort_weight_ms &&
+    a.is_collapsed === b.is_collapsed &&
+    a.conversations.length === b.conversations.length
+  );
+}
+
 function sidebarRowListsEqual(prev: OrbitSidebarRow[], next: OrbitSidebarRow[]): boolean {
   if (prev.length !== next.length) {
     return false;
@@ -366,14 +434,14 @@ function sidebarRowListsEqual(prev: OrbitSidebarRow[], next: OrbitSidebarRow[]):
       a.key !== b.key ||
       a.kind !== b.kind ||
       a.section !== b.section ||
-      a.conv !== b.conv ||
-      a.project !== b.project ||
       a.showWorkspaceHint !== b.showWorkspaceHint ||
       a.indentLeft !== b.indentLeft ||
       a.hiddenCount !== b.hiddenCount ||
       a.isMoreExpanded !== b.isMoreExpanded ||
       a.isProjectCollapsed !== b.isProjectCollapsed ||
-      a.topGapVp !== b.topGapVp
+      a.topGapVp !== b.topGapVp ||
+      !sidebarConversationEqual(a.conv, b.conv) ||
+      !sidebarProjectEqual(a.project, b.project)
     ) {
       return false;
     }

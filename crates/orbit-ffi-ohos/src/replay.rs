@@ -64,9 +64,10 @@ impl Session {
         } else {
             (start + out.replace_from_turn_index).max(window)
         };
-        out.changed_turns = self.turns[(offset - start) as usize..].to_vec();
+        let slice_start = (offset.saturating_sub(start) as usize).min(self.turns.len());
+        out.changed_turns = self.turns[slice_start..].to_vec();
         out.window_start_turn_index = window;
-        out.replace_from_turn_index = offset - window;
+        out.replace_from_turn_index = offset.saturating_sub(window);
         out.has_older_turns |= window > 0;
         out.aux_unchanged = !out.reset && req.since_aux_revision == Some(out.aux_revision);
         if out.aux_unchanged {

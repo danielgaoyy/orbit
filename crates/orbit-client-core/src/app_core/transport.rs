@@ -371,16 +371,29 @@ impl OrbitAppCore {
         };
 
         let active_mesh = self.active_mesh_id();
+        let prefer_relay_immediately = self.network_is_cellular.load(Ordering::Relaxed)
+            || self
+                .last_route_was_relay
+                .read()
+                .ok()
+                .and_then(|m| m.get(host_id).copied())
+                .unwrap_or(false);
+        let smart_options = crate::native::ConnectSmartOptions {
+            prefer_relay_immediately,
+            app_in_background: Some(Arc::clone(&self.app_in_background)),
+        };
+
         let connect_fut = async {
             if !is_local_host
                 && profile.route_mode != HostRouteMode::DirectOnly
                 && has_online_bridge
             {
-                let smart_fut = connect_smart_with_mesh_and_progress(
+                let smart_fut = crate::native::connect_smart_with_options(
                     &profile,
                     &fallback_relays,
                     None,
                     Some(&active_mesh),
+                    smart_options.clone(),
                     &on_phase,
                 );
                 tokio::pin!(smart_fut);
@@ -433,11 +446,12 @@ impl OrbitAppCore {
                     }
                 }
             } else {
-                match connect_smart_with_mesh_and_progress(
+                match crate::native::connect_smart_with_options(
                     &profile,
                     &fallback_relays,
                     None,
                     Some(&active_mesh),
+                    smart_options,
                     &on_phase,
                 )
                 .await
@@ -501,6 +515,12 @@ impl OrbitAppCore {
                     h.reconnect_attempt = 0;
                     h.ssh_heal_attempted = false;
                     h.profile.state = handle.mode;
+                    if let Ok(mut routes) = self.last_route_was_relay.write() {
+                        routes.insert(
+                            host_id.to_string(),
+                            handle.mode == HostConnectionState::OnlineRelay,
+                        );
+                    }
                     h.via_ssh_tunnel = handle.via_ssh_tunnel;
                     h.last_error = None;
                     h.session_gen = h.session_gen.wrapping_add(1);
@@ -515,6 +535,7 @@ impl OrbitAppCore {
                     h.composer_draft_sync_supported = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.composer_draft_sync_supported);
+                    h.composer_drafts_requested_for_gen = false;
                     h.supports_rich_side_sessions = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.supports_rich_side_sessions);
@@ -762,8 +783,8 @@ impl OrbitAppCore {
                     }
                 });
 
-                // Fast SQLite state (`< 2ms`) FIRST so sidebar sessions appear immediately,
-                // followed by orchestration state, filesystem project discovery & background quota probes!
+                // Tier 1 (Immediate): fast SQLite state, active sessions, timelines & pending permissions
+                // so the sidebar and active conversation hydrate in the very first RTT!
                 let _ = handle
                     .send_wire(WireMessage::GetHostSyncState {
                         request_id: Uuid::new_v4(),
@@ -785,93 +806,10 @@ impl OrbitAppCore {
                         parent_agent_id: None,
                     })
                     .await;
-                let draft_sync_ok = self
-                    .hosts
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(host_id).map(|h| h.composer_draft_sync_supported))
-                    .unwrap_or(false);
-                if draft_sync_ok {
-                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
-                }
                 let _ = handle
-                    .send_wire(WireMessage::ListModels {
+                    .send_wire(WireMessage::ListPendingPermissions {
                         request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListTerminals {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListProfiles {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListAcpAgents {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let slots_req = Uuid::new_v4();
-                let routing_req = Uuid::new_v4();
-                if let Ok(mut hosts) = self.hosts.write()
-                    && let Some(h) = hosts.get_mut(host_id)
-                {
-                    if h.background_routing_account_reqs.len() >= 64 {
-                        h.background_routing_account_reqs.clear();
-                    }
-                    h.background_routing_account_reqs.insert(slots_req);
-                    h.background_routing_account_reqs.insert(routing_req);
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListAccountSlots {
-                        request_id: slots_req,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::GetTaskRoutingPolicy {
-                        request_id: routing_req,
-                    })
-                    .await;
-                let list_artifacts_req_id = Uuid::new_v4();
-                if let Ok(mut hosts) = self.hosts.write()
-                    && let Some(h) = hosts.get_mut(host_id)
-                {
-                    if h.unsolicited_unfiltered_artifact_reqs.len() >= 64 {
-                        h.unsolicited_unfiltered_artifact_reqs.clear();
-                    }
-                    h.unsolicited_unfiltered_artifact_reqs
-                        .insert(list_artifacts_req_id);
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListArtifacts {
-                        request_id: list_artifacts_req_id,
-                        workspace_id: None,
                         agent_id: None,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListSchedules {
-                        request_id: Uuid::new_v4(),
-                        include_completed: true,
-                    })
-                    .await;
-                let list_timers_req_id = Uuid::new_v4();
-                if let Ok(mut hosts) = self.hosts.write()
-                    && let Some(h) = hosts.get_mut(host_id)
-                {
-                    if h.background_timer_list_reqs.len() >= 64 {
-                        h.background_timer_list_reqs.clear();
-                    }
-                    h.background_timer_list_reqs.insert(list_timers_req_id);
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListConditionalTimers {
-                        request_id: list_timers_req_id,
-                        agent_id: None,
-                        include_resolved: true,
                     })
                     .await;
                 let _ = handle
@@ -881,83 +819,26 @@ impl OrbitAppCore {
                     })
                     .await;
                 let _ = handle
-                    .send_wire(WireMessage::ListMonitorWatches {
-                        request_id: Uuid::new_v4(),
-                        agent_id: None,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListWorkflowRuns {
-                        request_id: Uuid::new_v4(),
-                        include_completed: true,
-                    })
-                    .await;
-                let active_mesh_id = Some(self.active_mesh_id());
-                let _ = handle
-                    .send_wire(WireMessage::ListConnectedHosts {
-                        request_id: Uuid::new_v4(),
-                        mesh_id: active_mesh_id,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::GetOrchestrationConfig {
+                    .send_wire(WireMessage::ListModels {
                         request_id: Uuid::new_v4(),
                     })
                     .await;
-                let _ = handle
-                    .send_wire(WireMessage::GetKeepAwakeStatus {
-                        request_id: Uuid::new_v4(),
+                let draft_sync_ok = self
+                    .hosts
+                    .write()
+                    .ok()
+                    .and_then(|mut g| {
+                        let h = g.get_mut(host_id)?;
+                        if h.composer_draft_sync_supported && !h.composer_drafts_requested_for_gen {
+                            h.composer_drafts_requested_for_gen = true;
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
                     })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListOrchestrationSkills {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let bg_skills_req_id = Uuid::new_v4();
-                let mut send_quota_refresh = true;
-                if let Ok(mut hosts) = self.hosts.write()
-                    && let Some(h) = hosts.get_mut(host_id)
-                {
-                    if h.background_managed_skills_reqs.len() >= 64 {
-                        h.background_managed_skills_reqs.clear();
-                    }
-                    h.background_managed_skills_reqs.insert(bg_skills_req_id);
-                    send_quota_refresh = should_send_quota_refresh(
-                        &mut h.last_quota_refresh_sent_at,
-                        std::time::Instant::now(),
-                        CONNECT_QUOTA_REFRESH_COOLDOWN,
-                    );
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListManagedSkills {
-                        request_id: bg_skills_req_id,
-                        cwd: None,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListPendingPermissions {
-                        request_id: Uuid::new_v4(),
-                        agent_id: None,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListProviderModels {
-                        request_id: Uuid::new_v4(),
-                        force_refresh: false,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::DiscoverProjects {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                if send_quota_refresh {
-                    let _ = handle
-                        .send_wire(WireMessage::RefreshQuotas {
-                            request_id: Uuid::new_v4(),
-                        })
-                        .await;
+                    .unwrap_or(false);
+                if draft_sync_ok {
+                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
                 }
 
                 for (agent_id, since_seq) in resub_timelines {
@@ -1006,6 +887,194 @@ impl OrbitAppCore {
 
                 self.flush_host_outbox(host_id);
                 self.schedule_cloud_auto_sync(true);
+
+                // Tier 2 (Secondary metadata, automations, filesystem discovery & quota probes):
+                // Deferred slightly on mobile so Tier-1 chat & sidebar frames never queue behind
+                // 16 secondary RPCs over high-RTT E2EE relays.
+                let tier2_core = Arc::clone(self);
+                let tier2_handle = handle.clone();
+                let tier2_host_id = host_id.to_string();
+                let active_mesh_id = Some(self.active_mesh_id());
+                let send_tier2 = async move {
+                    if cfg!(any(
+                        target_os = "ios",
+                        target_os = "android",
+                        target_env = "ohos"
+                    )) {
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        if tier2_core.app_in_background.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let still_same_gen = tier2_core
+                            .hosts
+                            .read()
+                            .ok()
+                            .and_then(|g| {
+                                g.get(&tier2_host_id)
+                                    .map(|h| h.session_gen == conn_gen && h.session.is_some())
+                            })
+                            .unwrap_or(false);
+                        if !still_same_gen {
+                            return;
+                        }
+                    }
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListTerminals {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListProfiles {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListAcpAgents {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let slots_req = Uuid::new_v4();
+                    let routing_req = Uuid::new_v4();
+                    let list_artifacts_req_id = Uuid::new_v4();
+                    let list_timers_req_id = Uuid::new_v4();
+                    let bg_skills_req_id = Uuid::new_v4();
+                    let mut send_quota_refresh = false;
+                    let quota_cooldown = if cfg!(any(
+                        target_os = "ios",
+                        target_os = "android",
+                        target_env = "ohos"
+                    )) {
+                        MOBILE_CONNECT_QUOTA_REFRESH_COOLDOWN
+                    } else {
+                        CONNECT_QUOTA_REFRESH_COOLDOWN
+                    };
+                    if let Ok(mut hosts) = tier2_core.hosts.write()
+                        && let Some(h) = hosts.get_mut(&tier2_host_id)
+                    {
+                        if h.session_gen != conn_gen {
+                            return;
+                        }
+                        if h.background_routing_account_reqs.len() >= 64 {
+                            h.background_routing_account_reqs.clear();
+                        }
+                        h.background_routing_account_reqs.insert(slots_req);
+                        h.background_routing_account_reqs.insert(routing_req);
+                        if h.unsolicited_unfiltered_artifact_reqs.len() >= 64 {
+                            h.unsolicited_unfiltered_artifact_reqs.clear();
+                        }
+                        h.unsolicited_unfiltered_artifact_reqs
+                            .insert(list_artifacts_req_id);
+                        if h.background_timer_list_reqs.len() >= 64 {
+                            h.background_timer_list_reqs.clear();
+                        }
+                        h.background_timer_list_reqs.insert(list_timers_req_id);
+                        if h.background_managed_skills_reqs.len() >= 64 {
+                            h.background_managed_skills_reqs.clear();
+                        }
+                        h.background_managed_skills_reqs.insert(bg_skills_req_id);
+                        send_quota_refresh = should_send_quota_refresh(
+                            &mut h.last_quota_refresh_sent_at,
+                            std::time::Instant::now(),
+                            quota_cooldown,
+                        );
+                    }
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListAccountSlots {
+                            request_id: slots_req,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::GetTaskRoutingPolicy {
+                            request_id: routing_req,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListArtifacts {
+                            request_id: list_artifacts_req_id,
+                            workspace_id: None,
+                            agent_id: None,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListSchedules {
+                            request_id: Uuid::new_v4(),
+                            include_completed: true,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListConditionalTimers {
+                            request_id: list_timers_req_id,
+                            agent_id: None,
+                            include_resolved: true,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListMonitorWatches {
+                            request_id: Uuid::new_v4(),
+                            agent_id: None,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListWorkflowRuns {
+                            request_id: Uuid::new_v4(),
+                            include_completed: true,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListConnectedHosts {
+                            request_id: Uuid::new_v4(),
+                            mesh_id: active_mesh_id,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::GetOrchestrationConfig {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::GetKeepAwakeStatus {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListOrchestrationSkills {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListManagedSkills {
+                            request_id: bg_skills_req_id,
+                            cwd: None,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::ListProviderModels {
+                            request_id: Uuid::new_v4(),
+                            force_refresh: false,
+                        })
+                        .await;
+                    let _ = tier2_handle
+                        .send_wire(WireMessage::DiscoverProjects {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                    if send_quota_refresh {
+                        let _ = tier2_handle
+                            .send_wire(WireMessage::RefreshQuotas {
+                                request_id: Uuid::new_v4(),
+                            })
+                            .await;
+                    }
+                };
+                if cfg!(any(
+                    target_os = "ios",
+                    target_os = "android",
+                    target_env = "ohos"
+                )) {
+                    self.runtime.spawn(send_tier2);
+                } else {
+                    send_tier2.await;
+                }
 
                 // Wake any disconnected/LAN-isolated peers that can now bridge through this host,
                 // and ensure the account-wide zero-config fleet relay/mesh fabric is converging.
@@ -1108,8 +1177,10 @@ impl OrbitAppCore {
                     h.latest_git_status_by_repo_root.clear();
                 }
 
-                if cfg!(any(target_os = "macos", target_os = "linux"))
-                    && !h.ssh_heal_attempted
+                if cfg!(all(
+                    any(target_os = "macos", target_os = "linux"),
+                    not(target_env = "ohos")
+                )) && !h.ssh_heal_attempted
                     && let Some(ref alias) = h.profile.ssh_alias
                     && !alias.trim().is_empty()
                     && (is_identity_mismatch || h.reconnect_attempt == 1)
@@ -1117,12 +1188,30 @@ impl OrbitAppCore {
                     h.ssh_heal_attempted = true;
                     ssh_self_heal_alias = Some(alias.trim().to_string());
                 } else {
-                    backoff_ms = Some(match h.reconnect_attempt {
-                        1 => 2000,
-                        2 => 4000,
-                        3 => 7000,
-                        _ => 12000,
-                    });
+                    let base_ms: u64 = if cfg!(any(
+                        target_os = "ios",
+                        target_os = "android",
+                        target_env = "ohos"
+                    )) {
+                        match h.reconnect_attempt {
+                            1 => 2_000,
+                            2 => 4_000,
+                            3 => 8_000,
+                            4 => 16_000,
+                            5 => 32_000,
+                            _ => 60_000,
+                        }
+                    } else {
+                        match h.reconnect_attempt {
+                            1 => 2_000,
+                            2 => 4_000,
+                            3 => 7_000,
+                            _ => 12_000,
+                        }
+                    };
+                    let jitter_ms =
+                        (unix_ms_now() % 750) + (u64::from(h.reconnect_attempt) * 37 % 250);
+                    backoff_ms = Some(base_ms.saturating_add(jitter_ms));
                 }
             }
         } else {
@@ -1273,6 +1362,11 @@ impl OrbitAppCore {
     }
 
     pub(super) fn schedule_reconnect(self: &Arc<Self>, host_id: String, delay_ms: u64) {
+        if self.app_in_background.load(Ordering::Relaxed)
+            || !self.network_online.load(Ordering::Relaxed)
+        {
+            return;
+        }
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(&host_id)
         {
@@ -1284,6 +1378,8 @@ impl OrbitAppCore {
         let core = Arc::clone(self);
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let paused = core.app_in_background.load(Ordering::Relaxed)
+                || !core.network_online.load(Ordering::Relaxed);
             let still_disconnected = core
                 .hosts
                 .write()
@@ -1292,7 +1388,8 @@ impl OrbitAppCore {
                     let h = g.get_mut(&host_id)?;
                     h.reconnect_scheduled = false;
                     Some(
-                        h.profile.state == HostConnectionState::Disconnected
+                        !paused
+                            && h.profile.state == HostConnectionState::Disconnected
                             && h.session.is_none()
                             && !h.connecting_in_flight,
                     )
@@ -1635,55 +1732,69 @@ impl OrbitAppCore {
             self.dispatch_wire(host_id, msg);
             return;
         }
-        if let Ok(mut hosts) = self.hosts.write()
-            && let Some(h) = hosts.get_mut(host_id)
-        {
-            if matches!(
-                msg,
-                WireMessage::AttachTerminal { .. }
-                    | WireMessage::SubscribeTimeline { .. }
-                    | WireMessage::SubscribeProviderSubagent { .. }
-                    | WireMessage::GetGitDiff { .. }
-                    | WireMessage::GetGitStatus { .. }
-                    | WireMessage::GetWorkspaceBoard { .. }
-                    | WireMessage::InspectGitRepos { .. }
-                    | WireMessage::ListAcpAgents { .. }
-                    | WireMessage::ListDirectory { .. }
-                    | WireMessage::ListPendingPermissions { .. }
-                    | WireMessage::ListProviderModels { .. }
-                    | WireMessage::ListProviderSubagents { .. }
-                    | WireMessage::ListScheduleRuns { .. }
-                    | WireMessage::ListWorkspaceEvents { .. }
-                    | WireMessage::ListWorkspaceFiles { .. }
-                    | WireMessage::ListWorkspaceScripts { .. }
-                    | WireMessage::RefreshQuotas { .. }
-                    | WireMessage::GetTaskRoutingPolicy { .. }
-                    | WireMessage::ListCliHarnesses { .. }
-                    | WireMessage::ResolveTaskRoute { .. }
-                    | WireMessage::ListAccountSlots { .. }
-            ) {
+        let is_transient = matches!(
+            msg,
+            WireMessage::AttachTerminal { .. }
+                | WireMessage::SubscribeTimeline { .. }
+                | WireMessage::SubscribeProviderSubagent { .. }
+                | WireMessage::GetGitDiff { .. }
+                | WireMessage::GetGitStatus { .. }
+                | WireMessage::GetWorkspaceBoard { .. }
+                | WireMessage::InspectGitRepos { .. }
+                | WireMessage::ListAcpAgents { .. }
+                | WireMessage::ListDirectory { .. }
+                | WireMessage::ListPendingPermissions { .. }
+                | WireMessage::ListProviderModels { .. }
+                | WireMessage::ListProviderSubagents { .. }
+                | WireMessage::ListScheduleRuns { .. }
+                | WireMessage::ListWorkspaceEvents { .. }
+                | WireMessage::ListWorkspaceFiles { .. }
+                | WireMessage::ListWorkspaceScripts { .. }
+                | WireMessage::RefreshQuotas { .. }
+                | WireMessage::GetTaskRoutingPolicy { .. }
+                | WireMessage::ListCliHarnesses { .. }
+                | WireMessage::ResolveTaskRoute { .. }
+                | WireMessage::ListAccountSlots { .. }
+        );
+        if is_transient {
+            if let Ok(mut hosts) = self.hosts.write()
+                && let Some(h) = hosts.get_mut(host_id)
+            {
                 if let Some(handle) = h.session.clone() {
                     drop(hosts);
                     self.enqueue_handle_wire(handle, msg);
                 } else {
                     h.transient_requests.push(msg);
                 }
-                return;
             }
-            let result = msg
-                .to_json_string()
-                .map_err(orbit_store::StoreError::from)
-                .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
-            if let Err(error) = result {
+            return;
+        }
+        let host_exists = self
+            .hosts
+            .read()
+            .ok()
+            .is_some_and(|hosts| hosts.contains_key(host_id));
+        if !host_exists {
+            return;
+        }
+        // Perform JSON serialization and SQLite outbox persistence OUTSIDE `self.hosts.write()`
+        // so disk I/O never stalls UI readers or incoming wire handlers.
+        let result = msg
+            .to_json_string()
+            .map_err(orbit_store::StoreError::from)
+            .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
+        if let Err(error) = result {
+            if let Ok(mut hosts) = self.hosts.write()
+                && let Some(h) = hosts.get_mut(host_id)
+            {
                 h.last_error = Some(error.to_string());
-                drop(hosts);
-                tracing::warn!(%host_id,%error,"could not queue host request");
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_owned(),
-                });
-                return;
             }
+            tracing::warn!(%host_id, %error, "could not queue host request");
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: host_id.to_owned(),
+            });
+            return;
         }
         self.flush_host_outbox(host_id);
     }
@@ -1964,11 +2075,19 @@ impl OrbitAppCore {
     pub fn on_app_foreground(self: &Arc<Self>) {
         type ConnectedRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
 
+        self.app_in_background.store(false, Ordering::Release);
+        let had_bg_changes = self.pending_bg_resync.swap(false, Ordering::AcqRel);
+        let is_online = self.network_online.load(Ordering::Relaxed);
+
         let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
         let mut connected: Vec<ConnectedRefresh> = Vec::new();
+        let mut resync_hosts: Vec<(String, Option<String>)> = Vec::new();
 
         if let Ok(mut guard) = self.hosts.write() {
             for (host_id, h) in guard.iter_mut() {
+                if had_bg_changes {
+                    resync_hosts.push((host_id.clone(), h.active_timeline_agent_id.clone()));
+                }
                 if let Some(ref handle) = h.session
                     && h.profile.state != HostConnectionState::Disconnected
                 {
@@ -1986,7 +2105,7 @@ impl OrbitAppCore {
                         h.is_local,
                         resubs,
                     ));
-                } else {
+                } else if is_online {
                     h.reconnect_attempt = 0;
                     h.ssh_heal_attempted = false;
                     if !h.connecting_in_flight {
@@ -1997,6 +2116,23 @@ impl OrbitAppCore {
                     {
                         reconnect_ids.push((host_id.clone(), true));
                     }
+                }
+            }
+        }
+
+        if had_bg_changes {
+            self.emit(|revision| CoreNotification::FleetChanged { revision });
+            for (hid, active_agent) in resync_hosts {
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: hid.clone(),
+                });
+                if let Some(agent_id) = active_agent {
+                    self.emit(|revision| CoreNotification::TimelineChanged {
+                        revision,
+                        host_id: hid,
+                        agent_id,
+                    });
                 }
             }
         }
@@ -2065,25 +2201,51 @@ impl OrbitAppCore {
                 }
             });
         }
-        self.schedule_cloud_auto_sync(true);
+        if is_online {
+            self.schedule_cloud_auto_sync(true);
+        }
     }
 
-    /// Invoked when a mobile client enters background: flushes queued replica writes and
-    /// performs a passive SQLite WAL checkpoint without dropping active WebSocket / Noise E2EE sessions.
+    /// Invoked when a mobile client enters background: pauses UI emissions, background pollers,
+    /// reconnect timers, and idle keepalive pings, then flushes queued replica writes and runs a
+    /// passive SQLite WAL checkpoint without dropping active Noise E2EE sessions.
     pub fn on_app_background(&self) {
+        self.app_in_background.store(true, Ordering::Release);
         self.replica_writer.flush_sync();
         let _ = self.store.checkpoint_passive();
     }
 
-    /// Invoked when mobile network reachability changes (e.g. Wi-Fi <-> Cellular):
-    /// - Resets `reconnect_attempt = 0` across all hosts.
-    /// - Preempts any stalled in-flight connection attempts and reconnects disconnected hosts.
-    /// - Verifies connected non-local hosts with a `Ping` + 4s inbound liveness check so
-    ///   half-open LAN/TUN sockets flip to E2EE Relay promptly.
+    /// Invoked when mobile network reachability changes (e.g. Wi-Fi <-> Cellular).
     pub fn on_network_changed(self: &Arc<Self>) {
+        self.on_network_state_changed_inner(true, false, true);
+    }
+
+    /// Reachability- and bearer-aware mobile network transition handler:
+    /// - When offline (`is_online == false`), suppresses reconnect dials to save battery.
+    /// - Preserves cold-start handshakes younger than `1.5s` when bearer did not change.
+    /// - Passes `is_cellular` into Happy Eyeballs routing so cellular connects race Relay at `0ms`.
+    pub fn on_network_state_changed(self: &Arc<Self>, is_online: bool, is_cellular: bool) {
+        self.on_network_state_changed_inner(is_online, is_cellular, false);
+    }
+
+    fn on_network_state_changed_inner(
+        self: &Arc<Self>,
+        is_online: bool,
+        is_cellular: bool,
+        force_preempt_young: bool,
+    ) {
         type ConnectedNetRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
 
-        let mut reconnect_ids: Vec<String> = Vec::new();
+        let prev_cellular = self
+            .network_is_cellular
+            .swap(is_cellular, Ordering::Relaxed);
+        self.network_online.store(is_online, Ordering::Release);
+        if !is_online || self.app_in_background.load(Ordering::Relaxed) {
+            return;
+        }
+        let bearer_changed = prev_cellular != is_cellular;
+
+        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
         let mut connected: Vec<ConnectedNetRefresh> = Vec::new();
 
         if let Ok(mut guard) = self.hosts.write() {
@@ -2107,14 +2269,20 @@ impl OrbitAppCore {
                         h.is_local,
                         resubs,
                     ));
-                } else {
-                    reconnect_ids.push(host_id.clone());
+                } else if !h.connecting_in_flight {
+                    reconnect_ids.push((host_id.clone(), false));
+                } else if force_preempt_young
+                    || bearer_changed
+                    || h.connect_started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
+                    reconnect_ids.push((host_id.clone(), true));
                 }
             }
         }
 
-        for host_id in reconnect_ids {
-            self.connect_host_async_with_options(host_id, true);
+        for (host_id, force_preempt) in reconnect_ids {
+            self.connect_host_async_with_options(host_id, force_preempt);
         }
 
         for (host_id, handle, conn_gen, is_local, resubs) in connected {

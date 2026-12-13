@@ -224,6 +224,7 @@ pub(super) fn upsert_pending_config_guard(
 
 pub(super) fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
     h.composer_draft_sync_supported = false;
+    h.composer_drafts_requested_for_gen = false;
     h.supports_rich_side_sessions = false;
     h.last_sent_composer_draft.clear();
     // Reset cached revision watermarks while keeping scopes in `synced_composer_drafts` so the
@@ -733,6 +734,7 @@ pub(super) struct HostMemoryState {
     pub(super) daemon_protocol_version: Option<u32>,
     pub(super) supports_safe_queue_flush: bool,
     pub(super) composer_draft_sync_supported: bool,
+    pub(super) composer_drafts_requested_for_gen: bool,
     pub(super) supports_rich_side_sessions: bool,
     pub(super) synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
     pub(super) composer_draft_client_seq: HashMap<String, u64>,
@@ -1094,6 +1096,7 @@ impl HostMemoryState {
             daemon_protocol_version: None,
             supports_safe_queue_flush: false,
             composer_draft_sync_supported: false,
+            composer_drafts_requested_for_gen: false,
             supports_rich_side_sessions: false,
             synced_composer_drafts: HashMap::new(),
             composer_draft_client_seq: HashMap::new(),
@@ -1620,6 +1623,43 @@ impl HostMemoryState {
                 self.subscribed_provider_subagents.remove(&k);
                 to_remove -= 1;
             }
+        }
+    }
+
+    pub(super) fn trim_for_memory_pressure(&mut self, critical: bool) {
+        let keep_agent = self.active_timeline_agent_id.clone().unwrap_or_default();
+        let agents = &self.agents;
+        let is_active = |agent_id: &str| -> bool {
+            agents.get(agent_id).is_some_and(|a| {
+                matches!(
+                    a.status,
+                    AgentStatus::Initializing
+                        | AgentStatus::Running { .. }
+                        | AgentStatus::AutonomousWakeup { .. }
+                        | AgentStatus::Waiting { .. }
+                        | AgentStatus::AwaitingPermission { .. }
+                )
+            })
+        };
+        self.stage_cache
+            .retain(|id, _| id.as_str() == keep_agent.as_str() || (!critical && is_active(id)));
+        self.stage_access_order
+            .retain(|id| self.stage_cache.contains_key(id.as_str()));
+        self.stage_dirty
+            .retain(|id, _| self.stage_cache.contains_key(id.as_str()));
+        self.timelines.retain(|id, _| {
+            id.as_str() == keep_agent.as_str()
+                || id.starts_with("opt_")
+                || (!critical && is_active(id))
+        });
+        if critical {
+            self.git_diffs.clear();
+            self.workspace_files.clear();
+            self.workspace_boards.clear();
+            self.provider_subagent_timelines.clear();
+            self.provider_subagent_access_order.clear();
+        } else {
+            self.enforce_memory_cache_bounds(&keep_agent);
         }
     }
 

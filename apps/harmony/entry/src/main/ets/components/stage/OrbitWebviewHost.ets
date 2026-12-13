@@ -75,19 +75,18 @@ export struct OrbitWebviewHost {
   @Computed
   get effectiveHtml(): string {
     const isDark: boolean = this.store.palette.isDark;
-    const safeBottomVp: number = this.store.safeBottomVp;
     const activeSvg: string = this.themedDiagramSvg.length > 0
       ? this.themedDiagramSvg
       : this.diagramSvg;
     if (activeSvg.length > 0) {
-      return buildDiagramLightboxHtml(activeSvg, isDark, safeBottomVp);
+      return buildDiagramLightboxHtml(activeSvg, isDark, 0);
     }
     if (this.kind === 'math' && this.sourceText.length > 0 && this.htmlContent.length > 0) {
       return buildMathLightboxHtml(
         this.sourceText,
         extractMathMlFromLightboxHtml(this.htmlContent),
         isDark,
-        safeBottomVp
+        0
       );
     }
     if (this.htmlContent.length > 0) {

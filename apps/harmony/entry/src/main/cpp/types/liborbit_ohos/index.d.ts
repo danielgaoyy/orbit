@@ -230,6 +230,7 @@ export class OrbitHarmonyCore {
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
   getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;
+  askSideQuestionAsync(reqJson: string, callback: (err: Error | null, payloadJson: string) => void): Promise<string>;
   warmSideSessionJson(reqJson: string): Promise<string>;
   cancelSideQuestion(hostId: string, requestId: string): Promise<void>;
   getSideQuestionThreadJson(hostId: string, agentId: string | null | undefined, cwd: string): Promise<string | null>;
@@ -238,6 +239,9 @@ export class OrbitHarmonyCore {
   syncComposerDraftJson(reqJson: string): void;
   syncedComposerDraftJson(hostId: string, scopeKey: string): string | null;
   listSyncedComposerDraftsJson(hostId: string): string;
+  onAppBackgroundAsync(): Promise<void>;
+  onNetworkStateChanged(isOnline: boolean, isCellular: boolean): void;
+  onMemoryPressure(level: number): void;
   debugReplayStageDeltasJson(hostId: string, agentId: string, framesJson: string): void;
   markAgentRead(hostId: string, agentId: string): void;
   prewarmProviderSubagentTimeline(hostId: string, parentAgentId: string, subagentId: string, onlyIfEmpty: boolean): boolean;

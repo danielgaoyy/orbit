@@ -154,6 +154,14 @@ fn global_diagram_cache() -> &'static Mutex<DiagramLruCache> {
     CACHE.get_or_init(|| Mutex::new(DiagramLruCache::new(DIAGRAM_CACHE_CAPACITY)))
 }
 
+/// Clear the global diagram SVG LRU cache (invoked on mobile memory pressure).
+pub fn clear_diagram_render_cache() {
+    if let Ok(mut guard) = global_diagram_cache().lock() {
+        guard.entries.clear();
+        guard.order.clear();
+    }
+}
+
 /// Render a diagram (`Mermaid`, `Graphviz`, or sanitized `Svg`) to theme-aware vector SVG.
 pub fn render_diagram(req: &RenderDiagramRequest) -> RenderDiagramView {
     if req.source.len() > MAX_DIAGRAM_SOURCE_BYTES {

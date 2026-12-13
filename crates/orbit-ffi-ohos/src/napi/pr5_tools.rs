@@ -1,18 +1,24 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
 #[napi]
 impl OrbitHarmonyCore {
     #[napi]
-    pub fn git_push_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| facade.git_push_json(&req_json))
+    pub fn git_push_json(&self, env: Env, req_json: String) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.git_push_json(&req_json)
+        })
     }
 
     #[napi]
-    pub fn git_discard_files_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn git_discard_files_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.git_discard_files_json(&req_json)
         })
     }
@@ -48,11 +54,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn archive_workspace_v2_json(
         &self,
+        env: Env,
         host_id: String,
         workspace_id: String,
         keep_agents_unclassified: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.archive_workspace_v2_json(&host_id, &workspace_id, keep_agents_unclassified)
         })
     }
@@ -60,10 +67,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn unarchive_workspace_json(
         &self,
+        env: Env,
         host_id: String,
         workspace_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.unarchive_workspace_json(&host_id, &workspace_id)
         })
     }
@@ -71,11 +79,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn rename_workspace_confirmed_json(
         &self,
+        env: Env,
         host_id: String,
         workspace_id: String,
         title: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.rename_workspace_confirmed_json(&host_id, &workspace_id, &title)
         })
     }
@@ -114,9 +123,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn update_workspace_board_cas_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_workspace_board_cas_json(&req_json)
         })
     }

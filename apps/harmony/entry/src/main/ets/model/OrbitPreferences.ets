@@ -97,6 +97,15 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
   private flushGen: number = 0;
   private pendingFlushLabels: string[] = [];
   private pendingFlushFailureCallbacks: Array<() => void> = [];
+  private cachedPushPrefsMap: Record<string, PushPreferencesDto> | null = null;
+  private cachedPaLastVisitMap: Record<string, number> | null = null;
+  private cachedHostDefaultAgentPrefsMap: Record<string, OrbitHostDefaultAgentPrefs> | null = null;
+
+  private clearInMemoryMapCaches(): void {
+    this.cachedPushPrefsMap = null;
+    this.cachedPaLastVisitMap = null;
+    this.cachedHostDefaultAgentPrefsMap = null;
+  }
 
   public init(context: common.Context): void {
     if (this.prefs !== null) {
@@ -105,6 +114,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     try {
       this.prefs = preferences.getPreferencesSync(context, { name: PREFS_NAME });
       this.hasUnflushedWrite = false;
+      this.clearInMemoryMapCaches();
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to initialize preferences', err as Object);
     }
@@ -112,6 +122,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
 
   public bindTestBackend(backend: OrbitKeyValuePrefsBackend | null): void {
     this.testBackend = backend;
+    this.clearInMemoryMapCaches();
   }
 
   public flushNow(): void {
@@ -319,13 +330,18 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (this.prefs === null) {
       return {};
     }
+    if (this.cachedPushPrefsMap !== null) {
+      return this.cachedPushPrefsMap;
+    }
     try {
       const raw = this.prefs.getSync(KEY_PUSH_PREFS_BY_HOST, '') as string;
       if (typeof raw !== 'string' || raw.trim().length === 0) {
-        return {};
+        this.cachedPushPrefsMap = {};
+        return this.cachedPushPrefsMap;
       }
       const parsed = JSON.parse(raw) as Record<string, PushPreferencesDto>;
-      return parsed !== null && typeof parsed === 'object' ? parsed : {};
+      this.cachedPushPrefsMap = parsed !== null && typeof parsed === 'object' ? parsed : {};
+      return this.cachedPushPrefsMap;
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to read push preferences map', err as Object);
       return {};
@@ -348,6 +364,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
         notify_timer_fired: nextPrefs.notify_timer_fired === true,
         include_message_preview: nextPrefs.include_message_preview === true
       };
+      this.cachedPushPrefsMap = map;
       this.writePrefsOnlyStringSync(KEY_PUSH_PREFS_BY_HOST, JSON.stringify(map), 'push preferences map');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save push preferences map', err as Object);
@@ -358,13 +375,18 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (this.prefs === null) {
       return {};
     }
+    if (this.cachedPaLastVisitMap !== null) {
+      return this.cachedPaLastVisitMap;
+    }
     try {
       const raw = this.prefs.getSync(KEY_PA_LAST_VISIT_MAP, '') as string;
       if (typeof raw !== 'string' || raw.trim().length === 0) {
-        return {};
+        this.cachedPaLastVisitMap = {};
+        return this.cachedPaLastVisitMap;
       }
       const parsed = JSON.parse(raw) as Record<string, number>;
-      return parsed !== null && typeof parsed === 'object' ? parsed : {};
+      this.cachedPaLastVisitMap = parsed !== null && typeof parsed === 'object' ? parsed : {};
+      return this.cachedPaLastVisitMap;
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to read PA last-visit map', err as Object);
       return {};
@@ -399,6 +421,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
         return;
       }
       map[compositeKey] = stamped;
+      this.cachedPaLastVisitMap = map;
       this.writePrefsOnlyStringSync(KEY_PA_LAST_VISIT_MAP, JSON.stringify(map), 'PA last-visit map');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save PA last-visit map', err as Object);
@@ -768,13 +791,18 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     if (!this.hasStorage()) {
       return {};
     }
+    if (this.cachedHostDefaultAgentPrefsMap !== null) {
+      return this.cachedHostDefaultAgentPrefsMap;
+    }
     try {
       const raw = this.readStringSync(KEY_HOST_DEFAULT_AGENT_PREFS, '');
       if (raw.trim().length === 0) {
-        return {};
+        this.cachedHostDefaultAgentPrefsMap = {};
+        return this.cachedHostDefaultAgentPrefsMap;
       }
       const parsed = JSON.parse(raw) as Record<string, OrbitHostDefaultAgentPrefs>;
-      return parsed !== null && typeof parsed === 'object' ? parsed : {};
+      this.cachedHostDefaultAgentPrefsMap = parsed !== null && typeof parsed === 'object' ? parsed : {};
+      return this.cachedHostDefaultAgentPrefsMap;
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to read host default agent prefs map', err as Object);
       return {};
@@ -807,6 +835,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
         model: next.model.trim(),
         effort: next.effort.trim()
       };
+      this.cachedHostDefaultAgentPrefsMap = map;
       this.writeStringSync(KEY_HOST_DEFAULT_AGENT_PREFS, JSON.stringify(map), 'host default agent prefs');
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save host default agent prefs', err as Object);

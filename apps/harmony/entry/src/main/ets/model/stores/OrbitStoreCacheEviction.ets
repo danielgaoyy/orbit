@@ -22,7 +22,12 @@ export function isScopeKeyForHost(key: string, hostId: string): boolean {
   if (cleanHost.length === 0 || key.length === 0) {
     return false;
   }
-  if (key === cleanHost || key === `draft::${cleanHost}` || key.startsWith(`${cleanHost}::`)) {
+  if (
+    key === cleanHost ||
+    key === `draft::${cleanHost}` ||
+    key.startsWith(`${cleanHost}::`) ||
+    key.startsWith(`${cleanHost}|`)
+  ) {
     return true;
   }
   if (key.startsWith('[') && key.endsWith(']')) {
@@ -36,7 +41,8 @@ export function isScopeKeyForHost(key: string, hostId: string): boolean {
             if (
               item === cleanHost ||
               item === `draft::${cleanHost}` ||
-              item.startsWith(`${cleanHost}::`)
+              item.startsWith(`${cleanHost}::`) ||
+              item.startsWith(`${cleanHost}|`)
             ) {
               return true;
             }

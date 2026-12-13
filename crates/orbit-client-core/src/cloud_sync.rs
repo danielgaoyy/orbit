@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orbit_crypto::{
@@ -1599,7 +1600,7 @@ pub enum DevicePollOutcome {
 
 #[derive(Debug, Clone)]
 pub struct GitHubCloudClient {
-    http: Result<reqwest::Client, String>,
+    http: Arc<OnceLock<Result<reqwest::Client, String>>>,
     web_base: String,
     api_base: String,
 }
@@ -1616,27 +1617,29 @@ impl GitHubCloudClient {
     }
 
     pub fn with_bases(web_base: impl Into<String>, api_base: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .user_agent(USER_AGENT)
-            .build()
-            .or_else(|_| {
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(25))
-                    .user_agent(USER_AGENT)
-                    .build()
-            })
-            .map_err(|e| format!("failed to initialize HTTP client: {e}"));
         Self {
-            http,
+            http: Arc::new(OnceLock::new()),
             web_base: web_base.into().trim_end_matches('/').to_string(),
             api_base: api_base.into().trim_end_matches('/').to_string(),
         }
     }
 
     fn http_client(&self) -> Result<&reqwest::Client, CloudSyncError> {
-        self.http
+        let initialized = self.http.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(25))
+                .user_agent(USER_AGENT)
+                .build()
+                .or_else(|_| {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(25))
+                        .user_agent(USER_AGENT)
+                        .build()
+                })
+                .map_err(|e| format!("failed to initialize HTTP client: {e}"))
+        });
+        initialized
             .as_ref()
             .map_err(|e| CloudSyncError::Http(e.clone()))
     }

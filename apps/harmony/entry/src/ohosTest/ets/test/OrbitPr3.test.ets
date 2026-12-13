@@ -236,6 +236,7 @@ export default function orbitPr3Test(): void {
         key: 'turn-long-running',
         turn_index: 0,
         anchor_seq: 1,
+        user_prompt: null,
         is_compaction_command: false,
         folded_steps: [],
         work_counts: emptyWorkCounts(),

@@ -255,7 +255,7 @@ pub fn detect_system_hostname() -> String {
 pub fn read_local_daemon_identity() -> Option<(String, String)> {
     let is_desktop = cfg!(any(
         target_os = "macos",
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "ohos")),
         target_os = "windows"
     ));
     let is_ios_simulator =
@@ -321,7 +321,7 @@ pub fn read_local_daemon_relay_url_in(orbit_dir: &Path) -> Option<String> {
 pub fn read_local_daemon_relay_url() -> Option<String> {
     let is_desktop = cfg!(any(
         target_os = "macos",
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "ohos")),
         target_os = "windows"
     ));
     let is_ios_simulator =
@@ -360,7 +360,7 @@ fn read_local_daemon_port(orbit_dir: &Path) -> u16 {
 pub fn discover_local_daemon_pairing_uri() -> Option<String> {
     let is_desktop = cfg!(any(
         target_os = "macos",
-        target_os = "linux",
+        all(target_os = "linux", not(target_env = "ohos")),
         target_os = "windows"
     ));
     let is_ios_simulator =

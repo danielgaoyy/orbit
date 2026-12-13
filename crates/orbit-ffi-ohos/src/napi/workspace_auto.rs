@@ -1,5 +1,5 @@
 use super::core::OrbitHarmonyCore;
-use super::{MobileRpcTask, run_mobile_job};
+use super::run_mobile_deferred;
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 
@@ -8,9 +8,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn preview_worktree_handoff_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.preview_worktree_handoff_json(&req_json)
         })
     }
@@ -18,9 +19,10 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn execute_worktree_handoff_json(
         &self,
+        env: Env,
         req_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.execute_worktree_handoff_json(&req_json)
         })
     }
@@ -137,11 +139,12 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_conditional_timers_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: Option<String>,
         include_resolved: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_conditional_timers_json(&host_id, agent_id, include_resolved)
         })
     }
@@ -149,10 +152,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cancel_conditional_timer_json(
         &self,
+        env: Env,
         host_id: String,
         timer_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cancel_conditional_timer_json(&host_id, &timer_id)
         })
     }
@@ -160,10 +164,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn fire_conditional_timer_now_json(
         &self,
+        env: Env,
         host_id: String,
         timer_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.fire_conditional_timer_now_json(&host_id, &timer_id)
         })
     }
@@ -171,24 +176,33 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_goal_runs_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_goal_runs_json(&host_id, agent_id)
         })
     }
 
     #[napi]
-    pub fn control_goal_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn control_goal_run_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.control_goal_run_json(&req_json)
         })
     }
 
     #[napi]
-    pub fn update_goal_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn update_goal_run_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.update_goal_run_json(&req_json)
         })
     }
@@ -196,17 +210,22 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_monitor_watches_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: Option<String>,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_monitor_watches_json(&host_id, agent_id)
         })
     }
 
     #[napi]
-    pub fn stop_monitor_watch_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn stop_monitor_watch_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.stop_monitor_watch_json(&req_json)
         })
     }
@@ -214,17 +233,22 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn list_workflow_runs_json(
         &self,
+        env: Env,
         host_id: String,
         include_completed: bool,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.list_workflow_runs_json(&host_id, include_completed)
         })
     }
 
     #[napi]
-    pub fn cancel_workflow_run_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn cancel_workflow_run_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cancel_workflow_run_json(&req_json)
         })
     }
@@ -243,10 +267,11 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn cancel_timer_json(
         &self,
+        env: Env,
         host_id: String,
         timer_id: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.cancel_timer_json(host_id, timer_id)
         })
     }
@@ -275,8 +300,12 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn create_monitor_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn create_monitor_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.create_monitor_json(req_json)
         })
     }
@@ -284,13 +313,14 @@ impl OrbitHarmonyCore {
     #[napi]
     pub fn create_timer_json(
         &self,
+        env: Env,
         host_id: String,
         agent_id: String,
         duration_seconds: i64,
         prompt: String,
         condition_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.create_timer_json(
                 host_id,
                 agent_id,
@@ -364,13 +394,19 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn start_goal_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| facade.start_goal_json(req_json))
+    pub fn start_goal_json(&self, env: Env, req_json: String) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.start_goal_json(req_json)
+        })
     }
 
     #[napi]
-    pub fn start_workflow_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
+    pub fn start_workflow_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
             facade.start_workflow_json(req_json)
         })
     }

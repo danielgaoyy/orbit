@@ -423,7 +423,8 @@ export struct OrbitSettingsAgentsModelsPage {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: `agents_models:${this.resolvedHostId()}`,
         focusCooldownMs: 15_000,
-        pollIntervalMs: 30_000,
+        pollIntervalMs: 45_000,
+        maxPollTicks: 6,
         shouldSkip: (): boolean =>
           this.resolvedHostId().length === 0 ||
           this.updatingHarnessId.length > 0,
@@ -567,6 +568,13 @@ export struct OrbitSettingsAgentsModelsPage {
         void this.autoRefreshPageData(false);
       } else {
         const detail = res.errorDetail.trim();
+        this.store.showToastResource($r('app.string.settings_agents_cli_update_failed_detail', detail), true, detail);
+        this.store.triggerHapticPreset('warning');
+      }
+    }).catch((err: Object): void => {
+      if (this.pageMounted && binding.visibleEpoch === this.visibleEpoch) {
+        this.updatingHarnessId = '';
+        const detail = err instanceof Error ? err.message.trim() : String(err).trim();
         this.store.showToastResource($r('app.string.settings_agents_cli_update_failed_detail', detail), true, detail);
         this.store.triggerHapticPreset('warning');
       }
@@ -1090,7 +1098,8 @@ export struct OrbitSettingsAgentsModelsPage {
                       })
                     }
                   },
-                  (row: AgentsProviderCatalogBinding): string => `prov_${row.control.renderKey}_${row.catalog.provider}`
+                  (row: AgentsProviderCatalogBinding): string =>
+                    `prov_${row.control.renderKey}_${row.catalog.provider}_${row.catalog.models.length}_${row.harness !== null ? (row.harness.installed ? 1 : 0) : -1}_${row.harness !== null ? (row.harness.can_update ? 1 : 0) : 0}_${row.harness !== null ? (row.harness.installed_version ?? '') : ''}`
                 )
 
                 if (this.hasHiddenUninstalledProviders) {

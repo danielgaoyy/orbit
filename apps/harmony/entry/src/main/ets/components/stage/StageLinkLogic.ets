@@ -7,7 +7,11 @@
  * - `javascript:` / `data:` / `vbscript:` / `blob:` / `about:` -> safely rejected
  */
 
-import { isSafeNonWebSchemeLink } from './OrbitExternalLinkLogic';
+import {
+  isDangerousNonFileLinkScheme,
+  isEditorFileLinkScheme,
+  isSafeNonWebSchemeLink
+} from './OrbitExternalLinkLogic';
 
 export type StageLinkTargetKind = 'external' | 'file' | 'anchor';
 
@@ -30,28 +34,6 @@ interface StrippedPathLine {
   startLine: number | null;
   endLine: number | null;
 }
-
-const DISALLOWED_SCHEMES: string[] = [
-  'javascript:',
-  'data:',
-  'vbscript:',
-  'blob:',
-  'about:',
-  'intent:',
-  'content:',
-  'android.resource:',
-  'android-app:',
-  'datashare:',
-  'fileability:',
-  'want:'
-];
-
-const EDITOR_FILE_SCHEMES: string[] = [
-  'vscode:',
-  'vscode-insiders:',
-  'zed:',
-  'cursor:'
-];
 
 function safeDecodeUriSegment(raw: string): string {
   try {
@@ -255,7 +237,7 @@ export function parseStageLinkTarget(rawHref: string): StageLinkTarget | null {
 
   if (schemeMatch !== null && !hasWindowsDrive) {
     const scheme = `${schemeMatch[1].toLowerCase()}:`;
-    if (DISALLOWED_SCHEMES.indexOf(scheme) >= 0) {
+    if (isDangerousNonFileLinkScheme(scheme)) {
       return null;
     }
     if (scheme === 'http:' || scheme === 'https:' || scheme === 'mailto:') {
@@ -271,7 +253,7 @@ export function parseStageLinkTarget(rawHref: string): StageLinkTarget | null {
     if (scheme === 'file:') {
       return parseFileSchemeUri(trimmed);
     }
-    if (EDITOR_FILE_SCHEMES.indexOf(scheme) >= 0) {
+    if (isEditorFileLinkScheme(scheme)) {
       return parseEditorFileSchemeUri(trimmed, scheme.length);
     }
     if (isSafeNonWebSchemeLink(trimmed)) {

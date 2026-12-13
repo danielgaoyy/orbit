@@ -81,8 +81,9 @@ struct OrbitArchivedSessionsBody {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: 'archived_sessions',
-        focusCooldownMs: 12_000,
-        pollIntervalMs: 30_000,
+        focusCooldownMs: 15_000,
+        pollIntervalMs: 45_000,
+        maxPollTicks: 8,
         shouldSkip: (): boolean => !this.pageMounted,
         onRevalidate: async (): Promise<void> => {
           await this.store.refreshAllHostsForArchivedAsync();

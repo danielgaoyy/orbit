@@ -896,7 +896,10 @@ impl OrbitAppCore {
 
         // If still no relay exists in the fleet and an eligible SSH host is present, quietly
         // auto-provision a private SSH E2EE Relay with shared fleet_token once per session.
-        if net.primary_relay_url.is_none()
+        if cfg!(all(
+            any(target_os = "macos", target_os = "linux"),
+            not(target_env = "ohos")
+        )) && net.primary_relay_url.is_none()
             && !self.fleet_relay_auto_attempted.swap(true, Ordering::SeqCst)
             && let Some(home_dir) = resolve_orbit_home_dir()
         {
@@ -1633,6 +1636,7 @@ impl OrbitAppCore {
     /// Inspect current Cloud Sync state, GitHub account identity, and last sync summary.
     pub fn cloud_sync_status(&self) -> CloudSyncStatusView {
         let cfg = load_sync_config_from_store(&self.store);
+        self.refresh_cloud_sync_poll_eligible(&cfg);
         cfg.to_status_view(self.cloud_sync_in_flight.load(Ordering::SeqCst))
     }
 
@@ -1663,6 +1667,7 @@ impl OrbitAppCore {
         let mut cfg = load_sync_config_from_store(&self.store);
         cfg.auto_sync_enabled = enabled;
         save_sync_config_to_store(&self.store, &cfg)?;
+        self.refresh_cloud_sync_poll_eligible(&cfg);
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         Ok(cfg.to_status_view(self.cloud_sync_in_flight.load(Ordering::SeqCst)))
     }
@@ -2409,6 +2414,7 @@ impl OrbitAppCore {
             ..PersistedCloudSyncConfig::default()
         };
         save_sync_config_to_store(&self.store, &cleared)?;
+        self.refresh_cloud_sync_poll_eligible(&cleared);
 
         if clear_local_hosts {
             let host_ids: Vec<String> = self
@@ -3281,6 +3287,7 @@ impl OrbitAppCore {
         cfg.synced_project_count = active_projects;
         cfg.last_error = None;
         save_sync_config_to_store(&self.store, cfg)?;
+        self.refresh_cloud_sync_poll_eligible(cfg);
         if let Some(revision) = synced_dirty_rev {
             let _ = self.store.clear_cloud_dirty_revision(revision);
         }
@@ -3364,10 +3371,17 @@ impl OrbitAppCore {
                 let Some(core) = weak_core.upgrade() else {
                     break;
                 };
+                if core.app_in_background.load(Ordering::Relaxed)
+                    || !core.network_online.load(Ordering::Relaxed)
+                    || !core.cloud_sync_poll_eligible.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
                 if unix_ms_now() < core.cloud_sync_backoff_until_ms.load(Ordering::SeqCst) {
                     continue;
                 }
                 let cfg = load_sync_config_from_store(&core.store);
+                core.refresh_cloud_sync_poll_eligible(&cfg);
                 if !cfg.auto_sync_enabled
                     || !cfg.is_signed_in()
                     || cfg.derived_key().is_none()

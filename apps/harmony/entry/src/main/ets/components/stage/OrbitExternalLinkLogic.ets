@@ -58,6 +58,16 @@ const OPAQUE_SAFE_NON_WEB_SCHEMES: ReadonlySet<string> = new Set<string>([
 
 const SCHEME_REGEX: RegExp = /^([A-Za-z][A-Za-z0-9+.-]*):/;
 
+export function isDangerousNonFileLinkScheme(schemeLower: string): boolean {
+  const clean = schemeLower.endsWith(':') ? schemeLower.slice(0, -1) : schemeLower;
+  return clean !== 'file' && DANGEROUS_SCHEMES.has(clean);
+}
+
+export function isEditorFileLinkScheme(schemeLower: string): boolean {
+  const clean = schemeLower.endsWith(':') ? schemeLower.slice(0, -1) : schemeLower;
+  return INTERNAL_OR_EDITOR_SCHEMES.has(clean);
+}
+
 export function extractExternalLinkScheme(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {

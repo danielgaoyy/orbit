@@ -69,6 +69,7 @@ import {
   OrbitAutoRevalidateController,
   createOrbitAutoRevalidateController
 } from '../../model/OrbitAutoRevalidate';
+import { OrbitA11yDescriptionModifier } from '../common/OrbitSharedModifiers';
 
 const SIDEBAR_SEARCH_DEBOUNCE_MS: number = 140;
 
@@ -76,30 +77,14 @@ type OrbitCollapsedProjectSignal = 'none' | 'approval' | 'running' | 'unread' | 
 type OrbitProviderModelLabelIndex = Map<string, Map<string, string>>;
 type OrbitHostModelLabelIndexMap = Map<string, OrbitProviderModelLabelIndex>;
 
-class OrbitSidebarA11yDescModifier implements AttributeModifier<CommonAttribute> {
-  private readonly desc: Resource | undefined;
-
-  constructor(desc: Resource | undefined) {
-    this.desc = desc;
-  }
-
-  applyNormalAttribute(instance: CommonAttribute): void {
-    if (this.desc !== undefined) {
-      instance.accessibilityDescription(this.desc);
-    } else {
-      instance.accessibilityDescription('');
-    }
-  }
-}
-
-const SIDEBAR_A11Y_DESC_NONE: OrbitSidebarA11yDescModifier =
-  new OrbitSidebarA11yDescModifier(undefined);
-const SIDEBAR_A11Y_DESC_APPROVAL: OrbitSidebarA11yDescModifier =
-  new OrbitSidebarA11yDescModifier($r('app.string.overview_subagentApprovalRequired'));
-const SIDEBAR_A11Y_DESC_WORKING: OrbitSidebarA11yDescModifier =
-  new OrbitSidebarA11yDescModifier($r('app.string.overview_subagentWorking'));
-const SIDEBAR_A11Y_DESC_TIMER: OrbitSidebarA11yDescModifier =
-  new OrbitSidebarA11yDescModifier($r('app.string.sidebar_timerArmed'));
+const SIDEBAR_A11Y_DESC_NONE: OrbitA11yDescriptionModifier =
+  new OrbitA11yDescriptionModifier(undefined);
+const SIDEBAR_A11Y_DESC_APPROVAL: OrbitA11yDescriptionModifier =
+  new OrbitA11yDescriptionModifier($r('app.string.overview_subagentApprovalRequired'));
+const SIDEBAR_A11Y_DESC_WORKING: OrbitA11yDescriptionModifier =
+  new OrbitA11yDescriptionModifier($r('app.string.overview_subagentWorking'));
+const SIDEBAR_A11Y_DESC_TIMER: OrbitA11yDescriptionModifier =
+  new OrbitA11yDescriptionModifier($r('app.string.sidebar_timerArmed'));
 
 function collectHostDisplayNames(hosts: HostCardDto[]): string[] {
   const names: string[] = [];
@@ -241,7 +226,7 @@ struct OrbitSidebarProjectRow {
   }
 
   @Computed
-  get collapsedSignalA11yModifier(): OrbitSidebarA11yDescModifier {
+  get collapsedSignalA11yModifier(): OrbitA11yDescriptionModifier {
     if (this.collapsedSignal === 'approval') {
       return SIDEBAR_A11Y_DESC_APPROVAL;
     }
@@ -1055,9 +1040,13 @@ export struct FleetSidebar {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: this.currentRevalidateScope(),
-        focusCooldownMs: 10_000,
-        pollIntervalMs: 15_000,
-        shouldSkip: (): boolean => !this.shellStore.sidebarOpen || this.shellStore.isFullScreenPagePresented,
+        focusCooldownMs: 12_000,
+        pollIntervalMs: 30_000,
+        maxPollTicks: 10,
+        shouldSkip: (): boolean =>
+          !this.shellStore.sidebarOpen ||
+          this.shellStore.isModalSheetPresented ||
+          this.shellStore.isExternalBrowserPresented,
         onRevalidate: async (): Promise<void> => {
           this.sidebarTimeAnchorMs = Date.now();
           await this.store.revalidateFleetAsync(false);

@@ -5,6 +5,7 @@ import {
   PushPreferencesDto,
   TimelineItemDto
 } from './OrbitTypes';
+import { evictMapByHost, evictSetByHost } from './stores/OrbitStoreCacheEviction';
 
 const MAX_PREVIEW_CHARS: number = 120;
 
@@ -244,6 +245,28 @@ export class OrbitNotificationEngine {
 
   private threadKey(hostId: string, agentId: string): string {
     return `${hostId}::${agentId}`;
+  }
+
+  public evictHost(hostId: string): void {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
+      return;
+    }
+    this.initializedHosts.delete(cleanHost);
+    evictMapByHost(this.agentStateByKey, cleanHost);
+    evictMapByHost(this.agentVersionByKey, cleanHost);
+    evictMapByHost(this.lastCompletedSigByKey, cleanHost);
+    evictMapByHost(this.lastCompletedSeqByKey, cleanHost);
+    evictMapByHost(this.lastCompletedUpdatedMsByKey, cleanHost);
+    evictSetByHost(this.notifiedHostPermKeys, cleanHost);
+    evictMapByHost(this.hostPermKeysByThread, cleanHost);
+    evictSetByHost(this.notifiedBriefingPermKeys, cleanHost);
+    evictMapByHost(this.errorEpisodeByKey, cleanHost);
+    evictSetByHost(this.activeErrorKeys, cleanHost);
+    evictMapByHost(this.observedNonErrorByKey, cleanHost);
+    evictSetByHost(this.activeBriefingErrorKeys, cleanHost);
+    evictMapByHost(this.goalStatusByKey, cleanHost);
+    evictSetByHost(this.notifiedGoalTransitions, cleanHost);
   }
 
   private recordNonErrorBaseline(
@@ -1074,6 +1097,9 @@ export class OrbitNotificationEngine {
     this.hasBriefingBaseline = true;
     if (this.notifiedBriefingPermKeys.size > 0) {
       if (activePermKeys.size === 0) {
+        this.notifiedBriefingPermKeys.forEach((permKey: string): void => {
+          this.notifiedHostPermKeys.delete(permKey);
+        });
         this.notifiedBriefingPermKeys.clear();
       } else {
         const stalePermKeys: string[] = [];
@@ -1084,6 +1110,7 @@ export class OrbitNotificationEngine {
         });
         for (let i = 0; i < stalePermKeys.length; i += 1) {
           this.notifiedBriefingPermKeys.delete(stalePermKeys[i]);
+          this.notifiedHostPermKeys.delete(stalePermKeys[i]);
         }
       }
     }

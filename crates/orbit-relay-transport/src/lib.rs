@@ -5,10 +5,10 @@
 
 use std::fmt;
 use std::future::Future;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -33,13 +33,132 @@ use tokio_tungstenite::tungstenite::{
     Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_with_config, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    client_async_with_config, connect_async_tls_with_config,
 };
 
 const DEFAULT_SSH_PORT: u16 = 22;
 const DEFAULT_RELAY_PORT: u16 = 7878;
 const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(150);
+const SSH_KEEPALIVE_INTERVAL_SECS: u64 = if cfg!(any(
+    target_os = "ios",
+    target_os = "android",
+    target_env = "ohos"
+)) {
+    45
+} else {
+    15
+};
+
+fn shared_rustls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap_or_else(|_| {
+            // Ring's safe default protocol versions are statically valid; fall back to default builder if ever altered.
+            rustls::ClientConfig::builder()
+        })
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
+        Arc::new(cfg)
+    }))
+}
+
+fn shared_relay_tls_connector(is_tls: bool) -> Connector {
+    if is_tls {
+        Connector::Rustls(shared_rustls_client_config())
+    } else {
+        Connector::Plain
+    }
+}
+
+/// Interleave IPv4 and IPv6 addresses (RFC 8305 style) so a blackholed address family
+/// (common for AAAA records on mobile / emulator networks) never stalls relay connects.
+fn interleave_happy_eyeballs_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::with_capacity(addrs.len());
+    let mut v6 = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        match addr {
+            SocketAddr::V4(_) => v4.push(addr),
+            SocketAddr::V6(_) => v6.push(addr),
+        }
+    }
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let (mut primary, mut secondary) = if !v4.is_empty() {
+        (v4.into_iter(), v6.into_iter())
+    } else {
+        (v6.into_iter(), v4.into_iter())
+    };
+    loop {
+        let a = primary.next();
+        let b = secondary.next();
+        if let Some(addr) = a {
+            out.push(addr);
+        }
+        if let Some(addr) = b {
+            out.push(addr);
+        }
+        if a.is_none() && b.is_none() {
+            break;
+        }
+    }
+    out
+}
+
+async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let ordered = interleave_happy_eyeballs_addrs(resolved);
+    if ordered.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no resolved addresses for {host}:{port}"),
+        ));
+    }
+    if ordered.len() == 1 {
+        let stream = TcpStream::connect(ordered[0]).await?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, addr) in ordered.into_iter().take(6).enumerate() {
+        let delay = HAPPY_EYEBALLS_STAGGER.saturating_mul(idx as u32);
+        set.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            TcpStream::connect(addr).await
+        });
+    }
+    let mut last_err = None;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(stream)) => {
+                set.abort_all();
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) => {
+                last_err = Some(err);
+            }
+            Err(_) => {}
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            format!("all TCP dials failed for {host}:{port}"),
+        )
+    }))
+}
 /// Max WebSocket frame/message size (48 MiB) so 25 MiB base64/E2EE payloads never drop sessions.
 pub const MAX_RELAY_TRANSPORT_WS_FRAME_BYTES: usize = 48 * 1024 * 1024;
 /// Tight WebSocket frame/message cap (64 KiB) for Relay control sockets (`/v1/daemon/control`).
@@ -566,7 +685,7 @@ impl SshRelaySession {
 
         let config = Arc::new(client::Config {
             inactivity_timeout: None,
-            keepalive_interval: Some(Duration::from_secs(15)),
+            keepalive_interval: Some(Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS)),
             keepalive_max: 3,
             nodelay: true,
             ..Default::default()
@@ -1191,10 +1310,29 @@ impl RelayConnector {
                     })?;
                     req.headers_mut().insert("Authorization", hdr);
                 }
-                let (ws, _) = tokio::time::timeout(
-                    connect_timeout,
-                    connect_async_with_config(req, Some(ws_cfg), true),
-                )
+                let is_tls = req.uri().scheme_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("wss") || s.eq_ignore_ascii_case("https")
+                });
+                let connector = shared_relay_tls_connector(is_tls);
+                let target_host = req
+                    .uri()
+                    .host()
+                    .map(|h| h.trim_matches(['[', ']']).to_string());
+                let target_port = req
+                    .uri()
+                    .port_u16()
+                    .unwrap_or(if is_tls { 443 } else { 80 });
+                let (ws, _) = tokio::time::timeout(connect_timeout, async move {
+                    if let Some(host) = target_host {
+                        let tcp = connect_tcp_happy_eyeballs(&host, target_port)
+                            .await
+                            .map_err(WsError::Io)?;
+                        client_async_tls_with_config(req, tcp, Some(ws_cfg), Some(connector)).await
+                    } else {
+                        connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
+                            .await
+                    }
+                })
                 .await
                 .map_err(|_| RelayTransportError::WsTimeout)??;
                 Ok(RelayWsStream::Direct(Box::new(ws)))
@@ -2350,5 +2488,24 @@ mod tests {
         assert!(normalize_sha256_fp("测试指纹fp").is_err());
         assert!(normalize_sha256_fp("a测试123456").is_err());
         assert!(normalize_sha256_fp("SHA256:测试").is_err());
+    }
+
+    #[test]
+    fn happy_eyeballs_interleaves_ipv4_and_ipv6_and_caches_tls_config() {
+        use std::net::{IpAddr, Ipv6Addr};
+
+        let a1 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let a2 = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
+            443,
+        );
+        let b1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 16, 0, 1)), 443);
+        let b2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(104, 16, 0, 2)), 443);
+        let ordered = interleave_happy_eyeballs_addrs(vec![a1, a2, b1, b2]);
+        assert_eq!(ordered, vec![b1, a1, b2, a2]);
+
+        let cfg1 = shared_rustls_client_config();
+        let cfg2 = shared_rustls_client_config();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
     }
 }

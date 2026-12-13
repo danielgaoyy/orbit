@@ -254,6 +254,7 @@ export default class EntryAbility extends UIAbility {
   private readonly activeNetIds: Set<number> = new Set<number>();
   private mainWin: window.Window | null = null;
   private lastBearerSig: string = '';
+  private lastNetworkIsCellular: boolean = false;
   private systemInsets: OrbitEdgeInsetsPx = zeroInsets();
   private navIndicatorInsets: OrbitEdgeInsetsPx = zeroInsets();
   private cutoutInsets: OrbitEdgeInsetsPx = zeroInsets();
@@ -536,8 +537,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    OrbitHarmonyStore.getInstance().onAppBackground();
     this.requestBackgroundSuspendDelay();
+    OrbitHarmonyStore.getInstance().onAppBackgroundAsync().finally((): void => {
+      this.cancelSuspendDelayIfActive();
+    });
   }
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
@@ -817,12 +820,50 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private resolveBearersIsCellular(bearers: connection.NetBearType[]): boolean {
+    let hasCellular = false;
+    for (let i = 0; i < bearers.length; i += 1) {
+      if (
+        bearers[i] === connection.NetBearType.BEARER_WIFI ||
+        bearers[i] === connection.NetBearType.BEARER_ETHERNET
+      ) {
+        return false;
+      }
+      if (bearers[i] === connection.NetBearType.BEARER_CELLULAR) {
+        hasCellular = true;
+      }
+    }
+    return hasCellular;
+  }
+
+  private queryDefaultNetIsCellular(): boolean {
+    if (!canIUse('SystemCapability.Communication.NetManager.Core')) {
+      return false;
+    }
+    try {
+      const defaultNet = connection.getDefaultNetSync();
+      if (defaultNet.netId <= 0) {
+        return false;
+      }
+      const caps = connection.getNetCapabilitiesSync(defaultNet);
+      const bearers = caps.bearerTypes ?? [];
+      return this.resolveBearersIsCellular(bearers);
+    } catch (_err) {
+      return this.lastNetworkIsCellular;
+    }
+  }
+
   private syncNetworkReachability(): void {
     if (!canIUse('SystemCapability.Communication.NetManager.Core')) {
       return;
     }
     try {
-      OrbitHarmonyStore.getInstance().setNetworkOffline(!connection.hasDefaultNetSync());
+      const isOnline = connection.hasDefaultNetSync();
+      const isCellular = isOnline ? this.queryDefaultNetIsCellular() : false;
+      this.lastNetworkIsCellular = isCellular;
+      const store = OrbitHarmonyStore.getInstance();
+      store.setNetworkOffline(!isOnline);
+      store.onNetworkStateChanged(isOnline, isCellular);
     } catch (_err) {
       // Leave current reachability unchanged if NetManager query fails on restricted builds.
     }
@@ -837,9 +878,11 @@ export default class EntryAbility extends UIAbility {
       const conn = connection.createNetConnection();
       conn.on('netAvailable', (handle: connection.NetHandle) => {
         this.activeNetIds.add(handle.netId);
+        const isCellular = this.queryDefaultNetIsCellular();
+        this.lastNetworkIsCellular = isCellular;
         const store = OrbitHarmonyStore.getInstance();
         store.setNetworkOffline(false);
-        store.onNetworkChanged();
+        store.onNetworkStateChanged(true, isCellular);
       });
       conn.on('netLost', (handle: connection.NetHandle) => {
         this.activeNetIds.delete(handle.netId);
@@ -849,30 +892,36 @@ export default class EntryAbility extends UIAbility {
         } catch (_err) {
           offline = this.activeNetIds.size === 0;
         }
+        const isCellular = offline ? false : this.queryDefaultNetIsCellular();
+        this.lastNetworkIsCellular = isCellular;
         const store = OrbitHarmonyStore.getInstance();
         store.setNetworkOffline(offline);
-        store.onNetworkChanged();
+        store.onNetworkStateChanged(!offline, isCellular);
       });
       conn.on('netUnavailable', () => {
         this.activeNetIds.clear();
+        this.lastNetworkIsCellular = false;
         const store = OrbitHarmonyStore.getInstance();
         store.setNetworkOffline(true);
-        store.onNetworkChanged();
+        store.onNetworkStateChanged(false, false);
       });
       conn.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
         const bearers = info.netCap?.bearerTypes ?? [];
         const caps = info.netCap?.networkCap ?? [];
         const hasInternetCap = caps.length === 0 || caps.includes(connection.NetCap.NET_CAPABILITY_INTERNET);
+        const store = OrbitHarmonyStore.getInstance();
         if (bearers.length > 0 && hasInternetCap) {
           if (info.netHandle !== undefined && info.netHandle !== null) {
             this.activeNetIds.add(info.netHandle.netId);
           }
-          OrbitHarmonyStore.getInstance().setNetworkOffline(false);
+          store.setNetworkOffline(false);
         }
+        const isCellular = this.resolveBearersIsCellular(bearers);
         const sig = bearers.slice().sort().join(',');
         if (sig.length > 0 && sig !== this.lastBearerSig) {
           this.lastBearerSig = sig;
-          OrbitHarmonyStore.getInstance().onNetworkChanged();
+          this.lastNetworkIsCellular = isCellular;
+          store.onNetworkStateChanged(!store.isNetworkOffline, isCellular);
         }
       });
       conn.register((err) => {

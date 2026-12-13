@@ -1,10 +1,14 @@
-import { FrameCallback, UIUtils, uiMaterial } from '@kit.ArkUI';
+import { FrameCallback, uiMaterial } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { HostCardDto } from '../../model/OrbitTypes';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_SYMBOL_FONT_FAMILY, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
+import {
+  applySyncUiUpdateSafely,
+  resolveButtonA11yHintModifier
+} from './OrbitSharedModifiers';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
   shouldSuppressDrawerSwipeClick
@@ -39,7 +43,14 @@ const DEFAULT_COPY_HIT_REGION: Rectangle = {
   height: '100%'
 };
 
+let lastKeyboardDismissAtMs: number = 0;
+
 export function dismissHarmonyKeyboard(uiContext: UIContext): void {
+  const now = Date.now();
+  if (now - lastKeyboardDismissAtMs < 180) {
+    return;
+  }
+  lastKeyboardDismissAtMs = now;
   try {
     uiContext.getFocusController().clearFocus();
   } catch (err) {
@@ -167,22 +178,6 @@ export struct OrbitIcon {
  * - Optional ringed shoulder status dot (`6vp` core + `1.5vp` cutout border) that never bleeds
  *   into icon strokes across light and dark surfaces.
  */
-class HeaderButtonA11yHintModifier implements AttributeModifier<ButtonAttribute> {
-  private readonly hint: Resource | undefined;
-
-  constructor(hint: Resource | undefined) {
-    this.hint = hint;
-  }
-
-  applyNormalAttribute(instance: ButtonAttribute): void {
-    if (this.hint !== undefined) {
-      instance.accessibilityDescription(this.hint);
-    } else {
-      instance.accessibilityDescription('');
-    }
-  }
-}
-
 const HEADER_40_TO_48_HIT_REGION: Rectangle = {
   x: -4,
   y: -4,
@@ -190,29 +185,6 @@ const HEADER_40_TO_48_HIT_REGION: Rectangle = {
   height: OrbitTokens.HIT_MIN
 };
 const REPLACE_WHOLE_SYMBOL_EFFECT: ReplaceSymbolEffect = new ReplaceSymbolEffect(EffectScope.WHOLE);
-const EMPTY_HEADER_A11Y_HINT_MODIFIER: HeaderButtonA11yHintModifier =
-  new HeaderButtonA11yHintModifier(undefined);
-const HEADER_A11Y_HINT_MODIFIER_CACHE: Map<string, HeaderButtonA11yHintModifier> =
-  new Map<string, HeaderButtonA11yHintModifier>();
-
-function resolveHeaderA11yHintModifier(
-  hint: Resource | undefined
-): HeaderButtonA11yHintModifier {
-  if (hint === undefined) {
-    return EMPTY_HEADER_A11Y_HINT_MODIFIER;
-  }
-  const key: string = `${hint.id ?? 0}_${hint.bundleName ?? ''}_${hint.moduleName ?? ''}`;
-  const cached: HeaderButtonA11yHintModifier | undefined =
-    HEADER_A11Y_HINT_MODIFIER_CACHE.get(key);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const mod: HeaderButtonA11yHintModifier = new HeaderButtonA11yHintModifier(hint);
-  if (HEADER_A11Y_HINT_MODIFIER_CACHE.size < 64) {
-    HEADER_A11Y_HINT_MODIFIER_CACHE.set(key, mod);
-  }
-  return mod;
-}
 
 @ComponentV2
 export struct OrbitHeaderIconButton {
@@ -320,7 +292,7 @@ export struct OrbitHeaderIconButton {
         .responseRegion(this.resolvedResponseRegion())
         .accessibilityText(this.accessibilityLabel)
         .accessibilitySelected(this.isActive)
-        .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
+        .attributeModifier(resolveButtonA11yHintModifier(this.accessibilityHint))
         .onClick((): void => {
           if (!this.isEnabled || shouldSuppressDrawerSwipeClick()) {
             return;
@@ -360,7 +332,7 @@ export struct OrbitHeaderIconButton {
         .responseRegion(this.resolvedResponseRegion())
         .accessibilityText(this.accessibilityLabel)
         .accessibilitySelected(this.isActive)
-        .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
+        .attributeModifier(resolveButtonA11yHintModifier(this.accessibilityHint))
         .clickEffect(
           this.isEnabled && !this.shellStore.reducedMotion
             ? { level: ClickEffectLevel.LIGHT, scale: 0.94 }
@@ -889,14 +861,6 @@ function resolveSpinnerVisuals(tone: OrbitSpinnerTone, isDark: boolean): OrbitSp
   return visuals;
 }
 
-function applySyncSafely(mutate: () => void): void {
-  try {
-    UIUtils.applySync(mutate);
-  } catch (_err) {
-    mutate();
-  }
-}
-
 /**
  * Desktop-parity orbital comet spinner (`apps/desktop/src/components/ui/orbit-spinner.tsx`):
  * - Whisper-light 14% full orbital track + 90° tapered gradient comet arc (`5% -> 55% -> 100%`).
@@ -915,10 +879,11 @@ export struct OrbitSpinner {
   @Local private spinAngle: number = 0;
   @Local private pulseOpacity: number = 1;
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
-
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private isAttached: boolean = false;
   private motionTimerId: number = -1;
+
+  private isVisibleOnScreen: boolean = true;
 
   private clearMotionTimer(): void {
     if (this.motionTimerId !== -1) {
@@ -963,7 +928,7 @@ export struct OrbitSpinner {
     try {
       const uiCtx: UIContext = this.getUIContext();
       uiCtx.animateTo(OrbitTheme.MOTION_ZERO, (): void => {
-        applySyncSafely((): void => {
+        applySyncUiUpdateSafely((): void => {
           this.spinAngle = 0;
           this.pulseOpacity = 1;
         });
@@ -976,21 +941,23 @@ export struct OrbitSpinner {
 
   private startMotion(): void {
     this.stopMotion();
-    if (!this.isAttached) {
+    if (!this.isAttached || !this.isVisibleOnScreen || this.store.isAppInBackground) {
       return;
     }
     try {
       const uiCtx: UIContext = this.getUIContext();
+      const fpsRange: ExpectedFrameRateRange = { expected: 30, min: 15, max: 60 };
       if (this.shellStore.reducedMotion) {
         uiCtx.animateTo(
           {
             duration: 1200,
             curve: Curve.EaseInOut,
             iterations: -1,
-            playMode: PlayMode.Alternate
+            playMode: PlayMode.Alternate,
+            expectedFrameRateRange: fpsRange
           },
           (): void => {
-            applySyncSafely((): void => {
+            applySyncUiUpdateSafely((): void => {
               this.pulseOpacity = 0.42;
             });
           }
@@ -1001,10 +968,11 @@ export struct OrbitSpinner {
             duration: 850,
             curve: Curve.Linear,
             iterations: -1,
-            playMode: PlayMode.Normal
+            playMode: PlayMode.Normal,
+            expectedFrameRateRange: fpsRange
           },
           (): void => {
-            applySyncSafely((): void => {
+            applySyncUiUpdateSafely((): void => {
               this.spinAngle = 360;
             });
           }
@@ -1015,9 +983,14 @@ export struct OrbitSpinner {
     }
   }
 
-  @Monitor('shellStore.reducedMotion')
+  @Monitor('shellStore.reducedMotion', 'store.isAppInBackground')
   onReducedMotionChanged(_mon: IMonitor): void {
     if (!this.isAttached) {
+      return;
+    }
+    if (this.store.isAppInBackground) {
+      this.clearMotionTimer();
+      this.stopMotion(true);
       return;
     }
     this.scheduleMotionStart();
@@ -1055,6 +1028,18 @@ export struct OrbitSpinner {
           })
           .opacity(this.ringOpacity * this.pulseOpacity)
           .rotate({ angle: this.spinAngle })
+          .onVisibleAreaChange([0.0, 0.01], (isExpanding: boolean, currentRatio: number): void => {
+            const visible = isExpanding && currentRatio > 0;
+            if (visible !== this.isVisibleOnScreen) {
+              this.isVisibleOnScreen = visible;
+              if (visible) {
+                this.scheduleMotionStart();
+              } else {
+                this.clearMotionTimer();
+                this.stopMotion(false);
+              }
+            }
+          })
           .onAppear((): void => {
             this.isAttached = true;
             this.scheduleMotionStart();
@@ -1590,7 +1575,7 @@ export struct OrbitOptionsPopover {
                   this.onSelect(ri.item.id);
                 })
               })
-              .key((opt: OrbitSelectOption, idx: number): string => `${idx}_${opt.id}_${opt.selected ? 1 : 0}`)
+              .key((opt: OrbitSelectOption, idx: number): string => `${idx}_${opt.id}`)
           }
         }
         .width('100%')

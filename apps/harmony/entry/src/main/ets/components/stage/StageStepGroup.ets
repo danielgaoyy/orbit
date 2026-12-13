@@ -228,7 +228,7 @@ export struct StageStepGroup {
 
   @Local private shimmerOpacity: number = 1.0;
   @Local private holdingAutoCollapse: boolean = false;
-  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private isHeaderAttached: boolean = false;
   private isAlive: boolean = false;
@@ -353,7 +353,7 @@ export struct StageStepGroup {
     }
   }
 
-  @Monitor('isActive', 'shellStore.reducedMotion')
+  @Monitor('isActive', 'shellStore.reducedMotion', 'store.isAppInBackground')
   onShimmerInputChanged(_mon: IMonitor): void {
     this.syncShimmerAnimation();
   }
@@ -384,7 +384,10 @@ export struct StageStepGroup {
 
   private syncShimmerAnimation(): void {
     const shouldShimmer: boolean =
-      this.isHeaderAttached && this.isActive && !this.shellStore.reducedMotion;
+      this.isHeaderAttached &&
+      this.isActive &&
+      !this.shellStore.reducedMotion &&
+      !this.store.isAppInBackground;
     if (!shouldShimmer) {
       if (this.shimmerRunning || this.shimmerOpacity !== 1.0) {
         this.stopShimmerAnimation();
@@ -415,7 +418,8 @@ export struct StageStepGroup {
           duration: durationMs,
           curve: Curve.EaseInOut,
           iterations: -1,
-          playMode: PlayMode.Alternate
+          playMode: PlayMode.Alternate,
+          expectedFrameRateRange: { expected: 30, min: 15, max: 60 }
         },
         (): void => {
           applyStepSyncSafely((): void => {

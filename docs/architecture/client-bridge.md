@@ -111,7 +111,7 @@ Canonical DTOs live in `crates/orbit-client-core/src/contract.rs` (plus `sidebar
 ## 6. HarmonyOS N-API Bridge (`crates/orbit-ffi-ohos`)
 
 - **Structure**: `facade/*` holds host-testable Rust logic (zero `napi_ohos` imports); `napi/*` binds exports to `OrbitHarmonyCore`; every `.rs` file stays `<= 600` lines.
-- **Contract surface**: Currently exposes **313** N-API methods verified by `bash scripts/check-ohos-dts-sync.sh --print-count`, and **29** Rust DTO fixtures verified against **28** ArkTS interfaces by `export_dto_fixtures --check` + `node scripts/check-harmony-dto-contract.mjs`.
+- **Contract surface**: Currently exposes **317** N-API methods verified by `bash scripts/check-ohos-dts-sync.sh --print-count`, and **29** Rust DTO fixtures verified against **28** ArkTS interfaces by `export_dto_fixtures --check` + `node scripts/check-harmony-dto-contract.mjs`.
 - **Async worker pool & caching**: Large snapshots (`fleetOverviewJsonAsync`, `hostDetailJsonAsync`, `fleetSidebarByRequestJsonAsync`, `agentStageDeltaByRequestJsonAsync`, `agentStageTurnsSliceJsonAsync`, `openAgentTimelineAsync`, `prewarm*`) run on the N-API worker pool. Memory mutations (`confirmProjectMemoryJson` / `deleteProjectMemoryJson`) accept an optional authoritative `cwd` and maintain strictly bounded 2048-entry LRU/ambiguity tables in `facade/memory_cwd_cache.rs` (failing closed on ambiguous multi-workspace collisions).
 - **Perf hooks**: Building with `--features perf-hooks` enables `debugReplayStageDeltasJson(hostId, agentId, framesJson)` (up to 8 MiB / 5000 frames at 40 fps); standard builds return `perf hooks disabled`.
 

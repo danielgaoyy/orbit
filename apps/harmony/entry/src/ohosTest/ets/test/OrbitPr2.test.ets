@@ -3097,11 +3097,11 @@ export default function orbitPr2Test(): void {
       expect(OrbitTokens.MENU_WIDTH_COMPACT < OrbitTokens.MENU_WIDTH_STANDARD).assertTrue();
       expect(OrbitTokens.MENU_ITEM_HEIGHT).assertEqual(OrbitTokens.HEADER_MENU_ITEM_HEIGHT);
       expect(OrbitTokens.MENU_CONTAINER_PADDING).assertEqual(6);
-      expect(OrbitTokens.MENU_HEADER_TOP_FIRST_VP).assertEqual(12);
-      expect(OrbitTokens.MENU_HEADER_TOP_VP).assertEqual(20);
+      expect(OrbitTokens.MENU_HEADER_TOP_FIRST_VP).assertEqual(10);
+      expect(OrbitTokens.MENU_HEADER_TOP_VP).assertEqual(16);
       expect(OrbitTokens.MENU_HEADER_BOTTOM_VP).assertEqual(4);
-      expect(OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y).assertEqual(10);
-      expect(OrbitTokens.MENU_TELEMETRY_PAD_Y).assertEqual(10);
+      expect(OrbitTokens.MENU_ITEM_TWO_LINE_PAD_Y).assertEqual(6);
+      expect(OrbitTokens.MENU_TELEMETRY_PAD_Y).assertEqual(8);
       // Inner sheet lists/scrolls must consume backward drag while scrolled down (SELF_FIRST) and
       // seamlessly hand off downward drag to the parent bindSheet once at scroll top (never SELF_ONLY).
       expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
@@ -3973,7 +3973,7 @@ export default function orbitPr2Test(): void {
       }
     });
 
-    it('resolveUniqueCrossHostFileTarget_matches_unique_host_and_rejects_ambiguous_or_shallow_roots', (): void => {
+    it('resolveUniqueCrossHostFileTarget_matches_unique_host_and_rejects_ambiguous_or_shallow_roots', 0, (): void => {
       const hostEntries: OrbitHostRootEntry[] = [
         {
           hostId: 'host-linux',
@@ -4031,7 +4031,7 @@ export default function orbitPr2Test(): void {
       ).assertNull();
     });
 
-    it('evaluatePlanShelfState_schemeA_retires_on_next_turn_and_counts_skipped', (): void => {
+    it('evaluatePlanShelfState_schemeA_retires_on_next_turn_and_counts_skipped', 0, (): void => {
       const activeSteps: SessionPlanStepDto[] = [
         { id: '1', title: 'Step 1', status: 'in_progress', updated_seq: 12 }
       ];
@@ -4119,23 +4119,29 @@ export default function orbitPr2Test(): void {
       // 4. SidePanelStore.evictHost drops removed host tabs without affecting remaining hosts.
       const panelStore = new OrbitSidePanelStore();
       panelStore.switchScopeByKey('host-1::ag-1');
-      panelStore.openOrFocusTab({
-        tabId: 'git:h1',
-        kind: 'git',
+      panelStore.openTab({
+        tabId: 'review:h1',
+        kind: 'review',
         title: 'Git',
         hostId: 'host-1',
         agentId: 'ag-1',
-        cwd: '/repo'
-      });
+        cwd: '/repo',
+        path: null,
+        parentHostId: null,
+        closable: true
+      }, { source: 'user', activate: true });
       panelStore.switchScopeByKey('host-2::ag-2');
-      panelStore.openOrFocusTab({
-        tabId: 'git:h2',
-        kind: 'git',
+      panelStore.openTab({
+        tabId: 'review:h2',
+        kind: 'review',
         title: 'Git',
         hostId: 'host-2',
         agentId: 'ag-2',
-        cwd: '/repo2'
-      });
+        cwd: '/repo2',
+        path: null,
+        parentHostId: null,
+        closable: true
+      }, { source: 'user', activate: true });
       expect(panelStore.evictHost('host-1')).assertEqual(1);
       expect(panelStore.getSnapshotForScope('host-1::ag-1') === null).assertTrue();
       expect(panelStore.activeScopeKey).assertEqual('host-2::ag-2');

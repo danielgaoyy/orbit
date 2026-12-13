@@ -2297,6 +2297,7 @@ export struct OmniComposer {
                   Image(att.localUri)
                     .width(52)
                     .height(52)
+                    .sourceSize({ width: 104, height: 104 })
                     .objectFit(ImageFit.Cover)
                     .borderRadius(OrbitTokens.RADIUS_MD)
                     .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })

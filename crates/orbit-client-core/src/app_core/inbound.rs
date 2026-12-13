@@ -625,6 +625,7 @@ impl OrbitAppCore {
         let mut rewound_seen_reset: Option<(String, u64)> = None;
         let mut adopted_daemon_relay = false;
         let mut adopted_modern_relay: Option<String> = None;
+        let mut request_composer_drafts_after_welcome = false;
         let mut refresh_mesh_labels = false;
         let mut schedule_vault_refresh = false;
         let mut replica_ops: Vec<ReplicaWriteOp> = Vec::new();
@@ -668,6 +669,12 @@ impl OrbitAppCore {
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;
                     state.composer_draft_sync_supported = host.composer_draft_sync_supported;
+                    if host.composer_draft_sync_supported
+                        && !state.composer_drafts_requested_for_gen
+                    {
+                        state.composer_drafts_requested_for_gen = true;
+                        request_composer_drafts_after_welcome = true;
+                    }
                     state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     if !host.available_providers.is_empty() {
@@ -716,10 +723,10 @@ impl OrbitAppCore {
                         let ping_ms = (now - ts_ms) as u32;
                         let should_notify = state
                             .last_ping_ms
-                            .is_none_or(|prev| prev.abs_diff(ping_ms) >= 15);
+                            .is_none_or(|prev| prev.abs_diff(ping_ms) >= 40);
                         state.last_ping_ms = Some(ping_ms);
                         if should_notify {
-                            notify_fleet = true;
+                            notify_host = true;
                         }
                     }
                 }
@@ -4612,6 +4619,9 @@ impl OrbitAppCore {
                     },
                 );
             }
+        }
+        if request_composer_drafts_after_welcome {
+            self.dispatch_wire(host_id, WireMessage::ListComposerDrafts);
         }
         if let Some(ref relay) = promoted_fleet_relay {
             self.propagate_fleet_relay_to_online_hosts(relay);

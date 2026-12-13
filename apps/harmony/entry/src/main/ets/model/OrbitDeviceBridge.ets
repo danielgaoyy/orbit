@@ -140,17 +140,41 @@ export function triggerNativeHapticWithDriver(
 }
 
 const hapticEffectSupportCache: Map<string, boolean> = new Map<string, boolean>();
+let nativeHapticHardwareUnavailable: boolean = false;
+let nativeHapticFailureCount: number = 0;
+
+function markNativeHapticFailure(): void {
+  nativeHapticFailureCount += 1;
+  // Once both preset and fallback time vibration fail on devices without a motor
+  // (e.g. tablets/PCs/emulators), latch unavailable so button taps emit zero failing IPCs.
+  if (nativeHapticFailureCount >= 2) {
+    nativeHapticHardwareUnavailable = true;
+  }
+}
+
+export function resetNativeHapticStateForTest(): void {
+  hapticEffectSupportCache.clear();
+  nativeHapticHardwareUnavailable = false;
+  nativeHapticFailureCount = 0;
+}
 
 const DEFAULT_NATIVE_HAPTIC_DRIVER: OrbitNativeHapticDriver = {
-  isAvailable: (): boolean => canIUse('SystemCapability.Sensors.MiscDevice'),
+  isAvailable: (): boolean =>
+    !nativeHapticHardwareUnavailable && canIUse('SystemCapability.Sensors.MiscDevice'),
   isSupportEffectSync: (effectId: string): boolean => {
     const cached = hapticEffectSupportCache.get(effectId);
     if (cached !== undefined) {
       return cached;
     }
-    const supported = vibrator.isSupportEffectSync(effectId);
-    hapticEffectSupportCache.set(effectId, supported);
-    return supported;
+    try {
+      const supported = vibrator.isSupportEffectSync(effectId);
+      hapticEffectSupportCache.set(effectId, supported);
+      return supported;
+    } catch (_err) {
+      hapticEffectSupportCache.set(effectId, false);
+      markNativeHapticFailure();
+      return false;
+    }
   },
   startPresetVibration: (effectId: string): Promise<void> =>
     vibrator.startVibration(
@@ -159,12 +183,19 @@ const DEFAULT_NATIVE_HAPTIC_DRIVER: OrbitNativeHapticDriver = {
         id: 0,
         usage: effectId.startsWith('haptic.notice.') ? 'notification' : 'touch'
       }
-    ),
+    ).catch((err: Object): Promise<void> => {
+      hapticEffectSupportCache.set(effectId, false);
+      markNativeHapticFailure();
+      return Promise.reject(err);
+    }),
   startTimeVibration: (durationMs: number): Promise<void> =>
     vibrator.startVibration(
       { type: 'time', duration: durationMs },
       { id: 0, usage: 'touch' }
-    )
+    ).catch((err: Object): Promise<void> => {
+      markNativeHapticFailure();
+      return Promise.reject(err);
+    })
 };
 
 export function triggerNativeHaptic(presetOrMs: OrbitHapticPreset | number = 'selection'): void {
@@ -792,6 +823,9 @@ export async function requestHarmonyNotificationPermission(
 }
 
 let lastAppliedHarmonyBadgeNumber: number = -1;
+let badgeUpdateSeq: number = 0;
+const registeredNotificationSlots: Set<notificationManager.SlotType> =
+  new Set<notificationManager.SlotType>();
 
 export async function setHarmonyAppBadgeNumber(count: number): Promise<void> {
   if (!canIUse('SystemCapability.Notification.Notification')) {
@@ -801,9 +835,13 @@ export async function setHarmonyAppBadgeNumber(count: number): Promise<void> {
   if (safeCount === lastAppliedHarmonyBadgeNumber) {
     return;
   }
+  badgeUpdateSeq += 1;
+  const reqSeq = badgeUpdateSeq;
   try {
     await notificationManager.setBadgeNumber(safeCount);
-    lastAppliedHarmonyBadgeNumber = safeCount;
+    if (reqSeq === badgeUpdateSeq) {
+      lastAppliedHarmonyBadgeNumber = safeCount;
+    }
   } catch (err) {
     orbitLogWarn('OrbitNotify', 'Failed to update app badge number', err as Object);
   }
@@ -875,10 +913,13 @@ export async function publishOrbitDeepLinkNotification(
     const slotType = isUrgent
       ? notificationManager.SlotType.SOCIAL_COMMUNICATION
       : notificationManager.SlotType.SERVICE_INFORMATION;
-    try {
-      await notificationManager.addSlot(slotType);
-    } catch (_slotErr) {
-      // Best-effort slot registration; publish still proceeds with requested slotType.
+    if (!registeredNotificationSlots.has(slotType)) {
+      try {
+        await notificationManager.addSlot(slotType);
+        registeredNotificationSlots.add(slotType);
+      } catch (_slotErr) {
+        // Best-effort slot registration; publish still proceeds with requested slotType.
+      }
     }
     const cleanHostGroup = hostId.trim().length > 0 ? `orbit_host_${hostId.trim()}` : 'orbit_default';
     const req: notificationManager.NotificationRequest = {

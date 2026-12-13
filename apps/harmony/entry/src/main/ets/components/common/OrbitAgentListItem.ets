@@ -3,6 +3,7 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import { formatProviderLabel } from '../../model/OrbitTypes';
 import { ORBIT_COLOR, OrbitTokens, orbitInteractiveRowBg } from '../../theme/OrbitTokens';
 import { OrbitIcon, OrbitSpinner } from './OrbitCommonControls';
+import { OrbitA11yDescriptionModifier } from './OrbitSharedModifiers';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 import { OrbitSubagentAvatar } from './OrbitSubagentAvatar';
 import {
@@ -44,22 +45,6 @@ export {
   resolveSidebarRowDisplayState,
   resolveSubagentEffortDisplay
 } from '../../model/OrbitAgentDisplayModel';
-
-class OrbitA11yDescriptionModifier implements AttributeModifier<CommonAttribute> {
-  private readonly desc: Resource | undefined;
-
-  constructor(desc: Resource | undefined) {
-    this.desc = desc;
-  }
-
-  applyNormalAttribute(instance: CommonAttribute): void {
-    if (this.desc !== undefined) {
-      instance.accessibilityDescription(this.desc);
-    } else {
-      instance.accessibilityDescription('');
-    }
-  }
-}
 
 const A11Y_DESC_NONE: OrbitA11yDescriptionModifier = new OrbitA11yDescriptionModifier(undefined);
 const A11Y_DESC_APPROVAL: OrbitA11yDescriptionModifier = new OrbitA11yDescriptionModifier(

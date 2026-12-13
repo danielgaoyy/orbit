@@ -439,6 +439,7 @@ export class OrbitVoiceInputController {
       }
     }
     this.isListening = false;
+    this.cleanupEngine();
     return transcript;
   }
 

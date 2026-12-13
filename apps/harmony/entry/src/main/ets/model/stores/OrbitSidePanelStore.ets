@@ -2436,17 +2436,72 @@ export class OrbitSidePanelStore {
     if (cleanHost.length === 0) {
       return 0;
     }
-    const evicted = evictMapByHost(this.snapshotsByScope, cleanHost);
+    const closedTabsByScope: Array<[string, OrbitSidePanelTab]> = [];
+    const scopesToDelete: string[] = [];
+    let prunedCrossHostTabs = 0;
+
+    this.snapshotsByScope.forEach((snap: OrbitSidePanelSnapshot, scopeKey: string): void => {
+      if (isScopeKeyForHost(scopeKey, cleanHost)) {
+        scopesToDelete.push(scopeKey);
+        for (let i = 0; i < snap.tabs.length; i++) {
+          closedTabsByScope.push([scopeKey, cloneTab(snap.tabs[i])]);
+        }
+        return;
+      }
+      // Prune cross-host tabs (e.g. subagent/peer/file tabs targeting the removed host)
+      // living inside other hosts' scopes.
+      let removedAny = false;
+      const keptTabs: OrbitSidePanelTab[] = [];
+      for (let i = 0; i < snap.tabs.length; i++) {
+        const t = snap.tabs[i];
+        if (t.hostId.trim() === cleanHost) {
+          closedTabsByScope.push([scopeKey, cloneTab(t)]);
+          snap.clearUnseen(t.tabId);
+          removedAny = true;
+          prunedCrossHostTabs += 1;
+        } else {
+          keptTabs.push(t);
+        }
+      }
+      if (removedAny) {
+        snap.tabs = keptTabs;
+        if (
+          snap.activeTabId.length > 0 &&
+          !keptTabs.some((t: OrbitSidePanelTab): boolean => t.tabId === snap.activeTabId)
+        ) {
+          snap.activeTabId = keptTabs.length > 0 ? keptTabs[keptTabs.length - 1].tabId : '';
+        }
+        if (keptTabs.length === 0) {
+          snap.open = false;
+        }
+      }
+    });
+
+    for (let i = 0; i < scopesToDelete.length; i++) {
+      this.snapshotsByScope.delete(scopesToDelete[i]);
+    }
+    const evicted = scopesToDelete.length;
     let activeCleared = false;
     if (isScopeKeyForHost(this.activeScopeKey, cleanHost)) {
       const prevOpen = this.activeSnapshot.open;
       this.activeScopeKey = '';
-      this.activeSnapshot = new OrbitSidePanelSnapshot();
-      this.activeSnapshot.open = false;
+      const nextSnap = new OrbitSidePanelSnapshot();
+      nextSnap.widthVp = this.preferredWidthVp;
+      nextSnap.open = false;
+      this.activeSnapshot = nextSnap;
       this.notifyVisibilityChangeIfNeeded(prevOpen, false);
       activeCleared = true;
+    } else if (prunedCrossHostTabs > 0 && this.activeSnapshot.tabs.length === 0 && this.activeSnapshot.open) {
+      this.activeSnapshot.open = false;
+      this.notifyVisibilityChangeIfNeeded(true, false);
     }
-    if (evicted > 0 || activeCleared) {
+    if (this.visibilityListener !== null && this.visibilityListener.onSidePanelTabClosed !== undefined) {
+      for (let i = 0; i < closedTabsByScope.length; i++) {
+        this.visibilityListener.onSidePanelTabClosed(closedTabsByScope[i][0], closedTabsByScope[i][1]);
+      }
+    }
+    if (evicted > 0 || activeCleared || prunedCrossHostTabs > 0) {
+      this.stateRevision += 1;
       this.schedulePersist();
     }
     return evicted + (activeCleared ? 1 : 0);

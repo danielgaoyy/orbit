@@ -1,199 +1,19 @@
-import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
-import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { orbitLogWarn } from '../../model/OrbitLogger';
+import {
+  computeSha1HexFromBytes,
+  computeSha1HexFromBytesAsync,
+  ensureDirExistsAsync,
+  fileExistsAsync,
+  tryUnlinkAsync,
+  utf8BytesOf,
+  writeAllBytesAsync
+} from '../../model/helpers/OrbitCryptoFsHelpers';
 
 export const DIAGRAM_SVG_CACHE_MAX_ENTRIES: number = 48;
 export const DIAGRAM_SVG_CACHE_MEMORY_TRIM_TARGET: number = 8;
 export const DIAGRAM_SVG_CACHE_MAX_FILE_BYTES: number = 2 * 1024 * 1024;
 export const DIAGRAM_SVG_CACHE_MAX_TOTAL_BYTES: number = 16 * 1024 * 1024;
-
-const SHA1_SEP_ZERO_BYTE: Uint8Array = new Uint8Array([0]);
-const SHA1_HEX_DIGITS: string = '0123456789abcdef';
-
-let sharedUtf8Encoder: util.TextEncoder | null = null;
-
-function utf8BytesOf(input: string): Uint8Array {
-  if (input.length === 0) {
-    return new Uint8Array(0);
-  }
-  if (sharedUtf8Encoder === null) {
-    sharedUtf8Encoder = new util.TextEncoder();
-  }
-  return sharedUtf8Encoder.encodeInto(input);
-}
-
-function rotl32(x: number, n: number): number {
-  return ((x << n) | (x >>> (32 - n))) >>> 0;
-}
-
-function readPaddedSha1Byte(
-  primary: Uint8Array,
-  suffix: Uint8Array | undefined,
-  totalLen: number,
-  paddedLen: number,
-  highBits: number,
-  lowBits: number,
-  idx: number
-): number {
-  const primaryLen = primary.byteLength;
-  if (idx < primaryLen) {
-    return primary[idx];
-  }
-  if (suffix !== undefined) {
-    if (idx === primaryLen) {
-      return 0;
-    }
-    const sIdx = idx - primaryLen - 1;
-    if (sIdx < suffix.byteLength) {
-      return suffix[sIdx];
-    }
-  }
-  if (idx === totalLen) {
-    return 0x80;
-  }
-  const tailStart = paddedLen - 8;
-  if (idx >= tailStart) {
-    const shift = (7 - (idx - tailStart)) * 8;
-    if (shift >= 32) {
-      return (highBits >>> (shift - 32)) & 0xFF;
-    }
-    return (lowBits >>> shift) & 0xFF;
-  }
-  return 0;
-}
-
-function computeSha1HexFromBytes(primary: Uint8Array, suffix?: Uint8Array): string {
-  const primaryLen = primary.byteLength;
-  const totalLen = suffix !== undefined ? primaryLen + 1 + suffix.byteLength : primaryLen;
-  const bitLen = totalLen * 8;
-  const paddedLen = Math.ceil((totalLen + 9) / 64) * 64;
-  const highBits = Math.floor(bitLen / 4294967296);
-  const lowBits = bitLen >>> 0;
-
-  let h0: number = 0x67452301;
-  let h1: number = 0xEFCDAB89;
-  let h2: number = 0x98BADCFE;
-  let h3: number = 0x10325476;
-  let h4: number = 0xC3D2E1F0;
-  const w = new Uint32Array(80);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    if (offset + 64 <= primaryLen) {
-      for (let i = 0; i < 16; i++) {
-        const idx = offset + i * 4;
-        w[i] = (
-          ((primary[idx] << 24) |
-            (primary[idx + 1] << 16) |
-            (primary[idx + 2] << 8) |
-            primary[idx + 3]) >>> 0
-        );
-      }
-    } else {
-      for (let i = 0; i < 16; i++) {
-        const idx = offset + i * 4;
-        const b0 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx);
-        const b1 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 1);
-        const b2 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 2);
-        const b3 = readPaddedSha1Byte(primary, suffix, totalLen, paddedLen, highBits, lowBits, idx + 3);
-        w[i] = (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0);
-      }
-    }
-    for (let i = 16; i < 80; i++) {
-      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-
-    let a = h0;
-    let b = h1;
-    let c = h2;
-    let d = h3;
-    let e = h4;
-
-    for (let i = 0; i < 80; i++) {
-      let f = 0;
-      let k = 0;
-      if (i < 20) {
-        f = ((b & c) | ((~b) & d)) >>> 0;
-        k = 0x5A827999;
-      } else if (i < 40) {
-        f = (b ^ c ^ d) >>> 0;
-        k = 0x6ED9EBA1;
-      } else if (i < 60) {
-        f = ((b & c) | (b & d) | (c & d)) >>> 0;
-        k = 0x8F1BBCDC;
-      } else {
-        f = (b ^ c ^ d) >>> 0;
-        k = 0xCA62C1D6;
-      }
-      const temp = (rotl32(a, 5) + f + e + k + w[i]) >>> 0;
-      e = d;
-      d = c;
-      c = rotl32(b, 30);
-      b = a;
-      a = temp;
-    }
-
-    h0 = (h0 + a) >>> 0;
-    h1 = (h1 + b) >>> 0;
-    h2 = (h2 + c) >>> 0;
-    h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0;
-  }
-
-  return (
-    h0.toString(16).padStart(8, '0') +
-    h1.toString(16).padStart(8, '0') +
-    h2.toString(16).padStart(8, '0') +
-    h3.toString(16).padStart(8, '0') +
-    h4.toString(16).padStart(8, '0')
-  );
-}
-
-function bytesToHexLower(bytes: Uint8Array): string {
-  let out: string = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const b: number = bytes[i];
-    out += SHA1_HEX_DIGITS.charAt((b >>> 4) & 0x0f);
-    out += SHA1_HEX_DIGITS.charAt(b & 0x0f);
-  }
-  return out;
-}
-
-/**
- * Offloads SHA-1 hashing of `primary` (optionally joined with `0x00` + `suffix`) to native
- * `@kit.CryptoArchitectureKit` when available, falling back to `computeSha1HexFromBytes`.
- */
-async function computeSha1HexFromBytesAsync(
-  primary: Uint8Array,
-  suffix?: Uint8Array
-): Promise<string> {
-  try {
-    if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
-      // @SuppressWarnings syscap
-      const md: cryptoFramework.Md = cryptoFramework.createMd('SHA1');
-      if (primary.byteLength > 0) {
-        // @SuppressWarnings syscap
-        await md.update({ data: primary });
-      }
-      if (suffix !== undefined) {
-        // @SuppressWarnings syscap
-        await md.update({ data: SHA1_SEP_ZERO_BYTE });
-        if (suffix.byteLength > 0) {
-          // @SuppressWarnings syscap
-          await md.update({ data: suffix });
-        }
-      }
-      // @SuppressWarnings syscap
-      const digestBlob: cryptoFramework.DataBlob = await md.digest();
-      if (digestBlob.data.byteLength === 20) {
-        return bytesToHexLower(digestBlob.data);
-      }
-    }
-  } catch (_err) {
-    // Fall back to deterministic pure-ArkTS SHA-1 in restricted/test environments
-  }
-  return computeSha1HexFromBytes(primary, suffix);
-}
 
 /**
  * Pure-ArkTS SHA-1 hex digest used to key on-disk diagram SVG files
@@ -410,41 +230,6 @@ const DIAGRAM_INDEX_RETRY_BASE_MS: number = 500;
 const DIAGRAM_INDEX_RETRY_MAX_MS: number = 10_000;
 const DIAGRAM_WRITE_CHUNK_BYTES: number = 64 * 1024;
 
-async function writeAllBytesAsync(fd: number, bytes: Uint8Array): Promise<void> {
-  const totalBytes = bytes.byteLength;
-  let writtenTotal = 0;
-  const canPassWholeBuffer =
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    totalBytes <= DIAGRAM_WRITE_CHUNK_BYTES;
-  while (writtenTotal < totalBytes) {
-    const remaining = totalBytes - writtenTotal;
-    const chunkLen = Math.min(remaining, DIAGRAM_WRITE_CHUNK_BYTES);
-    const chunk: ArrayBuffer = (canPassWholeBuffer && writtenTotal === 0)
-      ? (bytes.buffer as ArrayBuffer)
-      : (bytes.buffer.slice(
-          bytes.byteOffset + writtenTotal,
-          bytes.byteOffset + writtenTotal + chunkLen
-        ) as ArrayBuffer);
-    let written = 0;
-    try {
-      written = await fileIo.write(fd, chunk);
-    } catch (err) {
-      throw err as Error;
-    }
-    if (
-      typeof written !== 'number' ||
-      !Number.isFinite(written) ||
-      written <= 0 ||
-      written > chunkLen
-    ) {
-      throw new Error(`Short write: wrote ${writtenTotal}/${totalBytes} bytes`);
-    }
-    writtenTotal += written;
-  }
-}
-
 /**
  * Persistent on-disk SVG cache backing `DiagramBlockView` (`<cacheDir>/diagrams/<sha1>.svg`
  * + `<cacheDir>/diagrams/index.json`).
@@ -463,6 +248,7 @@ export class OrbitDiagramSvgCache {
   private totalCachedBytes: number = 0;
   private diagramsDir: string = '';
   private dirReady: boolean = false;
+  private disposed: boolean = false;
   private trimEpoch: number = 0;
   private writeCounter: number = 0;
   private indexDirty: boolean = false;
@@ -538,13 +324,6 @@ export class OrbitDiagramSvgCache {
       return false;
     }
     return this.lru.peek(hash) === path;
-  }
-
-  public hasCachedFile(path: string): boolean {
-    if (path.length === 0) {
-      return false;
-    }
-    return this.fileExists(path);
   }
 
   public async hasCachedFileAsync(path: string): Promise<boolean> {
@@ -683,6 +462,7 @@ export class OrbitDiagramSvgCache {
   }
 
   public dispose(): void {
+    this.disposed = true;
     if (this.indexFlushTimerId !== -1) {
       clearTimeout(this.indexFlushTimerId);
       this.indexFlushTimerId = -1;
@@ -703,7 +483,7 @@ export class OrbitDiagramSvgCache {
   }
 
   private schedulePersistIndexAsync(delayOverrideMs?: number): void {
-    if (this.diagramsDir.length === 0) {
+    if (this.disposed || this.diagramsDir.length === 0) {
       return;
     }
     if (delayOverrideMs === undefined) {
@@ -771,7 +551,7 @@ export class OrbitDiagramSvgCache {
         if (task !== null && this.inFlightIndexFlush === task) {
           this.inFlightIndexFlush = null;
         }
-        if (this.indexDirty) {
+        if (this.indexDirty && !this.disposed) {
           if (succeeded) {
             this.schedulePersistIndexAsync(DIAGRAM_INDEX_FLUSH_DEBOUNCE_MS);
           } else if (this.indexRetryFailures <= DIAGRAM_INDEX_MAX_AUTO_RETRIES) {
@@ -1012,57 +792,22 @@ export class OrbitDiagramSvgCache {
     if (this.dirReady) {
       return;
     }
-    try {
-      const exists = await fileIo.access(dirPath);
-      if (!exists) {
-        await fileIo.mkdir(dirPath);
-      }
+    if (await ensureDirExistsAsync(dirPath)) {
       this.dirReady = true;
-    } catch (_err) {
-      try {
-        await fileIo.mkdir(dirPath);
-        this.dirReady = true;
-      } catch (_mkdirErr) {
-        try {
-          if (await fileIo.access(dirPath)) {
-            this.dirReady = true;
-          }
-        } catch (_recheckErr) {
-          // Ignore if directory cannot be accessed yet
-        }
-      }
-    }
-  }
-
-  private fileExists(path: string): boolean {
-    try {
-      return fileIo.accessSync(path);
-    } catch (_err) {
-      return false;
     }
   }
 
   private async fileExistsAsync(path: string): Promise<boolean> {
-    try {
-      return await fileIo.access(path);
-    } catch (_err) {
-      return false;
-    }
+    return await fileExistsAsync(path);
   }
 
   private async unlinkEntriesAsync(entries: DiagramCacheEntry[]): Promise<void> {
     for (let i = 0; i < entries.length; i++) {
-      await this.tryUnlinkAsync(entries[i].filePath);
+      await tryUnlinkAsync(entries[i].filePath);
     }
   }
 
   private async tryUnlinkAsync(path: string): Promise<void> {
-    try {
-      if (await fileIo.access(path)) {
-        await fileIo.unlink(path);
-      }
-    } catch (_err) {
-      // Ignore cleanup race
-    }
+    await tryUnlinkAsync(path);
   }
 }

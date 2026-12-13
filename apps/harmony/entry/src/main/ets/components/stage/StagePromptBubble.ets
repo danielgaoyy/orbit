@@ -441,11 +441,13 @@ struct OrbitPromptImageThumbnail {
 
     // Preserve all gallery slots and the original `targetIdx` immediately (avoiding `1/1` collapse
     // while siblings are still fetching) because `store.openImageGalleryModal` strips empty URIs.
+    const capturedImageUri: string = this.imageUri;
+    const capturedBadgeLabel: string = this.badge.label;
     let liveUris: string[] = slotUris.slice();
     const initialRoute: OrbitModalRoute = {
       kind: 'image_viewer',
-      imageUri: this.imageUri,
-      imageLabel: this.badge.label,
+      imageUri: capturedImageUri,
+      imageLabel: capturedBadgeLabel,
       imageGalleryUris: liveUris,
       imageGalleryLabels: slotLabels,
       imageGalleryIndex: targetIdx
@@ -478,12 +480,14 @@ struct OrbitPromptImageThumbnail {
         const currentIdx: number = Math.max(0, Math.min(liveUris.length - 1, rawIdx));
         this.shellStore.modalRoute = {
           kind: 'image_viewer',
-          imageUri: liveUris[currentIdx].length > 0 ? liveUris[currentIdx] : this.imageUri,
-          imageLabel: currentIdx < slotLabels.length ? slotLabels[currentIdx] : this.badge.label,
+          imageUri: liveUris[currentIdx].length > 0 ? liveUris[currentIdx] : capturedImageUri,
+          imageLabel: currentIdx < slotLabels.length ? slotLabels[currentIdx] : capturedBadgeLabel,
           imageGalleryUris: liveUris,
           imageGalleryLabels: slotLabels,
           imageGalleryIndex: currentIdx
         };
+      }).catch((_err: Object): void => {
+        // Best-effort sibling gallery preload
       });
     }
   }
@@ -497,7 +501,10 @@ struct OrbitPromptImageThumbnail {
           .maxFontScale(1)
           .fontColor([ORBIT_COLOR.fgFaint])
           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .symbolEffect(THUMB_LOADING_PULSE_EFFECT, !this.shellStore.reducedMotion)
+          .symbolEffect(
+            THUMB_LOADING_PULSE_EFFECT,
+            !this.shellStore.reducedMotion && !this.store.isAppInBackground
+          )
       }
       .width(PROMPT_IMAGE_THUMB_SIZE_VP)
       .height(PROMPT_IMAGE_THUMB_SIZE_VP)
@@ -1042,13 +1049,7 @@ export struct StagePromptBubble {
     if (!nextExpanded) {
       this.onBeforeCollapse();
     }
-    OrbitTheme.animateDisclosure(
-      this.getUIContext(),
-      this.shellStore.reducedMotion,
-      (): void => {
-        this.setPromptExpanded(nextExpanded);
-      }
-    );
+    this.setPromptExpanded(nextExpanded);
     this.store.triggerHapticPreset('selection');
   }
 

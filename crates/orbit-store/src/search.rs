@@ -714,6 +714,17 @@ pub(crate) fn sync_replica_fts_upsert(
     seq: u64,
     payload: &TimelinePayload,
 ) -> Result<(), StoreError> {
+    // Streaming assistant chunks are never indexed in FTS5 and never overwrite a finalized row;
+    // skipping the FTS5 DELETE avoids hundreds of wasted index writes per streamed reply.
+    if matches!(
+        payload,
+        TimelinePayload::AssistantMessage {
+            streaming: true,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
     {
         let mut del_stmt = tx.prepare_cached("DELETE FROM client_timeline_fts WHERE rowid = ?1")?;
         del_stmt.execute(params![rowid])?;

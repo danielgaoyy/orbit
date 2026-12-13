@@ -12,7 +12,7 @@ import {
 } from '../OrbitTypes';
 import { OrbitPersonalAgentBridge } from '../OrbitCoreBridge';
 import { orbitLogWarn } from '../OrbitLogger';
-import { evictMapByHost } from './OrbitStoreCacheEviction';
+import { evictMapByHost, isScopeKeyForHost } from './OrbitStoreCacheEviction';
 
 const BRIEFING_THROTTLE_MS: number = 160;
 const ACTIVITY_THROTTLE_MS: number = 750;
@@ -757,7 +757,22 @@ export class OrbitPersonalAgentStore {
       return;
     }
     this.routerHostById.delete(cleanHost);
+    if (this.routerHosts.some((h: RouterHostCapabilitiesDto): boolean => h.host_id === cleanHost)) {
+      this.routerHosts = this.routerHosts.filter((h: RouterHostCapabilitiesDto): boolean => h.host_id !== cleanHost);
+    }
     evictMapByHost(this.lastActivityFetchMsByScope, cleanHost);
+    evictMapByHost(this.lastVisitByPaKey, cleanHost);
+    if (isScopeKeyForHost(this.activeVisitPaKey, cleanHost)) {
+      this.activeVisitPaKey = '';
+      this.sinceLastVisitMs = 0;
+    }
+    if (this.pendingActivityHostId === cleanHost) {
+      this.pendingActivityHostId = '';
+      if (this.activityTimerId !== -1) {
+        clearTimeout(this.activityTimerId);
+        this.activityTimerId = -1;
+      }
+    }
     this.briefingAsyncGen += 1;
     this.briefingInvalidated = true;
     this.lastBriefingRawJson = null;
@@ -766,10 +781,7 @@ export class OrbitPersonalAgentStore {
       this.primaryRouterHostId = '';
       this.lastBriefingHostArg = null;
     }
-    if (
-      this.lastActivityScopeKey === cleanHost ||
-      this.lastActivityScopeKey.startsWith(`${cleanHost}::`)
-    ) {
+    if (isScopeKeyForHost(this.lastActivityScopeKey, cleanHost)) {
       this.activityGen += 1;
       this.activity = [];
       this.lastActivityRawJson = null;

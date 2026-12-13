@@ -496,13 +496,13 @@ export class OrbitEventFrameScheduler {
       this.drainSetInto(this.dirtyComposerDrafts, draftsToFlush);
     }
 
-    const startUs = OrbitPerfProbe.nowUs();
+    const startUs = OrbitPerfProbe.rawMonotonicNowUs();
     let deferredLowPriority = false;
     const isOverFrameBudget = (): boolean => {
       return (
         enforceFrameBudget &&
         !this.backgroundMode &&
-        (OrbitPerfProbe.nowUs() - startUs) >= FRAME_FLUSH_BUDGET_US
+        (OrbitPerfProbe.rawMonotonicNowUs() - startUs) >= FRAME_FLUSH_BUDGET_US
       );
     };
     try {
@@ -655,7 +655,9 @@ export class OrbitEventFrameScheduler {
           this.pooledDrafts = draftsToFlush;
         }
       }
-      OrbitPerfProbe.tick('scheduler.flush', Math.max(0, OrbitPerfProbe.nowUs() - startUs));
+      if (OrbitPerfProbe.isEnabled()) {
+        OrbitPerfProbe.tick('scheduler.flush', Math.max(0, OrbitPerfProbe.rawMonotonicNowUs() - startUs));
+      }
       if (deferredLowPriority && !this.disposed) {
         this.ensureScheduled();
       }

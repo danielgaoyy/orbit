@@ -710,6 +710,7 @@ export struct PersonalAgentBriefingPanel {
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private personalAgentStore: OrbitPersonalAgentStore = orbitRuntime().personalAgentStore;
   private autoRevalidate: OrbitAutoRevalidateController | null = null;
+  private panelDisposed: boolean = false;
 
   private currentRevalidateScope(): string {
     return `${this.fleetStore.selectedHostId}::${this.personalAgentStore.primaryRouterHostId}`;
@@ -719,9 +720,14 @@ export struct PersonalAgentBriefingPanel {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: this.currentRevalidateScope(),
-        focusCooldownMs: 8_000,
-        pollIntervalMs: 15_000,
-        shouldSkip: (): boolean => this.batchApproving,
+        focusCooldownMs: 12_000,
+        pollIntervalMs: 30_000,
+        maxPollTicks: 10,
+        shouldSkip: (): boolean =>
+          this.panelDisposed ||
+          this.batchApproving ||
+          this.store.shellStore.isExternalBrowserPresented ||
+          (this.embedded && this.store.shellStore.isModalSheetPresented),
         onRevalidate: async (): Promise<void> => {
           const pa = this.personalAgentRef;
           const activityHostId = pa !== null ? pa.hostId : this.personalAgentStore.primaryRouterHostId;
@@ -735,7 +741,9 @@ export struct PersonalAgentBriefingPanel {
             );
           }
           await Promise.all<void>(tasks);
-          this.timeAnchorMs = Date.now();
+          if (!this.panelDisposed) {
+            this.timeAnchorMs = Date.now();
+          }
         }
       });
     }
@@ -743,14 +751,15 @@ export struct PersonalAgentBriefingPanel {
   }
 
   aboutToAppear(): void {
+    this.panelDisposed = false;
     this.timeAnchorMs = Date.now();
     // Reuse fresh briefing without scheduling a trailing duplicate RPC when entering PA + mounting panel.
     this.store.ensureFreshPersonalAgentBriefing();
     const pa = this.personalAgentRef;
     if (pa !== null) {
-      this.store.refreshPersonalAgentActivity(pa.hostId, 50, null, false);
+      void this.store.refreshPersonalAgentActivity(pa.hostId, 50, null, false).catch((_e: Object): void => {});
     } else if (this.store.primaryRouterHostId.length > 0) {
-      this.store.refreshPersonalAgentActivity(this.store.primaryRouterHostId, 50, null, false);
+      void this.store.refreshPersonalAgentActivity(this.store.primaryRouterHostId, 50, null, false).catch((_e: Object): void => {});
     }
     const ctrl = this.ensureAutoRevalidate();
     ctrl.markFresh();
@@ -760,6 +769,7 @@ export struct PersonalAgentBriefingPanel {
   aboutToDisappear(): void {
     // Presentation container unmount (e.g., resizing 1023 <-> 1024 vp while staying in the same PA)
     // MUST ONLY clean up local component timers and NEVER overwrite `sinceLastVisitMs`.
+    this.panelDisposed = true;
     this.autoRevalidate?.dispose();
     this.autoRevalidate = null;
   }

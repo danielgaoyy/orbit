@@ -57,6 +57,7 @@ import {
 import {
   EMPTY_STAGE_ACTIVITY_WAVE_MODEL,
   StageActivityWaveModel,
+  isAgentCardForegroundRunning,
   resolveStageBottomFeatherHeightVp,
   resolveStageBottomFeatherStops,
   resolveStageFooterSpacerHeightVp,
@@ -728,17 +729,23 @@ export struct StreamStage {
     }
     const hostId = this.store.selectedHostId;
     const agentId = this.store.selectedAgentId;
-    const activeCard = this.store.currentAgent ?? this.stageStore.activeSession?.agent ?? null;
+    const activeSess = this.stageStore.activeSession;
+    const activeCard = this.store.currentAgent ?? activeSess?.agent ?? null;
     const subs = this.store.getScopedSubagentsForSession(hostId, agentId);
     const bgTasks = this.store.getScopedBackgroundTasksForSession(hostId, agentId);
     const armedConditionalTimers = this.store.getScopedArmedConditionalTimerCount(hostId, agentId);
     const hasActiveGoal = this.store.hasScopedStandaloneActiveGoal(hostId, agentId, false);
+    const isFgRunning =
+      activeSess !== null &&
+      activeSess.stageRows.length > 0 &&
+      (activeSess.activeTurnKey.length > 0 ||
+        (activeCard !== null && isAgentCardForegroundRunning(activeCard)));
     return summarizeStageActivityWave({
       subagents: subs,
       backgroundTasks: bgTasks,
       armedConditionalTimersCount: armedConditionalTimers,
       hasStandaloneActiveGoal: hasActiveGoal,
-      isForegroundRunning: this.store.stageRows.length > 0 && this.isGeneratingActive,
+      isForegroundRunning: isFgRunning,
       agentCard: activeCard
     });
   }
@@ -1677,6 +1684,14 @@ export struct StreamStage {
 
   @Monitor('store.decisionFocusRevision')
   onDecisionFocusRequested(_mon: IMonitor): void {
+    const targetHost = this.store.pendingFocusDecisionHostId.trim();
+    const targetAgent = this.store.pendingFocusDecisionAgentId.trim();
+    if (
+      (targetHost.length > 0 && targetHost !== this.fleetStore.selectedHostId) ||
+      (targetAgent.length > 0 && targetAgent !== this.store.selectedAgentId)
+    ) {
+      return;
+    }
     this.clearPendingOlderAnchor();
     this.isScrollBarScrubbing = false;
     this.hasUserScrolledUp = false;

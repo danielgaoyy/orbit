@@ -104,8 +104,13 @@ export struct StageActivityWaveRow {
 
   @Monitor('appBackgroundSeq')
   onAppBackgroundSeqChanged(_mon: IMonitor): void {
-    this.pausedByBackgroundSeq = this.appBackgroundSeq;
-    this.stopShimmerDirect(true);
+    if (this.store.isAppInBackground) {
+      this.pausedByBackgroundSeq = this.appBackgroundSeq;
+      this.stopShimmerDirect(true);
+    } else {
+      this.pausedByBackgroundSeq = -1;
+      this.scheduleShimmerSync();
+    }
   }
 
   private clearShimmerTimer(): void {

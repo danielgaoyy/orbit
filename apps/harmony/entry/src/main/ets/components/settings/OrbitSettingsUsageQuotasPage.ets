@@ -8,7 +8,8 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
   HostCardDto,
   ProviderQuotaDto,
-  UsageInsightsSnapshotDto
+  UsageInsightsSnapshotDto,
+  isHostConnectionOnline
 } from '../../model/OrbitTypes';
 import {
   ORBIT_COLOR,
@@ -47,6 +48,29 @@ interface HostQuotaSectionVm {
   hostLabel: string;
   partitioned: MobilePartitionedQuotasVm;
   isFirstSection: boolean;
+  renderSig: string;
+}
+
+function buildQuotaSectionRenderSig(partitioned: MobilePartitionedQuotasVm): string {
+  const parts: string[] = [];
+  for (let i = 0; i < partitioned.active.length; i += 1) {
+    const p = partitioned.active[i];
+    parts.push(`${p.key}:${p.windowGroups.length}:${p.accountLabel}:${p.creditsText}`);
+    for (let gIdx = 0; gIdx < p.windowGroups.length; gIdx += 1) {
+      const grp = p.windowGroups[gIdx];
+      for (let j = 0; j < grp.windows.length; j += 1) {
+        const w: MobileQuotaWindowVm = grp.windows[j];
+        parts.push(
+          `${w.key}=${w.remainingPercentRounded}:${w.isUnknown ? 1 : 0}:${w.countdownText}:${w.paceDurationText}:${w.paceLikelyExhaust ? 1 : 0}`
+        );
+      }
+    }
+  }
+  for (let i = 0; i < partitioned.errors.length; i += 1) {
+    const e = partitioned.errors[i];
+    parts.push(`E:${e.key}:${e.errorCategory}`);
+  }
+  return parts.join('|');
 }
 
 @ComponentV2
@@ -67,33 +91,8 @@ export struct OrbitSettingsUsageQuotasPage {
   private hasHiddenSinceAppear: boolean = false;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
-  private settleTimerIds: number[] = [];
-
-  private clearSettleTimers(): void {
-    for (let i = 0; i < this.settleTimerIds.length; i += 1) {
-      clearTimeout(this.settleTimerIds[i]);
-    }
-    this.settleTimerIds = [];
-  }
-
-  private scheduleQuotaSettleReloads(hostIds: string[], capturedVisibleEpoch: number): void {
-    this.clearSettleTimers();
-    const delaysMs: number[] = [1200, 3200];
-    for (let d = 0; d < delaysMs.length; d += 1) {
-      const id = setTimeout((): void => {
-        if (!this.pageMounted || !this.pageVisible || capturedVisibleEpoch !== this.visibleEpoch) {
-          return;
-        }
-        for (let i = 0; i < hostIds.length; i += 1) {
-          const hid = hostIds[i];
-          void this.store.fleetStore
-            .reloadHostAsync(hid)
-            .catch((_err: Object): void => {});
-        }
-      }, delaysMs[d]);
-      this.settleTimerIds.push(id);
-    }
-  }
+  private inFlightLoad: boolean = false;
+  private lastKnownFleetCount: number = -1;
 
   @Computed
   get pairedHosts(): HostCardDto[] {
@@ -131,7 +130,8 @@ export struct OrbitSettingsUsageQuotasPage {
         hostId: h.host_id,
         hostLabel: compact.length > 0 ? compact : h.display_name,
         partitioned: partitioned,
-        isFirstSection: out.length === 0
+        isFirstSection: out.length === 0,
+        renderSig: buildQuotaSectionRenderSig(partitioned)
       });
     }
     return out;
@@ -146,11 +146,12 @@ export struct OrbitSettingsUsageQuotasPage {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
         scopeKey: 'usage:all_hosts',
-        focusCooldownMs: 15_000,
-        pollIntervalMs: 30_000,
-        shouldSkip: (): boolean => this.pairedHosts.length === 0,
+        focusCooldownMs: 20_000,
+        pollIntervalMs: 60_000,
+        maxPollTicks: 6,
+        shouldSkip: (): boolean => this.pairedHosts.length === 0 || this.inFlightLoad,
         onRevalidate: async (): Promise<void> => {
-          await this.loadUsage();
+          await this.loadUsage(false);
         }
       });
     }
@@ -162,6 +163,7 @@ export struct OrbitSettingsUsageQuotasPage {
     this.pageVisible = true;
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
+    this.lastKnownFleetCount = this.store.hosts.length;
     this.guard.setVisible(true);
     this.ensureAutoRevalidate().setVisible(true);
   }
@@ -169,24 +171,26 @@ export struct OrbitSettingsUsageQuotasPage {
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
+    this.inFlightLoad = false;
     this.visibleEpoch += 1;
-    this.clearSettleTimers();
     this.guard.unmount();
     this.autoRevalidate?.dispose();
     this.autoRevalidate = null;
     this.loading = false;
   }
 
-  @Monitor('rootEpoch', 'fleetStore.fleetRevision')
-  onFleetChanged(_mon: IMonitor): void {
+  @Monitor('rootEpoch')
+  onRootScopeChanged(_mon: IMonitor): void {
     if (this.pageMounted && this.pageVisible) {
-      void this.loadUsage();
+      void this.ensureAutoRevalidate().trigger('focus');
     }
   }
 
-  private async loadUsage(): Promise<void> {
-    if (!this.pageMounted || !this.pageVisible) {
-      this.loading = false;
+  private async loadUsage(forceQuotaProbe: boolean = true): Promise<void> {
+    if (!this.pageMounted || !this.pageVisible || this.inFlightLoad) {
+      if (!this.pageMounted || !this.pageVisible) {
+        this.loading = false;
+      }
       return;
     }
     const hosts = this.pairedHosts;
@@ -203,14 +207,22 @@ export struct OrbitSettingsUsageQuotasPage {
       this.snapshotRevision += 1;
       return;
     }
-    this.loading = true;
+    this.inFlightLoad = true;
+    this.loading = !this.hasQuotaSection;
     this.errorText = '';
-    const hostIds: string[] = [];
     const tasks: Promise<void>[] = [];
     for (let i = 0; i < hosts.length; i += 1) {
-      const target = hosts[i].host_id;
-      hostIds.push(target);
-      this.store.refreshQuotasForHostSilent(target);
+      const hostCard = hosts[i];
+      const target = hostCard.host_id;
+      if (!isHostConnectionOnline(hostCard.connection_state)) {
+        continue;
+      }
+      const existingDetail = this.store.hostDetailFor(target);
+      const needsProbe =
+        forceQuotaProbe || existingDetail === null || existingDetail.quotas.length === 0;
+      if (needsProbe) {
+        this.store.refreshQuotasForHostSilent(target);
+      }
       const reloadTask: Promise<void> = this.store.fleetStore
         .reloadHostAsync(target)
         .then((): void => {})
@@ -234,8 +246,11 @@ export struct OrbitSettingsUsageQuotasPage {
       tasks.push(reloadTask);
       tasks.push(forecastTask);
     }
-    this.scheduleQuotaSettleReloads(hostIds, capturedVisibleEpoch);
-    await Promise.all<void>(tasks);
+    try {
+      await Promise.all<void>(tasks);
+    } finally {
+      this.inFlightLoad = false;
+    }
     if (
       !this.pageMounted ||
       !this.pageVisible ||
@@ -567,7 +582,7 @@ export struct OrbitSettingsUsageQuotasPage {
                   })
                 },
                 (section: HostQuotaSectionVm): string =>
-                  `hq_${section.hostId}_${section.isFirstSection ? 1 : 0}_${section.partitioned.active.length}_${section.partitioned.errors.length}`
+                  `hq_${section.hostId}_${section.isFirstSection ? 1 : 0}_${section.renderSig}`
               )
 
               if (this.loading && !this.hasQuotaSection) {
@@ -634,7 +649,6 @@ export struct OrbitSettingsUsageQuotasPage {
       this.hasHiddenSinceAppear = true;
       this.pageVisible = false;
       this.visibleEpoch += 1;
-      this.clearSettleTimers();
       this.guard.setVisible(false);
       this.autoRevalidate?.setVisible(false);
       this.loading = false;

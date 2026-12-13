@@ -639,23 +639,23 @@ export function computeAutomationsDataFingerprint(data: OrbitScopedAutomationsDa
   ];
   for (let i = 0; i < data.schedules.length; i++) {
     const s = data.schedules[i];
-    parts.push(`S|${s.schedule_id}|${s.status}|${s.run_count}|${s.updated_at}|${s.cron_expr}|${s.name.length}`);
+    parts.push(`S|${s.schedule_id}|${s.status}|${s.run_count}|${s.updated_at}|${s.cron_expr}|${s.name}|${s.prompt}`);
   }
   for (let i = 0; i < data.timers.length; i++) {
     const t = data.timers[i];
-    parts.push(`T|${t.timer_id}|${t.state}|${t.fire_at_ms}|${t.resolved_at_ms ?? 0}|${t.prompt.length}`);
+    parts.push(`T|${t.timer_id}|${t.state}|${t.fire_at_ms}|${t.resolved_at_ms ?? 0}|${t.prompt}`);
   }
   for (let i = 0; i < data.goals.length; i++) {
     const g = data.goals[i];
-    parts.push(`G|${g.goal_id}|${g.status}|${g.current_iteration}|${g.updated_at_ms}|${countPassedCriteria(g)}/${g.criteria.length}`);
+    parts.push(`G|${g.goal_id}|${g.status}|${g.current_iteration}|${g.updated_at_ms}|${countPassedCriteria(g)}/${g.criteria.length}|${g.objective}`);
   }
   for (let i = 0; i < data.monitors.length; i++) {
     const m = data.monitors[i];
-    parts.push(`M|${m.monitor_id}|${m.status}|${m.match_count}|${m.last_triggered_at_ms ?? 0}|${m.name.length}`);
+    parts.push(`M|${m.monitor_id}|${m.status}|${m.match_count}|${m.last_triggered_at_ms ?? 0}|${m.name}`);
   }
   for (let i = 0; i < data.workflows.length; i++) {
     const w = data.workflows[i];
-    parts.push(`W|${w.run_id}|${w.status}|${w.updated_at_ms}|${countCompletedWorkflowSteps(w)}/${w.steps.length}`);
+    parts.push(`W|${w.run_id}|${w.status}|${w.updated_at_ms}|${countCompletedWorkflowSteps(w)}/${w.steps.length}|${w.name}`);
   }
   return parts.join(';');
 }

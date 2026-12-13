@@ -616,7 +616,6 @@ export class OrbitShellStore {
   @Trace public isExternalBrowserPresented: boolean = false;
   @Trace public externalBrowserPresentationId: number = 0;
   private pendingPresentationId: number = 0;
-  private activeSheetAppeared: boolean = false;
   private fullScreenSubpageBackHandler: (() => boolean) | null = null;
   private externalBrowserBackHandler: (() => boolean) | null = null;
   private externalBrowserBackHandlerId: number = 0;
@@ -867,7 +866,6 @@ export class OrbitShellStore {
           this.setSerializedModalSurface(false, null, true);
           this.activeSheetPresentationId = 0;
           this.mountedSheetPresentationId = 0;
-          this.activeSheetAppeared = false;
           this.sheetLifecycleState = 'idle';
         }
       } else {
@@ -886,7 +884,6 @@ export class OrbitShellStore {
       this.modalRoute = route;
       this.activeSheetPresentationId = presentationId;
       this.mountedSheetPresentationId = 0;
-      this.activeSheetAppeared = false;
       this.pendingModalRoute = null;
       this.pendingPresentationId = 0;
       this.sheetLifecycleState = 'presenting';
@@ -906,7 +903,6 @@ export class OrbitShellStore {
       this.modalRoute = route;
       this.activeSheetPresentationId = presentationId;
       this.mountedSheetPresentationId = 0;
-      this.activeSheetAppeared = false;
       this.pendingModalRoute = null;
       this.pendingPresentationId = 0;
       this.sheetLifecycleState = 'presenting';
@@ -937,7 +933,6 @@ export class OrbitShellStore {
         this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
         this.activeSheetPresentationId = 0;
         this.mountedSheetPresentationId = 0;
-        this.activeSheetAppeared = false;
         this.sheetLifecycleState = 'idle';
         this.setSerializedModalSurface(false, null, true);
       }
@@ -965,7 +960,6 @@ export class OrbitShellStore {
     ) {
       return false;
     }
-    this.activeSheetAppeared = true;
     this.mountedSheetPresentationId = targetId;
     return true;
   }
@@ -1000,14 +994,12 @@ export class OrbitShellStore {
         this.pendingPresentationId = 0;
         this.modalRoute = nextRoute;
         this.activeSheetPresentationId = nextId;
-        this.activeSheetAppeared = false;
         this.sheetLifecycleState = 'presenting';
         this.setSerializedModalSurface(true, nextRoute);
         return false;
       }
       this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
       this.activeSheetPresentationId = 0;
-      this.activeSheetAppeared = false;
       this.sheetLifecycleState = 'idle';
       this.setSerializedModalSurface(false, null, true);
       if (!this.isLightboxPresented) {
@@ -1023,7 +1015,6 @@ export class OrbitShellStore {
       this.setSerializedModalSurface(false, null, true);
       this.activeSheetPresentationId = 0;
       this.mountedSheetPresentationId = 0;
-      this.activeSheetAppeared = false;
       this.sheetLifecycleState = 'idle';
       if (!this.isLightboxPresented) {
         this.modalRoute = null;
@@ -1072,7 +1063,6 @@ export class OrbitShellStore {
     this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
     this.activeSheetPresentationId = 0;
     this.mountedSheetPresentationId = 0;
-    this.activeSheetAppeared = false;
     this.sheetLifecycleState = 'idle';
     this.activeSerializedHostKind = 'none';
     this.modalRoute = null;

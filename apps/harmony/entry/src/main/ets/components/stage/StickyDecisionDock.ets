@@ -515,9 +515,12 @@ export struct StickyDecisionDock {
     const activePlan: PendingPlanApprovalDto | null = this.effectivePendingPlanApproval;
     const planReqId: string = activePlan !== null ? activePlan.request_id : '';
     if (this.scopedSession !== null) {
-      return `scoped:${this.scopedSession.key}:${this.scopedSession.commitRevision}:${this.scopedSession.auxRevision}:${this.scopedSession.pendingPermissions.length}:${this.scopedSession.pendingQuestions.length}:${planReqId}`;
+      return `scoped:${this.scopedSession.key}:${this.scopedSession.auxRevision}:${this.scopedSession.pendingPermissions.length}:${this.scopedSession.pendingQuestions.length}:${planReqId}`;
     }
-    return `global:${this.stageStore.activeRevision}:${this.stageStore.activeAuxRevision}:${planReqId}`;
+    const activeSess = this.stageStore.activeSession;
+    const permCount = activeSess !== null ? activeSess.pendingPermissions.length : 0;
+    const qCount = activeSess !== null ? activeSess.pendingQuestions.length : 0;
+    return `global:${this.stageStore.activeAuxRevision}:${permCount}:${qCount}:${planReqId}`;
   }
 
   aboutToAppear(): void {

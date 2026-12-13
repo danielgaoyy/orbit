@@ -2,6 +2,8 @@ import { LengthMetricsUnit, UIContext, UIUtils } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import { OrbitTheme, OrbitTokens } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR } from '../../theme/OrbitTokens';
+import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHapticPreset } from '../../model/OrbitDeviceBridge';
 import { ThinkingOptionSpecDto, formatEffortLabel, formatShortEffortLabel } from '../../model/OrbitTypes';
 import {
@@ -328,6 +330,33 @@ function bakeMicroStarfieldTexture(seedOffset: number, count: number): image.Pix
   }
 
   return ctx.getPixelMap(0, 0, w, h);
+}
+
+function safeReleasePixelMap(pm: image.PixelMap | null | undefined): void {
+  if (pm === null || pm === undefined) {
+    return;
+  }
+  try {
+    void pm.release().catch((_err: Object): void => {});
+  } catch (_err) {
+    // Best-effort native PixelMap release
+  }
+}
+
+export function releaseAuroraTextureAtlas(): void {
+  const atlas = cachedAuroraTextureAtlas;
+  cachedAuroraTextureAtlas = null;
+  auroraTextureBakeFailed = false;
+  if (atlas === null) {
+    return;
+  }
+  safeReleasePixelMap(atlas.deepPrimary);
+  safeReleasePixelMap(atlas.deepCrest);
+  safeReleasePixelMap(atlas.auroraPrimary);
+  safeReleasePixelMap(atlas.auroraCrest);
+  safeReleasePixelMap(atlas.auroraSpecular);
+  safeReleasePixelMap(atlas.starsLayerA);
+  safeReleasePixelMap(atlas.starsLayerB);
 }
 
 function getOrBakeAuroraTextureAtlas(): OrbitEffortAuroraTextureAtlas | null {
@@ -1024,6 +1053,7 @@ export struct OrbitEffortSlider {
   @Event onCommitEffort: (effort: string) => void = (_effort: string): void => {};
   @Event onTriggerHaptic: (preset: OrbitHapticPreset) => void = (_preset: OrbitHapticPreset): void => {};
 
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private trackWidthVp: number = 236;
   @Local private isDragging: boolean = false;
   @Local private dragFraction: number = 0;
@@ -1321,7 +1351,7 @@ export struct OrbitEffortSlider {
               OrbitEffortAuroraField({
                 tier: this.activeVisual.tier,
                 trackWidthVp: this.trackWidthVp,
-                reducedMotion: this.reducedMotion
+                reducedMotion: this.reducedMotion || this.store.isAppInBackground
               })
             }
 

@@ -11,6 +11,8 @@ workspace = true
 russh.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 futures-util.workspace = true
 base64.workspace = true
 hmac = "0.13.0"

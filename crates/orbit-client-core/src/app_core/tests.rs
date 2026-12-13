@@ -26819,3 +26819,235 @@ fn media_server_streams_local_file_with_http_206_range_and_rejects_bad_token() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mobile_background_suppresses_non_critical_emissions_and_resyncs_on_foreground() {
+    struct Capture(Mutex<Vec<CoreNotification>>);
+    impl CoreEventSubscriber for Capture {
+        fn on_notification(&self, event: CoreNotification) {
+            self.0.lock().expect("lock").push(event);
+        }
+    }
+
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+    core.subscribe(capture.clone());
+
+    let host_id = "bg-host".to_string();
+    let mut state = HostMemoryState::new(SavedHostProfile {
+        host_id: host_id.clone(),
+        hostname: "bg-box".into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "pk".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "secret".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineRelay,
+    });
+    state.active_timeline_agent_id = Some("agent-active".into());
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert(host_id.clone(), state);
+
+    core.on_app_background();
+    assert!(core.app_in_background.load(Ordering::Acquire));
+
+    core.emit(|revision| CoreNotification::FleetChanged { revision });
+    core.emit(|revision| CoreNotification::HostChanged {
+        revision,
+        host_id: host_id.clone(),
+    });
+    core.emit(|revision| CoreNotification::TimelineChanged {
+        revision,
+        host_id: host_id.clone(),
+        agent_id: "agent-active".into(),
+    });
+    assert!(
+        capture.0.lock().expect("lock").is_empty(),
+        "background mode must suppress routine UI notifications"
+    );
+    assert!(core.pending_bg_resync.load(Ordering::Acquire));
+
+    core.on_app_foreground();
+    assert!(!core.app_in_background.load(Ordering::Acquire));
+    assert!(!core.pending_bg_resync.load(Ordering::Acquire));
+    let events = capture.0.lock().expect("lock");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, CoreNotification::FleetChanged { .. })),
+        "foreground resync must emit FleetChanged"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, CoreNotification::HostChanged { host_id: h, .. } if h == &host_id)
+        ),
+        "foreground resync must emit HostChanged"
+    );
+}
+
+#[test]
+fn mobile_memory_pressure_trims_inactive_caches_and_preserves_active_agent() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let host_id = "mem-host".to_string();
+    let mut state = HostMemoryState::new(SavedHostProfile {
+        host_id: host_id.clone(),
+        hostname: "mem-box".into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "pk".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "secret".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineRelay,
+    });
+    state.active_timeline_agent_id = Some("agent-keep".into());
+    state
+        .timelines
+        .insert("agent-keep".into(), CachedTimeline::default());
+    state
+        .timelines
+        .insert("agent-idle".into(), CachedTimeline::default());
+    state.git_diffs.insert(
+        ("/repo".into(), None, false),
+        StoredGitDiff {
+            raw_cwd: "/repo".into(),
+            unified_diff: "diff --git".into(),
+            diff_revision: 1,
+            source_req_seq: 1,
+        },
+    );
+    state
+        .workspace_files
+        .insert("/repo".into(), vec!["README.md".into()]);
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert(host_id.clone(), state);
+
+    core.on_memory_pressure(1);
+    {
+        let hosts = core.hosts.read().expect("hosts");
+        let h = hosts.get(&host_id).expect("host");
+        assert!(h.timelines.contains_key("agent-keep"));
+        assert!(!h.timelines.contains_key("agent-idle"));
+        assert!(!h.git_diffs.is_empty());
+    }
+
+    core.on_memory_pressure(2);
+    {
+        let hosts = core.hosts.read().expect("hosts");
+        let h = hosts.get(&host_id).expect("host");
+        assert!(h.timelines.contains_key("agent-keep"));
+        assert!(h.git_diffs.is_empty());
+        assert!(h.workspace_files.is_empty());
+    }
+}
+
+#[test]
+fn pong_rtt_updates_emit_host_changed_only_above_threshold() {
+    struct Capture(Mutex<Vec<CoreNotification>>);
+    impl CoreEventSubscriber for Capture {
+        fn on_notification(&self, event: CoreNotification) {
+            self.0.lock().expect("lock").push(event);
+        }
+    }
+
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+    core.subscribe(capture.clone());
+
+    let host_id = "rtt-host".to_string();
+    let state = HostMemoryState::new(SavedHostProfile {
+        host_id: host_id.clone(),
+        hostname: "rtt-box".into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "pk".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: "secret".into(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineRelay,
+    });
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert(host_id.clone(), state);
+
+    let now_ms = unix_ms_now();
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::Pong {
+            ts_ms: now_ms.saturating_sub(20),
+        },
+    );
+    {
+        let events = capture.0.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            CoreNotification::HostChanged { host_id: h, .. } if h == &host_id
+        ));
+    }
+    capture.0.lock().expect("lock").clear();
+
+    let now_ms2 = unix_ms_now();
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::Pong {
+            ts_ms: now_ms2.saturating_sub(30),
+        },
+    );
+    assert!(
+        capture.0.lock().expect("lock").is_empty(),
+        "minor RTT jitter < 40ms must not emit UI notifications"
+    );
+
+    let now_ms3 = unix_ms_now();
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::Pong {
+            ts_ms: now_ms3.saturating_sub(150),
+        },
+    );
+    {
+        let events = capture.0.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            CoreNotification::HostChanged { host_id: h, .. } if h == &host_id
+        ));
+    }
+}
+
+#[test]
+fn mobile_network_offline_state_updates_flags_and_skips_reconnect() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    assert!(core.network_online.load(Ordering::Acquire));
+    assert!(!core.network_is_cellular.load(Ordering::Acquire));
+
+    core.on_network_state_changed(false, false);
+    assert!(!core.network_online.load(Ordering::Acquire));
+    assert!(!core.network_is_cellular.load(Ordering::Acquire));
+
+    core.on_network_state_changed(true, true);
+    assert!(core.network_online.load(Ordering::Acquire));
+    assert!(core.network_is_cellular.load(Ordering::Acquire));
+}

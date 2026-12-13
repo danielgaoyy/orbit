@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.18] - 2026-12-13
+
+### Added
+- One-click CLI harness updates across all 13 native coding CLIs and safe ACP Registry agents (server-resolved, shell-free update plans), one-click live model catalog refresh (including live Pi and ACP provider probing from both Settings and Composer model picker), one-click remote recommended 10-role sub-agent routing pulls (`deploy/recommended-task-routing.json`, HTTPS-only anti-SSRF), and `orbit harness` / `orbit routing` CLI subcommands across Desktop, Web, iOS, Android, and HarmonyOS ([#239](https://github.com/danielgaoyy/orbit/pull/239)).
+- HarmonyOS Waves 1–5 polish & standalone Archived Sessions page: optical-weight OrbitSymbols font and native icons, Settings Master-Detail split and native Lightbox cover, 120Hz displaySync pacing and pooled Tokio N-API deferred RPCs, async race fences, and unified cache eviction ([#232](https://github.com/danielgaoyy/orbit/pull/232), [#233](https://github.com/danielgaoyy/orbit/pull/233), [#234](https://github.com/danielgaoyy/orbit/pull/234), [#235](https://github.com/danielgaoyy/orbit/pull/235), [#236](https://github.com/danielgaoyy/orbit/pull/236), [#237](https://github.com/danielgaoyy/orbit/pull/237)).
+
+### Changed
+- Streamlined mobile Usage & Quotas UI and enforced deterministic multi-account ordering across Core, Daemon, and mobile clients ([#238](https://github.com/danielgaoyy/orbit/pull/238)).
+- Optimized hot paths and eliminated Rust, Windows, and mobile CI warnings ([#231](https://github.com/danielgaoyy/orbit/pull/231)).
+
+---
+
 ## [0.15.17] - 2026-12-13
 
 ### Fixed

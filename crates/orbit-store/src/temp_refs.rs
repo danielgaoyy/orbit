@@ -183,10 +183,11 @@ fn normalize_referenced_path(raw: &str) -> Option<&str> {
     }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         #[cfg(windows)]
-        if let Some(after_slash) = rest.strip_prefix('/') {
-            let bytes = after_slash.as_bytes();
+        {
+            let candidate = rest.strip_prefix('/').unwrap_or(rest);
+            let bytes = candidate.as_bytes();
             if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                return Some(after_slash);
+                return Some(candidate);
             }
         }
         if rest.starts_with('/') {

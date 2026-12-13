@@ -4859,6 +4859,61 @@ export interface EffectiveTaskRouteDto {
   reason_detail: string;
 }
 
+export interface RecommendedRoutingSourceInfoDto {
+  source: string;
+  revision: string;
+  manifest_updated_at?: string | null;
+  fetched_at?: string | null;
+  source_url?: string | null;
+  notes?: string | null;
+}
+
+export interface TaskRoutingPolicySnapshotDto {
+  policy: TaskRoutingPolicyDto;
+  effective_routes: EffectiveTaskRouteDto[];
+  ready_provider_count: number;
+  distinct_family_count: number;
+  recommended_source?: RecommendedRoutingSourceInfoDto | null;
+}
+
+export interface CliHarnessStatusDto {
+  harness_id: string;
+  provider?: string | null;
+  acp_agent_id?: string | null;
+  display_name: string;
+  binary_name: string;
+  installed: boolean;
+  executable_path?: string | null;
+  installed_version?: string | null;
+  update_method: string;
+  can_update: boolean;
+  update_command_preview?: string | null;
+  install_hint?: string | null;
+}
+
+export interface CliHarnessUpdateItemResultDto {
+  harness_id: string;
+  provider?: string | null;
+  acp_agent_id?: string | null;
+  display_name: string;
+  status: string;
+  previous_version?: string | null;
+  new_version?: string | null;
+  command_preview?: string | null;
+  summary?: string | null;
+  error?: string | null;
+  duration_ms: number;
+}
+
+export interface CliHarnessUpdateReportDto {
+  results: CliHarnessUpdateItemResultDto[];
+  upgraded_count: number;
+  up_to_date_count: number;
+  failed_count: number;
+  skipped_count: number;
+  models_refreshed: boolean;
+}
+
 export interface ProviderAccountSlotDto {
   slot_id: string;
   provider: string;

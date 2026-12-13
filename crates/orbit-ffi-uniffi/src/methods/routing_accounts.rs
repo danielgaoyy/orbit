@@ -152,4 +152,60 @@ impl OrbitMobileCore {
                 .reconcile_conversation_failover_on_host(&host_id, &agent_id, act)
         )?)
     }
+
+    pub fn refresh_recommended_task_routing_json(
+        &self,
+        host_id: String,
+        source_url: Option<String>,
+        reset_custom_overrides: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        ffi_to_json!(self.rpc_raw(self.inner.refresh_recommended_task_routing_on_host(
+            &host_id,
+            opt_trimmed(source_url),
+            reset_custom_overrides,
+        ))?)
+    }
+
+    pub fn list_cli_harnesses_json(
+        &self,
+        host_id: String,
+        include_acp: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        ffi_to_json!(self.rpc_raw(self.inner.list_cli_harnesses_on_host(&host_id, include_acp))?)
+    }
+
+    pub fn update_cli_harnesses_json(
+        &self,
+        host_id: String,
+        harness_ids_json: String,
+        include_acp: bool,
+        refresh_models: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        let harness_ids: Vec<String> = if harness_ids_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            ffi_from_json!(&harness_ids_json, Vec<String>, "harness_ids JSON array")?
+        };
+        ffi_to_json!(self.rpc_raw(self.inner.update_cli_harnesses_on_host(
+            &host_id,
+            harness_ids,
+            include_acp,
+            refresh_models,
+        ))?)
+    }
+
+    pub fn refresh_provider_models_now_json(
+        &self,
+        host_id: String,
+        force_refresh: bool,
+    ) -> Result<String, FfiOrbitError> {
+        let host_id = harmony_parity::normalize_required_id(&host_id, "host_id")?;
+        ffi_to_json!(self.rpc_raw(
+            self.inner
+                .refresh_provider_models_now_on_host(&host_id, force_refresh)
+        )?)
+    }
 }

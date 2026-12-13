@@ -387,6 +387,9 @@ describe("Zero-manual-refresh structural contracts", () => {
 
     // Legitimate domain actions remain intact
     assert.match(readSrc("components/settings/host-lsp-section.tsx"), /<RotateCw\b/);
+    assert.match(readSrc("components/settings/host-agents-section.tsx"), /refreshProviderModelsNow/);
+    assert.match(readSrc("components/settings/host-agents-section.tsx"), /updateCliHarnesses/);
+    assert.match(readSrc("components/settings/host-agents-section.tsx"), /refreshRecommendedTaskRouting/);
     assert.match(readSrc("components/side-panel/file-viewer-tab.tsx"), /reloadWorkspaceFileFromConflict/);
     assert.match(readSrc("state/slices/workspace-slice.ts"), /requestFileReload/);
   });

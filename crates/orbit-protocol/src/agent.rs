@@ -1157,3 +1157,83 @@ pub struct ControlOperationStatusView {
     #[serde(default)]
     pub items: Vec<ControlOperationItemView>,
 }
+
+/// Package manager or self-update strategy resolved server-side for a coding agent CLI harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliUpdateMethod {
+    SelfUpdate,
+    Npm,
+    Homebrew,
+    UvTool,
+    Unsupported,
+}
+
+/// Outcome of attempting to update a single CLI harness on a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliUpdateOutcomeStatus {
+    Upgraded,
+    AlreadyUpToDate,
+    Failed,
+    Unsupported,
+    SkippedNotInstalled,
+}
+
+/// Host-probed version and server-resolved update metadata for a native or ACP CLI harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessStatus {
+    /// Stable identifier: native provider slug (e.g. `"claude_code"`) or `"acp:<agent_id>"`.
+    pub harness_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    pub display_name: String,
+    pub binary_name: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    pub update_method: CliUpdateMethod,
+    pub can_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_command_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
+}
+
+/// Per-harness outcome entry returned by `WireMessage::CliHarnessesUpdated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessUpdateItemResult {
+    pub harness_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    pub display_name: String,
+    pub status: CliUpdateOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
+/// Aggregated report returned after one-click single or batch CLI harness updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessUpdateReport {
+    pub results: Vec<CliHarnessUpdateItemResult>,
+    pub upgraded_count: usize,
+    pub up_to_date_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+    pub models_refreshed: bool,
+}

@@ -10216,7 +10216,7 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    private static func wireProviderSlug(_ provider: FfiProviderKind) -> String {
+    static func wireProviderSlug(_ provider: FfiProviderKind) -> String {
         switch provider {
         case .antigravity: return "antigravity"
         case .codex: return "codex"

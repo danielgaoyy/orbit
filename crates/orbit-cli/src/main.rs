@@ -1,6 +1,7 @@
 mod acp_cli;
 mod cli;
 mod cloud_sync_cli;
+mod harness_cli;
 mod mcp_bridge;
 mod orchestration_cli;
 mod plugin_cli;
@@ -27,6 +28,7 @@ use crate::cli::doctor_cmd::{ReviewPrArgs, cmd_doctor, cmd_quotas, cmd_review_pr
 use crate::cli::relay_cmd::{RelayArgs, cmd_relay};
 use crate::cli::{CliCtx, CliMode, resolve_effective_explicit_server, resolve_home, setup_logging};
 use crate::cloud_sync_cli::{LoginArgs, LoginOptions, SyncArgs, SyncOptions};
+use crate::harness_cli::{HarnessAction, RoutingAction, cmd_harness, cmd_routing};
 use crate::orchestration_cli::{
     AgentAction, ConfigAction, HeartbeatAction, HostAction, PermitAction, ProfileAction,
     ScheduleAction, ScriptAction, SkillAction, TerminalAction, WaitArgs, WorkspaceAction,
@@ -218,6 +220,16 @@ enum Commands {
         #[command(subcommand)]
         action: AcpAction,
     },
+    /// Inspect, one-click update coding agent CLI harnesses, and refresh live model catalogs (`orbit harness list | update | refresh-models`).
+    Harness {
+        #[command(subcommand)]
+        action: HarnessAction,
+    },
+    /// Inspect or one-click pull the latest recommended 10-role sub-agent routing configuration (`orbit routing show | pull-recommended`).
+    Routing {
+        #[command(subcommand)]
+        action: RoutingAction,
+    },
     /// Stdio-to-HTTP MCP 2025-03-26 JSON-RPC bridge connecting external MCP clients to the local Orbit Daemon.
     Mcp(mcp_bridge::McpArgs),
     /// Internal detached process supervisor invoked by `orbit daemon` (reads `ShimSpawnSpec` JSON from stdin).
@@ -376,6 +388,12 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
         Commands::Skill { action } => cmd_skill(h, s, r, j, action).await?,
         Commands::Acp { action } => {
             cmd_acp(h, ctx.explicit_server.as_deref(), s, r, j, action).await?
+        }
+        Commands::Harness { action } => {
+            cmd_harness(h, ctx.explicit_server.as_deref(), s, r, j, action).await?
+        }
+        Commands::Routing { action } => {
+            cmd_routing(h, ctx.explicit_server.as_deref(), s, r, j, action).await?
         }
         Commands::Mcp(a) => mcp_bridge::run_mcp_stdio_bridge(h, a.caller_agent_id, a.url).await?,
         Commands::Shim { socket } => run_shim_command(socket).await?,

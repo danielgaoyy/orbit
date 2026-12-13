@@ -263,6 +263,14 @@ impl OrbitAppCore {
             [host_id, 15, "inspect task routing policy"] => |request_id| WireMessage::GetTaskRoutingPolicy { request_id };
         pub async fn update_task_routing_policy_on_host(self: &Arc<Self>, host_id: &str, policy: TaskRoutingPolicy) -> TaskRoutingPolicySnapshotView
             [host_id, 15, "update task routing policy"] => |request_id| WireMessage::UpdateTaskRoutingPolicy { request_id, policy: Box::new(policy) };
+        pub async fn refresh_recommended_task_routing_on_host(self: &Arc<Self>, host_id: &str, source_url: Option<String>, reset_custom_overrides: bool) -> TaskRoutingPolicySnapshotView
+            [host_id, 30, "pull latest recommended task routing"] => |request_id| WireMessage::RefreshRecommendedTaskRouting { request_id, source_url, reset_custom_overrides };
+        pub async fn list_cli_harnesses_on_host(self: &Arc<Self>, host_id: &str, include_acp: bool) -> Vec<CliHarnessStatus>
+            [host_id, 25, "list CLI harnesses"] => |request_id| WireMessage::ListCliHarnesses { request_id, include_acp };
+        pub async fn update_cli_harnesses_on_host(self: &Arc<Self>, host_id: &str, harness_ids: Vec<String>, include_acp: bool, refresh_models: bool) -> CliHarnessUpdateReport
+            [host_id, 600, "update CLI harnesses"] => |request_id| WireMessage::UpdateCliHarnesses { request_id, harness_ids, include_acp, refresh_models };
+        pub async fn refresh_provider_models_now_on_host(self: &Arc<Self>, host_id: &str, force_refresh: bool) -> Vec<ProviderModelCatalog>
+            [host_id, 45, "refresh provider models"] => |request_id| WireMessage::ListProviderModels { request_id, force_refresh };
         #[allow(clippy::too_many_arguments)]
         pub async fn resolve_task_route_on_host(self: &Arc<Self>, host_id: &str, prompt: String, explicit_role: Option<TaskRole>, workspace_cwd: Option<String>, parent_provider: Option<ProviderKind>, parent_model: Option<String>, parent_account_slot_id: Option<String>) -> TaskRouteDecision
             [host_id, 15, "resolve task route"] => |request_id| WireMessage::ResolveTaskRoute {

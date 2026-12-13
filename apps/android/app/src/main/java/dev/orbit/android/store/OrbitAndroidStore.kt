@@ -5945,7 +5945,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         FfiReasoningEffort.ULTRA -> "ultra"
     }
 
-    private fun wireProviderSlug(provider: FfiProviderKind): String = when (provider) {
+    internal fun wireProviderSlug(provider: FfiProviderKind): String = when (provider) {
         FfiProviderKind.ANTIGRAVITY -> "antigravity"
         FfiProviderKind.CODEX -> "codex"
         FfiProviderKind.CLAUDE_CODE -> "claude_code"

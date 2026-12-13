@@ -3714,6 +3714,7 @@ fn task_routing_policy_boxed_wire_variants_preserve_flat_json_and_tier_overrides
                 effective_routes: Vec::new(),
                 ready_provider_count: 2,
                 distinct_family_count: 2,
+                recommended_source: None,
             },
         ),
     ] {
@@ -4081,4 +4082,84 @@ fn zstd_reusable_codec_preserves_interop_levels_e2ee_and_anti_bomb_limits() {
     // 7. Subsequent valid frame on the same thread still decodes cleanly after error
     let recovered = WireMessage::decode_zstd(&full).expect("decoder recovers after bomb");
     assert_eq!(recovered.to_json_vec().expect("json"), json_bytes);
+}
+
+#[test]
+fn cli_harness_update_and_recommended_routing_wire_roundtrip() {
+    let req_id = Uuid::new_v4();
+    let msgs = [
+        WireMessage::ListCliHarnesses {
+            request_id: req_id,
+            include_acp: true,
+        },
+        WireMessage::CliHarnessesSnapshot {
+            request_id: req_id,
+            harnesses: vec![CliHarnessStatus {
+                harness_id: "claude_code".into(),
+                provider: Some(ProviderKind::ClaudeCode),
+                acp_agent_id: None,
+                display_name: "Claude Code".into(),
+                binary_name: "claude".into(),
+                installed: true,
+                executable_path: Some("/usr/local/bin/claude".into()),
+                installed_version: Some("2.1.296".into()),
+                update_method: CliUpdateMethod::SelfUpdate,
+                can_update: true,
+                update_command_preview: Some("claude update".into()),
+                install_hint: Some("npm install -g @anthropic-ai/claude-code".into()),
+            }],
+        },
+        WireMessage::UpdateCliHarnesses {
+            request_id: req_id,
+            harness_ids: vec!["claude_code".into()],
+            include_acp: false,
+            refresh_models: true,
+        },
+        WireMessage::CliHarnessesUpdated {
+            request_id: req_id,
+            report: Box::new(CliHarnessUpdateReport {
+                results: vec![CliHarnessUpdateItemResult {
+                    harness_id: "claude_code".into(),
+                    provider: Some(ProviderKind::ClaudeCode),
+                    acp_agent_id: None,
+                    display_name: "Claude Code".into(),
+                    status: CliUpdateOutcomeStatus::Upgraded,
+                    previous_version: Some("2.1.295".into()),
+                    new_version: Some("2.1.296".into()),
+                    command_preview: Some("claude update".into()),
+                    summary: Some("Updated to 2.1.296".into()),
+                    error: None,
+                    duration_ms: 1200,
+                }],
+                upgraded_count: 1,
+                up_to_date_count: 0,
+                failed_count: 0,
+                skipped_count: 0,
+                models_refreshed: true,
+            }),
+        },
+        WireMessage::RefreshRecommendedTaskRouting {
+            request_id: req_id,
+            source_url: Some(default_recommended_task_routing_url()),
+            reset_custom_overrides: false,
+        },
+    ];
+    for msg in msgs {
+        let json = serde_json::to_value(&msg).expect("serialize");
+        let decoded: WireMessage = serde_json::from_value(json.clone()).expect("deserialize");
+        assert_eq!(serde_json::to_value(&decoded).expect("reserialize"), json);
+    }
+
+    // Legacy snapshot without `recommended_source` deserializes cleanly
+    let legacy_snap: WireMessage = serde_json::from_str(&format!(
+        r#"{{"op":"task_routing_policy_snapshot","request_id":"{req_id}","policy":{},"effective_routes":[],"ready_provider_count":1,"distinct_family_count":1}}"#,
+        serde_json::to_string(&TaskRoutingPolicy::default()).expect("policy")
+    ))
+    .expect("legacy snapshot");
+    match legacy_snap {
+        WireMessage::TaskRoutingPolicySnapshot {
+            recommended_source, ..
+        } => assert!(recommended_source.is_none()),
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }

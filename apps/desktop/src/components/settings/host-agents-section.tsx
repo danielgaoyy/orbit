@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Plus, RotateCcw, Trash2 } from "lucide-react";
+import { ArrowUpCircle, CloudDownload, Plus, RotateCcw, RotateCw, Trash2 } from "lucide-react";
 import { HostAcpSection } from "./host-acp-section";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
 import {
@@ -32,7 +32,9 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Input } from "@/components/ui/input";
 import { ModelEffortPillPicker } from "@/components/ui/model-effort-pill-picker";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { ProviderIcon } from "@/components/ui/provider-icons";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
@@ -41,6 +43,8 @@ import {
   formatProviderLabel,
   orbitIpc,
   type AgentProfile,
+  type CliHarnessStatus,
+  type CliHarnessUpdateItemResult,
   type EffectiveTaskRouteView,
   type ModelRouteOverride,
   type OrchestrationConfig,
@@ -214,6 +218,22 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const [editor, setEditor] = useState<AgentProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AgentProfile | null>(null);
   const [routingBusy, setRoutingBusy] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [updatingAllClis, setUpdatingAllClis] = useState(false);
+  const [updatingCliIds, setUpdatingCliIds] = useState<Record<string, boolean>>({});
+  const [cliUpdateResults, setCliUpdateResults] = useState<Record<string, CliHarnessUpdateItemResult>>({});
+  const [pullingRecommended, setPullingRecommended] = useState(false);
+  const [customRecommendedUrl, setCustomRecommendedUrl] = useState("");
+  const mountedRef = useRef(true);
+  const activeHostRef = useRef(hostId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    activeHostRef.current = hostId;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [hostId]);
 
   const maybeProbeModels = useCallback(() => {
     if (shouldRunWithTtl(lastModelProbeByHost, hostId, MODEL_PROBE_TTL_MS)) {
@@ -232,11 +252,165 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
     onRevalidate: maybeProbeModels,
   });
 
+  const { data: cliHarnesses, setData: setCliHarnesses } = useHostScopedResource<CliHarnessStatus[]>({
+    scopeKey: hostId,
+    initialData: [],
+    fetcher: () => orbitIpc.listCliHarnesses(hostId, false).catch(() => []),
+  });
+
   const { data: routingSnap, setData: setRoutingSnap } = useHostScopedResource<TaskRoutingPolicySnapshotView | null>({
     scopeKey: hostId,
     initialData: null,
     fetcher: () => orbitIpc.getTaskRoutingPolicy(hostId).catch(() => null),
   });
+
+  const cliHarnessByProvider = useMemo(() => {
+    const map = new Map<ProviderKind, CliHarnessStatus>();
+    for (const item of cliHarnesses) {
+      if (item.provider) map.set(item.provider, item);
+    }
+    return map;
+  }, [cliHarnesses]);
+
+  const hasUpdatableCli = useMemo(
+    () => cliHarnesses.some((h) => h.installed && h.can_update),
+    [cliHarnesses],
+  );
+
+  const handleRefreshModelsNow = useCallback(async () => {
+    if (refreshingModels) return;
+    const reqHost = hostId;
+    setRefreshingModels(true);
+    try {
+      const catalogs = await orbitIpc.refreshProviderModelsNow(reqHost, true);
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      const totalModels = catalogs.reduce((acc, c) => acc + c.models.length, 0);
+      orbitActions.showToast(
+        t("settings.agentModelsRefreshed", {
+          models: totalModels,
+          providers: catalogs.length,
+        }),
+      );
+      const [nextHarnesses, nextRouting] = await Promise.all([
+        orbitIpc.listCliHarnesses(reqHost, false).catch(() => null),
+        orbitIpc.getTaskRoutingPolicy(reqHost).catch(() => null),
+      ]);
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      if (nextHarnesses) setCliHarnesses(nextHarnesses);
+      if (nextRouting) setRoutingSnap(nextRouting);
+    } catch (err) {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        orbitActions.showToast(String(err));
+      }
+    } finally {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        setRefreshingModels(false);
+      }
+    }
+  }, [hostId, refreshingModels, setCliHarnesses, setRoutingSnap, t]);
+
+  const handleUpdateHarnesses = useCallback(async (harnessIds: string[]) => {
+    const isAll = harnessIds.length === 0;
+    if (isAll ? updatingAllClis : harnessIds.some((id) => updatingCliIds[id])) return;
+    const reqHost = hostId;
+    if (isAll) {
+      setUpdatingAllClis(true);
+    } else {
+      setUpdatingCliIds((prev) => {
+        const next = { ...prev };
+        for (const id of harnessIds) next[id] = true;
+        return next;
+      });
+    }
+    try {
+      const report = await orbitIpc.updateCliHarnesses(reqHost, {
+        harnessIds,
+        includeAcp: isAll,
+        refreshModels: true,
+      });
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      setCliUpdateResults((prev) => {
+        const next = { ...prev };
+        for (const r of report.results) {
+          next[r.harness_id] = r;
+        }
+        return next;
+      });
+      if (report.failed_count > 0) {
+        orbitActions.showToast(
+          t("settings.agentCliUpdateSummaryWithFailures", {
+            upgraded: report.upgraded_count,
+            upToDate: report.up_to_date_count,
+            failed: report.failed_count,
+          }),
+        );
+      } else if (report.models_refreshed) {
+        orbitActions.showToast(
+          t("settings.agentCliUpdateAndModelsRefreshed", {
+            upgraded: report.upgraded_count,
+            upToDate: report.up_to_date_count,
+          }),
+        );
+      } else {
+        orbitActions.showToast(
+          t("settings.agentCliUpdateSummary", {
+            upgraded: report.upgraded_count,
+            upToDate: report.up_to_date_count,
+          }),
+        );
+      }
+      const [nextHarnesses, nextRouting] = await Promise.all([
+        orbitIpc.listCliHarnesses(reqHost, false).catch(() => null),
+        orbitIpc.getTaskRoutingPolicy(reqHost).catch(() => null),
+      ]);
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      if (nextHarnesses) setCliHarnesses(nextHarnesses);
+      if (nextRouting) setRoutingSnap(nextRouting);
+    } catch (err) {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        orbitActions.showToast(String(err));
+      }
+    } finally {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        if (isAll) {
+          setUpdatingAllClis(false);
+        } else {
+          setUpdatingCliIds((prev) => {
+            const next = { ...prev };
+            for (const id of harnessIds) delete next[id];
+            return next;
+          });
+        }
+      }
+    }
+  }, [hostId, setCliHarnesses, setRoutingSnap, t, updatingAllClis, updatingCliIds]);
+
+  const handlePullRecommendedRouting = useCallback(async (resetCustomOverrides: boolean) => {
+    if (pullingRecommended || routingBusy) return;
+    const reqHost = hostId;
+    setPullingRecommended(true);
+    try {
+      const nextSnap = await orbitIpc.refreshRecommendedTaskRouting(reqHost, {
+        sourceUrl: customRecommendedUrl.trim() || null,
+        resetCustomOverrides,
+      });
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      setRoutingSnap(nextSnap);
+      orbitActions.showToast(
+        t("settings.taskRoutingPullSuccess", {
+          revision: nextSnap.recommended_source?.revision ?? "latest",
+        }),
+      );
+    } catch (err) {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        orbitActions.showToast(String(err));
+      }
+    } finally {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        setPullingRecommended(false);
+      }
+    }
+  }, [customRecommendedUrl, hostId, pullingRecommended, routingBusy, setRoutingSnap, t]);
 
   const applyRoutingPolicy = useCallback(async (nextPolicy: TaskRoutingPolicy) => {
     if (routingBusy) return;
@@ -273,20 +447,115 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
       <SettingGroup
         title={t("settings.agentInstalledClis")}
         settingId="settings.agentInstalledClis"
+        action={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={refreshingModels || updatingAllClis}
+              onClick={() => void handleRefreshModelsNow()}
+            >
+              {refreshingModels ? (
+                <OrbitSpinner size={12} />
+              ) : (
+                <RotateCw data-icon="inline-start" />
+              )}
+              {t(refreshingModels ? "settings.agentRefreshingModels" : "settings.agentRefreshModels")}
+            </Button>
+            {hasUpdatableCli && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={updatingAllClis || refreshingModels}
+                onClick={() => void handleUpdateHarnesses([])}
+              >
+                {updatingAllClis ? (
+                  <OrbitSpinner size={12} />
+                ) : (
+                  <ArrowUpCircle data-icon="inline-start" />
+                )}
+                {t(updatingAllClis ? "settings.agentUpdatingClis" : "settings.agentUpdateAllClis")}
+              </Button>
+            )}
+          </div>
+        }
       >
         <SettingCard>
           {(showAll || !installed.length ? PROVIDER_LIST : installed).map((provider) => {
             const count = providerCatalogs?.find((c) => c.provider === provider.id)?.models.length ?? 0;
+            const harness = cliHarnessByProvider.get(provider.id);
+            const isInstalled = available.includes(provider.id) || Boolean(harness?.installed);
+            const rowUpdating = updatingAllClis || Boolean(updatingCliIds[provider.id]);
+            const outcome = cliUpdateResults[provider.id];
+            const versionTag = harness?.installed_version ? `v${harness.installed_version}` : null;
+            const description =
+              outcome?.status === "failed" && outcome.error
+                ? `${provider.bin} · ${outcome.error}`
+                : versionTag
+                  ? `${provider.bin} · ${versionTag}`
+                  : provider.bin;
             return (
               <SettingResourceRow
                 key={provider.id}
                 icon={<ProviderIcon provider={provider.id} className="size-4" />}
                 title={provider.label}
-                description={provider.bin}
+                description={description}
                 status={
-                  available.includes(provider.id)
+                  isInstalled
                     ? count ? t("settings.agentModelCount", { count }) : t("settings.agentInstalled")
                     : t("settings.agentNotInstalled")
+                }
+                action={
+                  isInstalled ? (
+                    rowUpdating ? (
+                      <Badge variant="secondary" className="gap-1.5 text-[11px]">
+                        <OrbitSpinner size={11} />
+                        <span>{t("settings.agentUpdatingClis")}</span>
+                      </Badge>
+                    ) : outcome?.status === "upgraded" ? (
+                      <Badge
+                        variant="secondary"
+                        title={outcome.summary ?? undefined}
+                        className="text-signal-success font-mono text-[11px] tabular-nums"
+                      >
+                        {outcome.new_version
+                          ? `→ v${outcome.new_version}`
+                          : t("settings.agentCliUpgraded")}
+                      </Badge>
+                    ) : outcome?.status === "already_up_to_date" ? (
+                      <Badge
+                        variant="outline"
+                        title={outcome.summary ?? undefined}
+                        className="text-ink-muted text-[11px]"
+                      >
+                        {t("settings.agentCliUpToDate")}
+                      </Badge>
+                    ) : outcome?.status === "failed" ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={updatingAllClis || refreshingModels}
+                        title={outcome.error ?? undefined}
+                        onClick={() => void handleUpdateHarnesses([provider.id])}
+                      >
+                        {t("common.retry")}
+                      </Button>
+                    ) : harness?.can_update ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={updatingAllClis || refreshingModels}
+                        title={harness.update_command_preview ?? undefined}
+                        onClick={() => void handleUpdateHarnesses([provider.id])}
+                      >
+                        {t("settings.agentUpdateCli")}
+                      </Button>
+                    ) : undefined
+                  ) : undefined
                 }
               />
             );
@@ -369,25 +638,54 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
           : customOverrideCount > 0
             ? `${presetLabel} · ${t("settings.taskRoutingOverrideCount", { count: String(customOverrideCount) })}`
             : presetLabel;
-        const roleControlsDisabled = !routingSnap.policy.enabled || routingBusy;
+        const roleControlsDisabled = !routingSnap.policy.enabled || routingBusy || pullingRecommended;
+        const recSource = routingSnap.recommended_source;
+        const recSourceLabel = recSource
+          ? t(
+              recSource.source === "remote"
+                ? "settings.taskRoutingRecommendedSourceRemote"
+                : "settings.taskRoutingRecommendedSourceBuiltin",
+              { revision: recSource.revision },
+            )
+          : null;
 
         return (
           <SettingGroup
             title={t("settings.orchestratorTitle")}
             settingId="settings.taskRouting"
             action={
-              showReset ? (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={routingBusy}
-                  onClick={() => void applyRoutingPolicy(buildTaskRoutingResetPolicy(routingSnap.policy))}
+                  disabled={routingBusy || pullingRecommended}
+                  onClick={() => void handlePullRecommendedRouting(false)}
                 >
-                  <RotateCcw data-icon="inline-start" />
-                  {t("settings.taskRoutingReset")}
+                  {pullingRecommended ? (
+                    <OrbitSpinner size={12} />
+                  ) : (
+                    <CloudDownload data-icon="inline-start" />
+                  )}
+                  {t(
+                    pullingRecommended
+                      ? "settings.taskRoutingPullingRecommended"
+                      : "settings.taskRoutingPullRecommended",
+                  )}
                 </Button>
-              ) : undefined
+                {showReset && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={routingBusy || pullingRecommended}
+                    onClick={() => void applyRoutingPolicy(buildTaskRoutingResetPolicy(routingSnap.policy))}
+                  >
+                    <RotateCcw data-icon="inline-start" />
+                    {t("settings.taskRoutingReset")}
+                  </Button>
+                )}
+              </div>
             }
           >
             <SettingCard>
@@ -464,6 +762,40 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 ]}
                 onChange={(preset) => void applyRoutingPolicy(buildTaskRoutingPresetPolicy(routingSnap.policy, preset))}
               />
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-ink-primary text-[13px] font-medium">
+                    {t("settings.taskRoutingCustomSourceUrl")}
+                  </div>
+                  {recSourceLabel && (
+                    <div className="text-ink-muted mt-0.5 truncate font-mono text-[11px]">
+                      {recSourceLabel}
+                    </div>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Input
+                    type="url"
+                    value={customRecommendedUrl}
+                    onChange={(e) => setCustomRecommendedUrl(e.target.value)}
+                    placeholder={t("settings.taskRoutingCustomSourceUrlPlaceholder")}
+                    aria-label={t("settings.taskRoutingCustomSourceUrl")}
+                    className="h-[28px] w-[220px] font-mono text-[11px]"
+                    disabled={routingBusy || pullingRecommended}
+                  />
+                  {showReset && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={routingBusy || pullingRecommended}
+                      onClick={() => void handlePullRecommendedRouting(true)}
+                    >
+                      {t("settings.taskRoutingResetToRecommended")}
+                    </Button>
+                  )}
+                </div>
+              </div>
               {routingSnap.effective_routes.map((route) => {
                 const roleOverride = resolveRoleExplicitOverride(routingSnap.policy, route.role);
                 return (

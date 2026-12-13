@@ -3849,6 +3849,18 @@
       "value": "%1$s が %2$d ms で応答しました"
     },
     {
+      "name": "settings_agents_cli_update_failed_detail",
+      "value": "CLI の更新に失敗しました: %s"
+    },
+    {
+      "name": "settings_agents_cli_update_failed_summary",
+      "value": "%1$d 件更新・%2$d 件最新・%3$d 件失敗"
+    },
+    {
+      "name": "settings_agents_cli_update_ok_summary",
+      "value": "%1$d 件更新・%2$d 件は最新"
+    },
+    {
       "name": "settings_agents_defaults_section",
       "value": "現在のデフォルト"
     },
@@ -3863,6 +3875,10 @@
     {
       "name": "settings_agents_model_label",
       "value": "デフォルトモデル"
+    },
+    {
+      "name": "settings_agents_models_refreshed",
+      "value": "%d 個のプロバイダのモデルを更新しました"
     },
     {
       "name": "settings_agents_models_subtitle",
@@ -3889,6 +3905,14 @@
       "value": "ホストのプロバイダー"
     },
     {
+      "name": "settings_agents_refresh_models",
+      "value": "モデルを更新"
+    },
+    {
+      "name": "settings_agents_refreshing_models",
+      "value": "更新中…"
+    },
+    {
       "name": "settings_agents_select_effort_hint",
       "value": "タップして推論の深さを選択"
     },
@@ -3903,6 +3927,22 @@
     {
       "name": "settings_agents_show_all_providers",
       "value": "すべてのプロバイダーを表示"
+    },
+    {
+      "name": "settings_agents_update_all_clis",
+      "value": "すべて更新"
+    },
+    {
+      "name": "settings_agents_update_cli",
+      "value": "更新"
+    },
+    {
+      "name": "settings_agents_updating_clis",
+      "value": "更新中…"
+    },
+    {
+      "name": "settings_agents_version_and_models",
+      "value": "v%1$s · %2$d モデル"
     },
     {
       "name": "settings_appearance_dark",
@@ -4347,6 +4387,42 @@
     {
       "name": "settings_route_relay",
       "value": "リレー"
+    },
+    {
+      "name": "settings_routing_pull_failed",
+      "value": "推奨ルーティングの取得に失敗しました: %s"
+    },
+    {
+      "name": "settings_routing_pull_latest",
+      "value": "最新を取得"
+    },
+    {
+      "name": "settings_routing_pull_ok",
+      "value": "推奨ルーティングを更新しました (rev %s)"
+    },
+    {
+      "name": "settings_routing_pulling",
+      "value": "取得中…"
+    },
+    {
+      "name": "settings_routing_recommended_desc",
+      "value": "カスタム設定を保持したまま最新の推奨サブエージェントモデルを取得します。"
+    },
+    {
+      "name": "settings_routing_recommended_title",
+      "value": "推奨構成ベースライン"
+    },
+    {
+      "name": "settings_routing_section",
+      "value": "サブエージェントルーティング"
+    },
+    {
+      "name": "settings_routing_source_builtin",
+      "value": "内蔵 · rev %s"
+    },
+    {
+      "name": "settings_routing_source_remote",
+      "value": "リモート · rev %s"
     },
     {
       "name": "settings_rule_add_title",

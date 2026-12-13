@@ -333,6 +333,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       effective_routes: reply.effective_routes ?? [],
       ready_provider_count: Number(reply.ready_provider_count ?? 0),
       distinct_family_count: Number(reply.distinct_family_count ?? 0),
+      recommended_source: reply.recommended_source ?? null,
     };
   }
 
@@ -1048,6 +1049,12 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return this.requestRefresh(h, "list_provider_models", {
           force_refresh: a.forceRefresh,
         });
+      case "refresh_provider_models_now": {
+        const reply = await this.rpc(h, "list_provider_models", {
+          force_refresh: a.forceRefresh ?? true,
+        }, 45000);
+        return reply.catalogs ?? [];
+      }
       case "mark_agent_seen":
       case "mark_agent_read":
         return this.rpc(h, "mark_agent_read", {
@@ -1342,6 +1349,21 @@ export class WasmWebBackend implements OrbitTransportBackend {
         return this.pickTaskRouting(await this.rpc(h, cmd, {}, 15000));
       case "update_task_routing_policy":
         return this.pickTaskRouting(await this.rpc(h, cmd, { policy: a.policy }, 15000));
+      case "refresh_recommended_task_routing":
+        return this.pickTaskRouting(await this.rpc(h, cmd, {
+          source_url: a.sourceUrl ?? null,
+          reset_custom_overrides: Boolean(a.resetCustomOverrides),
+        }, 30000));
+      case "list_cli_harnesses":
+        return (await this.rpc(h, cmd, {
+          include_acp: Boolean(a.includeAcp),
+        }, 25000)).harnesses ?? [];
+      case "update_cli_harnesses":
+        return (await this.rpc(h, cmd, {
+          harness_ids: Array.isArray(a.harnessIds) ? a.harnessIds : [],
+          include_acp: Boolean(a.includeAcp),
+          refresh_models: a.refreshModels ?? true,
+        }, 600000)).report;
       case "resolve_task_route":
         return (await this.rpc(h, cmd, {
           prompt: String(a.prompt ?? ""), explicit_role: a.explicitRole ?? null,

@@ -284,4 +284,20 @@
     <string name="stage_media_play">播放</string>
     <string name="stage_media_open_pdf">打开 PDF</string>
     <string name="stage_media_pdf_error">无法加载 PDF</string>
+    <string name="w2_settings_agents_refresh_models">刷新最新模型</string>
+    <string name="w2_settings_agents_refreshing_models">刷新中…</string>
+    <string name="w2_settings_agents_models_refreshed">已刷新 %2$d 个 CLI 的 %1$d 个模型</string>
+    <string name="w2_settings_agents_update_cli">更新</string>
+    <string name="w2_settings_agents_update_all_clis">一键更新全部 CLI</string>
+    <string name="w2_settings_agents_updating_clis">更新中…</string>
+    <string name="w2_settings_agents_cli_update_ok_summary">已更新 %1$d 个，%2$d 个已是最新 · 模型已刷新</string>
+    <string name="w2_settings_agents_cli_update_failed_summary">已更新 %1$d 个，%2$d 个已是最新，%3$d 个失败</string>
+    <string name="w2_settings_routing_section">子 Agent 路由</string>
+    <string name="w2_settings_routing_recommended_title">推荐配置基线</string>
+    <string name="w2_settings_routing_recommended_desc">各任务子 Agent 推荐模型配置</string>
+    <string name="w2_settings_routing_source_remote">远端推荐 · rev %1$s</string>
+    <string name="w2_settings_routing_source_builtin">内置基线 · rev %1$s</string>
+    <string name="w2_settings_routing_pull_latest">拉取最新推荐</string>
+    <string name="w2_settings_routing_pulling">拉取中…</string>
+    <string name="w2_settings_routing_pull_ok">已拉取最新推荐配置（rev %1$s）</string>
 </resources>

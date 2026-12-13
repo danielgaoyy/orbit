@@ -284,4 +284,20 @@
     <string name="stage_media_play">Play</string>
     <string name="stage_media_open_pdf">Open PDF</string>
     <string name="stage_media_pdf_error">Unable to load PDF</string>
+    <string name="w2_settings_agents_refresh_models">Refresh Models</string>
+    <string name="w2_settings_agents_refreshing_models">Refreshing…</string>
+    <string name="w2_settings_agents_models_refreshed">Refreshed %1$d models across %2$d CLIs</string>
+    <string name="w2_settings_agents_update_cli">Update</string>
+    <string name="w2_settings_agents_update_all_clis">Update All CLIs</string>
+    <string name="w2_settings_agents_updating_clis">Updating…</string>
+    <string name="w2_settings_agents_cli_update_ok_summary">Updated %1$d, %2$d up to date · models refreshed</string>
+    <string name="w2_settings_agents_cli_update_failed_summary">Updated %1$d, %2$d up to date, %3$d failed</string>
+    <string name="w2_settings_routing_section">Sub-Agent Routing</string>
+    <string name="w2_settings_routing_recommended_title">Recommended Routing</string>
+    <string name="w2_settings_routing_recommended_desc">Recommended sub-agent model routing</string>
+    <string name="w2_settings_routing_source_remote">Remote · rev %1$s</string>
+    <string name="w2_settings_routing_source_builtin">Built-in · rev %1$s</string>
+    <string name="w2_settings_routing_pull_latest">Pull Latest</string>
+    <string name="w2_settings_routing_pulling">Pulling…</string>
+    <string name="w2_settings_routing_pull_ok">Pulled recommended config (rev %1$s)</string>
 </resources>

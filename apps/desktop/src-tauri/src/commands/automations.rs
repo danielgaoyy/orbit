@@ -24,16 +24,17 @@ use orbit_client_core::personal_agent::PersonalAgentBriefingView;
 use orbit_protocol::{
     AccountFailoverPolicy, AccountIsolationKind, AccountLoginSession, AcpAgentAvailability,
     AcpAgentSpec, AcpProbeResult, ArtifactDetail, ArtifactSummary, BestOfNCandidateSpec,
-    BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary, ConditionalTimerRecord,
-    ConversationFailoverState, DagStepSpec, EventTriggerDelivery, ExternalMcpServerRecord,
-    FailoverReconcileAction, GoalControlAction, GoalRunRecord, GuardianPolicyConfig,
-    HermesBridgeBundle, HookExecutionRecord, HookScope, InstalledPluginView, LifecycleHookRule,
-    ManagedSkillRecord, McpProbeResult, McpResourceContent, McpToolCallOutcome, MonitorKind,
-    MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig,
-    PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig, PrimaryRouterSelection,
-    ProviderKind, RouterHostCapabilities, RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget,
-    SessionMode, SkillWriteScope, TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput,
-    UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
+    BrowserActionRequest, BrowserPolicyConfig, BrowserSessionSummary, CliHarnessStatus,
+    CliHarnessUpdateReport, ConditionalTimerRecord, ConversationFailoverState, DagStepSpec,
+    EventTriggerDelivery, ExternalMcpServerRecord, FailoverReconcileAction, GoalControlAction,
+    GoalRunRecord, GuardianPolicyConfig, HermesBridgeBundle, HookExecutionRecord, HookScope,
+    InstalledPluginView, LifecycleHookRule, ManagedSkillRecord, McpProbeResult, McpResourceContent,
+    McpToolCallOutcome, MonitorKind, MonitorWatchRecord, OrbitPluginUiSlot, OrbitPluginUiSpec,
+    OrchestrationConfig, PermissionRuleRecord, PersonalAgentActivityEntry, PersonalRouterConfig,
+    PrimaryRouterSelection, ProviderKind, ProviderModelCatalog, RouterHostCapabilities,
+    RouterStatusSnapshot, ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope,
+    TaskRoutingPolicy, TimerCondition, UpsertPermissionRuleInput, UsageInsightsSnapshot,
+    VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
     VoiceTranscriptionResult, WorkflowRunRecord,
 };
 use tauri::{AppHandle, State};
@@ -228,6 +229,32 @@ core_async! {
         => |c| c.get_task_routing_policy_on_host(&host_id);
     update_task_routing_policy(host_id: String, policy: TaskRoutingPolicy) -> TaskRoutingPolicySnapshotView
         => |c| c.update_task_routing_policy_on_host(&host_id, policy);
+    refresh_recommended_task_routing(
+        host_id: String,
+        source_url: Option<String>,
+        reset_custom_overrides: Option<bool>
+    ) -> TaskRoutingPolicySnapshotView
+        => |c| c.refresh_recommended_task_routing_on_host(
+            &host_id,
+            source_url,
+            reset_custom_overrides.unwrap_or(false),
+        );
+    list_cli_harnesses(host_id: String, include_acp: Option<bool>) -> Vec<CliHarnessStatus>
+        => |c| c.list_cli_harnesses_on_host(&host_id, include_acp.unwrap_or(false));
+    update_cli_harnesses(
+        host_id: String,
+        harness_ids: Option<Vec<String>>,
+        include_acp: Option<bool>,
+        refresh_models: Option<bool>
+    ) -> CliHarnessUpdateReport
+        => |c| c.update_cli_harnesses_on_host(
+            &host_id,
+            harness_ids.unwrap_or_default(),
+            include_acp.unwrap_or(false),
+            refresh_models.unwrap_or(true),
+        );
+    refresh_provider_models_now(host_id: String, force_refresh: Option<bool>) -> Vec<ProviderModelCatalog>
+        => |c| c.refresh_provider_models_now_on_host(&host_id, force_refresh.unwrap_or(true));
     list_account_slots(host_id: String) -> AccountSlotsSnapshotView
         => |c| c.list_account_slots_on_host(&host_id);
     create_account_slot(

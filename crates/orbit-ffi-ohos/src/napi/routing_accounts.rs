@@ -111,4 +111,60 @@ impl OrbitHarmonyCore {
             facade.reconcile_conversation_failover_json(&host_id, &agent_id, &action)
         })
     }
+
+    #[napi]
+    pub fn refresh_recommended_task_routing_json(
+        &self,
+        host_id: String,
+        source_url: Option<String>,
+        reset_custom_overrides: bool,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.refresh_recommended_task_routing_json(
+                &host_id,
+                source_url,
+                reset_custom_overrides,
+            )
+        })
+    }
+
+    #[napi]
+    pub fn list_cli_harnesses_json(
+        &self,
+        host_id: String,
+        include_acp: bool,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.list_cli_harnesses_json(&host_id, include_acp)
+        })
+    }
+
+    #[napi]
+    pub fn update_cli_harnesses_json(
+        &self,
+        host_id: String,
+        harness_ids_json: String,
+        include_acp: bool,
+        refresh_models: bool,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.update_cli_harnesses_json(
+                &host_id,
+                &harness_ids_json,
+                include_acp,
+                refresh_models,
+            )
+        })
+    }
+
+    #[napi]
+    pub fn refresh_provider_models_now_json(
+        &self,
+        host_id: String,
+        force_refresh: bool,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.refresh_provider_models_now_json(&host_id, force_refresh)
+        })
+    }
 }

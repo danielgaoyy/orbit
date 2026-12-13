@@ -55,7 +55,7 @@ Peer daemons joining an Auto-Scoped Fleet Mesh authenticate using per-mesh `Stor
 
 A host can configure `sandbox_policy` in `$ORBIT_HOME/config.json` or via the authenticated sandbox configuration RPC (existing sessions retain their launch policy):
 
-- **Credential exclusions**: Every enabled policy protects `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, and `$ORBIT_HOME` host credentials (including `$ORBIT_HOME/accounts.json`, `$ORBIT_HOME/account_slots`, and `$ORBIT_HOME/task_routing.json`).
+- **Credential exclusions**: Every enabled policy protects `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, and `$ORBIT_HOME` host credentials (including `$ORBIT_HOME/accounts.json`, `$ORBIT_HOME/account_slots`, `$ORBIT_HOME/task_routing.json`, and `$ORBIT_HOME/task_routing_recommended.json`). Remote recommended routing manifests require HTTPS-only non-private URLs (redirects disabled, 256 KiB cap), and CLI harness inspection/update RPCs (`ListCliHarnesses`, `UpdateCliHarnesses`, `RefreshRecommendedTaskRouting`) are `MasterOnly` (denied for scoped Mesh tokens) and execute only server-resolved, shell-free update commands.
 - **OS backends**: macOS uses Seatbelt (`sandbox-exec`); Linux requires working `bubblewrap` user and network namespaces; Windows strips credential environment variables and isolates workspace-local temp directories (cooperative filesystem/network policy). `orbit doctor` reports active backend and kernel enforcement.
 
 ### Default-On `/btw` Side-Session Sandbox

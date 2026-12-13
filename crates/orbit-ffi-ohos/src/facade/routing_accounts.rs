@@ -142,4 +142,60 @@ impl OhosCoreFacade {
                 .reconcile_conversation_failover_on_host(&host_id, &agent_id, act),
         )
     }
+
+    pub fn refresh_recommended_task_routing_json(
+        &self,
+        host_id: &str,
+        source_url: Option<String>,
+        reset_custom_overrides: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        self.rpc_json(self.inner.refresh_recommended_task_routing_on_host(
+            &host_id,
+            opt_trimmed(source_url),
+            reset_custom_overrides,
+        ))
+    }
+
+    pub fn list_cli_harnesses_json(
+        &self,
+        host_id: &str,
+        include_acp: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        self.rpc_json(self.inner.list_cli_harnesses_on_host(&host_id, include_acp))
+    }
+
+    pub fn update_cli_harnesses_json(
+        &self,
+        host_id: &str,
+        harness_ids_json: &str,
+        include_acp: bool,
+        refresh_models: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        let harness_ids: Vec<String> = if harness_ids_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            from_json_ctx(harness_ids_json, "harness_ids JSON array")?
+        };
+        self.rpc_json(self.inner.update_cli_harnesses_on_host(
+            &host_id,
+            harness_ids,
+            include_acp,
+            refresh_models,
+        ))
+    }
+
+    pub fn refresh_provider_models_now_json(
+        &self,
+        host_id: &str,
+        force_refresh: bool,
+    ) -> Result<String, String> {
+        let host_id = normalize_required_id(host_id, "host_id")?;
+        self.rpc_json(
+            self.inner
+                .refresh_provider_models_now_on_host(&host_id, force_refresh),
+        )
+    }
 }

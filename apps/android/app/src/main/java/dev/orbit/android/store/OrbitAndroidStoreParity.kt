@@ -946,3 +946,214 @@ suspend fun OrbitAndroidStore.updateAgentFull(
         ),
     )
 }
+
+// ---------------------------------------------------------------------------
+// Group 6: CLI Harness Updates, Live Model Refresh & Recommended Task Routing
+// ---------------------------------------------------------------------------
+
+data class OrbitCliHarnessStatus(
+    val harnessId: String,
+    val provider: String?,
+    val acpAgentId: String?,
+    val displayName: String,
+    val binaryName: String,
+    val installed: Boolean,
+    val executablePath: String?,
+    val installedVersion: String?,
+    val updateMethod: String,
+    val canUpdate: Boolean,
+    val updateCommandPreview: String?,
+)
+
+data class OrbitCliHarnessUpdateItemResult(
+    val harnessId: String,
+    val displayName: String,
+    val status: String,
+    val previousVersion: String?,
+    val newVersion: String?,
+    val summary: String?,
+    val error: String?,
+)
+
+data class OrbitCliHarnessUpdateReport(
+    val results: List<OrbitCliHarnessUpdateItemResult>,
+    val upgradedCount: Int,
+    val upToDateCount: Int,
+    val failedCount: Int,
+    val skippedCount: Int,
+    val modelsRefreshed: Boolean,
+)
+
+data class OrbitRecommendedRoutingSourceInfo(
+    val source: String,
+    val revision: String,
+    val manifestUpdatedAt: String?,
+    val fetchedAt: String?,
+    val sourceUrl: String?,
+)
+
+data class OrbitEffectiveTaskRoute(
+    val role: String,
+    val roleLabel: String,
+    val resolvedProvider: String?,
+    val resolvedModel: String?,
+    val effort: String?,
+)
+
+data class OrbitTaskRoutingSnapshot(
+    val effectiveRoutes: List<OrbitEffectiveTaskRoute>,
+    val readyProviderCount: Int,
+    val distinctFamilyCount: Int,
+    val recommendedSource: OrbitRecommendedRoutingSourceInfo?,
+)
+
+private fun org.json.JSONObject.optNullableString(key: String): String? =
+    if (isNull(key)) null else optString(key, "").takeIf { it.isNotBlank() }
+
+private fun parseCliHarnessesJson(raw: String): List<OrbitCliHarnessStatus> {
+    val arr = org.json.JSONArray(raw)
+    val out = ArrayList<OrbitCliHarnessStatus>(arr.length())
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        out.add(
+            OrbitCliHarnessStatus(
+                harnessId = obj.optString("harness_id", ""),
+                provider = obj.optNullableString("provider"),
+                acpAgentId = obj.optNullableString("acp_agent_id"),
+                displayName = obj.optString("display_name", ""),
+                binaryName = obj.optString("binary_name", ""),
+                installed = obj.optBoolean("installed", false),
+                executablePath = obj.optNullableString("executable_path"),
+                installedVersion = obj.optNullableString("installed_version"),
+                updateMethod = obj.optString("update_method", "unsupported"),
+                canUpdate = obj.optBoolean("can_update", false),
+                updateCommandPreview = obj.optNullableString("update_command_preview"),
+            ),
+        )
+    }
+    return out
+}
+
+private fun parseCliHarnessUpdateReportJson(raw: String): OrbitCliHarnessUpdateReport {
+    val obj = org.json.JSONObject(raw)
+    val arr = obj.optJSONArray("results") ?: org.json.JSONArray()
+    val items = ArrayList<OrbitCliHarnessUpdateItemResult>(arr.length())
+    for (i in 0 until arr.length()) {
+        val item = arr.optJSONObject(i) ?: continue
+        items.add(
+            OrbitCliHarnessUpdateItemResult(
+                harnessId = item.optString("harness_id", ""),
+                displayName = item.optString("display_name", ""),
+                status = item.optString("status", "failed"),
+                previousVersion = item.optNullableString("previous_version"),
+                newVersion = item.optNullableString("new_version"),
+                summary = item.optNullableString("summary"),
+                error = item.optNullableString("error"),
+            ),
+        )
+    }
+    return OrbitCliHarnessUpdateReport(
+        results = items,
+        upgradedCount = obj.optInt("upgraded_count", 0),
+        upToDateCount = obj.optInt("up_to_date_count", 0),
+        failedCount = obj.optInt("failed_count", 0),
+        skippedCount = obj.optInt("skipped_count", 0),
+        modelsRefreshed = obj.optBoolean("models_refreshed", false),
+    )
+}
+
+private fun parseTaskRoutingSnapshotJson(raw: String): OrbitTaskRoutingSnapshot {
+    val obj = org.json.JSONObject(raw)
+    val routesArr = obj.optJSONArray("effective_routes") ?: org.json.JSONArray()
+    val routes = ArrayList<OrbitEffectiveTaskRoute>(routesArr.length())
+    for (i in 0 until routesArr.length()) {
+        val r = routesArr.optJSONObject(i) ?: continue
+        routes.add(
+            OrbitEffectiveTaskRoute(
+                role = r.optString("role", ""),
+                roleLabel = r.optString("role_label", ""),
+                resolvedProvider = r.optNullableString("resolved_provider"),
+                resolvedModel = r.optNullableString("resolved_model"),
+                effort = r.optNullableString("effort"),
+            ),
+        )
+    }
+    val srcObj = obj.optJSONObject("recommended_source")
+    val src = srcObj?.let {
+        OrbitRecommendedRoutingSourceInfo(
+            source = it.optString("source", "builtin"),
+            revision = it.optString("revision", "builtin"),
+            manifestUpdatedAt = it.optNullableString("manifest_updated_at"),
+            fetchedAt = it.optNullableString("fetched_at"),
+            sourceUrl = it.optNullableString("source_url"),
+        )
+    }
+    return OrbitTaskRoutingSnapshot(
+        effectiveRoutes = routes,
+        readyProviderCount = obj.optInt("ready_provider_count", 0),
+        distinctFamilyCount = obj.optInt("distinct_family_count", 0),
+        recommendedSource = src,
+    )
+}
+
+suspend fun OrbitAndroidStore.listCliHarnesses(
+    hostId: String? = null,
+    includeAcp: Boolean = true,
+): OrbitScopedOutcome<List<OrbitCliHarnessStatus>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to inspect CLI harnesses",
+) { activeCore, hid ->
+    parseCliHarnessesJson(activeCore.listCliHarnessesJson(hid, includeAcp))
+}
+
+suspend fun OrbitAndroidStore.updateCliHarnesses(
+    hostId: String? = null,
+    harnessIds: List<String> = emptyList(),
+    includeAcp: Boolean = true,
+    refreshModels: Boolean = true,
+): OrbitScopedOutcome<OrbitCliHarnessUpdateReport> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to update CLI harnesses",
+) { activeCore, hid ->
+    val idsJson = org.json.JSONArray(harnessIds).toString()
+    parseCliHarnessUpdateReportJson(
+        activeCore.updateCliHarnessesJson(hid, idsJson, includeAcp, refreshModels),
+    )
+}
+
+suspend fun OrbitAndroidStore.refreshProviderModelsNow(
+    hostId: String? = null,
+    forceRefresh: Boolean = true,
+): OrbitScopedOutcome<Pair<Int, Int>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to refresh provider models",
+) { activeCore, hid ->
+    val arr = org.json.JSONArray(activeCore.refreshProviderModelsNowJson(hid, forceRefresh))
+    var totalModels = 0
+    for (i in 0 until arr.length()) {
+        totalModels += arr.optJSONObject(i)?.optJSONArray("models")?.length() ?: 0
+    }
+    arr.length() to totalModels
+}
+
+suspend fun OrbitAndroidStore.getTaskRoutingSnapshot(
+    hostId: String? = null,
+): OrbitScopedOutcome<OrbitTaskRoutingSnapshot> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load task routing policy",
+) { activeCore, hid ->
+    parseTaskRoutingSnapshotJson(activeCore.getTaskRoutingPolicyJson(hid))
+}
+
+suspend fun OrbitAndroidStore.refreshRecommendedTaskRouting(
+    hostId: String? = null,
+    sourceUrl: String? = null,
+    resetCustomOverrides: Boolean = false,
+): OrbitScopedOutcome<OrbitTaskRoutingSnapshot> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to pull latest recommended routing config",
+) { activeCore, hid ->
+    parseTaskRoutingSnapshotJson(
+        activeCore.refreshRecommendedTaskRoutingJson(hid, sourceUrl, resetCustomOverrides),
+    )
+}

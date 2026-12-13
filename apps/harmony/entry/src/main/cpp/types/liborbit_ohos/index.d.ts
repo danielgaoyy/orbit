@@ -287,6 +287,10 @@ export class OrbitHarmonyCore {
   setAccountFailoverPolicyJson(hostId: string, policyJson: string): Promise<string>;
   switchConversationAccountJson(hostId: string, agentId: string, targetSlotId: string | null | undefined, resumePartialTurn: boolean): Promise<string>;
   reconcileConversationFailoverJson(hostId: string, agentId: string, action: string): Promise<string>;
+  refreshRecommendedTaskRoutingJson(hostId: string, sourceUrl: string | null | undefined, resetCustomOverrides: boolean): Promise<string>;
+  listCliHarnessesJson(hostId: string, includeAcp: boolean): Promise<string>;
+  updateCliHarnessesJson(hostId: string, harnessIdsJson: string, includeAcp: boolean, refreshModels: boolean): Promise<string>;
+  refreshProviderModelsNowJson(hostId: string, forceRefresh: boolean): Promise<string>;
   setHostMeshParticipateJson(hostId: string, participate: boolean): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   personalAgentBriefingJsonAsync(primaryRouterHostId?: string | null): Promise<string>;

@@ -1658,6 +1658,7 @@ impl OrbitAppCore {
                     | WireMessage::ListWorkspaceScripts { .. }
                     | WireMessage::RefreshQuotas { .. }
                     | WireMessage::GetTaskRoutingPolicy { .. }
+                    | WireMessage::ListCliHarnesses { .. }
                     | WireMessage::ResolveTaskRoute { .. }
                     | WireMessage::ListAccountSlots { .. }
             ) {

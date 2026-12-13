@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, Loader2, Pencil, Play, Search, TerminalSquare, Trash2 } from "lucide-react";
+import { ArrowUpCircle, Check, Copy, ExternalLink, Loader2, Pencil, Play, Search, TerminalSquare, Trash2 } from "lucide-react";
 import {
   HostResourceActions,
   HostSectionGuard,
@@ -25,7 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
-import { type AcpAgentAvailability, type AcpAgentSpec, type AcpProbeResult, orbitIpc } from "@/lib/orbit-ipc";
+import { type AcpAgentAvailability, type AcpAgentSpec, type AcpProbeResult, type CliHarnessStatus, orbitIpc } from "@/lib/orbit-ipc";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 type AcpFilter = "installed" | "all" | "custom";
@@ -142,6 +142,8 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
   const [initialLoading, setInitialLoading] = useState(() => acpAgents.length === 0);
   const [probingIds, setProbingIds] = useState<Record<string, boolean>>({});
   const [probeResults, setProbeResults] = useState<Record<string, AcpProbeResult>>({});
+  const [acpHarnesses, setAcpHarnesses] = useState<Record<string, CliHarnessStatus>>({});
+  const [updatingAcpId, setUpdatingAcpId] = useState<string | null>(null);
   const { copiedKey: copiedHintId, copy: copyInstallHint } = useCopyFeedback<string>(1400);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [modalState, setModalState] = useState<{ open: boolean; editing: AcpAgentSpec | null }>({ open: false, editing: null });
@@ -164,6 +166,17 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
       .refreshAcpAgents(hostId)
       .catch((err) => { if (!cancelled && mountedRef.current) orbitActions.showToast(String(err)); })
       .finally(() => { if (!cancelled && mountedRef.current && activeHostRef.current === hostId) setInitialLoading(false); });
+    void orbitIpc
+      .listCliHarnesses(hostId, true)
+      .then((list) => {
+        if (cancelled || !mountedRef.current || activeHostRef.current !== hostId) return;
+        const map: Record<string, CliHarnessStatus> = {};
+        for (const h of list) {
+          if (h.acp_agent_id) map[h.acp_agent_id] = h;
+        }
+        setAcpHarnesses(map);
+      })
+      .catch(() => undefined);
     if (shouldRunWithTtl(lastAcpRegistryRefreshByHost, hostId, ACP_REGISTRY_REFRESH_TTL_MS)) {
       void orbitIpc.refreshAcpRegistry(hostId).catch(() => undefined);
     }
@@ -218,7 +231,49 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
     }
   };
 
+  const handleUpdateAcpAgent = async (agentId: string) => {
+    if (updatingAcpId) return;
+    const reqHost = hostId;
+    setUpdatingAcpId(agentId);
+    try {
+      const report = await orbitIpc.updateCliHarnesses(reqHost, {
+        harnessIds: [`acp:${agentId}`],
+        includeAcp: true,
+        refreshModels: true,
+      });
+      if (!mountedRef.current || activeHostRef.current !== reqHost) return;
+      const item = report.results[0];
+      if (item?.status === "failed") {
+        orbitActions.showToast(item.error ?? t("settings.agentCliUpdateFailed"));
+      } else if (item?.summary) {
+        orbitActions.showToast(`${item.display_name}: ${item.summary}`);
+      } else {
+        orbitActions.showToast(t("settings.agentCliUpgraded"));
+      }
+      const [nextList] = await Promise.all([
+        orbitIpc.listCliHarnesses(reqHost, true).catch(() => null),
+        orbitIpc.refreshAcpAgents(reqHost).catch(() => undefined),
+      ]);
+      if (nextList && mountedRef.current && activeHostRef.current === reqHost) {
+        const map: Record<string, CliHarnessStatus> = {};
+        for (const h of nextList) {
+          if (h.acp_agent_id) map[h.acp_agent_id] = h;
+        }
+        setAcpHarnesses(map);
+      }
+    } catch (err) {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        orbitActions.showToast(String(err));
+      }
+    } finally {
+      if (mountedRef.current && activeHostRef.current === reqHost) {
+        setUpdatingAcpId(null);
+      }
+    }
+  };
+
   const selected = acpAgents.find((agent) => agent.spec.id === expandedId);
+  const selectedHarness = selected ? acpHarnesses[selected.spec.id] : undefined;
   const probe = expandedId ? probeResults[expandedId] : null;
   const deleting = acpAgents.find((agent) => agent.spec.id === confirmDeleteId);
 
@@ -318,10 +373,23 @@ export function HostAcpSection({ hostId }: { hostId: string }) {
               )}
             </div>
             {selected.installed && (
-              <Button disabled={Boolean(probingIds[selected.spec.id])} variant="outline" onClick={() => void handleProbe(selected.spec.id)}>
-                {probingIds[selected.spec.id] ? <Loader2 className="animate-spin" /> : <Play />}
-                {t("settings.acpTest")}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button disabled={Boolean(probingIds[selected.spec.id])} variant="outline" onClick={() => void handleProbe(selected.spec.id)}>
+                  {probingIds[selected.spec.id] ? <Loader2 className="animate-spin" /> : <Play />}
+                  {t("settings.acpTest")}
+                </Button>
+                {selectedHarness?.can_update && (
+                  <Button
+                    disabled={updatingAcpId === selected.spec.id}
+                    variant="outline"
+                    title={selectedHarness.update_command_preview ?? undefined}
+                    onClick={() => void handleUpdateAcpAgent(selected.spec.id)}
+                  >
+                    {updatingAcpId === selected.spec.id ? <Loader2 className="animate-spin" /> : <ArrowUpCircle />}
+                    {t(updatingAcpId === selected.spec.id ? "settings.agentUpdatingClis" : "settings.acpUpdate")}
+                  </Button>
+                )}
+              </div>
             )}
             {probe && (
               <div role="status" className="bg-surface-recessed flex flex-col gap-2 rounded-lg p-3">

@@ -559,6 +559,8 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             updated_at: new Date().toISOString(),
           };
         case "get_task_routing_policy":
+        case "update_task_routing_policy":
+        case "refresh_recommended_task_routing":
           return {
             policy: {
               version: 2,
@@ -570,7 +572,43 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             effective_routes: [],
             ready_provider_count: 0,
             distinct_family_count: 0,
+            recommended_source: {
+              source: cmd === "refresh_recommended_task_routing" ? "remote" : "builtin",
+              revision: "2026-12-12.1",
+              manifest_updated_at: "2026-12-12T00:00:00Z",
+              fetched_at: cmd === "refresh_recommended_task_routing" ? new Date().toISOString() : null,
+              source_url: null,
+              notes: null,
+            },
           };
+        case "list_cli_harnesses":
+          return [
+            {
+              harness_id: "claude_code",
+              provider: "claude_code",
+              acp_agent_id: null,
+              display_name: "Claude Code",
+              binary_name: "claude",
+              installed: true,
+              executable_path: "/usr/local/bin/claude",
+              installed_version: "2.1.296",
+              update_method: "self_update",
+              can_update: true,
+              update_command_preview: "claude update",
+              install_hint: "npm install -g @anthropic-ai/claude-code",
+            },
+          ];
+        case "update_cli_harnesses":
+          return {
+            results: [],
+            upgraded_count: 0,
+            up_to_date_count: 1,
+            failed_count: 0,
+            skipped_count: 0,
+            models_refreshed: true,
+          };
+        case "refresh_provider_models_now":
+          return [];
         case "upsert_permission_rule":
           return {
             id: args.rule?.id ?? "pr_smoke_1",

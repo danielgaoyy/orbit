@@ -89,6 +89,12 @@ Implemented in `crates/orbit-daemon/src/side_session.rs`, `side_context.rs`, `cr
   - **Orchestrator**: `architecture`, `research`, `qa_verify`, `proofread`, `frontier`
   - **Executor**: `coding`, `debug`, `ui_design`, `writing`, `quick` (plus `Custom(String)`)
 - Precedence: explicit per-role `Custom` rule → tier override (`orchestrator_model` / `executor_model`) → calibrated v2 defaults with provider-scoped model matching (`preferred_model_applies_to_candidate`), bilingual intent classification, and 4-layer graceful degradation with distinct-family deduplication for `qa_verify` / `proofread` and 2-family `frontier` fan-out.
+- **Remote Recommended Routing Pull (`deploy/recommended-task-routing.json`, `WireMessage::RefreshRecommendedTaskRouting`)**: Embeds `deploy/recommended-task-routing.json` as compile-time fallback and persists remotely fetched manifests to `$ORBIT_HOME/task_routing_recommended.json` (`0600` atomic write). Pulling enforces HTTPS-only non-private URLs (`validate_remote_registry_url`, redirects disabled, 15s timeout, 256 KiB cap), updates active recommended role defaults & provider model rankings while preserving explicit user custom overrides by default (or resets overrides when `reset_custom_overrides: true`), and reports baseline provenance via `TaskRoutingPolicySnapshot.recommended_source`.
+
+### CLI Harness Updates & Live Model Refresh (`crates/orbit-providers/src/harness_update.rs`)
+
+- Inspects all 13 native coding CLIs plus installed ACP Registry agents (`WireMessage::ListCliHarnesses`), resolving server-side shell-free update plans (`SelfUpdate` such as `claude update` / `codex update` / `agy update` / `pi update --self` / `opencode upgrade` / `cursor-agent update` / `goose update`, or package managers `npm` / `brew` / `uv tool`, strictly rejecting shell pipelines like `curl ... | bash`).
+- `WireMessage::UpdateCliHarnesses` serializes updates under `cli_harness_update_lock`, deduplicates shared package-manager plans on batch update, and automatically clears `model-catalog-cache.json` to live-probe updated models across Claude, Codex, Antigravity, Pi (`pi --list-models`), and installed native ACP providers (`probe_all_provider_models_with_options(true)`), broadcasting `DaemonBroadcast::ProviderModelsUpdated`. Also exposed via `orbit harness {list, update, refresh-models}` and `orbit routing {show, pull-recommended}`.
 
 ### Same-Harness Multi-Account Slots & Failover (`account_slots.rs`, `account_login.rs`)
 

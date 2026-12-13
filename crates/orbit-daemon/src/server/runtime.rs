@@ -15,7 +15,8 @@ use orbit_protocol::{
     ProviderModelCatalog, ProviderQuotaSnapshot, WireMessage,
 };
 use orbit_providers::{
-    discover_installed_providers, probe_all_provider_models, probe_provider_quotas_with_options,
+    discover_installed_providers, probe_all_provider_models_with_options,
+    probe_provider_quotas_with_options,
 };
 use orbit_relay_transport::normalize_relay_url;
 use orbit_store::OrbitStore;
@@ -345,6 +346,7 @@ pub struct DaemonRuntime {
     relay_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh_lock: AsyncMutex<()>,
     quota_refresh_lock: AsyncMutex<()>,
+    cli_harness_update_lock: AsyncMutex<()>,
     pub(crate) upgrade_lock: AsyncMutex<()>,
 }
 
@@ -821,6 +823,7 @@ impl DaemonRuntime {
             relay_task: AsyncMutex::new(None),
             catalog_refresh_lock: AsyncMutex::new(()),
             quota_refresh_lock: AsyncMutex::new(()),
+            cli_harness_update_lock: AsyncMutex::new(()),
             upgrade_lock: AsyncMutex::new(()),
         }))
     }
@@ -1008,8 +1011,14 @@ impl DaemonRuntime {
                 *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
                 return disk_cached;
             }
+        } else {
+            let home_for_remove = self.home_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_model_catalog_cache(&home_for_remove);
+            })
+            .await;
         }
-        let probed = probe_all_provider_models().await;
+        let probed = probe_all_provider_models_with_options(force_refresh).await;
         *self.provider_catalogs.write().await = Some(probed.clone());
         *self.provider_catalogs_auth_fingerprints.write().await = Some(current_fp);
         let home_for_save = self.home_dir.clone();
@@ -1018,6 +1027,12 @@ impl DaemonRuntime {
             save_model_catalog_cache(&home_for_save, &probed_for_save);
         })
         .await;
+        if force_refresh && self.orchestrator.broadcast_tx.receiver_count() > 0 {
+            let _ = self
+                .orchestrator
+                .broadcast_tx
+                .send(DaemonBroadcast::ProviderModelsUpdated(probed.clone()));
+        }
         probed
     }
 
@@ -1180,13 +1195,73 @@ impl DaemonRuntime {
             .task_router
             .effective_route_table(&readiness, &catalogs, &quotas, &slot_avail, None)
             .await;
+        let recommended_source = self.task_router.recommended_source_info().await;
         WireMessage::TaskRoutingPolicySnapshot {
             request_id,
             policy: Box::new(policy),
             effective_routes,
             ready_provider_count,
             distinct_family_count,
+            recommended_source: Some(Box::new(recommended_source)),
         }
+    }
+
+    pub async fn list_cli_harnesses(
+        &self,
+        include_acp: bool,
+    ) -> Vec<orbit_protocol::CliHarnessStatus> {
+        orbit_providers::inspect_cli_harnesses(&self.home_dir, include_acp).await
+    }
+
+    pub async fn update_cli_harnesses(
+        &self,
+        harness_ids: Vec<String>,
+        include_acp: bool,
+        refresh_models: bool,
+    ) -> orbit_protocol::CliHarnessUpdateReport {
+        let _guard = self.cli_harness_update_lock.lock().await;
+        let mut report =
+            orbit_providers::update_cli_harnesses(&self.home_dir, &harness_ids, include_acp).await;
+
+        if refresh_models {
+            // Invalidate in-memory + disk caches and re-probe live models across all harnesses.
+            *self.provider_catalogs.write().await = None;
+            *self.provider_catalogs_auth_fingerprints.write().await = None;
+            let _ = self.get_or_probe_provider_catalogs(true).await;
+
+            // Refresh live ACP agent models for any ACP registry agent updated in this run.
+            for item in &report.results {
+                if let Some(acp_id) = item.acp_agent_id.as_deref()
+                    && matches!(
+                        item.status,
+                        orbit_protocol::CliUpdateOutcomeStatus::Upgraded
+                            | orbit_protocol::CliUpdateOutcomeStatus::AlreadyUpToDate
+                    )
+                {
+                    let home = self.home_dir.clone();
+                    let id_owned = acp_id.to_string();
+                    if let Ok(Some(spec)) = tokio::task::spawn_blocking(move || {
+                        orbit_providers::get_acp_agent_spec(&home, &id_owned)
+                    })
+                    .await
+                        && let Ok(models) =
+                            orbit_providers::probe_acp_agent_models(&spec, None).await
+                        && !models.is_empty()
+                    {
+                        let home_save = self.home_dir.clone();
+                        let id_save = acp_id.to_string();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = orbit_providers::save_acp_agent_models(
+                                &home_save, &id_save, &models,
+                            );
+                        })
+                        .await;
+                    }
+                }
+            }
+            report.models_refreshed = true;
+        }
+        report
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1472,11 +1547,7 @@ fn spawn_provider_auth_watcher(runtime: Arc<DaemonRuntime>) -> Option<notify::Re
                 .await;
             if rt.orchestrator.broadcast_tx.receiver_count() > 0 {
                 let _ = rt.refresh_and_record_provider_quotas(true, None).await;
-                let catalogs = rt.get_or_probe_provider_catalogs(true).await;
-                let _ = rt
-                    .orchestrator
-                    .broadcast_tx
-                    .send(DaemonBroadcast::ProviderModelsUpdated(catalogs));
+                let _ = rt.get_or_probe_provider_catalogs(true).await;
             }
         });
     })

@@ -257,6 +257,27 @@ export const orbitIpc = {
   refreshHost: hostVoid("refresh_host"),
   refreshQuotas: hostVoid("refresh_quotas"),
   refreshProviderModels: (hostId: string, forceRefresh = false): Promise<void> => invokeVoid("refresh_provider_models", { hostId, forceRefresh }),
+  refreshProviderModelsNow: (hostId: string, forceRefresh = true): Promise<T.ProviderModelCatalog[]> =>
+    invokeArray("refresh_provider_models_now", { hostId, forceRefresh }),
+  listCliHarnesses: (hostId: string, includeAcp = false): Promise<T.CliHarnessStatus[]> =>
+    invokeArray("list_cli_harnesses", { hostId, includeAcp }),
+  updateCliHarnesses: (
+    hostId: string,
+    options?: { harnessIds?: string[]; includeAcp?: boolean; refreshModels?: boolean },
+  ): Promise<T.CliHarnessUpdateReport> =>
+    invokeOrFallback("update_cli_harnesses", () => ({
+      results: [],
+      upgraded_count: 0,
+      up_to_date_count: 0,
+      failed_count: 0,
+      skipped_count: 0,
+      models_refreshed: false,
+    }), {
+      hostId,
+      harnessIds: options?.harnessIds ?? [],
+      includeAcp: options?.includeAcp ?? false,
+      refreshModels: options?.refreshModels ?? true,
+    }),
 
   // Agent Lifecycle & Prompt Queue
   createAgent: (params: {
@@ -809,6 +830,21 @@ export const orbitIpc = {
     }), { hostId }),
   updateTaskRoutingPolicy: (hostId: string, policy: T.TaskRoutingPolicy): Promise<T.TaskRoutingPolicySnapshotView> =>
     invokeOrFallback("update_task_routing_policy", () => ({ policy, effective_routes: [], ready_provider_count: 0, distinct_family_count: 0 }), { hostId, policy }),
+  refreshRecommendedTaskRouting: (
+    hostId: string,
+    options?: { sourceUrl?: string | null; resetCustomOverrides?: boolean },
+  ): Promise<T.TaskRoutingPolicySnapshotView> =>
+    invokeOrFallback("refresh_recommended_task_routing", () => ({
+      policy: { version: 2, enabled: true, preset: "auto_zero_config", role_rules: [], project_pins: [] },
+      effective_routes: [],
+      ready_provider_count: 0,
+      distinct_family_count: 0,
+      recommended_source: null,
+    }), {
+      hostId,
+      sourceUrl: options?.sourceUrl ?? null,
+      resetCustomOverrides: options?.resetCustomOverrides ?? false,
+    }),
   listAccountSlots: (hostId: string): Promise<T.AccountSlotsSnapshotView> =>
     invokeOrFallback("list_account_slots", () => ({
       slots: [], capabilities: [],

@@ -279,6 +279,48 @@ pub fn fallback_acp_provider_models(provider: ProviderKind) -> ProviderModelCata
     }
 }
 
+/// Live-probe an installed native ACP stdio provider via ACP `initialize` + `session/new`
+/// to discover its real available model list, falling back cleanly to static defaults.
+pub async fn probe_acp_provider_models(
+    provider: ProviderKind,
+    executable: &Path,
+) -> ProviderModelCatalog {
+    let spec = orbit_protocol::AcpAgentSpec {
+        id: format!("native-{}", provider.slug()),
+        name: provider.display_name().to_string(),
+        description: String::new(),
+        command: executable.to_string_lossy().into_owned(),
+        args: acp_spawn_args(provider, executable),
+        env: std::collections::HashMap::new(),
+        install_hint: None,
+        homepage: None,
+        version: None,
+        source: orbit_protocol::AcpAgentSource::BuiltinCatalog,
+        enabled: true,
+    };
+
+    match crate::acp_registry::probe_acp_agent_models(&spec, None).await {
+        Ok(models) if !models.is_empty() => {
+            let configured_default_model = models
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| models.first())
+                .map(|m| m.id.clone());
+            let configured_default_effort = models
+                .iter()
+                .find(|m| m.is_default)
+                .and_then(|m| m.default_effort);
+            ProviderModelCatalog {
+                provider,
+                configured_default_model,
+                configured_default_effort,
+                models,
+            }
+        }
+        _ => fallback_acp_provider_models(provider),
+    }
+}
+
 fn build_acp_spawn_spec(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,

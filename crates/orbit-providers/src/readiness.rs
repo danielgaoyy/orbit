@@ -596,7 +596,7 @@ fn probe_provider_auth_status(
     }
 }
 
-fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str) {
+pub(crate) fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str) {
     match kind {
         ProviderKind::ClaudeCode => (
             "npm install -g @anthropic-ai/claude-code",

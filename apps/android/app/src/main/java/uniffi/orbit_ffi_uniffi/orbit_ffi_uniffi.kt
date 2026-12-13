@@ -917,6 +917,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_artifacts(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_cli_harnesses_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_conditional_timers(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_directory(
@@ -993,7 +995,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models_now_json(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_quotas(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_recommended_task_routing_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_register_push_device(
     ): Int
@@ -1130,6 +1136,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unregister_push_token(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_agent_identity(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_cli_harnesses_json(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_goal_run(
     ): Int
@@ -1555,6 +1563,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_artifacts(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_cli_harnesses_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`includeAcp`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_conditional_timers(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`includeResolved`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_directory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1631,8 +1641,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models(`ptr`: Long,`hostId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models_now_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`forceRefresh`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_quotas(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_recommended_task_routing_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`sourceUrl`: RustBuffer.ByValue,`resetCustomOverrides`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_register_push_device(`ptr`: Long,`hostId`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_register_push_token(`ptr`: Long,`platform`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1769,6 +1783,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_agent_identity(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`handle`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`taskSummary`: RustBuffer.ByValue,`lockHandle`: Byte,`lockTitle`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_cli_harnesses_json(`ptr`: Long,`hostId`: RustBuffer.ByValue,`harnessIdsJson`: RustBuffer.ByValue,`includeAcp`: Byte,`refreshModels`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_goal_run(`ptr`: Long,`hostId`: RustBuffer.ByValue,`goalId`: RustBuffer.ByValue,`objective`: RustBuffer.ByValue,`criteria`: RustBuffer.ByValue,`verifyCommand`: RustBuffer.ByValue,`clearVerifyCommand`: Byte,`maxIterations`: RustBuffer.ByValue,`maxDurationSecs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_host_config(`ptr`: Long,`hostId`: RustBuffer.ByValue,`customName`: RustBuffer.ByValue,`routeMode`: RustBuffer.ByValue,`sshAlias`: RustBuffer.ByValue,`remoteDaemonPort`: RustBuffer.ByValue,`customDirectEndpoint`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`reconnect`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -2400,6 +2416,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_artifacts() and 0xFFFF) != 53209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_cli_harnesses_json() and 0xFFFF) != 39164) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_conditional_timers() and 0xFFFF) != 30435) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2514,7 +2533,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models() and 0xFFFF) != 8616) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models_now_json() and 0xFFFF) != 27933) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_quotas() and 0xFFFF) != 28727) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_recommended_task_routing_json() and 0xFFFF) != 11450) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_register_push_device() and 0xFFFF) != 34951) {
@@ -2719,6 +2744,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_agent_identity() and 0xFFFF) != 9558) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_cli_harnesses_json() and 0xFFFF) != 19963) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_goal_run() and 0xFFFF) != 12586) {
@@ -4093,6 +4121,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `listArtifacts`(`hostId`: kotlin.String, `workspaceId`: kotlin.String?, `agentId`: kotlin.String?): List<FfiArtifactSummary>
     
+    fun `listCliHarnessesJson`(`hostId`: kotlin.String, `includeAcp`: kotlin.Boolean): kotlin.String
+    
     fun `listConditionalTimers`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `includeResolved`: kotlin.Boolean): List<FfiConditionalTimerRecord>
     
     fun `listDirectory`(`hostId`: kotlin.String, `path`: kotlin.String?)
@@ -4169,7 +4199,11 @@ public interface OrbitMobileCoreInterface {
     
     fun `refreshProviderModels`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean)
     
+    fun `refreshProviderModelsNowJson`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean): kotlin.String
+    
     fun `refreshQuotas`(`hostId`: kotlin.String)
+    
+    fun `refreshRecommendedTaskRoutingJson`(`hostId`: kotlin.String, `sourceUrl`: kotlin.String?, `resetCustomOverrides`: kotlin.Boolean): kotlin.String
     
     fun `registerPushDevice`(`hostId`: kotlin.String, `req`: FfiRegisterPushDeviceRequest): FfiPushDevicesSnapshot
     
@@ -4306,6 +4340,8 @@ public interface OrbitMobileCoreInterface {
     fun `unregisterPushToken`(`platform`: kotlin.String)
     
     fun `updateAgentIdentity`(`hostId`: kotlin.String, `agentId`: kotlin.String, `handle`: kotlin.String?, `title`: kotlin.String?, `taskSummary`: kotlin.String?, `lockHandle`: kotlin.Boolean, `lockTitle`: kotlin.Boolean)
+    
+    fun `updateCliHarnessesJson`(`hostId`: kotlin.String, `harnessIdsJson`: kotlin.String, `includeAcp`: kotlin.Boolean, `refreshModels`: kotlin.Boolean): kotlin.String
     
     fun `updateGoalRun`(`hostId`: kotlin.String, `goalId`: kotlin.String, `objective`: kotlin.String?, `criteria`: List<kotlin.String>?, `verifyCommand`: kotlin.String?, `clearVerifyCommand`: kotlin.Boolean, `maxIterations`: kotlin.UInt?, `maxDurationSecs`: kotlin.ULong?): FfiGoalRunRecord
     
@@ -5961,6 +5997,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
+    @Throws(FfiOrbitException::class)override fun `listCliHarnessesJson`(`hostId`: kotlin.String, `includeAcp`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_cli_harnesses_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterBoolean.lower(`includeAcp`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiOrbitException::class)override fun `listConditionalTimers`(`hostId`: kotlin.String, `agentId`: kotlin.String?, `includeResolved`: kotlin.Boolean): List<FfiConditionalTimerRecord> {
             return FfiConverterSequenceTypeFfiConditionalTimerRecord.lift(
     callWithHandle {
@@ -6527,6 +6579,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `refreshProviderModelsNowJson`(`hostId`: kotlin.String, `forceRefresh`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models_now_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterBoolean.lower(`forceRefresh`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `refreshQuotas`(`hostId`: kotlin.String)
         = 
     callWithHandle {
@@ -6538,6 +6606,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `refreshRecommendedTaskRoutingJson`(`hostId`: kotlin.String, `sourceUrl`: kotlin.String?, `resetCustomOverrides`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_recommended_task_routing_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`sourceUrl`),
+        FfiConverterBoolean.lower(`resetCustomOverrides`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -7580,6 +7665,24 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `updateCliHarnessesJson`(`hostId`: kotlin.String, `harnessIdsJson`: kotlin.String, `includeAcp`: kotlin.Boolean, `refreshModels`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_cli_harnesses_json(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`harnessIdsJson`),
+        FfiConverterBoolean.lower(`includeAcp`),
+        FfiConverterBoolean.lower(`refreshModels`),_status)
+}
+    }
+    )
+    }
     
 
     

@@ -7,7 +7,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { Check, ChevronDown, Sparkles, Zap } from "lucide-react";
+import { Check, ChevronDown, RotateCw, Sparkles, Zap } from "lucide-react";
+import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import {
   DEFAULT_CUSTOM_THINKING_OPTIONS,
   PROVIDERS,
@@ -152,6 +153,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const subHoverIntentTimerRef = useRef<number | null>(null);
 
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [acpModelQuery, setAcpModelQuery] = useState("");
   const [acpCustomModelInput, setAcpCustomModelInput] = useState("");
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
@@ -762,17 +764,54 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           >
             <div
               onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
-              className="text-ink-muted flex h-[24px] items-center gap-1.5 px-2 text-[11px] font-medium tracking-[0.01em]"
+              className="text-ink-muted flex h-[24px] items-center justify-between gap-1.5 px-2 text-[11px] font-medium tracking-[0.01em]"
             >
-              {!showAgentRail && (
-                <ProviderIcon provider={effectiveBrowsedProvider} className="size-3.5 shrink-0" />
-              )}
-              <span className="truncate">
-                {effectiveBrowsedProvider === "acp"
-                  ? t("composer.acpAgents")
-                  : (PROVIDERS.find((p) => p.id === effectiveBrowsedProvider)?.label ??
-                    effectiveBrowsedProvider)}
+              <span className="flex min-w-0 items-center gap-1.5">
+                {!showAgentRail && (
+                  <ProviderIcon provider={effectiveBrowsedProvider} className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate">
+                  {effectiveBrowsedProvider === "acp"
+                    ? t("composer.acpAgents")
+                    : (PROVIDERS.find((p) => p.id === effectiveBrowsedProvider)?.label ??
+                      effectiveBrowsedProvider)}
+                </span>
               </span>
+              {selectedHostId && (
+                <SimpleTooltip label={t("composer.refreshModels")} side="top">
+                  <button
+                    type="button"
+                    disabled={refreshingModels}
+                    aria-label={t("composer.refreshModels")}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      if (refreshingModels || !selectedHostId) return;
+                      setRefreshingModels(true);
+                      try {
+                        const catalogs = await orbitIpc.refreshProviderModelsNow(selectedHostId, true);
+                        const totalModels = catalogs.reduce((acc, c) => acc + c.models.length, 0);
+                        orbitActions.showToast(
+                          t("settings.agentModelsRefreshed", {
+                            models: totalModels,
+                            providers: catalogs.length,
+                          }),
+                        );
+                      } catch (err) {
+                        orbitActions.showToast(String(err));
+                      } finally {
+                        setRefreshingModels(false);
+                      }
+                    }}
+                    className="text-ink-muted hover:text-ink-primary hover:bg-accent flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors disabled:opacity-50"
+                  >
+                    {refreshingModels ? (
+                      <OrbitSpinner size={11} />
+                    ) : (
+                      <RotateCw className="size-[11px]" />
+                    )}
+                  </button>
+                </SimpleTooltip>
+              )}
             </div>
 
             <ScrollArea

@@ -1641,11 +1641,73 @@ export interface EffectiveTaskRouteView {
   reason_detail: string;
 }
 
+export interface RecommendedRoutingSourceInfo {
+  source: string;
+  revision: string;
+  manifest_updated_at?: string | null;
+  fetched_at?: string | null;
+  source_url?: string | null;
+  notes?: string | null;
+}
+
 export interface TaskRoutingPolicySnapshotView {
   policy: TaskRoutingPolicy;
   effective_routes: EffectiveTaskRouteView[];
   ready_provider_count: number;
   distinct_family_count: number;
+  recommended_source?: RecommendedRoutingSourceInfo | null;
+}
+
+export type CliUpdateMethod =
+  | "self_update"
+  | "npm"
+  | "homebrew"
+  | "uv_tool"
+  | "unsupported";
+
+export type CliUpdateOutcomeStatus =
+  | "upgraded"
+  | "already_up_to_date"
+  | "failed"
+  | "unsupported"
+  | "skipped_not_installed";
+
+export interface CliHarnessStatus {
+  harness_id: string;
+  provider?: ProviderKind | null;
+  acp_agent_id?: string | null;
+  display_name: string;
+  binary_name: string;
+  installed: boolean;
+  executable_path?: string | null;
+  installed_version?: string | null;
+  update_method: CliUpdateMethod;
+  can_update: boolean;
+  update_command_preview?: string | null;
+  install_hint?: string | null;
+}
+
+export interface CliHarnessUpdateItemResult {
+  harness_id: string;
+  provider?: ProviderKind | null;
+  acp_agent_id?: string | null;
+  display_name: string;
+  status: CliUpdateOutcomeStatus;
+  previous_version?: string | null;
+  new_version?: string | null;
+  command_preview?: string | null;
+  summary?: string | null;
+  error?: string | null;
+  duration_ms: number;
+}
+
+export interface CliHarnessUpdateReport {
+  results: CliHarnessUpdateItemResult[];
+  upgraded_count: number;
+  up_to_date_count: number;
+  failed_count: number;
+  skipped_count: number;
+  models_refreshed: boolean;
 }
 
 export type AccountIsolationKind =

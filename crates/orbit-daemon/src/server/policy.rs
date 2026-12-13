@@ -416,6 +416,9 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::RunPrPatrol { request_id, .. }
         | WireMessage::GetTaskRoutingPolicy { request_id, .. }
         | WireMessage::UpdateTaskRoutingPolicy { request_id, .. }
+        | WireMessage::RefreshRecommendedTaskRouting { request_id, .. }
+        | WireMessage::ListCliHarnesses { request_id, .. }
+        | WireMessage::UpdateCliHarnesses { request_id, .. }
         | WireMessage::ResolveTaskRoute { request_id, .. }
         | WireMessage::ListAccountSlots { request_id, .. }
         | WireMessage::CreateAccountSlot { request_id, .. }
@@ -752,6 +755,8 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         | WireMessage::PreviewTunnelOpened { .. }
         | WireMessage::FleetVaultChanged { .. }
         | WireMessage::TaskRoutingPolicySnapshot { .. }
+        | WireMessage::CliHarnessesSnapshot { .. }
+        | WireMessage::CliHarnessesUpdated { .. }
         | WireMessage::TaskRouteResolved { .. }
         | WireMessage::AccountSlotsSnapshot { .. }
         | WireMessage::AccountSlotCreated { .. }

@@ -14,6 +14,7 @@ pub mod auth_fingerprint;
 pub mod claude;
 pub mod codex;
 pub mod driver;
+pub mod harness_update;
 mod managed_dispatch;
 pub mod pi;
 pub mod plan_approval;
@@ -408,6 +409,10 @@ pub use driver::{
     classify_provider_quota_signal, is_assistant_quota_exhaustion_message,
     parse_human_reset_duration_secs,
 };
+pub use harness_update::{
+    ResolvedUpdatePlan, inspect_cli_harnesses, parse_cli_version_output, probe_cli_version,
+    resolve_acp_update_plan, resolve_native_update_plan, update_cli_harnesses,
+};
 pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
 pub use readiness::{
     PRIMARY_READINESS_PROVIDERS, ProviderAuthStatus, ProviderReadinessInfo,
@@ -761,40 +766,84 @@ pub async fn fallback_all_provider_models() -> Vec<ProviderModelCatalog> {
 }
 
 /// Concurrently probe live available models & per-model thinking options across installed providers
-/// (fast live probes for Claude Code, Codex, and Antigravity + instant catalogs for installed ACP/Pi providers).
-pub async fn probe_all_provider_models() -> Vec<ProviderModelCatalog> {
+/// (fast live probes for Claude Code, Codex, Antigravity, and Pi + instant or live ACP probes for
+/// installed ACP providers when `probe_acp_providers` is true).
+pub async fn probe_all_provider_models_with_options(
+    probe_acp_providers: bool,
+) -> Vec<ProviderModelCatalog> {
     let installed = tokio::task::spawn_blocking(discover_installed_providers)
         .await
         .unwrap_or_default();
     let mut agy_path = None;
     let mut codex_path = None;
     let mut claude_path = None;
-    let mut extra_installed: Vec<ProviderKind> = Vec::new();
+    let mut pi_path = None;
+    let mut extra_installed: Vec<(ProviderKind, PathBuf)> = Vec::new();
 
     for p in installed {
         match p.kind {
             ProviderKind::Antigravity => agy_path = Some(p.executable_path),
             ProviderKind::Codex => codex_path = Some(p.executable_path),
             ProviderKind::ClaudeCode => claude_path = Some(p.executable_path),
+            ProviderKind::Pi => pi_path = Some(p.executable_path),
             ProviderKind::Acp => {}
-            other => extra_installed.push(other),
+            other => extra_installed.push((other, p.executable_path)),
         }
     }
 
-    let (claude_cat, codex_cat, agy_cat) = tokio::join!(
+    let pi_fut = async {
+        match pi_path.as_deref() {
+            Some(path) => Some(pi::probe_pi_models(Some(path)).await),
+            None => None,
+        }
+    };
+
+    let acp_fut = async {
+        if !probe_acp_providers || extra_installed.is_empty() {
+            return extra_installed
+                .iter()
+                .map(|(kind, _)| acp_providers::fallback_acp_provider_models(*kind))
+                .collect::<Vec<_>>();
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, (kind, exe)) in extra_installed.into_iter().enumerate() {
+            set.spawn(async move {
+                (
+                    idx,
+                    acp_providers::probe_acp_provider_models(kind, &exe).await,
+                )
+            });
+        }
+        let mut probed: Vec<(usize, ProviderModelCatalog)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                probed.push(item);
+            }
+        }
+        probed.sort_by_key(|(idx, _)| *idx);
+        probed.into_iter().map(|(_, cat)| cat).collect()
+    };
+
+    let (claude_cat, codex_cat, agy_cat, pi_cat, extra_cats) = tokio::join!(
         claude::probe_claude_models(claude_path.as_deref()),
         codex::probe_codex_models(codex_path.as_deref()),
         antigravity::probe_antigravity_models(agy_path.as_deref()),
+        pi_fut,
+        acp_fut,
     );
 
     let mut catalogs = vec![claude_cat, codex_cat, agy_cat];
-    for kind in extra_installed {
-        match kind {
-            ProviderKind::Pi => catalogs.push(pi::fallback_pi_models()),
-            other => catalogs.push(acp_providers::fallback_acp_provider_models(other)),
-        }
+    if let Some(pi_catalog) = pi_cat {
+        catalogs.push(pi_catalog);
     }
+    catalogs.extend(extra_cats);
     catalogs
+}
+
+/// Concurrently probe live available models & per-model thinking options across installed providers
+/// (fast live probes for Claude Code, Codex, Antigravity, and Pi + instant catalogs for installed ACP providers).
+pub async fn probe_all_provider_models() -> Vec<ProviderModelCatalog> {
+    probe_all_provider_models_with_options(false).await
 }
 
 /// Alias for `probe_all_provider_models` returning model catalogs for installed providers.

@@ -1934,6 +1934,45 @@ export class OrbitCoreBridge
     });
   }
 
+  public async getTaskRoutingPolicyJson(hostId: string): Promise<string> {
+    return await this.traceJsonAsync('getTaskRoutingPolicyJson', async (): Promise<string> => {
+      return await this.core.getTaskRoutingPolicyJson(hostId);
+    });
+  }
+
+  public async refreshRecommendedTaskRoutingJson(
+    hostId: string,
+    sourceUrl?: string | null,
+    resetCustomOverrides: boolean = false
+  ): Promise<string> {
+    return await this.traceJsonAsync('refreshRecommendedTaskRoutingJson', async (): Promise<string> => {
+      return await this.core.refreshRecommendedTaskRoutingJson(hostId, sourceUrl ?? null, resetCustomOverrides);
+    });
+  }
+
+  public async listCliHarnessesJson(hostId: string, includeAcp: boolean): Promise<string> {
+    return await this.traceJsonAsync('listCliHarnessesJson', async (): Promise<string> => {
+      return await this.core.listCliHarnessesJson(hostId, includeAcp);
+    });
+  }
+
+  public async updateCliHarnessesJson(
+    hostId: string,
+    harnessIdsJson: string,
+    includeAcp: boolean,
+    refreshModels: boolean
+  ): Promise<string> {
+    return await this.traceJsonAsync('updateCliHarnessesJson', async (): Promise<string> => {
+      return await this.core.updateCliHarnessesJson(hostId, harnessIdsJson, includeAcp, refreshModels);
+    });
+  }
+
+  public async refreshProviderModelsNowJson(hostId: string, forceRefresh: boolean): Promise<string> {
+    return await this.traceJsonAsync('refreshProviderModelsNowJson', async (): Promise<string> => {
+      return await this.core.refreshProviderModelsNowJson(hostId, forceRefresh);
+    });
+  }
+
   public getUiPreferencesJson(): string {
     return this.traceJsonSync('getUiPreferencesJson', (): string => {
       return this.core.getUiPreferencesJson();

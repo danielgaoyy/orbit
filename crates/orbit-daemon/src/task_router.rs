@@ -19,8 +19,10 @@ use std::sync::Arc;
 use orbit_protocol::{
     CURRENT_TASK_ROUTING_POLICY_VERSION, EffectiveTaskRouteView, ModelRouteOverride, PinStrictness,
     ProjectRoutePin, ProviderKind, ProviderModelCatalog, ProviderModelSpec, ProviderQuotaSnapshot,
-    ReasoningEffort, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision, TaskRouteReason,
-    TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset, TaskRoutingTier,
+    ReasoningEffort, RecommendedProviderModelRankings, RecommendedRoutingSourceInfo,
+    RecommendedTaskRoutingBundle, SessionMode, TaskRole, TaskRoleRule, TaskRouteDecision,
+    TaskRouteReason, TaskRouteTarget, TaskRoutingPolicy, TaskRoutingPreset, TaskRoutingTier,
+    default_recommended_task_routing_url,
 };
 use orbit_providers::{ProviderAuthStatus, ProviderReadinessInfo};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 pub const TASK_ROUTING_CONFIG_FILE: &str = "task_routing.json";
+pub const TASK_ROUTING_RECOMMENDED_FILE: &str = "task_routing_recommended.json";
+const MAX_RECOMMENDED_ROUTING_BYTES: usize = 256 * 1024;
+const BUNDLED_RECOMMENDED_ROUTING_JSON: &str =
+    include_str!("../../../deploy/recommended-task-routing.json");
 
 /// Lightweight account-slot availability view passed into routing resolution.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,20 +71,125 @@ struct PersistedTaskRoutingFile {
     policy: TaskRoutingPolicy,
 }
 
-/// Daemon manager owning persistent [`TaskRoutingPolicy`] and stateless/stateful resolution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRecommendedRoutingFile {
+    bundle: RecommendedTaskRoutingBundle,
+    source_info: RecommendedRoutingSourceInfo,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRecommendedBundle {
+    bundle: RecommendedTaskRoutingBundle,
+    source_info: RecommendedRoutingSourceInfo,
+}
+
+pub fn builtin_recommended_routing_bundle() -> RecommendedTaskRoutingBundle {
+    serde_json::from_str::<RecommendedTaskRoutingBundle>(BUNDLED_RECOMMENDED_ROUTING_JSON)
+        .unwrap_or_else(|_| RecommendedTaskRoutingBundle {
+            schema_version: RecommendedTaskRoutingBundle::CURRENT_SCHEMA_VERSION,
+            revision: "builtin".to_string(),
+            updated_at: None,
+            notes: None,
+            roles: Default::default(),
+            model_rankings: Default::default(),
+        })
+}
+
+fn builtin_active_recommended_bundle() -> ActiveRecommendedBundle {
+    let bundle = builtin_recommended_routing_bundle();
+    let source_info = RecommendedRoutingSourceInfo {
+        source: "builtin".to_string(),
+        revision: bundle.revision.clone(),
+        manifest_updated_at: bundle.updated_at.clone(),
+        fetched_at: None,
+        source_url: Some(default_recommended_task_routing_url()),
+        notes: bundle.notes.clone(),
+    };
+    ActiveRecommendedBundle {
+        bundle,
+        source_info,
+    }
+}
+
+fn load_persisted_recommended_bundle(home_dir: &Path) -> Option<ActiveRecommendedBundle> {
+    let path = home_dir.join(TASK_ROUTING_RECOMMENDED_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: PersistedRecommendedRoutingFile = serde_json::from_str(&raw).ok()?;
+    parsed.bundle.validate().ok()?;
+    Some(ActiveRecommendedBundle {
+        bundle: parsed.bundle,
+        source_info: parsed.source_info,
+    })
+}
+
+fn save_recommended_bundle_atomic(
+    home_dir: &Path,
+    active: &ActiveRecommendedBundle,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(home_dir)?;
+    let payload = serde_json::to_string_pretty(&PersistedRecommendedRoutingFile {
+        bundle: active.bundle.clone(),
+        source_info: active.source_info.clone(),
+    })
+    .map_err(std::io::Error::other)?;
+    let target = home_dir.join(TASK_ROUTING_RECOMMENDED_FILE);
+    let tmp = home_dir.join(format!(
+        ".task_routing_recommended.json.tmp.{}",
+        Uuid::new_v4().simple()
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, payload.as_bytes())?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Daemon manager owning persistent [`TaskRoutingPolicy`], active recommended baseline, and routing resolution.
 pub struct TaskRouterManager {
     home_dir: PathBuf,
     policy: Arc<RwLock<TaskRoutingPolicy>>,
+    recommended: Arc<RwLock<ActiveRecommendedBundle>>,
 }
 
 impl TaskRouterManager {
-    /// Load `$ORBIT_HOME/task_routing.json` if present, or synthesize zero-config 10-role defaults.
+    /// Load `$ORBIT_HOME/task_routing.json` and `$ORBIT_HOME/task_routing_recommended.json` if present,
+    /// or synthesize zero-config 10-role defaults from the bundled manifest.
     pub fn open(home_dir: &Path) -> Arc<Self> {
-        let loaded = load_task_routing_policy(home_dir).unwrap_or_default();
-        let normalized = normalize_policy(loaded);
+        let active_rec = load_persisted_recommended_bundle(home_dir)
+            .unwrap_or_else(builtin_active_recommended_bundle);
+        let loaded = load_task_routing_policy(home_dir).unwrap_or_else(|| {
+            let mut p = TaskRoutingPolicy::default_for_10_roles();
+            p.role_rules = TaskRole::canonical_all()
+                .iter()
+                .cloned()
+                .map(|r| active_rec.bundle.role_rule_for(r))
+                .collect();
+            p
+        });
+        let normalized = normalize_policy_with_bundle(loaded, &active_rec.bundle);
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             policy: Arc::new(RwLock::new(normalized)),
+            recommended: Arc::new(RwLock::new(active_rec)),
         })
     }
 
@@ -86,20 +197,125 @@ impl TaskRouterManager {
         self.policy.read().await.clone()
     }
 
+    pub async fn recommended_source_info(&self) -> RecommendedRoutingSourceInfo {
+        self.recommended.read().await.source_info.clone()
+    }
+
     pub async fn update_policy(
         &self,
         policy: TaskRoutingPolicy,
     ) -> std::io::Result<TaskRoutingPolicy> {
-        let normalized = normalize_policy(policy);
+        let bundle = self.recommended.read().await.bundle.clone();
+        let normalized = normalize_policy_with_bundle(policy, &bundle);
         save_task_routing_policy_atomic(&self.home_dir, &normalized)?;
         *self.policy.write().await = normalized.clone();
         Ok(normalized)
     }
 
-    /// Resolve a routing decision using current persisted policy and live environment state.
+    /// Apply an already-validated recommended routing bundle, persist it atomically (`0o600`),
+    /// and update canonical role rules (preserving explicit custom overrides unless
+    /// `reset_custom_overrides` is `true`).
+    pub async fn apply_recommended_bundle(
+        &self,
+        bundle: RecommendedTaskRoutingBundle,
+        source: &str,
+        source_url: Option<String>,
+        fetched_at: Option<String>,
+        reset_custom_overrides: bool,
+    ) -> Result<(TaskRoutingPolicy, RecommendedRoutingSourceInfo), String> {
+        bundle.validate()?;
+        let source_info = RecommendedRoutingSourceInfo {
+            source: source.to_string(),
+            revision: bundle.revision.clone(),
+            manifest_updated_at: bundle.updated_at.clone(),
+            fetched_at,
+            source_url,
+            notes: bundle.notes.clone(),
+        };
+        let active = ActiveRecommendedBundle {
+            bundle: bundle.clone(),
+            source_info: source_info.clone(),
+        };
+        save_recommended_bundle_atomic(&self.home_dir, &active)
+            .map_err(|e| format!("Failed to persist recommended routing config: {e}"))?;
+
+        let updated_policy = {
+            let current = self.policy.read().await.clone();
+            merge_policy_with_recommended_bundle(current, &bundle, reset_custom_overrides)
+        };
+        save_task_routing_policy_atomic(&self.home_dir, &updated_policy)
+            .map_err(|e| format!("Failed to persist updated task routing policy: {e}"))?;
+
+        *self.recommended.write().await = active;
+        *self.policy.write().await = updated_policy.clone();
+        Ok((updated_policy, source_info))
+    }
+
+    /// Fetch the latest recommended 10-role routing configuration from GitHub Raw (or an explicit
+    /// HTTPS manifest URL), validate it, persist it atomically, and apply it to the host's routing policy.
+    pub async fn refresh_recommended_from_remote(
+        &self,
+        source_url: Option<String>,
+        reset_custom_overrides: bool,
+    ) -> Result<(TaskRoutingPolicy, RecommendedRoutingSourceInfo), String> {
+        let effective_url = resolve_recommended_routing_url(source_url.as_deref());
+        let parsed_url = orbit_providers::validate_remote_registry_url(&effective_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("orbit-daemon/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("Failed to construct HTTP client: {e}"))?;
+
+        let resp = client
+            .get(parsed_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch recommended routing manifest: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Recommended routing manifest returned HTTP {}",
+                resp.status()
+            ));
+        }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_RECOMMENDED_ROUTING_BYTES
+        {
+            return Err(format!(
+                "Recommended routing manifest exceeds {} KiB limit",
+                MAX_RECOMMENDED_ROUTING_BYTES / 1024
+            ));
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading recommended routing manifest body: {e}"))?;
+        if body.len() > MAX_RECOMMENDED_ROUTING_BYTES {
+            return Err(format!(
+                "Recommended routing manifest exceeds {} KiB limit",
+                MAX_RECOMMENDED_ROUTING_BYTES / 1024
+            ));
+        }
+        let bundle: RecommendedTaskRoutingBundle = serde_json::from_slice(&body)
+            .map_err(|e| format!("Invalid recommended routing JSON manifest: {e}"))?;
+        bundle.validate()?;
+
+        let fetched_at = chrono::Utc::now().to_rfc3339();
+        self.apply_recommended_bundle(
+            bundle,
+            "remote",
+            Some(effective_url),
+            Some(fetched_at),
+            reset_custom_overrides,
+        )
+        .await
+    }
+
+    /// Resolve a routing decision using current persisted policy, active recommended baseline, and live state.
     pub async fn resolve_route(&self, input: &RoutingResolutionInput<'_>) -> TaskRouteDecision {
         let policy = self.policy.read().await.clone();
-        resolve_task_route_with_policy(&policy, input)
+        let bundle = self.recommended.read().await.bundle.clone();
+        resolve_task_route_with_policy_and_bundle(&policy, &bundle, input)
     }
 
     /// Build the host-wide 10-role "Effective routing table" displayed in Settings -> Agents.
@@ -112,8 +328,10 @@ impl TaskRouterManager {
         workspace_cwd: Option<&str>,
     ) -> (Vec<EffectiveTaskRouteView>, usize, usize) {
         let policy = self.policy.read().await.clone();
-        compute_effective_route_table(
+        let bundle = self.recommended.read().await.bundle.clone();
+        compute_effective_route_table_with_bundle(
             &policy,
+            &bundle,
             readiness,
             catalogs,
             quotas,
@@ -121,6 +339,73 @@ impl TaskRouterManager {
             workspace_cwd,
         )
     }
+}
+
+pub fn resolve_recommended_routing_url(explicit_url: Option<&str>) -> String {
+    if let Some(raw) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return raw.to_string();
+    }
+    if let Ok(env_url) = std::env::var("ORBIT_RECOMMENDED_ROUTING_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    default_recommended_task_routing_url()
+}
+
+fn merge_policy_with_recommended_bundle(
+    mut policy: TaskRoutingPolicy,
+    bundle: &RecommendedTaskRoutingBundle,
+    reset_custom_overrides: bool,
+) -> TaskRoutingPolicy {
+    let preserved_custom: Vec<TaskRoleRule> = policy
+        .role_rules
+        .iter()
+        .filter(|r| r.role.canonical_slug().is_none())
+        .cloned()
+        .collect();
+
+    if reset_custom_overrides {
+        policy.enabled = true;
+        policy.preset = TaskRoutingPreset::AutoZeroConfig;
+        policy.orchestrator_model = None;
+        policy.executor_model = None;
+        let mut rebuilt: Vec<TaskRoleRule> = TaskRole::canonical_all()
+            .iter()
+            .cloned()
+            .map(|canonical| bundle.role_rule_for(canonical))
+            .collect();
+        rebuilt.extend(preserved_custom);
+        policy.role_rules = rebuilt;
+        return normalize_policy_with_bundle(policy, bundle);
+    }
+
+    let existing_canonical: HashMap<String, TaskRoleRule> = policy
+        .role_rules
+        .iter()
+        .filter(|r| r.role.canonical_slug().is_some())
+        .map(|r| (r.role.slug(), r.clone()))
+        .collect();
+
+    let mut rebuilt: Vec<TaskRoleRule> = Vec::with_capacity(10 + preserved_custom.len());
+    for canonical in TaskRole::canonical_all() {
+        let slug = canonical.slug();
+        if let Some(prev) = existing_canonical.get(&slug) {
+            if has_explicit_per_role_override(&policy, prev) {
+                rebuilt.push(prev.clone());
+                continue;
+            }
+            let mut next = bundle.role_rule_for(canonical.clone());
+            next.enabled = prev.enabled;
+            rebuilt.push(next);
+        } else {
+            rebuilt.push(bundle.role_rule_for(canonical.clone()));
+        }
+    }
+    rebuilt.extend(preserved_custom);
+    policy.role_rules = rebuilt;
+    normalize_policy_with_bundle(policy, bundle)
 }
 
 fn sanitize_model_route_override(ov: &mut Option<ModelRouteOverride>) {
@@ -134,7 +419,10 @@ fn sanitize_model_route_override(ov: &mut Option<ModelRouteOverride>) {
     }
 }
 
-fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
+fn normalize_policy_with_bundle(
+    mut policy: TaskRoutingPolicy,
+    bundle: &RecommendedTaskRoutingBundle,
+) -> TaskRoutingPolicy {
     sanitize_model_route_override(&mut policy.orchestrator_model);
     sanitize_model_route_override(&mut policy.executor_model);
     let needs_v2_defaults_migration = policy.version < CURRENT_TASK_ROUTING_POLICY_VERSION
@@ -160,7 +448,7 @@ fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
             .cloned()
             .map(|canonical| {
                 let slug = canonical.slug();
-                let mut rule = TaskRoleRule::default_for(canonical);
+                let mut rule = bundle.role_rule_for(canonical);
                 if let Some(&enabled) = prior_enabled.get(&slug) {
                     rule.enabled = enabled;
                 }
@@ -177,7 +465,7 @@ fn normalize_policy(mut policy: TaskRoutingPolicy) -> TaskRoutingPolicy {
                 existing.insert(canonical.slug());
                 policy
                     .role_rules
-                    .push(TaskRoleRule::default_for(canonical.clone()));
+                    .push(bundle.role_rule_for(canonical.clone()));
             }
         }
     }
@@ -731,25 +1019,117 @@ pub fn pick_intra_provider_model(
     )
 }
 
-/// Provider-scoped and preset-aware intra-provider model tier selector.
-///
-/// Prevents cross-family catalog hijacking (e.g. selecting `claude-sonnet-*` or
-/// `gemini-pro-orchestrator-*` on `Antigravity` when native `gemini-4-neon` is available)
-/// and tunes model tiering for `QualityFirst` vs `CostSaver`.
+/// Provider-scoped and preset-aware intra-provider model tier selector using the built-in manifest.
 pub fn pick_intra_provider_model_for_preset(
     role: &TaskRole,
     provider: ProviderKind,
     catalogs: &[ProviderModelCatalog],
     preset: TaskRoutingPreset,
 ) -> Option<String> {
+    pick_intra_provider_model_for_preset_with_bundle(role, provider, catalogs, preset, None)
+}
+
+fn resolve_bundle_patterns<'a>(
+    rankings: &'a RecommendedProviderModelRankings,
+    role: &TaskRole,
+    provider: ProviderKind,
+    preset: TaskRoutingPreset,
+) -> Option<&'a [String]> {
+    if let Some(explicit) = rankings.role_overrides.get(&role.slug())
+        && !explicit.is_empty()
+    {
+        return Some(explicit.as_slice());
+    }
+    let slice: &[String] = match provider {
+        ProviderKind::Antigravity | ProviderKind::GeminiCli => match (preset, role) {
+            (_, TaskRole::Quick) => &rankings.quick,
+            (
+                TaskRoutingPreset::CostSaver,
+                TaskRole::Coding
+                | TaskRole::UiDesign
+                | TaskRole::Writing
+                | TaskRole::Proofread
+                | TaskRole::Custom(_),
+            ) => &rankings.cost_saver,
+            (TaskRoutingPreset::CostSaver, _) => &rankings.cost_saver_deep,
+            (TaskRoutingPreset::QualityFirst, _) => &rankings.quality_first,
+            _ => &rankings.default,
+        },
+        ProviderKind::ClaudeCode => match (preset, role) {
+            (_, TaskRole::Quick) => &rankings.quick,
+            (
+                TaskRoutingPreset::CostSaver,
+                TaskRole::Architecture | TaskRole::Frontier | TaskRole::Debug,
+            ) => &rankings.cost_saver_deep,
+            (TaskRoutingPreset::CostSaver, _) => &rankings.cost_saver,
+            (TaskRoutingPreset::QualityFirst, _) => &rankings.quality_first,
+            (_, TaskRole::Architecture | TaskRole::Frontier | TaskRole::Debug) => &rankings.deep,
+            _ => &rankings.default,
+        },
+        ProviderKind::Codex => match (preset, role) {
+            (_, TaskRole::Quick) => &rankings.quick,
+            (
+                TaskRoutingPreset::CostSaver,
+                TaskRole::Debug | TaskRole::QaVerify | TaskRole::Architecture | TaskRole::Frontier,
+            ) => &rankings.cost_saver_deep,
+            (TaskRoutingPreset::CostSaver, _) => &rankings.cost_saver,
+            (TaskRoutingPreset::QualityFirst, _) => &rankings.quality_first,
+            _ => &rankings.default,
+        },
+        _ => match (preset, role) {
+            (_, TaskRole::Quick) => &rankings.quick,
+            (TaskRoutingPreset::CostSaver, TaskRole::Architecture) => {
+                &rankings.cost_saver_architecture
+            }
+            (TaskRoutingPreset::CostSaver, _) => &rankings.cost_saver,
+            (_, TaskRole::Architecture) => &rankings.architecture,
+            (
+                _,
+                TaskRole::Frontier | TaskRole::Research | TaskRole::Writing | TaskRole::UiDesign,
+            ) => &rankings.creative,
+            _ => &rankings.default,
+        },
+    };
+    if !slice.is_empty() {
+        Some(slice)
+    } else if !rankings.default.is_empty() {
+        Some(rankings.default.as_slice())
+    } else {
+        None
+    }
+}
+
+/// Provider-scoped and preset-aware intra-provider model tier selector backed by an optional
+/// remote/persisted [`RecommendedTaskRoutingBundle`].
+pub fn pick_intra_provider_model_for_preset_with_bundle(
+    role: &TaskRole,
+    provider: ProviderKind,
+    catalogs: &[ProviderModelCatalog],
+    preset: TaskRoutingPreset,
+    bundle: Option<&RecommendedTaskRoutingBundle>,
+) -> Option<String> {
     let catalog = catalogs.iter().find(|c| c.provider == provider)?;
     if catalog.models.len() <= 1 {
         return None;
     }
 
+    let bundle_patterns: Option<Vec<&str>> = bundle.and_then(|b| {
+        let rankings = b
+            .model_rankings
+            .get(provider.slug())
+            .or_else(|| {
+                matches!(provider, ProviderKind::GeminiCli)
+                    .then(|| b.model_rankings.get(ProviderKind::Antigravity.slug()))
+                    .flatten()
+            })
+            .or_else(|| b.model_rankings.get("fallback"))?;
+        resolve_bundle_patterns(rankings, role, provider, preset)
+            .map(|items| items.iter().map(String::as_str).collect())
+    });
+
     let picked = match provider {
         ProviderKind::Antigravity | ProviderKind::GeminiCli => {
-            let patterns: &[&str] = match (preset, role) {
+            let static_patterns: &[&str] = match (preset, role) {
                 (_, TaskRole::Quick) => &[
                     "hydrogen", "flash", "lite", "mini", "carbon", "argon", "neon", "gemini",
                 ],
@@ -775,6 +1155,7 @@ pub fn pick_intra_provider_model_for_preset(
                     "gemini",
                 ],
             };
+            let patterns = bundle_patterns.as_deref().unwrap_or(static_patterns);
             find_matching_catalog_model(&catalog.models, patterns, |m| {
                 !is_orchestrator_model(m)
                     && provider_model_family(provider, Some(&m.id)) == "google"
@@ -786,7 +1167,7 @@ pub fn pick_intra_provider_model_for_preset(
             })
         }
         ProviderKind::ClaudeCode => {
-            let patterns: &[&str] = match (preset, role) {
+            let static_patterns: &[&str] = match (preset, role) {
                 (_, TaskRole::Quick) => &["haiku", "sonnet", "opus"],
                 (
                     TaskRoutingPreset::CostSaver,
@@ -799,10 +1180,11 @@ pub fn pick_intra_provider_model_for_preset(
                 }
                 _ => &["sonnet", "opus"],
             };
+            let patterns = bundle_patterns.as_deref().unwrap_or(static_patterns);
             find_matching_catalog_model(&catalog.models, patterns, |_| true)
         }
         ProviderKind::Codex => {
-            let patterns: &[&str] = match (preset, role) {
+            let static_patterns: &[&str] = match (preset, role) {
                 (_, TaskRole::Quick) => &["luna", "mini", "nano", "sol", "gpt"],
                 (
                     TaskRoutingPreset::CostSaver,
@@ -814,10 +1196,11 @@ pub fn pick_intra_provider_model_for_preset(
                 (TaskRoutingPreset::CostSaver, _) => &["luna", "sol", "mini", "gpt"],
                 _ => &["astra", "o3", "gpt-6", "gpt-5", "codex", "sol", "gpt"],
             };
+            let patterns = bundle_patterns.as_deref().unwrap_or(static_patterns);
             find_matching_catalog_model(&catalog.models, patterns, |_| true)
         }
         _ => {
-            let patterns: &[&str] = match (preset, role) {
+            let static_patterns: &[&str] = match (preset, role) {
                 (_, TaskRole::Quick) => &[
                     "hydrogen", "flash", "haiku", "luna", "mini", "lite", "nano", "fast",
                 ],
@@ -841,6 +1224,7 @@ pub fn pick_intra_provider_model_for_preset(
                     "astra", "codex", "gpt-6", "gpt-5", "gpt", "sonnet", "neon", "gemini", "opus",
                 ],
             };
+            let patterns = bundle_patterns.as_deref().unwrap_or(static_patterns);
             find_matching_catalog_model(&catalog.models, patterns, |m| !is_orchestrator_model(m))
                 .or_else(|| find_matching_catalog_model(&catalog.models, patterns, |_| true))
         }
@@ -950,6 +1334,22 @@ pub fn resolve_task_route_with_policy(
     policy: &TaskRoutingPolicy,
     input: &RoutingResolutionInput<'_>,
 ) -> TaskRouteDecision {
+    resolve_task_route_with_policy_and_bundle_opt(policy, None, input)
+}
+
+pub fn resolve_task_route_with_policy_and_bundle(
+    policy: &TaskRoutingPolicy,
+    bundle: &RecommendedTaskRoutingBundle,
+    input: &RoutingResolutionInput<'_>,
+) -> TaskRouteDecision {
+    resolve_task_route_with_policy_and_bundle_opt(policy, Some(bundle), input)
+}
+
+fn resolve_task_route_with_policy_and_bundle_opt(
+    policy: &TaskRoutingPolicy,
+    bundle: Option<&RecommendedTaskRoutingBundle>,
+    input: &RoutingResolutionInput<'_>,
+) -> TaskRouteDecision {
     let (role, confidence) = match &input.explicit_role {
         Some(explicit) => (explicit.clone(), None),
         None => {
@@ -1004,9 +1404,11 @@ pub fn resolve_task_route_with_policy(
         };
     }
 
-    let rule = custom_rule
-        .cloned()
-        .unwrap_or_else(|| TaskRoleRule::default_for(role.clone()));
+    let rule = custom_rule.cloned().unwrap_or_else(|| {
+        bundle
+            .map(|b| b.role_rule_for(role.clone()))
+            .unwrap_or_else(|| TaskRoleRule::default_for(role.clone()))
+    });
     let base_effort = input
         .explicit_effort
         .or(rule.effort)
@@ -1027,7 +1429,13 @@ pub fn resolve_task_route_with_policy(
     // 1. Explicit caller provider override always wins.
     if let Some(provider) = input.explicit_provider {
         let model = input.explicit_model.map(ToOwned::to_owned).or_else(|| {
-            pick_intra_provider_model_for_preset(&role, provider, input.catalogs, policy.preset)
+            pick_intra_provider_model_for_preset_with_bundle(
+                &role,
+                provider,
+                input.catalogs,
+                policy.preset,
+                bundle,
+            )
         });
         let slot_id = ready_candidates
             .iter()
@@ -1061,11 +1469,12 @@ pub fn resolve_task_route_with_policy(
     if let Some(pin) = find_matching_project_pin(&policy.project_pins, input.workspace_cwd, &role) {
         if let Some(cand) = ready_candidates.iter().find(|c| c.provider == pin.provider) {
             let model = pin.model.clone().or_else(|| {
-                pick_intra_provider_model_for_preset(
+                pick_intra_provider_model_for_preset_with_bundle(
                     &role,
                     pin.provider,
                     input.catalogs,
                     policy.preset,
+                    bundle,
                 )
             });
             let slot_id = pin
@@ -1162,7 +1571,9 @@ pub fn resolve_task_route_with_policy(
     // empty, e.g. after returning a role to Auto in custom mode), then remaining ready candidates.
     let default_preferred_providers;
     let effective_preferred_providers: &[ProviderKind] = if rule.preferred_providers.is_empty() {
-        default_preferred_providers = TaskRoleRule::default_for(role.clone()).preferred_providers;
+        default_preferred_providers = bundle
+            .map(|b| b.role_rule_for(role.clone()).preferred_providers)
+            .unwrap_or_else(|| TaskRoleRule::default_for(role.clone()).preferred_providers);
         &default_preferred_providers
     } else {
         &rule.preferred_providers
@@ -1202,11 +1613,12 @@ pub fn resolve_task_route_with_policy(
             None
         }
         .or_else(|| {
-            pick_intra_provider_model_for_preset(
+            pick_intra_provider_model_for_preset_with_bundle(
                 &role,
                 cand.provider,
                 input.catalogs,
                 policy.preset,
+                bundle,
             )
         });
         let family = provider_model_family(cand.provider, model.as_deref());
@@ -1241,11 +1653,12 @@ pub fn resolve_task_route_with_policy(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .or_else(|| {
-                    pick_intra_provider_model_for_preset(
+                    pick_intra_provider_model_for_preset_with_bundle(
                         &role,
                         cand.provider,
                         input.catalogs,
                         policy.preset,
+                        bundle,
                     )
                 });
             let family = provider_model_family(cand.provider, model.as_deref());
@@ -1385,6 +1798,46 @@ pub fn compute_effective_route_table(
     account_slots: &[RoutingSlotAvailability],
     workspace_cwd: Option<&str>,
 ) -> (Vec<EffectiveTaskRouteView>, usize, usize) {
+    compute_effective_route_table_with_bundle_opt(
+        policy,
+        None,
+        readiness,
+        catalogs,
+        quotas,
+        account_slots,
+        workspace_cwd,
+    )
+}
+
+pub fn compute_effective_route_table_with_bundle(
+    policy: &TaskRoutingPolicy,
+    bundle: &RecommendedTaskRoutingBundle,
+    readiness: &[ProviderReadinessInfo],
+    catalogs: &[ProviderModelCatalog],
+    quotas: &[ProviderQuotaSnapshot],
+    account_slots: &[RoutingSlotAvailability],
+    workspace_cwd: Option<&str>,
+) -> (Vec<EffectiveTaskRouteView>, usize, usize) {
+    compute_effective_route_table_with_bundle_opt(
+        policy,
+        Some(bundle),
+        readiness,
+        catalogs,
+        quotas,
+        account_slots,
+        workspace_cwd,
+    )
+}
+
+fn compute_effective_route_table_with_bundle_opt(
+    policy: &TaskRoutingPolicy,
+    bundle: Option<&RecommendedTaskRoutingBundle>,
+    readiness: &[ProviderReadinessInfo],
+    catalogs: &[ProviderModelCatalog],
+    quotas: &[ProviderQuotaSnapshot],
+    account_slots: &[RoutingSlotAvailability],
+    workspace_cwd: Option<&str>,
+) -> (Vec<EffectiveTaskRouteView>, usize, usize) {
     let ready_candidates = collect_ready_candidates(readiness, quotas, account_slots);
     let ready_count = ready_candidates.len();
     let distinct_families: HashSet<&'static str> =
@@ -1394,8 +1847,9 @@ pub fn compute_effective_route_table(
 
     let mut rows = Vec::new();
     for role in TaskRole::canonical_all() {
-        let decision = resolve_task_route_with_policy(
+        let decision = resolve_task_route_with_policy_and_bundle_opt(
             policy,
+            bundle,
             &RoutingResolutionInput {
                 prompt: "",
                 explicit_role: Some(role.clone()),
@@ -2582,5 +3036,203 @@ mod tests {
             Some("claude-haiku-4-5"),
             "cross-provider degradation must never leak Claude's preferred model onto Antigravity/Codex"
         );
+    }
+
+    #[tokio::test]
+    async fn recommended_bundle_updates_rankings_preserves_custom_pins_and_reloads_from_disk() {
+        let home =
+            std::env::temp_dir().join(format!("orbit_rec_routing_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+
+        let mgr = TaskRouterManager::open(&home);
+        assert_eq!(mgr.recommended_source_info().await.source, "builtin");
+
+        // Customize one role (`coding` pinned to Claude) + custom user role + orchestrator tier pin.
+        let mut pol = mgr.get_policy().await;
+        pol.preset = TaskRoutingPreset::Custom;
+        pol.orchestrator_model = Some(ModelRouteOverride {
+            provider: ProviderKind::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            effort: Some(ReasoningEffort::High),
+        });
+        if let Some(coding) = pol
+            .role_rules
+            .iter_mut()
+            .find(|r| r.role == TaskRole::Coding)
+        {
+            coding.preferred_providers = vec![ProviderKind::ClaudeCode];
+            coding.preferred_models = vec!["claude-sonnet-4-5".into()];
+        }
+        pol.role_rules.push(TaskRoleRule {
+            role: TaskRole::Custom("ml_train".into()),
+            enabled: true,
+            preferred_providers: vec![ProviderKind::Codex],
+            preferred_models: Vec::new(),
+            effort: Some(ReasoningEffort::High),
+            mode: Some(SessionMode::AcceptEdits),
+            prefer_distinct_family: false,
+            fan_out: 1,
+            fallback_to_parent: true,
+        });
+        mgr.update_policy(pol).await.expect("save custom policy");
+
+        // Build a remote bundle introducing a brand-new flagship model and reordered `debug` provider.
+        let mut remote_bundle = builtin_recommended_routing_bundle();
+        remote_bundle.revision = "2026-12-13.99".into();
+        remote_bundle.notes = Some("Added aurora/hyper models".into());
+        if let Some(debug_cfg) = remote_bundle.roles.get_mut("debug") {
+            debug_cfg.preferred_providers = vec![ProviderKind::ClaudeCode, ProviderKind::Codex];
+        }
+        if let Some(claude_rank) = remote_bundle.model_rankings.get_mut("claude_code") {
+            claude_rank.deep = vec!["aurora".into(), "opus".into(), "sonnet".into()];
+        }
+
+        // 1) Pull without reset -> preserves custom `coding` pin, orchestrator pin, and custom role,
+        //    while updating non-customized `debug` role and dynamic model rankings.
+        let (merged_policy, src) = mgr
+            .apply_recommended_bundle(
+                remote_bundle.clone(),
+                "remote",
+                Some("https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/recommended-task-routing.json".into()),
+                Some("2026-12-13T00:00:00Z".into()),
+                false,
+            )
+            .await
+            .expect("apply remote bundle");
+        assert_eq!(src.source, "remote");
+        assert_eq!(src.revision, "2026-12-13.99");
+        assert!(merged_policy.orchestrator_model.is_some());
+        let coding_after = merged_policy
+            .role_rules
+            .iter()
+            .find(|r| r.role == TaskRole::Coding)
+            .expect("coding rule");
+        assert_eq!(
+            coding_after.preferred_providers,
+            vec![ProviderKind::ClaudeCode]
+        );
+        assert_eq!(
+            coding_after.preferred_models,
+            vec!["claude-sonnet-4-5".to_string()]
+        );
+        let debug_after = merged_policy
+            .role_rules
+            .iter()
+            .find(|r| r.role == TaskRole::Debug)
+            .expect("debug rule");
+        assert_eq!(
+            debug_after.preferred_providers,
+            vec![ProviderKind::ClaudeCode, ProviderKind::Codex]
+        );
+        assert!(
+            merged_policy
+                .role_rules
+                .iter()
+                .any(|r| r.role == TaskRole::Custom("ml_train".into()))
+        );
+
+        // Verify live resolution picks the brand-new remote-ranked model `claude-5-aurora` for Debug.
+        let readiness = vec![
+            ProviderReadinessInfo {
+                kind: ProviderKind::ClaudeCode,
+                display_name: "Claude Code".into(),
+                installed: true,
+                executable_path: Some("/usr/local/bin/claude".into()),
+                auth_status: ProviderAuthStatus::Authenticated,
+                install_hint: String::new(),
+                login_hint: String::new(),
+            },
+            ProviderReadinessInfo {
+                kind: ProviderKind::Codex,
+                display_name: "Codex".into(),
+                installed: true,
+                executable_path: Some("/usr/local/bin/codex".into()),
+                auth_status: ProviderAuthStatus::Authenticated,
+                install_hint: String::new(),
+                login_hint: String::new(),
+            },
+        ];
+        let catalogs = vec![ProviderModelCatalog {
+            provider: ProviderKind::ClaudeCode,
+            configured_default_model: Some("claude-sonnet-4-5".into()),
+            configured_default_effort: None,
+            models: vec![
+                ProviderModelSpec {
+                    id: "claude-sonnet-4-5".into(),
+                    label: "Sonnet 4.5".into(),
+                    description: String::new(),
+                    is_default: true,
+                    default_effort: None,
+                    thinking_options: Vec::new(),
+                    supports_fast_mode: false,
+                },
+                ProviderModelSpec {
+                    id: "claude-5-aurora".into(),
+                    label: "Aurora 5".into(),
+                    description: String::new(),
+                    is_default: false,
+                    default_effort: None,
+                    thinking_options: Vec::new(),
+                    supports_fast_mode: false,
+                },
+            ],
+        }];
+        let decision = mgr
+            .resolve_route(&RoutingResolutionInput {
+                prompt: "debug this race",
+                explicit_role: Some(TaskRole::Debug),
+                workspace_cwd: None,
+                explicit_provider: None,
+                explicit_model: None,
+                explicit_effort: None,
+                explicit_mode: None,
+                parent_provider: None,
+                parent_model: None,
+                parent_slot_id: None,
+                readiness: &readiness,
+                catalogs: &catalogs,
+                quotas: &[],
+                account_slots: &[],
+            })
+            .await;
+        assert_eq!(decision.resolved_provider, Some(ProviderKind::ClaudeCode));
+        assert_eq!(decision.resolved_model.as_deref(), Some("claude-5-aurora"));
+
+        // 2) Re-open from disk -> persisted remote bundle survives daemon restart.
+        let reopened = TaskRouterManager::open(&home);
+        assert_eq!(
+            reopened.recommended_source_info().await.revision,
+            "2026-12-13.99"
+        );
+
+        // 3) Pull with reset_custom_overrides=true -> clears orchestrator pin & resets coding, keeps custom role.
+        let (reset_policy, _) = reopened
+            .apply_recommended_bundle(remote_bundle, "remote", None, None, true)
+            .await
+            .expect("reset with remote bundle");
+        assert!(reset_policy.orchestrator_model.is_none());
+        assert_eq!(reset_policy.preset, TaskRoutingPreset::AutoZeroConfig);
+        assert!(
+            reset_policy
+                .role_rules
+                .iter()
+                .any(|r| r.role == TaskRole::Custom("ml_train".into()))
+        );
+
+        // 4) Unsafe URLs are rejected fail-closed.
+        assert!(
+            reopened
+                .refresh_recommended_from_remote(Some("http://example.com/r.json".into()), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            reopened
+                .refresh_recommended_from_remote(Some("https://127.0.0.1/r.json".into()), false)
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

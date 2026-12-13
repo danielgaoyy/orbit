@@ -39,4 +39,16 @@ fn routing_and_account_facade_validates_inputs() {
             .reconcile_conversation_failover_json("h1", "ag_1", "unknown_action")
             .is_err()
     );
+    assert!(
+        facade
+            .refresh_recommended_task_routing_json("", None, false)
+            .is_err()
+    );
+    assert!(facade.list_cli_harnesses_json("", false).is_err());
+    assert!(
+        facade
+            .update_cli_harnesses_json("h1", "{not_array", false, true)
+            .is_err()
+    );
+    assert!(facade.refresh_provider_models_now_json(" ", true).is_err());
 }

@@ -9,8 +9,8 @@ use orbit_protocol::{
     AccountFailoverPolicy, AcpAgentAvailability, ArtifactKind, ConversationFailoverState,
     EffectiveTaskRouteView, ForkTarget, InstructionFileEntry, McpTransportKind, McpWriteScope,
     NestedGitRepo, PromptBadge, ProviderAccountSlot, ProviderKind, ProviderMultiAccountCapability,
-    ReasoningEffort, SessionMode, TaskRoutingPolicy, WorkspaceSummary, WorktreeHandoffDirection,
-    WorktreeHandoffMode,
+    ReasoningEffort, RecommendedRoutingSourceInfo, SessionMode, TaskRoutingPolicy,
+    WorkspaceSummary, WorktreeHandoffDirection, WorktreeHandoffMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -947,13 +947,16 @@ pub fn validate_git_discard_path(raw_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Snapshot view returned for `get_task_routing_policy` / `update_task_routing_policy`.
+/// Snapshot view returned for `get_task_routing_policy` / `update_task_routing_policy` /
+/// `refresh_recommended_task_routing`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRoutingPolicySnapshotView {
     pub policy: TaskRoutingPolicy,
     pub effective_routes: Vec<EffectiveTaskRouteView>,
     pub ready_provider_count: usize,
     pub distinct_family_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_source: Option<RecommendedRoutingSourceInfo>,
 }
 
 /// Snapshot view returned for `list_account_slots` / `delete_account_slot` /

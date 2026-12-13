@@ -1065,6 +1065,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func listArtifacts(hostId: String, workspaceId: String?, agentId: String?) throws  -> [FfiArtifactSummary]
     
+    func listCliHarnessesJson(hostId: String, includeAcp: Bool) throws  -> String
+    
     func listConditionalTimers(hostId: String, agentId: String?, includeResolved: Bool) throws  -> [FfiConditionalTimerRecord]
     
     func listDirectory(hostId: String, path: String?) 
@@ -1141,7 +1143,11 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func refreshProviderModels(hostId: String, forceRefresh: Bool) 
     
+    func refreshProviderModelsNowJson(hostId: String, forceRefresh: Bool) throws  -> String
+    
     func refreshQuotas(hostId: String) 
+    
+    func refreshRecommendedTaskRoutingJson(hostId: String, sourceUrl: String?, resetCustomOverrides: Bool) throws  -> String
     
     func registerPushDevice(hostId: String, req: FfiRegisterPushDeviceRequest) throws  -> FfiPushDevicesSnapshot
     
@@ -1278,6 +1284,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func unregisterPushToken(platform: String) throws 
     
     func updateAgentIdentity(hostId: String, agentId: String, handle: String?, title: String?, taskSummary: String?, lockHandle: Bool, lockTitle: Bool) 
+    
+    func updateCliHarnessesJson(hostId: String, harnessIdsJson: String, includeAcp: Bool, refreshModels: Bool) throws  -> String
     
     func updateGoalRun(hostId: String, goalId: String, objective: String?, criteria: [String]?, verifyCommand: String?, clearVerifyCommand: Bool, maxIterations: UInt32?, maxDurationSecs: UInt64?) throws  -> FfiGoalRunRecord
     
@@ -2525,6 +2533,17 @@ open func listArtifacts(hostId: String, workspaceId: String?, agentId: String?)t
 })
 }
     
+open func listCliHarnessesJson(hostId: String, includeAcp: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_cli_harnesses_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterBool.lower(includeAcp),uniffiCallStatus
+    )
+})
+}
+    
 open func listConditionalTimers(hostId: String, agentId: String?, includeResolved: Bool)throws  -> [FfiConditionalTimerRecord]  {
     return try  FfiConverterSequenceTypeFfiConditionalTimerRecord.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -2927,6 +2946,17 @@ open func refreshProviderModels(hostId: String, forceRefresh: Bool)  {try! rustC
 }
 }
     
+open func refreshProviderModelsNowJson(hostId: String, forceRefresh: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_provider_models_now_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterBool.lower(forceRefresh),uniffiCallStatus
+    )
+})
+}
+    
 open func refreshQuotas(hostId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_quotas(
@@ -2934,6 +2964,18 @@ open func refreshQuotas(hostId: String)  {try! rustCall() {
         FfiConverterString.lower(hostId),uniffiCallStatus
     )
 }
+}
+    
+open func refreshRecommendedTaskRoutingJson(hostId: String, sourceUrl: String?, resetCustomOverrides: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_refresh_recommended_task_routing_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterOptionString.lower(sourceUrl),
+        FfiConverterBool.lower(resetCustomOverrides),uniffiCallStatus
+    )
+})
 }
     
 open func registerPushDevice(hostId: String, req: FfiRegisterPushDeviceRequest)throws  -> FfiPushDevicesSnapshot  {
@@ -3680,6 +3722,19 @@ open func updateAgentIdentity(hostId: String, agentId: String, handle: String?, 
         FfiConverterBool.lower(lockTitle),uniffiCallStatus
     )
 }
+}
+    
+open func updateCliHarnessesJson(hostId: String, harnessIdsJson: String, includeAcp: Bool, refreshModels: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_cli_harnesses_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(harnessIdsJson),
+        FfiConverterBool.lower(includeAcp),
+        FfiConverterBool.lower(refreshModels),uniffiCallStatus
+    )
+})
 }
     
 open func updateGoalRun(hostId: String, goalId: String, objective: String?, criteria: [String]?, verifyCommand: String?, clearVerifyCommand: Bool, maxIterations: UInt32?, maxDurationSecs: UInt64?)throws  -> FfiGoalRunRecord  {
@@ -37914,6 +37969,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_artifacts() != 53209) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_cli_harnesses_json() != 39164) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_conditional_timers() != 30435) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -38028,7 +38086,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models() != 8616) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_provider_models_now_json() != 27933) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_quotas() != 28727) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_refresh_recommended_task_routing_json() != 11450) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_register_push_device() != 34951) {
@@ -38233,6 +38297,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_agent_identity() != 9558) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_cli_harnesses_json() != 19963) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_goal_run() != 12586) {

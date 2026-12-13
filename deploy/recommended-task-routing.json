@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "revision": "2026-12-12.1",
+  "updated_at": "2026-12-12T00:00:00Z",
+  "notes": "Orbit recommended 10-role sub-agent routing preferences and provider model tier rankings.",
+  "roles": {
+    "architecture": {
+      "preferred_providers": ["claude_code", "antigravity", "gemini_cli", "codex"],
+      "preferred_models": [],
+      "effort": "high",
+      "mode": "plan",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "coding": {
+      "preferred_providers": ["codex", "claude_code", "antigravity", "pi", "opencode"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "debug": {
+      "preferred_providers": ["codex", "antigravity", "claude_code", "gemini_cli", "cursor_agent"],
+      "preferred_models": [],
+      "effort": "high",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "qa_verify": {
+      "preferred_providers": ["codex", "antigravity", "claude_code", "gemini_cli"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "accept_edits",
+      "prefer_distinct_family": true,
+      "fan_out": 1
+    },
+    "ui_design": {
+      "preferred_providers": ["antigravity", "gemini_cli", "claude_code", "codex"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "research": {
+      "preferred_providers": ["antigravity", "gemini_cli", "claude_code", "codex"],
+      "preferred_models": [],
+      "effort": "high",
+      "mode": "plan",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "writing": {
+      "preferred_providers": ["antigravity", "gemini_cli", "claude_code", "codex"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "proofread": {
+      "preferred_providers": ["codex", "antigravity", "claude_code", "gemini_cli"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "plan",
+      "prefer_distinct_family": true,
+      "fan_out": 1
+    },
+    "frontier": {
+      "preferred_providers": ["antigravity", "gemini_cli", "claude_code", "codex"],
+      "preferred_models": [],
+      "effort": "high",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 2
+    },
+    "quick": {
+      "preferred_providers": ["claude_code", "antigravity", "gemini_cli", "codex", "pi"],
+      "preferred_models": [],
+      "effort": "low",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    },
+    "default": {
+      "preferred_providers": ["antigravity", "claude_code", "codex"],
+      "preferred_models": [],
+      "effort": "medium",
+      "mode": "accept_edits",
+      "prefer_distinct_family": false,
+      "fan_out": 1
+    }
+  },
+  "model_rankings": {
+    "antigravity": {
+      "default": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "deep": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "quick": ["hydrogen", "flash", "lite", "mini", "carbon", "argon", "neon", "gemini"],
+      "cost_saver": ["carbon", "argon", "hydrogen", "flash", "neon", "pro", "gemini"],
+      "cost_saver_deep": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "quality_first": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"]
+    },
+    "gemini_cli": {
+      "default": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "deep": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "quick": ["hydrogen", "flash", "lite", "mini", "carbon", "argon", "neon", "gemini"],
+      "cost_saver": ["carbon", "argon", "hydrogen", "flash", "neon", "pro", "gemini"],
+      "cost_saver_deep": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"],
+      "quality_first": ["neon", "gemini-4-pro", "gemini-3.1-pro", "gemini-3-pro", "gemini-2.5-pro", "pro", "carbon", "argon", "gemini"]
+    },
+    "claude_code": {
+      "default": ["sonnet", "opus"],
+      "deep": ["opus", "fable", "sonnet"],
+      "quick": ["haiku", "sonnet", "opus"],
+      "cost_saver": ["haiku", "sonnet", "opus"],
+      "cost_saver_deep": ["sonnet", "opus", "haiku"],
+      "quality_first": ["opus", "fable", "sonnet"]
+    },
+    "codex": {
+      "default": ["astra", "o3", "gpt-6", "gpt-5", "codex", "sol", "gpt"],
+      "deep": ["astra", "o3", "gpt-6", "gpt-5", "codex", "sol", "gpt"],
+      "quick": ["luna", "mini", "nano", "sol", "gpt"],
+      "cost_saver": ["luna", "sol", "mini", "gpt"],
+      "cost_saver_deep": ["sol", "astra", "codex", "gpt-6", "gpt-5", "gpt"],
+      "quality_first": ["astra", "o3", "gpt-6", "gpt-5", "codex", "sol", "gpt"]
+    },
+    "fallback": {
+      "default": ["astra", "codex", "gpt-6", "gpt-5", "gpt", "sonnet", "neon", "gemini", "opus"],
+      "architecture": ["opus", "neon", "gemini", "sonnet", "pro", "astra", "gpt"],
+      "creative": ["neon", "gemini", "opus", "sonnet", "pro", "astra", "gpt"],
+      "quick": ["hydrogen", "flash", "haiku", "luna", "mini", "lite", "nano", "fast"],
+      "cost_saver": ["carbon", "sonnet", "sol", "flash", "haiku", "luna", "mini", "gemini", "gpt"],
+      "cost_saver_architecture": ["sonnet", "carbon", "opus", "neon", "gemini", "pro", "gpt"]
+    }
+  }
+}

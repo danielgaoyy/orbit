@@ -2384,6 +2384,101 @@
     "zh-CN": "主机已安装提供商",
     "ja": "ホストのプロバイダー"
   },
+  "settings_agents_refresh_models": {
+    "en": "Refresh Models",
+    "zh-CN": "刷新最新模型",
+    "ja": "モデルを更新"
+  },
+  "settings_agents_refreshing_models": {
+    "en": "Refreshing…",
+    "zh-CN": "正在刷新…",
+    "ja": "更新中…"
+  },
+  "settings_agents_models_refreshed": {
+    "en": "Refreshed models for %d providers",
+    "zh-CN": "已刷新 %d 个工具的最新模型",
+    "ja": "%d 個のプロバイダのモデルを更新しました"
+  },
+  "settings_agents_update_all_clis": {
+    "en": "Update All CLIs",
+    "zh-CN": "一键更新全部",
+    "ja": "すべて更新"
+  },
+  "settings_agents_updating_clis": {
+    "en": "Updating…",
+    "zh-CN": "更新中…",
+    "ja": "更新中…"
+  },
+  "settings_agents_update_cli": {
+    "en": "Update",
+    "zh-CN": "更新",
+    "ja": "更新"
+  },
+  "settings_agents_cli_update_ok_summary": {
+    "en": "Updated %1$d, up to date %2$d",
+    "zh-CN": "已升级 %1$d 项，已是最新 %2$d 项",
+    "ja": "%1$d 件更新・%2$d 件は最新"
+  },
+  "settings_agents_cli_update_failed_summary": {
+    "en": "Updated %1$d, up to date %2$d, failed %3$d",
+    "zh-CN": "已升级 %1$d 项，已是最新 %2$d 项，失败 %3$d 项",
+    "ja": "%1$d 件更新・%2$d 件最新・%3$d 件失敗"
+  },
+  "settings_agents_cli_update_failed_detail": {
+    "en": "CLI update failed: %s",
+    "zh-CN": "CLI 更新失败：%s",
+    "ja": "CLI の更新に失敗しました: %s"
+  },
+  "settings_agents_version_and_models": {
+    "en": "v%1$s · %2$d models",
+    "zh-CN": "v%1$s · %2$d 个模型",
+    "ja": "v%1$s · %2$d モデル"
+  },
+  "settings_routing_section": {
+    "en": "Sub-Agent Routing",
+    "zh-CN": "子代理推荐路由",
+    "ja": "サブエージェントルーティング"
+  },
+  "settings_routing_recommended_title": {
+    "en": "Recommended Baseline",
+    "zh-CN": "官方推荐配置基线",
+    "ja": "推奨構成ベースライン"
+  },
+  "settings_routing_recommended_desc": {
+    "en": "Pull the latest recommended sub-agent models without resetting custom overrides.",
+    "zh-CN": "一键拉取最新推荐的子代理模型配置，同时保留自定义覆盖。",
+    "ja": "カスタム設定を保持したまま最新の推奨サブエージェントモデルを取得します。"
+  },
+  "settings_routing_pull_latest": {
+    "en": "Pull Latest",
+    "zh-CN": "一键拉取最新",
+    "ja": "最新を取得"
+  },
+  "settings_routing_pulling": {
+    "en": "Pulling…",
+    "zh-CN": "拉取中…",
+    "ja": "取得中…"
+  },
+  "settings_routing_pull_ok": {
+    "en": "Updated recommended routing (rev %s)",
+    "zh-CN": "已拉取最新推荐配置（rev %s）",
+    "ja": "推奨ルーティングを更新しました (rev %s)"
+  },
+  "settings_routing_pull_failed": {
+    "en": "Failed to pull recommended routing: %s",
+    "zh-CN": "拉取推荐配置失败：%s",
+    "ja": "推奨ルーティングの取得に失敗しました: %s"
+  },
+  "settings_routing_source_builtin": {
+    "en": "Built-in · rev %s",
+    "zh-CN": "内置基线 · rev %s",
+    "ja": "内蔵 · rev %s"
+  },
+  "settings_routing_source_remote": {
+    "en": "Remote · rev %s",
+    "zh-CN": "远端最新 · rev %s",
+    "ja": "リモート · rev %s"
+  },
   "settings_appearance_dark": {
     "en": "Dark",
     "zh-CN": "深色",

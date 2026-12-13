@@ -3210,6 +3210,44 @@ pub enum WireMessage {
         effective_routes: Vec<EffectiveTaskRouteView>,
         ready_provider_count: usize,
         distinct_family_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended_source: Option<Box<RecommendedRoutingSourceInfo>>,
+    },
+    /// Fetch the latest recommended 10-role sub-agent routing manifest from Orbit's GitHub Raw
+    /// catalog (or an explicit HTTPS manifest URL), persist it on the host, and apply it to
+    /// automatic/non-customized roles (or reset custom overrides when `reset_custom_overrides` is true).
+    RefreshRecommendedTaskRouting {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        #[serde(default)]
+        reset_custom_overrides: bool,
+    },
+    /// Probe installed native (and optionally ACP registry) CLI harnesses, their detected versions,
+    /// and server-resolved safe update strategies.
+    ListCliHarnesses {
+        request_id: Uuid,
+        #[serde(default)]
+        include_acp: bool,
+    },
+    CliHarnessesSnapshot {
+        request_id: Uuid,
+        harnesses: Vec<CliHarnessStatus>,
+    },
+    /// One-click update one or more installed CLI harnesses on this host (empty `harness_ids`
+    /// updates all installed updatable harnesses) and optionally force-refresh live model catalogs.
+    UpdateCliHarnesses {
+        request_id: Uuid,
+        #[serde(default)]
+        harness_ids: Vec<String>,
+        #[serde(default)]
+        include_acp: bool,
+        #[serde(default = "wire_default_true")]
+        refresh_models: bool,
+    },
+    CliHarnessesUpdated {
+        request_id: Uuid,
+        report: Box<CliHarnessUpdateReport>,
     },
     TaskRouteResolved {
         request_id: Uuid,
@@ -3524,6 +3562,8 @@ impl WireMessage {
             | Self::PeerBridgeOpened { request_id, .. }
             | Self::PreviewTunnelOpened { request_id, .. }
             | Self::TaskRoutingPolicySnapshot { request_id, .. }
+            | Self::CliHarnessesSnapshot { request_id, .. }
+            | Self::CliHarnessesUpdated { request_id, .. }
             | Self::TaskRouteResolved { request_id, .. }
             | Self::AccountSlotCreated { request_id, .. }
             | Self::ConversationAccountSwitched { request_id, .. } => Some(*request_id),
@@ -3857,6 +3897,9 @@ impl WireMessage {
             | Self::FleetVaultChanged { .. }
             | Self::GetTaskRoutingPolicy { .. }
             | Self::UpdateTaskRoutingPolicy { .. }
+            | Self::RefreshRecommendedTaskRouting { .. }
+            | Self::ListCliHarnesses { .. }
+            | Self::UpdateCliHarnesses { .. }
             | Self::ResolveTaskRoute { .. }
             | Self::ListAccountSlots { .. }
             | Self::CreateAccountSlot { .. }

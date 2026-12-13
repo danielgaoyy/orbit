@@ -29,6 +29,8 @@ import {
   CancelWorkflowRunRequestDto,
   ClientProjectDto,
   ClientUiPreferencesDto,
+  CliHarnessStatusDto,
+  CliHarnessUpdateReportDto,
   CloudSyncResultDto,
   CloudSyncStatusDto,
   ComposePromptRequestDto,
@@ -146,6 +148,7 @@ import {
   StageTurnDto,
   SyncComposerDraftRequestDto,
   SyncedComposerDraftDto,
+  TaskRoutingPolicySnapshotDto,
   TerminalRowDto,
   TerminalScreenDeltaDto,
   TerminalScreenDto,
@@ -22346,6 +22349,124 @@ export class OrbitHarmonyStore {
         ok: false,
         data: null,
         errorDetail: (err as Error).message || 'Failed to delete custom ACP agent'
+      };
+    }
+  }
+
+  public async listCliHarnessesScoped(
+    hostId: string,
+    includeAcp: boolean = true
+  ): Promise<OrbitScopedActionOutcome<CliHarnessStatusDto[]>> {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return { ok: false, data: null, errorDetail: 'Host unavailable' };
+    }
+    try {
+      const raw = await this.bridge.listCliHarnessesJson(cleanHost, includeAcp);
+      const parsed = JSON.parse(raw) as CliHarnessStatusDto[];
+      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        errorDetail: (err as Error).message || 'Failed to inspect CLI harnesses'
+      };
+    }
+  }
+
+  public async updateCliHarnessesScoped(
+    hostId: string,
+    harnessIds: string[],
+    includeAcp: boolean,
+    refreshModels: boolean
+  ): Promise<OrbitScopedActionOutcome<CliHarnessUpdateReportDto>> {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return { ok: false, data: null, errorDetail: 'Host unavailable' };
+    }
+    try {
+      const raw = await this.bridge.updateCliHarnessesJson(
+        cleanHost,
+        JSON.stringify(harnessIds),
+        includeAcp,
+        refreshModels
+      );
+      const parsed = JSON.parse(raw) as CliHarnessUpdateReportDto;
+      await this.fleetStore.reloadHostAsync(cleanHost).catch((_e: Object): void => {});
+      return { ok: true, data: parsed, errorDetail: '' };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        errorDetail: (err as Error).message || 'Failed to update CLI harnesses'
+      };
+    }
+  }
+
+  public async refreshProviderModelsNowScoped(
+    hostId: string,
+    forceRefresh: boolean = true
+  ): Promise<OrbitScopedActionOutcome<ProviderModelCatalogDto[]>> {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return { ok: false, data: null, errorDetail: 'Host unavailable' };
+    }
+    try {
+      const raw = await this.bridge.refreshProviderModelsNowJson(cleanHost, forceRefresh);
+      const parsed = JSON.parse(raw) as ProviderModelCatalogDto[];
+      await this.fleetStore.reloadHostAsync(cleanHost).catch((_e: Object): void => {});
+      return { ok: true, data: Array.isArray(parsed) ? parsed : [], errorDetail: '' };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        errorDetail: (err as Error).message || 'Failed to refresh provider models'
+      };
+    }
+  }
+
+  public async getTaskRoutingSnapshotScoped(
+    hostId: string
+  ): Promise<OrbitScopedActionOutcome<TaskRoutingPolicySnapshotDto>> {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return { ok: false, data: null, errorDetail: 'Host unavailable' };
+    }
+    try {
+      const raw = await this.bridge.getTaskRoutingPolicyJson(cleanHost);
+      const parsed = JSON.parse(raw) as TaskRoutingPolicySnapshotDto;
+      return { ok: true, data: parsed, errorDetail: '' };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        errorDetail: (err as Error).message || 'Failed to load task routing policy'
+      };
+    }
+  }
+
+  public async refreshRecommendedTaskRoutingScoped(
+    hostId: string,
+    sourceUrl?: string | null,
+    resetCustomOverrides: boolean = false
+  ): Promise<OrbitScopedActionOutcome<TaskRoutingPolicySnapshotDto>> {
+    const cleanHost = hostId.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
+      return { ok: false, data: null, errorDetail: 'Host unavailable' };
+    }
+    try {
+      const raw = await this.bridge.refreshRecommendedTaskRoutingJson(
+        cleanHost,
+        sourceUrl ?? null,
+        resetCustomOverrides
+      );
+      const parsed = JSON.parse(raw) as TaskRoutingPolicySnapshotDto;
+      return { ok: true, data: parsed, errorDetail: '' };
+    } catch (err) {
+      return {
+        ok: false,
+        data: null,
+        errorDetail: (err as Error).message || 'Failed to pull recommended task routing'
       };
     }
   }

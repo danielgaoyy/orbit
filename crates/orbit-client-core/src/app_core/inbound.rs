@@ -3639,14 +3639,17 @@ impl OrbitAppCore {
                     effective_routes,
                     ready_provider_count,
                     distinct_family_count,
+                    recommended_source,
                 } => {
                     state.background_routing_account_reqs.remove(&request_id);
                     let policy = *policy;
+                    let recommended_source = recommended_source.map(|b| *b);
                     let snap = TaskRoutingPolicySnapshotView {
                         policy: policy.clone(),
                         effective_routes: effective_routes.clone(),
                         ready_provider_count,
                         distinct_family_count,
+                        recommended_source,
                     };
                     state.task_routing_policy = Some(policy);
                     state.effective_task_routes = effective_routes;
@@ -3654,6 +3657,15 @@ impl OrbitAppCore {
                     state.routing_distinct_family_count = distinct_family_count;
                     notify_host = true;
                     state.pending_rpcs.resolve_with(request_id, || snap);
+                }
+                WireMessage::CliHarnessesSnapshot {
+                    request_id,
+                    harnesses,
+                } => {
+                    state.pending_rpcs.resolve_with(request_id, || harnesses);
+                }
+                WireMessage::CliHarnessesUpdated { request_id, report } => {
+                    state.pending_rpcs.resolve_with(request_id, || *report);
                 }
                 WireMessage::AccountSlotsSnapshot {
                     request_id,
@@ -4185,9 +4197,13 @@ impl OrbitAppCore {
                     state.session_telemetry.insert(agent_id.clone(), *telemetry);
                     push_notify_timeline(agent_id);
                 }
-                WireMessage::ProviderModelsSnapshot { catalogs, .. } => {
-                    state.provider_catalogs = catalogs;
+                WireMessage::ProviderModelsSnapshot {
+                    request_id,
+                    catalogs,
+                } => {
+                    state.provider_catalogs = catalogs.clone();
                     notify_host = true;
+                    state.pending_rpcs.resolve_with(request_id, || catalogs);
                 }
                 WireMessage::Ack { request_id } => {
                     state.agent_req_by_req_id.remove(&request_id);

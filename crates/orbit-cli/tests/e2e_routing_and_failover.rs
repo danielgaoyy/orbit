@@ -20,8 +20,8 @@ use orbit_client_core::HostSessionHandle;
 use orbit_daemon::spawn_embedded_daemon;
 use orbit_protocol::{
     AccountFailoverMode, AccountFailoverPolicy, AccountIsolationKind, AccountSlotAuthState,
-    AgentStatus, ConversationFailoverStatus, FailoverReconcileAction, ProviderKind, TaskRole,
-    TaskRouteReason, TaskRoutingPreset, TimelinePayload, WireMessage,
+    AgentStatus, CliUpdateOutcomeStatus, ConversationFailoverStatus, FailoverReconcileAction,
+    ProviderKind, TaskRole, TaskRouteReason, TaskRoutingPreset, TimelinePayload, WireMessage,
 };
 use uuid::Uuid;
 
@@ -494,4 +494,149 @@ async fn e2e_assistant_quota_banner_zero_spares_triggers_failover_and_default_re
         replayed_ok,
         "restarted default shim must emit Reloaded notice and finish replayed turn"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_cli_harnesses_live_models_and_recommended_routing_over_websocket() {
+    let home = new_temp_dir("oe_harness_e2e_home");
+
+    let (addr, runtime) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+    let client = connect_direct_daemon(addr, &runtime).await;
+
+    // 1. Task routing policy snapshot exposes built-in recommended manifest metadata.
+    let req_pol = Uuid::new_v4();
+    let pol_resp = client
+        .request(
+            WireMessage::GetTaskRoutingPolicy {
+                request_id: req_pol,
+            },
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::TaskRoutingPolicySnapshot { request_id, .. } if *request_id == req_pol),
+        )
+        .await
+        .expect("get task routing policy");
+    let WireMessage::TaskRoutingPolicySnapshot {
+        effective_routes,
+        recommended_source,
+        ..
+    } = pol_resp
+    else {
+        panic!("expected TaskRoutingPolicySnapshot");
+    };
+    assert_eq!(effective_routes.len(), 10);
+    let src = recommended_source.expect("recommended_source metadata must be present");
+    assert_eq!(src.source, "builtin");
+    assert!(!src.revision.trim().is_empty());
+
+    // 2. RefreshRecommendedTaskRouting enforces HTTPS-only + anti-SSRF over live Daemon RPC.
+    for bad_url in [
+        "http://example.com/recommended.json",
+        "https://127.0.0.1/recommended.json",
+    ] {
+        let req_bad = Uuid::new_v4();
+        let bad_resp = client
+            .request(
+                WireMessage::RefreshRecommendedTaskRouting {
+                    request_id: req_bad,
+                    source_url: Some(bad_url.to_string()),
+                    reset_custom_overrides: false,
+                },
+                Duration::from_secs(10),
+                |w| {
+                    matches!(
+                        w,
+                        WireMessage::RpcError { request_id: Some(rid), .. }
+                            | WireMessage::TaskRoutingPolicySnapshot { request_id: rid, .. }
+                            if *rid == req_bad
+                    )
+                },
+            )
+            .await
+            .expect("refresh recommended bad url rpc");
+        assert!(
+            matches!(bad_resp, WireMessage::RpcError { .. }),
+            "bad URL {bad_url} must be rejected with RpcError, got {bad_resp:?}"
+        );
+    }
+
+    // 3. ListCliHarnesses returns all 13 native coding CLI harnesses cleanly over WS.
+    let req_list = Uuid::new_v4();
+    let list_resp = client
+        .request(
+            WireMessage::ListCliHarnesses {
+                request_id: req_list,
+                include_acp: true,
+            },
+            Duration::from_secs(15),
+            |w| matches!(w, WireMessage::CliHarnessesSnapshot { request_id, .. } if *request_id == req_list),
+        )
+        .await
+        .expect("list cli harnesses");
+    let WireMessage::CliHarnessesSnapshot { harnesses, .. } = list_resp else {
+        panic!("expected CliHarnessesSnapshot");
+    };
+    let native_count = harnesses.iter().filter(|h| h.provider.is_some()).count();
+    assert_eq!(native_count, 13, "expected all 13 native CLI harnesses");
+    assert!(harnesses.iter().any(|h| h.harness_id == "claude_code"));
+    assert!(harnesses.iter().any(|h| h.harness_id == "codex"));
+    assert!(harnesses.iter().any(|h| h.harness_id == "antigravity"));
+    assert!(harnesses.iter().any(|h| h.harness_id == "pi"));
+
+    // 4. UpdateCliHarnesses with an unknown target returns a structured report without failing.
+    let req_upd = Uuid::new_v4();
+    let upd_resp = client
+        .request(
+            WireMessage::UpdateCliHarnesses {
+                request_id: req_upd,
+                harness_ids: vec!["nonexistent_test_harness".to_string()],
+                include_acp: false,
+                refresh_models: false,
+            },
+            Duration::from_secs(15),
+            |w| matches!(w, WireMessage::CliHarnessesUpdated { request_id, .. } if *request_id == req_upd),
+        )
+        .await
+        .expect("update cli harnesses");
+    let WireMessage::CliHarnessesUpdated { report, .. } = upd_resp else {
+        panic!("expected CliHarnessesUpdated");
+    };
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(
+        report.results[0].status,
+        CliUpdateOutcomeStatus::SkippedNotInstalled
+    );
+    assert_eq!(report.skipped_count, 1);
+    assert_eq!(report.failed_count, 0);
+    assert!(!report.models_refreshed);
+
+    // 5. ListProviderModels { force_refresh: true } returns live catalogs including Pi.
+    let req_models = Uuid::new_v4();
+    let models_resp = client
+        .request(
+            WireMessage::ListProviderModels {
+                request_id: req_models,
+                force_refresh: true,
+            },
+            Duration::from_secs(30),
+            |w| matches!(w, WireMessage::ProviderModelsSnapshot { request_id, .. } if *request_id == req_models),
+        )
+        .await
+        .expect("list provider models force refresh");
+    let WireMessage::ProviderModelsSnapshot { catalogs, .. } = models_resp else {
+        panic!("expected ProviderModelsSnapshot");
+    };
+    assert!(
+        catalogs
+            .iter()
+            .any(|c| c.provider == ProviderKind::ClaudeCode)
+    );
+    assert!(catalogs.iter().any(|c| c.provider == ProviderKind::Codex));
+    assert!(
+        catalogs
+            .iter()
+            .any(|c| c.provider == ProviderKind::Antigravity)
+    );
+    assert!(catalogs.iter().any(|c| c.provider == ProviderKind::Pi));
 }

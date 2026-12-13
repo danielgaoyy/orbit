@@ -1781,10 +1781,18 @@ struct OrbitSettingsAgentsModelsPage: View {
     @State private var showAllProviders: Bool = false
     @State private var fallbackCatalogs: [FfiProviderModelCatalog] = []
     @State private var acpAgents: [FfiAcpAgentAvailability] = []
+    @State private var cliHarnesses: [OrbitIosStore.OrbitCliHarnessStatus] = []
+    @State private var routingSnapshot: OrbitIosStore.OrbitTaskRoutingSnapshot? = nil
     @State private var loadingRegistry: Bool = false
+    @State private var refreshingModelsNow: Bool = false
+    @State private var updatingAllClis: Bool = false
+    @State private var updatingHarnessId: String? = nil
+    @State private var pullingRecommended: Bool = false
     @State private var testingAgentId: String? = nil
     @State private var testAcpTask: Task<Void, Never>? = nil
     @State private var deleteAcpTask: Task<Void, Never>? = nil
+    @State private var harnessMutationTask: Task<Void, Never>? = nil
+    @State private var routingMutationTask: Task<Void, Never>? = nil
     @State private var isAddCustomAcpPresented: Bool = false
     @State private var confirmDeleteAcp: FfiAcpAgentAvailability? = nil
     @State private var scopeNonce: UInt64 = 0
@@ -1820,10 +1828,13 @@ struct OrbitSettingsAgentsModelsPage: View {
             // 1. Default Composer Provider / Model / Effort (ALL 3 interactive — H-56)
             defaultsSection(snapshot)
 
-            // 2. Installed Providers Catalog (refresh via pull-to-refresh)
+            // 2. Installed Providers Catalog (version + one-click update + model refresh)
             providersCatalogSection(snapshot)
 
-            // 3. ACP Registry (refresh via pull-to-refresh; Add via modal sheet; Test via Toast)
+            // 3. Recommended Sub-Agent Routing (one-click pull latest recommended config)
+            taskRoutingSection
+
+            // 4. ACP Registry (refresh via pull-to-refresh; Add via modal sheet; Test/Update via Toast)
             acpRegistrySection
         }
         .orbitSubpageListStyle(palette)
@@ -1840,7 +1851,13 @@ struct OrbitSettingsAgentsModelsPage: View {
             scopeNonce &+= 1
             showAllProviders = false
             acpAgents = hostDetail?.acpAgents ?? []
+            cliHarnesses = []
+            routingSnapshot = nil
             testingAgentId = nil
+            updatingAllClis = false
+            updatingHarnessId = nil
+            refreshingModelsNow = false
+            pullingRecommended = false
             loadingRegistry = false
             await loadFallbackCatalogsIfNeeded()
             await refreshAll(force: false)
@@ -1849,6 +1866,10 @@ struct OrbitSettingsAgentsModelsPage: View {
             cancelMutationTasks()
             scopeNonce &+= 1
             testingAgentId = nil
+            updatingAllClis = false
+            updatingHarnessId = nil
+            refreshingModelsNow = false
+            pullingRecommended = false
             loadingRegistry = false
         }
         .sheet(isPresented: $isAddCustomAcpPresented) {
@@ -1883,6 +1904,10 @@ struct OrbitSettingsAgentsModelsPage: View {
         testAcpTask = nil
         deleteAcpTask?.cancel()
         deleteAcpTask = nil
+        harnessMutationTask?.cancel()
+        harnessMutationTask = nil
+        routingMutationTask?.cancel()
+        routingMutationTask = nil
     }
 
     private func defaultsSection(_ snapshot: CatalogSnapshot) -> some View {
@@ -2004,7 +2029,66 @@ struct OrbitSettingsAgentsModelsPage: View {
     }
 
     private func providersCatalogSection(_ snapshot: CatalogSnapshot) -> some View {
-        Section {
+        let harnessByProvider = Dictionary(
+            uniqueKeysWithValues: cliHarnesses.compactMap { h -> (String, OrbitIosStore.OrbitCliHarnessStatus)? in
+                guard let prov = h.provider else { return nil }
+                return (prov, h)
+            }
+        )
+        let hasUpdatable = cliHarnesses.contains { $0.installed && $0.canUpdate }
+        let busy = refreshingModelsNow || updatingAllClis || updatingHarnessId != nil
+
+        return Section {
+            if !hostId.isEmpty {
+                HStack(spacing: OrbitSpacing.sm) {
+                    Button {
+                        runRefreshModelsNow()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if refreshingModelsNow {
+                                OrbitSpinnerRingView(color: palette.primary, size: 12)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(OrbitTypography.iconMicro)
+                            }
+                            Text(OrbitL10n.tr(refreshingModelsNow ? "Refreshing…" : "Refresh Models"))
+                                .font(OrbitTypography.meta(.semibold))
+                        }
+                        .foregroundStyle(palette.primary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 7)
+                        .background(palette.subtleFill, in: Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(busy)
+
+                    if hasUpdatable {
+                        Button {
+                            runUpdateHarnesses(harnessIds: [], includeAcp: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if updatingAllClis {
+                                    OrbitSpinnerRingView(color: palette.primary, size: 12)
+                                } else {
+                                    Image(systemName: "arrow.up.circle")
+                                        .font(OrbitTypography.iconMicro)
+                                }
+                                Text(OrbitL10n.tr(updatingAllClis ? "Updating…" : "Update All CLIs"))
+                                    .font(OrbitTypography.meta(.semibold))
+                            }
+                            .foregroundStyle(palette.primary)
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .padding(.vertical, 7)
+                            .background(palette.subtleFill, in: Capsule())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+            }
+
             if snapshot.displayedCatalogs.isEmpty {
                 OrbitSubpageEmptyRow(
                     icon: "cpu",
@@ -2015,40 +2099,73 @@ struct OrbitSettingsAgentsModelsPage: View {
             } else {
                 ForEach(snapshot.displayedCatalogs, id: \.provider) { cat in
                     let selected = cat.provider == store.selectedProvider
-                    Button {
-                        selectDefaultProvider(cat)
-                    } label: {
-                        HStack(spacing: OrbitSpacing.md) {
-                            OrbitProviderIcon(provider: cat.provider, size: 18)
-                                .frame(width: 22, alignment: .center)
-                                .accessibilityHidden(true)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(OrbitFormatters.providerLabel(cat.provider))
-                                    .font(OrbitTypography.subhead(.medium))
-                                    .foregroundStyle(palette.fgPrimary)
-                                Text(cat.models.count == 1
-                                    ? OrbitL10n.tr("1 model")
-                                    : OrbitL10n.fmt("%d models", cat.models.count))
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .monospacedDigit()
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            if selected {
-                                Image(systemName: "checkmark")
-                                    .font(OrbitTypography.iconSmall)
-                                    .foregroundStyle(palette.primary)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .frame(minHeight: 34)
-                        .contentShape(Rectangle())
+                    let slug = OrbitIosStore.wireProviderSlug(cat.provider)
+                    let harness = harnessByProvider[slug]
+                    let modelText = cat.models.count == 1
+                        ? OrbitL10n.tr("1 model")
+                        : OrbitL10n.fmt("%d models", cat.models.count)
+                    let subtitleText = if let ver = harness?.installedVersion, !ver.isEmpty {
+                        "v\(ver) · \(modelText)"
+                    } else {
+                        modelText
                     }
-                    .tint(palette.fgPrimary)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    let rowUpdating = updatingAllClis || updatingHarnessId == slug
+
+                    HStack(spacing: OrbitSpacing.md) {
+                        Button {
+                            selectDefaultProvider(cat)
+                        } label: {
+                            HStack(spacing: OrbitSpacing.md) {
+                                OrbitProviderIcon(provider: cat.provider, size: 18)
+                                    .frame(width: 22, alignment: .center)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(OrbitFormatters.providerLabel(cat.provider))
+                                        .font(OrbitTypography.subhead(.medium))
+                                        .foregroundStyle(palette.fgPrimary)
+                                    Text(subtitleText)
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(OrbitTypography.iconSmall)
+                                        .foregroundStyle(palette.primary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .frame(minHeight: 34)
+                            .contentShape(Rectangle())
+                        }
+                        .tint(palette.fgPrimary)
+
+                        if let h = harness, h.installed, h.canUpdate {
+                            Button {
+                                runUpdateHarnesses(harnessIds: [h.harnessId], includeAcp: false)
+                            } label: {
+                                Group {
+                                    if rowUpdating {
+                                        OrbitSpinnerRingView(color: palette.primary, size: 12)
+                                            .frame(minWidth: 52, minHeight: 28)
+                                    } else {
+                                        Text(OrbitL10n.tr("Update"))
+                                            .font(OrbitTypography.meta(.semibold))
+                                            .foregroundStyle(palette.primary)
+                                            .padding(.horizontal, OrbitSpacing.sm)
+                                            .padding(.vertical, 5)
+                                            .background(palette.subtleFill, in: Capsule())
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(busy)
+                        }
+                    }
                     .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
                 }
 
@@ -2074,6 +2191,75 @@ struct OrbitSettingsAgentsModelsPage: View {
             }
         } header: {
             OrbitSubpageSectionHeader(title: OrbitL10n.tr("Installed Providers"))
+        }
+    }
+
+    @ViewBuilder
+    private var taskRoutingSection: some View {
+        if !hostId.isEmpty {
+            let src = routingSnapshot?.recommendedSource
+            let revLine: String = {
+                guard let src else { return OrbitL10n.tr("Recommended sub-agent model routing") }
+                return src.source == "remote"
+                    ? OrbitL10n.fmt("Remote · rev %@", src.revision)
+                    : OrbitL10n.fmt("Built-in · rev %@", src.revision)
+            }()
+            Section {
+                HStack(spacing: OrbitSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OrbitL10n.tr("Recommended Routing"))
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                        Text(revLine)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        runPullRecommendedRouting(resetCustomOverrides: false)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if pullingRecommended {
+                                OrbitSpinnerRingView(color: palette.primary, size: 12)
+                            } else {
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(OrbitTypography.iconMicro)
+                            }
+                            Text(OrbitL10n.tr(pullingRecommended ? "Pulling…" : "Pull Latest"))
+                                .font(OrbitTypography.meta(.semibold))
+                        }
+                        .foregroundStyle(palette.primary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, 6)
+                        .background(palette.subtleFill, in: Capsule())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(pullingRecommended)
+                }
+                .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+
+                if let routes = routingSnapshot?.effectiveRoutes, !routes.isEmpty {
+                    ForEach(routes.prefix(4)) { route in
+                        HStack(spacing: OrbitSpacing.sm) {
+                            Text(route.roleLabel)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: OrbitSpacing.sm)
+                            Text([route.resolvedProvider, route.resolvedModel, route.effort].compactMap { $0 }.joined(separator: " · "))
+                                .font(OrbitTypography.code(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .orbitSubpageRowSurface(palette, insets: Self.rowInsets)
+                    }
+                }
+            } header: {
+                OrbitSubpageSectionHeader(title: OrbitL10n.tr("Sub-Agent Routing"))
+            }
         }
     }
 
@@ -2132,6 +2318,9 @@ struct OrbitSettingsAgentsModelsPage: View {
 
     private func acpAgentRow(_ item: FfiAcpAgentAvailability) -> some View {
         let cmdLine = ([item.spec.command] + item.spec.args).joined(separator: " ")
+        let acpHarnessId = "acp:\(item.spec.id)"
+        let acpHarness = cliHarnesses.first(where: { $0.harnessId == acpHarnessId })
+        let rowUpdating = updatingAllClis || updatingHarnessId == acpHarnessId
         return HStack(spacing: OrbitSpacing.sm) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -2158,7 +2347,33 @@ struct OrbitSettingsAgentsModelsPage: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: OrbitSpacing.md) {
+            HStack(spacing: OrbitSpacing.sm) {
+                if let h = acpHarness, h.installed, h.canUpdate {
+                    Button {
+                        runUpdateHarnesses(harnessIds: [h.harnessId], includeAcp: true)
+                    } label: {
+                        Group {
+                            if rowUpdating {
+                                OrbitSpinnerRingView(color: palette.primary, size: 12)
+                                    .frame(minWidth: 48, minHeight: 32)
+                            } else {
+                                Text(OrbitL10n.tr("Update"))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .foregroundStyle(palette.primary)
+                                    .padding(.horizontal, OrbitSpacing.sm)
+                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 32)
+                                    .background(palette.subtleFill, in: Capsule())
+                            }
+                        }
+                        .frame(minHeight: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(updatingAllClis || updatingHarnessId != nil)
+                    .accessibilityLabel(OrbitL10n.fmt("Update %@", item.spec.name))
+                }
+
                 Button {
                     testAcpAgent(agentId: item.spec.id)
                 } label: {
@@ -2297,6 +2512,146 @@ struct OrbitSettingsAgentsModelsPage: View {
             break
         case let .failure(msg):
             if force {
+                store.showToast(msg, isWarning: true)
+            }
+        }
+
+        async let harnessesOutcome = store.listCliHarnesses(hostId: target, includeAcp: true)
+        async let routingOutcome = store.getTaskRoutingSnapshot(hostId: target)
+        let (hRes, rRes) = await (harnessesOutcome, routingOutcome)
+        guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
+        if case let .success(harnesses) = hRes {
+            cliHarnesses = harnesses
+        }
+        if case let .success(routing) = rRes {
+            routingSnapshot = routing
+        }
+    }
+
+    @MainActor
+    private func runRefreshModelsNow() {
+        let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !refreshingModelsNow, !updatingAllClis else { return }
+        let capturedNonce = scopeNonce
+        refreshingModelsNow = true
+        OrbitHaptics.trigger(.action)
+        harnessMutationTask?.cancel()
+        harnessMutationTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    refreshingModelsNow = false
+                    harnessMutationTask = nil
+                }
+            }
+            let outcome = await store.refreshProviderModelsNow(hostId: target, forceRefresh: true)
+            guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
+            switch outcome {
+            case let .success(summary):
+                OrbitHaptics.trigger(.success)
+                store.showToast(OrbitL10n.fmt("Refreshed %d models across %d CLIs", summary.models, summary.providers))
+                if case let .success(h) = await store.listCliHarnesses(hostId: target, includeAcp: true), scopeNonce == capturedNonce {
+                    cliHarnesses = h
+                }
+                if case let .success(r) = await store.getTaskRoutingSnapshot(hostId: target), scopeNonce == capturedNonce {
+                    routingSnapshot = r
+                }
+            case .stale:
+                break
+            case let .failure(msg):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(msg, isWarning: true)
+            }
+        }
+    }
+
+    @MainActor
+    private func runUpdateHarnesses(harnessIds: [String], includeAcp: Bool) {
+        let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !updatingAllClis, updatingHarnessId == nil else { return }
+        let capturedNonce = scopeNonce
+        let isAll = harnessIds.isEmpty
+        if isAll {
+            updatingAllClis = true
+        } else {
+            updatingHarnessId = harnessIds.first
+        }
+        OrbitHaptics.trigger(.action)
+        harnessMutationTask?.cancel()
+        harnessMutationTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    updatingAllClis = false
+                    updatingHarnessId = nil
+                    harnessMutationTask = nil
+                }
+            }
+            let outcome = await store.updateCliHarnesses(
+                hostId: target,
+                harnessIds: harnessIds,
+                includeAcp: includeAcp,
+                refreshModels: true
+            )
+            guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
+            switch outcome {
+            case let .success(report):
+                OrbitHaptics.trigger(report.failedCount > 0 ? .warning : .success)
+                if report.failedCount > 0 {
+                    store.showToast(
+                        OrbitL10n.fmt("Updated %d, %d up to date, %d failed", report.upgradedCount, report.upToDateCount, report.failedCount),
+                        isWarning: true
+                    )
+                } else {
+                    store.showToast(
+                        OrbitL10n.fmt("Updated %d, %d up to date · models refreshed", report.upgradedCount, report.upToDateCount)
+                    )
+                }
+                if case let .success(h) = await store.listCliHarnesses(hostId: target, includeAcp: true), scopeNonce == capturedNonce {
+                    cliHarnesses = h
+                }
+                if case let .success(r) = await store.getTaskRoutingSnapshot(hostId: target), scopeNonce == capturedNonce {
+                    routingSnapshot = r
+                }
+            case .stale:
+                break
+            case let .failure(msg):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(msg, isWarning: true)
+            }
+        }
+    }
+
+    @MainActor
+    private func runPullRecommendedRouting(resetCustomOverrides: Bool) {
+        let target = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, !pullingRecommended else { return }
+        let capturedNonce = scopeNonce
+        pullingRecommended = true
+        OrbitHaptics.trigger(.action)
+        routingMutationTask?.cancel()
+        routingMutationTask = Task { @MainActor in
+            defer {
+                if scopeNonce == capturedNonce {
+                    pullingRecommended = false
+                    routingMutationTask = nil
+                }
+            }
+            let outcome = await store.refreshRecommendedTaskRouting(
+                hostId: target,
+                sourceUrl: nil,
+                resetCustomOverrides: resetCustomOverrides
+            )
+            guard !Task.isCancelled, scopeNonce == capturedNonce else { return }
+            switch outcome {
+            case let .success(snap):
+                routingSnapshot = snap
+                OrbitHaptics.trigger(.success)
+                store.showToast(
+                    OrbitL10n.fmt("Pulled recommended config (rev %@)", snap.recommendedSource?.revision ?? "latest")
+                )
+            case .stale:
+                break
+            case let .failure(msg):
+                OrbitHaptics.trigger(.warning)
                 store.showToast(msg, isWarning: true)
             }
         }

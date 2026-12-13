@@ -284,4 +284,20 @@
     <string name="stage_media_play">再生</string>
     <string name="stage_media_open_pdf">PDF を開く</string>
     <string name="stage_media_pdf_error">PDF を読み込めませんでした</string>
+    <string name="w2_settings_agents_refresh_models">最新モデルを更新</string>
+    <string name="w2_settings_agents_refreshing_models">更新中…</string>
+    <string name="w2_settings_agents_models_refreshed">%2$d 件の CLI から %1$d 個のモデルを更新しました</string>
+    <string name="w2_settings_agents_update_cli">更新</string>
+    <string name="w2_settings_agents_update_all_clis">すべて更新</string>
+    <string name="w2_settings_agents_updating_clis">更新中…</string>
+    <string name="w2_settings_agents_cli_update_ok_summary">%1$d 件更新、%2$d 件は最新 · モデル更新済み</string>
+    <string name="w2_settings_agents_cli_update_failed_summary">%1$d 件更新、%2$d 件は最新、%3$d 件失敗</string>
+    <string name="w2_settings_routing_section">サブエージェントルーティング</string>
+    <string name="w2_settings_routing_recommended_title">推奨ルーティング</string>
+    <string name="w2_settings_routing_recommended_desc">タスク別サブエージェント推奨モデル設定</string>
+    <string name="w2_settings_routing_source_remote">リモート推奨 · rev %1$s</string>
+    <string name="w2_settings_routing_source_builtin">組み込み · rev %1$s</string>
+    <string name="w2_settings_routing_pull_latest">最新推奨を取得</string>
+    <string name="w2_settings_routing_pulling">取得中…</string>
+    <string name="w2_settings_routing_pull_ok">最新推奨設定を取得しました（rev %1$s）</string>
 </resources>

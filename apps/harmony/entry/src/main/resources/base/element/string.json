@@ -3849,6 +3849,18 @@
       "value": "%1$s responded in %2$d ms"
     },
     {
+      "name": "settings_agents_cli_update_failed_detail",
+      "value": "CLI update failed: %s"
+    },
+    {
+      "name": "settings_agents_cli_update_failed_summary",
+      "value": "Updated %1$d, up to date %2$d, failed %3$d"
+    },
+    {
+      "name": "settings_agents_cli_update_ok_summary",
+      "value": "Updated %1$d, up to date %2$d"
+    },
+    {
       "name": "settings_agents_defaults_section",
       "value": "Active Defaults"
     },
@@ -3863,6 +3875,10 @@
     {
       "name": "settings_agents_model_label",
       "value": "Default Model"
+    },
+    {
+      "name": "settings_agents_models_refreshed",
+      "value": "Refreshed models for %d providers"
     },
     {
       "name": "settings_agents_models_subtitle",
@@ -3889,6 +3905,14 @@
       "value": "Providers on Host"
     },
     {
+      "name": "settings_agents_refresh_models",
+      "value": "Refresh Models"
+    },
+    {
+      "name": "settings_agents_refreshing_models",
+      "value": "Refreshing…"
+    },
+    {
       "name": "settings_agents_select_effort_hint",
       "value": "Tap to choose reasoning effort"
     },
@@ -3903,6 +3927,22 @@
     {
       "name": "settings_agents_show_all_providers",
       "value": "Show all providers"
+    },
+    {
+      "name": "settings_agents_update_all_clis",
+      "value": "Update All CLIs"
+    },
+    {
+      "name": "settings_agents_update_cli",
+      "value": "Update"
+    },
+    {
+      "name": "settings_agents_updating_clis",
+      "value": "Updating…"
+    },
+    {
+      "name": "settings_agents_version_and_models",
+      "value": "v%1$s · %2$d models"
     },
     {
       "name": "settings_appearance_dark",
@@ -4347,6 +4387,42 @@
     {
       "name": "settings_route_relay",
       "value": "Relay"
+    },
+    {
+      "name": "settings_routing_pull_failed",
+      "value": "Failed to pull recommended routing: %s"
+    },
+    {
+      "name": "settings_routing_pull_latest",
+      "value": "Pull Latest"
+    },
+    {
+      "name": "settings_routing_pull_ok",
+      "value": "Updated recommended routing (rev %s)"
+    },
+    {
+      "name": "settings_routing_pulling",
+      "value": "Pulling…"
+    },
+    {
+      "name": "settings_routing_recommended_desc",
+      "value": "Pull the latest recommended sub-agent models without resetting custom overrides."
+    },
+    {
+      "name": "settings_routing_recommended_title",
+      "value": "Recommended Baseline"
+    },
+    {
+      "name": "settings_routing_section",
+      "value": "Sub-Agent Routing"
+    },
+    {
+      "name": "settings_routing_source_builtin",
+      "value": "Built-in · rev %s"
+    },
+    {
+      "name": "settings_routing_source_remote",
+      "value": "Remote · rev %s"
     },
     {
       "name": "settings_rule_add_title",

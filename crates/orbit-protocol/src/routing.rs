@@ -1,5 +1,7 @@
 //! Wire & configuration contracts for 10-role zero-config Task Auto-Routing.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{ProviderKind, ReasoningEffort, SessionMode};
@@ -489,6 +491,164 @@ pub struct EffectiveTaskRouteView {
     pub reason_detail: String,
 }
 
+/// Metadata describing the currently active recommended 10-role routing baseline on a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedRoutingSourceInfo {
+    /// `"builtin"` or `"remote"`.
+    pub source: String,
+    /// Manifest revision identifier (e.g. `"2026-12-12.1"`).
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+/// Recommended rule baseline for a single task role in `recommended-task-routing.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedTaskRoleConfig {
+    #[serde(default)]
+    pub preferred_providers: Vec<ProviderKind>,
+    #[serde(default)]
+    pub preferred_models: Vec<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub mode: Option<SessionMode>,
+    #[serde(default)]
+    pub prefer_distinct_family: Option<bool>,
+    #[serde(default)]
+    pub fan_out: Option<u8>,
+}
+
+/// Recommended intra-provider model pattern rankings across task tiers and presets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedProviderModelRankings {
+    #[serde(default)]
+    pub default: Vec<String>,
+    #[serde(default)]
+    pub deep: Vec<String>,
+    #[serde(default)]
+    pub quick: Vec<String>,
+    #[serde(default)]
+    pub cost_saver: Vec<String>,
+    #[serde(default)]
+    pub cost_saver_deep: Vec<String>,
+    #[serde(default)]
+    pub quality_first: Vec<String>,
+    #[serde(default)]
+    pub architecture: Vec<String>,
+    #[serde(default)]
+    pub creative: Vec<String>,
+    #[serde(default)]
+    pub cost_saver_architecture: Vec<String>,
+    /// Optional explicit per-role pattern list overriding tier defaults for this provider.
+    #[serde(default)]
+    pub role_overrides: BTreeMap<String, Vec<String>>,
+}
+
+/// Versioned manifest defining recommended 10-role sub-agent routing rules and provider model rankings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedTaskRoutingBundle {
+    pub schema_version: u32,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub roles: BTreeMap<String, RecommendedTaskRoleConfig>,
+    #[serde(default)]
+    pub model_rankings: BTreeMap<String, RecommendedProviderModelRankings>,
+}
+
+impl RecommendedTaskRoutingBundle {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+    /// Validate structural invariants for a remote or persisted recommended routing manifest.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != Self::CURRENT_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported recommended routing schema_version {} (expected {})",
+                self.schema_version,
+                Self::CURRENT_SCHEMA_VERSION
+            ));
+        }
+        let rev = self.revision.trim();
+        if rev.is_empty() || rev.len() > 128 {
+            return Err("Recommended routing manifest must contain a non-empty revision".into());
+        }
+        if self.roles.is_empty() {
+            return Err("Recommended routing manifest must define at least one role".into());
+        }
+        for (slug, cfg) in &self.roles {
+            if cfg.preferred_providers.is_empty() {
+                return Err(format!(
+                    "Recommended role `{slug}` must specify at least one preferred provider"
+                ));
+            }
+            if let Some(fan_out) = cfg.fan_out
+                && !(1..=3).contains(&fan_out)
+            {
+                return Err(format!(
+                    "Recommended role `{slug}` has out-of-range fan_out {fan_out} (expected 1..=3)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a [`TaskRoleRule`] for `role` using this manifest, falling back gracefully to
+    /// compiled defaults when a role entry is absent.
+    pub fn role_rule_for(&self, role: TaskRole) -> TaskRoleRule {
+        let mut base = TaskRoleRule::default_for(role.clone());
+        let key = role.slug();
+        let entry = self
+            .roles
+            .get(&key)
+            .or_else(|| role.canonical_slug().and_then(|s| self.roles.get(s)))
+            .or_else(|| {
+                matches!(role, TaskRole::Custom(_))
+                    .then(|| self.roles.get("default"))
+                    .flatten()
+            });
+        if let Some(cfg) = entry {
+            if !cfg.preferred_providers.is_empty() {
+                base.preferred_providers = cfg.preferred_providers.clone();
+            }
+            base.preferred_models = cfg
+                .preferred_models
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if let Some(effort) = cfg.effort {
+                base.effort = Some(effort);
+            }
+            if let Some(mode) = cfg.mode.clone() {
+                base.mode = Some(mode);
+            }
+            if let Some(distinct) = cfg.prefer_distinct_family {
+                base.prefer_distinct_family = distinct;
+            }
+            if let Some(fan_out) = cfg.fan_out {
+                base.fan_out = fan_out.clamp(1, 3);
+            }
+        }
+        base
+    }
+}
+
+/// Default HTTPS raw GitHub manifest URL for recommended sub-agent routing configuration.
+pub fn default_recommended_task_routing_url() -> String {
+    let repo = crate::configured_github_repo();
+    format!("https://raw.githubusercontent.com/{repo}/main/deploy/recommended-task-routing.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,5 +737,29 @@ mod tests {
                 ProviderKind::GeminiCli,
             ]
         );
+    }
+
+    #[test]
+    fn bundled_recommended_routing_manifest_validates_and_matches_canonical_defaults() {
+        let raw = include_str!("../../../deploy/recommended-task-routing.json");
+        let bundle: RecommendedTaskRoutingBundle =
+            serde_json::from_str(raw).expect("parse deploy/recommended-task-routing.json");
+        bundle.validate().expect("manifest passes validation");
+        for role in TaskRole::canonical_all() {
+            let from_manifest = bundle.role_rule_for(role.clone());
+            let builtin = TaskRoleRule::default_for(role.clone());
+            assert_eq!(
+                from_manifest.preferred_providers, builtin.preferred_providers,
+                "provider list mismatch for role {:?}",
+                role
+            );
+            assert_eq!(from_manifest.effort, builtin.effort);
+            assert_eq!(from_manifest.mode, builtin.mode);
+            assert_eq!(
+                from_manifest.prefer_distinct_family,
+                builtin.prefer_distinct_family
+            );
+            assert_eq!(from_manifest.fan_out, builtin.fan_out);
+        }
     }
 }

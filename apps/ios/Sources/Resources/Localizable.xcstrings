@@ -2,50 +2,6 @@
   "sourceLanguage": "en",
   "version": "1.0",
   "strings": {
-    "30": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "30"
-          }
-        }
-      }
-    },
-    "200": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "200"
-          }
-        }
-      }
-    },
     "%.1f%%/h": {
       "localizations": {
         "en": {
@@ -2705,6 +2661,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "タイマー 1 件待機中"
+          }
+        }
+      }
+    },
+    "200": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "200"
+          }
+        }
+      }
+    },
+    "30": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "30"
           }
         }
       }
@@ -7020,6 +7020,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "内置"
+          }
+        }
+      }
+    },
+    "Built-in · rev %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in · rev %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "組み込み · rev %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置基线 · rev %@"
           }
         }
       }
@@ -29880,6 +29903,29 @@
         }
       }
     },
+    "Pull Latest": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pull Latest"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新推奨を取得"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拉取最新推荐"
+          }
+        }
+      }
+    },
     "Pull Request": {
       "localizations": {
         "en": {
@@ -30052,6 +30098,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "下に引いてこのホストから Guardian ポリシーを再読み込みしてください。"
+          }
+        }
+      }
+    },
+    "Pulled recommended config (rev %@)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pulled recommended config (rev %@)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新推奨設定を取得しました（rev %@）"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拉取最新推荐配置（rev %@）"
+          }
+        }
+      }
+    },
+    "Pulling…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pulling…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取得中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拉取中…"
           }
         }
       }
@@ -31222,6 +31314,52 @@
         }
       }
     },
+    "Recommended Routing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended Routing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推奨ルーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐配置基线"
+          }
+        }
+      }
+    },
+    "Recommended sub-agent model routing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended sub-agent model routing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスク別サブエージェント推奨モデル設定"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "各任务子 Agent 推荐模型配置"
+          }
+        }
+      }
+    },
     "Reconnect": {
       "localizations": {
         "en": {
@@ -31531,6 +31669,29 @@
         }
       }
     },
+    "Refresh Models": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Models"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新モデルを更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新最新模型"
+          }
+        }
+      }
+    },
     "Refresh dev scripts": {
       "localizations": {
         "en": {
@@ -31549,6 +31710,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "刷新开发脚本"
+          }
+        }
+      }
+    },
+    "Refreshed %d models across %d CLIs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshed %d models across %d CLIs"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$d 件の CLI から %1$d 個のモデルを更新しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已刷新 %2$d 个 CLI 的 %1$d 个模型"
+          }
+        }
+      }
+    },
+    "Refreshing…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshing…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新中…"
           }
         }
       }
@@ -31725,6 +31932,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "リモートの BOARD.md は v%llu ですが、下書きは v%llu に基づいています。上書きするとリモートの変更が失われます。"
+          }
+        }
+      }
+    },
+    "Remote · rev %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote · rev %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リモート推奨 · rev %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "远端推荐 · rev %@"
           }
         }
       }
@@ -37785,6 +38015,29 @@
         }
       }
     },
+    "Sub-Agent Routing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-Agent Routing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブエージェントルーティング"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子 Agent 路由"
+          }
+        }
+      }
+    },
     "Subagent": {
       "localizations": {
         "en": {
@@ -41046,6 +41299,29 @@
         }
       }
     },
+    "Update %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ を更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新 %@"
+          }
+        }
+      }
+    },
     "Update All (%d)": {
       "localizations": {
         "en": {
@@ -41064,6 +41340,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "すべて更新 (%d)"
+          }
+        }
+      }
+    },
+    "Update All CLIs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update All CLIs"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべての CLI を更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一键更新全部 CLI"
           }
         }
       }
@@ -41152,6 +41451,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "v%@ への更新が利用可能です"
+          }
+        }
+      }
+    },
+    "Updated %d, %d up to date · models refreshed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated %d, %d up to date · models refreshed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 件更新、%d 件は最新 · モデル更新済み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已更新 %d 个，%d 个已是最新 · 模型已刷新"
+          }
+        }
+      }
+    },
+    "Updated %d, %d up to date, %d failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated %d, %d up to date, %d failed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d 件更新、%d 件は最新、%d 件失敗しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已更新 %d 个，%d 个已是最新，%d 个失败"
           }
         }
       }
@@ -41284,6 +41629,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在更新步骤"
+          }
+        }
+      }
+    },
+    "Updating…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updating…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新中…"
           }
         }
       }

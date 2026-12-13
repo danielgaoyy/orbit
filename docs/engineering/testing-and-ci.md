@@ -68,7 +68,7 @@ This document describes Orbit's local verification suite, end-to-end regression 
 
 Additional domain E2E suites:
 - **`e2e_orchestration.rs`**: Includes quantitative Barrier-First vs. async benchmarks (`scenario_14`), 16-subagent nested chaos stress (`scenario_15`), and concurrency/depth/remote-kill lifecycle gates (`scenario_16`).
-- **`e2e_routing_and_failover.rs`**: Covers 10-role task routing, up to 3 isolated account slots per provider, and in-place Tier-1 Codex account failover with prompt replay.
+- **`e2e_routing_and_failover.rs`**: Covers 10-role task routing, remote recommended routing pull (with HTTPS/SSRF enforcement), CLI harness inspection/updates & live model probing, up to 3 isolated account slots per provider, and in-place Tier-1 Codex account failover with prompt replay.
 - **`e2e_voice.rs`**: Verifies voice config persistence, WAV transcription, client fallback, and authorization rejections using loopback servers.
 
 > **Regression Rule**: Every production bug fix involving message ordering, cross-client state sync, relay routing, or multi-agent coordination must include a minimal regression test in the same PR.
@@ -93,7 +93,7 @@ Serves production static bundles over localhost and drives headless Chrome via C
 ### HarmonyOS PR Build & On-Device Hypium Suite
 
 [`.github/workflows/harmony-ci.yml`](../../.github/workflows/harmony-ci.yml) validates HarmonyOS PRs with:
-- N-API declaration sync (`bash scripts/check-ohos-dts-sync.sh --print-count`, **304** exports; regenerate with `--write`)
+- N-API declaration sync (`bash scripts/check-ohos-dts-sync.sh --print-count`, **313** exports; regenerate with `--write`)
 - Rust DTO fixtures (`export_dto_fixtures --check`) and ArkTS interface parity (`node scripts/check-harmony-dto-contract.mjs`, **29** fixtures / **28** interfaces)
 - Trilingual resource & avatar checks (`node scripts/gen-harmony-strings.mjs --check`, `bash scripts/check-harmony-i18n.sh`, `node scripts/gen-harmony-avatars.mjs --check`)
 - 500-frame host stage replay (`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`)

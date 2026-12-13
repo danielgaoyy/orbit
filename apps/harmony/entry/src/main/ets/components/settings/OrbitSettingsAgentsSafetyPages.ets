@@ -3,8 +3,11 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   AcpAgentAvailabilityDto,
   AcpAgentSpecDto,
+  CliHarnessStatusDto,
+  EffectiveTaskRouteDto,
   ProviderModelCatalogDto,
   ProviderModelSpecDto,
+  TaskRoutingPolicySnapshotDto,
   formatEffortLabel,
   formatProviderLabel
 } from '../../model/OrbitTypes';
@@ -55,11 +58,13 @@ interface AgentsEffortOptionBinding {
 
 interface AgentsProviderCatalogBinding {
   catalog: ProviderModelCatalogDto;
+  harness: CliHarnessStatusDto | null;
   control: OrbitSettingsControlBinding;
 }
 
 interface AgentsAcpRowBinding {
   item: AcpAgentAvailabilityDto;
+  harness: CliHarnessStatusDto | null;
   control: OrbitSettingsControlBinding;
 }
 
@@ -98,8 +103,14 @@ export struct OrbitSettingsAgentsModelsPage {
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
   private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private acpAgents: AcpAgentAvailabilityDto[] = [];
+  @Local private cliHarnesses: CliHarnessStatusDto[] = [];
+  @Local private routingSnapshot: TaskRoutingPolicySnapshotDto | null = null;
   @Local private loadingRegistry: boolean = false;
   @Local private isRefreshing: boolean = false;
+  @Local private refreshingModelsNow: boolean = false;
+  @Local private updatingAllClis: boolean = false;
+  @Local private updatingHarnessId: string = '';
+  @Local private pullingRecommended: boolean = false;
   @Local private testingAgentId: string = '';
   @Local private errorText: string = '';
   @Local private showAddCustomAcp: boolean = false;
@@ -313,6 +324,38 @@ export struct OrbitSettingsAgentsModelsPage {
   @Computed get acpAddToggleBindings(): OrbitSettingsControlBinding[] {
     return [this.currentAgentsActionBinding('acp_toggle_add')];
   }
+  @Computed get refreshModelsBindings(): OrbitSettingsControlBinding[] {
+    return [this.currentAgentsActionBinding('agents_refresh_models')];
+  }
+  @Computed get updateAllClisBindings(): OrbitSettingsControlBinding[] {
+    return [this.currentAgentsActionBinding('agents_update_all_clis')];
+  }
+  @Computed get pullRoutingBindings(): OrbitSettingsControlBinding[] {
+    return [this.currentAgentsActionBinding('agents_pull_routing')];
+  }
+
+  @Computed
+  get hasUpdatableCli(): boolean {
+    for (let i = 0; i < this.cliHarnesses.length; i++) {
+      if (this.cliHarnesses[i].installed && this.cliHarnesses[i].can_update) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @Computed
+  get harnessActionBusy(): boolean {
+    return this.refreshingModelsNow || this.updatingAllClis || this.updatingHarnessId.length > 0;
+  }
+
+  @Computed
+  get previewEffectiveRoutes(): EffectiveTaskRouteDto[] {
+    if (this.routingSnapshot === null) {
+      return [];
+    }
+    return this.routingSnapshot.effective_routes.slice(0, 4);
+  }
 
   @Computed
   get activeProviderModels(): ProviderModelSpecDto[] {
@@ -329,7 +372,7 @@ export struct OrbitSettingsAgentsModelsPage {
     const cats = this.selectableDefaultProviders;
     const out: AgentsProviderCatalogBinding[] = [];
     for (let i = 0; i < cats.length; i++) {
-      out.push({ catalog: cats[i], control: control });
+      out.push({ catalog: cats[i], harness: null, control: control });
     }
     return out;
   }
@@ -349,9 +392,22 @@ export struct OrbitSettingsAgentsModelsPage {
   get boundProviderCatalogs(): AgentsProviderCatalogBinding[] {
     const control = this.currentAgentsActionBinding('agent_provider');
     const cats = this.displayedProviderCatalogs;
+    const harnessByProvider: Map<string, CliHarnessStatusDto> = new Map<string, CliHarnessStatusDto>();
+    for (let i = 0; i < this.cliHarnesses.length; i++) {
+      const h = this.cliHarnesses[i];
+      const prov = (h.provider ?? '').trim().toLowerCase();
+      if (prov.length > 0) {
+        harnessByProvider.set(prov, h);
+      }
+    }
     const out: AgentsProviderCatalogBinding[] = [];
     for (let i = 0; i < cats.length; i++) {
-      out.push({ catalog: cats[i], control: control });
+      const key = cats[i].provider.trim().toLowerCase();
+      out.push({
+        catalog: cats[i],
+        harness: harnessByProvider.get(key) ?? null,
+        control: control
+      });
     }
     return out;
   }
@@ -359,9 +415,22 @@ export struct OrbitSettingsAgentsModelsPage {
   @Computed
   get boundAcpAgents(): AgentsAcpRowBinding[] {
     const control = this.currentAgentsActionBinding('acp');
+    const harnessByAcp: Map<string, CliHarnessStatusDto> = new Map<string, CliHarnessStatusDto>();
+    for (let i = 0; i < this.cliHarnesses.length; i++) {
+      const h = this.cliHarnesses[i];
+      const aid = (h.acp_agent_id ?? '').trim();
+      if (aid.length > 0) {
+        harnessByAcp.set(aid, h);
+      }
+    }
     const out: AgentsAcpRowBinding[] = [];
     for (let i = 0; i < this.acpAgents.length; i++) {
-      out.push({ item: this.acpAgents[i], control: control });
+      const item = this.acpAgents[i];
+      out.push({
+        item: item,
+        harness: harnessByAcp.get(item.spec.id) ?? null,
+        control: control
+      });
     }
     return out;
   }
@@ -424,6 +493,10 @@ export struct OrbitSettingsAgentsModelsPage {
     this.pullRefreshCtrl.unmount();
     this.loadingRegistry = false;
     this.isRefreshing = false;
+    this.refreshingModelsNow = false;
+    this.updatingAllClis = false;
+    this.updatingHarnessId = '';
+    this.pullingRecommended = false;
     this.testingAgentId = '';
     this.savingCustom = false;
     this.showAddCustomAcp = false;
@@ -435,6 +508,12 @@ export struct OrbitSettingsAgentsModelsPage {
     this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
     this.isRefreshing = false;
     this.acpAgents = [];
+    this.cliHarnesses = [];
+    this.routingSnapshot = null;
+    this.refreshingModelsNow = false;
+    this.updatingAllClis = false;
+    this.updatingHarnessId = '';
+    this.pullingRecommended = false;
     this.testingAgentId = '';
     this.loadingRegistry = false;
     this.savingCustom = false;
@@ -508,6 +587,56 @@ export struct OrbitSettingsAgentsModelsPage {
     }
   }
 
+  private async refreshCliHarnessesAsync(target: string): Promise<void> {
+    if (!this.pageMounted || !this.pageVisible || target.length === 0) {
+      return;
+    }
+    const capturedVisibleEpoch = this.visibleEpoch;
+    const token = this.guard.beginLoad(
+      target,
+      'cli_harnesses',
+      this.store.hostSelectionEpoch,
+      this.rootEpoch
+    );
+    const res = await this.store.listCliHarnessesScoped(target, true);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    if (res.ok && res.data !== null) {
+      this.cliHarnesses = res.data;
+    }
+  }
+
+  private async refreshRoutingSnapshotAsync(target: string): Promise<void> {
+    if (!this.pageMounted || !this.pageVisible || target.length === 0) {
+      return;
+    }
+    const capturedVisibleEpoch = this.visibleEpoch;
+    const token = this.guard.beginLoad(
+      target,
+      'task_routing',
+      this.store.hostSelectionEpoch,
+      this.rootEpoch
+    );
+    const res = await this.store.getTaskRoutingSnapshotScoped(target);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    if (res.ok && res.data !== null) {
+      this.routingSnapshot = res.data;
+    }
+  }
+
   private async autoRefreshPageData(forceRefresh: boolean): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       return;
@@ -523,8 +652,213 @@ export struct OrbitSettingsAgentsModelsPage {
       .catch((_err: Object): void => {});
     await Promise.all<void>([
       hostReload,
-      this.refreshAcpRegistryAsync(target, forceRefresh)
+      this.refreshAcpRegistryAsync(target, forceRefresh),
+      this.refreshCliHarnessesAsync(target),
+      this.refreshRoutingSnapshotAsync(target)
     ]);
+  }
+
+  private refreshLatestModelsNow(binding: OrbitSettingsControlBinding): void {
+    if (!this.isAgentsActionActive(binding) || binding.hostId.length === 0 || this.harnessActionBusy) {
+      return;
+    }
+    const token = this.guard.beginItemWrite(
+      binding.hostId,
+      'cli_harnesses',
+      'refresh_models',
+      binding.hostSelectionEpoch,
+      binding.rootEpoch
+    );
+    this.refreshingModelsNow = true;
+    this.store.triggerHapticPreset('action');
+    this.store.refreshProviderModelsNowScoped(binding.hostId, true).then((res) => {
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        binding.visibleEpoch !== this.visibleEpoch ||
+        !this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.refreshingModelsNow = false;
+      if (res.ok && res.data !== null) {
+        this.store.showToastResource($r('app.string.settings_agents_models_refreshed', res.data.length), false);
+        this.store.triggerHapticPreset('success');
+        void this.refreshCliHarnessesAsync(binding.hostId);
+        void this.refreshRoutingSnapshotAsync(binding.hostId);
+      } else {
+        const detail = res.errorDetail.trim();
+        this.store.showToastResource($r('app.string.settings_agents_cli_update_failed_detail', detail), true, detail);
+        this.store.triggerHapticPreset('warning');
+      }
+    });
+  }
+
+  private updateAllClisAction(binding: OrbitSettingsControlBinding): void {
+    if (!this.isAgentsActionActive(binding) || binding.hostId.length === 0 || this.harnessActionBusy) {
+      return;
+    }
+    const token = this.guard.beginItemWrite(
+      binding.hostId,
+      'cli_harnesses',
+      'update_all',
+      binding.hostSelectionEpoch,
+      binding.rootEpoch
+    );
+    this.updatingAllClis = true;
+    this.store.triggerHapticPreset('action');
+    this.store.updateCliHarnessesScoped(binding.hostId, [], true, true).then((res) => {
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        binding.visibleEpoch !== this.visibleEpoch ||
+        !this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.updatingAllClis = false;
+      if (res.ok && res.data !== null) {
+        const report = res.data;
+        if (report.failed_count > 0) {
+          this.store.showToastResource(
+            $r(
+              'app.string.settings_agents_cli_update_failed_summary',
+              report.upgraded_count,
+              report.up_to_date_count,
+              report.failed_count
+            ),
+            true
+          );
+          this.store.triggerHapticPreset('warning');
+        } else {
+          this.store.showToastResource(
+            $r(
+              'app.string.settings_agents_cli_update_ok_summary',
+              report.upgraded_count,
+              report.up_to_date_count
+            ),
+            false
+          );
+          this.store.triggerHapticPreset('success');
+        }
+        void this.autoRefreshPageData(false);
+      } else {
+        const detail = res.errorDetail.trim();
+        this.store.showToastResource($r('app.string.settings_agents_cli_update_failed_detail', detail), true, detail);
+        this.store.triggerHapticPreset('warning');
+      }
+    });
+  }
+
+  private updateSingleHarnessAction(
+    harnessId: string,
+    includeAcp: boolean,
+    binding: OrbitSettingsControlBinding
+  ): void {
+    if (!this.isAgentsActionActive(binding) || binding.hostId.length === 0 || this.harnessActionBusy) {
+      return;
+    }
+    const token = this.guard.beginItemWrite(
+      binding.hostId,
+      'cli_harnesses',
+      `update:${harnessId}`,
+      binding.hostSelectionEpoch,
+      binding.rootEpoch
+    );
+    this.updatingHarnessId = harnessId;
+    this.store.triggerHapticPreset('action');
+    this.store.updateCliHarnessesScoped(binding.hostId, [harnessId], includeAcp, true).then((res) => {
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        binding.visibleEpoch !== this.visibleEpoch ||
+        !this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.updatingHarnessId = '';
+      if (res.ok && res.data !== null) {
+        const report = res.data;
+        const first = report.results.length > 0 ? report.results[0] : null;
+        if (report.failed_count > 0) {
+          const detail = ((first?.error ?? first?.summary) ?? '').trim();
+          this.store.showToastResource(
+            $r('app.string.settings_agents_cli_update_failed_detail', detail),
+            true,
+            detail
+          );
+          this.store.triggerHapticPreset('warning');
+        } else {
+          this.store.showToastResource(
+            $r(
+              'app.string.settings_agents_cli_update_ok_summary',
+              report.upgraded_count,
+              report.up_to_date_count
+            ),
+            false
+          );
+          this.store.triggerHapticPreset('success');
+        }
+        void this.autoRefreshPageData(false);
+      } else {
+        const detail = res.errorDetail.trim();
+        this.store.showToastResource($r('app.string.settings_agents_cli_update_failed_detail', detail), true, detail);
+        this.store.triggerHapticPreset('warning');
+      }
+    });
+  }
+
+  private pullRecommendedRoutingAction(binding: OrbitSettingsControlBinding): void {
+    if (!this.isAgentsActionActive(binding) || binding.hostId.length === 0 || this.pullingRecommended) {
+      return;
+    }
+    const token = this.guard.beginItemWrite(
+      binding.hostId,
+      'task_routing',
+      'pull_recommended',
+      binding.hostSelectionEpoch,
+      binding.rootEpoch
+    );
+    this.pullingRecommended = true;
+    this.store.triggerHapticPreset('action');
+    this.store.refreshRecommendedTaskRoutingScoped(binding.hostId, null, false).then((res) => {
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        binding.visibleEpoch !== this.visibleEpoch ||
+        !this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.pullingRecommended = false;
+      if (res.ok && res.data !== null) {
+        this.routingSnapshot = res.data;
+        const rev = (res.data.recommended_source?.revision ?? 'latest').trim();
+        this.store.showToastResource($r('app.string.settings_routing_pull_ok', rev), false);
+        this.store.triggerHapticPreset('success');
+      } else {
+        const detail = res.errorDetail.trim();
+        this.store.showToastResource($r('app.string.settings_routing_pull_failed', detail), true, detail);
+        this.store.triggerHapticPreset('warning');
+      }
+    });
+  }
+
+  private formatEffectiveRouteDetail(route: EffectiveTaskRouteDto): string {
+    const parts: string[] = [];
+    const prov = (route.resolved_provider ?? '').trim();
+    const model = (route.resolved_model ?? '').trim();
+    const effort = (route.effort ?? '').trim();
+    if (prov.length > 0) {
+      parts.push(prov);
+    }
+    if (model.length > 0) {
+      parts.push(model);
+    }
+    if (effort.length > 0) {
+      parts.push(effort);
+    }
+    return parts.join(' · ');
   }
 
   private handlePullRefresh(): void {
@@ -1420,9 +1754,63 @@ export struct OrbitSettingsAgentsModelsPage {
               endMargin: OrbitTokens.SPACE_LG
             })
 
-            // Installed Providers Catalog on Host (refresh moved to full-page pull-to-refresh)
+            // Installed Providers Catalog on Host (with CLI versions, one-click updates & model refresh)
             ListItem() {
               OrbitSectionHeader({ title: $r('app.string.settings_agents_providers_section') })
+            }
+
+            ListItem() {
+              Row({ space: OrbitTokens.SPACE_SM }) {
+                ForEach(
+                  this.refreshModelsBindings,
+                  (ctrl: OrbitSettingsControlBinding): void => {
+                    Button(
+                      this.refreshingModelsNow
+                        ? $r('app.string.settings_agents_refreshing_models')
+                        : $r('app.string.settings_agents_refresh_models'),
+                      { type: ButtonType.Capsule, stateEffect: true }
+                    )
+                      .attributeModifier(
+                        orbitButtonMeta(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                      )
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                      .enabled(ctrl.hostId.length > 0 && !this.harnessActionBusy)
+                      .accessibilityText($r('app.string.settings_agents_refresh_models'))
+                      .onClick((): void => {
+                        this.refreshLatestModelsNow(ctrl);
+                      })
+                  },
+                  (ctrl: OrbitSettingsControlBinding): string => `ag_ref_m_${ctrl.renderKey}`
+                )
+
+                if (this.hasUpdatableCli) {
+                  ForEach(
+                    this.updateAllClisBindings,
+                    (ctrl: OrbitSettingsControlBinding): void => {
+                      Button(
+                        this.updatingAllClis
+                          ? $r('app.string.settings_agents_updating_clis')
+                          : $r('app.string.settings_agents_update_all_clis'),
+                        { type: ButtonType.Capsule, stateEffect: true }
+                      )
+                        .attributeModifier(
+                          orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                        )
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                        .enabled(ctrl.hostId.length > 0 && !this.harnessActionBusy)
+                        .accessibilityText($r('app.string.settings_agents_update_all_clis'))
+                        .onClick((): void => {
+                          this.updateAllClisAction(ctrl);
+                        })
+                    },
+                    (ctrl: OrbitSettingsControlBinding): string => `ag_upd_all_${ctrl.renderKey}`
+                  )
+                }
+              }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
             }
 
             if (this.boundProviderCatalogs.length === 0) {
@@ -1449,15 +1837,53 @@ export struct OrbitSettingsAgentsModelsPage {
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text($r('app.string.settings_agents_model_count', row.catalog.models.length))
-                            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                            .fontFeature('"tnum" 1')
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          if (row.harness !== null && (row.harness.installed_version ?? '').trim().length > 0) {
+                            Text(
+                              $r(
+                                'app.string.settings_agents_version_and_models',
+                                (row.harness.installed_version ?? '').trim(),
+                                row.catalog.models.length
+                              )
+                            )
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                              .fontFeature('"tnum" 1')
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          } else {
+                            Text($r('app.string.settings_agents_model_count', row.catalog.models.length))
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                              .fontFeature('"tnum" 1')
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          }
                         }
                         .alignItems(HorizontalAlign.Start)
                         .layoutWeight(1)
+
+                        if (row.harness !== null && row.harness.installed && row.harness.can_update) {
+                          Button(
+                            this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
+                              ? $r('app.string.settings_agents_updating_clis')
+                              : $r('app.string.settings_agents_update_cli'),
+                            { type: ButtonType.Capsule, stateEffect: true }
+                          )
+                            .attributeModifier(
+                              orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                            )
+                            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 4, bottom: 4 })
+                            .flexShrink(0)
+                            .enabled(!this.harnessActionBusy)
+                            .accessibilityText($r('app.string.settings_agents_update_cli'))
+                            .accessibilityDescription(formatProviderLabel(row.catalog.provider))
+                            .onClick((): void => {
+                              if (row.harness !== null) {
+                                this.updateSingleHarnessAction(row.harness.harness_id, false, row.control);
+                              }
+                            })
+                        }
 
                         if (this.targetDefaultProvider === row.catalog.provider) {
                           SymbolGlyph($r('sys.symbol.checkmark'))
@@ -1544,6 +1970,123 @@ export struct OrbitSettingsAgentsModelsPage {
                 endMargin: OrbitTokens.SPACE_LG
               })
             }
+
+            // Recommended Sub-Agent Task Routing (one-click pull latest)
+            ListItem() {
+              OrbitSectionHeader({ title: $r('app.string.settings_routing_section') })
+            }
+
+            ListItemGroup() {
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_SM }) {
+                  Column({ space: 2 }) {
+                    Text($r('app.string.settings_routing_recommended_title'))
+                      .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                    if (
+                      this.routingSnapshot !== null &&
+                      this.routingSnapshot.recommended_source !== undefined &&
+                      this.routingSnapshot.recommended_source !== null
+                    ) {
+                      Text(
+                        this.routingSnapshot.recommended_source.source === 'remote'
+                          ? $r(
+                            'app.string.settings_routing_source_remote',
+                            this.routingSnapshot.recommended_source.revision
+                          )
+                          : $r(
+                            'app.string.settings_routing_source_builtin',
+                            this.routingSnapshot.recommended_source.revision
+                          )
+                      )
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    } else {
+                      Text($r('app.string.settings_routing_recommended_desc'))
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  ForEach(
+                    this.pullRoutingBindings,
+                    (ctrl: OrbitSettingsControlBinding): void => {
+                      Button(
+                        this.pullingRecommended
+                          ? $r('app.string.settings_routing_pulling')
+                          : $r('app.string.settings_routing_pull_latest'),
+                        { type: ButtonType.Capsule, stateEffect: true }
+                      )
+                        .attributeModifier(
+                          orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                        )
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                        .flexShrink(0)
+                        .enabled(ctrl.hostId.length > 0 && !this.pullingRecommended)
+                        .accessibilityText($r('app.string.settings_routing_pull_latest'))
+                        .onClick((): void => {
+                          this.pullRecommendedRoutingAction(ctrl);
+                        })
+                    },
+                    (ctrl: OrbitSettingsControlBinding): string => `ag_pull_rt_${ctrl.renderKey}`
+                  )
+                }
+                .width('100%')
+                .padding(OrbitTokens.SPACE_LG)
+                .alignItems(VerticalAlign.Center)
+              }
+
+              ForEach(
+                this.previewEffectiveRoutes,
+                (route: EffectiveTaskRouteDto): void => {
+                  ListItem() {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
+                      Text(route.role_label)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .flexShrink(0)
+                      Blank()
+                      Text(this.formatEffectiveRouteDetail(route))
+                        .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .flexShrink(1)
+                    }
+                    .width('100%')
+                    .padding({
+                      left: OrbitTokens.SPACE_LG,
+                      right: OrbitTokens.SPACE_LG,
+                      top: OrbitTokens.SPACE_SM,
+                      bottom: OrbitTokens.SPACE_SM
+                    })
+                    .alignItems(VerticalAlign.Center)
+                  }
+                },
+                (route: EffectiveTaskRouteDto): string => `rt_prev_${route.role}`
+              )
+            }
+            .backgroundColor(ORBIT_COLOR.listCard)
+            .borderRadius(OrbitTokens.RADIUS_LG)
+            .clip(true)
+            .divider({
+              strokeWidth: OrbitTokens.HAIRLINE,
+              color: ORBIT_COLOR.hairline,
+              startMargin: OrbitTokens.SPACE_LG,
+              endMargin: OrbitTokens.SPACE_LG
+            })
 
             // ACP Registry (refresh via pull-to-refresh; create via bindSheet; test result via Toast)
             ListItem() {
@@ -1635,6 +2178,28 @@ export struct OrbitSettingsAgentsModelsPage {
                           .width('100%')
 
                           Row({ space: OrbitTokens.SPACE_SM }) {
+                            if (row.harness !== null && row.harness.installed && row.harness.can_update) {
+                              Button(
+                                this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
+                                  ? $r('app.string.settings_agents_updating_clis')
+                                  : $r('app.string.settings_agents_update_cli'),
+                                { type: ButtonType.Capsule, stateEffect: true }
+                              )
+                                .attributeModifier(
+                                  orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                                )
+                                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                                .enabled(!this.harnessActionBusy)
+                                .accessibilityText($r('app.string.settings_agents_update_cli'))
+                                .accessibilityDescription(row.item.spec.name)
+                                .onClick((): void => {
+                                  if (row.harness !== null) {
+                                    this.updateSingleHarnessAction(row.harness.harness_id, true, row.control);
+                                  }
+                                })
+                            }
+
                             Button($r('app.string.settings_acp_test_btn'), { type: ButtonType.Capsule, stateEffect: true })
                               .attributeModifier(
                                 orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
@@ -1707,6 +2272,29 @@ export struct OrbitSettingsAgentsModelsPage {
                           }
                           .alignItems(HorizontalAlign.Start)
                           .layoutWeight(1)
+
+                          if (row.harness !== null && row.harness.installed && row.harness.can_update) {
+                            Button(
+                              this.updatingAllClis || this.updatingHarnessId === row.harness.harness_id
+                                ? $r('app.string.settings_agents_updating_clis')
+                                : $r('app.string.settings_agents_update_cli'),
+                              { type: ButtonType.Capsule, stateEffect: true }
+                            )
+                              .attributeModifier(
+                                orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+                              )
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 6, bottom: 6 })
+                              .flexShrink(0)
+                              .enabled(!this.harnessActionBusy)
+                              .accessibilityText($r('app.string.settings_agents_update_cli'))
+                              .accessibilityDescription(row.item.spec.name)
+                              .onClick((): void => {
+                                if (row.harness !== null) {
+                                  this.updateSingleHarnessAction(row.harness.harness_id, true, row.control);
+                                }
+                              })
+                          }
 
                           Button($r('app.string.settings_acp_test_btn'), { type: ButtonType.Capsule, stateEffect: true })
                             .attributeModifier(

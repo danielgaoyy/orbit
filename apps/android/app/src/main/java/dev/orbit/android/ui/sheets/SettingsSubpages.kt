@@ -102,12 +102,19 @@ import dev.orbit.android.BuildConfig
 import dev.orbit.android.R
 import dev.orbit.android.notifications.OrbitNotificationHelper
 import dev.orbit.android.store.OrbitAndroidStore
+import dev.orbit.android.store.OrbitCliHarnessStatus
 import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
+import dev.orbit.android.store.OrbitTaskRoutingSnapshot
 import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.exportHostPairingUri
 import dev.orbit.android.store.fetchUsageInsights
+import dev.orbit.android.store.getTaskRoutingSnapshot
+import dev.orbit.android.store.listCliHarnesses
+import dev.orbit.android.store.refreshProviderModelsNow
+import dev.orbit.android.store.refreshRecommendedTaskRouting
 import dev.orbit.android.store.runScopedCoreRpc
+import dev.orbit.android.store.updateCliHarnesses
 import dev.orbit.android.ui.shell.formatCompactHostCardLabel
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
@@ -2467,7 +2474,13 @@ internal fun SettingsAgentsModelsSubpage(
         mutableStateOf(liveUi?.hostDetail?.takeIf { it.host.hostId == hostId })
     }
     var acpAgents by remember(hostId) { mutableStateOf<List<FfiAcpAgentAvailability>>(emptyList()) }
+    var cliHarnesses by remember(hostId) { mutableStateOf<List<OrbitCliHarnessStatus>>(emptyList()) }
+    var routingSnapshot by remember(hostId) { mutableStateOf<OrbitTaskRoutingSnapshot?>(null) }
     var loadingAcp by remember(hostId) { mutableStateOf(false) }
+    var refreshingModelsNow by remember(hostId) { mutableStateOf(false) }
+    var updatingAllClis by remember(hostId) { mutableStateOf(false) }
+    var updatingHarnessId by remember(hostId) { mutableStateOf<String?>(null) }
+    var pullingRecommended by remember(hostId) { mutableStateOf(false) }
     var testingAgentId by remember(hostId) { mutableStateOf<String?>(null) }
     var acpError by remember(hostId) { mutableStateOf<String?>(null) }
     var requestSeq by remember(hostId, rootEpoch) { mutableIntStateOf(0) }
@@ -2538,6 +2551,15 @@ internal fun SettingsAgentsModelsSubpage(
                     }
                     OrbitScopedOutcome.Stale -> Unit
                 }
+            }
+
+            val harnessesRes = store.listCliHarnesses(hostId = hostId, includeAcp = true)
+            if (mySeq == requestSeq && harnessesRes is OrbitScopedOutcome.Success) {
+                cliHarnesses = harnessesRes.value
+            }
+            val routingRes = store.getTaskRoutingSnapshot(hostId = hostId)
+            if (mySeq == requestSeq && routingRes is OrbitScopedOutcome.Success) {
+                routingSnapshot = routingRes.value
             }
         } finally {
             if (mySeq == requestSeq) {
@@ -3232,8 +3254,15 @@ internal fun SettingsAgentsModelsSubpage(
                             }
                         }
 
-                        // 2. Installed Providers Catalog
+                        // 2. Installed Providers Catalog (with versions, one-click CLI updates & model refresh)
                         item(key = "agents_providers_catalog") {
+                            val harnessByProvider = remember(cliHarnesses) {
+                                cliHarnesses.mapNotNull { h -> h.provider?.let { it to h } }.toMap()
+                            }
+                            val hasUpdatableCli = remember(cliHarnesses) {
+                                cliHarnesses.any { it.installed && it.canUpdate }
+                            }
+                            val harnessBusy = refreshingModelsNow || updatingAllClis || updatingHarnessId != null
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_agents_catalog_section),
@@ -3270,11 +3299,173 @@ internal fun SettingsAgentsModelsSubpage(
                                         null
                                     },
                                 )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OrbitCompactActionPill(
+                                        onClick = {
+                                            val activeStore = store ?: return@OrbitCompactActionPill
+                                            if (harnessBusy) return@OrbitCompactActionPill
+                                            refreshingModelsNow = true
+                                            haptics.perform(OrbitHapticTier.ACTION)
+                                            scope.launch {
+                                                try {
+                                                    when (val res = activeStore.refreshProviderModelsNow(hostId = hostId, forceRefresh = true)) {
+                                                        is OrbitScopedOutcome.Success -> {
+                                                            haptics.perform(OrbitHapticTier.SUCCESS)
+                                                            val (providers, models) = res.value
+                                                            onShowToast(
+                                                                context.getString(
+                                                                    R.string.w2_settings_agents_models_refreshed,
+                                                                    models,
+                                                                    providers,
+                                                                ),
+                                                            )
+                                                            loadPageData(forceRefresh = false)
+                                                        }
+                                                        is OrbitScopedOutcome.Failure -> {
+                                                            haptics.perform(OrbitHapticTier.WARNING)
+                                                            onShowToast(res.message)
+                                                        }
+                                                        OrbitScopedOutcome.Stale -> Unit
+                                                    }
+                                                } finally {
+                                                    refreshingModelsNow = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !harnessBusy,
+                                        containerColor = colors.elevated,
+                                        borderColor = colors.hairline,
+                                        minVisualHeight = 32.dp,
+                                        horizontalPadding = 10.dp,
+                                        verticalPadding = 6.dp,
+                                    ) {
+                                        if (refreshingModelsNow) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = colors.primary,
+                                            )
+                                        } else {
+                                            OrbitLucideIcon(
+                                                iconRes = OrbitLucideIcons.RotateCw,
+                                                contentDescription = null,
+                                                tint = colors.primary,
+                                                size = 13.dp,
+                                            )
+                                        }
+                                        Text(
+                                            text = stringResource(
+                                                if (refreshingModelsNow) R.string.w2_settings_agents_refreshing_models
+                                                else R.string.w2_settings_agents_refresh_models,
+                                            ),
+                                            style = typography.metaMedium,
+                                            color = colors.primary,
+                                        )
+                                    }
+
+                                    if (hasUpdatableCli) {
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                val activeStore = store ?: return@OrbitCompactActionPill
+                                                if (harnessBusy) return@OrbitCompactActionPill
+                                                updatingAllClis = true
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                scope.launch {
+                                                    try {
+                                                        when (val res = activeStore.updateCliHarnesses(
+                                                            hostId = hostId,
+                                                            harnessIds = emptyList(),
+                                                            includeAcp = true,
+                                                            refreshModels = true,
+                                                        )) {
+                                                            is OrbitScopedOutcome.Success -> {
+                                                                val report = res.value
+                                                                haptics.perform(
+                                                                    if (report.failedCount > 0) OrbitHapticTier.WARNING
+                                                                    else OrbitHapticTier.SUCCESS,
+                                                                )
+                                                                onShowToast(
+                                                                    if (report.failedCount > 0) {
+                                                                        context.getString(
+                                                                            R.string.w2_settings_agents_cli_update_failed_summary,
+                                                                            report.upgradedCount,
+                                                                            report.upToDateCount,
+                                                                            report.failedCount,
+                                                                        )
+                                                                    } else {
+                                                                        context.getString(
+                                                                            R.string.w2_settings_agents_cli_update_ok_summary,
+                                                                            report.upgradedCount,
+                                                                            report.upToDateCount,
+                                                                        )
+                                                                    },
+                                                                )
+                                                                loadPageData(forceRefresh = false)
+                                                            }
+                                                            is OrbitScopedOutcome.Failure -> {
+                                                                haptics.perform(OrbitHapticTier.WARNING)
+                                                                onShowToast(res.message)
+                                                            }
+                                                            OrbitScopedOutcome.Stale -> Unit
+                                                        }
+                                                    } finally {
+                                                        updatingAllClis = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !harnessBusy,
+                                            containerColor = colors.elevated,
+                                            borderColor = colors.hairline,
+                                            minVisualHeight = 32.dp,
+                                            horizontalPadding = 10.dp,
+                                            verticalPadding = 6.dp,
+                                        ) {
+                                            if (updatingAllClis) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(13.dp),
+                                                    strokeWidth = 1.8.dp,
+                                                    color = colors.primary,
+                                                )
+                                            } else {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.ArrowUp,
+                                                    contentDescription = null,
+                                                    tint = colors.primary,
+                                                    size = 13.dp,
+                                                )
+                                            }
+                                            Text(
+                                                text = stringResource(
+                                                    if (updatingAllClis) R.string.w2_settings_agents_updating_clis
+                                                    else R.string.w2_settings_agents_update_all_clis,
+                                                ),
+                                                style = typography.metaMedium,
+                                                color = colors.primary,
+                                            )
+                                        }
+                                    }
+                                }
                                 OrbitGroupedInsetCard(modifier = Modifier.selectableGroup()) {
                                     displayedCatalogs.forEachIndexed { idx, cat ->
                                         val isInstalled = installedProviderKinds.isEmpty() ||
                                             cat.provider in installedProviderKinds
                                         val isCurrentProvider = cat.provider == currentProvider
+                                        val slug = store?.wireProviderSlug(cat.provider).orEmpty()
+                                        val harness = harnessByProvider[slug]
+                                        val rowUpdating = updatingAllClis || updatingHarnessId == slug
+                                        val modelCountText = stringResource(
+                                            R.string.w2_settings_agents_models_count,
+                                            cat.models.size,
+                                        )
+                                        val subtitle = if (!harness?.installedVersion.isNullOrBlank()) {
+                                            "v${harness?.installedVersion} · $modelCountText"
+                                        } else {
+                                            modelCountText
+                                        }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -3304,13 +3495,77 @@ internal fun SettingsAgentsModelsSubpage(
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                                 Text(
-                                                    text = stringResource(
-                                                        R.string.w2_settings_agents_models_count,
-                                                        cat.models.size,
-                                                    ),
+                                                    text = subtitle,
                                                     style = typography.meta,
                                                     color = colors.fgTertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
+                                            }
+                                            if (harness != null && harness.installed && harness.canUpdate) {
+                                                OrbitCompactActionPill(
+                                                    onClick = {
+                                                        val activeStore = store ?: return@OrbitCompactActionPill
+                                                        if (harnessBusy) return@OrbitCompactActionPill
+                                                        updatingHarnessId = harness.harnessId
+                                                        haptics.perform(OrbitHapticTier.ACTION)
+                                                        scope.launch {
+                                                            try {
+                                                                when (val res = activeStore.updateCliHarnesses(
+                                                                    hostId = hostId,
+                                                                    harnessIds = listOf(harness.harnessId),
+                                                                    includeAcp = false,
+                                                                    refreshModels = true,
+                                                                )) {
+                                                                    is OrbitScopedOutcome.Success -> {
+                                                                        val report = res.value
+                                                                        haptics.perform(
+                                                                            if (report.failedCount > 0) OrbitHapticTier.WARNING
+                                                                            else OrbitHapticTier.SUCCESS,
+                                                                        )
+                                                                        val item = report.results.firstOrNull()
+                                                                        onShowToast(
+                                                                            item?.error
+                                                                                ?: item?.summary
+                                                                                ?: context.getString(
+                                                                                    R.string.w2_settings_agents_cli_update_ok_summary,
+                                                                                    report.upgradedCount,
+                                                                                    report.upToDateCount,
+                                                                                ),
+                                                                        )
+                                                                        loadPageData(forceRefresh = false)
+                                                                    }
+                                                                    is OrbitScopedOutcome.Failure -> {
+                                                                        haptics.perform(OrbitHapticTier.WARNING)
+                                                                        onShowToast(res.message)
+                                                                    }
+                                                                    OrbitScopedOutcome.Stale -> Unit
+                                                                }
+                                                            } finally {
+                                                                updatingHarnessId = null
+                                                            }
+                                                        }
+                                                    },
+                                                    enabled = !harnessBusy,
+                                                    containerColor = colors.subtleFill,
+                                                    minVisualHeight = 28.dp,
+                                                    horizontalPadding = 10.dp,
+                                                    verticalPadding = 4.dp,
+                                                ) {
+                                                    if (rowUpdating) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(12.dp),
+                                                            strokeWidth = 1.6.dp,
+                                                            color = colors.primary,
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = stringResource(R.string.w2_settings_agents_update_cli),
+                                                            style = typography.metaMedium,
+                                                            color = colors.primary,
+                                                        )
+                                                    }
+                                                }
                                             }
                                             if (isCurrentProvider) {
                                                 OrbitLucideIcon(
@@ -3329,8 +3584,157 @@ internal fun SettingsAgentsModelsSubpage(
                             }
                         }
 
-                        // 3. ACP Registry (Auto-load + Pull-to-Refresh + Modal Create + Toast Test)
+                        // 2b. Recommended Sub-Agent Task Routing (one-click pull latest)
+                        item(key = "agents_task_routing") {
+                            val src = routingSnapshot?.recommendedSource
+                            val revText = when {
+                                src == null -> stringResource(R.string.w2_settings_routing_recommended_desc)
+                                src.source == "remote" -> stringResource(
+                                    R.string.w2_settings_routing_source_remote,
+                                    src.revision,
+                                )
+                                else -> stringResource(
+                                    R.string.w2_settings_routing_source_builtin,
+                                    src.revision,
+                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                                OrbitGroupedSectionHeader(
+                                    title = stringResource(R.string.w2_settings_routing_section),
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                                OrbitGroupedInsetCard {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = OrbitSpacing.lg, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.w2_settings_routing_recommended_title),
+                                                style = typography.subheadMedium,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = revText,
+                                                style = typography.code,
+                                                color = colors.fgTertiary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OrbitCompactActionPill(
+                                            onClick = {
+                                                val activeStore = store ?: return@OrbitCompactActionPill
+                                                if (pullingRecommended) return@OrbitCompactActionPill
+                                                pullingRecommended = true
+                                                haptics.perform(OrbitHapticTier.ACTION)
+                                                scope.launch {
+                                                    try {
+                                                        when (val res = activeStore.refreshRecommendedTaskRouting(
+                                                            hostId = hostId,
+                                                            sourceUrl = null,
+                                                            resetCustomOverrides = false,
+                                                        )) {
+                                                            is OrbitScopedOutcome.Success -> {
+                                                                routingSnapshot = res.value
+                                                                haptics.perform(OrbitHapticTier.SUCCESS)
+                                                                onShowToast(
+                                                                    context.getString(
+                                                                        R.string.w2_settings_routing_pull_ok,
+                                                                        res.value.recommendedSource?.revision ?: "latest",
+                                                                    ),
+                                                                )
+                                                            }
+                                                            is OrbitScopedOutcome.Failure -> {
+                                                                haptics.perform(OrbitHapticTier.WARNING)
+                                                                onShowToast(res.message)
+                                                            }
+                                                            OrbitScopedOutcome.Stale -> Unit
+                                                        }
+                                                    } finally {
+                                                        pullingRecommended = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !pullingRecommended,
+                                            containerColor = colors.subtleFill,
+                                            minVisualHeight = 32.dp,
+                                            horizontalPadding = 10.dp,
+                                            verticalPadding = 6.dp,
+                                        ) {
+                                            if (pullingRecommended) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(13.dp),
+                                                    strokeWidth = 1.8.dp,
+                                                    color = colors.primary,
+                                                )
+                                            } else {
+                                                OrbitLucideIcon(
+                                                    iconRes = OrbitLucideIcons.Download,
+                                                    contentDescription = null,
+                                                    tint = colors.primary,
+                                                    size = 13.dp,
+                                                )
+                                            }
+                                            Text(
+                                                text = stringResource(
+                                                    if (pullingRecommended) R.string.w2_settings_routing_pulling
+                                                    else R.string.w2_settings_routing_pull_latest,
+                                                ),
+                                                style = typography.metaMedium,
+                                                color = colors.primary,
+                                            )
+                                        }
+                                    }
+                                    val previewRoutes = routingSnapshot?.effectiveRoutes.orEmpty().take(4)
+                                    previewRoutes.forEach { route ->
+                                        OrbitSettingsCardDivider()
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = OrbitSpacing.lg, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                        ) {
+                                            Text(
+                                                text = route.roleLabel,
+                                                style = typography.metaMedium,
+                                                color = colors.fgPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Spacer(modifier = Modifier.weight(1f))
+                                            Text(
+                                                text = listOfNotNull(
+                                                    route.resolvedProvider,
+                                                    route.resolvedModel,
+                                                    route.effort,
+                                                ).joinToString(" · "),
+                                                style = typography.code,
+                                                color = colors.fgTertiary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. ACP Registry (Auto-load + Pull-to-Refresh + Modal Create + Toast Test + CLI Update)
                         item(key = "agents_acp_registry") {
+                            val acpHarnessById = remember(cliHarnesses) {
+                                cliHarnesses.mapNotNull { h -> h.acpAgentId?.let { it to h } }.toMap()
+                            }
+                            val acpUpdateBusy = refreshingModelsNow || updatingAllClis || updatingHarnessId != null
                             Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
                                 OrbitGroupedSectionHeader(
                                     title = stringResource(R.string.w2_settings_acp_section),
@@ -3378,6 +3782,9 @@ internal fun SettingsAgentsModelsSubpage(
                                         acpAgents.forEachIndexed { idx, avail ->
                                             val isTesting = testingAgentId == avail.spec.id
                                             val isCustom = avail.spec.source == FfiAcpAgentSource.CUSTOM
+                                            val acpHarness = acpHarnessById[avail.spec.id]
+                                            val isUpdatingAcp = acpHarness != null &&
+                                                (updatingAllClis || updatingHarnessId == acpHarness.harnessId)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -3429,6 +3836,74 @@ internal fun SettingsAgentsModelsSubpage(
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
+                                                }
+
+                                                if (acpHarness != null && acpHarness.installed && acpHarness.canUpdate) {
+                                                    OrbitCompactActionPill(
+                                                        onClick = {
+                                                            val activeStore = store ?: return@OrbitCompactActionPill
+                                                            if (acpUpdateBusy) return@OrbitCompactActionPill
+                                                            updatingHarnessId = acpHarness.harnessId
+                                                            haptics.perform(OrbitHapticTier.ACTION)
+                                                            scope.launch {
+                                                                try {
+                                                                    when (val res = activeStore.updateCliHarnesses(
+                                                                        hostId = hostId,
+                                                                        harnessIds = listOf(acpHarness.harnessId),
+                                                                        includeAcp = true,
+                                                                        refreshModels = true,
+                                                                    )) {
+                                                                        is OrbitScopedOutcome.Success -> {
+                                                                            val report = res.value
+                                                                            haptics.perform(
+                                                                                if (report.failedCount > 0) OrbitHapticTier.WARNING
+                                                                                else OrbitHapticTier.SUCCESS,
+                                                                            )
+                                                                            val item = report.results.firstOrNull()
+                                                                            onShowToast(
+                                                                                item?.error
+                                                                                    ?: item?.summary
+                                                                                    ?: context.getString(
+                                                                                        R.string.w2_settings_agents_cli_update_ok_summary,
+                                                                                        report.upgradedCount,
+                                                                                        report.upToDateCount,
+                                                                                    ),
+                                                                            )
+                                                                            loadPageData(forceRefresh = false)
+                                                                        }
+                                                                        is OrbitScopedOutcome.Failure -> {
+                                                                            haptics.perform(OrbitHapticTier.WARNING)
+                                                                            onShowToast(res.message)
+                                                                        }
+                                                                        OrbitScopedOutcome.Stale -> Unit
+                                                                    }
+                                                                } finally {
+                                                                    if (updatingHarnessId == acpHarness.harnessId) {
+                                                                        updatingHarnessId = null
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        enabled = !acpUpdateBusy && store != null,
+                                                        containerColor = colors.subtleFill,
+                                                        minVisualHeight = 32.dp,
+                                                        horizontalPadding = 10.dp,
+                                                        verticalPadding = 6.dp,
+                                                    ) {
+                                                        if (isUpdatingAcp) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(12.dp),
+                                                                strokeWidth = 1.6.dp,
+                                                                color = colors.primary,
+                                                            )
+                                                        } else {
+                                                            Text(
+                                                                text = stringResource(R.string.w2_settings_agents_update_cli),
+                                                                style = typography.metaSemiBold,
+                                                                color = colors.primary,
+                                                            )
+                                                        }
+                                                    }
                                                 }
 
                                                 // Test CTA -> non-blocking Toast (H-56)

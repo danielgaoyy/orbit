@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Generate Android XML VectorDrawables (`ic_lucide_*.xml`) and `OrbitLucideIcons.kt`
- * directly from the canonical filled-outline HarmonyOS Lucide SVGs
- * (`apps/harmony/entry/src/main/resources/base/media/ic_lucide_*.svg`).
+ * directly from the canonical filled-outline Lucide SVGs
+ * (`apps/android/icon-sources/lucide/ic_lucide_*.svg`).
  *
  * Usage:
  *   node scripts/gen-android-lucide-icons.mjs          # write VectorDrawables & OrbitLucideIcons.kt
@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const HARMONY_MEDIA_DIR = join(ROOT, 'apps/harmony/entry/src/main/resources/base/media');
+const LUCIDE_SVG_DIR = join(ROOT, 'apps/android/icon-sources/lucide');
 const ANDROID_DRAWABLE_DIR = join(ROOT, 'apps/android/app/src/main/res/drawable');
 const ANDROID_KT_PATH = join(
   ROOT,
@@ -148,15 +148,15 @@ function main() {
     fail(`Unknown args: ${unknown.join(' ')}`);
   }
 
-  if (!existsSync(HARMONY_MEDIA_DIR)) {
-    fail(`Missing Harmony media dir: ${HARMONY_MEDIA_DIR}`);
+  if (!existsSync(LUCIDE_SVG_DIR)) {
+    fail(`Missing Android Lucide SVG source dir: ${LUCIDE_SVG_DIR}`);
   }
 
-  const svgFiles = readdirSync(HARMONY_MEDIA_DIR)
+  const svgFiles = readdirSync(LUCIDE_SVG_DIR)
     .filter((name) => ICON_SVG_RE.test(name))
     .sort();
   if (svgFiles.length === 0) {
-    fail(`No ic_lucide_*.svg files found in ${HARMONY_MEDIA_DIR}`);
+    fail(`No ic_lucide_*.svg files found in ${LUCIDE_SVG_DIR}`);
   }
 
   const slugs = [];
@@ -164,7 +164,7 @@ function main() {
   for (const svgFile of svgFiles) {
     const slug = ICON_SVG_RE.exec(svgFile)[1];
     slugs.push(slug);
-    const svgText = readFileSync(join(HARMONY_MEDIA_DIR, svgFile), 'utf8');
+    const svgText = readFileSync(join(LUCIDE_SVG_DIR, svgFile), 'utf8');
     expectedXmls.set(`ic_lucide_${slug}.xml`, svgToAndroidVectorXml(svgText, svgFile));
   }
 

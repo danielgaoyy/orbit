@@ -270,7 +270,6 @@ function resolveBriefingTemplateId(row: BriefingFlatRow): string {
   return '';
 }
 
-@ReusableV2
 @ComponentV2
 struct BriefingNeedsYouCardView {
   @Param @Require item: ProjectedNeedsYouItem;
@@ -461,7 +460,6 @@ struct BriefingNeedsYouCardView {
   }
 }
 
-@ReusableV2
 @ComponentV2
 struct BriefingWaitingRowView {
   @Param @Require row: ProjectedWaitingItem;
@@ -530,7 +528,6 @@ struct BriefingWaitingRowView {
   }
 }
 
-@ReusableV2
 @ComponentV2
 struct BriefingActivityRowView {
   @Param @Require row: ProjectedActivityItem;

@@ -98,7 +98,6 @@ const INDENTED_ROW_RADIUS: BorderRadiuses = {
  * - Line 2 (12 fp): `[ProviderIcon 11vp][Model][Effort] · [Status]` (model/fallback truncates first);
  *   degrades to `Agent · Status` when model is unknown/`default` or `depth >= 4`.
  */
-@ReusableV2
 @ComponentV2
 export struct OrbitAgentListItem {
   @Param @Require title: string;

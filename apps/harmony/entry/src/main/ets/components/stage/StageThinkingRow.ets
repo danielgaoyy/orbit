@@ -155,7 +155,6 @@ export struct StageThinkingRow {
           this.pulseOpacity = 1.0;
         });
       });
-      flushThinkingUiUpdatesSafely();
       uiCtx.animateTo(
         {
           duration: durationMs,

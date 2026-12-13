@@ -7,6 +7,7 @@ import {
   GitCreatePrResultDto,
   GitReviewDto,
   GitStashEntryDto,
+  HighlightedCodeDto,
   HighlightedTokenDto,
   WorkspaceFileViewDto,
   basenameOfPath,

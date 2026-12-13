@@ -566,14 +566,18 @@ function buildWindowGroupsForQuota(
         forecastMap.get(`${q.provider}::${normalizedSlotId}::${parsed.rawLabel}`) ??
         forecastMap.get(`${q.provider}::::${parsed.rawLabel}`) ??
         null;
+      const depletionSecs: number | null =
+        fc !== null && fc.estimated_depletion_secs !== null && fc.estimated_depletion_secs !== undefined
+          ? fc.estimated_depletion_secs
+          : null;
       const hasActivePace =
         !isUnknown &&
         fc !== null &&
-        fc.estimated_depletion_secs !== null &&
+        depletionSecs !== null &&
         fc.burn_rate_pct_per_hour > 0.01;
       const paceDurationText =
-        hasActivePace && fc !== null && fc.estimated_depletion_secs !== null
-          ? formatCompactDurationSecs(fc.estimated_depletion_secs)
+        hasActivePace && depletionSecs !== null
+          ? formatCompactDurationSecs(depletionSecs)
           : '';
       wins.push({
         key: `qw::${q.provider}::${slotKey}::${parsed.rawLabel}::${wIdx}`,

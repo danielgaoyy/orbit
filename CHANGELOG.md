@@ -8,9 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.15.17] - 2026-12-13
+
+### Fixed
+- Scoped Personal Agent Briefing (`needs_you`, `missions`, `other_active`, `waiting`, and badge counts) strictly to the Conversation dimension across Rust Core, Desktop, Web, iOS, Android, and HarmonyOS—excluding internal `Subagent` sessions, clearing acknowledged Conversation errors on read/dismiss, and aligning Desktop tooltips and Android sidebar badges ([#229](https://github.com/danielgaoyy/orbit/pull/229)).
+- Tightened HarmonyOS stage spacing, fixed the async status wave, and enabled direct-open image previews ([#227](https://github.com/danielgaoyy/orbit/pull/227)).
+
 ### Changed
-- Unified repository technical documentation, architecture specs, and `AGENTS.md` guides in English, removing vendored third-party skill files and deduplicating showcase screenshots.
-- Added automated broken-link, duplicate-heading, and single-line length checks to `scripts/check-docs-index.sh`, and synced `apps/docs/src/data/landing-copy.ts` into the 16-file release version check.
+- Unified repository technical documentation, architecture specs, and `AGENTS.md` guides in English, removing vendored third-party skill files and deduplicating showcase screenshots ([#228](https://github.com/danielgaoyy/orbit/pull/228)).
+- Added automated broken-link, duplicate-heading, and single-line length checks to `scripts/check-docs-index.sh`, and synced `apps/docs/src/data/landing-copy.ts` into the 16-file release version check ([#228](https://github.com/danielgaoyy/orbit/pull/228)).
 
 ---
 

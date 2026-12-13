@@ -638,5 +638,10 @@ async fn e2e_cli_harnesses_live_models_and_recommended_routing_over_websocket() 
             .iter()
             .any(|c| c.provider == ProviderKind::Antigravity)
     );
-    assert!(catalogs.iter().any(|c| c.provider == ProviderKind::Pi));
+    if harnesses
+        .iter()
+        .any(|h| h.harness_id == "pi" && h.installed)
+    {
+        assert!(catalogs.iter().any(|c| c.provider == ProviderKind::Pi));
+    }
 }

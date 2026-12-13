@@ -145,19 +145,27 @@ export class OrbitCoreBridge
   }
 
   private async traceJsonAsync(name: string, fn: () => Promise<string>): Promise<string> {
+    if (!OrbitPerfProbe.isEnabled()) {
+      return await fn();
+    }
     const metric = `ffi.${name}`;
-    OrbitPerfProbe.begin(metric);
+    const taskId = OrbitPerfProbe.allocTaskId();
+    OrbitPerfProbe.begin(metric, taskId);
     let payloadBytes = 0;
     try {
       const result = await fn();
       payloadBytes = result.length;
       return result;
     } finally {
-      OrbitPerfProbe.end(metric, payloadBytes);
+      OrbitPerfProbe.end(metric, payloadBytes, taskId);
     }
   }
 
   private traceVoidSync(name: string, payloadBytes: number, fn: () => void): void {
+    if (!OrbitPerfProbe.isEnabled()) {
+      fn();
+      return;
+    }
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     try {
@@ -168,12 +176,17 @@ export class OrbitCoreBridge
   }
 
   private async traceVoidAsync(name: string, fn: () => Promise<void>): Promise<void> {
+    if (!OrbitPerfProbe.isEnabled()) {
+      await fn();
+      return;
+    }
     const metric = `ffi.${name}`;
-    OrbitPerfProbe.begin(metric);
+    const taskId = OrbitPerfProbe.allocTaskId();
+    OrbitPerfProbe.begin(metric, taskId);
     try {
       await fn();
     } finally {
-      OrbitPerfProbe.end(metric, 0);
+      OrbitPerfProbe.end(metric, 0, taskId);
     }
   }
 

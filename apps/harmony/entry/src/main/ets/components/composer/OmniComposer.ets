@@ -368,7 +368,6 @@ export struct OmniComposer {
       this.clearInterruptPending();
     }
     this.syncComposerOverlayToStore();
-    this.syncPlanShelfLifecycle(true);
   }
 
   @Monitor('store.workspaceFiles')
@@ -426,7 +425,6 @@ export struct OmniComposer {
   )
   onComposerOverlayStateChanged(_mon: IMonitor): void {
     this.syncComposerOverlayToStore();
-    this.syncPlanShelfLifecycle(true);
   }
 
   @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.activeCwd')
@@ -453,7 +451,6 @@ export struct OmniComposer {
     } catch (_err) {
       // Attachment strip scroller may not be attached when no chips are shown.
     }
-    this.syncPlanShelfLifecycle(true);
     const scopeText = this.store.composerText;
     this.lastSyncedTextSnapshot = scopeText;
     const len = scopeText.length;
@@ -1236,8 +1233,10 @@ export struct OmniComposer {
     const text = this.store.composerText;
     const before = text.substring(0, trig.startIndex);
     const after = text.substring(trig.endIndex).trimStart();
-    const cleaned = `${before}${after}`.trimStart();
-    const nextCaret = cleaned.length;
+    const rawJoined = `${before}${after}`;
+    const cleaned = rawJoined.trimStart();
+    const leadingTrimmed = rawJoined.length - cleaned.length;
+    const nextCaret = Math.max(0, Math.min(cleaned.length, before.length - leadingTrimmed));
     this.lastSyncedTextSnapshot = cleaned;
     this.store.composerText = cleaned;
     this.caretOffset = nextCaret;

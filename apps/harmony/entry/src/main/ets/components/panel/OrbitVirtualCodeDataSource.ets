@@ -253,12 +253,15 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
         const idx0 = hl.line_number - 1;
         if (idx0 >= 0 && idx0 < this.rawLines.length) {
           this.highlightedByIndex.set(idx0, hl.tokens);
-          const pageIdx = Math.floor(idx0 / pageSize);
+          const pageIdx = Math.floor(idx0 / this.highlightPageSize);
           coveredCountsByPage.set(pageIdx, (coveredCountsByPage.get(pageIdx) ?? 0) + 1);
         }
       }
       coveredCountsByPage.forEach((count: number, pageIdx: number) => {
-        const expected = Math.min(pageSize, this.rawLines.length - pageIdx * pageSize);
+        const expected = Math.min(
+          this.highlightPageSize,
+          this.rawLines.length - pageIdx * this.highlightPageSize
+        );
         if (expected > 0 && count >= expected) {
           this.highlightedPages.add(pageIdx);
         }
@@ -379,7 +382,7 @@ export class OrbitVirtualCodeDataSource implements IDataSource {
     for (let i = start; i < end; i++) {
       const raw = this.rawLines[i];
       parts.push(
-        raw.length > MAX_HIGHLIGHT_LINE_CHARS
+        raw.length > MAX_DISPLAY_LINE_CHARS
           ? `${clipSafeUtf16(raw, MAX_DISPLAY_LINE_CHARS)}…`
           : raw
       );

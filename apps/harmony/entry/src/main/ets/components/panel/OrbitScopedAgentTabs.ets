@@ -1131,7 +1131,7 @@ export struct OrbitScopedSubagentTabView {
     if (hasParent) {
       return false;
     }
-    return !(this.store.selectedHostId === this.tab.hostId.trim() && this.store.selectedAgentId === child.agent_id);
+    return !this.store.isSessionFocusedOnMainStage(this.tab.hostId.trim(), child.agent_id);
   }
 
   @Computed

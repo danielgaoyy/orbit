@@ -163,6 +163,13 @@ class HeaderButtonA11yHintModifier implements AttributeModifier<ButtonAttribute>
   }
 }
 
+const HEADER_40_TO_48_HIT_REGION: Rectangle = {
+  x: -4,
+  y: -4,
+  width: OrbitTokens.HIT_MIN,
+  height: OrbitTokens.HIT_MIN
+};
+const REPLACE_WHOLE_SYMBOL_EFFECT: ReplaceSymbolEffect = new ReplaceSymbolEffect(EffectScope.WHOLE);
 const EMPTY_HEADER_A11Y_HINT_MODIFIER: HeaderButtonA11yHintModifier =
   new HeaderButtonA11yHintModifier(undefined);
 const HEADER_A11Y_HINT_MODIFIER_CACHE: Map<string, HeaderButtonA11yHintModifier> =
@@ -199,6 +206,7 @@ export struct OrbitHeaderIconButton {
   @Param badgeColor: ResourceColor | null = null;
   @Param useImmersiveMaterial: boolean = true;
   @Param showFallbackBorder: boolean = true;
+  @Param fallbackBgColor: ResourceColor | undefined = undefined;
   @Param isEnabled: boolean = true;
   @Param symbolTrigger: number = 0;
   @Param isActive: boolean = false;
@@ -224,6 +232,9 @@ export struct OrbitHeaderIconButton {
     if (this.isMaterialActive()) {
       return Color.Transparent;
     }
+    if (this.fallbackBgColor !== undefined) {
+      return this.fallbackBgColor;
+    }
     if (this.isActive) {
       return ORBIT_COLOR.accentPrimarySoft;
     }
@@ -238,6 +249,9 @@ export struct OrbitHeaderIconButton {
   }
 
   private resolvedResponseRegion(): Rectangle {
+    if (this.buttonSize === OrbitTokens.HIT_COMPACT) {
+      return HEADER_40_TO_48_HIT_REGION;
+    }
     const targetSize: number = Math.max(OrbitTokens.HIT_MIN, this.buttonSize);
     const offset: number = -Math.max(0, (OrbitTokens.HIT_MIN - this.buttonSize) / 2);
     return {
@@ -281,7 +295,7 @@ export struct OrbitHeaderIconButton {
             .fontColor([this.resolvedMaterialIconColor()])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .symbolEffect(
-              new ReplaceSymbolEffect(EffectScope.WHOLE),
+              REPLACE_WHOLE_SYMBOL_EFFECT,
               this.shellStore.reducedMotion ? 0 : this.symbolTrigger
             )
         }
@@ -310,11 +324,11 @@ export struct OrbitHeaderIconButton {
             .fontSize(this.iconSize)
             .minFontScale(1)
             .maxFontScale(1)
-            .fontWeight(this.iconWeight)
-            .fontColor([this.iconColor])
+            .fontWeight(this.resolvedMaterialIconWeight())
+            .fontColor([this.resolvedMaterialIconColor()])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .symbolEffect(
-              new ReplaceSymbolEffect(EffectScope.WHOLE),
+              REPLACE_WHOLE_SYMBOL_EFFECT,
               this.shellStore.reducedMotion ? 0 : this.symbolTrigger
             )
         }
@@ -374,6 +388,8 @@ export struct OrbitHeaderIconButton {
     }
     .width(this.buttonSize)
     .height(this.buttonSize)
+    .clip(false)
+    .responseRegion(this.resolvedResponseRegion())
     .opacity(this.isEnabled ? 1 : 0.45)
     .scale({ x: this.resolvedScale(), y: this.resolvedScale() })
     .animation(
@@ -680,6 +696,20 @@ export struct OrbitJumpToBottomButton {
     return -Math.max(0, (OrbitTokens.HIT_MIN - this.buttonSize) / 2);
   }
 
+  private resolvedResponseRegion(): Rectangle {
+    if (this.buttonSize === OrbitTokens.HIT_COMPACT) {
+      return HEADER_40_TO_48_HIT_REGION;
+    }
+    const offset = this.hitExpansionOffset();
+    const target = Math.max(OrbitTokens.HIT_MIN, this.buttonSize);
+    return {
+      x: offset,
+      y: offset,
+      width: target,
+      height: target
+    };
+  }
+
   private resolvedShadow(): ShadowOptions {
     const isDark: boolean = this.store.palette.isDark;
     return {
@@ -724,12 +754,7 @@ export struct OrbitJumpToBottomButton {
       .animation(
         OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
       )
-      .responseRegion({
-        x: this.hitExpansionOffset(),
-        y: this.hitExpansionOffset(),
-        width: Math.max(OrbitTokens.HIT_MIN, this.buttonSize),
-        height: Math.max(OrbitTokens.HIT_MIN, this.buttonSize)
-      })
+      .responseRegion(this.resolvedResponseRegion())
       .accessibilityGroup(true)
       .accessibilityText(this.accessibilityLabel)
       .onTouch((ev: TouchEvent): void => {
@@ -766,6 +791,8 @@ export struct OrbitJumpToBottomButton {
     }
     .width(this.buttonSize)
     .height(this.buttonSize)
+    .clip(false)
+    .responseRegion(this.resolvedResponseRegion())
   }
 }
 

@@ -33,7 +33,10 @@ const DANGEROUS_SCHEMES: ReadonlySet<string> = new Set<string>([
   'intent',
   'content',
   'android.resource',
-  'android-app'
+  'android-app',
+  'datashare',
+  'fileability',
+  'want'
 ]);
 
 const INTERNAL_OR_EDITOR_SCHEMES: ReadonlySet<string> = new Set<string>([
@@ -121,7 +124,7 @@ export function extractNormalizedWebHost(rawUrl: string): string {
   let authorityEnd = rest.length;
   for (let i = 0; i < rest.length; i += 1) {
     const ch = rest.charAt(i);
-    if (ch === '/' || ch === '?' || ch === '#') {
+    if (ch === '/' || ch === '\\' || ch === '?' || ch === '#') {
       authorityEnd = i;
       break;
     }
@@ -143,10 +146,22 @@ export function extractNormalizedWebHost(rawUrl: string): string {
     if (closeIdx <= 1) {
       return '';
     }
+    const portSuffix = authority.slice(closeIdx + 1);
+    if (portSuffix.length > 0 && (!portSuffix.startsWith(':') || !/^[0-9]+$/.test(portSuffix.slice(1)))) {
+      return '';
+    }
     host = authority.slice(1, closeIdx);
   } else {
     const colonIdx = authority.indexOf(':');
-    host = colonIdx >= 0 ? authority.slice(0, colonIdx) : authority;
+    if (colonIdx >= 0) {
+      const portStr = authority.slice(colonIdx + 1);
+      if (portStr.length === 0 || !/^[0-9]+$/.test(portStr)) {
+        return '';
+      }
+      host = authority.slice(0, colonIdx);
+    } else {
+      host = authority;
+    }
   }
   host = host.trim().toLowerCase();
   while (host.endsWith('.')) {
@@ -175,6 +190,52 @@ function parseIpv4Octets(host: string): number[] | null {
   return out;
 }
 
+function isPrivateIpv4Octets(octets: number[]): boolean {
+  const a = octets[0];
+  const b = octets[1];
+  if (a === 127 || a === 10 || a === 0) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  // RFC 6598 CGNAT / Tailscale overlay (100.64.0.0/10)
+  if (a === 100 && b >= 64 && b <= 127) {
+    return true;
+  }
+  return false;
+}
+
+function parseIpv4MappedIpv6Tail(host: string): number[] | null {
+  const mappedPrefix = '::ffff:';
+  const idx = host.indexOf(mappedPrefix);
+  if (idx < 0) {
+    return null;
+  }
+  const prefix = host.slice(0, idx);
+  if (prefix.length > 0 && !/^(0+:)*0*$/.test(prefix)) {
+    return null;
+  }
+  const tail = host.slice(idx + mappedPrefix.length);
+  const dotted = parseIpv4Octets(tail);
+  if (dotted !== null) {
+    return dotted;
+  }
+  const hexParts = tail.split(':');
+  if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
+    const hi = Number.parseInt(hexParts[0], 16);
+    const lo = Number.parseInt(hexParts[1], 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
 export function isLoopbackOrPrivateHost(rawHost: string): boolean {
   let host = rawHost.trim().toLowerCase();
   if (host.startsWith('[') && host.endsWith(']')) {
@@ -197,10 +258,21 @@ export function isLoopbackOrPrivateHost(rawHost: string): boolean {
   ) {
     return true;
   }
-  if (host === '::1' || host === '::' || host === '0:0:0:0:0:0:0:1') {
+  if (
+    host === '::1' ||
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '0:0:0:0:0:0:0:0' ||
+    /^(0+:)+:1$/.test(host) ||
+    /^(0+:)+:$/.test(host)
+  ) {
     return true;
   }
   if (host.indexOf(':') >= 0) {
+    const mappedIpv4 = parseIpv4MappedIpv6Tail(host);
+    if (mappedIpv4 !== null) {
+      return isPrivateIpv4Octets(mappedIpv4);
+    }
     // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
     if (host.startsWith('fc') || host.startsWith('fd')) {
       return true;
@@ -223,31 +295,19 @@ export function isLoopbackOrPrivateHost(rawHost: string): boolean {
   if (octets === null) {
     return false;
   }
-  const a = octets[0];
-  const b = octets[1];
-  if (a === 127 || a === 10 || a === 0) {
-    return true;
-  }
-  if (a === 192 && b === 168) {
-    return true;
-  }
-  if (a === 172 && b >= 16 && b <= 31) {
-    return true;
-  }
-  if (a === 169 && b === 254) {
-    return true;
-  }
-  // RFC 6598 CGNAT / Tailscale overlay (100.64.0.0/10)
-  if (a === 100 && b >= 64 && b <= 127) {
-    return true;
-  }
-  return false;
+  return isPrivateIpv4Octets(octets);
 }
 
 export function classifyExternalLink(rawUrl: string): OrbitExternalLinkClassification {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
     return 'blocked_or_invalid';
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return 'blocked_or_invalid';
+    }
   }
   const scheme = extractExternalLinkScheme(trimmed);
   if (

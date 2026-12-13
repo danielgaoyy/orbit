@@ -53,6 +53,7 @@ interface DirectoryRepoRowVm {
 
 @ComponentV2
 export struct DirectoryBrowserSheet {
+  @Event onClose: () => void = (): void => {};
   @Local filterQuery: string = '';
   @Local isEditingPath: boolean = false;
   @Local manualPathInput: string = '';
@@ -341,7 +342,7 @@ export struct DirectoryBrowserSheet {
         onClose: (): void => {
           this.store.shellStore.setTextInputFocused(false);
           dismissHarmonyKeyboard(this.getUIContext());
-          this.store.showDirBrowser = false;
+          this.onClose();
         }
       })
 
@@ -724,7 +725,7 @@ export struct DirectoryBrowserSheet {
                       this.store.shellStore.setTextInputFocused(false);
                       dismissHarmonyKeyboard(this.getUIContext());
                       const targetHost = this.targetHostId;
-                      this.store.showDirBrowser = false;
+                      this.onClose();
                       this.store.startNewSessionDraft(ri.item.repo.path, targetHost);
                     })
                   }
@@ -850,7 +851,7 @@ export struct DirectoryBrowserSheet {
                 dismissHarmonyKeyboard(this.getUIContext());
                 const targetHost = this.targetHostId;
                 const chosenPath = this.currentPath;
-                this.store.showDirBrowser = false;
+                this.onClose();
                 this.store.startNewSessionDraft(chosenPath, targetHost);
               })
           }

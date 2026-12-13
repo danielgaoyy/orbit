@@ -310,6 +310,15 @@ export class OrbitHuksMasterKey {
     }
 
     // 1. Primary path: Hardware-backed HUKS AES-256-GCM wrapping key
+    let hasExistingWrappedEnvelope = false;
+    if (keyPrefs !== null) {
+      try {
+        const peekJson = keyPrefs.getSync(KEY_WRAPPED_ENVELOPE, '') as string;
+        hasExistingWrappedEnvelope = typeof peekJson === 'string' && peekJson.length > 0;
+      } catch (_peekErr) {
+        hasExistingWrappedEnvelope = false;
+      }
+    }
     if (canIUse('SystemCapability.Security.Huks.Core') && keyPrefs !== null) {
       try {
         await ensureHuksWrapKey();
@@ -349,6 +358,12 @@ export class OrbitHuksMasterKey {
           errorNote: ''
         };
       } catch (err) {
+        if (hasExistingWrappedEnvelope) {
+          // Fail closed when a HUKS-wrapped key already exists on disk (e.g., locked device
+          // before first unlock under CE storage) rather than minting a fresh fallback key.
+          orbitLogError('OrbitHuks', 'HUKS unwrap failed for existing wrapped key; refusing fail-open fallback', err as Object);
+          throw new Error('HUKS hardware key unwrap failed while device keystore is locked or unavailable');
+        }
         orbitLogWarn('OrbitHuks', 'HUKS unavailable (previewer/simulator), using sandbox key', err as Object);
       }
     }

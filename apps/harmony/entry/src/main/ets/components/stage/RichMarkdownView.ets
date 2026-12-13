@@ -115,13 +115,17 @@ function dispatchCachedMarkdownLink(
   cwd: string,
   baseFilePath: string = ''
 ): void {
-  const store = OrbitHarmonyStore.getInstance();
-  openStageMarkdownLink(store, latestStageHostContext, href, hostId, cwd, baseFilePath);
+  guardClickAgainstDrawerSwipe((): void => {
+    const store = OrbitHarmonyStore.getInstance();
+    openStageMarkdownLink(store, latestStageHostContext, href, hostId, cwd, baseFilePath);
+  });
 }
 
 function dispatchCachedMathLightbox(tex: string, mathMl: string): void {
-  const store = OrbitHarmonyStore.getInstance();
-  store.openMathLightbox(tex, mathMl, store.palette.isDark);
+  guardClickAgainstDrawerSwipe((): void => {
+    const store = OrbitHarmonyStore.getInstance();
+    store.openMathLightbox(tex, mathMl, store.palette.isDark);
+  });
 }
 
 function resolveHeadingFontSize(level: number): number {
@@ -1237,7 +1241,7 @@ export struct OrbitPlainQuotableText {
       .fontSize(resolveHeadingFontSize(this.headingLevel))
       .fontWeight(resolveHeadingFontWeight(this.headingLevel))
       .fontColor(resolveInlineColor(this.colorKind))
-      .lineHeight(resolveHeadingLineHeight(this.headingLevel))
+      .lineHeight(`${resolveHeadingLineHeight(this.headingLevel)}fp`)
       .letterSpacing(this.headingLevel === 1 ? -0.2 : (this.headingLevel === 2 ? -0.15 : 0.15))
       .wordBreak(WordBreak.BREAK_WORD)
       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
@@ -1391,11 +1395,6 @@ export struct OrbitQuotableSpanText {
       recordStageHostContext(this.getUIContext());
     } catch (_err) {
       // Ignore if detached.
-    }
-    try {
-      this.applyStyledString(false);
-    } catch (_err) {
-      this.lastAppliedSig = '';
     }
   }
 
@@ -1645,7 +1644,7 @@ struct MarkdownTableRowView {
                 )
               }
               .width('100%')
-              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+              .lineHeight(`${OrbitTokens.LINE_HEIGHT_META}fp`)
               .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
               .wordBreak(WordBreak.BREAK_WORD)
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
@@ -1656,7 +1655,7 @@ struct MarkdownTableRowView {
                 .fontSize(OrbitTokens.FONT_META)
                 .fontWeight(FontWeight.Normal)
                 .fontColor(ORBIT_COLOR.fgPrimary)
-                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                .lineHeight(`${OrbitTokens.LINE_HEIGHT_META}fp`)
                 .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
                 .wordBreak(WordBreak.BREAK_WORD)
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
@@ -2124,7 +2123,7 @@ export struct MarkdownTableBox {
                         )
                       }
                       .width('100%')
-                      .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                      .lineHeight(`${OrbitTokens.LINE_HEIGHT_META}fp`)
                       .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
                       .wordBreak(WordBreak.BREAK_WORD)
                       .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
@@ -2135,7 +2134,7 @@ export struct MarkdownTableBox {
                         .fontSize(OrbitTokens.FONT_META)
                         .fontWeight(FontWeight.Bold)
                         .fontColor(ORBIT_COLOR.fgPrimary)
-                        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                        .lineHeight(`${OrbitTokens.LINE_HEIGHT_META}fp`)
                         .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
                         .wordBreak(WordBreak.BREAK_WORD)
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
@@ -2267,11 +2266,7 @@ export struct CodeHighlightBox {
   }
 
   aboutToAppear(): void {
-    try {
-      this.applyCodeStyledString(false);
-    } catch (_err) {
-      this.clearAppliedCache();
-    }
+    // StyledString is applied in Text.onAppear once textController attaches.
   }
 
   aboutToRecycle(): void {
@@ -2579,7 +2574,7 @@ export struct CodeHighlightBox {
             .fontSize(OrbitTokens.FONT_META)
             .fontFamily(OrbitTokens.FAMILY_MONO)
             .fontColor(ORBIT_COLOR.fgMuted)
-            .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+            .lineHeight(`${OrbitTokens.LINE_HEIGHT_CODE}fp`)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
             .fontFeature('"tnum" 1')
             .textAlign(TextAlign.End)
@@ -2846,7 +2841,7 @@ export struct OrbitMathBlockCard {
           Text(this.block.mathUnicode)
             .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
             .fontFeature('"tnum" 1')
-            .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+            .lineHeight(`${OrbitTokens.LINE_HEIGHT_CODE}fp`)
             .padding(OrbitTokens.SPACE_MD)
             .copyOption(CopyOptions.LocalDevice)
         }
@@ -3299,7 +3294,7 @@ export struct RichMarkdownView {
                     .fontWeight(FontWeight.Medium)
                     .fontColor(ORBIT_COLOR.fgMuted)
                     .fontFeature('"tnum" 1')
-                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .lineHeight(`${OrbitTokens.LINE_HEIGHT_PROSE}fp`)
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                     .constraintSize({ minWidth: 24 })
                     .textAlign(TextAlign.End)
@@ -3321,7 +3316,7 @@ export struct RichMarkdownView {
                     .fontSize(OrbitTokens.FONT_BODY)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(ORBIT_COLOR.fgMuted)
-                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .lineHeight(`${OrbitTokens.LINE_HEIGHT_PROSE}fp`)
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
                     .constraintSize({ minWidth: 12 })
                     .textAlign(TextAlign.Center)

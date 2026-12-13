@@ -524,6 +524,22 @@ export class OrbitDiagramSvgCache {
     }
   }
 
+  public isTrackedCachedPath(path: string): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    const slash = path.lastIndexOf('/');
+    const fileName = slash >= 0 ? path.substring(slash + 1) : path;
+    if (!fileName.endsWith('.svg')) {
+      return false;
+    }
+    const hash = fileName.substring(0, fileName.length - 4);
+    if (hash.length === 0) {
+      return false;
+    }
+    return this.lru.peek(hash) === path;
+  }
+
   public hasCachedFile(path: string): boolean {
     if (path.length === 0) {
       return false;

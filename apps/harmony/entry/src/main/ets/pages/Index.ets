@@ -1,6 +1,7 @@
 import { OrbitHarmonyStore } from '../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../model/OrbitRuntime';
 import { AdaptiveWorkspace } from '../components/shell/AdaptiveWorkspace';
+import { ORBIT_COLOR } from '../theme/OrbitTokens';
 
 @Entry
 @ComponentV2
@@ -12,7 +13,7 @@ struct Index {
   }
 
   onPageHide(): void {
-    OrbitHarmonyStore.getInstance().onAppPageHide();
+    this.store.onAppPageHide();
   }
 
   build() {
@@ -21,7 +22,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(ORBIT_COLOR.canvas)
     .expandSafeArea(
       [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]

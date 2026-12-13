@@ -3,6 +3,7 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import { orbitApplyWindowSystemBars } from '../../model/OrbitWindowTheme';
 import { OrbitModalRoute } from '../../model/stores/OrbitShellStore';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitTextMeta,
   orbitTextSubhead
@@ -333,7 +334,8 @@ struct OrbitImageViewerContent {
                 symbol: $r('sys.symbol.chevron_backward'),
                 iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
                 iconWeight: FontWeight.Normal,
-                iconColor: this.store.palette.terminalFg,
+                iconColor: ORBIT_COLOR.terminalFg,
+                fallbackBgColor: ORBIT_COLOR.overlayPillBg,
                 accessibilityLabel: $r('app.string.lightbox_prev_image_a11y'),
                 buttonSize: OrbitTokens.HIT_COMPACT,
                 onAction: (): void => {
@@ -342,14 +344,15 @@ struct OrbitImageViewerContent {
               })
 
               Text($r('app.string.stage_image_gallery_counter', this.activeIndex + 1, this.galleryUris.length))
-                .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.terminalFg, FontWeight.Medium))
                 .fontFeature('"tnum" 1')
 
               OrbitHeaderIconButton({
                 symbol: $r('sys.symbol.chevron_forward'),
                 iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
                 iconWeight: FontWeight.Normal,
-                iconColor: this.store.palette.terminalFg,
+                iconColor: ORBIT_COLOR.terminalFg,
+                fallbackBgColor: ORBIT_COLOR.overlayPillBg,
                 accessibilityLabel: $r('app.string.lightbox_next_image_a11y'),
                 buttonSize: OrbitTokens.HIT_COMPACT,
                 onAction: (): void => {
@@ -397,7 +400,8 @@ struct OrbitImageViewerContent {
             symbol: $r('sys.symbol.xmark'),
             iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
             iconWeight: FontWeight.Normal,
-            iconColor: this.store.palette.terminalFg,
+            iconColor: ORBIT_COLOR.terminalFg,
+            fallbackBgColor: ORBIT_COLOR.overlayPillBg,
             accessibilityLabel: $r('app.string.action_close'),
             buttonSize: OrbitTokens.HIT_COMPACT,
             onAction: (): void => {
@@ -454,56 +458,80 @@ struct OrbitMediaViewerContent {
     }
   }
 
+  @Computed
+  get themeSyncKey(): string {
+    return `${this.store.themeMode}|${this.store.systemIsDark ? 1 : 0}|${this.store.palette.isDark ? 1 : 0}`;
+  }
+
+  @Monitor('themeSyncKey')
+  onThemeChanged(_mon: IMonitor): void {
+    if (this.isMounted) {
+      orbitApplyWindowSystemBars(true);
+    }
+  }
+
   build() {
-    Stack({ alignContent: Alignment.Top }) {
-      Column() {
-        Video({
-          src: this.mediaUrl,
-          controller: this.videoController
+    WithTheme({ colorMode: ThemeColorMode.DARK }) {
+      Stack({ alignContent: Alignment.Top }) {
+        Column() {
+          Video({
+            src: this.mediaUrl,
+            controller: this.videoController
+          })
+            .width('100%')
+            .height('100%')
+            .autoPlay(true)
+            .controls(true)
+            .objectFit(ImageFit.Contain)
+        }
+        .width('100%')
+        .height('100%')
+        .padding({
+          left: this.store.safeLeftVp,
+          right: this.store.safeRightVp,
+          bottom: this.store.safeBottomVp
         })
-          .width('100%')
-          .height('100%')
-          .autoPlay(true)
-          .controls(true)
-          .objectFit(ImageFit.Contain)
+        .backgroundColor(ORBIT_COLOR.terminalBg)
+        .justifyContent(FlexAlign.Center)
+
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Text(this.title)
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.terminalFg))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          OrbitHeaderIconButton({
+            symbol: $r('sys.symbol.xmark'),
+            iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+            iconWeight: FontWeight.Normal,
+            iconColor: ORBIT_COLOR.terminalFg,
+            fallbackBgColor: ORBIT_COLOR.overlayPillBg,
+            accessibilityLabel: $r('app.string.action_close'),
+            buttonSize: OrbitTokens.HIT_COMPACT,
+            onAction: (): void => {
+              this.onClose();
+            }
+          })
+        }
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+          right: OrbitTokens.SPACE_MD + this.store.safeRightVp,
+          top: Math.max(OrbitTokens.SPACE_MD, this.store.safeTopVp + OrbitTokens.SPACE_XS),
+          bottom: OrbitTokens.SPACE_SM
+        })
+        .backgroundColor(ORBIT_COLOR.overlayPillBg)
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#000000')
-      .justifyContent(FlexAlign.Center)
-
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Text(this.title)
-          .attributeModifier(orbitTextSubhead('#F4F5F8'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        OrbitHeaderIconButton({
-          symbol: $r('sys.symbol.xmark'),
-          iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
-          iconWeight: FontWeight.Normal,
-          iconColor: this.store.palette.terminalFg,
-          accessibilityLabel: $r('app.string.action_close'),
-          buttonSize: OrbitTokens.HIT_COMPACT,
-          onAction: (): void => {
-            this.onClose();
-          }
-        })
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_MD,
-        top: Math.max(OrbitTokens.SPACE_MD, this.store.safeTopVp + OrbitTokens.SPACE_XS),
-        bottom: OrbitTokens.SPACE_SM
-      })
-      .backgroundColor('#99000000')
-      .alignItems(VerticalAlign.Center)
+      .backgroundColor(ORBIT_COLOR.terminalBg)
+      .expandSafeArea(
+        [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+        [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
+      )
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#000000')
   }
 }
 
@@ -635,14 +663,35 @@ export struct OrbitModalContentRouter {
         })
       } else if (this.activeRoute()!.kind === 'global_search') {
         GlobalSearchSheet({
-          initialAgentId: this.activeRoute()!.agentId ?? ''
+          initialAgentId: this.activeRoute()!.agentId ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
         })
       } else if (this.activeRoute()!.kind === 'archived') {
-        ArchivedSessionsSheet()
+        ArchivedSessionsSheet({
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'export_transcript') {
-        ExportTranscriptSheet()
+        ExportTranscriptSheet({
+          hostId: this.activeRoute()!.hostId ?? '',
+          agentId: this.activeRoute()!.agentId ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'directory_browser') {
-        DirectoryBrowserSheet()
+        DirectoryBrowserSheet({
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'work_picker') {
         ContextPickerSheet()
       } else if (this.activeRoute()!.kind === 'pa_briefing') {

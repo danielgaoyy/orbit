@@ -12,11 +12,11 @@ import { OrbitHarmonyStore } from '../model/OrbitHarmonyStore';
 import { OrbitHuksMasterKey, OrbitMasterKeyResult } from '../model/OrbitHuksMasterKey';
 import { orbitLogError, orbitLogInfo, orbitLogWarn } from '../model/OrbitLogger';
 import { OrbitPerfProbe } from '../model/OrbitPerfProbe';
-import { OrbitPreferencesStore } from '../model/OrbitPreferences';
 import {
   orbitApplyWindowSystemBars,
   orbitBindThemeApplicationContext,
   orbitBindThemeWindow,
+  orbitMarkThemeWindowContentLoaded,
   resetCachedWindowDensityPx
 } from '../model/OrbitWindowTheme';
 import { ORBIT_DEFAULT_THEME, OrbitTokens } from '../theme/OrbitTokens';
@@ -182,6 +182,12 @@ function resolveKeyboardEndHeightPx(
   }
   const winBottom = windowTopPx + windowHeightPx;
   const kbBottom = rect.top + rect.height;
+  // Floating IME sits well above the bottom edge of the window and should not push docked
+  // chrome off-screen (matches HarmonyOS TYPE_KEYBOARD avoidArea = 0 for floating keyboards).
+  const floatingMarginPx = Math.max(96, Math.round(windowHeightPx * 0.12));
+  if (rect.top > 0 && kbBottom < winBottom - floatingMarginPx) {
+    return 0;
+  }
   let raw = rect.height;
   if (rect.top > 0 || windowTopPx > 0) {
     const overlapTop = Math.max(windowTopPx, rect.top);
@@ -262,6 +268,10 @@ export default class EntryAbility extends UIAbility {
       ) {
         store.setSystemDark(mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
       }
+      store.shellStore.updateFontConfiguration(
+        this.context.config?.fontSizeScale,
+        this.context.config?.fontWeightScale
+      );
       store.applyPersistedThemeMode();
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Color mode / preferences setup warning', err as Object);
@@ -277,9 +287,6 @@ export default class EntryAbility extends UIAbility {
     OrbitHuksMasterKey.resolveOrCreateMasterKey(this.context).then((keyRes: OrbitMasterKeyResult) => {
       OrbitPerfProbe.mark('cold.huks_ready');
       store.keyProtectionMode = keyRes.protectionMode;
-      const routerPrefs = new OrbitPreferencesStore();
-      routerPrefs.init(this.context);
-      store.primaryRouterHostId = routerPrefs.getPrimaryRouterHostId();
       store.initialize(dbPath, keyRes.masterKeyB64);
       OrbitPerfProbe.mark('cold.core_ready');
       OrbitPerfProbe.flushIfDue();
@@ -387,15 +394,25 @@ export default class EntryAbility extends UIAbility {
     if (replayPathRaw.length > 0) {
       const replayHost = readParamString(params, 'orbit_perf_replay_host') || 'replay-host';
       const replayAgent = readParamString(params, 'orbit_perf_replay_agent') || 'replay-agent';
-      const resolvedPath = replayPathRaw.startsWith('files://')
-        ? `${this.context.filesDir}/${replayPathRaw.substring('files://'.length)}`
+      const filesRoot = this.context.filesDir;
+      const candidatePath = replayPathRaw.startsWith('files://')
+        ? `${filesRoot}/${replayPathRaw.substring('files://'.length)}`
         : replayPathRaw;
+      const normalized = candidatePath.replace(/\\/g, '/');
+      const normalizedRoot = filesRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+      const hasTraversal = normalized.split('/').indexOf('..') >= 0;
+      const insideFilesDir =
+        normalized.startsWith(`${normalizedRoot}/`) && !hasTraversal;
+      if (!insideFilesDir) {
+        orbitLogWarn('OrbitEntry', 'Rejected perf replay path outside sandbox filesDir');
+        return;
+      }
       try {
-        const framesJson = fileIo.readTextSync(resolvedPath);
+        const framesJson = fileIo.readTextSync(candidatePath);
         store.scheduleDebugStageReplay(replayHost, replayAgent, framesJson);
-        orbitLogInfo('OrbitEntry', `Scheduled stage perf replay from ${resolvedPath}`);
+        orbitLogInfo('OrbitEntry', `Scheduled stage perf replay from ${candidatePath}`);
       } catch (err) {
-        orbitLogError('OrbitEntry', `Failed to read perf replay fixture at ${resolvedPath}`, err as Object);
+        orbitLogError('OrbitEntry', `Failed to read perf replay fixture at ${candidatePath}`, err as Object);
       }
       return;
     }
@@ -438,8 +455,20 @@ export default class EntryAbility extends UIAbility {
     if (newConfig.language !== undefined) {
       store.onLocaleUpdated();
     }
+    if (newConfig.fontSizeScale !== undefined || newConfig.fontWeightScale !== undefined) {
+      store.shellStore.updateFontConfiguration(newConfig.fontSizeScale, newConfig.fontWeightScale);
+    }
     if (newConfig.screenDensity !== undefined) {
       resetCachedWindowDensityPx();
+      if (this.mainWin !== null) {
+        try {
+          const uiCtx = this.mainWin.getUIContext();
+          this.publishWindowRectSize(this.mainWin, uiCtx);
+          this.queryAndPublishAllAvoidAreas(this.mainWin, uiCtx);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'Failed to refresh metrics after screenDensity change', err as Object);
+        }
+      }
     }
   }
 
@@ -548,11 +577,27 @@ export default class EntryAbility extends UIAbility {
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'ThemeControl.setDefaultTheme unavailable', err as Object);
     }
+    // Pre-bind window, fullscreen layout, and system bar icon contrast before loadContent
+    // so Frame 1 renders edge-to-edge without status bar contrast flash or double reflow.
+    try {
+      const preWin = windowStage.getMainWindowSync();
+      orbitBindThemeWindow(preWin);
+      if (deviceInfo.deviceType !== '2in1') {
+        preWin.setWindowLayoutFullScreen(true).catch((fullErr: Object) => {
+          orbitLogWarn('OrbitEntry', 'Pre-load setWindowLayoutFullScreen warning', fullErr);
+        });
+      }
+      orbitApplyWindowSystemBars(OrbitHarmonyStore.getInstance().palette.isDark);
+    } catch (preErr) {
+      orbitLogWarn('OrbitEntry', 'Pre-load window configuration warning', preErr as Object);
+    }
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         orbitLogError('OrbitEntry', 'Failed to load content', err as Object);
         return;
       }
+      orbitMarkThemeWindowContentLoaded(true);
+      orbitApplyWindowSystemBars(OrbitHarmonyStore.getInstance().palette.isDark);
       if (!this.coldLoadContentMarked) {
         this.coldLoadContentMarked = true;
         OrbitPerfProbe.mark('cold.load_content');
@@ -931,8 +976,8 @@ export default class EntryAbility extends UIAbility {
           } else if (opts.type === window.AvoidAreaType.TYPE_KEYBOARD) {
             const kbPx = resolveKeyboardAvoidAreaHeightPx(opts.area, windowH);
             const nextKbVp = kbPx > 0 ? Math.max(0, Math.round(uiCtx.px2vp(kbPx))) : 0;
-            // Ignore stale non-zero avoidArea notifications immediately after keyboardWillHide.
-            if (nextKbVp > 0 && this.keyboardVp === 0 && (Date.now() - this.lastWillHideAtMs) < 180) {
+            // Ignore stale non-zero avoidArea notifications during the ~360ms IME hide spring.
+            if (nextKbVp > 0 && this.keyboardVp === 0 && (Date.now() - this.lastWillHideAtMs) < 380) {
               return;
             }
             // Only apply avoidAreaChange fallback when keyboardWillShow/Hide hasn't already

@@ -429,6 +429,7 @@ export struct OrbitSettingsMcpPage {
           return;
         }
         if (!this.canSettleMcpBinding(binding)) {
+          this.setToggling(binding.server.id, false);
           return;
         }
         this.setToggling(binding.server.id, false);
@@ -440,6 +441,12 @@ export struct OrbitSettingsMcpPage {
           this.store.triggerHapticPreset('warning');
           this.errorText = res.errorDetail;
           this.loadServers();
+        }
+      })
+      .catch((_err: Object): void => {
+        if (this.guard.isItemWriteCurrent(writeToken, this.store.hostSelectionEpoch, this.rootEpoch)) {
+          this.setToggling(binding.server.id, false);
+          this.store.triggerHapticPreset('warning');
         }
       });
   }
@@ -1430,6 +1437,7 @@ export struct OrbitSettingsMemoryPage {
         return;
       }
       if (!this.canSettleMemoryBinding(binding)) {
+        this.setMemoryBusy(binding.item.id, false);
         return;
       }
       this.setMemoryBusy(binding.item.id, false);
@@ -1440,6 +1448,11 @@ export struct OrbitSettingsMemoryPage {
       } else {
         this.store.triggerHapticPreset('warning');
         this.errorText = res.errorDetail;
+      }
+    }).catch((_err: Object): void => {
+      if (this.guard.isItemWriteCurrent(writeToken, this.store.hostSelectionEpoch, this.rootEpoch)) {
+        this.setMemoryBusy(binding.item.id, false);
+        this.store.triggerHapticPreset('warning');
       }
     });
   }
@@ -1510,6 +1523,7 @@ export struct OrbitSettingsMemoryPage {
               return;
             }
             if (!this.canSettleMemoryBinding(binding)) {
+              this.setMemoryBusy(binding.item.id, false);
               return;
             }
             this.setMemoryBusy(binding.item.id, false);
@@ -1520,6 +1534,11 @@ export struct OrbitSettingsMemoryPage {
             } else {
               this.store.triggerHapticPreset('warning');
               this.errorText = res.errorDetail;
+            }
+          }).catch((_err: Object): void => {
+            if (this.guard.isItemWriteCurrent(writeToken, this.store.hostSelectionEpoch, this.rootEpoch)) {
+              this.setMemoryBusy(binding.item.id, false);
+              this.store.triggerHapticPreset('warning');
             }
           });
         }
@@ -2044,6 +2063,7 @@ export struct OrbitSettingsPluginsPage {
         return;
       }
       if (!this.canSettlePluginBinding(binding)) {
+        this.setToggling(pluginId, false);
         return;
       }
       this.setToggling(pluginId, false);
@@ -2055,6 +2075,11 @@ export struct OrbitSettingsPluginsPage {
         this.store.triggerHapticPreset('warning');
         this.errorText = res.errorDetail;
         this.loadPlugins();
+      }
+    }).catch((_err: Object): void => {
+      if (this.guard.isItemWriteCurrent(writeToken, this.store.hostSelectionEpoch, this.rootEpoch)) {
+        this.setToggling(pluginId, false);
+        this.store.triggerHapticPreset('warning');
       }
     });
   }

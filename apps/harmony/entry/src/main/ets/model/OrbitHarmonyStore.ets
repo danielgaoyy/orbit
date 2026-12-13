@@ -897,6 +897,11 @@ class OrbitStorePaVisitStorageAdapter implements OrbitPersonalAgentVisitStorage 
   }
 }
 
+interface ScopedSubagentCacheEntry {
+  sig: string;
+  entries: SessionSubagentEntryDto[];
+}
+
 @ObservedV2
 export class OrbitHarmonyStore {
   private static instance: OrbitHarmonyStore | null = null;
@@ -988,6 +993,10 @@ export class OrbitHarmonyStore {
   private readonly scopedTerminalGridByKey: Map<string, string> = new Map<string, string>();
   private draftSelectionByProvider: Map<string, DraftModelSelection> = new Map<string, DraftModelSelection>();
   private hasUserCustomizedDraftModel: boolean = false;
+  private cachedLocalNotificationCopy: LocalNotificationCopyStrings | null = null;
+  private readonly effortDescriptionCache: Map<string, string> = new Map<string, string>();
+  private readonly scopedSubagentsCache: Map<string, ScopedSubagentCacheEntry> =
+    new Map<string, ScopedSubagentCacheEntry>();
   private hostDefaultPrefsByHost: Map<string, OrbitHostDefaultAgentPrefs> = new Map<string, OrbitHostDefaultAgentPrefs>();
   @Trace public hostDefaultPrefsRevision: number = 0;
 
@@ -1385,7 +1394,10 @@ export class OrbitHarmonyStore {
   }
 
   private resolveLocalNotificationCopyStrings(): LocalNotificationCopyStrings {
-    return {
+    if (this.cachedLocalNotificationCopy !== null) {
+      return this.cachedLocalNotificationCopy;
+    }
+    const copy: LocalNotificationCopyStrings = {
       permissionTitle: this.resolveResourceText(
         $r('app.string.notify_permission_title'),
         DEFAULT_LOCAL_NOTIFICATION_COPY.permissionTitle
@@ -1427,6 +1439,8 @@ export class OrbitHarmonyStore {
         DEFAULT_LOCAL_NOTIFICATION_COPY.timerFiredBody
       )
     };
+    this.cachedLocalNotificationCopy = copy;
+    return copy;
   }
 
   private buildNotificationVisibilityContext(): NotificationVisibilityContext {
@@ -1466,7 +1480,10 @@ export class OrbitHarmonyStore {
   }
 
   private isBriefingSurfaceActive(): boolean {
-    if (this.showBriefingPanel || this.shellStore.modalRoute?.kind === 'pa_briefing') {
+    if (
+      (this.showBriefingPanel && this.isCurrentSessionPersonalAgent()) ||
+      this.shellStore.modalRoute?.kind === 'pa_briefing'
+    ) {
       return true;
     }
     if (this.isSidePanelActuallyVisible() && this.sidePanelStore.activeTab?.kind === 'briefing') {
@@ -2922,8 +2939,10 @@ export class OrbitHarmonyStore {
 
   public bindContext(ctx: common.Context): void {
     this.abilityContext = ctx;
+    this.cachedLocalNotificationCopy = null;
     setStageResourceResolver((res: Resource): string => this.resolveResourceText(res, ''));
     this.prefsStore.init(ctx);
+    this.primaryRouterHostId = this.prefsStore.getPrimaryRouterHostId();
     this.appCacheDir = ctx.cacheDir;
     OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
     this.appLanguage = normalizeOrbitAppLanguage(this.prefsStore.getAppLanguage());
@@ -3218,6 +3237,7 @@ export class OrbitHarmonyStore {
   }
 
   public onLocaleUpdated(): void {
+    this.cachedLocalNotificationCopy = null;
     invalidateStageResourceCache();
     clearStyledTextCaches();
   }
@@ -3377,6 +3397,8 @@ export class OrbitHarmonyStore {
       trimPromptImageCache();
     }
     clearStyledTextCaches();
+    this.scopedSubagentsCache.clear();
+    this.markdownPreviewCache.clear();
     this.diagramRenderCache.clear();
     this.diagramRenderOrder = [];
     if (!this.showGitDiffSheet && !this.showInlineDiffInspector) {
@@ -3415,6 +3437,8 @@ export class OrbitHarmonyStore {
       }
     });
     this.voiceController.cancel();
+    OrbitDiagramSvgCache.getInstance().dispose();
+    this.scopedSubagentsCache.clear();
     this.stageStore.dispose();
     this.sidePanelStore.dispose();
     this.composerStore.dispose();
@@ -4591,6 +4615,7 @@ export class OrbitHarmonyStore {
     this.selectedAgentId = agentId;
     this.stageStore.activateSession(hostId, agentId);
     try {
+      OrbitPerfProbe.setEnabled(true);
       OrbitPerfProbe.mark('perf.replay_started');
       this.bridge.debugReplayStageDeltasJson(hostId, agentId, framesJson);
       // 500 frames @ 40 fps = 12.5s; flush OrbitPerf metrics and release replay state after 15.5s.
@@ -7920,14 +7945,26 @@ export class OrbitHarmonyStore {
   }
 
   public effortDescriptionText(effort: string): string {
-    if (this.bridge !== null && effort.trim().length > 0) {
+    const clean = effort.trim();
+    if (clean.length === 0) {
+      return '';
+    }
+    const cached = this.effortDescriptionCache.get(clean);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (this.bridge !== null) {
       try {
-        return this.bridge.defaultEffortDescription(effort);
+        const desc = this.bridge.defaultEffortDescription(clean);
+        if (this.effortDescriptionCache.size < 32) {
+          this.effortDescriptionCache.set(clean, desc);
+        }
+        return desc;
       } catch (err) {
         orbitLogWarn('OrbitStore', 'defaultEffortDescription failed', err as Object);
       }
     }
-    return effort.length > 0 ? formatEffortLabel(effort) : '';
+    return formatEffortLabel(clean);
   }
 
   public resolveDefaultModelAndEffort(
@@ -12685,14 +12722,20 @@ export class OrbitHarmonyStore {
   }
 
   public finishVoiceDictation(): void {
+    this.stopVoiceTimer();
+    this.isVoiceRecording = false;
+    // Allow CoreSpeechKit to flush its trailing acoustic/LM buffer via `onResult(isLast)` /
+    // `onComplete` before finalizing, preventing silent truncation of the final spoken words.
+    if (this.voiceController.requestFinishGraceful(1200)) {
+      this.triggerHapticPreset('selection');
+      return;
+    }
     const scopeMatches =
       this.voiceOriginScopeKey.length === 0 ||
       (this.selectedHostId === this.voiceOriginHostId &&
         this.selectedAgentId === this.voiceOriginAgentId &&
         this.activeComposerDraftScopeKey() === this.voiceOriginScopeKey);
     const alreadyDelivered = this.voiceFinalDeliveredSeq === this.voiceSessionSeq;
-    // `voiceController.finish()` atomically consumes and clears `latestTranscript` so a late
-    // `onComplete` callback never double-appends the transcript (P0-07).
     const pending = this.voiceController.finish().trim();
     const fallbackInterim = alreadyDelivered ? '' : this.voiceInterimTranscript.trim();
     const candidate = pending.length > 0 ? pending : fallbackInterim;
@@ -12700,8 +12743,6 @@ export class OrbitHarmonyStore {
     this.voiceOriginHostId = '';
     this.voiceOriginAgentId = '';
     this.voiceOriginScopeKey = '';
-    this.stopVoiceTimer();
-    this.isVoiceRecording = false;
     this.voiceInterimTranscript = '';
     if (scopeMatches && candidate.length > 0) {
       const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
@@ -18676,21 +18717,33 @@ export class OrbitHarmonyStore {
    * - Merges `detail.provider_subagents` descriptors for both the target scope and nested managed descendants.
    * - Applies local archive filtering uniformly across insights entries, managed cards, and provider descriptors.
    */
+  public isSessionFocusedOnMainStage(hostId: string, agentId: string): boolean {
+    const cleanHost = hostId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanHost.length === 0 || cleanAgent.length === 0) {
+      return false;
+    }
+    return this.selectedHostId === cleanHost && this.selectedAgentId === cleanAgent;
+  }
+
   public getScopedSubagentsForSession(hostId: string, agentId: string): SessionSubagentEntryDto[] {
     const cleanRootHost = hostId.trim();
     const cleanRootAgent = agentId.trim();
     if (cleanRootHost.length === 0 || cleanRootAgent.length === 0) {
       return EMPTY_SUBAGENTS;
     }
-    const _rev =
-      this.fleetStore.hostDetailRevision +
-      this.providerSubagentRevision +
-      this.archivedSubagentKeys.length;
-    if (_rev < 0) {
-      return EMPTY_SUBAGENTS;
-    }
-
+    const hostRev = this.fleetStore.hostDetailRevision;
+    const provRev = this.providerSubagentRevision;
+    const archLen = this.archivedSubagentKeys.length;
     const sess = this.stageStore.getSession(cleanRootHost, cleanRootAgent);
+    const sessRev = sess !== null ? sess.revision : -1;
+    const sessTurnKey = sess !== null ? sess.activeTurnKey : '';
+    const cacheKey = `${cleanRootHost}::${cleanRootAgent}`;
+    const cacheSig = `${hostRev}|${provRev}|${archLen}|${sessRev}|${sessTurnKey}`;
+    const cached = this.scopedSubagentsCache.get(cacheKey);
+    if (cached !== undefined && cached.sig === cacheSig) {
+      return cached.entries;
+    }
     const rawList: SessionSubagentEntryDto[] = (
       sess !== null &&
       sess.insights !== null &&
@@ -18968,6 +19021,13 @@ export class OrbitHarmonyStore {
       }
     }
 
+    if (this.scopedSubagentsCache.size >= 32) {
+      this.scopedSubagentsCache.clear();
+    }
+    this.scopedSubagentsCache.set(cacheKey, {
+      sig: cacheSig,
+      entries: result
+    });
     return result;
   }
 
@@ -20261,9 +20321,17 @@ export class OrbitHarmonyStore {
     format: string,
     includeThinking: boolean,
     includeTools: boolean,
-    includeTimestamps: boolean
+    includeTimestamps: boolean,
+    hostId?: string,
+    agentId?: string
   ): ExportedTranscriptDto | null {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+    const targetHostId = hostId !== undefined && hostId.trim().length > 0
+      ? hostId.trim()
+      : this.selectedHostId;
+    const targetAgentId = agentId !== undefined && agentId.trim().length > 0
+      ? agentId.trim()
+      : this.selectedAgentId;
+    if (this.bridge === null || targetHostId.length === 0 || targetAgentId.length === 0) {
       return null;
     }
     try {
@@ -20274,8 +20342,8 @@ export class OrbitHarmonyStore {
         include_timestamps: includeTimestamps
       };
       const raw = this.bridge.exportAgentTranscriptJson(
-        this.selectedHostId,
-        this.selectedAgentId,
+        targetHostId,
+        targetAgentId,
         JSON.stringify(opts)
       );
       return JSON.parse(raw) as ExportedTranscriptDto;

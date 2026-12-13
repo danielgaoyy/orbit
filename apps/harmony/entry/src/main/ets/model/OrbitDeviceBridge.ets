@@ -131,13 +131,26 @@ export function triggerNativeHapticWithDriver(
   triggerTimeFallback(driver);
 }
 
+const hapticEffectSupportCache: Map<string, boolean> = new Map<string, boolean>();
+
 const DEFAULT_NATIVE_HAPTIC_DRIVER: OrbitNativeHapticDriver = {
   isAvailable: (): boolean => canIUse('SystemCapability.Sensors.MiscDevice'),
-  isSupportEffectSync: (effectId: string): boolean => vibrator.isSupportEffectSync(effectId),
+  isSupportEffectSync: (effectId: string): boolean => {
+    const cached = hapticEffectSupportCache.get(effectId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const supported = vibrator.isSupportEffectSync(effectId);
+    hapticEffectSupportCache.set(effectId, supported);
+    return supported;
+  },
   startPresetVibration: (effectId: string): Promise<void> =>
     vibrator.startVibration(
       { type: 'preset', effectId: effectId, count: 1 },
-      { id: 0, usage: 'touch' }
+      {
+        id: 0,
+        usage: effectId.startsWith('haptic.notice.') ? 'notification' : 'touch'
+      }
     ),
   startTimeVibration: (durationMs: number): Promise<void> =>
     vibrator.startVibration(
@@ -565,9 +578,20 @@ export async function readUriBytesAsync(
       const mb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
       throw new Error(`Attachment exceeds ${mb} MB limit.`);
     }
-    const buf = new ArrayBuffer(stat.size);
-    const bytesRead = await fileIo.read(file.fd, buf);
-    const bytes = new Uint8Array(buf, 0, bytesRead);
+    const totalSize = stat.size;
+    const out = new Uint8Array(totalSize);
+    const chunkBuf = new ArrayBuffer(Math.min(totalSize, 256 * 1024));
+    let offset = 0;
+    while (offset < totalSize) {
+      const toRead = Math.min(chunkBuf.byteLength, totalSize - offset);
+      const readLen = await fileIo.read(file.fd, chunkBuf, { offset: offset, length: toRead });
+      if (readLen <= 0) {
+        break;
+      }
+      out.set(new Uint8Array(chunkBuf, 0, readLen), offset);
+      offset += readLen;
+    }
+    const bytes = offset === totalSize ? out : out.subarray(0, offset);
     return {
       filename: resolvedName,
       mimeType: resolvedMime,

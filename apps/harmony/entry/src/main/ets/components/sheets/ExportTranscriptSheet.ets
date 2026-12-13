@@ -37,6 +37,7 @@ const EXPORT_PREVIEW_MAX_CHARS: number = 4000;
 export struct ExportTranscriptSheet {
   @Param hostId: string = '';
   @Param agentId: string = '';
+  @Event onClose: () => void = (): void => {};
 
   @Local private selectedFormat: string = 'markdown';
   @Local private includeThinking: boolean = false;
@@ -84,12 +85,18 @@ export struct ExportTranscriptSheet {
     }, 0);
   }
 
+  private dismissSheet(): void {
+    this.onClose();
+  }
+
   private regeneratePreview(): void {
     const res = this.store.exportCurrentSessionTranscript(
       this.selectedFormat,
       this.includeThinking,
       this.includeToolCalls,
-      this.includeTimestamps
+      this.includeTimestamps,
+      this.hostId,
+      this.agentId
     );
     this.previewResult = res;
     if (res === null) {
@@ -166,7 +173,7 @@ export struct ExportTranscriptSheet {
           : '',
         onClose: (): void => {
           dismissHarmonyKeyboard(this.getUIContext());
-          this.store.showExportTranscriptSheet = false;
+          this.dismissSheet();
         }
       })
 
@@ -390,7 +397,7 @@ export struct ExportTranscriptSheet {
                 this.previewResult.content,
                 $r('app.string.export_copied_filename', this.previewResult.suggested_filename)
               );
-              this.store.showExportTranscriptSheet = false;
+              this.dismissSheet();
             }
           })
       }

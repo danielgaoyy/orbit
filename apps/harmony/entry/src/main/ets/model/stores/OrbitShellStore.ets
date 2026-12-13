@@ -577,6 +577,8 @@ export class OrbitShellStore {
   @Trace public foldPosture: string = 'unknown';
   @Trace public breakpoint: OrbitBreakpoint = 'sm';
   @Trace public reducedMotion: boolean = false;
+  @Trace public fontSizeScale: number = 1.0;
+  @Trace public fontWeightScale: number = 1.0;
 
   // External keyboard focus arbitration
   @Trace public isTextInputFocused: boolean = false;
@@ -784,6 +786,21 @@ export class OrbitShellStore {
   public setReducedMotion(enabled: boolean): void {
     if (this.reducedMotion !== enabled) {
       this.reducedMotion = enabled;
+    }
+  }
+
+  public updateFontConfiguration(sizeScale?: number, weightScale?: number): void {
+    if (sizeScale !== undefined && Number.isFinite(sizeScale) && sizeScale > 0) {
+      const clampedSize = Math.max(0.85, Math.min(2.0, sizeScale));
+      if (Math.abs(this.fontSizeScale - clampedSize) > 0.001) {
+        this.fontSizeScale = clampedSize;
+      }
+    }
+    if (weightScale !== undefined && Number.isFinite(weightScale) && weightScale > 0) {
+      const clampedWeight = Math.max(0.5, Math.min(2.0, weightScale));
+      if (Math.abs(this.fontWeightScale - clampedWeight) > 0.001) {
+        this.fontWeightScale = clampedWeight;
+      }
     }
   }
 

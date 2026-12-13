@@ -379,10 +379,10 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   shadowFab: $r('app.color.orbit_shadow_fab'),
   shadowPopover: $r('app.color.orbit_shadow_popover'),
   tintPrimaryHex: '#FF14161D',
-  tintMutedHex: '#FF6E7487',
-  tintDirectHex: '#FF0F7B55',
-  tintWarningHex: '#FFB45309',
-  tintDangerHex: '#FFC8283B',
+  tintMutedHex: '#FF606678',
+  tintDirectHex: '#FF0D6E4C',
+  tintWarningHex: '#FF9A4407',
+  tintDangerHex: '#FFB91C32',
   statusBarContentHex: '#14161D'
 };
 
@@ -449,7 +449,7 @@ const SHARED_NATIVE_COLORS_DARK: OrbitThemePalette = {
   shadowFab: $r('app.color.orbit_shadow_fab'),
   shadowPopover: $r('app.color.orbit_shadow_popover'),
   tintPrimaryHex: '#FFF1F2F7',
-  tintMutedHex: '#FF83889C',
+  tintMutedHex: '#FF9197AB',
   tintDirectHex: '#FF3ED598',
   tintWarningHex: '#FFF5B749',
   tintDangerHex: '#FFF87171',
@@ -721,8 +721,19 @@ export function orbitNativeMenuOptions(
     hapticFeedbackMode: hapticFeedbackMode
   };
   if (onClose !== undefined) {
-    opts.aboutToDisappear = onClose;
-    opts.onDisappear = onClose;
+    let closed = false;
+    const closeOnce = (): void => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      onClose();
+    };
+    opts.aboutToAppear = (): void => {
+      closed = false;
+    };
+    opts.aboutToDisappear = closeOnce;
+    opts.onDisappear = closeOnce;
   }
   return opts;
 }
@@ -735,14 +746,25 @@ export function orbitNativeContextMenuOptions(
   onClose: () => void,
   previewRadius: Length = OrbitTokens.RADIUS_MD
 ): ContextMenuOptions {
+  let closed = false;
+  const closeOnce = (): void => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    onClose();
+  };
   return {
     preview: MenuPreviewMode.IMAGE,
     previewBorderRadius: previewRadius,
     borderRadius: $r('sys.float.corner_radius_level10'),
     backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
     hapticFeedbackMode: HapticFeedbackMode.AUTO,
-    aboutToDisappear: onClose,
-    onDisappear: onClose
+    aboutToAppear: (): void => {
+      closed = false;
+    },
+    aboutToDisappear: closeOnce,
+    onDisappear: closeOnce
   };
 }
 

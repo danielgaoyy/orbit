@@ -50,6 +50,7 @@ const LOCAL_SEARCH_DEBOUNCE_MS: number = 180;
 @ComponentV2
 export struct GlobalSearchSheet {
   @Param initialAgentId: string = '';
+  @Event onClose: () => void = (): void => {};
   @Local private queryText: string = '';
   @Local private scopedHostId: string = '';
   @Local private scopedAgentId: string = '';
@@ -222,7 +223,7 @@ export struct GlobalSearchSheet {
           this.clearSearchDebounce();
           this.store.shellStore.setTextInputFocused(false);
           dismissHarmonyKeyboard(this.getUIContext());
-          this.store.showGlobalSearchSheet = false;
+          this.onClose();
         }
       })
 

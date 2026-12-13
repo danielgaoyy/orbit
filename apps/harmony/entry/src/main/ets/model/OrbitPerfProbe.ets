@@ -118,6 +118,25 @@ export class OrbitPerfProbe {
   private static readonly sortScratch: Float64Array = new Float64Array(PERF_RING_CAPACITY);
   private static lastFlushMs: number = 0;
   private static originUs: number = 0;
+  // Disabled by default in production so periodic 512-sample Shell sorts and 256 synchronous
+  // hilog IPC calls never cause 10-second jank spikes on the 120Hz ArkUI main thread.
+  // Perf replay (`scheduleDebugStageReplay`) explicitly enables collection.
+  private static enabled: boolean = false;
+  private static nextTaskId: number = 1;
+
+  public static isEnabled(): boolean {
+    return OrbitPerfProbe.enabled;
+  }
+
+  public static setEnabled(enabled: boolean): void {
+    OrbitPerfProbe.enabled = enabled;
+  }
+
+  public static allocTaskId(): number {
+    const id = OrbitPerfProbe.nextTaskId;
+    OrbitPerfProbe.nextTaskId = id >= 0x7fffffff ? 1 : id + 1;
+    return id;
+  }
 
   private static getOrCreateBucket(name: string): OrbitPerfBucket | null {
     const existing = OrbitPerfProbe.buckets.get(name);
@@ -142,10 +161,16 @@ export class OrbitPerfProbe {
   }
 
   public static nowUs(): number {
+    if (!OrbitPerfProbe.enabled) {
+      return 0;
+    }
     return monotonicNowUs();
   }
 
-  public static begin(name: string): void {
+  public static begin(name: string, taskId: number = 0): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     OrbitPerfProbe.ensureClockInitialized(nowUs);
     const bucket = OrbitPerfProbe.getOrCreateBucket(name);
@@ -153,17 +178,20 @@ export class OrbitPerfProbe {
       bucket.pushStart(nowUs);
     }
     try {
-      hiTraceMeter.startTrace(name, 0);
+      hiTraceMeter.startTrace(name, taskId);
     } catch (_err) {
       // Ignore when HiTrace is unavailable
     }
   }
 
-  public static end(name: string, payloadBytes: number): void {
+  public static end(name: string, payloadBytes: number, taskId: number = 0): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     OrbitPerfProbe.ensureClockInitialized(nowUs);
     try {
-      hiTraceMeter.finishTrace(name, 0);
+      hiTraceMeter.finishTrace(name, taskId);
     } catch (_err) {
       // Ignore when HiTrace is unavailable
     }
@@ -177,6 +205,9 @@ export class OrbitPerfProbe {
   }
 
   public static mark(name: string): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     if (name === COLD_CREATE_START_MARK || OrbitPerfProbe.originUs === 0) {
       OrbitPerfProbe.originUs = nowUs;
@@ -200,6 +231,9 @@ export class OrbitPerfProbe {
   }
 
   public static tick(name: string, micros: number): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     OrbitPerfProbe.ensureClockInitialized(nowUs);
     const bucket = OrbitPerfProbe.getOrCreateBucket(name);
@@ -210,6 +244,9 @@ export class OrbitPerfProbe {
   }
 
   public static recordBytes(name: string, payloadBytes: number): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     OrbitPerfProbe.ensureClockInitialized(nowUs);
     const bucket = OrbitPerfProbe.getOrCreateBucket(name);
@@ -220,6 +257,9 @@ export class OrbitPerfProbe {
   }
 
   public static count(name: string, delta: number = 1): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowUs = monotonicNowUs();
     OrbitPerfProbe.ensureClockInitialized(nowUs);
     const bucket = OrbitPerfProbe.getOrCreateBucket(name);
@@ -230,6 +270,9 @@ export class OrbitPerfProbe {
   }
 
   public static flushIfDue(): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     const nowMs = monotonicNowMs();
     if (OrbitPerfProbe.lastFlushMs === 0) {
       OrbitPerfProbe.lastFlushMs = nowMs;
@@ -242,6 +285,9 @@ export class OrbitPerfProbe {
   }
 
   public static flushNow(): void {
+    if (!OrbitPerfProbe.enabled) {
+      return;
+    }
     OrbitPerfProbe.lastFlushMs = monotonicNowMs();
     OrbitPerfProbe.buckets.forEach((bucket: OrbitPerfBucket, name: string): void => {
       if (bucket.sampleCount === 0 && bucket.totalCalls === 0) {

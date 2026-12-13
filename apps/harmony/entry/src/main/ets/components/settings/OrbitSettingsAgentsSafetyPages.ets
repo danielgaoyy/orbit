@@ -604,7 +604,7 @@ export struct OrbitSettingsAgentsModelsPage {
     const capturedVisibleEpoch = this.visibleEpoch;
     const token = this.guard.beginLoad(
       target,
-      'acp_refresh',
+      'acp',
       this.store.hostSelectionEpoch,
       this.rootEpoch
     );
@@ -612,21 +612,32 @@ export struct OrbitSettingsAgentsModelsPage {
     if (showErrors) {
       this.errorText = '';
     }
-    const res = await this.store.refreshAcpRegistryScoped(target, null);
-    if (
-      !this.pageMounted ||
-      !this.pageVisible ||
-      capturedVisibleEpoch !== this.visibleEpoch ||
-      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-    ) {
-      return;
-    }
-    this.loadingRegistry = false;
-    if (res.ok && res.data !== null) {
-      this.acpAgents = res.data;
-      this.errorText = '';
-    } else if (showErrors) {
-      this.errorText = res.errorDetail;
+    try {
+      const res = await this.store.refreshAcpRegistryScoped(target, null);
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        capturedVisibleEpoch !== this.visibleEpoch ||
+        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.loadingRegistry = false;
+      if (res.ok && res.data !== null) {
+        this.acpAgents = res.data;
+        this.errorText = '';
+      } else if (showErrors) {
+        this.errorText = res.errorDetail;
+      }
+    } catch (_err) {
+      if (
+        this.pageMounted &&
+        this.pageVisible &&
+        capturedVisibleEpoch === this.visibleEpoch &&
+        this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.loadingRegistry = false;
+      }
     }
   }
 
@@ -760,6 +771,15 @@ export struct OrbitSettingsAgentsModelsPage {
         }
         this.store.triggerHapticPreset('warning');
       }
+    }).catch((_err: Object): void => {
+      if (
+        this.pageMounted &&
+        this.testingAgentId === agentId &&
+        this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.testingAgentId = '';
+        this.store.triggerHapticPreset('warning');
+      }
     });
   }
 
@@ -820,6 +840,14 @@ export struct OrbitSettingsAgentsModelsPage {
         this.customFormError = res.errorDetail;
         this.store.triggerHapticPreset('warning');
       }
+    }).catch((_err: Object): void => {
+      if (
+        this.pageMounted &&
+        this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.savingCustom = false;
+        this.store.triggerHapticPreset('warning');
+      }
     });
   }
 
@@ -849,6 +877,14 @@ export struct OrbitSettingsAgentsModelsPage {
         this.store.triggerHapticPreset('warning');
       } else {
         this.errorText = res.errorDetail;
+        this.store.triggerHapticPreset('warning');
+      }
+    }).catch((_err: Object): void => {
+      if (
+        this.pageMounted &&
+        this.pageVisible &&
+        this.guard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
         this.store.triggerHapticPreset('warning');
       }
     });
@@ -2117,20 +2153,31 @@ export struct OrbitSettingsPermissionsGuardianPage {
     }
     this.loadingGuardian = true;
     this.guardianError = '';
-    const res = await this.store.getGuardianConfigScoped(target);
-    if (
-      !this.pageMounted ||
-      !this.pageVisible ||
-      capturedVisibleEpoch !== this.visibleEpoch ||
-      !this.guardianGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-    ) {
-      return;
-    }
-    this.loadingGuardian = false;
-    if (res.ok && res.data !== null) {
-      this.guardian = res.data;
-    } else {
-      this.guardianError = res.errorDetail;
+    try {
+      const res = await this.store.getGuardianConfigScoped(target);
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        capturedVisibleEpoch !== this.visibleEpoch ||
+        !this.guardianGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.loadingGuardian = false;
+      if (res.ok && res.data !== null) {
+        this.guardian = res.data;
+      } else {
+        this.guardianError = res.errorDetail;
+      }
+    } catch (_err) {
+      if (
+        this.pageMounted &&
+        this.pageVisible &&
+        capturedVisibleEpoch === this.visibleEpoch &&
+        this.guardianGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.loadingGuardian = false;
+      }
     }
   }
 
@@ -2176,6 +2223,14 @@ export struct OrbitSettingsPermissionsGuardianPage {
         this.guardianError = res.errorDetail;
         this.store.triggerHapticPreset('warning');
       }
+    }).catch((_err: Object): void => {
+      if (
+        this.pageMounted &&
+        this.guardianGuard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.savingGuardian = false;
+        this.store.triggerHapticPreset('warning');
+      }
     });
   }
 
@@ -2218,20 +2273,31 @@ export struct OrbitSettingsPermissionsGuardianPage {
     }
     this.loadingRules = true;
     this.rulesError = '';
-    const res = await this.store.listPermissionRulesScoped(target, null);
-    if (
-      !this.pageMounted ||
-      !this.pageVisible ||
-      capturedVisibleEpoch !== this.visibleEpoch ||
-      !this.rulesGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-    ) {
-      return;
-    }
-    this.loadingRules = false;
-    if (res.ok && res.data !== null) {
-      this.rules = res.data;
-    } else {
-      this.rulesError = res.errorDetail;
+    try {
+      const res = await this.store.listPermissionRulesScoped(target, null);
+      if (
+        !this.pageMounted ||
+        !this.pageVisible ||
+        capturedVisibleEpoch !== this.visibleEpoch ||
+        !this.rulesGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        return;
+      }
+      this.loadingRules = false;
+      if (res.ok && res.data !== null) {
+        this.rules = res.data;
+      } else {
+        this.rulesError = res.errorDetail;
+      }
+    } catch (_err) {
+      if (
+        this.pageMounted &&
+        this.pageVisible &&
+        capturedVisibleEpoch === this.visibleEpoch &&
+        this.rulesGuard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.loadingRules = false;
+      }
     }
   }
 
@@ -2280,6 +2346,14 @@ export struct OrbitSettingsPermissionsGuardianPage {
         void this.loadRules();
       } else {
         this.ruleFormError = res.errorDetail;
+        this.store.triggerHapticPreset('warning');
+      }
+    }).catch((_err: Object): void => {
+      if (
+        this.pageMounted &&
+        this.rulesGuard.isItemWriteCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+      ) {
+        this.savingRule = false;
         this.store.triggerHapticPreset('warning');
       }
     });
@@ -2351,6 +2425,14 @@ export struct OrbitSettingsPermissionsGuardianPage {
               this.rules = this.rules.filter((r: PermissionRuleRecordDto): boolean => r.id !== snap.itemId);
             } else {
               this.rulesError = res.errorDetail;
+              this.store.triggerHapticPreset('warning');
+            }
+          }).catch((_err: Object): void => {
+            if (
+              this.pageMounted &&
+              this.pageVisible &&
+              this.rulesGuard.isItemWriteCurrent(writeToken, this.store.hostSelectionEpoch, this.rootEpoch)
+            ) {
               this.store.triggerHapticPreset('warning');
             }
           });

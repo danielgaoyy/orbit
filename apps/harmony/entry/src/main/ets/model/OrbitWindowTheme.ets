@@ -31,8 +31,30 @@ export function resetCachedWindowDensityPx(): void {
   cachedFallbackDensityPx = 0;
 }
 
+const WINDOW_BG_LIGHT_HEX: string = '#FCFCFE';
+const WINDOW_BG_DARK_HEX: string = '#17181E';
+let boundWindowContentLoaded: boolean = false;
+
+export function orbitMarkThemeWindowContentLoaded(loaded: boolean): void {
+  boundWindowContentLoaded = loaded;
+}
+
+export function orbitApplyWindowBackground(isDark: boolean): void {
+  if (boundMainWindow === null || !boundWindowContentLoaded) {
+    return;
+  }
+  try {
+    boundMainWindow.setWindowBackgroundColor(isDark ? WINDOW_BG_DARK_HEX : WINDOW_BG_LIGHT_HEX);
+  } catch (err) {
+    orbitLogWarn('OrbitWindowTheme', 'setWindowBackgroundColor failed', err as Object);
+  }
+}
+
 export function orbitBindThemeWindow(win: window.Window | null): void {
   boundMainWindow = win;
+  if (win === null) {
+    boundWindowContentLoaded = false;
+  }
   resetCachedWindowDensityPx();
   if (win !== null) {
     try {
@@ -190,7 +212,9 @@ export function orbitApplyWindowSystemBars(isDark: boolean): void {
     statusBarColor: '#00000000',
     navigationBarColor: '#00000000',
     statusBarContentColor: contentHex,
-    navigationBarContentColor: contentHex
+    navigationBarContentColor: contentHex,
+    enableStatusBarAnimation: true,
+    enableNavigationBarAnimation: true
   };
 
   if (testSystemBarSetter !== null) {
@@ -207,6 +231,8 @@ export function orbitApplyWindowSystemBars(isDark: boolean): void {
   if (boundMainWindow === null) {
     return;
   }
+
+  orbitApplyWindowBackground(isDark);
 
   // `setWindowSystemBarProperties` is unavailable on 2in1 free-window devices; guard explicitly.
   if (

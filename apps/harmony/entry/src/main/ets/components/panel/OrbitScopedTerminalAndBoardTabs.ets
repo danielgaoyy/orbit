@@ -277,6 +277,7 @@ function joinCellRange(cells: OrbitScopedTerminalCell[], start: number, end: num
 export struct OrbitScopedTerminalTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private activeSlot: number = 1;
   @Local private screen: TerminalScreenDto | null = null;

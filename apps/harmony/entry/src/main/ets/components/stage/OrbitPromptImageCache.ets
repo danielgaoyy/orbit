@@ -86,10 +86,12 @@ const recentSentTurns: OrbitRecentSentTurnImagesRecord[] = [];
 let diskCacheDir: string = '';
 let diskWriteCounter: number = 0;
 let totalDiskBytes: number = 0;
+let inFlightDiskInit: Promise<void> | null = null;
 const diskLru: Map<string, OrbitDiskImageRecord> = new Map<string, OrbitDiskImageRecord>();
 const diskLruByKeyHash: Map<string, string> = new Map<string, string>();
 const inFlightDiskTmpNames: Set<string> = new Set<string>();
 let sharedUtf8Encoder: util.TextEncoder | null = null;
+let sharedBase64Helper: util.Base64Helper | null = null;
 
 function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
@@ -346,16 +348,6 @@ function extractKeyHashFromDiskName(fileName: string): string {
   return dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
 }
 
-function tryUnlinkSync(path: string): void {
-  try {
-    if (fileIo.accessSync(path)) {
-      fileIo.unlinkSync(path);
-    }
-  } catch (_err) {
-    // Best-effort cache file cleanup.
-  }
-}
-
 async function tryUnlinkAsync(path: string): Promise<void> {
   try {
     if (await fileIo.access(path)) {
@@ -371,26 +363,6 @@ async function fileExistsAsync(path: string): Promise<boolean> {
     return await fileIo.access(path);
   } catch (_err) {
     return false;
-  }
-}
-
-function ensureDirExistsSync(dirPath: string): boolean {
-  try {
-    if (!fileIo.accessSync(dirPath)) {
-      fileIo.mkdirSync(dirPath);
-    }
-    return true;
-  } catch (_err) {
-    try {
-      fileIo.mkdirSync(dirPath);
-      return true;
-    } catch (_mkErr) {
-      try {
-        return fileIo.accessSync(dirPath);
-      } catch (_accErr) {
-        return false;
-      }
-    }
   }
 }
 
@@ -447,7 +419,7 @@ async function writeAllBytesAsync(fd: number, bytes: Uint8Array): Promise<void> 
   }
 }
 
-function decodeBase64ImageBytes(rawBase64: string): Uint8Array | null {
+async function decodeBase64ImageBytesAsync(rawBase64: string): Promise<Uint8Array | null> {
   const trimmed: string = rawBase64.trim();
   if (trimmed.length === 0) {
     return null;
@@ -459,8 +431,10 @@ function decodeBase64ImageBytes(rawBase64: string): Uint8Array | null {
     return null;
   }
   try {
-    const helper: util.Base64Helper = new util.Base64Helper();
-    const bytes: Uint8Array = helper.decodeSync(clean);
+    if (sharedBase64Helper === null) {
+      sharedBase64Helper = new util.Base64Helper();
+    }
+    const bytes: Uint8Array = await sharedBase64Helper.decode(clean);
     return bytes.byteLength > 0 ? bytes : null;
   } catch (_err) {
     return null;
@@ -549,68 +523,120 @@ export function initPromptImageDiskCache(cacheDir: string): void {
   if (diskCacheDir === targetDir) {
     return;
   }
-  if (!ensureDirExistsSync(targetDir)) {
-    return;
-  }
   diskCacheDir = targetDir;
   diskLru.clear();
   diskLruByKeyHash.clear();
   totalDiskBytes = 0;
 
-  let names: string[] = [];
-  try {
-    names = fileIo.listFileSync(targetDir);
-  } catch (_err) {
-    return;
-  }
-
-  const scanned: OrbitDiskScanItem[] = [];
-  for (let i = 0; i < names.length; i++) {
-    const name: string = names[i];
-    const fullPath: string = `${targetDir}/${name}`;
-    if (name.indexOf('.tmp.') >= 0 || name.endsWith('.tmp')) {
-      if (!inFlightDiskTmpNames.has(name)) {
-        tryUnlinkSync(fullPath);
-      }
-      continue;
-    }
+  let finished = false;
+  let initTask: Promise<void> | null = null;
+  initTask = (async (): Promise<void> => {
     try {
-      const st: fileIo.Stat = fileIo.statSync(fullPath);
-      const sizeBytes: number = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
-      const mtime: number = Number.isFinite(st.mtime) ? st.mtime : 0;
-      scanned.push({
-        filePath: fullPath,
-        keyHash: extractKeyHashFromDiskName(name),
-        sizeBytes: sizeBytes,
-        mtime: mtime
-      });
-    } catch (_statErr) {
-      // Skip unreadable/disappeared entries during startup scan.
+      await ensureDirExistsAsync(targetDir);
+      if (diskCacheDir !== targetDir) {
+        return;
+      }
+      let names: string[] = [];
+      try {
+        names = await fileIo.listFile(targetDir);
+      } catch (_err) {
+        return;
+      }
+      if (diskCacheDir !== targetDir) {
+        return;
+      }
+
+      const scanned: OrbitDiskScanItem[] = [];
+      const tmpPathsToUnlink: string[] = [];
+      const statCandidates: string[] = [];
+      for (let i = 0; i < names.length; i++) {
+        const name: string = names[i];
+        const fullPath: string = `${targetDir}/${name}`;
+        if (name.indexOf('.tmp.') >= 0 || name.endsWith('.tmp')) {
+          if (!inFlightDiskTmpNames.has(name)) {
+            tmpPathsToUnlink.push(fullPath);
+          }
+          continue;
+        }
+        statCandidates.push(name);
+      }
+
+      for (let i = 0; i < tmpPathsToUnlink.length; i++) {
+        void tryUnlinkAsync(tmpPathsToUnlink[i]);
+      }
+
+      const STAT_BATCH_SIZE: number = 8;
+      for (let start = 0; start < statCandidates.length; start += STAT_BATCH_SIZE) {
+        if (diskCacheDir !== targetDir) {
+          return;
+        }
+        const batchEnd = Math.min(statCandidates.length, start + STAT_BATCH_SIZE);
+        const batchPromises: Promise<OrbitDiskScanItem | null>[] = [];
+        for (let i = start; i < batchEnd; i++) {
+          const name: string = statCandidates[i];
+          const fullPath: string = `${targetDir}/${name}`;
+          batchPromises.push(
+            fileIo.stat(fullPath).then((st: fileIo.Stat): OrbitDiskScanItem => {
+              const sizeBytes: number = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
+              const mtime: number = Number.isFinite(st.mtime) ? st.mtime : 0;
+              return {
+                filePath: fullPath,
+                keyHash: extractKeyHashFromDiskName(name),
+                sizeBytes: sizeBytes,
+                mtime: mtime
+              };
+            }).catch((): OrbitDiskScanItem | null => null)
+          );
+        }
+        const results = await Promise.all(batchPromises);
+        for (let i = 0; i < results.length; i++) {
+          const item = results[i];
+          if (item !== null) {
+            scanned.push(item);
+          }
+        }
+      }
+
+      if (diskCacheDir !== targetDir) {
+        return;
+      }
+
+      scanned.sort((a: OrbitDiskScanItem, b: OrbitDiskScanItem): number => a.mtime - b.mtime);
+
+      for (let i = 0; i < scanned.length; i++) {
+        const item: OrbitDiskScanItem = scanned[i];
+        const prevPath: string | undefined = diskLruByKeyHash.get(item.keyHash);
+        if (prevPath !== undefined && prevPath !== item.filePath) {
+          removeDiskRecord(prevPath);
+          void tryUnlinkAsync(prevPath);
+        }
+        if (!diskLru.has(item.filePath)) {
+          diskLru.set(item.filePath, {
+            filePath: item.filePath,
+            keyHash: item.keyHash,
+            sizeBytes: item.sizeBytes,
+            resolvedPath: ''
+          });
+          diskLruByKeyHash.set(item.keyHash, item.filePath);
+          totalDiskBytes += item.sizeBytes;
+        }
+      }
+
+      const evicted: string[] = collectDiskEvictions();
+      for (let i = 0; i < evicted.length; i++) {
+        void tryUnlinkAsync(evicted[i]);
+      }
+    } catch (_initErr) {
+      // Best-effort async startup disk scan; fallback data URI remains operational.
+    } finally {
+      finished = true;
+      if (initTask !== null && inFlightDiskInit === initTask) {
+        inFlightDiskInit = null;
+      }
     }
-  }
-
-  scanned.sort((a: OrbitDiskScanItem, b: OrbitDiskScanItem): number => a.mtime - b.mtime);
-
-  for (let i = 0; i < scanned.length; i++) {
-    const item: OrbitDiskScanItem = scanned[i];
-    const prevPath: string | undefined = diskLruByKeyHash.get(item.keyHash);
-    if (prevPath !== undefined && prevPath !== item.filePath) {
-      removeDiskRecord(prevPath);
-      tryUnlinkSync(prevPath);
-    }
-    diskLru.set(item.filePath, {
-      filePath: item.filePath,
-      keyHash: item.keyHash,
-      sizeBytes: item.sizeBytes,
-      resolvedPath: ''
-    });
-    diskLruByKeyHash.set(item.keyHash, item.filePath);
-    totalDiskBytes += item.sizeBytes;
-  }
-
-  const evicted: string[] = collectDiskEvictions();
-  for (let i = 0; i < evicted.length; i++) {
-    tryUnlinkSync(evicted[i]);
+  })();
+  if (!finished) {
+    inFlightDiskInit = initTask;
   }
 }
 
@@ -620,11 +646,14 @@ async function writePromptImageToDiskAsync(
   mimeType: string,
   resolvedPath: string
 ): Promise<string | null> {
+  if (inFlightDiskInit !== null) {
+    await inFlightDiskInit;
+  }
   const activeDir: string = diskCacheDir;
   if (activeDir.length === 0) {
     return null;
   }
-  const bytes: Uint8Array | null = decodeBase64ImageBytes(base64Content);
+  const bytes: Uint8Array | null = await decodeBase64ImageBytesAsync(base64Content);
   if (bytes === null || bytes.byteLength > PROMPT_IMAGE_DISK_CACHE_MAX_BYTES) {
     return null;
   }
@@ -650,12 +679,11 @@ async function writePromptImageToDiskAsync(
     } finally {
       await fileIo.close(fd.fd);
     }
-    await fileIo.rename(tmpPath, targetPath);
-
     if (diskCacheDir !== activeDir) {
-      await tryUnlinkAsync(targetPath);
+      await tryUnlinkAsync(tmpPath);
       return null;
     }
+    await fileIo.rename(tmpPath, targetPath);
 
     const prevForKey: string | undefined = diskLruByKeyHash.get(keyHash);
     if (prevForKey !== undefined && prevForKey !== targetPath) {
@@ -688,12 +716,16 @@ async function writePromptImageToDiskAsync(
 
 async function lookupDiskCachedPromptImageAsync(
   cacheKey: string,
-  fallbackPath: string
+  fallbackPath: string,
+  precomputedKeyHash?: string
 ): Promise<OrbitPromptImageEntry | null> {
+  if (inFlightDiskInit !== null) {
+    await inFlightDiskInit;
+  }
   if (diskCacheDir.length === 0) {
     return null;
   }
-  const keyHash: string = computeSha1Hex(cacheKey);
+  const keyHash: string = precomputedKeyHash !== undefined ? precomputedKeyHash : computeSha1Hex(cacheKey);
   const filePath: string | undefined = diskLruByKeyHash.get(keyHash);
   if (filePath === undefined) {
     return null;
@@ -898,6 +930,7 @@ export function invalidatePromptImageCacheEntry(
   }
   const key: string = buildCacheKey(cleanHost, cleanPath, cwd);
   bumpKeyEpoch(key);
+  inflightLoads.delete(key);
   deleteCachedKey(key);
   removeDiskEntryForCacheKey(key);
 }
@@ -921,6 +954,7 @@ export function markPromptImageCacheError(
   }
   const key: string = buildCacheKey(cleanHost, cleanPath, cwd);
   bumpKeyEpoch(key);
+  inflightLoads.delete(key);
   removeDiskEntryForCacheKey(key);
   const safeTtl: number = Number.isFinite(ttlMs) ? Math.max(1000, Math.floor(ttlMs)) : ERROR_CACHE_TTL_MS;
   const expiresAtMs: number = detailStatus === 'too_large' ? 0 : Date.now() + safeTtl;
@@ -1108,11 +1142,17 @@ export async function loadPromptImage(
   let loadPromise: Promise<OrbitPromptImageEntry> | undefined = undefined;
   const runLoad = async (): Promise<OrbitPromptImageEntry> => {
     try {
-      if (diskCacheDir.length > 0 && diskLruByKeyHash.has(computeSha1Hex(key))) {
-        const diskHit: OrbitPromptImageEntry | null = await lookupDiskCachedPromptImageAsync(key, cleanPath);
-        if (diskHit !== null && getKeyEpoch(key) === startEpoch) {
-          setCachedEntry(key, diskHit);
-          return diskHit;
+      if (inFlightDiskInit !== null) {
+        await inFlightDiskInit;
+      }
+      if (diskCacheDir.length > 0) {
+        const keyHash: string = computeSha1Hex(key);
+        if (diskLruByKeyHash.has(keyHash)) {
+          const diskHit: OrbitPromptImageEntry | null = await lookupDiskCachedPromptImageAsync(key, cleanPath, keyHash);
+          if (diskHit !== null && getKeyEpoch(key) === startEpoch) {
+            setCachedEntry(key, diskHit);
+            return diskHit;
+          }
         }
       }
 

@@ -135,6 +135,16 @@ export class OrbitVoiceInputController {
     return this.isListening;
   }
 
+  private activeCallbacks: OrbitVoiceCallbacks | null = null;
+  private finishFallbackTimerId: number = -1;
+
+  private clearFinishFallbackTimer(): void {
+    if (this.finishFallbackTimerId !== -1) {
+      clearTimeout(this.finishFallbackTimerId);
+      this.finishFallbackTimerId = -1;
+    }
+  }
+
   private consumeFinalTranscript(sessionId: string): string {
     if (sessionId.length === 0 || this.finalDeliveredForSession === sessionId) {
       return '';
@@ -267,6 +277,8 @@ export class OrbitVoiceInputController {
         this.sessionCounter += 1;
         const mySessionId = `orbit_voice_${Date.now()}_${this.sessionCounter}`;
         this.engine = eng;
+        this.clearFinishFallbackTimer();
+        this.activeCallbacks = callbacks;
         this.latestTranscript = '';
         this.finalDeliveredForSession = '';
         this.activeSessionId = mySessionId;
@@ -297,6 +309,7 @@ export class OrbitVoiceInputController {
               callbacks.onPartialResult(text);
             }
             if (result.isLast) {
+              this.clearFinishFallbackTimer();
               this.isListening = false;
               callbacks.onStateChanged(false);
               const finalVal = this.consumeFinalTranscript(mySessionId);
@@ -309,6 +322,7 @@ export class OrbitVoiceInputController {
             if (mySessionId !== this.activeSessionId) {
               return;
             }
+            this.clearFinishFallbackTimer();
             this.isListening = false;
             callbacks.onStateChanged(false);
             const finalVal = this.consumeFinalTranscript(mySessionId);
@@ -321,6 +335,7 @@ export class OrbitVoiceInputController {
             if (mySessionId !== this.activeSessionId) {
               return;
             }
+            this.clearFinishFallbackTimer();
             const alreadyDelivered = this.finalDeliveredForSession === mySessionId;
             this.isListening = false;
             callbacks.onStateChanged(false);
@@ -371,7 +386,49 @@ export class OrbitVoiceInputController {
     }
   }
 
+  /**
+   * Signals CoreSpeechKit to end audio capture while keeping `finalDeliveredForSession` open
+   * until `onResult(isLast: true)` / `onComplete` flushes trailing buffered words (with a bounded
+   * fallback timer so slow/silent finishes never stall the composer).
+   */
+  public requestFinishGraceful(fallbackTimeoutMs: number = 1200): boolean {
+    const sessionId = this.activeSessionId;
+    if (
+      this.engine === null ||
+      sessionId.length === 0 ||
+      this.finalDeliveredForSession === sessionId
+    ) {
+      return false;
+    }
+    this.isListening = false;
+    this.clearFinishFallbackTimer();
+    try {
+      this.engine.finish(sessionId);
+    } catch (err) {
+      orbitLogWarn('OrbitVoice', 'SpeechRecognizer finish warning', err as Object);
+      return false;
+    }
+    const capturedSessionId = sessionId;
+    const capturedCallbacks = this.activeCallbacks;
+    this.finishFallbackTimerId = setTimeout((): void => {
+      this.finishFallbackTimerId = -1;
+      if (this.activeSessionId !== capturedSessionId) {
+        return;
+      }
+      const finalVal = this.consumeFinalTranscript(capturedSessionId);
+      if (capturedCallbacks !== null) {
+        capturedCallbacks.onStateChanged(false);
+        if (finalVal.length > 0) {
+          capturedCallbacks.onFinalResult(finalVal);
+        }
+      }
+      this.cleanupEngine();
+    }, Math.max(200, fallbackTimeoutMs));
+    return true;
+  }
+
   public finish(): string {
+    this.clearFinishFallbackTimer();
     const sessionId = this.activeSessionId;
     const transcript = this.consumeFinalTranscript(sessionId);
     if (this.engine !== null && sessionId.length > 0) {
@@ -386,6 +443,7 @@ export class OrbitVoiceInputController {
   }
 
   public cancel(): void {
+    this.clearFinishFallbackTimer();
     this.startGeneration += 1;
     this.isStarting = false;
     if (this.activeSessionId.length > 0) {
@@ -404,6 +462,8 @@ export class OrbitVoiceInputController {
   }
 
   private cleanupEngine(): void {
+    this.clearFinishFallbackTimer();
+    this.activeCallbacks = null;
     if (this.engine !== null) {
       try {
         this.engine.shutdown();

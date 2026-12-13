@@ -50,7 +50,11 @@ export struct OrbitSidePanelTabContent {
           compactSheetMode: this.compactSheetMode
         })
       } else if (this.tab.kind === 'terminal') {
-        OrbitScopedTerminalTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedTerminalTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else if (this.tab.kind === 'board') {
         OrbitScopedBoardTabView({
           tab: this.tab,

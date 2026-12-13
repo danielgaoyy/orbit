@@ -47,6 +47,7 @@ interface ArchivedSessionRowVm {
 
 @ComponentV2
 export struct ArchivedSessionsSheet {
+  @Event onClose: () => void = (): void => {};
   @Local private searchQuery: string = '';
   private readonly searchIconsMod: OrbitSearchIconModifier = orbitSearchIcons(ORBIT_COLOR);
   private readonly store: OrbitHarmonyStore = orbitRuntime();
@@ -146,7 +147,7 @@ export struct ArchivedSessionsSheet {
         onClose: (): void => {
           this.store.shellStore.setTextInputFocused(false);
           dismissHarmonyKeyboard(this.getUIContext());
-          this.store.showArchivedSessionsSheet = false;
+          this.onClose();
         }
       })
 

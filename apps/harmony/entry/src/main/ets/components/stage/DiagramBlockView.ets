@@ -173,7 +173,25 @@ export struct DiagramBlockView {
     ) {
       return;
     }
-    this.scheduleDebouncedRender();
+    const sourceChanged: boolean =
+      this.lastInputSignature.length > 0 && inputSig !== this.lastInputSignature;
+    if (sourceChanged) {
+      this.clearDebounceTimer();
+      this.requestSeq += 1;
+      if (this.tryHydrateFromMemCacheSync(true)) {
+        return;
+      }
+      // Clear stale SVG from a previous agent/source immediately so it never lingers across switches.
+      this.renderedView = null;
+      this.svgFilePath = '';
+      this.renderFailed = false;
+      this.errorCaptionExpanded = false;
+      this.lastInputSignature = '';
+      this.lastRenderedIsDark = null;
+      this.scheduleDebouncedRender(false);
+      return;
+    }
+    this.scheduleDebouncedRender(true);
   }
 
   private clearDebounceTimer(): void {
@@ -197,7 +215,7 @@ export struct DiagramBlockView {
     this.viewMode = 'code';
   }
 
-  private scheduleDebouncedRender(): void {
+  private scheduleDebouncedRender(preservePriorPreview: boolean = true): void {
     this.clearDebounceTimer();
     this.debounceTimerId = setTimeout((): void => {
       this.debounceTimerId = -1;
@@ -205,7 +223,7 @@ export struct DiagramBlockView {
         this.enterStreamingCodeMode();
         return;
       }
-      void this.requestRender(false, true);
+      void this.requestRender(false, preservePriorPreview);
     }, DIAGRAM_INPUT_DEBOUNCE_MS);
   }
 
@@ -224,6 +242,10 @@ export struct DiagramBlockView {
     const memKey: string = this.buildMemKey(isDark);
     const memHit: ResolvedDiagramMemEntry | undefined = getDiagramMemCache(memKey);
     if (memHit === undefined || memHit.filePath.length === 0) {
+      return false;
+    }
+    if (!OrbitDiagramSvgCache.getInstance().isTrackedCachedPath(memHit.filePath)) {
+      diagramMemCache.delete(memKey);
       return false;
     }
     this.renderedView = memHit.view;
@@ -902,6 +924,7 @@ export struct DiagramBlockView {
             rawCodeLines: this.diagramRawCodeLines,
             lines: this.diagramLines,
             contentKey: this.diagramContentKey,
+            isStreaming: this.isStreaming,
             embedded: true,
             showLineNumbersOverride: this.showCodeLineNumbers ? 1 : 0
           })

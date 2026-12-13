@@ -3419,6 +3419,10 @@ export default function orbitPr2Test(): void {
       expect(classifyExternalLink('http://192.168.1.42:5173')).assertEqual('local_or_private_web');
       expect(classifyExternalLink('http://100.88.12.5:8000')).assertEqual('local_or_private_web');
       expect(classifyExternalLink('http://[::1]:3000')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://[::ffff:127.0.0.1]/')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://[::ffff:7f00:1]/')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('http://[0:0:0:0:0:0:0:1]:8080/')).assertEqual('local_or_private_web');
+      expect(classifyExternalLink('https://127.0.0.1\\@public.com/path')).assertEqual('local_or_private_web');
       expect(classifyExternalLink('http://gitlab/org/repo')).assertEqual('local_or_private_web');
       expect(classifyExternalLink('https://devbox.example.ts.net')).assertEqual('local_or_private_web');
       expect(resolveExternalLinkLaunchOrder('local_or_private_web', 'smart').join(',')).assertEqual(
@@ -3443,8 +3447,16 @@ export default function orbitPr2Test(): void {
       expect(classifyExternalLink('intent://scan/#Intent;end')).assertEqual('blocked_or_invalid');
       expect(classifyExternalLink('content://com.example.provider/1')).assertEqual('blocked_or_invalid');
       expect(classifyExternalLink('android.resource://dev.orbit/raw/1')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('datashare:///com.example.provider/1')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('fileability:///tmp/a.txt')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('want://settings')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('https://example.com:notaport/x')).assertEqual('blocked_or_invalid');
+      expect(classifyExternalLink('https://example.com/a\nb')).assertEqual('blocked_or_invalid');
       expect(parseStageLinkTarget('content://com.example.provider/1')).assertNull();
       expect(parseStageLinkTarget('android.resource://dev.orbit/raw/1')).assertNull();
+      expect(parseStageLinkTarget('datashare:///com.example.provider/1')).assertNull();
+      expect(parseStageLinkTarget('fileability:///tmp/a.txt')).assertNull();
+      expect(parseStageLinkTarget('want://settings')).assertNull();
       expect(classifyExternalLink('vscode://file/tmp/a.ets')).assertEqual('blocked_or_invalid');
       expect(classifyExternalLink('README:12')).assertEqual('blocked_or_invalid');
       expect(classifyExternalLink('tel:')).assertEqual('blocked_or_invalid');

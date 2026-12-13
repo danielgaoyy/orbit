@@ -40,7 +40,10 @@ const DISALLOWED_SCHEMES: string[] = [
   'intent:',
   'content:',
   'android.resource:',
-  'android-app:'
+  'android-app:',
+  'datashare:',
+  'fileability:',
+  'want:'
 ];
 
 const EDITOR_FILE_SCHEMES: string[] = [

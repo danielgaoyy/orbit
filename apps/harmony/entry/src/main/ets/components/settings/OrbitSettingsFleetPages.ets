@@ -2159,7 +2159,7 @@ export struct OrbitSettingsCloudSyncPage {
                               if (ok && this.isSyncControlActive(ctrl)) {
                                 this.deviceLinkUriDraft = '';
                               }
-                            });
+                            }).catch((_err: Object): void => {});
                           })
                       }
                       .width('100%')
@@ -2320,7 +2320,7 @@ export struct OrbitSettingsCloudSyncPage {
                             if (ok && this.isSyncControlActive(ctrl)) {
                               this.cloudTokenDraft = '';
                             }
-                          });
+                          }).catch((_err: Object): void => {});
                         })
                     }
                     .width('100%')
@@ -2416,7 +2416,7 @@ export struct OrbitSettingsCloudSyncPage {
                             if (ok && this.isSyncControlActive(ctrl)) {
                               this.cloudPassphraseDraft = '';
                             }
-                          });
+                          }).catch((_err: Object): void => {});
                         })
                     }
                     .width('100%')

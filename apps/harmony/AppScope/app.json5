@@ -6,6 +6,7 @@
     "versionName": "0.15.17",
     "icon": "$media:app_icon",
     "label": "$string:app_name",
-    "bundleType": "app"
+    "bundleType": "app",
+    "configuration": "$profile:configuration"
   }
 }

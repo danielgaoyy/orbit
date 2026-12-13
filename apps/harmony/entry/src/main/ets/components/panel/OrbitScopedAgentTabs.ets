@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import {
   AgentCardDto,
   BriefingDecisionDto,
@@ -1417,7 +1418,7 @@ export struct OrbitScopedSubagentTabView {
                 if (this.worktreeBranch.length > 0) {
                   Row({ space: OrbitTokens.SPACE_XS }) {
                     OrbitIcon({
-                      icon: $r('app.media.ic_lucide_git_branch'),
+                      icon: OrbitGlyph.GIT_BRANCH,
                       iconSize: 10,
                       iconColor: ORBIT_COLOR.fgMuted
                     })

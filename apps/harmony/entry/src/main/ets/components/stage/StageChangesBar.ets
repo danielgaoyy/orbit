@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { TurnFileDiffSummaryDto } from '../../model/OrbitTypes';
 import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -108,7 +109,7 @@ export struct StageChangesBar {
   @Builder
   private renderHeaderContent(): void {
     OrbitIcon({
-      icon: $r('app.media.ic_lucide_file_code_2'),
+      icon: OrbitGlyph.FILE_CODE,
       iconSize: 13,
       iconColor: ORBIT_COLOR.iconSecondary
     })

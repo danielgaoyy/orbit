@@ -15,6 +15,7 @@ on:
       - "scripts/check-mobile-guards.mjs"
       - "scripts/gen-harmony-strings.mjs"
       - "scripts/gen-harmony-avatars.mjs"
+      - "scripts/gen-harmony-symbol-font.mjs"
       - "apps/desktop/src/lib/subagent-avatar.ts"
       - "apps/desktop/src/lib/i18n/locales/**"
       - ".github/workflows/harmony-ci.yml"
@@ -68,6 +69,7 @@ jobs:
           node scripts/gen-harmony-strings.mjs --check
           bash scripts/check-harmony-i18n.sh
           node scripts/gen-harmony-avatars.mjs --check
+          node scripts/gen-harmony-symbol-font.mjs --check
       - name: Short-circuit note for pure version bump
         if: steps.classify.outputs.version_bump_only == 'true' || steps.classify.outputs.release_bump_push == 'true'
         run: echo "Pure release version bump detected; fast HarmonyOS contract guards passed (full dual-ABI .so + HAP build runs on release tag)." >> "$GITHUB_STEP_SUMMARY"

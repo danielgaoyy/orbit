@@ -4,7 +4,7 @@ import {
   OrbitInlineSpanModel,
   resolveInlineMathCapsulePiece
 } from '../../model/viewmodels/OrbitStageModels';
-import { OrbitTokens } from '../../theme/OrbitTokens';
+import { DARK_PALETTE, LIGHT_PALETTE, ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 
 const CODE_STYLED_CACHE_LIMIT: number = 256;
 const RICH_STYLED_CACHE_LIMIT: number = 1024;
@@ -16,9 +16,9 @@ const MAX_CACHED_RICH_CHARS: number = 16384;
 const CODE_STYLED_CACHE_MAX_BYTES: number = 4 * 1024 * 1024;
 const RICH_STYLED_CACHE_MAX_BYTES: number = 4 * 1024 * 1024;
 
-// Aligned with `orbit_ink_tertiary` WCAG AA tokens in `base/element/color.json` & `dark/element/color.json`.
-const MUTED_HEX_LIGHT: string = '#606678';
-const MUTED_HEX_DARK: string = '#9197AB';
+// Aligned with `orbit_ink_tertiary` WCAG AA tokens in `OrbitTokens` (`LIGHT_PALETTE` / `DARK_PALETTE`).
+const MUTED_HEX_LIGHT: string = LIGHT_PALETTE.tintMutedHex.slice(0, 1) + LIGHT_PALETTE.tintMutedHex.slice(3);
+const MUTED_HEX_DARK: string = DARK_PALETTE.tintMutedHex.slice(0, 1) + DARK_PALETTE.tintMutedHex.slice(3);
 
 // Exact 1-char UTF-16 padding per side preserves `sp.text.length + 2` offset parity with
 // `OrbitStageModels.buildRenderedPlainTextWithMappings`. Leading `\u202F` (GL) keeps left pill
@@ -132,19 +132,19 @@ function getStyleDefaults(): StyledTextDefaults {
       wordBreak: WordBreak.BREAK_WORD
     }),
     inlineCodeBgLight: new BackgroundColorStyle({
-      color: '#F0F2F6',
+      color: ORBIT_COLOR.inlineCodeBg,
       radius: 4
     }),
     inlineCodeBgDark: new BackgroundColorStyle({
-      color: '#232630',
+      color: ORBIT_COLOR.inlineCodeBg,
       radius: 4
     }),
     mathCapsuleBgLight: new BackgroundColorStyle({
-      color: '#E9ECF5',
+      color: ORBIT_COLOR.mathCapsuleBg,
       radius: 4
     }),
     mathCapsuleBgDark: new BackgroundColorStyle({
-      color: '#2A2D3B',
+      color: ORBIT_COLOR.mathCapsuleBg,
       radius: 4
     })
   };

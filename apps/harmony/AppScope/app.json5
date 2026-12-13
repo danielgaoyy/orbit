@@ -4,7 +4,7 @@
     "vendor": "orbit",
     "versionCode": 15017,
     "versionName": "0.15.17",
-    "icon": "$media:app_icon",
+    "icon": "$media:layered_image",
     "label": "$string:app_name",
     "bundleType": "app",
     "configuration": "$profile:configuration"

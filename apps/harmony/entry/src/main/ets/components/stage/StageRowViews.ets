@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { LengthMetrics, UIUtils } from '@kit.ArkUI';
 import { InlineSpanDto, resolveScopedCwd } from '../../model/OrbitTypes';
 import { OrbitInlineSpanModel } from '../../model/viewmodels/OrbitStageModels';
@@ -965,8 +966,8 @@ export struct StageNoticeDividerRow {
 
               OrbitIcon({
                 icon: this.row.noticeLevel === 'error' || this.row.noticeLevel === 'warning'
-                  ? $r('app.media.ic_lucide_triangle_alert')
-                  : $r('app.media.ic_lucide_info'),
+                  ? $r('sys.symbol.exclamationmark_triangle')
+                  : $r('sys.symbol.exclamationmark_circle'),
                 iconSize: 14,
                 iconColor: this.row.noticeLevel === 'error'
                   ? ORBIT_COLOR.statusDanger
@@ -1017,7 +1018,7 @@ export struct StageNoticeDividerRow {
               .layoutWeight(1)
             Row({ space: OrbitTokens.SPACE_XS }) {
               OrbitIcon({
-                icon: $r('app.media.ic_lucide_fold_vertical'),
+                icon: OrbitGlyph.FOLD_VERTICAL,
                 iconSize: 12,
                 iconColor: ORBIT_COLOR.fgMuted
               })
@@ -1062,7 +1063,7 @@ export struct StageNoticeDividerRow {
               .layoutWeight(1)
             Row({ space: OrbitTokens.SPACE_XS }) {
               OrbitIcon({
-                icon: $r('app.media.ic_lucide_rotate_cw'),
+                icon: $r('sys.symbol.arrow_clockwise'),
                 iconSize: 11,
                 iconColor: ORBIT_COLOR.accentPrimary
               })
@@ -1109,7 +1110,7 @@ export struct StageNoticeDividerRow {
         } else if (this.row.dividerSubKind === 'working') {
           Row({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_brain'),
+              icon: OrbitGlyph.BRAIN,
               iconSize: 13,
               iconColor: ORBIT_COLOR.fgMuted
             })
@@ -1129,7 +1130,7 @@ export struct StageNoticeDividerRow {
         } else if (this.row.dividerSubKind === 'compacting') {
           Row({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_fold_vertical'),
+              icon: OrbitGlyph.FOLD_VERTICAL,
               iconSize: 13,
               iconColor: ORBIT_COLOR.fgMuted
             })
@@ -1219,7 +1220,7 @@ export struct StageTurnMetaRow {
     Menu() {
       MenuItem((): void => {
         this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_git_fork'),
+          icon: OrbitGlyph.GIT_FORK,
           iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.topbar_forkConversation')
         });
@@ -1236,7 +1237,7 @@ export struct StageTurnMetaRow {
 
       MenuItem((): void => {
         this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_git_branch'),
+          icon: OrbitGlyph.GIT_BRANCH,
           iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.topbar_forkInWorktree')
         });
@@ -1326,7 +1327,7 @@ export struct StageTurnMetaRow {
                       } else {
                         Row({ space: 2 }) {
                           OrbitIcon({
-                            icon: $r('app.media.ic_lucide_git_fork'),
+                            icon: OrbitGlyph.GIT_FORK,
                             iconSize: 14,
                             iconColor: ORBIT_COLOR.fgMuted
                           })
@@ -1362,7 +1363,7 @@ export struct StageTurnMetaRow {
                         })
                       } else {
                         OrbitIcon({
-                          icon: $r('app.media.ic_lucide_git_fork'),
+                          icon: OrbitGlyph.GIT_FORK,
                           iconSize: 14,
                           iconColor: ORBIT_COLOR.fgMuted
                         })

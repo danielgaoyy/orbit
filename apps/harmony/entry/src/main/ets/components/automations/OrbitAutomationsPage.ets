@@ -35,6 +35,7 @@ import {
   orbitTextSubhead,
   orbitTextTitle
 } from '../../theme/OrbitTokens';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitHeaderIconButton,
@@ -342,7 +343,7 @@ struct OrbitAutomationCountdownText {
 
 @ComponentV2
 struct OrbitAutomationEmptyCard {
-  @Param @Require emptyIcon: Resource;
+  @Param @Require emptyIcon: OrbitSymbolSource;
   @Param @Require emptyTitle: ResourceStr;
   @Param @Require emptySubtitle: ResourceStr;
 
@@ -483,7 +484,7 @@ struct OrbitAutomationGoalRow {
             .fontFeature('"tnum" 1')
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_right'),
+            icon: $r('sys.symbol.chevron_right'),
             iconSize: 15,
             iconColor: ORBIT_COLOR.fgFaint
           })
@@ -538,7 +539,7 @@ struct OrbitAutomationTimerRow {
       Row({ space: OrbitTokens.SPACE_MD }) {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_timer'),
+            icon: $r('sys.symbol.timer'),
             iconSize: 17,
             iconColor: isTimerArmed(this.timer)
               ? ORBIT_COLOR.statusWarning
@@ -605,7 +606,7 @@ struct OrbitAutomationTimerRow {
             })
           }
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_right'),
+            icon: $r('sys.symbol.chevron_right'),
             iconSize: 15,
             iconColor: ORBIT_COLOR.fgFaint
           })
@@ -717,7 +718,7 @@ struct OrbitAutomationMonitorRow {
         .alignItems(HorizontalAlign.Start)
 
         OrbitIcon({
-          icon: $r('app.media.ic_lucide_chevron_right'),
+          icon: $r('sys.symbol.chevron_right'),
           iconSize: 15,
           iconColor: ORBIT_COLOR.fgFaint
         })
@@ -775,7 +776,7 @@ struct OrbitAutomationWorkflowRow {
             })
           } else {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_workflow'),
+              icon: OrbitGlyph.WORKFLOW,
               iconSize: 17,
               iconColor: this.row.dimmed ? ORBIT_COLOR.fgFaint : ORBIT_COLOR.iconPrimary
             })
@@ -840,7 +841,7 @@ struct OrbitAutomationWorkflowRow {
         .alignItems(HorizontalAlign.Start)
 
         OrbitIcon({
-          icon: $r('app.media.ic_lucide_chevron_right'),
+          icon: $r('sys.symbol.chevron_right'),
           iconSize: 15,
           iconColor: ORBIT_COLOR.fgFaint
         })
@@ -898,7 +899,7 @@ struct OrbitAutomationScheduleRow {
         Row({ space: OrbitTokens.SPACE_MD }) {
           Stack({ alignContent: Alignment.Center }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_clock'),
+              icon: $r('sys.symbol.clock'),
               iconSize: 17,
               iconColor: this.schedule.status === 'active'
                 ? ORBIT_COLOR.iconPrimary
@@ -1062,7 +1063,7 @@ struct OrbitAutomationTemplateRow {
         .alignItems(HorizontalAlign.Start)
 
         OrbitIcon({
-          icon: $r('app.media.ic_lucide_chevron_right'),
+          icon: $r('sys.symbol.chevron_right'),
           iconSize: 15,
           iconColor: ORBIT_COLOR.fgFaint
         })
@@ -1102,7 +1103,7 @@ struct OrbitAutomationHistoryToggleRow {
       Row({ space: OrbitTokens.SPACE_MD }) {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_scroll_text'),
+            icon: $r('sys.symbol.doc_text'),
             iconSize: 16,
             iconColor: ORBIT_COLOR.fgMuted
           })
@@ -2774,7 +2775,7 @@ export struct OrbitAutomationsPage {
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
         Row({ space: 5 }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_plus'),
+            icon: $r('sys.symbol.plus'),
             iconSize: 13,
             iconColor: ORBIT_COLOR.onAccent
           })
@@ -2956,7 +2957,7 @@ export struct OrbitAutomationsPage {
         .template('empty_card', (ri: RepeatItem<OrbitAutomationListRow>) => {
           ListItem() {
             OrbitAutomationEmptyCard({
-              emptyIcon: ri.item.emptyIcon ?? $r('app.media.ic_lucide_clock'),
+              emptyIcon: ri.item.emptyIcon ?? $r('sys.symbol.clock'),
               emptyTitle: ri.item.emptyTitle ?? '',
               emptySubtitle: ri.item.emptySubtitle ?? ''
             })
@@ -3152,7 +3153,7 @@ export struct OrbitAutomationsPage {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: 6 }) {
               OrbitIcon({
-                icon: $r('app.media.ic_lucide_play'),
+                icon: $r('sys.symbol.play'),
                 iconSize: 14,
                 iconColor: ORBIT_COLOR.onAccent
               })
@@ -3339,8 +3340,8 @@ export struct OrbitAutomationsPage {
                         Stack({ alignContent: Alignment.Center }) {
                           OrbitIcon({
                             icon: ri.item.passed
-                              ? $r('app.media.ic_lucide_circle_check')
-                              : $r('app.media.ic_lucide_circle'),
+                              ? $r('sys.symbol.checkmark_circle')
+                              : $r('sys.symbol.circle'),
                             iconSize: 15,
                             iconColor: ri.item.passed
                               ? ORBIT_COLOR.statusDirect
@@ -3832,7 +3833,7 @@ export struct OrbitAutomationsPage {
         this.renderSubpageHeader($r('app.string.automations_title'))
         Column() {
           OrbitAutomationEmptyCard({
-            emptyIcon: $r('app.media.ic_lucide_clock'),
+            emptyIcon: $r('sys.symbol.clock'),
             emptyTitle: $r('app.string.automations_empty_all_title'),
             emptySubtitle: $r('app.string.automations_empty_all_sub')
           })
@@ -3867,7 +3868,7 @@ export struct OrbitAutomationsPage {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_info'),
+            icon: $r('sys.symbol.exclamationmark_circle'),
             iconSize: 15,
             iconColor: ORBIT_COLOR.statusWarning
           })
@@ -4056,7 +4057,7 @@ export struct OrbitAutomationsPage {
         this.renderFormFieldLabel($r('app.string.automations_field_options'))
         Row({ space: OrbitTokens.SPACE_MD }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_git_branch'),
+            icon: OrbitGlyph.GIT_BRANCH,
             iconSize: 16,
             iconColor: ORBIT_COLOR.iconSecondary
           })

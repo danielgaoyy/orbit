@@ -977,7 +977,7 @@ export struct OrbitSettingsHostDetailPage {
                         .ellipsisMode(EllipsisMode.CENTER)
                         .textAlign(TextAlign.End)
                         .layoutWeight(1)
-                      SymbolGlyph($r('sys.symbol.rectangle_portrait_on_rectangle_portrait'))
+                      SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
                         .fontSize(14)
                         .minFontScale(1)
                         .maxFontScale(1)

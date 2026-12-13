@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import {
   DirectoryEntryDto,
   DirectoryListingDto,
@@ -351,7 +352,7 @@ export struct DirectoryBrowserSheet {
         if (this.isEditingPath) {
           Row({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_folder'),
+              icon: $r('sys.symbol.folder'),
               iconSize: 15,
               iconColor: this.store.palette.fgMuted
             })
@@ -497,7 +498,7 @@ export struct DirectoryBrowserSheet {
 
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               OrbitIcon({
-                icon: $r('app.media.ic_lucide_pencil'),
+                icon: $r('sys.symbol.pencil_line'),
                 iconSize: 15,
                 iconColor: this.store.palette.iconSecondary
               })
@@ -597,8 +598,8 @@ export struct DirectoryBrowserSheet {
                         Row() {
                           OrbitIcon({
                             icon: ri.item.is_git_repo
-                              ? $r('app.media.ic_lucide_folder_git_2')
-                              : $r('app.media.ic_lucide_folder'),
+                              ? OrbitGlyph.FOLDER_GIT
+                              : $r('sys.symbol.folder'),
                             iconSize: 16,
                             iconColor: ri.item.is_git_repo
                               ? this.store.palette.accentPrimary
@@ -625,7 +626,7 @@ export struct DirectoryBrowserSheet {
                         Blank()
 
                         OrbitIcon({
-                          icon: $r('app.media.ic_lucide_chevron_right'),
+                          icon: $r('sys.symbol.chevron_right'),
                           iconSize: 13,
                           iconColor: this.store.palette.fgMuted
                         })
@@ -673,7 +674,7 @@ export struct DirectoryBrowserSheet {
                       Row({ space: 10 }) {
                         Row() {
                           OrbitIcon({
-                            icon: $r('app.media.ic_lucide_folder_git_2'),
+                            icon: OrbitGlyph.FOLDER_GIT,
                             iconSize: 16,
                             iconColor: this.store.palette.accentPrimary
                           })
@@ -772,7 +773,7 @@ export struct DirectoryBrowserSheet {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Row({ space: OrbitTokens.SPACE_XS }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_folder'),
+              icon: $r('sys.symbol.folder'),
               iconSize: 13,
               iconColor: this.store.palette.fgMuted
             })
@@ -790,8 +791,8 @@ export struct DirectoryBrowserSheet {
               Row({ space: 6 }) {
                 OrbitIcon({
                   icon: this.isCurrentPinned
-                    ? $r('app.media.ic_lucide_pin_off')
-                    : $r('app.media.ic_lucide_pin'),
+                    ? $r('sys.symbol.pin_slash')
+                    : $r('sys.symbol.pin'),
                   iconSize: 15,
                   iconColor: this.isCurrentPinned
                     ? this.store.palette.accentPrimary

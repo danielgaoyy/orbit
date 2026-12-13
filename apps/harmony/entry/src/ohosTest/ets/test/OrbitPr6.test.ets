@@ -13,6 +13,7 @@ import {
   reconcileStageRowsInPlace
 } from '../../../main/ets/model/viewmodels/OrbitStageRows';
 import { resolveToolStepSymbol } from '../../../main/ets/components/stage/StageToolRow';
+import { OrbitGlyph } from '../../../main/ets/theme/OrbitSymbolFont';
 import { OrbitKeyValuePrefsBackend } from '../../../main/ets/model/OrbitPreferences';
 import {
   OrbitHapticPreset,
@@ -2169,7 +2170,7 @@ export default function orbitPr6Test(): void {
         is_denied: false,
         has_expandable_detail: true
       }, 'opaque_custom_name');
-      expect(mcpIcon.id).assertEqual($r('app.media.ic_lucide_plug').id);
+      expect(mcpIcon).assertEqual(OrbitGlyph.PLUG_MCP);
 
       // 3. Flattening a multi-block turn emits typed rows (`user_prompt`, `md_plain`, `md_code`, `turn_meta`)
       const turn = new OrbitStageTurnModel({

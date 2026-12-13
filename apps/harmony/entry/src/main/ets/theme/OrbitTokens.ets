@@ -7,18 +7,37 @@ import {
   uiMaterial
 } from '@kit.ArkUI';
 import { orbitLogInfo, orbitLogWarn } from '../model/OrbitLogger';
+import { OrbitGlyph, OrbitSymbolSource } from './OrbitSymbolFont';
 
 class OrbitCustomColors implements CustomColors {
   public brand: ResourceColor = $r('app.color.orbit_brand');
+  public warning: ResourceColor = $r('app.color.orbit_status_warning');
+  public alert: ResourceColor = $r('app.color.orbit_status_danger');
+  public confirm: ResourceColor = $r('app.color.orbit_status_direct');
+  public fontPrimary: ResourceColor = $r('app.color.orbit_ink_primary');
+  public fontSecondary: ResourceColor = $r('app.color.orbit_ink_secondary');
+  public fontTertiary: ResourceColor = $r('app.color.orbit_ink_tertiary');
+  public fontFourth: ResourceColor = $r('app.color.orbit_ink_faint');
   public fontEmphasize: ResourceColor = $r('app.color.orbit_brand');
+  public fontOnPrimary: ResourceColor = $r('app.color.orbit_on_brand');
+  public iconPrimary: ResourceColor = $r('app.color.orbit_ink_primary');
+  public iconSecondary: ResourceColor = $r('app.color.orbit_ink_secondary');
+  public iconTertiary: ResourceColor = $r('app.color.orbit_ink_tertiary');
   public iconEmphasize: ResourceColor = $r('app.color.orbit_brand');
   public iconSubEmphasize: ResourceColor = $r('app.color.orbit_brand');
+  public iconOnPrimary: ResourceColor = $r('app.color.orbit_on_brand');
+  public backgroundPrimary: ResourceColor = $r('app.color.orbit_surface_base');
+  public backgroundSecondary: ResourceColor = $r('app.color.orbit_surface_grouped');
+  public backgroundTertiary: ResourceColor = $r('app.color.orbit_surface_recessed');
+  public backgroundFourth: ResourceColor = $r('app.color.orbit_surface_subtle');
   public backgroundEmphasize: ResourceColor = $r('app.color.orbit_brand');
+  public compBackgroundPrimary: ResourceColor = $r('app.color.orbit_surface_raised');
+  public compBackgroundSecondary: ResourceColor = $r('app.color.orbit_surface_subtle');
+  public compBackgroundTertiary: ResourceColor = $r('app.color.orbit_surface_subtle');
   public compBackgroundEmphasize: ResourceColor = $r('app.color.orbit_brand');
   public compEmphasizeSecondary: ResourceColor = $r('app.color.orbit_accent_soft');
   public compEmphasizeTertiary: ResourceColor = $r('app.color.orbit_accent_soft');
-  public fontOnPrimary: ResourceColor = $r('app.color.orbit_on_brand');
-  public iconOnPrimary: ResourceColor = $r('app.color.orbit_on_brand');
+  public compDivider: ResourceColor = $r('app.color.orbit_border_subtle');
   public interactiveFocus: ResourceColor = $r('app.color.orbit_brand');
   public interactiveActive: ResourceColor = $r('app.color.orbit_brand');
 }
@@ -266,6 +285,8 @@ export interface OrbitThemePalette {
   listCard: ResourceColor;
   overlay: ResourceColor;
   code: ResourceColor;
+  inlineCodeBg: ResourceColor;
+  mathCapsuleBg: ResourceColor;
   subtleSurface: ResourceColor;
   headerBtnPressed: ResourceColor;
   headerVeil96: ResourceColor;
@@ -334,6 +355,8 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   listCard: $r('app.color.orbit_surface_raised'),
   overlay: $r('app.color.orbit_surface_overlay'),
   code: $r('app.color.orbit_code_bg'),
+  inlineCodeBg: $r('app.color.orbit_inline_code_bg'),
+  mathCapsuleBg: $r('app.color.orbit_math_capsule_bg'),
   subtleSurface: $r('app.color.orbit_surface_subtle'),
   headerBtnPressed: $r('app.color.orbit_header_btn_pressed'),
   headerVeil96: $r('app.color.orbit_header_veil_96'),
@@ -404,6 +427,8 @@ const SHARED_NATIVE_COLORS_DARK: OrbitThemePalette = {
   listCard: $r('app.color.orbit_surface_raised'),
   overlay: $r('app.color.orbit_surface_overlay'),
   code: $r('app.color.orbit_code_bg'),
+  inlineCodeBg: $r('app.color.orbit_inline_code_bg'),
+  mathCapsuleBg: $r('app.color.orbit_math_capsule_bg'),
   subtleSurface: $r('app.color.orbit_surface_subtle'),
   headerBtnPressed: $r('app.color.orbit_header_btn_pressed'),
   headerVeil96: $r('app.color.orbit_header_veil_96'),
@@ -470,7 +495,7 @@ export function resolveOrbitPalette(themeMode: string, systemIsDark: boolean): O
 }
 
 export function orbitSwitchPointColor(isOn: boolean): ResourceColor {
-  return isOn ? ORBIT_COLOR.onAccent : $r('sys.color.ohos_id_color_foreground_contrary');
+  return isOn ? ORBIT_COLOR.onAccent : $r('app.color.orbit_switch_knob');
 }
 
 // Centralized ArkUI V2 AttributeModifiers
@@ -1281,10 +1306,10 @@ const ORBIT_CODE_EXTS: string[] = [
   'zig', 'nix', 'proto', 'graphql', 'gql', 'css', 'scss', 'less', 'html', 'vue', 'svelte'
 ];
 
-export function resolveSemanticFileSymbol(basename: string): Resource {
+export function resolveSemanticFileSymbol(basename: string): OrbitSymbolSource {
   const lower = basename.trim().toLowerCase();
   if (ORBIT_LOCKFILE_NAMES.includes(lower) || lower.endsWith('.lock')) {
-    return $r('app.media.ic_lucide_file_lock_2');
+    return $r('sys.symbol.lock');
   }
   if (
     lower === 'dockerfile' ||
@@ -1292,45 +1317,45 @@ export function resolveSemanticFileSymbol(basename: string): Resource {
     lower.startsWith('.env') ||
     lower.includes('.config.')
   ) {
-    return $r('app.media.ic_lucide_file_cog');
+    return OrbitGlyph.FILE_COG;
   }
   if (lower === 'makefile' || lower === 'justfile') {
-    return $r('app.media.ic_lucide_file_terminal');
+    return OrbitGlyph.TERMINAL_SQUARE;
   }
   if (lower === 'license' || lower.startsWith('readme') || lower.startsWith('changelog')) {
-    return $r('app.media.ic_lucide_file_text');
+    return $r('sys.symbol.doc_text');
   }
   const dotIdx = lower.lastIndexOf('.');
   const ext = dotIdx >= 0 ? lower.substring(dotIdx + 1) : '';
   if (ext === 'toml' || ext === 'yaml' || ext === 'yml' || ext === 'ini' || ext === 'conf' || ext === 'json5') {
-    return $r('app.media.ic_lucide_file_cog');
+    return OrbitGlyph.FILE_COG;
   }
   if (ext === 'sh' || ext === 'zsh' || ext === 'bash' || ext === 'fish' || ext === 'ps1') {
-    return $r('app.media.ic_lucide_file_terminal');
+    return OrbitGlyph.TERMINAL_SQUARE;
   }
   if (ext === 'json' || ext === 'jsonc' || ext === 'jsonl') {
-    return $r('app.media.ic_lucide_file_json_2');
+    return OrbitGlyph.FILE_JSON;
   }
   if (ext === 'md' || ext === 'mdx' || ext === 'txt' || ext === 'rst') {
-    return $r('app.media.ic_lucide_file_text');
+    return $r('sys.symbol.doc_text');
   }
   if (
     ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' ||
     ext === 'gif' || ext === 'svg' || ext === 'ico' || ext === 'bmp' || ext === 'heic'
   ) {
-    return $r('app.media.ic_lucide_file_image');
+    return $r('sys.symbol.picture');
   }
   if (ext === 'mp4' || ext === 'mov' || ext === 'webm' || ext === 'mkv' || ext === 'avi') {
-    return $r('app.media.ic_lucide_film');
+    return OrbitGlyph.FILM;
   }
   if (ext === 'mp3' || ext === 'wav' || ext === 'm4a' || ext === 'flac' || ext === 'ogg' || ext === 'aac') {
-    return $r('app.media.ic_lucide_music');
+    return OrbitGlyph.MUSIC;
   }
   if (ext === 'sql' || ext === 'sqlite' || ext === 'db') {
-    return $r('app.media.ic_lucide_database');
+    return OrbitGlyph.DATABASE;
   }
   if (ORBIT_CODE_EXTS.includes(ext)) {
-    return $r('app.media.ic_lucide_file_code_2');
+    return OrbitGlyph.FILE_CODE;
   }
-  return $r('app.media.ic_lucide_file');
+  return $r('sys.symbol.doc_plaintext');
 }

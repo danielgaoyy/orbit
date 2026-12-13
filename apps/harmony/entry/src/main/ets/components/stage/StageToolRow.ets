@@ -17,6 +17,7 @@ import {
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitCopyIconButton, OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
@@ -34,20 +35,20 @@ export const TRACE_CHILD_ROW_MIN_HEIGHT_VP: number = 24;                        
 
 export interface ToolStepIconSpec {
   isSymbol: boolean;
-  resource: Resource;
+  resource: OrbitSymbolSource;
 }
 
 const ICON_SPEC_SHELL: ToolStepIconSpec = {
   isSymbol: false,
-  resource: $r('app.media.ic_lucide_terminal')
+  resource: OrbitGlyph.TERMINAL
 };
 const ICON_SPEC_SUBAGENT: ToolStepIconSpec = {
   isSymbol: false,
-  resource: $r('app.media.ic_lucide_git_branch')
+  resource: OrbitGlyph.GIT_BRANCH
 };
 const ICON_SPEC_MCP: ToolStepIconSpec = {
   isSymbol: false,
-  resource: $r('app.media.ic_lucide_plug')
+  resource: OrbitGlyph.PLUG_MCP
 };
 const ICON_SPEC_FILE_READ: ToolStepIconSpec = {
   isSymbol: true,
@@ -345,7 +346,7 @@ export function resolveToolStepIconSpec(
   return ICON_SPEC_GENERIC;
 }
 
-export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolName: string = ''): Resource {
+export function resolveToolStepSymbol(desc: ToolStepDescriptorDto | null, toolName: string = ''): OrbitSymbolSource {
   return resolveToolStepIconSpec(desc, toolName).resource;
 }
 
@@ -359,20 +360,11 @@ export struct StageToolStepGlyph {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.spec.isSymbol) {
-        SymbolGlyph(this.spec.resource)
-          .fontSize(this.iconSize)
-          .minFontScale(1)
-          .maxFontScale(1)
-          .fontColor([this.iconColor])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-      } else {
-        OrbitIcon({
-          icon: this.spec.resource,
-          iconSize: this.iconSize,
-          iconColor: this.iconColor
-        })
-      }
+      OrbitIcon({
+        icon: this.spec.resource,
+        iconSize: this.iconSize,
+        iconColor: this.iconColor
+      })
     }
     .width(this.slotSize)
     .height(this.slotHeight > 0 ? this.slotHeight : this.slotSize)

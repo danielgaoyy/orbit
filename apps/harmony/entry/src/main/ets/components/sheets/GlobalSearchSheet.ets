@@ -1,4 +1,9 @@
 import {
+  CapsuleSegmentButtonV2,
+  LengthMetrics,
+  SegmentButtonV2Items
+} from '@kit.ArkUI';
+import {
   ConversationSearchHitDto,
   formatCompactRelativeTime
 } from '../../model/OrbitTypes';
@@ -10,9 +15,10 @@ import {
   OrbitSearchIconModifier,
   OrbitSurfaceModifier,
   OrbitTokens,
-  orbitButtonMeta,
   orbitButtonSubhead,
   orbitSearchIcons,
+  orbitSegmentSelectedBg,
+  orbitSegmentSelectedFg,
   orbitTextBody,
   orbitTextMeta,
   orbitTextSubhead
@@ -212,6 +218,16 @@ export struct GlobalSearchSheet {
     return out;
   }
 
+  private readonly scopeSegmentItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: GLOBAL_SEARCH_SCOPE_OPTIONS[0].label },
+    { text: GLOBAL_SEARCH_SCOPE_OPTIONS[1].label }
+  ]);
+
+  @Computed
+  get scopeSegmentIndex(): number {
+    return this.scopeMode === 'all_hosts' ? 1 : 0;
+  }
+
   build() {
     Column({ space: 0 }) {
       OrbitSheetHeader({
@@ -252,42 +268,22 @@ export struct GlobalSearchSheet {
           })
 
         if (this.scopedAgentId.length > 0) {
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Repeat<GlobalSearchScopeOption>(GLOBAL_SEARCH_SCOPE_OPTIONS)
-              .each((ri: RepeatItem<GlobalSearchScopeOption>): void => {
-                Button(ri.item.label, { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.scopeMode === ri.item.id
-                        ? this.store.palette.onAccent
-                        : this.store.palette.fgPrimary,
-                      this.scopeMode === ri.item.id
-                        ? this.store.palette.accentPrimaryFill
-                        : this.store.palette.listCard
-                    )
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({
-                    left: OrbitTokens.SPACE_MD,
-                    right: OrbitTokens.SPACE_MD,
-                    top: OrbitTokens.SPACE_XS,
-                    bottom: OrbitTokens.SPACE_XS
-                  })
-                  .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-                  .border(
-                    this.scopeMode === ri.item.id
-                      ? { width: 0, color: Color.Transparent }
-                      : { width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline }
-                  )
-                  .accessibilitySelected(this.scopeMode === ri.item.id)
-                  .onClick((): void => {
-                    this.selectScopeMode(ri.item.id);
-                  })
-              })
-              .key((opt: GlobalSearchScopeOption): string => opt.id)
-          }
-          .width('100%')
+          CapsuleSegmentButtonV2({
+            items: this.scopeSegmentItems,
+            selectedIndex: this.scopeSegmentIndex,
+            onItemClicked: (idx: number): void => {
+              if (idx >= 0 && idx < GLOBAL_SEARCH_SCOPE_OPTIONS.length) {
+                this.selectScopeMode(GLOBAL_SEARCH_SCOPE_OPTIONS[idx].id);
+              }
+            },
+            itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+            itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+            itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+            itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT)
+          })
+            .width('100%')
         }
 
         Row({ space: OrbitTokens.SPACE_SM }) {

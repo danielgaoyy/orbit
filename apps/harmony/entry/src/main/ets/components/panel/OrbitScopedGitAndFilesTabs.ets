@@ -55,6 +55,7 @@ import {
   orbitTextSubhead,
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
+import { OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitDisclosureChevron,
@@ -2122,7 +2123,7 @@ interface OrbitFileTreeEntry {
   fullPath: string;
   isDir: boolean;
   childFileCount: number;
-  icon: Resource;
+  icon: OrbitSymbolSource;
 }
 
 interface OrbitFileSearchRowVm {
@@ -2131,7 +2132,7 @@ interface OrbitFileSearchRowVm {
   basename: string;
   displayPath: string;
   hasSlash: boolean;
-  icon: Resource;
+  icon: OrbitSymbolSource;
 }
 
 const HIDDEN_NOISE_DIRS: string[] = [

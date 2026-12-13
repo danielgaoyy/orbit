@@ -12,6 +12,7 @@ import {
   orbitTextMeta,
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitIcon } from '../common/OrbitCommonControls';
 import {
   OrbitSubagentTabAvatar,
@@ -22,7 +23,7 @@ export function isSidePanelKindSystemSymbol(kind: OrbitSidePanelKind): boolean {
   return kind !== 'terminal';
 }
 
-export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): Resource {
+export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): OrbitSymbolSource {
   if (kind === 'review') {
     return $r('sys.symbol.difference');
   }
@@ -33,7 +34,7 @@ export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): Resource {
     return $r('sys.symbol.code_square');
   }
   if (kind === 'terminal') {
-    return $r('app.media.ic_lucide_square_terminal');
+    return OrbitGlyph.TERMINAL_SQUARE;
   }
   if (kind === 'board') {
     return $r('sys.symbol.doc_text');
@@ -205,22 +206,10 @@ export struct OrbitSidePanelTabBar {
                           ? this.store.palette.iconPrimary
                           : this.store.palette.iconSecondary
                       })
-                    } else if (isSidePanelKindSystemSymbol(tab.kind)) {
-                      SymbolGlyph(resolveSidePanelKindSymbol(tab.kind))
-                        .fontSize(14)
-                        .minFontScale(1)
-                        .maxFontScale(1)
-                        .fontColor([
-                          this.activeTabId === tab.tabId
-                            ? this.store.palette.iconPrimary
-                            : this.store.palette.iconSecondary
-                        ])
-                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                        .flexShrink(0)
                     } else {
                       OrbitIcon({
                         icon: resolveSidePanelKindSymbol(tab.kind),
-                        iconSize: 13,
+                        iconSize: 14,
                         iconColor: this.activeTabId === tab.tabId
                           ? this.store.palette.iconPrimary
                           : this.store.palette.iconSecondary

@@ -22,6 +22,16 @@ export {
   resolveOrbitPalette
 };
 
+function resolveHarmonySpringCurve(response: number, dampingFraction: number, responsive: boolean): Curve | ICurve {
+  try {
+    return responsive
+      ? curves.responsiveSpringMotion(response, dampingFraction)
+      : curves.springMotion(response, dampingFraction);
+  } catch (_err) {
+    return Curve.FastOutSlowIn;
+  }
+}
+
 let cachedJumpToLatestTransition: TransitionEffect | null = null;
 
 /**
@@ -39,14 +49,14 @@ export function resolveJumpToLatestTransition(reducedMotion: boolean): Transitio
         .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
         .animation({
           duration: OrbitTokens.DUR_DISCLOSURE,
-          curve: curves.cubicBezierCurve(0.16, 1, 0.3, 1)
+          curve: resolveHarmonySpringCurve(0.28, 0.90, true)
         }),
       TransitionEffect.OPACITY
         .combine(TransitionEffect.translate({ y: 8 }))
         .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }))
         .animation({
           duration: OrbitTokens.DUR_EXIT,
-          curve: curves.cubicBezierCurve(0.2, 0, 0, 1)
+          curve: Curve.EaseOut
         })
     );
   }
@@ -55,33 +65,33 @@ export function resolveJumpToLatestTransition(reducedMotion: boolean): Transitio
 
 export interface OrbitMotionConfig {
   duration: number;
-  curve: Curve;
+  curve: Curve | ICurve;
 }
 
 export class OrbitTheme {
   public static readonly MOTION_FAST: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_FAST,
-    curve: Curve.FastOutSlowIn
+    curve: resolveHarmonySpringCurve(0.22, 0.94, true)
   };
 
   public static readonly MOTION_UI: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_UI,
-    curve: Curve.FastOutSlowIn
+    curve: resolveHarmonySpringCurve(0.26, 0.92, true)
   };
 
   public static readonly MOTION_DISCLOSURE: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_DISCLOSURE,
-    curve: Curve.FastOutSlowIn
+    curve: resolveHarmonySpringCurve(0.32, 0.90, false)
   };
 
   public static readonly MOTION_OVERLAY: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_OVERLAY,
-    curve: Curve.FastOutSlowIn
+    curve: resolveHarmonySpringCurve(0.30, 0.90, true)
   };
 
   public static readonly MOTION_PANEL: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_PANEL,
-    curve: Curve.FastOutSlowIn
+    curve: resolveHarmonySpringCurve(0.36, 0.90, false)
   };
 
   public static readonly MOTION_ZERO: OrbitMotionConfig = {

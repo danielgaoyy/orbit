@@ -28,6 +28,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
@@ -3047,7 +3048,7 @@ export struct OrbitInlineMediaCard {
         } else {
           Row({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_image'),
+              icon: $r('sys.symbol.picture'),
               iconSize: 16,
               iconColor: ORBIT_COLOR.fgSecondary
             })
@@ -3087,18 +3088,18 @@ export struct OrbitInlineMediaCard {
           Stack({ alignContent: Alignment.Center }) {
             OrbitIcon({
               icon: this.normalizedKind() === 'video'
-                ? $r('app.media.ic_lucide_play')
+                ? $r('sys.symbol.play')
                 : (this.normalizedKind() === 'audio'
-                  ? $r('app.media.ic_lucide_music')
-                  : $r('app.media.ic_lucide_file_text')),
+                  ? OrbitGlyph.MUSIC
+                  : $r('sys.symbol.doc_text')),
               iconSize: 16,
-              iconColor: this.normalizedKind() === 'video' ? '#FFFFFF' : ORBIT_COLOR.fgSecondary
+              iconColor: this.normalizedKind() === 'video' ? ORBIT_COLOR.terminalFg : ORBIT_COLOR.fgSecondary
             })
           }
           .width(this.normalizedKind() === 'video' ? 48 : 34)
           .height(36)
           .borderRadius(OrbitTokens.RADIUS_SM)
-          .backgroundColor(this.normalizedKind() === 'video' ? '#CC111318' : ORBIT_COLOR.elevated)
+          .backgroundColor(this.normalizedKind() === 'video' ? ORBIT_COLOR.overlayPillBg : ORBIT_COLOR.elevated)
 
           Column({ space: 2 }) {
             Text(this.displayTitle())
@@ -3119,7 +3120,7 @@ export struct OrbitInlineMediaCard {
           .alignItems(HorizontalAlign.Start)
 
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_chevron_right'),
+            icon: $r('sys.symbol.chevron_right'),
             iconSize: 14,
             iconColor: ORBIT_COLOR.fgMuted
           })

@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { FrameCallback, UIUtils } from '@kit.ArkUI';
 import {
   HostCardDto,
@@ -2007,7 +2008,7 @@ export struct StreamStage {
 
         MenuItem((): void => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_git_branch'),
+            icon: OrbitGlyph.GIT_BRANCH,
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.handoff_capsule'),
             labelInfo: $r('app.string.stage_exec_env_worktree_hint'),
@@ -2141,7 +2142,7 @@ export struct StreamStage {
               Row({ space: OrbitTokens.SPACE_SM }) {
                 if (this.store.draftUseWorktree) {
                   OrbitIcon({
-                    icon: $r('app.media.ic_lucide_git_branch'),
+                    icon: OrbitGlyph.GIT_BRANCH,
                     iconSize: 14,
                     iconColor: ORBIT_COLOR.iconSecondary
                   })
@@ -2240,7 +2241,7 @@ export struct StreamStage {
         } else if (this.store.activeGitBranch().length > 0) {
           Row({ space: 4 }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_git_branch'),
+              icon: OrbitGlyph.GIT_BRANCH,
               iconSize: 12,
               iconColor: ORBIT_COLOR.fgMuted
             })

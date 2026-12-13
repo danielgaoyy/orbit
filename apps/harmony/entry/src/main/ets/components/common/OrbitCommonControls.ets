@@ -4,6 +4,7 @@ import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { HostCardDto } from '../../model/OrbitTypes';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
+import { ORBIT_SYMBOL_FONT_FAMILY, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
   shouldSuppressDrawerSwipeClick
@@ -121,20 +122,37 @@ export struct OrbitSectionHeader {
 
 @ComponentV2
 export struct OrbitIcon {
-  @Param @Require icon: Resource;
+  @Param @Require icon: OrbitSymbolSource;
   @Param iconSize: number = 16;
   @Param iconColor: ResourceColor = ORBIT_COLOR.iconPrimary;
+  @Param iconWeight: FontWeight = FontWeight.Normal;
   @Param iconOpacity: number = 1;
 
   build() {
-    Image(this.icon)
-      .width(this.iconSize)
-      .height(this.iconSize)
-      .objectFit(ImageFit.Contain)
-      .fillColor(this.iconColor)
-      .opacity(this.iconOpacity)
-      .draggable(false)
-      .flexShrink(0)
+    if (typeof this.icon === 'string') {
+      Text(this.icon)
+        .fontFamily(ORBIT_SYMBOL_FONT_FAMILY)
+        .fontSize(this.iconSize)
+        .lineHeight(this.iconSize)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontColor(this.iconColor)
+        .opacity(this.iconOpacity)
+        .textAlign(TextAlign.Center)
+        .width(this.iconSize)
+        .height(this.iconSize)
+        .flexShrink(0)
+    } else {
+      SymbolGlyph(this.icon)
+        .fontSize(this.iconSize)
+        .minFontScale(1)
+        .maxFontScale(1)
+        .fontWeight(this.iconWeight)
+        .fontColor([this.iconColor])
+        .opacity(this.iconOpacity)
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .flexShrink(0)
+    }
   }
 }
 
@@ -213,7 +231,6 @@ export struct OrbitHeaderIconButton {
   @Param triggerHaptic: boolean = true;
   @Event onAction: () => void = () => {};
 
-  @Local private isPressed: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
@@ -239,13 +256,6 @@ export struct OrbitHeaderIconButton {
       return ORBIT_COLOR.accentPrimarySoft;
     }
     return ORBIT_COLOR.subtleSurface;
-  }
-
-  private resolvedScale(): number {
-    if (this.shellStore.reducedMotion || this.isMaterialActive()) {
-      return 1;
-    }
-    return this.isPressed ? 0.95 : 1;
   }
 
   private resolvedResponseRegion(): Rectangle {
@@ -349,17 +359,11 @@ export struct OrbitHeaderIconButton {
         .accessibilityText(this.accessibilityLabel)
         .accessibilitySelected(this.isActive)
         .attributeModifier(resolveHeaderA11yHintModifier(this.accessibilityHint))
-        .onTouch((ev: TouchEvent): void => {
-          if (!this.isEnabled) {
-            this.isPressed = false;
-            return;
-          }
-          if (ev.type === TouchType.Down) {
-            this.isPressed = true;
-          } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-            this.isPressed = false;
-          }
-        })
+        .clickEffect(
+          this.isEnabled && !this.shellStore.reducedMotion
+            ? { level: ClickEffectLevel.LIGHT, scale: 0.94 }
+            : null
+        )
         .onClick((): void => {
           if (!this.isEnabled || shouldSuppressDrawerSwipeClick()) {
             return;
@@ -391,12 +395,6 @@ export struct OrbitHeaderIconButton {
     .clip(false)
     .responseRegion(this.resolvedResponseRegion())
     .opacity(this.isEnabled ? 1 : 0.45)
-    .scale({ x: this.resolvedScale(), y: this.resolvedScale() })
-    .animation(
-      this.isMaterialActive()
-        ? OrbitTheme.MOTION_ZERO
-        : OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
-    )
     .flexShrink(0)
   }
 }
@@ -688,7 +686,6 @@ export struct OrbitJumpToBottomButton {
   @Param triggerHaptic: boolean = true;
   @Event onAction: () => void = (): void => {};
 
-  @Local private isPressed: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
@@ -747,23 +744,14 @@ export struct OrbitJumpToBottomButton {
       })
       .shadow(this.resolvedShadow())
       .hoverEffect(HoverEffect.Highlight)
-      .scale({
-        x: this.shellStore.reducedMotion || !this.isPressed ? 1 : 0.93,
-        y: this.shellStore.reducedMotion || !this.isPressed ? 1 : 0.93
-      })
-      .animation(
-        OrbitTheme.resolveMotion(OrbitTheme.MOTION_FAST, this.shellStore.reducedMotion)
+      .clickEffect(
+        this.shellStore.reducedMotion
+          ? null
+          : { level: ClickEffectLevel.LIGHT, scale: 0.93 }
       )
       .responseRegion(this.resolvedResponseRegion())
       .accessibilityGroup(true)
       .accessibilityText(this.accessibilityLabel)
-      .onTouch((ev: TouchEvent): void => {
-        if (ev.type === TouchType.Down) {
-          this.isPressed = true;
-        } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-          this.isPressed = false;
-        }
-      })
       .onClick((): void => {
         if (shouldSuppressDrawerSwipeClick()) {
           return;
@@ -1136,8 +1124,8 @@ export struct OrbitHostStatusDot {
 }
 
 export interface OrbitMenuActionParams {
-  icon?: Resource;
-  symbol?: Resource;
+  icon?: OrbitSymbolSource;
+  symbol?: OrbitSymbolSource;
   symbolWeight?: FontWeight;
   iconColor: ResourceColor;
   label: ResourceStr;
@@ -1150,33 +1138,33 @@ export interface OrbitMenuActionParams {
 
 @ComponentV2
 export struct OrbitMenuActionRow {
-  @Param icon: Resource | undefined = undefined;
-  @Param symbol: Resource | undefined = undefined;
+  @Param icon: OrbitSymbolSource | undefined = undefined;
+  @Param symbol: OrbitSymbolSource | undefined = undefined;
   @Param symbolWeight: FontWeight = FontWeight.Normal;
   @Param @Require iconColor: ResourceColor;
   @Param @Require label: ResourceStr;
   @Param labelColor: ResourceColor | undefined = undefined;
   @Param labelInfo: ResourceStr | undefined = undefined;
   @Param selected: boolean = false;
-  @Param iconSize: number = OrbitTokens.MENU_ICON_SIZE;
+  @Param iconSize: number = OrbitTokens.MENU_SYMBOL_SIZE;
   @Param minRowHeight: number = OrbitTokens.MENU_ITEM_MIN_HEIGHT;
 
   build() {
     Row({ space: OrbitTokens.SPACE_MD }) {
       Stack({ alignContent: Alignment.Center }) {
         if (this.symbol !== undefined) {
-          SymbolGlyph(this.symbol)
-            .fontSize(this.iconSize)
-            .minFontScale(1)
-            .maxFontScale(1)
-            .fontWeight(this.symbolWeight)
-            .fontColor([this.iconColor])
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          OrbitIcon({
+            icon: this.symbol,
+            iconSize: this.iconSize,
+            iconColor: this.iconColor,
+            iconWeight: this.symbolWeight
+          })
         } else if (this.icon !== undefined) {
           OrbitIcon({
             icon: this.icon,
             iconSize: this.iconSize,
-            iconColor: this.iconColor
+            iconColor: this.iconColor,
+            iconWeight: this.symbolWeight
           })
         }
       }
@@ -1388,8 +1376,10 @@ export struct OrbitCopyIconButton {
   @Param hitRegion: Rectangle | undefined = undefined;
 
   @Local copied: boolean = false;
+  @Local private copyTrigger: number = 0;
   private timerId: number = -1;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
   private clearCopiedTimer(): void {
     if (this.timerId !== -1) {
@@ -1428,7 +1418,7 @@ export struct OrbitCopyIconButton {
       SymbolGlyph(
         this.copied
           ? $r('sys.symbol.checkmark')
-          : $r('sys.symbol.rectangle_portrait_on_rectangle_portrait')
+          : $r('sys.symbol.doc_text_on_doc_text')
       )
         .fontSize(this.iconSize)
         .minFontScale(1)
@@ -1440,6 +1430,10 @@ export struct OrbitCopyIconButton {
             : (this.iconColor ?? ORBIT_COLOR.iconSecondary)
         ])
         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .symbolEffect(
+          REPLACE_WHOLE_SYMBOL_EFFECT,
+          this.shellStore.reducedMotion ? 0 : this.copyTrigger
+        )
     }
     .width(this.buttonSize)
     .height(this.buttonSize)
@@ -1449,6 +1443,11 @@ export struct OrbitCopyIconButton {
     .enabled(this.content.length > 0)
     .opacity(this.content.length > 0 ? 1 : 0.4)
     .hoverEffect(this.content.length > 0 ? HoverEffect.Highlight : HoverEffect.None)
+    .clickEffect(
+      this.content.length > 0 && !this.shellStore.reducedMotion
+        ? { level: ClickEffectLevel.LIGHT, scale: 0.92 }
+        : null
+    )
     .accessibilityText(this.accessibilityLabel)
     .onClick((): void => {
       if (this.content.length === 0 || shouldSuppressDrawerSwipeClick()) {
@@ -1456,9 +1455,11 @@ export struct OrbitCopyIconButton {
       }
       this.store.copyToClipboard(this.content, this.toastLabel);
       this.copied = true;
+      this.copyTrigger += 1;
       this.clearCopiedTimer();
       this.timerId = setTimeout((): void => {
         this.copied = false;
+        this.copyTrigger += 1;
         this.timerId = -1;
       }, 1600);
     }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)

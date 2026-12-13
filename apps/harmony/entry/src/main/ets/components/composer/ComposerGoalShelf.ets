@@ -863,7 +863,7 @@ export struct ComposerGoalShelf {
                 .flexShrink(0)
             } else {
               OrbitIcon({
-                icon: $r('app.media.ic_lucide_target'),
+                icon: $r('sys.symbol.dart_target'),
                 iconSize: 13,
                 iconColor: this.statusDotColor(this.shelfState.visibleGoal.status)
               })

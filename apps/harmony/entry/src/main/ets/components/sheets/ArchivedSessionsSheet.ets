@@ -137,6 +137,49 @@ export struct ArchivedSessionsSheet {
     });
   }
 
+  @Builder
+  private renderArchivedSwipeActions(row: ArchivedSessionRowVm) {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
+          .fontSize(18)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([this.store.palette.onAccent])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(OrbitTokens.HIT_COMPACT)
+      .height(OrbitTokens.HIT_COMPACT)
+      .padding(0)
+      .backgroundColor(this.store.palette.accentPrimaryFill)
+      .accessibilityText($r('app.string.archived_restore_action'))
+      .onClick((): void => {
+        this.store.triggerHapticPreset('selection');
+        this.store.unarchiveSession(row.agentId, row.hostId);
+      })
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.trash'))
+          .fontSize(18)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([this.store.palette.onAccent])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(OrbitTokens.HIT_COMPACT)
+      .height(OrbitTokens.HIT_COMPACT)
+      .padding(0)
+      .backgroundColor(this.store.palette.statusDanger)
+      .accessibilityText($r('app.string.archived_delete_a11y'))
+      .onClick((): void => {
+        this.store.triggerHapticPreset('warning');
+        this.confirmPermanentDelete(row.entry);
+      })
+    }
+    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_XS })
+    .alignItems(VerticalAlign.Center)
+  }
+
   build() {
     Column({ space: 0 }) {
       OrbitSheetHeader({
@@ -298,10 +341,17 @@ export struct ArchivedSessionsSheet {
                   }
                   .width('100%')
                   .backgroundColor(this.store.palette.listCard)
-                  .borderRadius(OrbitTokens.RADIUS_LG)
+                  .borderRadius(OrbitTokens.RADIUS_XL)
                   .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                   .clip(true)
                 }
+                .swipeAction({
+                  end: {
+                    builder: (): void => {
+                      this.renderArchivedSwipeActions(ri.item);
+                    }
+                  }
+                })
               })
               .key((row: ArchivedSessionRowVm): string => row.key)
               .virtualScroll({ totalCount: this.filteredArchivedRows.length })

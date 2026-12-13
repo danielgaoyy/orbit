@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { UIContext, UIUtils } from '@kit.ArkUI';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -228,7 +229,7 @@ export struct StageThinkingRow {
   private renderHeaderContent() {
     Stack({ alignContent: Alignment.Center }) {
       OrbitIcon({
-        icon: $r('app.media.ic_lucide_brain'),
+        icon: OrbitGlyph.BRAIN,
         iconSize: 13,
         iconColor: ORBIT_COLOR.fgMuted
       })

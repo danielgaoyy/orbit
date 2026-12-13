@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { common } from '@kit.AbilityKit';
 import { LengthMetrics, UIUtils, curves } from '@kit.ArkUI';
 import {
@@ -123,7 +124,7 @@ const TELEMETRY_MONO_MUTED_MOD: OrbitTextModifier = new OrbitTextModifier(
 
 const TELEMETRY_MONO_FAINT_MOD: OrbitTextModifier = new OrbitTextModifier(
   OrbitTokens.FONT_META,
-  ORBIT_COLOR.fgFaint,
+  ORBIT_COLOR.fgMuted,
   FontWeight.Normal,
   true,
   OrbitTokens.MAX_FONT_SCALE_CHROME
@@ -1626,7 +1627,7 @@ export struct AdaptiveWorkspace {
       if (this.headerBranchLabel.length > 0) {
         Row({ space: 4 }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_git_branch'),
+            icon: OrbitGlyph.GIT_BRANCH,
             iconSize: 11,
             iconColor: ORBIT_COLOR.fgMuted
           })
@@ -1702,7 +1703,7 @@ export struct AdaptiveWorkspace {
     if (!this.isWorkspaceCwdUnset()) {
       MenuItem(() => {
         this.renderMenuAction({
-          symbol: $r('sys.symbol.plus_square_on_square'),
+          symbol: $r('sys.symbol.doc_text_on_doc_text'),
           iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.sidebar_copyPath')
         });
@@ -1747,7 +1748,7 @@ export struct AdaptiveWorkspace {
 
       MenuItem(() => {
         this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_file_diff'),
+          icon: OrbitGlyph.FILE_DIFF,
           iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.nav_git_review'),
           labelInfo: this.activeDiffFileSubtitle
@@ -1761,7 +1762,7 @@ export struct AdaptiveWorkspace {
 
       MenuItem(() => {
         this.renderMenuAction({
-          icon: $r('app.media.ic_lucide_square_terminal'),
+          icon: OrbitGlyph.TERMINAL_SQUARE,
           iconColor: ORBIT_COLOR.iconPrimary,
           label: $r('app.string.nav_terminal'),
           labelInfo: this.activeTerminalSubtitle
@@ -1936,7 +1937,7 @@ export struct AdaptiveWorkspace {
           if (!this.isInPaSession) {
             MenuItem(() => {
               this.renderMenuAction({
-                icon: $r('app.media.ic_lucide_git_fork'),
+                icon: OrbitGlyph.GIT_FORK,
                 iconColor: ORBIT_COLOR.iconPrimary,
                 label: $r('app.string.topbar_forkConversation')
               });
@@ -1951,7 +1952,7 @@ export struct AdaptiveWorkspace {
             if (this.store.canForkCurrentSessionInWorktree()) {
               MenuItem(() => {
                 this.renderMenuAction({
-                  icon: $r('app.media.ic_lucide_git_branch'),
+                  icon: OrbitGlyph.GIT_BRANCH,
                   iconColor: ORBIT_COLOR.iconPrimary,
                   label: $r('app.string.topbar_forkInWorktree')
                 });
@@ -2008,7 +2009,7 @@ export struct AdaptiveWorkspace {
         MenuItemGroup() {
           MenuItem(() => {
             this.renderMenuAction({
-              symbol: $r('sys.symbol.plus_square_on_square'),
+              symbol: $r('sys.symbol.doc_text_on_doc_text'),
               iconColor: ORBIT_COLOR.iconPrimary,
               label: $r('app.string.header_copy_transcript')
             });
@@ -2115,7 +2116,7 @@ export struct AdaptiveWorkspace {
         this.headerModel.subtitleKind === 'host_worktree'
       ) {
         OrbitIcon({
-          icon: $r('app.media.ic_lucide_git_branch'),
+          icon: OrbitGlyph.GIT_BRANCH,
           iconSize: 11,
           iconColor: this.store.palette.fgMuted
         })
@@ -2134,7 +2135,7 @@ export struct AdaptiveWorkspace {
           .flexShrink(this.headerSubtitleParts.leadingFlexShrink)
 
         Text(this.headerSubtitleParts.separator)
-          .attributeModifier(orbitTextHeaderSubtitle(this.store.palette.fgFaint, FontWeight.Normal))
+          .attributeModifier(orbitTextHeaderSubtitle(this.store.palette.fgMuted, FontWeight.Normal))
           .maxLines(1)
           .flexShrink(0)
           .accessibilityLevel('no')

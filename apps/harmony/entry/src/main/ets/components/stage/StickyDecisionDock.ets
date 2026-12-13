@@ -1110,7 +1110,7 @@ export struct StickyDecisionDock {
         }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.chevron_right'))
+          SymbolGlyph($r('sys.symbol.chevron_forward'))
             .fontSize(14)
             .minFontScale(1)
             .maxFontScale(1)

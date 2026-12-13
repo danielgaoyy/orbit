@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { UIContext, UIUtils } from '@kit.ArkUI';
 import {
   StepDisplayMode,
@@ -701,7 +702,7 @@ export struct StageStepGroup {
       } else {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_brain'),
+            icon: OrbitGlyph.BRAIN,
             iconSize: 13,
             iconColor: ORBIT_COLOR.fgMuted
           })
@@ -716,7 +717,7 @@ export struct StageStepGroup {
     } else if (this.isThoughtOnly) {
       Stack({ alignContent: Alignment.Center }) {
         OrbitIcon({
-          icon: $r('app.media.ic_lucide_brain'),
+          icon: OrbitGlyph.BRAIN,
           iconSize: 13,
           iconColor: ORBIT_COLOR.fgMuted
         })
@@ -858,7 +859,7 @@ export struct StageStepGroup {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Stack({ alignContent: Alignment.Center }) {
                       OrbitIcon({
-                        icon: $r('app.media.ic_lucide_chevrons_up_down'),
+                        icon: OrbitGlyph.CHEVRONS_UP_DOWN,
                         iconSize: 12,
                         iconColor: ORBIT_COLOR.fgMuted
                       })
@@ -897,7 +898,7 @@ export struct StageStepGroup {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Stack({ alignContent: Alignment.Center }) {
                       OrbitIcon({
-                        icon: $r('app.media.ic_lucide_chevrons_up_down'),
+                        icon: OrbitGlyph.CHEVRONS_UP_DOWN,
                         iconSize: 12,
                         iconColor: ORBIT_COLOR.fgMuted
                       })

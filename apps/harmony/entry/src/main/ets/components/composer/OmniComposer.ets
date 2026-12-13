@@ -23,6 +23,7 @@ import { OrbitComposerStore } from '../../model/stores/OrbitComposerStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { orbitLogWarn } from '../../model/OrbitLogger';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
@@ -108,7 +109,7 @@ interface QueuedOtherBadgeModel {
   key: string;
   kind: string;
   label: string;
-  icon: Resource | null;
+  icon: OrbitSymbolSource | null;
 }
 
 interface ComposerModelTriggerSnapshot {
@@ -973,21 +974,21 @@ export struct OmniComposer {
     }
   }
 
-  private resolveQueuedBadgeIcon(kind: string): Resource | null {
+  private resolveQueuedBadgeIcon(kind: string): OrbitSymbolSource | null {
     if (kind === 'skill') {
-      return $r('app.media.ic_lucide_sparkles');
+      return $r('sys.symbol.wand_and_stars');
     }
     if (kind === 'command') {
-      return $r('app.media.ic_lucide_terminal');
+      return OrbitGlyph.TERMINAL;
     }
     if (kind === 'folder') {
-      return $r('app.media.ic_lucide_folder');
+      return $r('sys.symbol.folder');
     }
     if (kind === 'pr') {
-      return $r('app.media.ic_lucide_git_pull_request');
+      return OrbitGlyph.GIT_PULL_REQUEST;
     }
     if (kind === 'web') {
-      return $r('app.media.ic_lucide_globe');
+      return $r('sys.symbol.website');
     }
     return null;
   }
@@ -1201,30 +1202,30 @@ export struct OmniComposer {
     void this.store.pasteAuthorizedClipboardImageForActiveScope();
   }
 
-  private candidateSymbol(candidate: MentionCandidateDto): Resource {
+  private candidateSymbol(candidate: MentionCandidateDto): OrbitSymbolSource {
     if (candidate.kind === 'staged') {
-      return $r('app.media.ic_lucide_git_compare_arrows');
+      return OrbitGlyph.GIT_COMPARE;
     }
     if (candidate.kind === 'git_diff') {
-      return $r('app.media.ic_lucide_file_diff');
+      return OrbitGlyph.FILE_DIFF;
     }
     if (candidate.kind === 'terminal') {
-      return $r('app.media.ic_lucide_square_terminal');
+      return OrbitGlyph.TERMINAL_SQUARE;
     }
     if (candidate.kind === 'folder' || candidate.kind === 'folder_hint') {
-      return $r('app.media.ic_lucide_folder');
+      return $r('sys.symbol.folder');
     }
     if (candidate.kind === 'web' || candidate.kind === 'web_hint') {
-      return $r('app.media.ic_lucide_globe');
+      return $r('sys.symbol.website');
     }
     if (candidate.kind === 'pr') {
-      return $r('app.media.ic_lucide_git_pull_request');
+      return OrbitGlyph.GIT_PULL_REQUEST;
     }
     if (candidate.kind === 'path_rule') {
-      return $r('app.media.ic_lucide_scroll_text');
+      return $r('sys.symbol.doc_text');
     }
     if (candidate.kind === 'workspace_peer') {
-      return $r('app.media.ic_lucide_users');
+      return $r('sys.symbol.person_2');
     }
     return resolveSemanticFileSymbol(candidate.title);
   }
@@ -1312,33 +1313,33 @@ export struct OmniComposer {
     }
   }
 
-  private badgeSymbol(kind: string, label: string): Resource {
+  private badgeSymbol(kind: string, label: string): OrbitSymbolSource {
     if (kind === 'image') {
-      return $r('app.media.ic_lucide_file_image');
+      return $r('sys.symbol.picture');
     }
     if (kind === 'staged') {
-      return $r('app.media.ic_lucide_git_compare_arrows');
+      return OrbitGlyph.GIT_COMPARE;
     }
     if (kind === 'diff' || kind === 'git_diff') {
-      return $r('app.media.ic_lucide_file_diff');
+      return OrbitGlyph.FILE_DIFF;
     }
     if (kind === 'terminal') {
-      return $r('app.media.ic_lucide_square_terminal');
+      return OrbitGlyph.TERMINAL_SQUARE;
     }
     if (kind === 'folder') {
-      return $r('app.media.ic_lucide_folder');
+      return $r('sys.symbol.folder');
     }
     if (kind === 'web') {
-      return $r('app.media.ic_lucide_globe');
+      return $r('sys.symbol.website');
     }
     if (kind === 'pr') {
-      return $r('app.media.ic_lucide_git_pull_request');
+      return OrbitGlyph.GIT_PULL_REQUEST;
     }
     if (kind === 'path_rule') {
-      return $r('app.media.ic_lucide_scroll_text');
+      return $r('sys.symbol.doc_text');
     }
     if (kind === 'quote') {
-      return $r('app.media.ic_lucide_quote');
+      return $r('sys.symbol.quote');
     }
     return resolveSemanticFileSymbol(label.startsWith('@') ? label.substring(1) : label);
   }
@@ -1895,8 +1896,8 @@ export struct OmniComposer {
                     } else {
                       OrbitIcon({
                         icon: this.queuedPromptRows.length > 1
-                          ? $r('app.media.ic_lucide_grip_vertical')
-                          : $r('app.media.ic_lucide_corner_down_right'),
+                          ? OrbitGlyph.GRIP_VERTICAL
+                          : OrbitGlyph.CORNER_DOWN_RIGHT,
                         iconSize: 13,
                         iconColor: this.queuedPromptRows.length > 1
                           ? ORBIT_COLOR.fgMuted
@@ -1917,7 +1918,7 @@ export struct OmniComposer {
                                   .objectFit(ImageFit.Cover)
                               } else {
                                 OrbitIcon({
-                                  icon: $r('app.media.ic_lucide_image'),
+                                  icon: $r('sys.symbol.picture'),
                                   iconSize: 12,
                                   iconColor: ORBIT_COLOR.fgMuted
                                 })

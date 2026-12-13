@@ -9,6 +9,7 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitModalRoute, OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
@@ -1051,44 +1052,44 @@ export struct StagePromptBubble {
     this.store.triggerHapticPreset('selection');
   }
 
-  private badgeDisplaySymbol(kind: string, label: string): Resource {
+  private badgeDisplaySymbol(kind: string, label: string): OrbitSymbolSource {
     if (kind === 'image') {
-      return $r('app.media.ic_lucide_file_image');
+      return $r('sys.symbol.picture');
     }
     if (kind === 'skill') {
-      return $r('app.media.ic_lucide_sparkles');
+      return $r('sys.symbol.wand_and_stars');
     }
     if (kind === 'command' || kind === 'terminal') {
-      return $r('app.media.ic_lucide_square_terminal');
+      return OrbitGlyph.TERMINAL_SQUARE;
     }
     if (kind === 'folder') {
-      return $r('app.media.ic_lucide_folder');
+      return $r('sys.symbol.folder');
     }
     if (kind === 'pr') {
-      return $r('app.media.ic_lucide_git_pull_request');
+      return OrbitGlyph.GIT_PULL_REQUEST;
     }
     if (kind === 'web') {
-      return $r('app.media.ic_lucide_globe');
+      return $r('sys.symbol.website');
     }
     if (kind === 'staged') {
-      return $r('app.media.ic_lucide_git_compare_arrows');
+      return OrbitGlyph.GIT_COMPARE;
     }
     if (kind === 'diff' || kind === 'git_diff') {
       return label.toLowerCase().includes('staged')
-        ? $r('app.media.ic_lucide_git_compare_arrows')
-        : $r('app.media.ic_lucide_file_diff');
+        ? OrbitGlyph.GIT_COMPARE
+        : OrbitGlyph.FILE_DIFF;
     }
     if (kind === 'pdf') {
-      return $r('app.media.ic_lucide_file_text');
+      return $r('sys.symbol.doc_text');
     }
     if (kind === 'video') {
-      return $r('app.media.ic_lucide_film');
+      return OrbitGlyph.FILM;
     }
     if (kind === 'audio') {
-      return $r('app.media.ic_lucide_music');
+      return OrbitGlyph.MUSIC;
     }
     if (kind === 'quote') {
-      return $r('app.media.ic_lucide_quote');
+      return $r('sys.symbol.quote');
     }
     return resolveSemanticFileSymbol(label.startsWith('@') ? label.substring(1) : label);
   }
@@ -1421,8 +1422,8 @@ export struct StagePromptBubble {
   private renderSourceChipContent() {
     OrbitIcon({
       icon: this.isDeliveryFailure
-        ? $r('app.media.ic_lucide_triangle_alert')
-        : $r('app.media.ic_lucide_message_square_text'),
+        ? $r('sys.symbol.exclamationmark_triangle')
+        : $r('sys.symbol.line_message'),
       iconSize: 11,
       iconColor: this.isDeliveryFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted
     })
@@ -1438,7 +1439,7 @@ export struct StagePromptBubble {
 
     if (this.canNavigateToSource) {
       OrbitIcon({
-        icon: $r('app.media.ic_lucide_arrow_up_right'),
+        icon: $r('sys.symbol.arrow_up_right'),
         iconSize: 10,
         iconColor: ORBIT_COLOR.fgMuted
       })

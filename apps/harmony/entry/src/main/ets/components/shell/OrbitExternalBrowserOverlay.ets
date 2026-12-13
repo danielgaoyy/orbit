@@ -207,7 +207,7 @@ export struct OrbitExternalBrowserOverlay {
 
         MenuItem(() => {
           this.renderMenuAction({
-            symbol: $r('sys.symbol.plus_square_on_square'),
+            symbol: $r('sys.symbol.doc_text_on_doc_text'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.browser_copy_link')
           });

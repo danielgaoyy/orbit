@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   HostCardDto,
@@ -363,7 +364,7 @@ struct OrbitSidebarProjectRow {
 
         MenuItem(() => {
           this.renderMenuAction({
-            symbol: $r('sys.symbol.plus_square_on_square'),
+            symbol: $r('sys.symbol.doc_text_on_doc_text'),
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.sidebar_copyPath')
           });
@@ -542,13 +543,13 @@ struct OrbitSidebarProjectRow {
             .minFontScale(1)
             .maxFontScale(1)
             .fontWeight(FontWeight.Normal)
-            .fontColor([ORBIT_COLOR.fgFaint])
+            .fontColor([ORBIT_COLOR.fgMuted])
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .flexShrink(0)
             .accessibilityLevel('no')
         } else if (this.collapsedSignal === 'count') {
           Text(`${this.projectGroup.conversations.length}`)
-            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
             .fontFeature('"tnum" 1')
             .maxLines(1)
             .flexShrink(0)
@@ -906,7 +907,7 @@ struct OrbitSidebarConversationRow {
 
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_file_diff'),
+            icon: OrbitGlyph.FILE_DIFF,
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.nav_git_review')
           });
@@ -919,7 +920,7 @@ struct OrbitSidebarConversationRow {
 
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_square_terminal'),
+            icon: OrbitGlyph.TERMINAL_SQUARE,
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.nav_terminal')
           });
@@ -932,7 +933,7 @@ struct OrbitSidebarConversationRow {
 
         MenuItem(() => {
           this.renderMenuAction({
-            symbol: $r('sys.symbol.plus_square_on_square'),
+            symbol: $r('sys.symbol.doc_text_on_doc_text'),
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.sidebar_copyPath')
           });
@@ -1411,6 +1412,49 @@ export struct FleetSidebar {
       }
     }
     .attributeModifier(orbitNativeHeaderMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
+  }
+
+  @Builder
+  private renderConvSwipeActions(conv: SidebarConversationDto) {
+    Row({ space: OrbitTokens.SPACE_XS }) {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph(conv.is_pinned ? $r('sys.symbol.pin_slash') : $r('sys.symbol.pin'))
+          .fontSize(16)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([ORBIT_COLOR.onAccent])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .padding(0)
+      .backgroundColor(ORBIT_COLOR.accentPrimaryFill)
+      .accessibilityText(conv.is_pinned ? $r('app.string.sidebar_unpin') : $r('app.string.sidebar_pin'))
+      .onClick((): void => {
+        this.store.triggerHapticPreset('selection');
+        this.store.togglePinThread(conv.host_id, conv.agent.agent_id);
+      })
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.archivebox'))
+          .fontSize(16)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([ORBIT_COLOR.onAccent])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }
+      .width(OrbitTokens.CONTROL_SM)
+      .height(OrbitTokens.CONTROL_SM)
+      .padding(0)
+      .backgroundColor(ORBIT_COLOR.statusWarning)
+      .accessibilityText($r('app.string.common_archive'))
+      .onClick((): void => {
+        this.store.triggerHapticPreset('warning');
+        this.store.archiveSession(conv.agent.agent_id, conv.host_id);
+      })
+    }
+    .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -2007,6 +2051,19 @@ export struct FleetSidebar {
                     })
                   }
                 }
+                .swipeAction(
+                  ri.item.conv !== null
+                    ? {
+                        end: {
+                          builder: (): void => {
+                            if (ri.item.conv !== null) {
+                              this.renderConvSwipeActions(ri.item.conv);
+                            }
+                          }
+                        }
+                      }
+                    : {}
+                )
                 .padding({
                   left: OrbitTokens.SPACE_SM,
                   right: OrbitTokens.SPACE_SM,

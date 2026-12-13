@@ -72,6 +72,8 @@ export interface LaunchpadProjectDto {
   branch: string | null;
 }
 
+import { OrbitGlyph, OrbitSymbolSource } from '../theme/OrbitSymbolFont';
+
 export interface HostCardDto {
   host_id: string;
   display_name: string;
@@ -3041,80 +3043,80 @@ export function isAutoCollapsedDiffPath(rawPath: string): boolean {
   return false;
 }
 
-export function slashCommandSymbol(id: string): Resource {
+export function slashCommandSymbol(id: string): OrbitSymbolSource {
   if (id === 'plan') {
-    return $r('app.media.ic_lucide_list_todo');
+    return $r('sys.symbol.list_checkmark');
   }
   if (id === 'review') {
-    return $r('app.media.ic_lucide_file_search');
+    return $r('sys.symbol.doc_text_badge_magnifyingglass');
   }
   if (id === 'verify') {
-    return $r('app.media.ic_lucide_shield_check');
+    return $r('sys.symbol.checkmark_shield');
   }
   if (id === 'diff') {
-    return $r('app.media.ic_lucide_git_compare_arrows');
+    return OrbitGlyph.GIT_COMPARE;
   }
   if (id === 'compact') {
-    return $r('app.media.ic_lucide_fold_vertical');
+    return OrbitGlyph.FOLD_VERTICAL;
   }
   if (id === 'ask' || id === 'supervised') {
-    return $r('app.media.ic_lucide_shield');
+    return $r('sys.symbol.security_shield');
   }
   if (id === 'auto') {
-    return $r('app.media.ic_lucide_shield_check');
+    return $r('sys.symbol.checkmark_shield');
   }
   if (id === 'edits') {
-    return $r('app.media.ic_lucide_file_pen_line');
+    return $r('sys.symbol.doc_plaintext_and_pencil');
   }
   if (id === 'full') {
-    return $r('app.media.ic_lucide_shield_off');
+    return $r('sys.symbol.key_shield_slash');
   }
   if (id === 'terminal') {
-    return $r('app.media.ic_lucide_square_terminal');
+    return OrbitGlyph.TERMINAL_SQUARE;
   }
   if (id === 'fork') {
-    return $r('app.media.ic_lucide_git_fork');
+    return OrbitGlyph.GIT_FORK;
   }
   if (id === 'btw') {
-    return $r('app.media.ic_lucide_message_circle_question');
+    return $r('sys.symbol.questionmark_circle');
   }
   if (id === 'goal') {
-    return $r('app.media.ic_lucide_target');
+    return $r('sys.symbol.dart_target');
   }
   if (id === 'files') {
-    return $r('app.media.ic_lucide_folder_tree');
+    return $r('sys.symbol.folder');
   }
   if (id === 'browser') {
-    return $r('app.media.ic_lucide_globe');
+    return $r('sys.symbol.website');
   }
   if (id === 'export') {
-    return $r('app.media.ic_lucide_download');
+    return $r('sys.symbol.arrow_down_to_line');
   }
   if (id === 'copy') {
-    return $r('app.media.ic_lucide_copy');
+    return $r('sys.symbol.doc_text_on_doc_text');
   }
   if (id === 'fast') {
-    return $r('app.media.ic_lucide_zap');
+    return $r('sys.symbol.bolt');
   }
   if (id === 'orbit') {
-    return $r('app.media.ic_lucide_layers');
+    return $r('sys.symbol.square_stack_3d');
   }
   if (id === 'orbit-handoff') {
-    return $r('app.media.ic_lucide_send');
+    return $r('sys.symbol.arrow_up_circle');
   }
   if (id === 'orbit-committee') {
-    return $r('app.media.ic_lucide_users');
+    return $r('sys.symbol.person_2');
   }
   if (id === 'orbit-advisor' || id.startsWith('skill:')) {
-    return $r('app.media.ic_lucide_sparkles');
+    return $r('sys.symbol.wand_and_stars');
   }
   if (id === 'new') {
-    return $r('app.media.ic_lucide_square_pen');
+    return $r('sys.symbol.notepad_badge_plus');
   }
   if (id === 'settings') {
-    return $r('app.media.ic_lucide_settings');
+    return $r('sys.symbol.gearshape');
   }
-  return $r('app.media.ic_lucide_terminal');
+  return OrbitGlyph.TERMINAL;
 }
 
 export function formatRelativeTimeLabel(unixSecs: number): string {

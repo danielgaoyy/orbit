@@ -247,7 +247,7 @@ export struct OrbitWebviewHost {
           OrbitHeaderIconButton({
             symbol: this.sourceCopied
               ? $r('sys.symbol.checkmark')
-              : $r('sys.symbol.plus_square_on_square'),
+              : $r('sys.symbol.doc_text_on_doc_text'),
             iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
             iconWeight: this.sourceCopied ? FontWeight.Medium : FontWeight.Normal,
             iconColor: this.sourceCopied

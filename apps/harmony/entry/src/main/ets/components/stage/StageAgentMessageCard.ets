@@ -312,8 +312,8 @@ export struct StageAgentMessageCard {
       Stack({ alignContent: Alignment.Center }) {
         OrbitIcon({
           icon: this.isDeliveryFailure
-            ? $r('app.media.ic_lucide_triangle_alert')
-            : $r('app.media.ic_lucide_message_square_text'),
+            ? $r('sys.symbol.exclamationmark_triangle')
+            : $r('sys.symbol.line_message'),
           iconSize: 12,
           iconColor: this.isDeliveryFailure
             ? ORBIT_COLOR.statusDanger
@@ -349,7 +349,7 @@ export struct StageAgentMessageCard {
       if (this.canNavigateToSource()) {
         Stack({ alignContent: Alignment.Center }) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_arrow_up_right'),
+            icon: $r('sys.symbol.arrow_up_right'),
             iconSize: 11,
             iconColor: ORBIT_COLOR.fgMuted
           })

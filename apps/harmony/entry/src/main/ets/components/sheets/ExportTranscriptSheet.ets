@@ -1,3 +1,8 @@
+import {
+  CapsuleSegmentButtonV2,
+  LengthMetrics,
+  SegmentButtonV2Items
+} from '@kit.ArkUI';
 import { ExportedTranscriptDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
@@ -5,9 +10,10 @@ import {
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitSurfaceModifier,
   OrbitTokens,
-  orbitButtonMeta,
   orbitButtonSubhead,
   orbitInteractiveRowBg,
+  orbitSegmentSelectedBg,
+  orbitSegmentSelectedFg,
   orbitSwitchPointColor,
   orbitTextMeta,
   orbitTextMono,
@@ -154,6 +160,22 @@ export struct ExportTranscriptSheet {
     this.scheduleRegeneratePreview();
   }
 
+  private readonly formatSegmentItems: SegmentButtonV2Items = new SegmentButtonV2Items([
+    { text: EXPORT_FORMAT_OPTIONS[0].label },
+    { text: EXPORT_FORMAT_OPTIONS[1].label },
+    { text: EXPORT_FORMAT_OPTIONS[2].label }
+  ]);
+
+  @Computed
+  get selectedFormatIndex(): number {
+    for (let i = 0; i < EXPORT_FORMAT_OPTIONS.length; i++) {
+      if (EXPORT_FORMAT_OPTIONS[i].id === this.selectedFormat) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
   @Computed
   get cardSurfaceMod(): OrbitSurfaceModifier {
     return OrbitTheme.raisedCard(this.store.palette);
@@ -178,43 +200,23 @@ export struct ExportTranscriptSheet {
       })
 
       Column({ space: OrbitTokens.SPACE_MD }) {
-        // Format selector row
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Repeat<ExportFormatOption>(EXPORT_FORMAT_OPTIONS)
-            .each((ri: RepeatItem<ExportFormatOption>): void => {
-              Button(ri.item.label, { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(
-                    this.selectedFormat === ri.item.id
-                      ? this.store.palette.onAccent
-                      : this.store.palette.fgPrimary,
-                    this.selectedFormat === ri.item.id
-                      ? this.store.palette.accentPrimaryFill
-                      : this.store.palette.listCard
-                  )
-                )
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({
-                  left: OrbitTokens.SPACE_SM,
-                  right: OrbitTokens.SPACE_SM,
-                  top: OrbitTokens.SPACE_SM,
-                  bottom: OrbitTokens.SPACE_SM
-                })
-                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-                .border(
-                  this.selectedFormat === ri.item.id
-                    ? { width: 0, color: Color.Transparent }
-                    : { width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline }
-                )
-                .accessibilitySelected(this.selectedFormat === ri.item.id)
-                .onClick((): void => {
-                  this.selectFormat(ri.item.id);
-                })
-            })
-            .key((opt: ExportFormatOption): string => opt.id)
-        }
-        .width('100%')
+        // Native HarmonyOS capsule segmented format selector
+        CapsuleSegmentButtonV2({
+          items: this.formatSegmentItems,
+          selectedIndex: this.selectedFormatIndex,
+          onItemClicked: (idx: number): void => {
+            if (idx >= 0 && idx < EXPORT_FORMAT_OPTIONS.length) {
+              this.selectFormat(EXPORT_FORMAT_OPTIONS[idx].id);
+            }
+          },
+          itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+          itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
+          itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
+          itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
+          itemMaxFontScale: OrbitTokens.MAX_FONT_SCALE_CHROME,
+          itemMinHeight: LengthMetrics.vp(OrbitTokens.HIT_COMPACT)
+        })
+          .width('100%')
 
         // Option toggles
         Column({ space: 0 }) {

@@ -513,7 +513,7 @@ export struct OrbitSettingsRoot {
             .width('100%')
             .padding(OrbitTokens.SPACE_XL)
             .backgroundColor(ORBIT_COLOR.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
+            .borderRadius(OrbitTokens.RADIUS_XL)
             .alignItems(HorizontalAlign.Center)
           }
           .margin({ top: OrbitTokens.SPACE_MD })
@@ -584,7 +584,7 @@ export struct OrbitSettingsRoot {
           }
           .margin({ top: OrbitTokens.SPACE_SM })
           .backgroundColor(ORBIT_COLOR.listCard)
-          .borderRadius(OrbitTokens.RADIUS_LG)
+          .borderRadius(OrbitTokens.RADIUS_XL)
           .clip(true)
           .divider({
             strokeWidth: OrbitTokens.HAIRLINE,
@@ -624,7 +624,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
+        .borderRadius(OrbitTokens.RADIUS_XL)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -653,7 +653,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
+        .borderRadius(OrbitTokens.RADIUS_XL)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -688,7 +688,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
+        .borderRadius(OrbitTokens.RADIUS_XL)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -735,7 +735,7 @@ export struct OrbitSettingsRoot {
           )
         }
         .backgroundColor(ORBIT_COLOR.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
+        .borderRadius(OrbitTokens.RADIUS_XL)
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,

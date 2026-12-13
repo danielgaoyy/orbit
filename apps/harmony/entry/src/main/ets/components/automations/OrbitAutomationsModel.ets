@@ -10,6 +10,7 @@ import {
   formatTimerConditionLabel
 } from '../../model/OrbitTypes';
 import { OrbitScopedAutomationsData } from '../../model/OrbitHarmonyStore';
+import { OrbitGlyph, OrbitSymbolSource } from '../../theme/OrbitSymbolFont';
 import { ORBIT_COLOR, OrbitTokens } from '../../theme/OrbitTokens';
 
 export type OrbitAutomationFilterId = 'all' | 'schedules' | 'goals' | 'timers' | 'monitors' | 'workflows';
@@ -40,7 +41,7 @@ export interface OrbitAutomationFilterSpec {
 
 export interface OrbitAutomationKindOption {
   kind: OrbitAutomationFormKind;
-  icon: Resource;
+  icon: OrbitSymbolSource;
   label: Resource;
 }
 
@@ -56,7 +57,7 @@ export interface OrbitAutomationTimerPresetSpec {
 
 export interface OrbitAutomationTemplateSpec {
   id: string;
-  icon: Resource;
+  icon: OrbitSymbolSource;
   cron: string;
   cadenceLabel: ResourceStr;
   title: Resource;
@@ -105,7 +106,7 @@ export interface OrbitAutomationListRow {
   cadenceLabel: ResourceStr;
   sectionTitle?: ResourceStr;
   isFirstSection: boolean;
-  emptyIcon?: Resource;
+  emptyIcon?: OrbitSymbolSource;
   emptyTitle?: ResourceStr;
   emptySubtitle?: ResourceStr;
   historyCount: number;
@@ -132,11 +133,11 @@ export const ORBIT_AUTOMATION_FILTERS: OrbitAutomationFilterSpec[] = [
 ];
 
 export const ORBIT_AUTOMATION_KIND_OPTIONS: OrbitAutomationKindOption[] = [
-  { kind: 'schedule', icon: $r('app.media.ic_lucide_clock'), label: $r('app.string.automations_filter_schedules') },
-  { kind: 'goal', icon: $r('app.media.ic_lucide_target'), label: $r('app.string.automations_filter_goals') },
-  { kind: 'timer', icon: $r('app.media.ic_lucide_timer'), label: $r('app.string.automations_filter_timers') },
-  { kind: 'monitor', icon: $r('app.media.ic_lucide_zap'), label: $r('app.string.automations_filter_monitors') },
-  { kind: 'workflow', icon: $r('app.media.ic_lucide_workflow'), label: $r('app.string.automations_filter_workflows') }
+  { kind: 'schedule', icon: $r('sys.symbol.clock'), label: $r('app.string.automations_filter_schedules') },
+  { kind: 'goal', icon: $r('sys.symbol.dart_target'), label: $r('app.string.automations_filter_goals') },
+  { kind: 'timer', icon: $r('sys.symbol.timer'), label: $r('app.string.automations_filter_timers') },
+  { kind: 'monitor', icon: $r('sys.symbol.bolt'), label: $r('app.string.automations_filter_monitors') },
+  { kind: 'workflow', icon: OrbitGlyph.WORKFLOW, label: $r('app.string.automations_filter_workflows') }
 ];
 
 export const ORBIT_AUTOMATION_CRON_PRESETS: OrbitAutomationCronPresetSpec[] = [
@@ -158,7 +159,7 @@ export const ORBIT_AUTOMATION_TIMER_PRESETS: OrbitAutomationTimerPresetSpec[] = 
 export const ORBIT_AUTOMATION_TEMPLATES: OrbitAutomationTemplateSpec[] = [
   {
     id: 'daily-brief',
-    icon: $r('app.media.ic_lucide_file_text'),
+    icon: $r('sys.symbol.doc_text'),
     cron: '0 9 * * 1-5',
     cadenceLabel: $r('app.string.automations_cron_weekdays_time', '09:00'),
     title: $r('app.string.automations_tpl_daily_brief_title'),
@@ -167,7 +168,7 @@ export const ORBIT_AUTOMATION_TEMPLATES: OrbitAutomationTemplateSpec[] = [
   },
   {
     id: 'diff-audit',
-    icon: $r('app.media.ic_lucide_git_compare_arrows'),
+    icon: OrbitGlyph.GIT_COMPARE,
     cron: '0 * * * *',
     cadenceLabel: $r('app.string.automations_cron_hourly'),
     title: $r('app.string.automations_tpl_diff_audit_title'),
@@ -176,7 +177,7 @@ export const ORBIT_AUTOMATION_TEMPLATES: OrbitAutomationTemplateSpec[] = [
   },
   {
     id: 'quality-gate',
-    icon: $r('app.media.ic_lucide_shield_check'),
+    icon: $r('sys.symbol.checkmark_shield'),
     cron: '0 9 * * *',
     cadenceLabel: $r('app.string.automations_cron_daily_time', '09:00'),
     title: $r('app.string.automations_tpl_quality_gate_title'),
@@ -425,14 +426,14 @@ export function resolveAutomationStatusLabel(raw: string): ResourceStr {
   return $r('app.string.automations_status_unknown');
 }
 
-export function resolveMonitorKindIcon(mon: MonitorWatchRecordDto): Resource {
+export function resolveMonitorKindIcon(mon: MonitorWatchRecordDto): OrbitSymbolSource {
   if (mon.kind.kind === 'http_health') {
-    return $r('app.media.ic_lucide_globe');
+    return $r('sys.symbol.website');
   }
   if (mon.kind.kind === 'log_file_tail') {
-    return $r('app.media.ic_lucide_scroll_text');
+    return $r('sys.symbol.doc_text');
   }
-  return $r('app.media.ic_lucide_terminal');
+  return OrbitGlyph.TERMINAL;
 }
 
 export function resolveMonitorKindLabel(kindSlug: string): ResourceStr {
@@ -1085,7 +1086,7 @@ export function buildAutomationListRows(
           completedStepsCount: 0,
           cadenceLabel: '',
           isFirstSection: false,
-          emptyIcon: $r('app.media.ic_lucide_clock'),
+          emptyIcon: $r('sys.symbol.clock'),
           emptyTitle: activeFilter === 'schedules'
             ? $r('app.string.automations_empty_schedules_title')
             : $r('app.string.automations_empty_all_title'),
@@ -1137,19 +1138,19 @@ export function buildAutomationListRows(
         });
       }
     } else if (proj.historyItems.length === 0) {
-      let emptyIcon: Resource = $r('app.media.ic_lucide_workflow');
+      let emptyIcon: OrbitSymbolSource = OrbitGlyph.WORKFLOW;
       let emptyTitle: ResourceStr = $r('app.string.automations_empty_workflows_title');
       let emptySubtitle: ResourceStr = $r('app.string.automations_empty_workflows_sub');
       if (activeFilter === 'goals') {
-        emptyIcon = $r('app.media.ic_lucide_target');
+        emptyIcon = $r('sys.symbol.dart_target');
         emptyTitle = $r('app.string.automations_empty_goals_title');
         emptySubtitle = $r('app.string.automations_empty_goals_sub');
       } else if (activeFilter === 'timers') {
-        emptyIcon = $r('app.media.ic_lucide_timer');
+        emptyIcon = $r('sys.symbol.timer');
         emptyTitle = $r('app.string.automations_empty_timers_title');
         emptySubtitle = $r('app.string.automations_empty_timers_sub');
       } else if (activeFilter === 'monitors') {
-        emptyIcon = $r('app.media.ic_lucide_zap');
+        emptyIcon = $r('sys.symbol.bolt');
         emptyTitle = $r('app.string.automations_empty_monitors_title');
         emptySubtitle = $r('app.string.automations_empty_monitors_sub');
       }

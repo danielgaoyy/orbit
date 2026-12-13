@@ -13,10 +13,7 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitIcon } from '../common/OrbitCommonControls';
-import {
-  isSidePanelKindSystemSymbol,
-  resolveSidePanelKindSymbol
-} from './OrbitSidePanelTabBar';
+import { resolveSidePanelKindSymbol } from './OrbitSidePanelTabBar';
 
 interface OrbitLaunchpadTile {
   kind: OrbitSidePanelKind;
@@ -171,20 +168,11 @@ export struct OrbitSidePanelLaunchpad {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Column({ space: OrbitTokens.SPACE_SM }) {
                     Stack({ alignContent: Alignment.Start }) {
-                      if (isSidePanelKindSystemSymbol(tile.kind)) {
-                        SymbolGlyph(resolveSidePanelKindSymbol(tile.kind))
-                          .fontSize(20)
-                          .minFontScale(1)
-                          .maxFontScale(1)
-                          .fontColor([this.store.palette.iconPrimary])
-                          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                      } else {
-                        OrbitIcon({
-                          icon: resolveSidePanelKindSymbol(tile.kind),
-                          iconSize: 18,
-                          iconColor: this.store.palette.iconPrimary
-                        })
-                      }
+                      OrbitIcon({
+                        icon: resolveSidePanelKindSymbol(tile.kind),
+                        iconSize: 20,
+                        iconColor: this.store.palette.iconPrimary
+                      })
                     }
                     .width(20)
                     .height(20)

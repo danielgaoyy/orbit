@@ -229,6 +229,18 @@
       "value": "#9EA4B4"
     },
     {
+      "name": "orbit_switch_knob",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "orbit_inline_code_bg",
+      "value": "#F0F2F6"
+    },
+    {
+      "name": "orbit_math_capsule_bg",
+      "value": "#E9ECF5"
+    },
+    {
       "name": "orbit_avatar_arctic_fox_bg",
       "value": "#E4EDF3"
     },

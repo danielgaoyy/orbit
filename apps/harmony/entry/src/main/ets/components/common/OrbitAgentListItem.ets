@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { formatProviderLabel } from '../../model/OrbitTypes';
 import { ORBIT_COLOR, OrbitTokens, orbitInteractiveRowBg } from '../../theme/OrbitTokens';
@@ -380,7 +381,7 @@ export struct OrbitAgentListItem {
           SymbolGlyph($r('sys.symbol.alarm'))
             .fontSize(13)
             .fontWeight(FontWeight.Normal)
-            .fontColor([ORBIT_COLOR.fgFaint])
+            .fontColor([ORBIT_COLOR.fgMuted])
             .minFontScale(1)
             .maxFontScale(1)
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
@@ -393,9 +394,9 @@ export struct OrbitAgentListItem {
             .backgroundColor(ORBIT_COLOR.unreadBadge)
         } else if (this.isWorktree) {
           OrbitIcon({
-            icon: $r('app.media.ic_lucide_git_branch'),
+            icon: OrbitGlyph.GIT_BRANCH,
             iconSize: 12,
-            iconColor: ORBIT_COLOR.fgFaint
+            iconColor: ORBIT_COLOR.fgMuted
           })
         }
       }
@@ -459,7 +460,7 @@ export struct OrbitAgentListItem {
               .fontSize(OrbitTokens.FONT_META)
               .fontFamily(OrbitTokens.FAMILY_MONO)
               .fontFeature('"tnum" 1')
-              .fontColor(this.isSelected ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgFaint)
+              .fontColor(this.isSelected ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgMuted)
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               .maxLines(1)
           }
@@ -497,7 +498,7 @@ export struct OrbitAgentListItem {
         if (this.trimmedEffort.length > 0) {
           Text(this.trimmedEffort)
             .fontSize(OrbitTokens.FONT_META)
-            .fontColor(ORBIT_COLOR.fgFaint)
+            .fontColor(ORBIT_COLOR.fgMuted)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })

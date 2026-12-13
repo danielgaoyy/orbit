@@ -1,3 +1,4 @@
+import { OrbitGlyph } from '../../theme/OrbitSymbolFont';
 import {
   WorkspaceScriptInfoDto,
   formatWorkspaceScriptStatusSummary
@@ -203,7 +204,7 @@ export struct WorkspaceScriptsSheet {
       MenuItemGroup() {
         MenuItem((): void => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_arrow_up_right'),
+            icon: $r('sys.symbol.arrow_up_right'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.browser_open_in_system')
           });
@@ -215,7 +216,7 @@ export struct WorkspaceScriptsSheet {
 
         MenuItem((): void => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_copy'),
+            icon: $r('sys.symbol.doc_text_on_doc_text'),
             iconColor: this.store.palette.iconPrimary,
             label: $r('app.string.browser_copy_link')
           });
@@ -275,7 +276,7 @@ export struct WorkspaceScriptsSheet {
         Scroll() {
           Column({ space: OrbitTokens.SPACE_SM }) {
             OrbitIcon({
-              icon: $r('app.media.ic_lucide_square_terminal'),
+              icon: OrbitGlyph.TERMINAL_SQUARE,
               iconSize: 26,
               iconColor: this.store.palette.fgMuted
             })

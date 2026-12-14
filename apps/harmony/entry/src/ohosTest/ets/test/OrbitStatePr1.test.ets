@@ -31,8 +31,11 @@ import {
   OrbitStageStore
 } from '../../../main/ets/model/stores/OrbitStageStore';
 import {
-  computeOlderPrefetchThresholdRows
+  OrbitStageRow,
+  computeOlderPrefetchThresholdRows,
+  ensureStageRowListUniqueKeys
 } from '../../../main/ets/model/viewmodels/OrbitStageRows';
+import { OrbitStageTurnModel } from '../../../main/ets/model/viewmodels/OrbitStageModels';
 
 function emptyWorkCounts(): TurnWorkCountsDto {
   return {
@@ -445,6 +448,64 @@ class TestEventFlushHandler implements OrbitEventFlushHandler {
   onResync(): void {
     this.resyncCallCount += 1;
     this.pendingFetch = this.stageStore.resyncActiveSession(24);
+  }
+}
+
+class ConcurrentSliceAndStreamBridge implements OrbitStageBridge {
+  public readonly deltaReqs: AgentStageDeltaRequestDto[] = [];
+  public sliceResolver: ((raw: string) => void) | null = null;
+  public sliceCalls: number = 0;
+
+  async agentStageDeltaByRequestJsonAsync(reqJson: string): Promise<string> {
+    const parsed = JSON.parse(reqJson) as AgentStageDeltaRequestDto;
+    this.deltaReqs.push(parsed);
+    const updatedTail = makeTurn('turn-11', 11, [], true);
+    const delta: AgentStageDeltaDto = {
+      revision: 2,
+      host_id: parsed.host_id,
+      agent: null,
+      replace_from_turn_index: 1,
+      changed_turns: [updatedTail],
+      total_turn_count: 12,
+      pending_permissions: [],
+      pending_questions: [],
+      pending_plan_approval: null,
+      session_turn_diffs: [],
+      latest_seq: 120,
+      reset: false,
+      aux_revision: 1,
+      aux_unchanged: true,
+      window_start_turn_index: parsed.since_window_start_turn_index ?? 10,
+      has_older_turns: true,
+      has_older_history: true,
+      oldest_loaded_seq: 10
+    };
+    return JSON.stringify(delta);
+  }
+
+  agentStageTurnsSliceJson(
+    _hostId: string,
+    _agentId: string,
+    _startTurnIndex: number,
+    _count: number
+  ): string {
+    return '[]';
+  }
+
+  agentStageTurnsSliceJsonAsync(
+    _hostId: string,
+    _agentId: string,
+    _startTurnIndex: number,
+    _count: number
+  ): Promise<string> {
+    this.sliceCalls += 1;
+    return new Promise<string>((resolve: (value: string) => void): void => {
+      this.sliceResolver = resolve;
+    });
+  }
+
+  loadOlderAgentTimeline(_hostId: string, _agentId: string, _limitEvents: number): boolean {
+    return false;
   }
 }
 
@@ -1235,6 +1296,215 @@ export default function orbitStatePr1Test(): void {
       expect(await store.fetchIncremental(session, 24)).assertTrue();
       expect(bridge.recordedPrependReqs.length).assertEqual(0);
       expect(bridge.fullDeltaCalls).assertEqual(1);
+    });
+
+    it('concurrentStreamingDeltaDuringLocalOlderSliceNeverResetsOrDuplicatesTurns', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new ConcurrentSliceAndStreamBridge();
+      store.bindBridge(bridge);
+      const session = store.activateSession('host-race', 'agent-race') as OrbitStageSession;
+
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-race',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-10', 10, [], false),
+          makeTurn('turn-11', 11, [], true)
+        ],
+        total_turn_count: 12,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 110,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 10,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 10
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+      expect(session.windowStartTurnIndex).assertEqual(10);
+
+      // 1. Start async local older slice (`windowStartTurnIndex = 10 -> start = 2, count = 8`).
+      const loadPromise = store.loadOlderAsync(session);
+      expect(session.loadingOlder).assertTrue();
+      expect(session.loadingRemoteOlder).assertFalse();
+      expect(bridge.sliceCalls).assertEqual(1);
+
+      // 2. While slice is awaiting, a live streaming tail delta arrives.
+      expect(await store.fetchIncremental(session, 24)).assertTrue();
+      expect(bridge.deltaReqs.length).assertEqual(1);
+      // MUST remain strictly windowed (`turn_limit !== null` and `since_window_start_turn_index === 10`),
+      // NEVER flipping `preserveFullLoadedHistory = true` and causing a full reset or gap recovery!
+      expect(bridge.deltaReqs[0].turn_limit !== null).assertTrue();
+      expect(bridge.deltaReqs[0].since_window_start_turn_index).assertEqual(10);
+      expect(session.loadingOlder).assertTrue();
+
+      // 3. Resolve the local older slice with turns 2..9 (plus an intentional duplicate `turn-10` to test dedup).
+      const slicePayload: StageTurnDto[] = [
+        makeTurn('turn-2', 2, [], false),
+        makeTurn('turn-3', 3, [], false),
+        makeTurn('turn-10', 10, [], false)
+      ];
+      if (bridge.sliceResolver !== null) {
+        bridge.sliceResolver(JSON.stringify(slicePayload));
+      }
+      const inserted = await loadPromise;
+      expect(inserted).assertEqual(2);
+      expect(session.windowStartTurnIndex).assertEqual(2);
+      expect(session.loadingOlder).assertFalse();
+      expect(session.turns.length).assertEqual(4);
+      expect(session.turns[0].turnKey).assertEqual('turn-2');
+      expect(session.turns[1].turnKey).assertEqual('turn-3');
+      expect(session.turns[2].turnKey).assertEqual('turn-10');
+      expect(session.turns[3].turnKey).assertEqual('turn-11');
+      expect(session.lastRowSyncKind).assertEqual('pure_head_prepend');
+
+      // Every flattened stageRow composite key must be strictly unique.
+      const seen = new Set<string>();
+      for (let i = 0; i < session.stageRows.length; i++) {
+        const k = `${session.stageRows[i].rowKey}#${session.stageRows[i].kind}`;
+        expect(seen.has(k)).assertFalse();
+        seen.add(k);
+      }
+    });
+
+    it('staleLocalSliceAfterWindowResetIsDroppedWithoutCorruptingTurns', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new ConcurrentSliceAndStreamBridge();
+      store.bindBridge(bridge);
+      const session = store.activateSession('host-stale', 'agent-stale') as OrbitStageSession;
+
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-stale',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-10', 10, [], false),
+          makeTurn('turn-11', 11, [], false)
+        ],
+        total_turn_count: 12,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 110,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 10,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 10
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+
+      const loadPromise = store.loadOlderAsync(session);
+      // Simulate an out-of-band reset that already expanded `windowStartTurnIndex` to 0.
+      const resetDelta: AgentStageDeltaDto = {
+        revision: 2,
+        host_id: 'host-stale',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-2', 2, [], false),
+          makeTurn('turn-10', 10, [], false),
+          makeTurn('turn-11', 11, [], false)
+        ],
+        total_turn_count: 3,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 120,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: true,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: false,
+        oldest_loaded_seq: 1
+      };
+      expect(store.applyDelta(session, resetDelta, session.generation)).assertTrue();
+
+      if (bridge.sliceResolver !== null) {
+        bridge.sliceResolver(JSON.stringify([makeTurn('turn-2', 2, [], false)]));
+      }
+      const inserted = await loadPromise;
+      expect(inserted).assertEqual(0);
+      expect(session.windowStartTurnIndex).assertEqual(0);
+      expect(session.turns.length).assertEqual(3);
+    });
+
+    it('activeScrollDeferralCoalescesTailDeltasAndFlushesOnStopWithoutBlockingRemoteOlder', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new PrependDeltaTestBridge();
+      store.bindBridge(bridge);
+      let scheduledCount = 0;
+      store.setRefetchScheduler((_h: string, _a: string, _limit: number): void => {
+        scheduledCount += 1;
+      });
+      const session = store.activateSession('host-scroll', 'agent-scroll') as OrbitStageSession;
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-scroll',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-cur-0', 0, [], false),
+          makeTurn('turn-cur-1', 1, [], true)
+        ],
+        total_turn_count: 2,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 40,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 0,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 20
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+
+      // While actively scrolling away from bottom, non-urgent tail incremental fetch is deferred.
+      store.setActiveScrollDeferral(session.key, true);
+      expect(await store.fetchIncremental(session, 24)).assertFalse();
+      expect(bridge.fullDeltaCalls).assertEqual(0);
+
+      // Remote older load (`loadingRemoteOlder === true`) MUST bypass scroll deferral immediately!
+      await store.loadOlderAsync(session);
+      expect(session.loadingRemoteOlder).assertTrue();
+      expect(await store.fetchIncremental(session, 24)).assertTrue();
+      expect(bridge.recordedPrependReqs.length).assertEqual(1);
+
+      // Stopping scroll flushes any pending deferred tail fetch cleanly.
+      store.setActiveScrollDeferral(session.key, false);
+      expect(scheduledCount >= 1).assertTrue();
+      store.dispose();
+    });
+
+    it('ensureStageRowListUniqueKeysDisambiguatesCollidingCompositeKeys', 0, () => {
+      const turn = new OrbitStageTurnModel(makeTurn('turn-dup', 0, [], false), false);
+      const r1 = new OrbitStageRow('msg:shared:p#0', 'md_plain', turn);
+      const r2 = new OrbitStageRow('msg:shared:p#0', 'md_plain', turn);
+      const r3 = new OrbitStageRow('msg:existing:p#0', 'md_plain', turn);
+      const rows: OrbitStageRow[] = [r1, r2, r3];
+      const reserved: Set<string> = new Set<string>(['msg:existing:p#0#md_plain']);
+      const fixed = ensureStageRowListUniqueKeys(rows, reserved);
+      expect(fixed).assertEqual(2);
+      expect(rows[0].rowKey).assertEqual('msg:shared:p#0');
+      expect(rows[1].rowKey).assertEqual('msg:shared:p#0~d2');
+      expect(rows[2].rowKey).assertEqual('msg:existing:p#0~d2');
     });
   });
 }

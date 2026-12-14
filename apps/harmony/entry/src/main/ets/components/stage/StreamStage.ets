@@ -180,6 +180,7 @@ export struct StreamStage {
   private pendingOlderAgentId: string = '';
   private pendingOlderAnchorKey: string = '';
   private pendingOlderAnchorRowIdx: number = -1;
+  private pendingOlderFirstVisibleIdx: number = 0;
   private pendingOlderAnchorTopMarginVp: number = 0;
   private pendingOlderPrevFirstKey: string = '';
   private pendingOlderPrevOldestSeq: number = 0;
@@ -191,6 +192,8 @@ export struct StreamStage {
   private consecutiveNoProgressOlderLoads: number = 0;
   private olderLoadArmedByUserDrag: boolean = false;
   private isUserDraggingList: boolean = false;
+  private currentScrollState: ScrollState = ScrollState.Idle;
+  private activeScrollDeferralKey: string = '';
   private initialBottomScrollPending: boolean = true;
   private isAlive: boolean = false;
   private bottomJumpExpectedKey: string = '';
@@ -400,12 +403,39 @@ export struct StreamStage {
     if (this.isScrolledAwayFromBottom !== away) {
       this.isScrolledAwayFromBottom = away;
     }
+    if (next) {
+      this.syncActiveScrollDeferral(false);
+    }
+  }
+
+  private syncActiveScrollDeferral(scrolling: boolean): void {
+    const sessionKey = this.activeSessionListKey;
+    const shouldDefer =
+      scrolling &&
+      !this.atBottomEdge &&
+      this.hasUserScrolledUp &&
+      sessionKey.length > 2;
+    if (shouldDefer) {
+      if (this.activeScrollDeferralKey !== sessionKey) {
+        if (this.activeScrollDeferralKey.length > 0) {
+          this.stageStore.setActiveScrollDeferral(this.activeScrollDeferralKey, false);
+        }
+        this.activeScrollDeferralKey = sessionKey;
+        this.stageStore.setActiveScrollDeferral(sessionKey, true);
+      }
+    } else if (this.activeScrollDeferralKey.length > 0) {
+      const prevKey = this.activeScrollDeferralKey;
+      this.activeScrollDeferralKey = '';
+      this.stageStore.setActiveScrollDeferral(prevKey, false);
+    }
   }
 
   aboutToDisappear(): void {
     this.isAlive = false;
     this.mountedListKey = '';
     this.isScrollBarScrubbing = false;
+    this.currentScrollState = ScrollState.Idle;
+    this.syncActiveScrollDeferral(false);
     this.bottomSettler.cancel();
     this.projectMenuOpen = false;
     this.hostMenuOpen = false;
@@ -1035,6 +1065,7 @@ export struct StreamStage {
     this.pendingOlderAgentId = '';
     this.pendingOlderAnchorKey = '';
     this.pendingOlderAnchorRowIdx = -1;
+    this.pendingOlderFirstVisibleIdx = 0;
     this.pendingOlderAnchorTopMarginVp = 0;
     this.pendingOlderPrevFirstKey = '';
     this.pendingOlderPrevOldestSeq = 0;
@@ -1098,6 +1129,7 @@ export struct StreamStage {
     this.pendingOlderAgentId = this.store.selectedAgentId;
     this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
     this.pendingOlderAnchorRowIdx = safeRowIdx;
+    this.pendingOlderFirstVisibleIdx = this.firstVisibleIndex;
     this.pendingOlderAnchorTopMarginVp = rows[safeRowIdx].topMarginVp;
     this.pendingOlderPrevFirstKey = rows[0].rowKey;
     this.pendingOlderPrevOldestSeq = this.store.stageOldestLoadedSeq;
@@ -1116,36 +1148,6 @@ export struct StreamStage {
       // Keep fallback offsetY.
     }
     this.pendingOlderOffsetY = offsetY;
-  }
-
-  private refreshPendingOlderAnchorWhileLoading(): void {
-    if (
-      !this.store.stageLoadingOlder ||
-      this.isApplyingOlderAnchor ||
-      this.pendingOlderRestoreActive ||
-      this.pendingOlderAnchorKey.length === 0 ||
-      this.pendingOlderHostId !== this.store.selectedHostId ||
-      this.pendingOlderAgentId !== this.store.selectedAgentId
-    ) {
-      return;
-    }
-    const rows = this.store.stageRows;
-    if (rows.length === 0 || rows[0].rowKey !== this.pendingOlderPrevFirstKey) {
-      // Head already changed — never overwrite anchor with newly prepended row 0.
-      return;
-    }
-    const safeRowIdx = this.pickBestVisibleAnchorRowIndex(rows);
-    this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
-    this.pendingOlderAnchorRowIdx = safeRowIdx;
-    this.pendingOlderAnchorTopMarginVp = rows[safeRowIdx].topMarginVp;
-    try {
-      const rect = this.listScroller.getItemRect(safeRowIdx);
-      if (rect !== undefined && Number.isFinite(rect.y) && rect.height > 0) {
-        this.pendingOlderOffsetY = rect.y;
-      }
-    } catch (_err) {
-      // Ignore transient rect errors while scrolling.
-    }
   }
 
   private restoreCapturedOlderAnchor(forceApply: boolean): boolean {
@@ -1198,6 +1200,10 @@ export struct StreamStage {
       return true;
     }
 
+    const activeSession = this.stageStore.activeSession;
+    const isPureHeadPrepend =
+      activeSession !== null && activeSession.lastRowSyncKind === 'pure_head_prepend';
+    const capturedFirstVisibleIdx = this.pendingOlderFirstVisibleIdx;
     const offsetY = this.pendingOlderOffsetY;
     const capturedTopMarginVp = this.pendingOlderAnchorTopMarginVp;
     const expectedHost = this.pendingOlderHostId;
@@ -1208,13 +1214,15 @@ export struct StreamStage {
     this.pendingOlderAgentId = '';
     this.pendingOlderAnchorKey = '';
     this.pendingOlderAnchorRowIdx = -1;
+    this.pendingOlderFirstVisibleIdx = 0;
     this.pendingOlderAnchorTopMarginVp = 0;
     this.pendingOlderPrevFirstKey = '';
     this.pendingOlderPrevOldestSeq = 0;
     this.pendingOlderOffsetY = 0;
-    this.pendingOlderDriftY = 0;
+    // Keep `pendingOlderDriftY` accumulated since `captureFirstVisibleAnchor()` intact!
     this.pendingOlderSawLoading = false;
     if (anchorRowIdx < 0) {
+      this.pendingOlderDriftY = 0;
       this.pendingOlderRestoreActive = false;
       this.syncLoadOlderBarVisibility();
       return false;
@@ -1258,7 +1266,9 @@ export struct StreamStage {
       if (
         this.pendingOlderGen !== restoreGen ||
         this.store.selectedHostId !== expectedHost ||
-        this.store.selectedAgentId !== expectedAgent
+        this.store.selectedAgentId !== expectedAgent ||
+        this.isUserDraggingList ||
+        this.currentScrollState !== ScrollState.Idle
       ) {
         finishRestore();
         return;
@@ -1337,6 +1347,31 @@ export struct StreamStage {
         finishRestore();
         return;
       }
+      this.consecutiveNoProgressOlderLoads = 0;
+      // Strictly stay disarmed after restoring anchor so resting at offset 0 NEVER chains
+      // another page automatically without a fresh user upward drag gesture (BUG-002).
+      this.olderLoadArmedByUserDrag = false;
+
+      const isActivelyScrolling =
+        this.isUserDraggingList || this.currentScrollState !== ScrollState.Idle;
+
+      // Native-first path: when `applyIncrementalHeadPrependRows` emitted a pure head `ADD`
+      // (`deleteCount === 0`), ArkUI C++ `List.maintainVisibleContentPosition(true)` holds the
+      // viewport AND active fling velocity in the same frame. NEVER invoke `scrollBy` /
+      // `scrollToIndex` while dragging/flinging (which kills momentum and teleports back down!)
+      // unless ArkUI genuinely snapped `firstVisibleIndex` back to index 0.
+      if (isPureHeadPrepend && capturedFirstVisibleIdx > 0) {
+        const genuineSnapToTop =
+          !isActivelyScrolling &&
+          this.firstVisibleIndex <= 1 &&
+          freshListIdx >= 6 &&
+          Math.abs(this.pendingOlderDriftY) < 400;
+        if (!genuineSnapToTop) {
+          finishRestore();
+          return;
+        }
+      }
+
       const targetY = computeTargetY(freshListIdx);
       let curAnchorY = Number.NaN;
       let curAnchorH = 0;
@@ -1353,10 +1388,19 @@ export struct StreamStage {
       } catch (_err) {
         curAnchorY = Number.NaN;
       }
-      this.consecutiveNoProgressOlderLoads = 0;
-      // Strictly stay disarmed after restoring anchor so resting at offset 0 NEVER chains
-      // another page automatically without a fresh user upward drag gesture (BUG-002).
-      this.olderLoadArmedByUserDrag = false;
+
+      if (isActivelyScrolling) {
+        // User is actively dragging or flinging: if the anchor is visible on screen OR the user
+        // already scrolled smoothly above the anchor into the newly prepended rows, NEVER kill
+        // fling momentum or yank the screen back down!
+        if (
+          (curAnchorH > 0 && Number.isFinite(curAnchorY)) ||
+          (this.firstVisibleIndex > 1 && this.firstVisibleIndex <= freshListIdx)
+        ) {
+          finishRestore();
+          return;
+        }
+      }
 
       if (curAnchorH > 0 && Number.isFinite(curAnchorY) && Math.abs(curAnchorY - targetY) <= 4.0) {
         finishRestore();
@@ -1656,6 +1700,8 @@ export struct StreamStage {
     this.userDragAccumY = 0;
     this.olderLoadArmedByUserDrag = false;
     this.isUserDraggingList = false;
+    this.currentScrollState = ScrollState.Idle;
+    this.syncActiveScrollDeferral(false);
     this.isScrollBarScrubbing = false;
     this.showLoadOlderBar = false;
     this.loadOlderBarAtTopBand = false;
@@ -2667,6 +2713,8 @@ export struct StreamStage {
                 this.isScrollBarScrubbing = false;
                 this.isUserDraggingUpward = false;
                 this.isUserDraggingList = false;
+                this.currentScrollState = ScrollState.Idle;
+                this.syncActiveScrollDeferral(false);
                 this.userDragAccumY = 0;
               })
               .onReachStart((): void => {
@@ -2705,10 +2753,12 @@ export struct StreamStage {
                   ) {
                     this.isScrollBarScrubbing = false;
                   }
+                  this.currentScrollState = scrollState;
                   this.isUserDraggingList = isUserScroll && scrollState === ScrollState.Scroll;
                   if (scrollState === ScrollState.Idle) {
                     this.userDragAccumY = 0;
                     this.isUserDraggingUpward = false;
+                    this.syncActiveScrollDeferral(false);
                   } else if (isUserScroll && scrollOffset !== 0) {
                     if (Math.abs(scrollOffset) > 0.1) {
                       this.pendingInitialHeaderVeilSnap = false;
@@ -2798,23 +2848,25 @@ export struct StreamStage {
                 if (sessionListKey !== this.activeSessionListKey) {
                   return;
                 }
+                this.currentScrollState = scrollState;
                 if (scrollState === ScrollState.Idle) {
                   if (this.isScrollBarScrubbing) {
                     this.isScrollBarScrubbing = false;
                   }
                   this.isUserDraggingUpward = false;
                   this.userDragAccumY = 0;
+                  this.syncActiveScrollDeferral(false);
+                } else {
+                  this.syncActiveScrollDeferral(true);
                 }
-                // Accumulate actual applied scroll delta (post edge/bounce clamping) while restoring older anchor.
+                // Accumulate actual applied scroll delta (post edge/bounce clamping) throughout
+                // the entire pending older-load + post-frame restore window (zero per-frame getItemRect!).
                 if (
-                  this.pendingOlderRestoreActive &&
+                  (this.pendingOlderAnchorKey.length > 0 || this.pendingOlderRestoreActive) &&
                   !this.isApplyingOlderAnchor &&
                   Math.abs(scrollOffset) > 0.1
                 ) {
                   this.pendingOlderDriftY += scrollOffset;
-                }
-                if (this.store.stageLoadingOlder) {
-                  this.refreshPendingOlderAnchorWhileLoading();
                 }
                 const needTopLoadCheck = this.firstVisibleIndex === 0 || this.showLoadOlderBar;
                 const needTopVeilCheck =
@@ -2847,6 +2899,8 @@ export struct StreamStage {
                 }
                 this.isUserDraggingList = false;
                 this.isUserDraggingUpward = false;
+                this.currentScrollState = ScrollState.Idle;
+                this.syncActiveScrollDeferral(false);
                 this.userDragAccumY = 0;
                 this.syncScrolledFromTopState();
                 if (
@@ -2920,9 +2974,7 @@ export struct StreamStage {
                     this.pendingInitialHeaderVeilSnap = false;
                   }
                 }
-                if (this.store.stageLoadingOlder) {
-                  this.refreshPendingOlderAnchorWhileLoading();
-                } else if (this.olderLoadArmedByUserDrag && !this.isScrollBarScrubbing) {
+                if (!this.store.stageLoadingOlder && this.olderLoadArmedByUserDrag && !this.isScrollBarScrubbing) {
                   this.maybeAutoLoadOlder(firstIndex);
                 }
               })

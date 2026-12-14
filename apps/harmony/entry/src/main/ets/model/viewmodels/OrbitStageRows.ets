@@ -1,4 +1,5 @@
 import { TurnFoldHintDto } from '../OrbitTypes';
+import { orbitLogWarn } from '../OrbitLogger';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 import {
   OrbitLiveSegmentModel,
@@ -225,6 +226,56 @@ export class OrbitStageRow {
       }
     }
   }
+
+  public cloneWithRowKey(nextRowKey: string): OrbitStageRow {
+    const cloned = new OrbitStageRow(nextRowKey, this.kind, this.turn);
+    cloned.syncFrom(this);
+    return cloned;
+  }
+}
+
+/**
+ * Guarantees every `OrbitStageRow` in `rows` has a strictly unique `${rowKey}#${kind}` composite
+ * key (also avoiding any keys in optional `reservedKeys`), preventing ArkUI `LazyForEach`
+ * `Use repeat key` recycling corruption even on malformed or legacy provider timelines.
+ * Returns the number of rows disambiguated (0 in all normal well-formed timelines).
+ */
+export function ensureStageRowListUniqueKeys(
+  rows: OrbitStageRow[],
+  reservedKeys?: Set<string>
+): number {
+  const seen: Set<string> = new Set<string>();
+  let fixedCount = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const composite = `${row.rowKey}#${row.kind}`;
+    const collides = seen.has(composite) || (reservedKeys !== undefined && reservedKeys.has(composite));
+    if (!collides) {
+      seen.add(composite);
+      continue;
+    }
+    let suffix = 2;
+    let candidateKey = `${row.rowKey}~d${suffix}`;
+    let candidateComposite = `${candidateKey}#${row.kind}`;
+    while (
+      seen.has(candidateComposite) ||
+      (reservedKeys !== undefined && reservedKeys.has(candidateComposite))
+    ) {
+      suffix += 1;
+      candidateKey = `${row.rowKey}~d${suffix}`;
+      candidateComposite = `${candidateKey}#${row.kind}`;
+    }
+    if (fixedCount < 4) {
+      orbitLogWarn(
+        'OrbitStageRows',
+        `Disambiguated duplicate stage row key at idx=${i}: ${composite} -> ${candidateKey}`
+      );
+    }
+    rows[i] = row.cloneWithRowKey(candidateKey);
+    seen.add(candidateComposite);
+    fixedCount += 1;
+  }
+  return fixedCount;
 }
 
 function classifyMarkdownBlockRowKind(blk: OrbitRichBlockModel): OrbitStageRowKind {
@@ -745,6 +796,7 @@ export function projectTurnToStageRows(
     pushRow(metaRow, false);
   }
 
+  ensureStageRowListUniqueKeys(out);
   return out;
 }
 

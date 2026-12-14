@@ -128,6 +128,7 @@ export struct StageScopedRowsList {
   private olderLoadArmedByUserDrag: boolean = false;
   private lastOlderTriggerAtMs: number = 0;
   private consecutiveNoProgressOlderLoads: number = 0;
+  private activeScrollDeferralKey: string = '';
   private loadOlderGen: number = 0;
   private readonly bottomSettler: OrbitBottomScrollSettler = new OrbitBottomScrollSettler({
     getUIContext: (): UIContext | null => {
@@ -178,10 +179,29 @@ export struct StageScopedRowsList {
     this.isAlive = true;
   }
 
+  private syncScopedScrollDeferral(scrolling: boolean): void {
+    const key = this.session.key;
+    const shouldDefer = scrolling && !this.atBottomEdge && this.hasUserScrolledUp && key.length > 0;
+    if (shouldDefer) {
+      if (this.activeScrollDeferralKey !== key) {
+        if (this.activeScrollDeferralKey.length > 0) {
+          this.store.stageStore.setActiveScrollDeferral(this.activeScrollDeferralKey, false);
+        }
+        this.activeScrollDeferralKey = key;
+        this.store.stageStore.setActiveScrollDeferral(key, true);
+      }
+    } else if (this.activeScrollDeferralKey.length > 0) {
+      const prev = this.activeScrollDeferralKey;
+      this.activeScrollDeferralKey = '';
+      this.store.stageStore.setActiveScrollDeferral(prev, false);
+    }
+  }
+
   aboutToDisappear(): void {
     this.isAlive = false;
     this.isScrollBarScrubbing = false;
     this.isUserDraggingUpward = false;
+    this.syncScopedScrollDeferral(false);
     this.isAutoAnchoringResize = false;
     this.olderLoadArmedByUserDrag = false;
     this.loadOlderGen += 1;
@@ -196,6 +216,7 @@ export struct StageScopedRowsList {
 
   @Monitor('session', 'scopeKey')
   onScopeChanged(_mon: IMonitor): void {
+    this.syncScopedScrollDeferral(false);
     this.bottomSettler.cancel();
     this.clearResizeTimer();
     this.isAutoAnchoringResize = false;
@@ -629,6 +650,7 @@ export struct StageScopedRowsList {
           .onDisAppear((): void => {
             this.isScrollBarScrubbing = false;
             this.isUserDraggingUpward = false;
+            this.syncScopedScrollDeferral(false);
           })
           .onReachStart((): void => {
             this.syncLoadOlderBarVisibility();
@@ -755,8 +777,13 @@ export struct StageScopedRowsList {
             }
           )
           .onDidScroll((_scrollOffset: number, scrollState: ScrollState): void => {
-            if (scrollState === ScrollState.Idle && this.isScrollBarScrubbing) {
-              this.isScrollBarScrubbing = false;
+            if (scrollState === ScrollState.Idle) {
+              if (this.isScrollBarScrubbing) {
+                this.isScrollBarScrubbing = false;
+              }
+              this.syncScopedScrollDeferral(false);
+            } else {
+              this.syncScopedScrollDeferral(true);
             }
             if (this.firstVisibleIndex === 0 || this.showLoadOlderBar) {
               this.syncLoadOlderBarVisibility();
@@ -767,6 +794,7 @@ export struct StageScopedRowsList {
               this.isScrollBarScrubbing = false;
             }
             this.isUserDraggingUpward = false;
+            this.syncScopedScrollDeferral(false);
             if (
               this.olderLoadArmedByUserDrag &&
               this.hasUserScrolledUp &&
@@ -806,6 +834,7 @@ export struct StageScopedRowsList {
               totalRows > 0
             ) {
               if (
+                endIndex >= Math.max(0, totalRows - 1) &&
                 !this.isUserDraggingUpward &&
                 !this.isScrollBarScrubbing &&
                 isScrollerTrulyAtBottom(this.listScroller, totalRows)

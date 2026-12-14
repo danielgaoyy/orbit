@@ -24,6 +24,7 @@ import {
 import {
   OrbitStageRow,
   OrbitStageRowsDataSource,
+  ensureStageRowListUniqueKeys,
   projectTurnToStageRows,
   reconcileStageRowsInPlace,
   reconcileStageRowsSuffixInPlace,
@@ -37,11 +38,19 @@ import {
 
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
-export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 20;
-export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 200;
+export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 8;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 100;
 const MAX_CACHED_STAGE_SESSIONS: number = 14;
 const ORBIT_STAGE_LOADING_OLDER_TIMEOUT_MS: number = 10_000;
 const ORBIT_STAGE_REFETCH_PACE_MS: number = 16;
+const ORBIT_STAGE_SCROLL_DEFER_MAX_MS: number = 280;
+
+export type OrbitStageRowSyncKind =
+  | 'none'
+  | 'pure_head_prepend'
+  | 'head_replace_prepend'
+  | 'tail_only'
+  | 'full_rebuild';
 
 export interface OrbitStageReloadOptions {
   limit: number;
@@ -428,6 +437,9 @@ export class OrbitStageSession {
   @Trace insights: SessionInsightsDto | null = null;
   @Trace activeTurnKey: string = '';
   @Trace loadingOlder: boolean = false;
+  loadingRemoteOlder: boolean = false;
+  lastRowSyncKind: OrbitStageRowSyncKind = 'none';
+  lastHeadPrependInsertedRows: number = 0;
   pendingOlderPrevOldestSeq: number = 0;
   pendingOlderPrevFirstKey: string = '';
   loadingOlderStartedAtMs: number = 0;
@@ -457,6 +469,63 @@ export class OrbitStageSession {
 
   public getTurnByKey(turnKey: string): OrbitStageTurnModel | undefined {
     return this.turnByKey.get(turnKey);
+  }
+
+  public findTurnIndexByKey(turnKey: string): number {
+    if (turnKey.length === 0 || this.turns.length === 0) {
+      return -1;
+    }
+    const lastIdx = this.turns.length - 1;
+    if (this.turns[lastIdx].turnKey === turnKey) {
+      return lastIdx;
+    }
+    const model = this.turnByKey.get(turnKey);
+    if (
+      model !== undefined &&
+      model.plainTurnIndex >= 0 &&
+      model.plainTurnIndex < this.turns.length &&
+      this.turns[model.plainTurnIndex] === model
+    ) {
+      return model.plainTurnIndex;
+    }
+    for (let i = lastIdx - 1; i >= 0; i--) {
+      if (this.turns[i].turnKey === turnKey) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * O(1) in-place update for Turn 0's top margin and cache flags when `hasOlderHistory` flips
+   * (`true <-> false`), avoiding an O(N) `rebuildStageRows` scan across all loaded turns.
+   */
+  public syncHeadTopMarginForOlderFlag(canForkSession: boolean = true): boolean {
+    if (this.turns.length === 0 || this.stageRows.length === 0) {
+      return false;
+    }
+    const firstTurn = this.turns[0];
+    const cached = this.cachedTurnRows.get(firstTurn.turnKey);
+    if (cached === undefined || cached.rows.length === 0) {
+      return false;
+    }
+    const nextTopGap = this.hasOlderHistory ? 0 : OrbitTokens.SPACE_SM;
+    if (cached.rows[0].topMarginVp !== nextTopGap) {
+      cached.rows[0].topMarginVp = nextTopGap;
+    }
+    const isTurnActive = this.activeTurnKey.length > 0 && firstTurn.turnKey === this.activeTurnKey;
+    const isLastTurn = this.turns.length === 1;
+    cached.flags = computeTurnRowsCacheFlags(
+      true,
+      isTurnActive,
+      isLastTurn,
+      canForkSession,
+      this.hasOlderHistory
+    );
+    if (this.prefixRowCountsValid) {
+      this.prefixRowCountsLoadingTop = this.hasOlderHistory;
+    }
+    return true;
   }
 
   public registerTurn(turn: OrbitStageTurnModel): void {
@@ -556,6 +625,8 @@ export class OrbitStageSession {
     this.cachedTurnRows.clear();
     this.lastActiveTurnKey = '';
     this.lastActiveTurnIndex = -1;
+    this.lastRowSyncKind = 'none';
+    this.lastHeadPrependInsertedRows = 0;
     this.invalidatePrefixRowCounts();
   }
 
@@ -629,13 +700,39 @@ export class OrbitStageSession {
 
     this.pruneCachedTurnRowsIfNeeded();
 
+    const disambiguatedCount = ensureStageRowListUniqueKeys(flat);
     reconcileStageRowsInPlace(this.stageRows, flat, this.stageRowsDataSource);
-    this.remapCachedEntriesToLiveRows(updatedEntries, updatedOffsets, flat);
+    if (disambiguatedCount > 0) {
+      this.syncAllCachedTurnRowsFromFlat(flat, nextPrefix);
+    } else {
+      this.remapCachedEntriesToLiveRows(updatedEntries, updatedOffsets, flat);
+    }
     this.prefixRowCounts = nextPrefix;
     this.prefixRowCountsValid = true;
     this.prefixRowCountsActiveKey = activeKey;
     this.prefixRowCountsLoadingTop = loadingTop;
     this.prefixRowCountsCanFork = canForkSession;
+    this.lastRowSyncKind = 'full_rebuild';
+    this.lastHeadPrependInsertedRows = 0;
+  }
+
+  private syncAllCachedTurnRowsFromFlat(flat: OrbitStageRow[], prefixCounts: number[]): void {
+    const turnCount = this.turns.length;
+    for (let i = 0; i < turnCount && i + 1 < prefixCounts.length; i++) {
+      const entry = this.cachedTurnRows.get(this.turns[i].turnKey);
+      if (entry === undefined) {
+        continue;
+      }
+      const start = prefixCounts[i];
+      const end = prefixCounts[i + 1];
+      const rows = entry.rows;
+      for (let r = 0; r < rows.length && start + r < end; r++) {
+        const liveRow = flat[start + r];
+        if (rows[r] !== liveRow) {
+          rows[r] = liveRow;
+        }
+      }
+    }
   }
 
   /**
@@ -645,7 +742,8 @@ export class OrbitStageSession {
    */
   public applyIncrementalTailRows(
     fromTurnIndex: number,
-    canForkSession: boolean = true
+    canForkSession: boolean = true,
+    preserveHeadSyncKind: boolean = false
   ): void {
     const turnCount = this.turns.length;
     if (
@@ -798,6 +896,17 @@ export class OrbitStageSession {
 
     this.pruneCachedTurnRowsIfNeeded();
 
+    if (tailFlat.length > 0 && tailRowOffset > 0) {
+      const prefixKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < tailRowOffset; i++) {
+        const r = this.stageRows[i];
+        prefixKeys.add(`${r.rowKey}#${r.kind}`);
+      }
+      ensureStageRowListUniqueKeys(tailFlat, prefixKeys);
+    } else if (tailFlat.length > 0) {
+      ensureStageRowListUniqueKeys(tailFlat);
+    }
+
     reconcileStageRowsSuffixInPlace(
       this.stageRows,
       tailRowOffset,
@@ -805,6 +914,10 @@ export class OrbitStageSession {
       this.stageRowsDataSource
     );
     this.remapCachedEntriesToLiveRows(updatedEntries, updatedOffsets, tailFlat);
+    if (!preserveHeadSyncKind) {
+      this.lastRowSyncKind = 'tail_only';
+      this.lastHeadPrependInsertedRows = 0;
+    }
   }
 
   private pruneCachedTurnRowsIfNeeded(): void {
@@ -947,6 +1060,32 @@ export class OrbitStageSession {
       }
     }
 
+    // Guarantee global unique `${rowKey}#${kind}` across the newly prepended head and the
+    // preserved suffix `[oldHeadRowCount..stageRows.length)` so ArkUI `LazyForEach` never hits
+    // `Use repeat key` recycling corruption.
+    const preservedSuffixKeys: Set<string> = new Set<string>();
+    for (let i = oldHeadRowCount; i < this.stageRows.length; i++) {
+      const r = this.stageRows[i];
+      preservedSuffixKeys.add(`${r.rowKey}#${r.kind}`);
+    }
+    const disambiguatedHead = ensureStageRowListUniqueKeys(newHeadRows, preservedSuffixKeys);
+    if (disambiguatedHead > 0) {
+      let rowOffset = 0;
+      for (let i = 0; i < prependedTurnCount; i++) {
+        const entry = this.cachedTurnRows.get(this.turns[i].turnKey);
+        if (entry !== undefined) {
+          const entryRows = entry.rows;
+          for (let r = 0; r < entryRows.length && rowOffset + r < newHeadRows.length; r++) {
+            const nextRow = newHeadRows[rowOffset + r];
+            if (entryRows[r] !== nextRow) {
+              entryRows[r] = nextRow;
+            }
+          }
+          rowOffset += entryRows.length;
+        }
+      }
+    }
+
     // Preserve existing boundary row object identity via common-suffix matching so ArkUI `List`
     // `.maintainVisibleContentPosition(true)` receives a PURE head insertion (`deleteCount === 0`)
     // instead of deleting & re-inserting the visible boundary turn's rows.
@@ -1009,6 +1148,16 @@ export class OrbitStageSession {
       spliceInsertStageRows(this.stageRows, 0, insertRows);
       this.stageRowsDataSource.notifyAdd(0, insertCount);
     }
+    if (deleteCount === 0 && insertCount > 0) {
+      this.lastRowSyncKind = 'pure_head_prepend';
+      this.lastHeadPrependInsertedRows = insertCount;
+    } else if (deleteCount > 0 || insertCount > 0) {
+      this.lastRowSyncKind = 'head_replace_prepend';
+      this.lastHeadPrependInsertedRows = insertCount - deleteCount;
+    } else {
+      this.lastRowSyncKind = 'none';
+      this.lastHeadPrependInsertedRows = 0;
+    }
     this.invalidatePrefixRowCounts();
   }
 
@@ -1019,9 +1168,23 @@ export class OrbitStageSession {
     if (this.activeTurnKey === nextActiveTurnKey) {
       return;
     }
+    const prevKey = this.activeTurnKey;
+    const prevIdx = this.findTurnIndexByKey(prevKey);
+    const nextIdx = this.findTurnIndexByKey(nextActiveTurnKey);
     this.activeTurnKey = nextActiveTurnKey;
     this.syncActiveTurnFlagsIncremental();
-    this.rebuildStageRows(canForkSession);
+    let minAffectedIdx = -1;
+    if (prevIdx >= 0) {
+      minAffectedIdx = prevIdx;
+    }
+    if (nextIdx >= 0 && (minAffectedIdx < 0 || nextIdx < minAffectedIdx)) {
+      minAffectedIdx = nextIdx;
+    }
+    if (minAffectedIdx > 0 && this.stageRows.length > 0 && this.turns.length > 0) {
+      this.applyIncrementalTailRows(minAffectedIdx, canForkSession);
+    } else {
+      this.rebuildStageRows(canForkSession);
+    }
     this.commitRevision += 1;
   }
 
@@ -1307,6 +1470,9 @@ export class OrbitStageStore {
   private pendingRefetchTimerByKey: Map<string, number> = new Map<string, number>();
   private pendingRefetchLimitByKey: Map<string, number> = new Map<string, number>();
   private loadingOlderTimerByKey: Map<string, number> = new Map<string, number>();
+  private scrollDeferredKeys: Set<string> = new Set<string>();
+  private scrollDeferTimerByKey: Map<string, number> = new Map<string, number>();
+  private scrollDeferredLimitByKey: Map<string, number> = new Map<string, number>();
   private refetchScheduler: ((hostId: string, agentId: string, limit: number) => void) | null = null;
   private appliedCallback: OrbitStageDeltaAppliedCallback | null = null;
 
@@ -1393,11 +1559,53 @@ export class OrbitStageStore {
     }
   }
 
+  private clearScrollDeferState(key: string): void {
+    this.scrollDeferredKeys.delete(key);
+    this.scrollDeferredLimitByKey.delete(key);
+    const timerId = this.scrollDeferTimerByKey.get(key);
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+      this.scrollDeferTimerByKey.delete(key);
+    }
+  }
+
+  /**
+   * Defers non-urgent offscreen tail streaming deltas while the user is actively dragging/flinging
+   * through history away from the bottom edge, dedicating 100% of the UI frame budget to 90/120Hz
+   * scrolling. Flushes immediately on scroll stop (or after `ORBIT_STAGE_SCROLL_DEFER_MAX_MS`).
+   * Never defers explicit full reloads or remote older-history fetches (`loadingRemoteOlder`).
+   */
+  public setActiveScrollDeferral(sessionKey: string, active: boolean): void {
+    const clean = sessionKey.trim();
+    if (clean.length === 0) {
+      return;
+    }
+    if (active) {
+      this.scrollDeferredKeys.add(clean);
+      return;
+    }
+    this.scrollDeferredKeys.delete(clean);
+    const timerId = this.scrollDeferTimerByKey.get(clean);
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+      this.scrollDeferTimerByKey.delete(clean);
+    }
+    const queuedLimit = this.scrollDeferredLimitByKey.get(clean);
+    this.scrollDeferredLimitByKey.delete(clean);
+    if (queuedLimit !== undefined && !this.inFlightGenByKey.has(clean)) {
+      const live = this.sessionByKey.get(clean);
+      if (live !== undefined) {
+        this.scheduleCoalescedRefetch(live, queuedLimit);
+      }
+    }
+  }
+
   private resetLoadingOlderState(session: OrbitStageSession): void {
     this.clearLoadingOlderWatchdog(session.key);
     if (session.loadingOlder) {
       session.loadingOlder = false;
     }
+    session.loadingRemoteOlder = false;
     session.pendingOlderPrevOldestSeq = 0;
     session.pendingOlderPrevFirstKey = '';
     session.loadingOlderStartedAtMs = 0;
@@ -1413,6 +1621,7 @@ export class OrbitStageStore {
         return;
       }
       live.loadingOlder = false;
+      live.loadingRemoteOlder = false;
       live.pendingOlderPrevOldestSeq = 0;
       live.pendingOlderPrevFirstKey = '';
       live.loadingOlderStartedAtMs = 0;
@@ -1515,6 +1724,7 @@ export class OrbitStageStore {
     this.inFlightPromiseByKey.delete(key);
     this.pendingRefetchByKey.delete(key);
     this.clearPendingRefetchTimer(key);
+    this.clearScrollDeferState(key);
   }
 
   /**
@@ -1656,11 +1866,18 @@ export class OrbitStageStore {
     });
     this.pendingRefetchTimerByKey.clear();
     this.pendingRefetchLimitByKey.clear();
+    this.scrollDeferTimerByKey.forEach((timerId: number): void => {
+      clearTimeout(timerId);
+    });
+    this.scrollDeferTimerByKey.clear();
+    this.scrollDeferredKeys.clear();
+    this.scrollDeferredLimitByKey.clear();
     this.sessionByKey.forEach((sess: OrbitStageSession): void => {
       sess.generation += 1;
       if (sess.loadingOlder) {
         sess.loadingOlder = false;
       }
+      sess.loadingRemoteOlder = false;
       sess.pendingOlderPrevOldestSeq = 0;
       sess.pendingOlderPrevFirstKey = '';
       sess.loadingOlderStartedAtMs = 0;
@@ -1814,7 +2031,7 @@ export class OrbitStageStore {
       session.hasOlderRemoteHistory = delta.has_older_history === true;
       session.hasOlderHistory = session.hasOlderTurns || session.hasOlderRemoteHistory;
       session.latestSeq = delta.latest_seq;
-      if (session.loadingOlder) {
+      if (session.loadingRemoteOlder) {
         const nextFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
         const oldestAdvanced =
           session.pendingOlderPrevOldestSeq > 0 &&
@@ -1891,19 +2108,37 @@ export class OrbitStageStore {
       if (needsRowSync) {
         if (
           delta.reset !== true &&
-          !activeKeyChanged &&
-          !olderFlagChanged &&
           session.stageRows.length > 0 &&
           session.turns.length > 0
         ) {
-          const tailFrom =
-            session.turns.length !== prevTurnCount && prevTurnCount > 0
-              ? Math.min(replaceFrom, Math.min(prevTurnCount, session.turns.length) - 1)
-              : replaceFrom;
-          if (tailFrom > 0) {
-            session.applyIncrementalTailRows(tailFrom, true);
-          } else {
+          let headFlagHandled = !olderFlagChanged;
+          if (olderFlagChanged) {
+            headFlagHandled = session.syncHeadTopMarginForOlderFlag(true);
+          }
+          if (!headFlagHandled) {
             session.rebuildStageRows(true);
+          } else {
+            let tailFrom =
+              session.turns.length !== prevTurnCount && prevTurnCount > 0
+                ? Math.min(replaceFrom, Math.min(prevTurnCount, session.turns.length) - 1)
+                : replaceFrom;
+            if (activeKeyChanged) {
+              const prevActiveIdx = session.findTurnIndexByKey(prevActiveTurnKey);
+              const nextActiveIdx = session.findTurnIndexByKey(session.activeTurnKey);
+              if (prevActiveIdx >= 0 && prevActiveIdx < tailFrom) {
+                tailFrom = prevActiveIdx;
+              }
+              if (nextActiveIdx >= 0 && nextActiveIdx < tailFrom) {
+                tailFrom = nextActiveIdx;
+              }
+            }
+            if (turnsChanged || activeKeyChanged) {
+              if (tailFrom > 0 && tailFrom < session.turns.length) {
+                session.applyIncrementalTailRows(tailFrom, true);
+              } else if (tailFrom === 0) {
+                session.rebuildStageRows(true);
+              }
+            }
           }
         } else {
           session.rebuildStageRows(true);
@@ -1960,9 +2195,21 @@ export class OrbitStageStore {
   ): number {
     const startUs = OrbitPerfProbe.nowUs();
     try {
+      if (start >= session.windowStartTurnIndex) {
+        this.resetLoadingOlderState(session);
+        return 0;
+      }
+      const existingTurnKeys: Set<string> = new Set<string>();
+      for (let i = 0; i < session.turns.length; i++) {
+        existingTurnKeys.add(session.turns[i].turnKey);
+      }
       const prepended: OrbitStageTurnModel[] = [];
       for (let i = 0; i < sliceDtos.length; i++) {
         const turnDto = sliceDtos[i];
+        if (existingTurnKeys.has(turnDto.key)) {
+          continue;
+        }
+        existingTurnKeys.add(turnDto.key);
         let model = session.getTurnByKey(turnDto.key);
         if (model !== undefined) {
           model.patchFromDto(turnDto, false);
@@ -1989,7 +2236,7 @@ export class OrbitStageStore {
       if (prepended.length > 0) {
         session.applyIncrementalHeadPrependRows(prepended.length, [], true);
       } else {
-        session.rebuildStageRows(true);
+        session.syncHeadTopMarginForOlderFlag(true);
       }
       session.commitRevision += 1;
       if (this.activeSession !== null && this.activeSession.key === session.key) {
@@ -2211,36 +2458,60 @@ export class OrbitStageStore {
         // Always apply the suffix-preserving head splice first so any concurrent live tail update
         // below preserves the entire head & visible viewport prefix.
         session.applyIncrementalHeadPrependRows(prependedModels.length, replacedHeadKeys, true);
-        if (tailDtos.length > 0 && !activeKeyChanged) {
-          const effectiveTailFrom =
-            session.turns.length !== postHeadTurnCount && postHeadTurnCount > 0
-              ? Math.min(appliedTailFrom, Math.min(postHeadTurnCount, session.turns.length) - 1)
-              : appliedTailFrom;
-          if (effectiveTailFrom > 0) {
-            session.applyIncrementalTailRows(effectiveTailFrom, true);
-          } else {
+        if (tailDtos.length > 0 || activeKeyChanged) {
+          let effectiveTailFrom =
+            tailDtos.length > 0
+              ? (session.turns.length !== postHeadTurnCount && postHeadTurnCount > 0
+                  ? Math.min(appliedTailFrom, Math.min(postHeadTurnCount, session.turns.length) - 1)
+                  : appliedTailFrom)
+              : session.turns.length;
+          if (activeKeyChanged) {
+            const prevActiveIdx = session.findTurnIndexByKey(prevActiveTurnKey);
+            const nextActiveIdx = session.findTurnIndexByKey(session.activeTurnKey);
+            if (prevActiveIdx >= prependedModels.length && prevActiveIdx < effectiveTailFrom) {
+              effectiveTailFrom = prevActiveIdx;
+            }
+            if (nextActiveIdx >= prependedModels.length && nextActiveIdx < effectiveTailFrom) {
+              effectiveTailFrom = nextActiveIdx;
+            }
+          }
+          if (effectiveTailFrom > 0 && effectiveTailFrom < session.turns.length) {
+            session.applyIncrementalTailRows(effectiveTailFrom, true, true);
+          } else if (effectiveTailFrom === 0) {
             session.rebuildStageRows(true);
           }
-        } else if (tailDtos.length > 0 || activeKeyChanged) {
-          session.rebuildStageRows(true);
         }
       } else if (
         prependedModels.length === 0 &&
         replaceHeadCount === 0 &&
-        tailDtos.length > 0 &&
-        !activeKeyChanged &&
-        !olderFlagChanged &&
         session.stageRows.length > 0 &&
         session.turns.length > 0
       ) {
-        const effectiveTailFrom =
-          session.turns.length !== prevTurnCount && prevTurnCount > 0
-            ? Math.min(appliedTailFrom, Math.min(prevTurnCount, session.turns.length) - 1)
-            : appliedTailFrom;
-        if (effectiveTailFrom > 0) {
-          session.applyIncrementalTailRows(effectiveTailFrom, true);
-        } else {
+        const headFlagHandled = !olderFlagChanged || session.syncHeadTopMarginForOlderFlag(true);
+        if (!headFlagHandled) {
           session.rebuildStageRows(true);
+        } else if (tailDtos.length > 0 || activeKeyChanged) {
+          let effectiveTailFrom =
+            tailDtos.length > 0
+              ? (session.turns.length !== prevTurnCount && prevTurnCount > 0
+                  ? Math.min(appliedTailFrom, Math.min(prevTurnCount, session.turns.length) - 1)
+                  : appliedTailFrom)
+              : session.turns.length;
+          if (activeKeyChanged) {
+            const prevActiveIdx = session.findTurnIndexByKey(prevActiveTurnKey);
+            const nextActiveIdx = session.findTurnIndexByKey(session.activeTurnKey);
+            if (prevActiveIdx >= 0 && prevActiveIdx < effectiveTailFrom) {
+              effectiveTailFrom = prevActiveIdx;
+            }
+            if (nextActiveIdx >= 0 && nextActiveIdx < effectiveTailFrom) {
+              effectiveTailFrom = nextActiveIdx;
+            }
+          }
+          if (effectiveTailFrom > 0 && effectiveTailFrom < session.turns.length) {
+            session.applyIncrementalTailRows(effectiveTailFrom, true);
+          } else if (effectiveTailFrom === 0) {
+            session.rebuildStageRows(true);
+          }
         }
       } else if (needsRowSync) {
         session.rebuildStageRows(true);
@@ -2304,11 +2575,14 @@ export class OrbitStageStore {
     }
     if (session.windowStartTurnIndex > 0) {
       const reqGen = session.generation;
+      const expectedWindowStart = session.windowStartTurnIndex;
+      const expectedFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
       session.loadingOlder = true;
+      session.loadingRemoteOlder = false;
       session.loadingOlderStartedAtMs = Date.now();
       try {
-        const start = Math.max(0, session.windowStartTurnIndex - ORBIT_STAGE_OLDER_PAGE_SIZE);
-        const count = session.windowStartTurnIndex - start;
+        const start = Math.max(0, expectedWindowStart - ORBIT_STAGE_OLDER_PAGE_SIZE);
+        const count = expectedWindowStart - start;
         if (count <= 0) {
           session.loadingOlder = false;
           session.loadingOlderStartedAtMs = 0;
@@ -2329,17 +2603,26 @@ export class OrbitStageStore {
               start,
               count
             );
-        if (reqGen !== session.generation) {
-          session.loadingOlder = false;
-          session.loadingOlderStartedAtMs = 0;
+        const curFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+        if (
+          reqGen !== session.generation ||
+          session.windowStartTurnIndex !== expectedWindowStart ||
+          (expectedFirstTurnKey.length > 0 && curFirstTurnKey !== expectedFirstTurnKey)
+        ) {
+          if (!session.loadingRemoteOlder) {
+            session.loadingOlder = false;
+            session.loadingOlderStartedAtMs = 0;
+          }
           return 0;
         }
         session.loadingOlderStartedAtMs = 0;
         const sliceDtos = JSON.parse(rawJson) as StageTurnDto[];
         return this.applyPrependedTurnSlice(session, sliceDtos, start);
       } catch (err) {
-        session.loadingOlder = false;
-        session.loadingOlderStartedAtMs = 0;
+        if (!session.loadingRemoteOlder) {
+          session.loadingOlder = false;
+          session.loadingOlderStartedAtMs = 0;
+        }
         orbitLogWarn('OrbitStageStore', 'agentStageTurnsSliceJsonAsync failed', err as Object);
         return 0;
       }
@@ -2348,6 +2631,7 @@ export class OrbitStageStore {
     if (session.hasOlderRemoteHistory) {
       const reqGen = session.generation;
       session.loadingOlder = true;
+      session.loadingRemoteOlder = true;
       session.pendingOlderPrevOldestSeq = session.oldestLoadedSeq;
       session.pendingOlderPrevFirstKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
       session.loadingOlderStartedAtMs = Date.now();
@@ -2428,6 +2712,7 @@ export class OrbitStageStore {
     if (session.hasOlderRemoteHistory) {
       const reqGen = session.generation;
       session.loadingOlder = true;
+      session.loadingRemoteOlder = true;
       session.pendingOlderPrevOldestSeq = session.oldestLoadedSeq;
       session.pendingOlderPrevFirstKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
       session.loadingOlderStartedAtMs = Date.now();
@@ -2460,7 +2745,8 @@ export class OrbitStageStore {
     session: OrbitStageSession,
     limit: number,
     forceFull: boolean,
-    reason: OrbitStageFetchReason
+    reason: OrbitStageFetchReason,
+    bypassScrollDeferral: boolean = false
   ): Promise<boolean> {
     if (this.bridge === null) {
       return false;
@@ -2484,17 +2770,51 @@ export class OrbitStageStore {
     const reqGeneration = session.generation;
     const sinceRevision = forceFull ? 0 : session.revision;
     const boundedLimit = limit > 0 ? limit : this.currentTailLimit;
+    if (
+      !forceFull &&
+      !bypassScrollDeferral &&
+      session.revision > 0 &&
+      !session.loadingRemoteOlder &&
+      this.scrollDeferredKeys.has(session.key)
+    ) {
+      const prevQueued = this.scrollDeferredLimitByKey.get(session.key) ?? 0;
+      this.scrollDeferredLimitByKey.set(session.key, Math.max(prevQueued, boundedLimit));
+      if (!this.scrollDeferTimerByKey.has(session.key)) {
+        const key = session.key;
+        const timerId = setTimeout((): void => {
+          this.scrollDeferTimerByKey.delete(key);
+          const flushedLimit = this.scrollDeferredLimitByKey.get(key) ?? this.currentTailLimit;
+          this.scrollDeferredLimitByKey.delete(key);
+          const live = this.sessionByKey.get(key);
+          if (
+            live === undefined ||
+            live !== session ||
+            live.generation !== reqGeneration ||
+            this.inFlightGenByKey.has(key)
+          ) {
+            return;
+          }
+          this.fetchDeltaInternal(live, flushedLimit, false, 'incremental', true).catch((err: Object): void => {
+            orbitLogWarn('OrbitStageStore', 'Deferred stage refetch failed', err);
+          });
+        }, ORBIT_STAGE_SCROLL_DEFER_MAX_MS);
+        this.scrollDeferTimerByKey.set(key, timerId);
+      }
+      return false;
+    }
     // Desktop-parity window preservation:
     // - On initial load (`sinceRevision === 0`) or explicit full reload, cap to the tail window.
-    // - Once the user has scrolled all the way to local index 0 (e.g. awaiting remote
-    //   `TimelineHistoryPage` or reading earlier turns), pass `turn_limit: null` so a prepend
-    //   reset returns all `[0..total]` turns without discarding the older turns the user is reading.
-    // - While reading an expanded local tail slice (`windowStartTurnIndex > 0`), grow `turn_limit`
-    //   to cover the currently expanded turn count so incremental deltas never shrink the window.
+    // - Once the user has scrolled all the way to local index 0 (`windowStartTurnIndex === 0`),
+    //   pass `turn_limit: null` so a prepend reset returns all `[0..total]` turns without discarding
+    //   the older turns the user is reading.
+    // - While reading an expanded local tail slice (`windowStartTurnIndex > 0` — INCLUDING while a
+    //   local `agentStageTurnsSliceJsonAsync` fetch is in flight!), keep the request strictly
+    //   windowed (`since_window_start_turn_index = windowStartTurnIndex`) so concurrent live tail
+    //   streaming NEVER triggers a full reset or `gap_recovery` wipe / duplicate-turn race!
     const preserveFullLoadedHistory =
       !forceFull &&
       session.revision > 0 &&
-      (session.windowStartTurnIndex === 0 || session.loadingOlder);
+      session.windowStartTurnIndex === 0;
     const effectiveTurnLimit: number | null = preserveFullLoadedHistory
       ? null
       : (
@@ -2529,10 +2849,10 @@ export class OrbitStageStore {
       !forceFull &&
       session.revision > 0 &&
       session.windowStartTurnIndex === 0 &&
-      session.loadingOlder &&
+      session.loadingRemoteOlder &&
       session.turns.length > 0 &&
       this.bridge.agentStagePrependDeltaJsonAsync !== undefined;
-    const omitSessionDiffs = session.loadingOlder;
+    const omitSessionDiffs = session.loadingRemoteOlder;
     const runPromise = (async (): Promise<boolean> => {
       try {
         if (this.bridge === null) {

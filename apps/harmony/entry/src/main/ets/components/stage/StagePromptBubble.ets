@@ -195,6 +195,7 @@ struct OrbitPromptImageThumbnail {
   private disposed: boolean = false;
   private cachePath: string = '';
   private cacheCwd: string = '~';
+  private lastResolvedTargetKey: string = '';
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
@@ -206,6 +207,7 @@ struct OrbitPromptImageThumbnail {
   aboutToRecycle(): void {
     this.disposed = true;
     this.loadSeq += 1;
+    this.lastResolvedTargetKey = '';
   }
 
   aboutToReuse(): void {
@@ -216,6 +218,7 @@ struct OrbitPromptImageThumbnail {
   aboutToDisappear(): void {
     this.disposed = true;
     this.loadSeq += 1;
+    this.lastResolvedTargetKey = '';
   }
 
   @Monitor('badge', 'hostId', 'agentId', 'cwd', 'imageIndex', 'cleanText')
@@ -239,12 +242,17 @@ struct OrbitPromptImageThumbnail {
   }
 
   private resolveAndLoad(skipLocalSeed: boolean): void {
-    this.loadSeq += 1;
-    const seq: number = this.loadSeq;
     const effHost: string = this.resolveEffectiveHostId();
     const effCwd: string = this.resolveEffectiveCwd();
     const effAgent: string | null = this.agentId.trim().length > 0 ? this.agentId.trim() : null;
     const rawBadgePath: string = nonBlankPath(this.badge.path);
+    const targetKey: string = `${effHost}|${effCwd}|${effAgent ?? ''}|${rawBadgePath}|${this.badge.label}|${this.imageIndex}|${this.cleanText.length}`;
+    if (!skipLocalSeed && targetKey === this.lastResolvedTargetKey) {
+      return;
+    }
+    this.lastResolvedTargetKey = targetKey;
+    this.loadSeq += 1;
+    const seq: number = this.loadSeq;
     const recent = rawBadgePath.length === 0
       ? lookupRecentSentTurnImage(effHost, effAgent, this.cleanText, this.imageIndex, this.badge.label)
       : null;

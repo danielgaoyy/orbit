@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.25] - 2026-12-14
+
+### Fixed
+- Fixed duplicate stale failure notifications and dropped completion reports when resuming an errored, closed, or archived subagent/peer via `send_agent_prompt`, `message_peer`, or `SendPrompt` RPC: persisted pre-prompt `min_settled_seq` baselines on `finish_subscriptions`, enqueued follow-up prompts before watching, unified baseline + torn-read terminal settlement guards across local/remote `FinishSubscriptionManager` and `wait_barrier`, switched finish watch timeline reads to tail-first (`200`), surfaced delivery dispatch failures immediately via `delivery_ack`, and disarmed `max_duration_secs` watchdogs once the initial turn settles cleanly ([#257](https://github.com/danielgaoyy/orbit/pull/257)).
+
+---
+
 ## [0.15.24] - 2026-12-14
 
 ### Added

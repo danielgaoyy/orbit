@@ -1,5 +1,9 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { basenameOfPath, SideQuestionStepDto } from '../../model/OrbitTypes';
+import {
+  SideQuestionStepDto,
+  basenameOfPath,
+  formatProviderLabel
+} from '../../model/OrbitTypes';
 import {
   OrbitHarmonyStore,
   OrbitScopedSideQuestionState,
@@ -78,6 +82,31 @@ export struct OrbitScopedSideQuestionTabView {
       return this.scopeKey.trim();
     }
     return this.store.sidePanelStore.scopeKeyFor(this.tab.hostId, this.tab.agentId);
+  }
+
+  @Computed
+  get resolvedSideModelLabel(): string {
+    const rawModel = (this.sideState.model ?? '').trim();
+    const provider = this.sideState.provider.trim();
+    if (rawModel.length === 0) {
+      return provider.length > 0 ? formatProviderLabel(provider) : '';
+    }
+    const models = this.store.modelsForHostProvider(this.tab.hostId, provider);
+    for (let i = 0; i < models.length; i += 1) {
+      if (models[i].id === rawModel && models[i].label.trim().length > 0) {
+        return models[i].label.trim();
+      }
+    }
+    const allCatalogs = this.store.providerCatalogsForHost(this.tab.hostId);
+    for (let c = 0; c < allCatalogs.length; c += 1) {
+      const catModels = allCatalogs[c].models;
+      for (let m = 0; m < catModels.length; m += 1) {
+        if (catModels[m].id === rawModel && catModels[m].label.trim().length > 0) {
+          return catModels[m].label.trim();
+        }
+      }
+    }
+    return rawModel;
   }
 
   @Computed
@@ -237,7 +266,7 @@ export struct OrbitScopedSideQuestionTabView {
             }
             Text(
               `${this.tab.cwd !== null && this.tab.cwd.length > 0 ? basenameOfPath(this.tab.cwd) : this.tab.hostId}` +
-              `${this.sideState.model !== null && this.sideState.model.length > 0 ? ` · ${this.sideState.model}` : ` · ${this.sideState.provider}`}`
+              `${this.resolvedSideModelLabel.length > 0 ? ` · ${this.resolvedSideModelLabel}` : ''}`
             )
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
               .maxLines(1)

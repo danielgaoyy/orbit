@@ -791,6 +791,9 @@ export class OrbitSidePanelStore {
       incoming = new OrbitSidePanelSnapshot(this.preferredWidthVp);
     } else {
       this.touchScope(nextKey, incoming, nowMs);
+      if (this.isCompactViewport && incoming.open) {
+        incoming.open = false;
+      }
     }
 
     this.activeScopeKey = nextKey;
@@ -2061,6 +2064,9 @@ export class OrbitSidePanelStore {
         }
         const snap = this.deserializeSnapshot(rawSnap as Record<string, Object | null | undefined>, i + 1, key);
         if (snap !== null && !snap.isEmptyDefault()) {
+          if (this.isCompactViewport && snap.open) {
+            snap.open = false;
+          }
           this.snapshotsByScope.set(key, snap);
           if (snap.lastUsedOrder > maxOrder) {
             maxOrder = snap.lastUsedOrder;

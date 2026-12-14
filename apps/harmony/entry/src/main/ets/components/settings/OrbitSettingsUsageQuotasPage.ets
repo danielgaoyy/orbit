@@ -38,6 +38,7 @@ import {
   MobileQuotaWindowGroupVm,
   MobileQuotaWindowKind,
   MobileQuotaWindowVm,
+  parseQuotaCountdownSpec,
   projectMobileQuotas
 } from './OrbitSettingsUsageModel';
 
@@ -85,6 +86,8 @@ export struct OrbitSettingsUsageQuotasPage {
   private readonly snapshotsByHost: Map<string, UsageInsightsSnapshotDto> = new Map<string, UsageInsightsSnapshotDto>();
   @Local private snapshotRevision: number = 0;
   @Local private loading: boolean = false;
+  @Local private pullRefreshing: boolean = false;
+  @Local private lastUpdatedTimeText: string = '';
   @Local private errorText: string = '';
   @Local private visibleEpoch: number = 1;
 
@@ -177,6 +180,7 @@ export struct OrbitSettingsUsageQuotasPage {
     this.autoRevalidate?.dispose();
     this.autoRevalidate = null;
     this.loading = false;
+    this.pullRefreshing = false;
   }
 
   @Monitor('rootEpoch')
@@ -260,8 +264,35 @@ export struct OrbitSettingsUsageQuotasPage {
       return;
     }
     this.loading = false;
+    this.pullRefreshing = false;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    this.lastUpdatedTimeText = `${hh}:${mm}`;
     this.snapshotRevision += 1;
     this.autoRevalidate?.markFresh();
+  }
+
+  private formatCountdownResource(countdownText: string): ResourceStr {
+    const spec = parseQuotaCountdownSpec(countdownText);
+    if (spec.kind === 'soon') {
+      return $r('app.string.telemetry_quota_resets_soon');
+    }
+    if (spec.kind === 'in') {
+      return $r('app.string.telemetry_quota_resets_in', spec.duration);
+    }
+    return spec.duration;
+  }
+
+  private handlePullToRefresh(): void {
+    if (this.inFlightLoad) {
+      this.pullRefreshing = false;
+      return;
+    }
+    this.store.triggerHapticPreset('selection');
+    this.loadUsage(true).finally((): void => {
+      this.pullRefreshing = false;
+    });
   }
 
   private quotaSemanticColor(remainingPercent: number, isUnknown: boolean): ResourceColor {
@@ -340,7 +371,8 @@ export struct OrbitSettingsUsageQuotasPage {
   build() {
     NavDestination() {
       Column({ space: 0 }) {
-        List({ space: 0 }) {
+        Refresh({ refreshing: $$this.pullRefreshing }) {
+          List({ space: 0 }) {
             if (this.pairedHosts.length === 0) {
               ListItem() {
                 Text($r('app.string.settings_no_host_selected'))
@@ -466,7 +498,7 @@ export struct OrbitSettingsUsageQuotasPage {
                                             ) {
                                               Row({ space: OrbitTokens.SPACE_XS }) {
                                                 if (wRi.item.countdownText.length > 0) {
-                                                  Text(wRi.item.countdownText)
+                                                  Text(this.formatCountdownResource(wRi.item.countdownText))
                                                     .attributeModifier(orbitTextCaption(ORBIT_COLOR.fgMuted))
                                                     .fontFeature('"tnum" 1')
                                                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -611,6 +643,18 @@ export struct OrbitSettingsUsageQuotasPage {
                     .borderRadius(OrbitTokens.RADIUS_LG)
                 }
               }
+
+              if (this.hasQuotaSection && this.lastUpdatedTimeText.length > 0) {
+                ListItem() {
+                  Text($r('app.string.settings_usage_updated_at', this.lastUpdatedTimeText))
+                    .attributeModifier(orbitTextCaption(ORBIT_COLOR.fgMuted))
+                    .fontFeature('"tnum" 1')
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    .textAlign(TextAlign.Center)
+                    .width('100%')
+                    .padding({ top: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_XS })
+                }
+              }
             }
           }
           .width('100%')
@@ -623,11 +667,17 @@ export struct OrbitSettingsUsageQuotasPage {
           })
           .contentEndOffset(Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp))
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.None)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-          .width('100%')
-          .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
-          .height('100%')
+        }
+        .pullToRefresh(true)
+        .refreshOffset(64)
+        .onRefreshing((): void => {
+          this.handlePullToRefresh();
+        })
+        .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .layoutWeight(1)
       }
       .width('100%')
       .height('100%')
@@ -652,6 +702,7 @@ export struct OrbitSettingsUsageQuotasPage {
       this.guard.setVisible(false);
       this.autoRevalidate?.setVisible(false);
       this.loading = false;
+      this.pullRefreshing = false;
     })
   }
 }

@@ -3037,6 +3037,7 @@ export class OrbitHarmonyStore {
     this.dismissedGoalIds = this.prefsStore.loadDismissedGoalIds();
     this.shellStore.bindWidthStorage(this.prefsStore);
     this.sidePanelStore.bindStorage(this.prefsStore);
+    this.sidePanelStore.setCompactViewport(this.shellStore.breakpoint === 'sm');
     this.sidePanelStore.hydrate();
     this.sidePanelStore.setDefaultWidthVp(this.shellStore.sidePanelWidthVp);
     this.hydratePushPreferencesFromStorage();
@@ -5265,12 +5266,27 @@ export class OrbitHarmonyStore {
       st !== null &&
       st.branch !== null &&
       st.branch.trim().length > 0 &&
-      (cwdPathsEquivalent(cwd, this.activeCwd) || cwdPathsEquivalent(cwd, st.cwd))
+      st.cwd.trim().length > 0 &&
+      cwdPathsEquivalent(cwd, st.cwd)
     ) {
       return st.branch.trim();
     }
     const detail = this.currentHostDetail;
     if (detail !== null) {
+      const activeWsId = (this.currentAgent?.workspace_id ?? '').trim();
+      if (activeWsId.length > 0) {
+        for (let i = 0; i < detail.workspaces.length; i++) {
+          const ws = detail.workspaces[i];
+          if (
+            ws.workspace_id === activeWsId &&
+            cwdPathsEquivalent(ws.cwd, cwd) &&
+            ws.git_branch !== null &&
+            ws.git_branch.trim().length > 0
+          ) {
+            return ws.git_branch.trim();
+          }
+        }
+      }
       for (let i = 0; i < detail.discovered_projects.length; i++) {
         const dp = detail.discovered_projects[i];
         if (

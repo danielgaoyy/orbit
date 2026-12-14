@@ -43,8 +43,11 @@ import {
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
+  orbitCompactMenu,
   orbitInputMono,
   orbitInputSubhead,
+  orbitMenuCustomItem,
+  orbitNativeMenuOptions,
   orbitSearchIcons,
   orbitSpanMetaFont,
   orbitSpanMonoFont,
@@ -62,6 +65,8 @@ import {
   OrbitDisclosureChevron,
   OrbitIcon,
   OrbitInsetScrollBar,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow,
   OrbitSpinner,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource
@@ -722,6 +727,44 @@ export struct OrbitScopedGitTabView {
   }
 
   @Builder
+  private renderGitFileMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      selected: params.selected ?? false,
+      iconSize: params.iconSize ?? OrbitTokens.MENU_SYMBOL_SIZE
+    })
+  }
+
+  @Builder
+  private renderDiffFileOverflowMenu(filePath: string): void {
+    Menu() {
+      MenuItemGroup() {
+        MenuItem((): void => {
+          this.renderGitFileMenuAction({
+            symbol: $r('sys.symbol.trash'),
+            iconColor: ORBIT_COLOR.statusDanger,
+            label: $r('app.string.git_discard'),
+            labelColor: ORBIT_COLOR.statusDanger
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem(false))
+          .enabled(!this.writeBusy)
+          .onClick((): void => {
+            const targetPath = this.resolveRowActionPath(filePath);
+            this.openDiscardConfirmForFile(targetPath);
+          })
+      }
+    }
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_COMPACT))
+  }
+
+  @Builder
   private renderScopedDiffList() {
     Stack({ alignContent: Alignment.TopEnd }) {
       Scroll(this.diffHScroller) {
@@ -774,22 +817,6 @@ export struct OrbitScopedGitTabView {
                     this.toggleFileCollapsed(ri.item.filePath);
                   })
 
-                  if (!this.stagedMode) {
-                    Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
-                      .attributeModifier(
-                        orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
-                      )
-                      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                      .flexShrink(0)
-                      .enabled(!this.writeBusy)
-                      .onClick(() => {
-                        const targetPath = this.resolveRowActionPath(ri.item.filePath);
-                        this.openDiscardConfirmForFile(targetPath);
-                      })
-                  }
-
                   Button(
                     this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
                     { type: ButtonType.Capsule, stateEffect: true }
@@ -814,6 +841,35 @@ export struct OrbitScopedGitTabView {
                         );
                       }
                     })
+
+                  if (!this.stagedMode) {
+                    Button({ type: ButtonType.Circle, stateEffect: true }) {
+                      SymbolGlyph($r('sys.symbol.dot_grid_2x2'))
+                        .fontSize(15)
+                        .minFontScale(1)
+                        .maxFontScale(1)
+                        .fontColor([ORBIT_COLOR.iconSecondary])
+                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                        .accessibilityLevel('no')
+                    }
+                    .width(OrbitTokens.CONTROL_PILL_MD)
+                    .height(OrbitTokens.CONTROL_PILL_MD)
+                    .responseRegion({
+                      x: -4,
+                      y: -4,
+                      width: OrbitTokens.HIT_COMPACT,
+                      height: OrbitTokens.HIT_COMPACT
+                    })
+                    .padding(0)
+                    .backgroundColor(ORBIT_COLOR.subtleSurface)
+                    .flexShrink(0)
+                    .enabled(!this.writeBusy)
+                    .accessibilityText($r('app.string.git_file_more_actions_a11y'))
+                    .bindMenu(
+                      this.renderDiffFileOverflowMenu(ri.item.filePath),
+                      orbitNativeMenuOptions(Placement.BottomRight)
+                    )
+                  }
                 }
                 .width(this.diffPinnedRowWidthVp())
                 .constraintSize({ minHeight: OrbitTokens.HIT_MIN })

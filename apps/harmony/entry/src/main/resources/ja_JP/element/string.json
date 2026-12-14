@@ -413,6 +413,10 @@
       "value": "全ホストに %d 件アーカイブ済み"
     },
     {
+      "name": "archived_time_weeks_ago",
+      "value": "%d週間前"
+    },
+    {
       "name": "archived_title",
       "value": "アーカイブ済みセッション"
     },
@@ -2849,6 +2853,10 @@
       "value": "%s のローカル変更を完全に破棄します。確定するにはファイル名を正確に入力してください："
     },
     {
+      "name": "git_file_more_actions_a11y",
+      "value": "ファイル操作"
+    },
+    {
       "name": "git_filter_changed_placeholder",
       "value": "変更ファイルを絞り込む…"
     },
@@ -3231,6 +3239,18 @@
     {
       "name": "header_subagent_parent",
       "value": "サブエージェント · %1$s"
+    },
+    {
+      "name": "header_tools_group_session",
+      "value": "セッション"
+    },
+    {
+      "name": "header_tools_group_workspace",
+      "value": "ワークスペース"
+    },
+    {
+      "name": "header_workspace_tools_menu_a11y",
+      "value": "ワークスペースツール"
     },
     {
       "name": "lightbox_next_image_a11y",
@@ -3974,7 +3994,7 @@
     },
     {
       "name": "settings_appearance_theme_hint",
-      "value": "システム・ライト・ダークの3段階から選択できます。旧ダーク設定は自動的にダークへ移行されます。"
+      "value": "システム・ライト・ダークの3段階から選択できます。"
     },
     {
       "name": "settings_appearance_theme_section",
@@ -4322,7 +4342,7 @@
     },
     {
       "name": "settings_mode_default",
-      "value": "デフォルト"
+      "value": "毎回確認"
     },
     {
       "name": "settings_mode_full_access",
@@ -4331,6 +4351,10 @@
     {
       "name": "settings_no_host_selected",
       "value": "ホスト設定を表示するには先にホストをペアリングまたは選択してください。"
+    },
+    {
+      "name": "settings_pair_cli_hint",
+      "value": "PC のターミナルで orbit pair を実行して QR コードまたはリンクを生成します。"
     },
     {
       "name": "settings_pair_host_submit",
@@ -4713,6 +4737,10 @@
       "value": "このホストへ切替"
     },
     {
+      "name": "settings_sync_advanced_pat",
+      "value": "詳細 · パーソナルアクセストークン"
+    },
+    {
       "name": "settings_sync_auto_sync",
       "value": "自動同期"
     },
@@ -4975,6 +5003,10 @@
     {
       "name": "settings_usage_total_cost",
       "value": "推定コスト"
+    },
+    {
+      "name": "settings_usage_updated_at",
+      "value": "%s に更新"
     },
     {
       "name": "settings_usage_window_five_hour",
@@ -5549,6 +5581,98 @@
       "value": "最新の返信をコピーしました"
     },
     {
+      "name": "slash_desc_auto",
+      "value": "安全な操作を自動承認し、リスク操作のみ確認"
+    },
+    {
+      "name": "slash_desc_browser",
+      "value": "内蔵 Web プレビューを開く"
+    },
+    {
+      "name": "slash_desc_btw",
+      "value": "メイン会話を止めずに読み取り専用の補足質問"
+    },
+    {
+      "name": "slash_desc_compact",
+      "value": "会話コンテキストを要約・圧縮"
+    },
+    {
+      "name": "slash_desc_copy",
+      "value": "コードブロックまたは最新返信をコピー"
+    },
+    {
+      "name": "slash_desc_diff",
+      "value": "Git・ターン差分レビューを開く"
+    },
+    {
+      "name": "slash_desc_edits",
+      "value": "ファイル編集を自動承認し、コマンド前に確認"
+    },
+    {
+      "name": "slash_desc_export",
+      "value": "会話を Markdown・JSON・HTML で書き出し"
+    },
+    {
+      "name": "slash_desc_fast",
+      "value": "高速出力モードを切り替え"
+    },
+    {
+      "name": "slash_desc_files",
+      "value": "ワークスペースのファイルを参照"
+    },
+    {
+      "name": "slash_desc_fork",
+      "value": "ここで会話を分岐、または /fork worktree で新規作成"
+    },
+    {
+      "name": "slash_desc_full",
+      "value": "確認なしでファイル編集・コマンド実行を許可"
+    },
+    {
+      "name": "slash_desc_goal",
+      "value": "検証完了まで自律実行（edit / clear 対応）"
+    },
+    {
+      "name": "slash_desc_new",
+      "value": "新しい会話を開始"
+    },
+    {
+      "name": "slash_desc_orbit",
+      "value": "複数ホスト間でマルチエージェント連携"
+    },
+    {
+      "name": "slash_desc_orbit_advisor",
+      "value": "別モデルからの読み取り専用セカンドオピニオン"
+    },
+    {
+      "name": "slash_desc_orbit_committee",
+      "value": "2系統のモデルで計画・統合・独立レビュー"
+    },
+    {
+      "name": "slash_desc_orbit_handoff",
+      "value": "専門エージェントやワークツリーへタスク引き継ぎ"
+    },
+    {
+      "name": "slash_desc_plan",
+      "value": "編集前に段階的な実装計画を作成"
+    },
+    {
+      "name": "slash_desc_review",
+      "value": "未コミットの Git 差分を添付してレビュー"
+    },
+    {
+      "name": "slash_desc_settings",
+      "value": "設定を開く"
+    },
+    {
+      "name": "slash_desc_supervised",
+      "value": "編集・コマンド実行の前に毎回承認を求める"
+    },
+    {
+      "name": "slash_desc_terminal",
+      "value": "常駐リモートターミナルを開く"
+    },
+    {
       "name": "slash_fast_toggled_toast",
       "value": "高速モードを切り替えました"
     },
@@ -5655,6 +5779,10 @@
     {
       "name": "stage_discover_local_daemon",
       "value": "ローカルデーモンを検出"
+    },
+    {
+      "name": "stage_exec_env_direct",
+      "value": "現在のディレクトリ"
     },
     {
       "name": "stage_exec_env_header",
@@ -6031,6 +6159,10 @@
     {
       "name": "telemetry_quota_resets_in",
       "value": "%s後にリセット"
+    },
+    {
+      "name": "telemetry_quota_resets_soon",
+      "value": "まもなくリセット"
     },
     {
       "name": "telemetry_remaining_tokens",

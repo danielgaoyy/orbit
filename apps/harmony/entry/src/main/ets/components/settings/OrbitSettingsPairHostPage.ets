@@ -264,6 +264,19 @@ export struct OrbitSettingsPairHostPage {
             },
             (ctrl: OrbitSettingsControlBinding): string => `pair_scan_${ctrl.renderKey}`
           )
+
+          ListItem() {
+            Text($r('app.string.settings_pair_cli_hint'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+              .width('100%')
+              .padding({
+                left: OrbitTokens.SPACE_XS,
+                right: OrbitTokens.SPACE_XS,
+                top: OrbitTokens.SPACE_XS
+              })
+          }
         }
         .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })

@@ -322,6 +322,7 @@ struct OrbitSidebarProjectRow {
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
+      trailingText: params.trailingText,
       selected: params.selected ?? false,
       iconSize: params.iconSize ??
         (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE),
@@ -825,6 +826,7 @@ struct OrbitSidebarConversationRow {
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
+      trailingText: params.trailingText,
       selected: params.selected ?? false,
       iconSize: params.iconSize ??
         (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE),
@@ -952,13 +954,15 @@ struct OrbitSidebarConversationRow {
         MenuItem(() => {
           this.renderMenuAction({
             symbol: $r('sys.symbol.archivebox'),
-            iconColor: ORBIT_COLOR.iconSecondary,
-            label: $r('app.string.common_archive')
+            iconColor: ORBIT_COLOR.statusWarning,
+            label: $r('app.string.common_archive'),
+            labelColor: ORBIT_COLOR.statusWarning
           });
         })
           .attributeModifier(orbitNativeHeaderMenuItem(false))
           .onClick((): void => {
             this.showSessionContextMenu = false;
+            this.store.triggerHapticPreset('warning');
             this.store.archiveSession(this.conv.agent.agent_id, this.conv.host_id);
           })
       }
@@ -1263,6 +1267,7 @@ export struct FleetSidebar {
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
+      trailingText: params.trailingText,
       selected: params.selected ?? false,
       iconSize: params.iconSize ??
         (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE),
@@ -1363,7 +1368,7 @@ export struct FleetSidebar {
               symbol: $r('sys.symbol.archivebox'),
               iconColor: ORBIT_COLOR.iconPrimary,
               label: $r('app.string.sidebar_archived'),
-              labelInfo: this.archivedSessionCount > 0 ? `${this.archivedSessionCount}` : undefined
+              trailingText: this.archivedSessionCount > 0 ? `${this.archivedSessionCount}` : undefined
             });
           })
             .attributeModifier(orbitNativeHeaderMenuItem(false))
@@ -1407,49 +1412,6 @@ export struct FleetSidebar {
       }
     }
     .attributeModifier(orbitNativeHeaderMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
-  }
-
-  @Builder
-  private renderConvSwipeActions(conv: SidebarConversationDto) {
-    Row({ space: OrbitTokens.SPACE_XS }) {
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph(conv.is_pinned ? $r('sys.symbol.pin_slash') : $r('sys.symbol.pin'))
-          .fontSize(16)
-          .minFontScale(1)
-          .maxFontScale(1)
-          .fontColor([ORBIT_COLOR.onAccent])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-      }
-      .width(OrbitTokens.CONTROL_SM)
-      .height(OrbitTokens.CONTROL_SM)
-      .padding(0)
-      .backgroundColor(ORBIT_COLOR.accentPrimaryFill)
-      .accessibilityText(conv.is_pinned ? $r('app.string.sidebar_unpin') : $r('app.string.sidebar_pin'))
-      .onClick((): void => {
-        this.store.triggerHapticPreset('selection');
-        this.store.togglePinThread(conv.host_id, conv.agent.agent_id);
-      })
-
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.archivebox'))
-          .fontSize(16)
-          .minFontScale(1)
-          .maxFontScale(1)
-          .fontColor([ORBIT_COLOR.onAccent])
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-      }
-      .width(OrbitTokens.CONTROL_SM)
-      .height(OrbitTokens.CONTROL_SM)
-      .padding(0)
-      .backgroundColor(ORBIT_COLOR.statusWarning)
-      .accessibilityText($r('app.string.common_archive'))
-      .onClick((): void => {
-        this.store.triggerHapticPreset('warning');
-        this.store.archiveSession(conv.agent.agent_id, conv.host_id);
-      })
-    }
-    .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
-    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -2063,19 +2025,6 @@ export struct FleetSidebar {
                     })
                   }
                 }
-                .swipeAction(
-                  ri.item.conv !== null
-                    ? {
-                        end: {
-                          builder: (): void => {
-                            if (ri.item.conv !== null) {
-                              this.renderConvSwipeActions(ri.item.conv);
-                            }
-                          }
-                        }
-                      }
-                    : {}
-                )
                 .padding({
                   left: OrbitTokens.SPACE_SM,
                   right: OrbitTokens.SPACE_SM,

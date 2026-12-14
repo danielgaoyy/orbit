@@ -29,6 +29,32 @@ export type MobileQuotaWindowKind =
 
 export type MobileUsageBreakdownKind = 'provider' | 'model' | 'project';
 
+export type QuotaCountdownDisplayKind = 'none' | 'soon' | 'in' | 'raw';
+
+export interface LocalizedQuotaCountdownSpec {
+  readonly kind: QuotaCountdownDisplayKind;
+  readonly duration: string;
+}
+
+export function parseQuotaCountdownSpec(countdownText: string): LocalizedQuotaCountdownSpec {
+  const clean = countdownText.trim();
+  if (clean.length === 0) {
+    return { kind: 'none', duration: '' };
+  }
+  const lower = clean.toLowerCase();
+  if (lower === 'resets soon') {
+    return { kind: 'soon', duration: '' };
+  }
+  if (lower.startsWith('resets in ')) {
+    const dur = clean.substring('resets in '.length).trim();
+    if (dur.length > 0) {
+      return { kind: 'in', duration: dur };
+    }
+    return { kind: 'soon', duration: '' };
+  }
+  return { kind: 'raw', duration: clean };
+}
+
 export interface MobileQuotaWindowVm {
   key: string;
   rawLabel: string;

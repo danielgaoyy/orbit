@@ -31,12 +31,19 @@ import {
   resolveOrbitKeyboardShortcut
 } from '../../model/stores/OrbitShellStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
-import { OrbitSidePanelStore } from '../../model/stores/OrbitSidePanelStore';
+import {
+  OrbitSidePanelKind,
+  OrbitSidePanelStore,
+  OrbitSidePanelTab
+} from '../../model/stores/OrbitSidePanelStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
+  orbitCompactMenu,
+  orbitMenuCustomItem,
+  orbitNativeMenuOptions,
   orbitTextHeaderSubtitle,
   orbitTextHeaderTitle
 } from '../../theme/OrbitTokens';
@@ -44,10 +51,14 @@ import {
   OrbitHeaderIconButton,
   OrbitIcon,
   OrbitInsetScrollBar,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow,
+  OrbitMenuSectionHeader,
   OrbitSpinner,
   dismissHarmonyKeyboard,
   resolveSelectedHost
 } from '../common/OrbitCommonControls';
+import { resolveSidePanelKindSymbol } from '../panel/OrbitSidePanelTabBar';
 import {
   TopBarDisplayModel,
   TopBarSubtitleParts,
@@ -86,11 +97,13 @@ type WorkspaceSubagentTone = 'none' | 'active' | 'awaiting_permission';
 
 interface WorkspaceSubagentSummary {
   readonly hasAny: boolean;
+  readonly count: number;
   readonly tone: WorkspaceSubagentTone;
 }
 
 const EMPTY_WORKSPACE_SUBAGENT_SUMMARY: WorkspaceSubagentSummary = {
   hasAny: false,
+  count: 0,
   tone: 'none'
 };
 
@@ -121,6 +134,7 @@ export struct AdaptiveWorkspace {
   @Local private headerVeilAnimParam: AnimateParam = { duration: 0, curve: Curve.Linear };
   @Local private headerBackdropBlurMounted: boolean = false;
   @Local private isTitleMenuOpen: boolean = false;
+  @Local private isWorkspaceToolsMenuOpen: boolean = false;
   @Local private isTitlePressed: boolean = false;
   @Local private leadingSymbolTrigger: number = 0;
   @Local private renderedSidebarVisible: boolean = false;
@@ -540,6 +554,7 @@ export struct AdaptiveWorkspace {
 
   private closeHeaderMenus(): void {
     this.isTitleMenuOpen = false;
+    this.isWorkspaceToolsMenuOpen = false;
     this.isTitlePressed = false;
   }
 
@@ -825,13 +840,13 @@ export struct AdaptiveWorkspace {
     let hasActiveSub = false;
     for (let i = 0; i < subs.length; i++) {
       if (subs[i].status.toLowerCase() === 'awaiting_permission') {
-        return { hasAny: true, tone: 'awaiting_permission' };
+        return { hasAny: true, count: subs.length, tone: 'awaiting_permission' };
       }
       if (isSubagentActiveStatus(subs[i].status)) {
         hasActiveSub = true;
       }
     }
-    return { hasAny: true, tone: hasActiveSub ? 'active' : 'none' };
+    return { hasAny: true, count: subs.length, tone: hasActiveSub ? 'active' : 'none' };
   }
 
   @Computed
@@ -895,6 +910,185 @@ export struct AdaptiveWorkspace {
       (this.isCompactLayout() || this.store.shellStore.isSidebarCollapsed) &&
       this.store.totalPendingApprovals > 0
     );
+  }
+
+  private openWorkspaceToolFromMenu(kind: OrbitSidePanelKind): void {
+    this.isWorkspaceToolsMenuOpen = false;
+    dismissHarmonyKeyboard(this.getUIContext());
+    const hostId = this.store.selectedHostId.trim();
+    if (hostId.length === 0) {
+      this.store.showToastResource($r('app.string.toast_pair_or_select_host_first'), true);
+      return;
+    }
+    const agentId = this.hasActiveConversation() ? this.store.selectedAgentId.trim() : null;
+    if (kind === 'subagent') {
+      this.store.openSubagentCrewPanel(hostId, agentId ?? undefined);
+      this.store.triggerHapticPreset('selection');
+      return;
+    }
+    if (kind === 'side_question') {
+      this.store.openSideQuestionSheet();
+      this.store.triggerHapticPreset('selection');
+      return;
+    }
+    const cwd = this.store.activeCwd.trim().length > 0 ? this.store.activeCwd.trim() : null;
+    const scopeKey = this.store.sidePanelStore.scopeKeyFor(hostId, agentId);
+    const tabId = `${kind}:${scopeKey}`;
+    const rawWsId = kind === 'board'
+      ? this.store.resolveScopedWorkspaceId(hostId, cwd ?? '', agentId)
+      : '';
+    const tab: OrbitSidePanelTab = {
+      tabId: tabId,
+      kind: kind,
+      hostId: hostId,
+      agentId: agentId,
+      cwd: cwd,
+      path: null,
+      parentHostId: hostId,
+      title: kind,
+      closable: true,
+      parentAgentId: agentId,
+      workspaceId: rawWsId.length > 0 ? rawWsId : null,
+      terminalSlot: kind === 'terminal' ? 1 : null
+    };
+    this.store.sidePanelStore.openTab(tab, { source: 'user', activate: true });
+    this.store.triggerHapticPreset('selection');
+  }
+
+  private resolvedWorkspaceBoardId(): string {
+    const hostId = this.store.selectedHostId.trim();
+    if (hostId.length === 0) {
+      return '';
+    }
+    const agentId = this.hasActiveConversation() ? this.store.selectedAgentId.trim() : null;
+    return this.store.resolveScopedWorkspaceId(hostId, this.store.activeCwd, agentId).trim();
+  }
+
+  @Builder
+  private renderWorkspaceMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      trailingText: params.trailingText,
+      selected: params.selected,
+      iconSize: params.iconSize,
+      minRowHeight: params.minRowHeight
+    })
+  }
+
+  @Builder
+  private renderWorkspaceToolsMenu(): void {
+    Menu() {
+      if (this.hasActiveConversation()) {
+        MenuItemGroup() {
+          OrbitMenuSectionHeader({
+            title: $r('app.string.header_tools_group_session'),
+            isFirst: true
+          })
+
+          MenuItem((): void => {
+            this.renderWorkspaceMenuAction({
+              icon: resolveSidePanelKindSymbol('subagent'),
+              iconColor: this.scopedSubagentSummary.tone === 'awaiting_permission'
+                ? ORBIT_COLOR.statusWarning
+                : (this.scopedSubagentSummary.tone === 'active'
+                  ? ORBIT_COLOR.statusDirect
+                  : ORBIT_COLOR.iconPrimary),
+              label: $r('app.string.sidepanel_tile_subagent'),
+              trailingText: this.scopedSubagentSummary.count > 0
+                ? `${this.scopedSubagentSummary.count}`
+                : undefined,
+              selected: this.isHeaderOverviewActive
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick((): void => {
+              this.openWorkspaceToolFromMenu('subagent');
+            })
+
+          MenuItem((): void => {
+            this.renderWorkspaceMenuAction({
+              icon: resolveSidePanelKindSymbol('side_question'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: $r('app.string.sidepanel_tile_side_question'),
+              trailingText: '/btw'
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick((): void => {
+              this.openWorkspaceToolFromMenu('side_question');
+            })
+        }
+      }
+
+      if (this.store.selectedHostId.trim().length > 0) {
+        MenuItemGroup() {
+          OrbitMenuSectionHeader({
+            title: $r('app.string.header_tools_group_workspace'),
+            isFirst: !this.hasActiveConversation()
+          })
+
+          MenuItem((): void => {
+            this.renderWorkspaceMenuAction({
+              icon: resolveSidePanelKindSymbol('review'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: $r('app.string.sidepanel_tile_review'),
+              trailingText: this.store.totalDiffFileCount() > 0
+                ? `${this.store.totalDiffFileCount()}`
+                : undefined
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick((): void => {
+              this.openWorkspaceToolFromMenu('review');
+            })
+
+          MenuItem((): void => {
+            this.renderWorkspaceMenuAction({
+              icon: resolveSidePanelKindSymbol('files'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: $r('app.string.sidepanel_tile_files')
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick((): void => {
+              this.openWorkspaceToolFromMenu('files');
+            })
+
+          MenuItem((): void => {
+            this.renderWorkspaceMenuAction({
+              icon: resolveSidePanelKindSymbol('terminal'),
+              iconColor: ORBIT_COLOR.iconPrimary,
+              label: $r('app.string.sidepanel_tile_terminal')
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick((): void => {
+              this.openWorkspaceToolFromMenu('terminal');
+            })
+
+          if (this.resolvedWorkspaceBoardId().length > 0) {
+            MenuItem((): void => {
+              this.renderWorkspaceMenuAction({
+                icon: resolveSidePanelKindSymbol('board'),
+                iconColor: ORBIT_COLOR.iconPrimary,
+                label: $r('app.string.sidepanel_tile_board')
+              });
+            })
+              .attributeModifier(orbitMenuCustomItem(false))
+              .onClick((): void => {
+                this.openWorkspaceToolFromMenu('board');
+              })
+          }
+        }
+      }
+    }
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
   private triggerHeaderOverviewOrBriefing(model: TopBarDisplayModel): void {
@@ -1773,30 +1967,56 @@ export struct AdaptiveWorkspace {
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
-      // 3. Trailing Controls: Subagent / Overview button only when paired (Settings button when unpaired)
+      // 3. Trailing Controls: Briefing toggle (PA mode) or HarmonyOS native Workspace Tools menu
       if (this.hasPairedHosts()) {
         if (this.headerModel.showsOverviewButton) {
           Row({ space: OrbitTokens.HEADER_BUTTON_GAP }) {
-            OrbitHeaderIconButton({
-              symbol: $r('sys.symbol.list_bullet_square'),
-              iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
-              iconWeight: FontWeight.Normal,
-              iconColor: this.store.palette.iconPrimary,
-              isActive: this.isHeaderOverviewActive,
-              accessibilityLabel: this.headerModel.mode === 'personal_agent'
-                ? ((this.usesDockedBriefingRail()
+            if (this.headerModel.mode === 'personal_agent') {
+              OrbitHeaderIconButton({
+                symbol: $r('sys.symbol.list_bullet_square'),
+                iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+                iconWeight: FontWeight.Normal,
+                iconColor: this.store.palette.iconPrimary,
+                isActive: this.isHeaderOverviewActive,
+                accessibilityLabel: (this.usesDockedBriefingRail()
                   ? this.store.showBriefingPanel
                   : this.store.showBriefingSheet)
                   ? $r('app.string.briefing_hideBriefing')
-                  : $r('app.string.briefing_showBriefing'))
-                : $r('app.string.topbar_showOverview'),
-              accessibilityHint: this.headerOverviewBadgeHint,
-              badgeColor: this.headerOverviewDotColor,
-              triggerHaptic: false,
-              onAction: () => {
-                this.triggerHeaderOverviewOrBriefing(this.headerModel);
+                  : $r('app.string.briefing_showBriefing'),
+                accessibilityHint: this.headerOverviewBadgeHint,
+                badgeColor: this.headerOverviewDotColor,
+                triggerHaptic: false,
+                onAction: () => {
+                  this.triggerHeaderOverviewOrBriefing(this.headerModel);
+                }
+              })
+            } else {
+              Column() {
+                OrbitHeaderIconButton({
+                  symbol: $r('sys.symbol.dot_grid_2x2'),
+                  iconSize: OrbitTokens.HEADER_SYMBOL_SIZE,
+                  iconWeight: FontWeight.Normal,
+                  iconColor: this.store.palette.iconPrimary,
+                  isActive: this.isWorkspaceToolsMenuOpen || this.isHeaderOverviewActive,
+                  accessibilityLabel: $r('app.string.header_workspace_tools_menu_a11y'),
+                  accessibilityHint: this.headerOverviewBadgeHint,
+                  badgeColor: this.headerOverviewDotColor,
+                  triggerHaptic: false,
+                  onAction: () => {
+                    dismissHarmonyKeyboard(this.getUIContext());
+                    this.isTitleMenuOpen = false;
+                    this.isWorkspaceToolsMenuOpen = !this.isWorkspaceToolsMenuOpen;
+                  }
+                })
               }
-            })
+              .bindMenu(
+                this.isWorkspaceToolsMenuOpen,
+                this.renderWorkspaceToolsMenu(),
+                orbitNativeMenuOptions(Placement.BottomRight, HapticFeedbackMode.AUTO, (): void => {
+                  this.isWorkspaceToolsMenuOpen = false;
+                })
+              )
+            }
           }
           .alignItems(VerticalAlign.Center)
           .flexShrink(0)

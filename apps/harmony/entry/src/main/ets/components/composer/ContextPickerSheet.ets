@@ -29,12 +29,14 @@ import {
   resolveSelectedHost
 } from '../common/OrbitCommonControls';
 
+import { resolveLocalizedSlashCommandDesc } from './ComposerDispatchLogic';
+
 const CONTEXT_FILE_FILTER_DEBOUNCE_MS: number = 80;
 const CONTEXT_FILES_LOADING_GRACE_MS: number = 4000;
 
 interface ContextSlashCommandRow {
   cmd: SlashCommandDto;
-  cleanDescription: string;
+  cleanDescription: ResourceStr;
 }
 
 @ComponentV2
@@ -136,7 +138,7 @@ export struct ContextPickerSheet {
       const cmd = cmds[i];
       out.push({
         cmd: cmd,
-        cleanDescription: cmd.description.replace(/`/g, '')
+        cleanDescription: resolveLocalizedSlashCommandDesc(cmd.id, cmd.description)
       });
     }
     return out;

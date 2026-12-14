@@ -2044,7 +2044,7 @@ export struct StreamStage {
           this.renderMenuAction({
             symbol: $r('sys.symbol.matebook'),
             iconColor: ORBIT_COLOR.iconPrimary,
-            label: $r('app.string.common_local'),
+            label: $r('app.string.stage_exec_env_direct'),
             labelInfo: $r('app.string.stage_exec_env_local_hint'),
             selected: !this.store.draftUseWorktree
           });
@@ -2206,7 +2206,7 @@ export struct StreamStage {
                 Text(
                   this.store.draftUseWorktree
                     ? $r('app.string.handoff_capsule')
-                    : $r('app.string.common_local')
+                    : $r('app.string.stage_exec_env_direct')
                 )
                   .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                   .maxLines(1)

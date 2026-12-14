@@ -565,3 +565,84 @@ export function mergeComposerTextParts(
 export function shouldSubmitOnComposerEnterKey(enterKey: EnterKeyType): boolean {
   return enterKey !== EnterKeyType.NEW_LINE;
 }
+
+/**
+ * Resolves a localized trilingual description for built-in Orbit slash commands while preserving
+ * dynamic provider/MCP command descriptions (with backticks stripped) as a fallback.
+ */
+export function resolveLocalizedSlashCommandDesc(
+  cmdId: string,
+  fallbackDesc: string
+): ResourceStr {
+  const id = cmdId.trim().toLowerCase();
+  if (id === 'fork') {
+    return $r('app.string.slash_desc_fork');
+  }
+  if (id === 'btw') {
+    return $r('app.string.slash_desc_btw');
+  }
+  if (id === 'plan') {
+    return $r('app.string.slash_desc_plan');
+  }
+  if (id === 'goal') {
+    return $r('app.string.slash_desc_goal');
+  }
+  if (id === 'review') {
+    return $r('app.string.slash_desc_review');
+  }
+  if (id === 'diff') {
+    return $r('app.string.slash_desc_diff');
+  }
+  if (id === 'files') {
+    return $r('app.string.slash_desc_files');
+  }
+  if (id === 'browser') {
+    return $r('app.string.slash_desc_browser');
+  }
+  if (id === 'compact') {
+    return $r('app.string.slash_desc_compact');
+  }
+  if (id === 'export') {
+    return $r('app.string.slash_desc_export');
+  }
+  if (id === 'copy') {
+    return $r('app.string.slash_desc_copy');
+  }
+  if (id === 'fast') {
+    return $r('app.string.slash_desc_fast');
+  }
+  if (id === 'orbit') {
+    return $r('app.string.slash_desc_orbit');
+  }
+  if (id === 'orbit-handoff') {
+    return $r('app.string.slash_desc_orbit_handoff');
+  }
+  if (id === 'orbit-committee') {
+    return $r('app.string.slash_desc_orbit_committee');
+  }
+  if (id === 'orbit-advisor') {
+    return $r('app.string.slash_desc_orbit_advisor');
+  }
+  if (id === 'supervised') {
+    return $r('app.string.slash_desc_supervised');
+  }
+  if (id === 'auto') {
+    return $r('app.string.slash_desc_auto');
+  }
+  if (id === 'edits') {
+    return $r('app.string.slash_desc_edits');
+  }
+  if (id === 'full') {
+    return $r('app.string.slash_desc_full');
+  }
+  if (id === 'terminal') {
+    return $r('app.string.slash_desc_terminal');
+  }
+  if (id === 'new') {
+    return $r('app.string.slash_desc_new');
+  }
+  if (id === 'settings') {
+    return $r('app.string.slash_desc_settings');
+  }
+  return fallbackDesc.replace(/`/g, '');
+}

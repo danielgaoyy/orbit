@@ -16,7 +16,9 @@ import {
   OrbitSearchIconModifier,
   OrbitTokens,
   orbitButtonMeta,
+  orbitCompactMenu,
   orbitInteractiveRowBg,
+  orbitMenuCustomItem,
   orbitSearchIcons,
   orbitTextMeta,
   orbitTextSubhead,
@@ -24,6 +26,8 @@ import {
 } from '../../theme/OrbitTokens';
 import {
   OrbitHeaderIconButton,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow,
   OrbitOptionsPopover,
   OrbitSectionHeader,
   OrbitSelectOption,
@@ -546,6 +550,102 @@ struct OrbitArchivedSessionsBody {
     return item.agentLabel.trim();
   }
 
+  private resolveLocalizedRelativeTime(archivedAtMs: number): ResourceStr {
+    if (!Number.isFinite(archivedAtMs) || archivedAtMs <= 0) {
+      return '';
+    }
+    const deltaSecs = Math.max(0, Math.floor((Date.now() - archivedAtMs) / 1000));
+    if (deltaSecs < 60) {
+      return $r('app.string.time_justNow');
+    }
+    if (deltaSecs < 3600) {
+      return $r('app.string.stage_time_mins_ago', Math.floor(deltaSecs / 60));
+    }
+    if (deltaSecs < 86400) {
+      return $r('app.string.stage_time_hours_ago', Math.floor(deltaSecs / 3600));
+    }
+    if (deltaSecs < 604800) {
+      return $r('app.string.stage_time_days_ago', Math.floor(deltaSecs / 86400));
+    }
+    return $r('app.string.archived_time_weeks_ago', Math.floor(deltaSecs / 604800));
+  }
+
+  @Builder
+  private renderArchivedMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      symbol: params.symbol,
+      symbolWeight: params.symbolWeight,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      selected: params.selected ?? false,
+      iconSize: params.iconSize ?? OrbitTokens.MENU_SYMBOL_SIZE
+    })
+  }
+
+  @Builder
+  private renderArchivedRowContextMenu(item: OrbitArchivedSessionRowVm): void {
+    Menu() {
+      MenuItemGroup() {
+        MenuItem((): void => {
+          this.renderArchivedMenuAction({
+            symbol: $r('sys.symbol.arrow_counterclockwise'),
+            iconColor: ORBIT_COLOR.accentPrimary,
+            label: $r('app.string.archived_restore_action')
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem(false))
+          .onClick((): void => {
+            this.store.unarchiveSession(item.agentId, item.hostId);
+          })
+
+        MenuItem((): void => {
+          this.renderArchivedMenuAction({
+            symbol: $r('sys.symbol.trash'),
+            iconColor: ORBIT_COLOR.statusDanger,
+            label: $r('app.string.action_delete'),
+            labelColor: ORBIT_COLOR.statusDanger
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem(false))
+          .onClick((): void => {
+            this.store.triggerHapticPreset('warning');
+            this.confirmPermanentDelete(item.entry);
+          })
+      }
+    }
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_COMPACT))
+  }
+
+  @Builder
+  private renderArchivedSwipeDelete(item: OrbitArchivedSessionRowVm): void {
+    Row() {
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.trash'))
+          .fontSize(18)
+          .minFontScale(1)
+          .maxFontScale(1)
+          .fontColor([$r('sys.color.font_on_primary')])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .accessibilityLevel('no')
+      }
+      .width(OrbitTokens.HIT_COMPACT)
+      .height(OrbitTokens.HIT_COMPACT)
+      .backgroundColor(ORBIT_COLOR.statusDanger)
+      .accessibilityText($r('app.string.archived_delete_a11y'))
+      .onClick((): void => {
+        this.store.triggerHapticPreset('warning');
+        this.confirmPermanentDelete(item.entry);
+      })
+    }
+    .height('100%')
+    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+  }
+
   @Builder
   private renderArchivedItemRow(item: OrbitArchivedSessionRowVm) {
     Row({ space: OrbitTokens.SPACE_MD }) {
@@ -577,7 +677,7 @@ struct OrbitArchivedSessionsBody {
               .flexShrink(1)
           }
 
-          if (item.titleTrailingText.trim().length > 0) {
+          if (item.archivedAtMs > 0) {
             if (this.resolveRowPrimaryMeta(item).length > 0) {
               Text('·') // i18n-ignore
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
@@ -586,7 +686,7 @@ struct OrbitArchivedSessionsBody {
                 .accessibilityLevel('no')
             }
 
-            Text(item.titleTrailingText)
+            Text(this.resolveLocalizedRelativeTime(item.archivedAtMs))
               .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
               .fontFeature('"tnum" 1')
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -601,64 +701,33 @@ struct OrbitArchivedSessionsBody {
       .layoutWeight(1)
       .accessibilityGroup(true)
 
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        Button($r('app.string.archived_restore_action'), {
-          type: ButtonType.Capsule,
-          controlSize: ControlSize.SMALL,
-          stateEffect: true
+      Button($r('app.string.archived_restore_action'), {
+        type: ButtonType.Capsule,
+        controlSize: ControlSize.SMALL,
+        stateEffect: true
+      })
+        .attributeModifier(
+          orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+        )
+        .fontSize(OrbitTokens.FONT_META)
+        .height(OrbitTokens.CONTROL_PILL_SM)
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: 0,
+          bottom: 0
         })
-          .attributeModifier(
-            orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
-          )
-          .fontSize(OrbitTokens.FONT_META)
-          .height(OrbitTokens.CONTROL_PILL_SM)
-          .padding({
-            left: OrbitTokens.SPACE_SM,
-            right: OrbitTokens.SPACE_SM,
-            top: 0,
-            bottom: 0
-          })
-          .labelStyle({
-            maxLines: 1,
-            overflow: TextOverflow.Ellipsis,
-            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
-          })
-          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
-          .accessibilityText($r('app.string.archived_restore_action'))
-          .onClick((): void => {
-            this.store.unarchiveSession(item.agentId, item.hostId);
-          })
-
-        Button($r('app.string.action_delete'), {
-          type: ButtonType.Capsule,
-          controlSize: ControlSize.SMALL,
-          stateEffect: true
+        .labelStyle({
+          maxLines: 1,
+          overflow: TextOverflow.Ellipsis,
+          font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
         })
-          .attributeModifier(
-            orbitButtonMeta(ORBIT_COLOR.statusDanger, ORBIT_COLOR.statusDangerSoft)
-          )
-          .fontSize(OrbitTokens.FONT_META)
-          .height(OrbitTokens.CONTROL_PILL_SM)
-          .padding({
-            left: OrbitTokens.SPACE_SM,
-            right: OrbitTokens.SPACE_SM,
-            top: 0,
-            bottom: 0
-          })
-          .labelStyle({
-            maxLines: 1,
-            overflow: TextOverflow.Ellipsis,
-            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
-          })
-          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
-          .accessibilityText($r('app.string.archived_delete_a11y'))
-          .onClick((): void => {
-            this.store.triggerHapticPreset('warning');
-            this.confirmPermanentDelete(item.entry);
-          })
-      }
-      .flexShrink(0)
-      .alignItems(VerticalAlign.Center)
+        .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
+        .flexShrink(0)
+        .accessibilityText($r('app.string.archived_restore_action'))
+        .onClick((): void => {
+          this.store.unarchiveSession(item.agentId, item.hostId);
+        })
     }
     .width('100%')
     .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
@@ -670,6 +739,7 @@ struct OrbitArchivedSessionsBody {
     })
     .alignItems(VerticalAlign.Center)
     .backgroundColor(ORBIT_COLOR.listCard)
+    .bindContextMenu(this.renderArchivedRowContextMenu(item), ResponseType.LongPress)
   }
 
   build() {
@@ -858,6 +928,13 @@ struct OrbitArchivedSessionsBody {
                       ListItem() {
                         this.renderArchivedItemRow(ri.item)
                       }
+                      .swipeAction({
+                        end: {
+                          builder: (): void => {
+                            this.renderArchivedSwipeDelete(ri.item);
+                          }
+                        }
+                      })
                     })
                     .key((item: OrbitArchivedSessionRowVm): string => item.key)
                     .virtualScroll({ totalCount: this.projection.todayItems.length })
@@ -886,6 +963,13 @@ struct OrbitArchivedSessionsBody {
                       ListItem() {
                         this.renderArchivedItemRow(ri.item)
                       }
+                      .swipeAction({
+                        end: {
+                          builder: (): void => {
+                            this.renderArchivedSwipeDelete(ri.item);
+                          }
+                        }
+                      })
                     })
                     .key((item: OrbitArchivedSessionRowVm): string => item.key)
                     .virtualScroll({ totalCount: this.projection.weekItems.length })
@@ -914,6 +998,13 @@ struct OrbitArchivedSessionsBody {
                       ListItem() {
                         this.renderArchivedItemRow(ri.item)
                       }
+                      .swipeAction({
+                        end: {
+                          builder: (): void => {
+                            this.renderArchivedSwipeDelete(ri.item);
+                          }
+                        }
+                      })
                     })
                     .key((item: OrbitArchivedSessionRowVm): string => item.key)
                     .virtualScroll({ totalCount: this.projection.earlierItems.length })

@@ -57,6 +57,7 @@ import {
   reconcileComposerCaretOnChange,
   reconcileComposerCaretOnSelection,
   resolveHarmonyComposerRightAction,
+  resolveLocalizedSlashCommandDesc,
   shouldSubmitOnComposerEnterKey
 } from './ComposerDispatchLogic';
 import {
@@ -124,7 +125,7 @@ interface ComposerModelTriggerSnapshot {
 
 interface SlashCandidateRowModel {
   cmd: SlashCommandDto;
-  cleanDescription: string;
+  cleanDescription: ResourceStr;
 }
 
 interface QueuedPromptRowModel {
@@ -154,6 +155,9 @@ export struct OmniComposer {
 
   @Local dismissedTriggerToken: string = '';
   @Local planShelfExpanded: boolean = false;
+  @Local private goalShelfExpanded: boolean = false;
+  @Local private goalShelfCollapseSeq: number = 0;
+  @Local private isTextAreaFocused: boolean = false;
   @Local private planShelfDismissedKey: string = '';
   @Local private planShelfAutoCollapsedKey: string = '';
   private lastPlanShelfSessionKey: string = '';
@@ -216,6 +220,7 @@ export struct OmniComposer {
     this.clearCaretSyncTimer();
     this.clearInterruptPending();
     this.draggingQueuePrompt = false;
+    this.isTextAreaFocused = false;
     this.pressedCtrl = false;
     this.pressedMeta = false;
     if (this.lastReportedAutocompleteHeightVp !== 0) {
@@ -327,6 +332,17 @@ export struct OmniComposer {
       this.debouncedMentionCandidates = [];
       return true;
     }
+    if (this.planShelfExpanded) {
+      this.planShelfExpanded = false;
+      this.syncComposerOverlayToStore();
+      return true;
+    }
+    if (this.goalShelfExpanded) {
+      this.goalShelfExpanded = false;
+      this.goalShelfCollapseSeq += 1;
+      this.syncComposerOverlayToStore();
+      return true;
+    }
     return false;
   }
 
@@ -334,7 +350,9 @@ export struct OmniComposer {
     const visible =
       this.showAttachmentPopover ||
       (this.showSendBehaviorMenu && this.rightAction === 'send_busy') ||
-      this.isAutocompletePopupShowing();
+      this.isAutocompletePopupShowing() ||
+      this.planShelfExpanded ||
+      this.goalShelfExpanded;
     this.store.setComposerOverlayState(
       visible,
       visible ? (): boolean => this.dismissComposerOverlays() : null
@@ -557,6 +575,14 @@ export struct OmniComposer {
   }
 
   @Computed
+  get shouldHideProgressShelves(): boolean {
+    return (
+      this.isAutocompletePopupShowing() ||
+      (this.store.keyboardHeightVp > 0 && this.isTextAreaFocused)
+    );
+  }
+
+  @Computed
   get slashCandidateRows(): SlashCandidateRowModel[] {
     const cmds = this.slashCandidates;
     const out: SlashCandidateRowModel[] = [];
@@ -564,7 +590,7 @@ export struct OmniComposer {
       const cmd = cmds[i];
       out.push({
         cmd: cmd,
-        cleanDescription: cmd.description.replace(/`/g, '')
+        cleanDescription: resolveLocalizedSlashCommandDesc(cmd.id, cmd.description)
       });
     }
     return out;
@@ -1467,6 +1493,7 @@ export struct OmniComposer {
       label: params.label,
       labelColor: params.labelColor,
       labelInfo: params.labelInfo,
+      labelInfoMaxLines: params.labelInfoMaxLines ?? 1,
       selected: params.selected ?? false,
       iconSize: params.iconSize ?? (params.symbol !== undefined ? OrbitTokens.MENU_SYMBOL_SIZE : OrbitTokens.MENU_ICON_SIZE)
     })
@@ -1548,6 +1575,14 @@ export struct OmniComposer {
     .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
+  private resolvedPermissionMenuWidthVp(): number {
+    const winW = this.store.windowWidthVp;
+    if (!Number.isFinite(winW) || winW <= 0) {
+      return 304;
+    }
+    return Math.min(312, Math.max(OrbitTokens.MENU_WIDTH_STANDARD, winW - 32));
+  }
+
   @Builder
   private renderPermissionModeMenu() {
     Menu() {
@@ -1559,6 +1594,7 @@ export struct OmniComposer {
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.composer_perm_always_ask'),
             labelInfo: $r('app.string.composer_perm_always_ask_hint'),
+            labelInfoMaxLines: 2,
             selected: normalizeModeSlug(this.store.composerMode) === 'default'
           });
         })
@@ -1574,6 +1610,7 @@ export struct OmniComposer {
             iconColor: ORBIT_COLOR.accentPrimary,
             label: $r('app.string.settings_mode_auto'),
             labelInfo: $r('app.string.composer_perm_auto_hint'),
+            labelInfoMaxLines: 2,
             selected: normalizeModeSlug(this.store.composerMode) === 'auto'
           });
         })
@@ -1589,6 +1626,7 @@ export struct OmniComposer {
             iconColor: ORBIT_COLOR.iconPrimary,
             label: $r('app.string.settings_mode_accept_edits'),
             labelInfo: $r('app.string.composer_perm_accept_edits_hint'),
+            labelInfoMaxLines: 2,
             selected: normalizeModeSlug(this.store.composerMode) === 'accept_edits'
           });
         })
@@ -1604,6 +1642,7 @@ export struct OmniComposer {
             iconColor: ORBIT_COLOR.statusWarning,
             label: $r('app.string.settings_mode_full_access'),
             labelInfo: $r('app.string.composer_perm_full_access_hint'),
+            labelInfoMaxLines: 2,
             selected: normalizeModeSlug(this.store.composerMode) === 'full_access'
           });
         })
@@ -1614,7 +1653,7 @@ export struct OmniComposer {
           })
       }
     }
-    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitCompactMenu(ORBIT_COLOR, this.resolvedPermissionMenuWidthVp()))
   }
 
   @Builder
@@ -2692,13 +2731,19 @@ export struct OmniComposer {
               : $r('app.string.a11y_state_collapsed')
           )
           .onClick((): void => {
+            const nextExpanded = !this.planShelfExpanded;
             OrbitTheme.animateDisclosure(
               this.getUIContext(),
               this.store.shellStore.reducedMotion,
               (): void => {
-                this.planShelfExpanded = !this.planShelfExpanded;
+                this.planShelfExpanded = nextExpanded;
               }
             );
+            if (nextExpanded && this.goalShelfExpanded) {
+              this.goalShelfExpanded = false;
+              this.goalShelfCollapseSeq += 1;
+            }
+            this.syncComposerOverlayToStore();
             this.store.triggerHapticPreset('selection');
           })
 
@@ -2721,6 +2766,7 @@ export struct OmniComposer {
             .onClick((): void => {
               this.planShelfDismissedKey = this.planShelfSummary.versionKey;
               this.planShelfExpanded = false;
+              this.syncComposerOverlayToStore();
               this.store.triggerHapticPreset('selection');
             })
           }
@@ -2880,10 +2926,22 @@ export struct OmniComposer {
     // visible shelves so the mounted-but-empty `ComposerGoalShelf` never injects a phantom `8vp`
     // vertical gap above the Composer card.
     Column({ space: 0 }) {
-      this.renderAutocompletePopover()
-      ComposerGoalShelf({ forceCollapsed: this.hasActiveApprovalGate })
-      this.renderPlanProgressShelf()
+      if (!this.shouldHideProgressShelves) {
+        ComposerGoalShelf({
+          forceCollapsed: this.hasActiveApprovalGate,
+          collapseRequestSeq: this.goalShelfCollapseSeq,
+          onExpandedChange: (expanded: boolean): void => {
+            this.goalShelfExpanded = expanded;
+            if (expanded && this.planShelfExpanded) {
+              this.planShelfExpanded = false;
+            }
+            this.syncComposerOverlayToStore();
+          }
+        })
+        this.renderPlanProgressShelf()
+      }
       this.renderQueuedPromptsTray()
+      this.renderAutocompletePopover()
 
       // Main Orbital Quiet Precision Docked Composer Card
       Column() {
@@ -2956,9 +3014,11 @@ export struct OmniComposer {
             .enableKeyboardOnFocus(false)
             .enterKeyType(this.store.enterToSend ? EnterKeyType.Send : EnterKeyType.NEW_LINE)
             .onFocus((): void => {
+              this.isTextAreaFocused = true;
               this.store.shellStore.setTextInputFocused(true);
             })
             .onBlur((): void => {
+              this.isTextAreaFocused = false;
               this.pressedCtrl = false;
               this.pressedMeta = false;
               this.store.shellStore.setTextInputFocused(false);

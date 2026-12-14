@@ -253,6 +253,7 @@ export struct OrbitAutomationEmptyCard {
 export struct OrbitAutomationGoalRow {
   @Param @Require goal: GoalRunRecordDto;
   @Param @Require row: OrbitAutomationListRow;
+  @Param displayTitle: string = '';
   @Event onSelect: (goalId: string) => void = (_goalId: string): void => {};
 
   build() {
@@ -290,7 +291,7 @@ export struct OrbitAutomationGoalRow {
         .accessibilityLevel('no')
 
         Column({ space: 2 }) {
-          Text(this.goal.objective)
+          Text(this.displayTitle.trim().length > 0 ? this.displayTitle.trim() : this.goal.objective)
             .attributeModifier(
               orbitTextSubhead(
                 this.row.dimmed ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgPrimary,

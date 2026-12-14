@@ -112,7 +112,7 @@ import {
 } from './OrbitAutomationListRows';
 
 const HISTORY_PAGE_SIZE: number = 20;
-const STRIP_FADING_EDGE_VP: number = 20;
+const STRIP_FADING_EDGE_VP: number = 28;
 
 interface OrbitAutomationDraftSnapshot {
   scheduleEditVersion: number;
@@ -1749,6 +1749,24 @@ export struct OrbitAutomationsPage {
   // LIST MODE — True Virtualized Flat List (`Repeat.virtualScroll` + `.cachedCount(6)`)
   // ---------------------------------------------------------------------------
 
+  private resolveGoalRowDisplayTitle(goal: GoalRunRecordDto): string {
+    const agentId = (goal.agent_id ?? '').trim();
+    if (agentId.length > 0) {
+      const card = this.store.findAgentCardOnHost(this.resolvedHostId, agentId);
+      if (card !== null && card.title.trim().length > 0) {
+        return card.title.trim();
+      }
+    }
+    const lines = goal.objective.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const cleanLine = lines[i].trim().replace(/\s+/g, ' ');
+      if (cleanLine.length > 0) {
+        return cleanLine;
+      }
+    }
+    return goal.objective.trim();
+  }
+
   @Builder
   private renderListBody() {
     List({ space: 0 }) {
@@ -1769,6 +1787,7 @@ export struct OrbitAutomationsPage {
               OrbitAutomationGoalRow({
                 goal: ri.item.goal,
                 row: ri.item,
+                displayTitle: this.resolveGoalRowDisplayTitle(ri.item.goal),
                 onSelect: this.handleOpenGoalDetail
               })
             }

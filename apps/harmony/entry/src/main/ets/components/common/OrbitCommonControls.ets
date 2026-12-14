@@ -1129,6 +1129,8 @@ export interface OrbitMenuActionParams {
   label: ResourceStr;
   labelColor?: ResourceColor;
   labelInfo?: ResourceStr;
+  labelInfoMaxLines?: number;
+  trailingText?: ResourceStr;
   selected?: boolean;
   iconSize?: number;
   minRowHeight?: number;
@@ -1143,6 +1145,8 @@ export struct OrbitMenuActionRow {
   @Param @Require label: ResourceStr;
   @Param labelColor: ResourceColor | undefined = undefined;
   @Param labelInfo: ResourceStr | undefined = undefined;
+  @Param labelInfoMaxLines: number = 1;
+  @Param trailingText: ResourceStr | undefined = undefined;
   @Param selected: boolean = false;
   @Param iconSize: number = OrbitTokens.MENU_SYMBOL_SIZE;
   @Param minRowHeight: number = OrbitTokens.MENU_ITEM_MIN_HEIGHT;
@@ -1186,13 +1190,24 @@ export struct OrbitMenuActionRow {
             .fontWeight(FontWeight.Normal)
             .fontColor(ORBIT_COLOR.fgMuted)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .maxLines(1)
+            .maxLines(this.labelInfoMaxLines)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
         }
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
+
+      if (this.trailingText !== undefined) {
+        Text(this.trailingText)
+          .fontSize(OrbitTokens.FONT_META)
+          .fontFamily(OrbitTokens.FAMILY_MONO)
+          .fontFeature('"tnum" 1')
+          .fontColor(ORBIT_COLOR.fgMuted)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .flexShrink(0)
+      }
 
       if (this.selected) {
         SymbolGlyph($r('sys.symbol.checkmark'))

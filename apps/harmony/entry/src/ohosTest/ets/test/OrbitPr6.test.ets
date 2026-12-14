@@ -76,8 +76,12 @@ import {
 import {
   buildMobileBreakdownRows,
   buildMobileSpendOverview,
+  parseQuotaCountdownSpec,
   projectMobileQuotas
 } from '../../../main/ets/components/settings/OrbitSettingsUsageModel';
+import { OrbitSidePanelStore } from '../../../main/ets/model/stores/OrbitSidePanelStore';
+import { normalizeEffortSliderSlug } from '../../../main/ets/components/composer/OrbitEffortSliderLogic';
+import { resolveLocalizedSlashCommandDesc } from '../../../main/ets/components/composer/ComposerDispatchLogic';
 import {
   ExternalMcpServerRecordDto,
   InstalledPluginDto,
@@ -2652,6 +2656,88 @@ export default function orbitPr6Test(): void {
       expect(bridge.memoryPressureCalls.length).assertEqual(2);
       expect(bridge.memoryPressureCalls[0]).assertEqual(1);
       expect(bridge.memoryPressureCalls[1]).assertEqual(2);
+    });
+
+    it('suppresses compact side-panel sheet reopen on cold hydrate and scope switch while keeping wide-screen docked restore', 0, () => {
+      const seed = new OrbitSidePanelStore(0);
+      seed.setCompactViewport(false);
+      seed.switchScope('host-1', 'ag-1');
+      seed.openTab(
+        {
+          tabId: 'files:host-1::ag-1',
+          kind: 'files',
+          hostId: 'host-1',
+          agentId: 'ag-1',
+          cwd: '/repo',
+          path: null,
+          parentHostId: 'host-1',
+          title: 'Files',
+          closable: true
+        },
+        { source: 'user', activate: true }
+      );
+      expect(seed.isOpen).assertTrue();
+      const persisted = seed.serializeState();
+      seed.dispose();
+
+      // Compact phone cold launch: tabs stay hydrated, modal sheet NEVER auto-opens.
+      const phone = new OrbitSidePanelStore(0);
+      phone.setCompactViewport(true);
+      expect(phone.hydrateFromJson(persisted)).assertTrue();
+      const phoneSnap = phone.switchScope('host-1', 'ag-1');
+      expect(phone.isOpen).assertFalse();
+      expect(phoneSnap.tabs.length).assertEqual(1);
+      expect(phoneSnap.activeTabId).assertEqual('files:host-1::ag-1');
+      phone.dispose();
+
+      // Wide-screen tablet/desktop cold launch: docked panel restores open as before.
+      const wide = new OrbitSidePanelStore(0);
+      wide.setCompactViewport(false);
+      expect(wide.hydrateFromJson(persisted)).assertTrue();
+      wide.switchScope('host-1', 'ag-1');
+      expect(wide.isOpen).assertTrue();
+      wide.dispose();
+    });
+
+    it('parses localized quota countdowns, space-separated effort labels, slash descriptions, and isolates gitStatus branch by cwd', 0, () => {
+      // 1. Quota countdown parsing
+      const inSpec = parseQuotaCountdownSpec('Resets in 2h 7m');
+      expect(inSpec.kind).assertEqual('in');
+      expect(inSpec.duration).assertEqual('2h 7m');
+      const soonSpec = parseQuotaCountdownSpec('Resets soon');
+      expect(soonSpec.kind).assertEqual('soon');
+      const noneSpec = parseQuotaCountdownSpec('   ');
+      expect(noneSpec.kind).assertEqual('none');
+      const rawSpec = parseQuotaCountdownSpec('Midnight UTC');
+      expect(rawSpec.kind).assertEqual('raw');
+      expect(rawSpec.duration).assertEqual('Midnight UTC');
+
+      // 2. Space-separated effort labels map to canonical slug for trilingual localization
+      expect(normalizeEffortSliderSlug('Extra High')).assertEqual('xhigh');
+      expect(normalizeEffortSliderSlug('extra_high')).assertEqual('xhigh');
+      expect(normalizeEffortSliderSlug('High')).assertEqual('high');
+
+      // 3. Built-in slash commands map to Resource; custom/MCP commands fall back with backticks stripped
+      const builtinDesc = resolveLocalizedSlashCommandDesc('btw', 'fallback');
+      expect(typeof builtinDesc !== 'string').assertTrue();
+      const customDesc = resolveLocalizedSlashCommandDesc('custom-mcp-tool', 'Run `cargo test` now');
+      expect(customDesc).assertEqual('Run cargo test now');
+
+      // 4. resolveWorkspaceBranch never leaks gitStatus.branch from a different cwd
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      store.activeCwd = '/Users/dev/project-b';
+      store.gitStatus = {
+        cwd: '/Users/dev/project-a',
+        is_git_repo: true,
+        branch: 'stale/old-branch',
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        files: []
+      };
+      expect(store.resolveWorkspaceBranch('/Users/dev/project-b')).assertEqual('');
+      expect(store.resolveWorkspaceBranch('/Users/dev/project-a')).assertEqual('stale/old-branch');
     });
   });
 }

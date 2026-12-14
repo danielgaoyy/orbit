@@ -268,28 +268,48 @@ export struct OrbitSettingsAgentsModelsPage {
   }
 
   @Computed
+  get configuredProviderCatalogs(): ProviderModelCatalogDto[] {
+    const installed = this.installedProviderCatalogs;
+    const defaultProv = this.targetDefaultProvider.trim().toLowerCase();
+    const installedHarnessProviders: Set<string> = new Set<string>();
+    for (let i = 0; i < this.cliHarnesses.length; i += 1) {
+      const h = this.cliHarnesses[i];
+      const prov = (h.provider ?? '').trim().toLowerCase();
+      if (h.installed && prov.length > 0) {
+        installedHarnessProviders.add(prov);
+      }
+    }
+    const configured: ProviderModelCatalogDto[] = [];
+    for (let i = 0; i < installed.length; i += 1) {
+      const cat = installed[i];
+      const key = cat.provider.trim().toLowerCase();
+      if (cat.models.length > 0 || key === defaultProv || installedHarnessProviders.has(key)) {
+        configured.push(cat);
+      }
+    }
+    return configured.length > 0 ? configured : installed;
+  }
+
+  @Computed
   get displayedProviderCatalogs(): ProviderModelCatalogDto[] {
     if (this.showAllProviders) {
       return this.allProviderCatalogs;
     }
-    return this.installedProviderCatalogs;
+    return this.configuredProviderCatalogs;
   }
 
   @Computed
   get selectableDefaultProviders(): ProviderModelCatalogDto[] {
-    const installed = this.installedProviderCatalogs;
-    if (installed.length > 0) {
-      return installed;
+    const configured = this.configuredProviderCatalogs;
+    if (configured.length > 0) {
+      return configured;
     }
     return this.allProviderCatalogs;
   }
 
   @Computed
   get hasHiddenUninstalledProviders(): boolean {
-    return (
-      this.hostInstalledProviderIds.length > 0 &&
-      this.allProviderCatalogs.length > this.installedProviderCatalogs.length
-    );
+    return this.allProviderCatalogs.length > this.configuredProviderCatalogs.length;
   }
 
   @Computed
@@ -1008,11 +1028,34 @@ export struct OrbitSettingsAgentsModelsPage {
                       Row({ space: OrbitTokens.SPACE_SM }) {
                         OrbitProviderBrandIcon({ provider: row.catalog.provider, iconSize: 18 })
                         Column({ space: 2 }) {
-                          Text(formatProviderLabel(row.catalog.provider))
-                            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
-                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Row({ space: 6 }) {
+                            Text(formatProviderLabel(row.catalog.provider))
+                              .attributeModifier(
+                                orbitTextSubhead(
+                                  this.targetDefaultProvider === row.catalog.provider
+                                    ? ORBIT_COLOR.accentPrimary
+                                    : ORBIT_COLOR.fgPrimary,
+                                  FontWeight.Medium
+                                )
+                              )
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                              .flexShrink(1)
+
+                            if (this.targetDefaultProvider === row.catalog.provider) {
+                              SymbolGlyph($r('sys.symbol.checkmark'))
+                                .fontSize(13)
+                                .minFontScale(1)
+                                .maxFontScale(1)
+                                .fontColor([ORBIT_COLOR.accentPrimary])
+                                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                                .accessibilityLevel('no')
+                                .flexShrink(0)
+                            }
+                          }
+                          .width('100%')
+                          .alignItems(VerticalAlign.Center)
                           if (row.harness !== null && (row.harness.installed_version ?? '').trim().length > 0) {
                             Text(
                               $r(
@@ -1062,17 +1105,6 @@ export struct OrbitSettingsAgentsModelsPage {
                                 this.updateSingleHarnessAction(row.harness.harness_id, false, row.control);
                               }
                             })
-                        }
-
-                        if (this.targetDefaultProvider === row.catalog.provider) {
-                          SymbolGlyph($r('sys.symbol.checkmark'))
-                            .fontSize(15)
-                            .minFontScale(1)
-                            .maxFontScale(1)
-                            .fontColor([ORBIT_COLOR.accentPrimary])
-                            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                            .accessibilityLevel('no')
-                            .flexShrink(0)
                         }
                       }
                       .width('100%')

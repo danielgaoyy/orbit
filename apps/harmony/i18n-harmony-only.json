@@ -2500,9 +2500,9 @@
     "ja": "システム"
   },
   "settings_appearance_theme_hint": {
-    "en": "Switch between System, Light, and Dark palettes. Legacy dark theme preferences automatically migrate to Dark.",
-    "zh-CN": "支持跟随系统、浅色与深色三档外观，旧版暗色预设会自动迁移至深色模式。",
-    "ja": "システム・ライト・ダークの3段階から選択できます。旧ダーク設定は自動的にダークへ移行されます。"
+    "en": "Switch between System, Light, and Dark palettes.",
+    "zh-CN": "支持跟随系统、浅色与深色三档外观。",
+    "ja": "システム・ライト・ダークの3段階から選択できます。"
   },
   "settings_appearance_theme_section": {
     "en": "Theme Mode",
@@ -2865,9 +2865,9 @@
     "ja": "自動"
   },
   "settings_mode_default": {
-    "en": "Default",
-    "zh-CN": "默认",
-    "ja": "デフォルト"
+    "en": "Always Ask",
+    "zh-CN": "每次询问",
+    "ja": "毎回確認"
   },
   "settings_mode_full_access": {
     "en": "Full Access",
@@ -6998,5 +6998,170 @@
     "en": "Session context and quota",
     "zh-CN": "会话上下文与额度",
     "ja": "セッションのコンテキストとクォータ"
+  },
+  "telemetry_quota_resets_soon": {
+    "en": "Resets soon",
+    "zh-CN": "即将重置",
+    "ja": "まもなくリセット"
+  },
+  "header_workspace_tools_menu_a11y": {
+    "en": "Workspace tools",
+    "zh-CN": "工作区工具",
+    "ja": "ワークスペースツール"
+  },
+  "header_tools_group_session": {
+    "en": "Conversation",
+    "zh-CN": "会话协作",
+    "ja": "セッション"
+  },
+  "header_tools_group_workspace": {
+    "en": "Workspace",
+    "zh-CN": "工作区工具",
+    "ja": "ワークスペース"
+  },
+  "stage_exec_env_direct": {
+    "en": "Current Dir",
+    "zh-CN": "当前目录",
+    "ja": "現在のディレクトリ"
+  },
+  "git_file_more_actions_a11y": {
+    "en": "File actions",
+    "zh-CN": "文件操作",
+    "ja": "ファイル操作"
+  },
+  "archived_time_weeks_ago": {
+    "en": "%dw ago",
+    "zh-CN": "%d周前",
+    "ja": "%d週間前"
+  },
+  "settings_sync_advanced_pat": {
+    "en": "Advanced · Personal Access Token",
+    "zh-CN": "高级选项 · 个人访问令牌",
+    "ja": "詳細 · パーソナルアクセストークン"
+  },
+  "settings_pair_cli_hint": {
+    "en": "Run orbit pair in your computer's terminal to generate a QR code or link.",
+    "zh-CN": "在电脑终端运行 orbit pair 生成配对二维码或链接。",
+    "ja": "PC のターミナルで orbit pair を実行して QR コードまたはリンクを生成します。"
+  },
+  "settings_usage_updated_at": {
+    "en": "Updated %s",
+    "zh-CN": "更新于 %s",
+    "ja": "%s に更新"
+  },
+  "slash_desc_fork": {
+    "en": "Branch chat here, or /fork worktree in a new worktree",
+    "zh-CN": "从此处分叉会话，或用 /fork worktree 创建新工作树",
+    "ja": "ここで会話を分岐、または /fork worktree で新規作成"
+  },
+  "slash_desc_btw": {
+    "en": "Read-only side Q&A without interrupting main chat",
+    "zh-CN": "只读旁路问答，不打断主对话",
+    "ja": "メイン会話を止めずに読み取り専用の補足質問"
+  },
+  "slash_desc_plan": {
+    "en": "Design a step-by-step plan before editing",
+    "zh-CN": "在修改代码前先制定分步实施方案",
+    "ja": "編集前に段階的な実装計画を作成"
+  },
+  "slash_desc_goal": {
+    "en": "Keep working until verified; supports edit & clear",
+    "zh-CN": "持续执行直到验证通过，支持编辑与清除目标",
+    "ja": "検証完了まで自律実行（edit / clear 対応）"
+  },
+  "slash_desc_review": {
+    "en": "Attach uncommitted git diff for engineering review",
+    "zh-CN": "附加未提交的 Git 变更并进行代码审查",
+    "ja": "未コミットの Git 差分を添付してレビュー"
+  },
+  "slash_desc_diff": {
+    "en": "Open the Git & Turn Diff Review inspector",
+    "zh-CN": "打开 Git 与本轮变更审查",
+    "ja": "Git・ターン差分レビューを開く"
+  },
+  "slash_desc_files": {
+    "en": "Browse workspace files",
+    "zh-CN": "浏览工作区文件",
+    "ja": "ワークスペースのファイルを参照"
+  },
+  "slash_desc_browser": {
+    "en": "Open the built-in web preview",
+    "zh-CN": "打开内置网页预览",
+    "ja": "内蔵 Web プレビューを開く"
+  },
+  "slash_desc_compact": {
+    "en": "Summarize and compact conversation context",
+    "zh-CN": "总结并压缩当前对话上下文",
+    "ja": "会話コンテキストを要約・圧縮"
+  },
+  "slash_desc_export": {
+    "en": "Export conversation as Markdown, JSON, or HTML",
+    "zh-CN": "导出会话为 Markdown、JSON 或 HTML",
+    "ja": "会話を Markdown・JSON・HTML で書き出し"
+  },
+  "slash_desc_copy": {
+    "en": "Copy a code block or the last assistant reply",
+    "zh-CN": "复制代码块或最新一条助手回复",
+    "ja": "コードブロックまたは最新返信をコピー"
+  },
+  "slash_desc_fast": {
+    "en": "Toggle fast output mode",
+    "zh-CN": "切换快速输出模式",
+    "ja": "高速出力モードを切り替え"
+  },
+  "slash_desc_orbit": {
+    "en": "Orchestrate multi-agent tasks across hosts",
+    "zh-CN": "跨主机编排多代理协作任务",
+    "ja": "複数ホスト間でマルチエージェント連携"
+  },
+  "slash_desc_orbit_handoff": {
+    "en": "Hand off task to a specialist agent or worktree",
+    "zh-CN": "将当前任务移交给专职代理或工作树",
+    "ja": "専門エージェントやワークツリーへタスク引き継ぎ"
+  },
+  "slash_desc_orbit_committee": {
+    "en": "Plan with two model families, synthesize & review",
+    "zh-CN": "双模型家族联合规划、综合实施与独立审查",
+    "ja": "2系統のモデルで計画・統合・独立レビュー"
+  },
+  "slash_desc_orbit_advisor": {
+    "en": "Get a read-only second opinion or diff review",
+    "zh-CN": "获取另一模型家族的只读独立审查意见",
+    "ja": "別モデルからの読み取り専用セカンドオピニオン"
+  },
+  "slash_desc_supervised": {
+    "en": "Require approval before edits and shell commands",
+    "zh-CN": "文件编辑与命令执行前均需人工确认",
+    "ja": "編集・コマンド実行の前に毎回承認を求める"
+  },
+  "slash_desc_auto": {
+    "en": "Auto-approve safe reads & tests; ask on risky actions",
+    "zh-CN": "安全操作由 Guardian 自动审批，高风险操作再询问",
+    "ja": "安全な操作を自動承認し、リスク操作のみ確認"
+  },
+  "slash_desc_edits": {
+    "en": "Auto-approve file edits; ask before shell commands",
+    "zh-CN": "自动允许文件编辑，执行命令前询问",
+    "ja": "ファイル編集を自動承認し、コマンド前に確認"
+  },
+  "slash_desc_full": {
+    "en": "Edit files and run commands without prompts",
+    "zh-CN": "无确认直接编辑文件并执行命令",
+    "ja": "確認なしでファイル編集・コマンド実行を許可"
+  },
+  "slash_desc_terminal": {
+    "en": "Open persistent remote terminal",
+    "zh-CN": "打开持久化远程终端",
+    "ja": "常駐リモートターミナルを開く"
+  },
+  "slash_desc_new": {
+    "en": "Start a new conversation",
+    "zh-CN": "开启一个新对话",
+    "ja": "新しい会話を開始"
+  },
+  "slash_desc_settings": {
+    "en": "Open settings",
+    "zh-CN": "打开设置",
+    "ja": "設定を開く"
   }
 }

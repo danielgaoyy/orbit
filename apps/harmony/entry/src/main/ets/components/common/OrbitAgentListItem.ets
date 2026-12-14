@@ -5,6 +5,7 @@ import { ORBIT_COLOR, OrbitTokens, orbitInteractiveRowBg } from '../../theme/Orb
 import { OrbitIcon, OrbitSpinner } from './OrbitCommonControls';
 import { OrbitA11yDescriptionModifier } from './OrbitSharedModifiers';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
+import { orbitEffortFullLabelResource } from '../composer/OrbitEffortSlider';
 import { OrbitSubagentAvatar } from './OrbitSubagentAvatar';
 import {
   ORBIT_CLICK_DISTANCE_THRESHOLD_VP,
@@ -483,7 +484,7 @@ export struct OrbitAgentListItem {
           .flexShrink(2)
 
         if (this.trimmedEffort.length > 0) {
-          Text(this.trimmedEffort)
+          Text(orbitEffortFullLabelResource(this.trimmedEffort, this.trimmedEffort))
             .fontSize(OrbitTokens.FONT_META)
             .fontColor(ORBIT_COLOR.fgMuted)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)

@@ -43,6 +43,8 @@ const GOAL_BODY_NESTED_SCROLL: NestedScrollOptions = {
 @ComponentV2
 export struct ComposerGoalShelf {
   @Param forceCollapsed: boolean = false;
+  @Param collapseRequestSeq: number = 0;
+  @Event onExpandedChange: (expanded: boolean) => void = (_expanded: boolean): void => {};
 
   @Local private shelfState: GoalShelfState = createInitialGoalShelfState();
   @Local private editing: boolean = false;
@@ -148,6 +150,23 @@ export struct ComposerGoalShelf {
         pendingSucceededSinceMs: this.shelfState.pendingSucceededSinceMs,
         expanded: false
       };
+      this.onExpandedChange(false);
+      this.scheduleAutoDismissIfNeeded(Date.now());
+    }
+  }
+
+  @Monitor('collapseRequestSeq')
+  onCollapseRequestSeqChanged(_mon: IMonitor): void {
+    if (this.collapseRequestSeq > 0 && (this.shelfState.expanded || this.editing)) {
+      const wasEditing: boolean = this.editing;
+      this.cancelEditing(wasEditing);
+      this.shelfState = {
+        visibleGoal: this.shelfState.visibleGoal,
+        seenLiveActiveGoalId: this.shelfState.seenLiveActiveGoalId,
+        pendingSucceededSinceMs: this.shelfState.pendingSucceededSinceMs,
+        expanded: false
+      };
+      this.onExpandedChange(false);
       this.scheduleAutoDismissIfNeeded(Date.now());
     }
   }
@@ -189,6 +208,7 @@ export struct ComposerGoalShelf {
     this.activeControlAction = '';
     this.clearAutoDismissTimer();
     this.shelfState = createInitialGoalShelfState();
+    this.onExpandedChange(false);
     this.lastTailTurn = this.captureTailTurnSnapshot();
     this.syncGoalShelf(false);
   }
@@ -243,6 +263,7 @@ export struct ComposerGoalShelf {
       newTurnStarted: newTurnStarted
     });
     this.shelfState = res.state;
+    this.onExpandedChange(!this.forceCollapsed && res.state.expanded);
     if (res.autoDismissGoalId !== null) {
       this.store.dismissGoalInShelf(res.autoDismissGoalId);
     }
@@ -291,6 +312,7 @@ export struct ComposerGoalShelf {
         }
       }
     );
+    this.onExpandedChange(nextExpanded);
     if (!nextExpanded) {
       this.scheduleAutoDismissIfNeeded(Date.now());
     } else {
@@ -307,6 +329,7 @@ export struct ComposerGoalShelf {
     this.store.dismissGoalInShelf(goalId);
     if (current !== null && current.goal_id === goalId) {
       this.shelfState = createInitialGoalShelfState();
+      this.onExpandedChange(false);
     }
     this.store.triggerHapticPreset('selection');
     if (showHiddenToast) {

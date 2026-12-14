@@ -413,6 +413,10 @@
       "value": "%d archived across all hosts"
     },
     {
+      "name": "archived_time_weeks_ago",
+      "value": "%dw ago"
+    },
+    {
       "name": "archived_title",
       "value": "Archived Sessions"
     },
@@ -2849,6 +2853,10 @@
       "value": "This permanently reverts local edits to %s. Type the exact filename to confirm:"
     },
     {
+      "name": "git_file_more_actions_a11y",
+      "value": "File actions"
+    },
+    {
       "name": "git_filter_changed_placeholder",
       "value": "Filter changed files…"
     },
@@ -3231,6 +3239,18 @@
     {
       "name": "header_subagent_parent",
       "value": "Subagent · %1$s"
+    },
+    {
+      "name": "header_tools_group_session",
+      "value": "Conversation"
+    },
+    {
+      "name": "header_tools_group_workspace",
+      "value": "Workspace"
+    },
+    {
+      "name": "header_workspace_tools_menu_a11y",
+      "value": "Workspace tools"
     },
     {
       "name": "lightbox_next_image_a11y",
@@ -3974,7 +3994,7 @@
     },
     {
       "name": "settings_appearance_theme_hint",
-      "value": "Switch between System, Light, and Dark palettes. Legacy dark theme preferences automatically migrate to Dark."
+      "value": "Switch between System, Light, and Dark palettes."
     },
     {
       "name": "settings_appearance_theme_section",
@@ -4322,7 +4342,7 @@
     },
     {
       "name": "settings_mode_default",
-      "value": "Default"
+      "value": "Always Ask"
     },
     {
       "name": "settings_mode_full_access",
@@ -4331,6 +4351,10 @@
     {
       "name": "settings_no_host_selected",
       "value": "Pair or select a host first to view host-scoped settings."
+    },
+    {
+      "name": "settings_pair_cli_hint",
+      "value": "Run orbit pair in your computer's terminal to generate a QR code or link."
     },
     {
       "name": "settings_pair_host_submit",
@@ -4713,6 +4737,10 @@
       "value": "Switch to This Host"
     },
     {
+      "name": "settings_sync_advanced_pat",
+      "value": "Advanced · Personal Access Token"
+    },
+    {
       "name": "settings_sync_auto_sync",
       "value": "Auto-Sync"
     },
@@ -4975,6 +5003,10 @@
     {
       "name": "settings_usage_total_cost",
       "value": "Estimated Cost"
+    },
+    {
+      "name": "settings_usage_updated_at",
+      "value": "Updated %s"
     },
     {
       "name": "settings_usage_window_five_hour",
@@ -5549,6 +5581,98 @@
       "value": "Copied last reply"
     },
     {
+      "name": "slash_desc_auto",
+      "value": "Auto-approve safe reads & tests; ask on risky actions"
+    },
+    {
+      "name": "slash_desc_browser",
+      "value": "Open the built-in web preview"
+    },
+    {
+      "name": "slash_desc_btw",
+      "value": "Read-only side Q&A without interrupting main chat"
+    },
+    {
+      "name": "slash_desc_compact",
+      "value": "Summarize and compact conversation context"
+    },
+    {
+      "name": "slash_desc_copy",
+      "value": "Copy a code block or the last assistant reply"
+    },
+    {
+      "name": "slash_desc_diff",
+      "value": "Open the Git & Turn Diff Review inspector"
+    },
+    {
+      "name": "slash_desc_edits",
+      "value": "Auto-approve file edits; ask before shell commands"
+    },
+    {
+      "name": "slash_desc_export",
+      "value": "Export conversation as Markdown, JSON, or HTML"
+    },
+    {
+      "name": "slash_desc_fast",
+      "value": "Toggle fast output mode"
+    },
+    {
+      "name": "slash_desc_files",
+      "value": "Browse workspace files"
+    },
+    {
+      "name": "slash_desc_fork",
+      "value": "Branch chat here, or /fork worktree in a new worktree"
+    },
+    {
+      "name": "slash_desc_full",
+      "value": "Edit files and run commands without prompts"
+    },
+    {
+      "name": "slash_desc_goal",
+      "value": "Keep working until verified; supports edit & clear"
+    },
+    {
+      "name": "slash_desc_new",
+      "value": "Start a new conversation"
+    },
+    {
+      "name": "slash_desc_orbit",
+      "value": "Orchestrate multi-agent tasks across hosts"
+    },
+    {
+      "name": "slash_desc_orbit_advisor",
+      "value": "Get a read-only second opinion or diff review"
+    },
+    {
+      "name": "slash_desc_orbit_committee",
+      "value": "Plan with two model families, synthesize & review"
+    },
+    {
+      "name": "slash_desc_orbit_handoff",
+      "value": "Hand off task to a specialist agent or worktree"
+    },
+    {
+      "name": "slash_desc_plan",
+      "value": "Design a step-by-step plan before editing"
+    },
+    {
+      "name": "slash_desc_review",
+      "value": "Attach uncommitted git diff for engineering review"
+    },
+    {
+      "name": "slash_desc_settings",
+      "value": "Open settings"
+    },
+    {
+      "name": "slash_desc_supervised",
+      "value": "Require approval before edits and shell commands"
+    },
+    {
+      "name": "slash_desc_terminal",
+      "value": "Open persistent remote terminal"
+    },
+    {
       "name": "slash_fast_toggled_toast",
       "value": "Fast mode updated"
     },
@@ -5655,6 +5779,10 @@
     {
       "name": "stage_discover_local_daemon",
       "value": "Discover Local Daemon"
+    },
+    {
+      "name": "stage_exec_env_direct",
+      "value": "Current Dir"
     },
     {
       "name": "stage_exec_env_header",
@@ -6031,6 +6159,10 @@
     {
       "name": "telemetry_quota_resets_in",
       "value": "Resets in %s"
+    },
+    {
+      "name": "telemetry_quota_resets_soon",
+      "value": "Resets soon"
     },
     {
       "name": "telemetry_remaining_tokens",

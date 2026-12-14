@@ -35,7 +35,7 @@ export function effortTierUsesStarfield(tier: OrbitEffortVisualTier): boolean {
 
 export function normalizeEffortSliderSlug(raw: string): string {
   const clean = raw.trim().toLowerCase();
-  if (clean === 'extra_high' || clean === 'extra-high') {
+  if (clean === 'extra_high' || clean === 'extra-high' || clean === 'extra high') {
     return 'xhigh';
   }
   if (clean === 'none' || clean === 'disabled') {

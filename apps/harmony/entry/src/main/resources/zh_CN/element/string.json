@@ -413,6 +413,10 @@
       "value": "全部主机共 %d 条已归档"
     },
     {
+      "name": "archived_time_weeks_ago",
+      "value": "%d周前"
+    },
+    {
       "name": "archived_title",
       "value": "已归档会话"
     },
@@ -2849,6 +2853,10 @@
       "value": "此操作将永久还原 %s 的本地更改，请输入准确文件名以解锁确认："
     },
     {
+      "name": "git_file_more_actions_a11y",
+      "value": "文件操作"
+    },
+    {
       "name": "git_filter_changed_placeholder",
       "value": "筛选变更文件…"
     },
@@ -3231,6 +3239,18 @@
     {
       "name": "header_subagent_parent",
       "value": "子代理 · %1$s"
+    },
+    {
+      "name": "header_tools_group_session",
+      "value": "会话协作"
+    },
+    {
+      "name": "header_tools_group_workspace",
+      "value": "工作区工具"
+    },
+    {
+      "name": "header_workspace_tools_menu_a11y",
+      "value": "工作区工具"
     },
     {
       "name": "lightbox_next_image_a11y",
@@ -3974,7 +3994,7 @@
     },
     {
       "name": "settings_appearance_theme_hint",
-      "value": "支持跟随系统、浅色与深色三档外观，旧版暗色预设会自动迁移至深色模式。"
+      "value": "支持跟随系统、浅色与深色三档外观。"
     },
     {
       "name": "settings_appearance_theme_section",
@@ -4322,7 +4342,7 @@
     },
     {
       "name": "settings_mode_default",
-      "value": "默认"
+      "value": "每次询问"
     },
     {
       "name": "settings_mode_full_access",
@@ -4331,6 +4351,10 @@
     {
       "name": "settings_no_host_selected",
       "value": "请先配对或选择一台主机以查看主机级设置。"
+    },
+    {
+      "name": "settings_pair_cli_hint",
+      "value": "在电脑终端运行 orbit pair 生成配对二维码或链接。"
     },
     {
       "name": "settings_pair_host_submit",
@@ -4713,6 +4737,10 @@
       "value": "切换到此主机"
     },
     {
+      "name": "settings_sync_advanced_pat",
+      "value": "高级选项 · 个人访问令牌"
+    },
+    {
       "name": "settings_sync_auto_sync",
       "value": "自动同步"
     },
@@ -4975,6 +5003,10 @@
     {
       "name": "settings_usage_total_cost",
       "value": "估算费用"
+    },
+    {
+      "name": "settings_usage_updated_at",
+      "value": "更新于 %s"
     },
     {
       "name": "settings_usage_window_five_hour",
@@ -5549,6 +5581,98 @@
       "value": "已复制最新回复"
     },
     {
+      "name": "slash_desc_auto",
+      "value": "安全操作由 Guardian 自动审批，高风险操作再询问"
+    },
+    {
+      "name": "slash_desc_browser",
+      "value": "打开内置网页预览"
+    },
+    {
+      "name": "slash_desc_btw",
+      "value": "只读旁路问答，不打断主对话"
+    },
+    {
+      "name": "slash_desc_compact",
+      "value": "总结并压缩当前对话上下文"
+    },
+    {
+      "name": "slash_desc_copy",
+      "value": "复制代码块或最新一条助手回复"
+    },
+    {
+      "name": "slash_desc_diff",
+      "value": "打开 Git 与本轮变更审查"
+    },
+    {
+      "name": "slash_desc_edits",
+      "value": "自动允许文件编辑，执行命令前询问"
+    },
+    {
+      "name": "slash_desc_export",
+      "value": "导出会话为 Markdown、JSON 或 HTML"
+    },
+    {
+      "name": "slash_desc_fast",
+      "value": "切换快速输出模式"
+    },
+    {
+      "name": "slash_desc_files",
+      "value": "浏览工作区文件"
+    },
+    {
+      "name": "slash_desc_fork",
+      "value": "从此处分叉会话，或用 /fork worktree 创建新工作树"
+    },
+    {
+      "name": "slash_desc_full",
+      "value": "无确认直接编辑文件并执行命令"
+    },
+    {
+      "name": "slash_desc_goal",
+      "value": "持续执行直到验证通过，支持编辑与清除目标"
+    },
+    {
+      "name": "slash_desc_new",
+      "value": "开启一个新对话"
+    },
+    {
+      "name": "slash_desc_orbit",
+      "value": "跨主机编排多代理协作任务"
+    },
+    {
+      "name": "slash_desc_orbit_advisor",
+      "value": "获取另一模型家族的只读独立审查意见"
+    },
+    {
+      "name": "slash_desc_orbit_committee",
+      "value": "双模型家族联合规划、综合实施与独立审查"
+    },
+    {
+      "name": "slash_desc_orbit_handoff",
+      "value": "将当前任务移交给专职代理或工作树"
+    },
+    {
+      "name": "slash_desc_plan",
+      "value": "在修改代码前先制定分步实施方案"
+    },
+    {
+      "name": "slash_desc_review",
+      "value": "附加未提交的 Git 变更并进行代码审查"
+    },
+    {
+      "name": "slash_desc_settings",
+      "value": "打开设置"
+    },
+    {
+      "name": "slash_desc_supervised",
+      "value": "文件编辑与命令执行前均需人工确认"
+    },
+    {
+      "name": "slash_desc_terminal",
+      "value": "打开持久化远程终端"
+    },
+    {
       "name": "slash_fast_toggled_toast",
       "value": "已切换极速模式"
     },
@@ -5655,6 +5779,10 @@
     {
       "name": "stage_discover_local_daemon",
       "value": "发现本机守护进程"
+    },
+    {
+      "name": "stage_exec_env_direct",
+      "value": "当前目录"
     },
     {
       "name": "stage_exec_env_header",
@@ -6031,6 +6159,10 @@
     {
       "name": "telemetry_quota_resets_in",
       "value": "%s 后重置"
+    },
+    {
+      "name": "telemetry_quota_resets_soon",
+      "value": "即将重置"
     },
     {
       "name": "telemetry_remaining_tokens",

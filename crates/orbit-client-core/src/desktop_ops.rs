@@ -1782,13 +1782,47 @@ fn sanitize_save_dialog_filename(raw: &str) -> String {
 
 /// Open the native OS save-file sheet (`NSSavePanel` via `osascript` on macOS, `zenity`/`kdialog`
 /// on Linux, `SaveFileDialog` on Windows). Returns `Ok(None)` cleanly when the user cancels.
+pub fn resolve_user_downloads_dir() -> Option<PathBuf> {
+    let home = resolve_user_home()?;
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        Some(downloads)
+    } else {
+        Some(home)
+    }
+}
+
 pub fn pick_local_save_file(
     default_filename: &str,
     extension: &str,
     initial_dir: Option<&str>,
 ) -> Result<Option<String>, String> {
+    pick_local_save_file_with_title(
+        default_filename,
+        extension,
+        initial_dir,
+        "Export Conversation",
+    )
+}
+
+pub fn pick_local_save_file_with_title(
+    default_filename: &str,
+    extension: &str,
+    initial_dir: Option<&str>,
+    dialog_title: &str,
+) -> Result<Option<String>, String> {
     let start_dir = resolve_folder_picker_start_dir(initial_dir);
     let effective_name = sanitize_save_dialog_filename(default_filename);
+    let clean_title: String = dialog_title
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\'' && *c != '\\')
+        .take(64)
+        .collect();
+    let clean_title = if clean_title.trim().is_empty() {
+        "Save File".to_string()
+    } else {
+        clean_title
+    };
     let clean_ext: String = extension
         .trim()
         .trim_start_matches('.')
@@ -1806,17 +1840,19 @@ pub fn pick_local_save_file(
                 "-e",
                 "set defName to item 1 of argv",
                 "-e",
+                "set dlgPrompt to item 3 of argv",
+                "-e",
                 "try",
                 "-e",
                 "set startAlias to POSIX file (item 2 of argv) as alias",
                 "-e",
-                "return POSIX path of (choose file name with prompt \"Export Conversation\" default name defName default location startAlias)",
+                "return POSIX path of (choose file name with prompt dlgPrompt default name defName default location startAlias)",
                 "-e",
                 "on error errMsg number errNum",
                 "-e",
                 "if errNum is -128 then error number -128",
                 "-e",
-                "return POSIX path of (choose file name with prompt \"Export Conversation\" default name defName)",
+                "return POSIX path of (choose file name with prompt dlgPrompt default name defName)",
                 "-e",
                 "end try",
                 "-e",
@@ -1824,7 +1860,8 @@ pub fn pick_local_save_file(
                 "--",
             ])
             .arg(&effective_name)
-            .arg(dir);
+            .arg(dir)
+            .arg(&clean_title);
         } else {
             cmd.args([
                 "-e",
@@ -1832,12 +1869,15 @@ pub fn pick_local_save_file(
                 "-e",
                 "set defName to item 1 of argv",
                 "-e",
-                "return POSIX path of (choose file name with prompt \"Export Conversation\" default name defName)",
+                "set dlgPrompt to item 2 of argv",
+                "-e",
+                "return POSIX path of (choose file name with prompt dlgPrompt default name defName)",
                 "-e",
                 "end run",
                 "--",
             ])
-            .arg(&effective_name);
+            .arg(&effective_name)
+            .arg(&clean_title);
         }
 
         let _ = clean_ext;
@@ -1877,7 +1917,7 @@ pub fn pick_local_save_file(
                 "--file-selection",
                 "--save",
                 "--confirm-overwrite",
-                "--title=Export Conversation",
+                &format!("--title={clean_title}"),
                 &format!("--filename={}", initial_target.to_string_lossy()),
             ]);
             if !clean_ext.is_empty() {
@@ -1897,7 +1937,11 @@ pub fn pick_local_save_file(
 
         if binary_exists_on_path("kdialog") {
             let mut cmd = Command::new("kdialog");
-            cmd.arg("--getsavefilename").arg("--").arg(&initial_target);
+            cmd.arg("--title")
+                .arg(&clean_title)
+                .arg("--getsavefilename")
+                .arg("--")
+                .arg(&initial_target);
             if !clean_ext.is_empty() {
                 cmd.arg(format!("*.{clean_ext}"));
             }
@@ -1929,7 +1973,7 @@ pub fn pick_local_save_file(
         const SCRIPT: &str = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
-$d.Title = 'Export Conversation'
+$d.Title = $env:ORBIT_SAVE_TITLE
 $d.FileName = $env:ORBIT_SAVE_NAME
 $d.Filter = $env:ORBIT_SAVE_FILTER
 if ($env:ORBIT_SAVE_DIR) { $d.InitialDirectory = $env:ORBIT_SAVE_DIR }
@@ -1937,6 +1981,7 @@ if ($d.ShowDialog() -eq 'OK') { [Console]::Out.WriteLine($d.FileName) }
 "#;
         let mut cmd = headless_cmd("powershell");
         cmd.args(["-NoProfile", "-Sta", "-Command", SCRIPT])
+            .env("ORBIT_SAVE_TITLE", &clean_title)
             .env("ORBIT_SAVE_NAME", &effective_name)
             .env("ORBIT_SAVE_FILTER", &filter);
         if let Some(ref dir) = start_dir {
@@ -1958,7 +2003,7 @@ if ($d.ShowDialog() -eq 'OK') { [Console]::Out.WriteLine($d.FileName) }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (start_dir, effective_name, clean_ext);
+        let _ = (start_dir, effective_name, clean_ext, clean_title);
         Err("Native save dialog is not supported on this platform".into())
     }
 }
@@ -2967,7 +3012,8 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
 ) -> Result<PathBuf, String> {
     use std::path::Component;
 
-    let trimmed = raw_path.trim();
+    let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err("File path cannot be empty".into());
     }

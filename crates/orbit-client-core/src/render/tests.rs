@@ -1121,3 +1121,41 @@ fn terminal_incremental_scrollback_matches_bulk_reference_across_overflow_alt_sc
     );
     assert_eq!(incremental.snapshot(), ref_after_clear.snapshot());
 }
+
+#[test]
+fn parse_markdown_blocks_supports_html_source_tags_and_local_media_link_previews() {
+    let md = "\
+<video controls width=\"640\">
+  <source src=\"recordings/walkthrough.mp4\" type=\"video/mp4\">
+</video>
+
+<audio controls>
+  <source src=\"voice/summary.mp3\" type=\"audio/mpeg\">
+</audio>
+
+![Already embedded](shots/home.png)
+
+Check [Home Again](shots/home.png), [Hero Render](renders/hero.png), [Demo Clip](file:///tmp/demo%20clip.mp4), and [External](https://example.com/pic.png).";
+
+    let blocks = parse_markdown_blocks(md, false);
+    let media_blocks: Vec<(&str, &str)> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            RichBlockView::Media {
+                url, media_kind, ..
+            } => Some((url.as_str(), media_kind.as_str())),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        media_blocks,
+        vec![
+            ("recordings/walkthrough.mp4", "video"),
+            ("voice/summary.mp3", "audio"),
+            ("shots/home.png", "image"),
+            ("renders/hero.png", "image"),
+            ("file:///tmp/demo%20clip.mp4", "video"),
+        ]
+    );
+}

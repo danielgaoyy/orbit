@@ -308,20 +308,15 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
 
     // 1. Obtain GitHub access token (PAT override, reuse valid local token unless `--reauth`,
     //    OAuth Device Flow, or interactive token fallback)
-    let token = if let Some(tok) = opts
+    let (token, reused_user) = if let Some(tok) = opts
         .token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        tok.to_string()
+        (tok.to_string(), None)
     } else if !opts.reauth
-        && let Some(existing_tok) = cfg
-            .github_access_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && let Ok(u) = client.verify_token(existing_tok).await
+        && let Some((tok, u)) = try_reuse_local_github_token(&client, home_dir, &cfg).await
     {
         if !opts.json_mode {
             eprintln!(
@@ -329,11 +324,11 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
                 u.login
             );
         }
-        existing_tok.to_string()
+        (tok, Some(u))
     } else if let Some(cid) =
         resolve_github_client_id(opts.client_id.as_deref(), cfg.github_client_id.as_deref())
     {
-        run_interactive_device_flow(&client, &cid).await?
+        (run_interactive_device_flow(&client, &cid).await?, None)
     } else {
         if !std::io::stdin().is_terminal() {
             anyhow::bail!(
@@ -351,24 +346,24 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
         eprintln!(
             "  (Or pass `--client-id <YOUR_GITHUB_OAUTH_CLIENT_ID>` for GitHub Device Flow.)\n"
         );
-        prompt_secret("Paste GitHub Token (`gist` scope): ")?
+        (prompt_secret("Paste GitHub Token (`gist` scope): ")?, None)
     };
 
     if token.trim().is_empty() {
         anyhow::bail!("GitHub token cannot be empty");
     }
 
-    let user = client.verify_token(&token).await?;
-    let (remote_gist, remote_auto_key) = client
-        .fetch_vault_and_auto_key(&token, cfg.gist_id.as_deref(), cfg.key_gist_id.as_deref())
-        .await?;
-
+    let user = match reused_user {
+        Some(u) => u,
+        None => client.verify_token(&token).await?,
+    };
     let account_changed = cfg.github_login.as_deref() != Some(user.login.as_str());
     if account_changed {
         cfg.clear_derived_key();
         cfg.gist_id = None;
         cfg.gist_html_url = None;
         cfg.key_gist_id = None;
+        cfg.last_etag = None;
         cfg.last_synced_at_ms = None;
         cfg.last_vault_revision = 0;
     }
@@ -377,6 +372,18 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
     cfg.github_name = user.name.clone();
     cfg.github_avatar_url = user.avatar_url.clone();
     cfg.last_error = None;
+    cfg.last_error_kind = None;
+    cfg.backoff_until_ms = None;
+    let _ = save_cli_sync_config(home_dir, &cfg);
+
+    let (remote_gist, remote_auto_key) = client
+        .fetch_vault_and_auto_key_with_options(
+            &token,
+            cfg.gist_id.as_deref(),
+            cfg.key_gist_id.as_deref(),
+            !cfg.require_manual_passphrase,
+        )
+        .await?;
     if let Some(ref gist) = remote_gist {
         cfg.gist_id = Some(gist.gist_id.clone());
         cfg.gist_html_url = Some(gist.html_url.clone());
@@ -1280,29 +1287,76 @@ async fn run_interactive_device_flow(
         tokio::time::sleep(Duration::from_secs(interval)).await;
         match client
             .poll_device_flow_once(client_id, &started.device_code)
-            .await?
+            .await
         {
-            DevicePollOutcome::Pending => {
+            Ok(DevicePollOutcome::Pending) => {
                 eprint!(".");
                 let _ = std::io::stderr().flush();
             }
-            DevicePollOutcome::SlowDown { interval_secs } => {
+            Ok(DevicePollOutcome::SlowDown { interval_secs }) => {
                 interval = interval_secs.max(interval + 5);
             }
-            DevicePollOutcome::Authorized { access_token } => {
+            Ok(DevicePollOutcome::Authorized { access_token }) => {
                 eprintln!();
                 return Ok(access_token);
             }
-            DevicePollOutcome::Expired => {
+            Ok(DevicePollOutcome::Expired) => {
                 eprintln!();
                 anyhow::bail!("GitHub verification code expired — please run `orbit login` again.");
             }
-            DevicePollOutcome::Denied => {
+            Ok(DevicePollOutcome::Denied) => {
                 eprintln!();
                 anyhow::bail!("GitHub authorization was cancelled.");
             }
+            Err(err) if err.is_transient_poll_error() => {
+                let wait = err.backoff_hint_secs().unwrap_or(interval + 5).clamp(5, 60);
+                interval = interval.max(wait);
+                eprint!("!");
+                let _ = std::io::stderr().flush();
+            }
+            Err(err) => {
+                eprintln!();
+                return Err(err.into());
+            }
         }
     }
+}
+
+async fn try_reuse_local_github_token(
+    client: &GitHubCloudClient,
+    home_dir: &Path,
+    primary_cfg: &PersistedCloudSyncConfig,
+) -> Option<(String, orbit_client_core::cloud_sync::GitHubUserProfile)> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(tok) = primary_cfg
+        .github_access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(tok.to_string());
+    }
+    let desktop_db = home_dir.join("desktop-client.sqlite");
+    if desktop_db.is_file()
+        && let Ok(store) = OrbitStore::open(&desktop_db)
+    {
+        let db_cfg = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
+        if let Some(tok) = db_cfg
+            .github_access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !candidates.iter().any(|c| c == tok)
+        {
+            candidates.push(tok.to_string());
+        }
+    }
+    for tok in candidates {
+        if let Ok(user) = client.verify_token(&tok).await {
+            return Some((tok, user));
+        }
+    }
+    None
 }
 
 fn load_combined_sync_config(home_dir: &Path) -> PersistedCloudSyncConfig {

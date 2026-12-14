@@ -99,7 +99,8 @@ Always compose existing Base UI (`@base-ui/react`) and Orbit primitives before w
 - Resting bottom padding is `24px`; active foreground streaming adds a `32px` cushion absorbed by `TurnFooter` on turn end.
 - Upward user scroll detaches sticky follow immediately; dock/shelf height changes compensate scroll without idle jumps. Expanding the trailing latest step disclosure preserves `stickToBottom = true`.
 - `UserPromptBubble` and `ConversationUserBubble` collapse when clicking outside the bubble card.
-- All image previews share the frameless `ImageLightbox` (`components/viewers/image-lightbox.tsx`) backed by Orbit's zero-Base64 loopback HTTP/1.1 Range server (`resolveMediaUrl`). Inline `<video>`/`<audio>` blocks and direct media links stream immediately via HTTP `206 Partial Content`.
+- All image previews share the frameless `ImageLightbox` (`components/viewers/image-lightbox.tsx`) backed by Orbit's zero-Base64 loopback HTTP/1.1 Range server (`resolveMediaUrl`, with 64 MiB chunk LRU cache + 4-way 1 MiB pipelined remote `ReadMediaRange` streaming and sandboxed SVG CSP). Inline `<video>`/`<audio>` blocks (including HTML `<video><source>` tags, user-attached prompt videos, and auto-promoted local/workspace/`file://` Markdown image & video links) stream immediately via HTTP `206 Partial Content`.
+- One-click **Download** across inline media cards, `ImageLightbox`, `MediaPlayer`, `PdfViewer`, and Side Panel `FileViewerTab` uses native atomic streaming (`save_media_file` → `OrbitAppCore::download_media_to_local_path_async` with browser `?download=1` fallback on Web) to save local or remote media/workspace files directly onto the user's current machine.
 - The full-history Outline Rail (`stage-outline-rail.tsx`) projects `SessionInsightsView.outline_prompts` (up to 17 ticks before folding) and auto-paginates when jumping to unloaded history.
 
 ### 6.2 Steps, Footers, Delegated Directives & Parallel View Parity

@@ -47,8 +47,87 @@ pub fn sniff_supported_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Sniff viewer-displayable raster image MIME types strictly from magic header bytes
-/// (PNG, JPEG, GIF, WebP, BMP, ICO).
+/// Normalize a user- or Markdown-supplied media path into a local filesystem path:
+/// - trims surrounding whitespace;
+/// - strips `file://` (including `file://localhost/...` and Windows `file:///C:/...`);
+/// - percent-decodes valid UTF-8 `%XX` sequences (e.g. `%20` -> space) while preserving any
+///   non-hex `%` literally. Never strips or bypasses `..` traversal segments.
+pub fn normalize_media_path_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
+        return trimmed.to_string();
+    }
+    let stripped = if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let after_host = if let Some(after_local) = rest_lower
+            .strip_prefix("localhost/")
+            .map(|_| &rest["localhost".len()..])
+        {
+            after_local
+        } else {
+            rest
+        };
+        // Strip query/fragment from file:// URIs (e.g., `file:///a/b.png?v=1#frag`).
+        let no_frag = after_host.split('#').next().unwrap_or(after_host);
+        let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+        // On Windows `file:///C:/foo` -> `C:/foo`.
+        let b = no_query.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            &no_query[1..]
+        } else {
+            no_query
+        }
+    } else {
+        trimmed
+    };
+    percent_decode_utf8_lossless(stripped)
+}
+
+fn percent_decode_utf8_lossless(input: &str) -> String {
+    if !input.as_bytes().contains(&b'%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            // Never decode NUL bytes into filesystem paths.
+            if b != 0 {
+                decoded.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(decoded) {
+        Ok(s) => s,
+        Err(_) => input.to_string(),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Sniff viewer-displayable raster & vector image MIME types strictly from magic header bytes
+/// (PNG, JPEG, GIF, WebP, BMP, ICO, TIFF, AVIF, HEIC/HEIF, SVG).
 pub fn sniff_viewer_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if let Some(mime) = sniff_supported_image_mime(bytes) {
         return Some(mime);
@@ -66,7 +145,53 @@ pub fn sniff_viewer_image_mime(bytes: &[u8]) -> Option<&'static str> {
             return Some("image/x-icon");
         }
     }
+    if bytes.len() >= 4
+        && (bytes[0..4] == [0x49, 0x49, 0x2A, 0x00] || bytes[0..4] == [0x4D, 0x4D, 0x00, 0x2A])
+    {
+        return Some("image/tiff");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let major = &bytes[8..12];
+        if major == b"avif" || major == b"avis" {
+            return Some("image/avif");
+        }
+        if matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx") {
+            return Some("image/heic");
+        }
+        if matches!(major, b"mif1" | b"msf1" | b"heif") {
+            return Some("image/heif");
+        }
+    }
+    if sniff_svg_header(bytes) {
+        return Some("image/svg+xml");
+    }
     None
+}
+
+fn sniff_svg_header(bytes: &[u8]) -> bool {
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let probe = &slice[..slice.len().min(1024)];
+    let Ok(text) = std::str::from_utf8(probe) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() || !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<svg")
+        && lower
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+    {
+        return true;
+    }
+    (lower.starts_with("<?xml") || lower.starts_with("<!doctype svg") || lower.starts_with("<!--"))
+        && (lower.contains("<svg ")
+            || lower.contains("<svg>")
+            || lower.contains("<svg\n")
+            || lower.contains("<svg\t"))
 }
 
 fn extension_lower_from_hint(hint: Option<&str>) -> Option<String> {
@@ -392,14 +517,28 @@ fn sniff_media_inner(
         });
     }
 
-    // 3. Unambiguous audio magic headers
+    // 3. Unambiguous audio/video RIFF & Ogg magic headers
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return Some(SniffedMedia {
             modality: AttachmentModality::Audio,
             mime_type: "audio/wav",
         });
     }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/x-msvideo",
+        });
+    }
     if bytes.starts_with(b"OggS") {
+        let ext_ogg = extension_lower_from_hint(filename_hint);
+        let probe = &bytes[..bytes.len().min(SNIFF_HEADER_BYTES)];
+        if ext_ogg.as_deref() == Some("ogv") || contains_subslice(probe, b"\x80theora") {
+            return Some(SniffedMedia {
+                modality: AttachmentModality::Video,
+                mime_type: "video/ogg",
+            });
+        }
         return Some(SniffedMedia {
             modality: AttachmentModality::Audio,
             mime_type: "audio/ogg",
@@ -467,7 +606,8 @@ pub fn sniff_media_or_viewer_image_mime(
 /// Server-side authorization ALWAYS verifies actual magic header bytes via
 /// [`sniff_media_or_viewer_image_mime`].
 pub fn infer_media_from_path_hint(raw_path: &str) -> Option<SniffedMedia> {
-    let trimmed = raw_path.trim();
+    let normalized = normalize_media_path_input(raw_path);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -505,6 +645,26 @@ pub fn infer_media_from_path_hint(raw_path: &str) -> Option<SniffedMedia> {
             modality: AttachmentModality::Image,
             mime_type: "image/x-icon",
         }),
+        "svg" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/svg+xml",
+        }),
+        "avif" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/avif",
+        }),
+        "heic" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/heic",
+        }),
+        "heif" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/heif",
+        }),
+        "tif" | "tiff" => Some(SniffedMedia {
+            modality: AttachmentModality::Image,
+            mime_type: "image/tiff",
+        }),
         "mp4" | "m4v" => Some(SniffedMedia {
             modality: AttachmentModality::Video,
             mime_type: "video/mp4",
@@ -520,6 +680,14 @@ pub fn infer_media_from_path_hint(raw_path: &str) -> Option<SniffedMedia> {
         "mkv" => Some(SniffedMedia {
             modality: AttachmentModality::Video,
             mime_type: "video/x-matroska",
+        }),
+        "avi" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/x-msvideo",
+        }),
+        "ogv" => Some(SniffedMedia {
+            modality: AttachmentModality::Video,
+            mime_type: "video/ogg",
         }),
         "mp3" => Some(SniffedMedia {
             modality: AttachmentModality::Audio,
@@ -640,6 +808,95 @@ mod tests {
         assert_eq!(
             sniff_media_or_viewer_image_mime(b"plain text", Some("fake.png")),
             None
+        );
+    }
+
+    #[test]
+    fn normalize_media_path_input_handles_file_uris_windows_and_percent_encoding() {
+        assert_eq!(
+            normalize_media_path_input("file:///tmp/my%20clip.mp4"),
+            "/tmp/my clip.mp4"
+        );
+        assert_eq!(
+            normalize_media_path_input("file://localhost/var/shots/ui%201.png"),
+            "/var/shots/ui 1.png"
+        );
+        assert_eq!(
+            normalize_media_path_input("file:///C:/Users/alice/video%20demo.mov"),
+            "C:/Users/alice/video demo.mov"
+        );
+        // External URLs and data URIs pass through untouched
+        assert_eq!(
+            normalize_media_path_input("https://example.com/a%20b.png"),
+            "https://example.com/a%20b.png"
+        );
+        assert_eq!(
+            normalize_media_path_input("data:image/png;base64,iVBORw0KGgo="),
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        // Path traversal sequences remain intact for downstream containment rejection
+        assert_eq!(
+            normalize_media_path_input("file:///workspace/../etc/passwd"),
+            "/workspace/../etc/passwd"
+        );
+    }
+
+    #[test]
+    fn viewer_image_and_video_sniffers_support_svg_avif_heic_tiff_avi_and_ogv() {
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+        assert_eq!(
+            sniff_media_or_viewer_image_mime(svg, Some("diagram.svg")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Image,
+                mime_type: "image/svg+xml",
+            })
+        );
+        // SVG is excluded from provider sniffer (viewer-only)
+        assert_eq!(sniff_media_mime(svg, Some("diagram.svg")), None);
+
+        let avif = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif";
+        assert_eq!(
+            sniff_media_or_viewer_image_mime(avif, Some("photo.avif")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Image,
+                mime_type: "image/avif",
+            })
+        );
+
+        let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        assert_eq!(
+            sniff_media_or_viewer_image_mime(heic, Some("photo.heic")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Image,
+                mime_type: "image/heic",
+            })
+        );
+
+        let tiff_le = [0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+        assert_eq!(
+            sniff_media_or_viewer_image_mime(&tiff_le, Some("scan.tiff")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Image,
+                mime_type: "image/tiff",
+            })
+        );
+
+        let avi = b"RIFF\x24\x00\x00\x00AVI LIST";
+        assert_eq!(
+            sniff_media_mime(avi, Some("capture.avi")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Video,
+                mime_type: "video/x-msvideo",
+            })
+        );
+
+        let ogv = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        assert_eq!(
+            sniff_media_mime(ogv, Some("clip.ogv")),
+            Some(SniffedMedia {
+                modality: AttachmentModality::Video,
+                mime_type: "video/ogg",
+            })
         );
     }
 }

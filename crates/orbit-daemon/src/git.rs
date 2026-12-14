@@ -1214,7 +1214,8 @@ async fn resolve_contained_file_path_with_roots(
     worktree_roots: &ManagedWorktreeRoots,
     scope: WorkspaceFileReadScope<'_>,
 ) -> Result<PathBuf, String> {
-    let trimmed = raw_path.trim();
+    let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
+    let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err("File path cannot be empty".to_string());
     }

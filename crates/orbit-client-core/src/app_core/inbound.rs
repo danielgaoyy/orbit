@@ -1983,6 +1983,11 @@ impl OrbitAppCore {
                         None
                     } else {
                         state.caught_up_agents.insert(agent_id.clone());
+                        let (pruned_timeline, pruned_host) = state
+                            .prune_unacked_optimistic_prompts_after_catchup(&agent_id, Utc::now());
+                        if pruned_timeline {
+                            notify_host |= pruned_host;
+                        }
                         max_seq.filter(|&s| s > 0)
                     };
                     if persist_tail_jump
@@ -2084,6 +2089,18 @@ impl OrbitAppCore {
                         state.rewound_agents.insert(agent_id.clone());
                     }
                     let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
+                    let pruned_orphaned_opt = if is_committed_prompt {
+                        state.prune_orphaned_optimistic_prompts_on_committed_prompt(
+                            &agent_id,
+                            Utc::now(),
+                        )
+                    } else {
+                        false
+                    };
+                    if pruned_orphaned_opt {
+                        dirty_idx = 0;
+                        force_full_dirty = true;
+                    }
                     state.mark_stage_dirty_with_aux(
                         &agent_id,
                         dirty_idx,

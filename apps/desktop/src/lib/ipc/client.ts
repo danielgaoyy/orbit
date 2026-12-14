@@ -596,6 +596,23 @@ export const orbitIpc = {
     }), { hostId, cwd, path }),
   resolveMediaUrl: (hostId: string, cwd: string, path: string): Promise<T.MediaUrlView | null> =>
     invokeOrFallback("resolve_media_url", null, { hostId, cwd, path }),
+  saveMediaFile: (params: {
+    hostId?: string | null;
+    cwd?: string | null;
+    path: string;
+    suggestedFilename?: string | null;
+    initialDir?: string | null;
+  }): Promise<string | null> =>
+    invokeRequired(
+      "save_media_file",
+      withDefaults(params, {
+        hostId: null,
+        cwd: null,
+        suggestedFilename: null,
+        initialDir: null,
+      }),
+      "Desktop runtime required to save files directly to disk.",
+    ),
   searchWorkspaceSymbols: (hostId: string, cwd: string, query: string, limit = 30): Promise<T.WorkspaceSymbolsView> =>
     invokeOrFallback("search_workspace_symbols", () => ({ host_id: hostId, cwd, symbols: [], truncated: false }), { hostId, cwd, query, limit }),
   writeWorkspaceFile: (p: HostCwd & { path: string; content: string; expectedEtag?: string | null; force?: boolean }): Promise<T.WorkspaceFileWriteResult> =>

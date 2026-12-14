@@ -1710,7 +1710,19 @@ impl OrbitAppCore {
         )
         .ok_or(CloudSyncError::MissingClientId)?;
         let client = self.cloud_client();
-        let outcome = self.run_mobile_rpc(client.poll_device_flow_once(&cid, device_code))?;
+        let outcome = match self.run_mobile_rpc(client.poll_device_flow_once(&cid, device_code)) {
+            Ok(outcome) => outcome,
+            Err(err) if err.is_transient_poll_error() => {
+                let wait = err.backoff_hint_secs().unwrap_or(10).clamp(5, 60);
+                return Ok(CloudSyncDevicePollView {
+                    status: CloudSyncDevicePollStatus::SlowDown,
+                    interval_secs: Some(wait),
+                    error: Some(format_cloud_sync_error(&err)),
+                    sync_status: None,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         match outcome {
             DevicePollOutcome::Pending => Ok(CloudSyncDevicePollView {
@@ -1757,25 +1769,26 @@ impl OrbitAppCore {
         self.finalize_github_login_blocking(token)
     }
 
+    pub(super) fn mirror_cloud_sync_to_cli_file_if_local(&self, cfg: &PersistedCloudSyncConfig) {
+        if self.is_ephemeral_memory {
+            return;
+        }
+        if let Some(orbit_home) = crate::desktop_ops::resolve_orbit_home_dir() {
+            let _ = crate::cloud_sync::save_cli_sync_config(&orbit_home, cfg);
+        }
+    }
+
     pub(super) fn finalize_github_login_blocking(
         self: &Arc<Self>,
         token: &str,
     ) -> Result<CloudSyncStatusView, ClientCoreError> {
+        let trimmed_token = token.trim().to_string();
         let client = self.cloud_client();
-        let existing_cfg = load_sync_config_from_store(&self.store);
-        let (user, remote_gist, remote_auto_key) = self.run_mobile_rpc(async {
-            let user = client.verify_token(token).await?;
-            let (gist, auto_key) = client
-                .fetch_vault_and_auto_key(
-                    token,
-                    existing_cfg.gist_id.as_deref(),
-                    existing_cfg.key_gist_id.as_deref(),
-                )
-                .await?;
-            Ok::<_, CloudSyncError>((user, gist, auto_key))
-        })?;
+        let mut cfg = load_sync_config_from_store(&self.store);
 
-        let mut cfg = existing_cfg;
+        // 1. Verify token FIRST before touching or reusing any cached gist IDs so switching
+        //    GitHub accounts can NEVER read the previous account's unlisted Secret Gist.
+        let user = self.run_mobile_rpc(client.verify_token(&trimmed_token))?;
         self.reset_cloud_sync_backoff();
         let account_changed = cfg.github_login.as_deref() != Some(user.login.as_str());
         if account_changed {
@@ -1783,14 +1796,40 @@ impl OrbitAppCore {
             cfg.gist_id = None;
             cfg.gist_html_url = None;
             cfg.key_gist_id = None;
+            cfg.last_etag = None;
             cfg.last_synced_at_ms = None;
             cfg.last_vault_revision = 0;
         }
-        cfg.github_access_token = Some(token.trim().to_string());
+        cfg.github_access_token = Some(trimmed_token.clone());
         cfg.github_login = Some(user.login);
         cfg.github_name = user.name;
         cfg.github_avatar_url = user.avatar_url;
         cfg.last_error = None;
+        cfg.last_error_kind = None;
+        cfg.backoff_until_ms = None;
+
+        // 2. Persist the verified token IMMEDIATELY so a transient network or rate-limit error
+        //    during gist discovery never discards a freshly minted 10-slot OAuth token.
+        save_sync_config_to_store(&self.store, &cfg)?;
+        self.mirror_cloud_sync_to_cli_file_if_local(&cfg);
+
+        // 3. Discover vault (+ auto-unlock key only when not in manual passphrase mode).
+        let need_auto_key = !cfg.require_manual_passphrase;
+        let fetched = self.run_mobile_rpc(client.fetch_vault_and_auto_key_with_options(
+            &trimmed_token,
+            cfg.gist_id.as_deref(),
+            cfg.key_gist_id.as_deref(),
+            need_auto_key,
+        ));
+        let (remote_gist, remote_auto_key) = match fetched {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.record_cloud_sync_failure_and_persist(&err);
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+                return Err(err.into());
+            }
+        };
+
         let mut sync_immediately = false;
         if let Some(gist) = remote_gist {
             cfg.gist_id = Some(gist.gist_id.clone());
@@ -1826,19 +1865,29 @@ impl OrbitAppCore {
                         .derived_key()
                         .unwrap_or_else(orbit_crypto::generate_random_vault_key);
                     let existing_kid = cfg.key_gist_id.clone();
-                    let kid = self.run_mobile_rpc(client.save_auto_unlock_key_gist(
-                        token,
+                    match self.run_mobile_rpc(client.save_auto_unlock_key_gist(
+                        &trimmed_token,
                         existing_kid.as_deref(),
                         &key,
-                    ))?;
-                    cfg.set_derived_key(&key);
-                    cfg.key_gist_id = Some(kid);
+                    )) {
+                        Ok(kid) => {
+                            cfg.set_derived_key(&key);
+                            cfg.key_gist_id = Some(kid);
+                        }
+                        Err(err) => {
+                            self.record_cloud_sync_failure_and_persist(&err);
+                            self.emit(|revision| CoreNotification::FleetChanged { revision });
+                            return Err(err.into());
+                        }
+                    }
                 }
                 sync_immediately = true;
             }
         }
         let auto_sync_ready = cfg.derived_key().is_some();
         save_sync_config_to_store(&self.store, &cfg)?;
+        self.mirror_cloud_sync_to_cli_file_if_local(&cfg);
+        self.refresh_cloud_sync_poll_eligible(&cfg);
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         if sync_immediately {
             let _ = self.cloud_sync_now();
@@ -1894,26 +1943,8 @@ impl OrbitAppCore {
             .map_err(|e| ClientCoreError::Transport(e.to_string()))?;
         let token = payload.github_access_token.trim().to_string();
         let client = self.cloud_client();
-        let existing_cfg = load_sync_config_from_store(&self.store);
-        let (user, remote_gist, remote_auto_key) = self.run_mobile_rpc(async {
-            let user = client.verify_token(&token).await?;
-            let (gist, auto_key) = client
-                .fetch_vault_and_auto_key(
-                    &token,
-                    payload
-                        .gist_id
-                        .as_deref()
-                        .or(existing_cfg.gist_id.as_deref()),
-                    payload
-                        .key_gist_id
-                        .as_deref()
-                        .or(existing_cfg.key_gist_id.as_deref()),
-                )
-                .await?;
-            Ok::<_, CloudSyncError>((user, gist, auto_key))
-        })?;
-
-        let mut cfg = existing_cfg;
+        let mut cfg = load_sync_config_from_store(&self.store);
+        let user = self.run_mobile_rpc(client.verify_token(&token))?;
         self.reset_cloud_sync_backoff();
         let account_changed = cfg.github_login.as_deref() != Some(user.login.as_str());
         if account_changed {
@@ -1921,14 +1952,36 @@ impl OrbitAppCore {
             cfg.gist_id = None;
             cfg.gist_html_url = None;
             cfg.key_gist_id = None;
+            cfg.last_etag = None;
             cfg.last_synced_at_ms = None;
             cfg.last_vault_revision = 0;
         }
+        let hint_gist_id = payload
+            .gist_id
+            .as_deref()
+            .or(cfg.gist_id.as_deref())
+            .map(ToOwned::to_owned);
+        let hint_key_gist_id = payload
+            .key_gist_id
+            .as_deref()
+            .or(cfg.key_gist_id.as_deref())
+            .map(ToOwned::to_owned);
+        let need_auto_key = payload.key_b64.is_none() && !cfg.require_manual_passphrase;
+        let (remote_gist, remote_auto_key) =
+            self.run_mobile_rpc(client.fetch_vault_and_auto_key_with_options(
+                &token,
+                hint_gist_id.as_deref(),
+                hint_key_gist_id.as_deref(),
+                need_auto_key,
+            ))?;
         cfg.github_access_token = Some(token);
         cfg.github_login = Some(user.login);
         cfg.github_name = user.name;
         cfg.github_avatar_url = user.avatar_url;
         cfg.last_error = None;
+        cfg.last_error_kind = None;
+        cfg.backoff_until_ms = None;
+        self.mirror_cloud_sync_to_cli_file_if_local(&cfg);
         if let Some(ref gist) = remote_gist {
             cfg.gist_id = Some(gist.gist_id.clone());
             cfg.gist_html_url = Some(gist.html_url.clone());
@@ -2303,9 +2356,20 @@ impl OrbitAppCore {
         self.reset_cloud_sync_backoff();
         self.cloud_sync_last_auto_ms
             .store(unix_ms_now(), Ordering::SeqCst);
+        let mut cfg = load_sync_config_from_store(&self.store);
+        if cfg.last_error.is_some()
+            || cfg.last_error_kind.is_some()
+            || cfg.backoff_until_ms.is_some()
+        {
+            cfg.last_error = None;
+            cfg.last_error_kind = None;
+            cfg.backoff_until_ms = None;
+            let _ = save_sync_config_to_store(&self.store, &cfg);
+        }
+        self.refresh_cloud_sync_poll_eligible(&cfg);
     }
 
-    pub(super) fn record_cloud_sync_failure(&self, err: &CloudSyncError) {
+    pub(super) fn record_cloud_sync_failure(&self, err: &CloudSyncError) -> u64 {
         let attempt = self
             .cloud_sync_consecutive_errors
             .fetch_add(1, Ordering::SeqCst)
@@ -2315,9 +2379,9 @@ impl OrbitAppCore {
                 retry_after_secs, ..
             } => (*retry_after_secs).clamp(60, 3600).saturating_mul(1_000),
             CloudSyncError::GitHubApi { status: 401, .. }
-            | CloudSyncError::NotSignedIn
-            | CloudSyncError::VaultLocked
-            | CloudSyncError::PassphraseRotationRequired => 300_000,
+            | CloudSyncError::MissingGistScope
+            | CloudSyncError::NotSignedIn => 3_600_000,
+            CloudSyncError::VaultLocked | CloudSyncError::PassphraseRotationRequired => 300_000,
             _ => {
                 let exp_shift = attempt.saturating_sub(1).min(4);
                 let exp_ms = 5_000u64.saturating_mul(1u64 << exp_shift).min(300_000);
@@ -2328,6 +2392,24 @@ impl OrbitAppCore {
         let until = unix_ms_now().saturating_add(delay_ms);
         self.cloud_sync_backoff_until_ms
             .fetch_max(until, Ordering::SeqCst);
+        if err.is_auth_expired() {
+            self.cloud_sync_poll_eligible
+                .store(false, Ordering::Relaxed);
+        }
+        until
+    }
+
+    pub(super) fn record_cloud_sync_failure_and_persist(&self, err: &CloudSyncError) {
+        let until = self.record_cloud_sync_failure(err);
+        let mut cfg = load_sync_config_from_store(&self.store);
+        if matches!(err, CloudSyncError::PassphraseRotationRequired) {
+            cfg.clear_derived_key();
+        }
+        cfg.last_error = Some(format_cloud_sync_error(err));
+        cfg.last_error_kind = Some(err.error_kind());
+        cfg.backoff_until_ms = Some(until as i64);
+        let _ = save_sync_config_to_store(&self.store, &cfg);
+        self.refresh_cloud_sync_poll_eligible(&cfg);
     }
 
     pub(super) async fn ensure_auto_unlock_key_gist_locked(
@@ -2414,6 +2496,7 @@ impl OrbitAppCore {
             ..PersistedCloudSyncConfig::default()
         };
         save_sync_config_to_store(&self.store, &cleared)?;
+        self.mirror_cloud_sync_to_cli_file_if_local(&cleared);
         self.refresh_cloud_sync_poll_eligible(&cleared);
 
         if clear_local_hosts {
@@ -2617,13 +2700,7 @@ impl OrbitAppCore {
         match &res {
             Ok(_) => self.record_cloud_sync_success(),
             Err(err) => {
-                self.record_cloud_sync_failure(err);
-                let mut cfg = load_sync_config_from_store(&self.store);
-                if matches!(err, CloudSyncError::PassphraseRotationRequired) {
-                    cfg.clear_derived_key();
-                }
-                cfg.last_error = Some(format_cloud_sync_error(err));
-                let _ = save_sync_config_to_store(&self.store, &cfg);
+                self.record_cloud_sync_failure_and_persist(err);
                 self.emit(|revision| CoreNotification::FleetChanged { revision });
             }
         }
@@ -2643,6 +2720,7 @@ impl OrbitAppCore {
         let client = self.cloud_client();
         let need_key_lookup = cfg.derived_key().is_none()
             || (!cfg.require_manual_passphrase && cfg.key_gist_id.is_none());
+        let has_local_dirty = self.store.cloud_dirty_revision().ok().flatten().is_some();
         let (remote_gist, remote_auto_key, fetched_etag) = if !need_key_lookup
             && let Some(gid) = cfg
                 .gist_id
@@ -2650,21 +2728,41 @@ impl OrbitAppCore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
+            let conditional_etag = if !has_local_dirty && cfg.last_synced_at_ms.is_some() {
+                cfg.last_etag.as_deref()
+            } else {
+                None
+            };
             match client
-                .fetch_vault_gist_conditional(&token, gid, None)
+                .fetch_vault_gist_conditional(&token, gid, conditional_etag)
                 .await?
             {
+                GistConditionalFetch::NotModified => {
+                    let now_ms = now_unix_ms();
+                    cfg.last_synced_at_ms = Some(now_ms);
+                    cfg.last_error = None;
+                    cfg.last_error_kind = None;
+                    cfg.backoff_until_ms = None;
+                    let _ = save_sync_config_to_store(&self.store, &cfg);
+                    return Ok(CloudSyncResultView {
+                        vault_revision: cfg.last_vault_revision,
+                        synced_at_ms: now_ms,
+                        gist_html_url: cfg.gist_html_url.clone(),
+                        ..Default::default()
+                    });
+                }
                 GistConditionalFetch::Updated { gist, etag } => (Some(*gist), None, etag),
-                GistConditionalFetch::NotModified | GistConditionalFetch::NotFound => {
+                GistConditionalFetch::NotFound => {
                     (client.fetch_vault_gist(&token, None).await?, None, None)
                 }
             }
         } else {
             let (gist, auto_key) = client
-                .fetch_vault_and_auto_key(
+                .fetch_vault_and_auto_key_with_options(
                     &token,
                     cfg.gist_id.as_deref(),
                     cfg.key_gist_id.as_deref(),
+                    !cfg.require_manual_passphrase,
                 )
                 .await?;
             (gist, auto_key, None)
@@ -3244,7 +3342,9 @@ impl OrbitAppCore {
             cfg.gist_id = Some(gid);
             cfg.gist_html_url = Some(html_url);
             cfg.remote_vault_exists = true;
-            cfg.last_etag = etag;
+            if let Some(next_etag) = etag {
+                cfg.last_etag = Some(next_etag);
+            }
 
             // Broadcast immediate Vault change notification over any shared online Daemons so
             // sibling devices signed into the same account pull immediately without waiting for poll.
@@ -3418,7 +3518,9 @@ impl OrbitAppCore {
                         let _guard = core.cloud_sync_mutex.lock().await;
                         core.cloud_sync_in_flight.store(true, Ordering::SeqCst);
                         let mut fresh_cfg = load_sync_config_from_store(&core.store);
-                        fresh_cfg.last_etag = etag;
+                        if let Some(next_etag) = etag {
+                            fresh_cfg.last_etag = Some(next_etag);
+                        }
                         fresh_cfg.gist_id = Some(gist.gist_id.clone());
                         fresh_cfg.gist_html_url = Some(gist.html_url.clone());
                         fresh_cfg.remote_vault_exists = true;
@@ -3443,29 +3545,24 @@ impl OrbitAppCore {
                         match sync_res {
                             Ok(_) => core.record_cloud_sync_success(),
                             Err(err) => {
-                                core.record_cloud_sync_failure(&err);
+                                core.record_cloud_sync_failure_and_persist(&err);
                                 tracing::debug!(error = %err, "ETag conditional vault refresh failed");
-                                if matches!(err, CloudSyncError::PassphraseRotationRequired) {
-                                    fresh_cfg.clear_derived_key();
-                                }
-                                fresh_cfg.last_error = Some(format_cloud_sync_error(&err));
-                                let _ = save_sync_config_to_store(&core.store, &fresh_cfg);
                                 core.emit(|revision| CoreNotification::FleetChanged { revision });
                             }
                         }
                     }
                     Ok(GistConditionalFetch::NotFound) => continue,
                     Err(err) => {
-                        core.record_cloud_sync_failure(&err);
                         if matches!(
                             err,
                             CloudSyncError::RateLimited { .. }
                                 | CloudSyncError::GitHubApi { status: 401, .. }
+                                | CloudSyncError::MissingGistScope
                         ) {
-                            let mut latest_cfg = load_sync_config_from_store(&core.store);
-                            latest_cfg.last_error = Some(format_cloud_sync_error(&err));
-                            let _ = save_sync_config_to_store(&core.store, &latest_cfg);
+                            core.record_cloud_sync_failure_and_persist(&err);
                             core.emit(|revision| CoreNotification::FleetChanged { revision });
+                        } else {
+                            let _ = core.record_cloud_sync_failure(&err);
                         }
                         continue;
                     }

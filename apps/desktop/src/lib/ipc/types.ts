@@ -746,6 +746,13 @@ export type CloudSyncDevicePollStatus =
   | "expired"
   | "denied";
 
+export type CloudSyncErrorKind =
+  | "auth_expired"
+  | "rate_limited"
+  | "network"
+  | "vault_locked"
+  | "other";
+
 export interface CloudSyncStatusView {
   state: CloudSyncState;
   provider: string;
@@ -764,6 +771,8 @@ export interface CloudSyncStatusView {
   synced_host_count: number;
   synced_project_count: number;
   last_error: string | null;
+  last_error_kind?: CloudSyncErrorKind | null;
+  retry_after_unix_ms?: number | null;
 }
 
 export interface GitHubDeviceFlowStartView {

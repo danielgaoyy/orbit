@@ -2086,6 +2086,20 @@ impl OrbitAppCore {
             .resolve_media_url(self, &self.runtime, host_id, cwd, path)
     }
 
+    /// Stream a local, remote (via pipelined `ReadMediaRange` / `ReadWorkspaceFile`), `data:`, or
+    /// external `http(s)://` media/workspace file directly to `dest_path` on the current machine.
+    pub async fn download_media_to_local_path_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        cwd: &str,
+        path: &str,
+        dest_path: &std::path::Path,
+    ) -> Result<u64, String> {
+        self.media_server
+            .download_media_to_local_file(self, host_id, cwd, path, dest_path)
+            .await
+    }
+
     pub(crate) fn is_host_local(&self, host_id: &str) -> bool {
         self.hosts
             .read()

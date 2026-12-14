@@ -318,7 +318,7 @@ impl OrbitAppCore {
                     .is_ok_and(|pending| !pending)
             {
                 h.agent_req_by_req_id.clear();
-                h.pending_optimistic_prompt_by_req_id.clear();
+                h.promote_pending_optimistic_prompts_to_catchup_check();
             }
             fail_pending_host_requests(h, "Host reconnecting before request completed");
             (h.profile.clone(), h.is_local, online_bridge)
@@ -1146,6 +1146,8 @@ impl OrbitAppCore {
                     h.agents.clear();
                     h.discovered_projects.clear();
                     h.timelines.clear();
+                    h.pending_optimistic_prompt_by_req_id.clear();
+                    h.unacked_optimistic_prompts_awaiting_catchup.clear();
                     h.full_outline_prompts.clear();
                     h.pending_epoch_outline_fallback.clear();
                     h.timeline_has_older.clear();
@@ -1337,7 +1339,7 @@ impl OrbitAppCore {
                     .is_ok_and(|pending| !pending)
             {
                 h.agent_req_by_req_id.clear();
-                h.pending_optimistic_prompt_by_req_id.clear();
+                h.promote_pending_optimistic_prompts_to_catchup_check();
                 h.pending_queue_adds.clear();
                 h.rejected_queue_add_ids.clear();
                 h.pending_queue_removals.clear();
@@ -1622,8 +1624,74 @@ impl OrbitAppCore {
         };
         let hosts = Arc::clone(&self.hosts);
         let store = Arc::clone(&self.store);
+        let subscribers = Arc::clone(&self.subscribers);
+        let revision = Arc::clone(&self.revision);
+        let app_in_background = Arc::clone(&self.app_in_background);
+        let pending_bg_resync = Arc::clone(&self.pending_bg_resync);
         let host_id = host_id.to_owned();
         self.runtime.spawn(async move {
+            let emit_ev = |make_event: Box<dyn FnOnce(u64) -> CoreNotification + Send>| {
+                let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
+                if app_in_background.load(Ordering::Relaxed) {
+                    pending_bg_resync.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let ev = make_event(rev);
+                let subs = subscribers
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                for s in subs {
+                    s.on_notification(ev.clone());
+                }
+            };
+            let rollback_evicted_send_prompt =
+                |hosts: &Arc<RwLock<HashMap<String, HostMemoryState>>>,
+                 host_id: &str,
+                 msg: &WireMessage,
+                 reason: &str| {
+                    if let WireMessage::SendPrompt(req) = msg {
+                        let mut mutated_timeline = false;
+                        let mut mutated_host = false;
+                        if let Ok(mut guard) = hosts.write()
+                            && let Some(h) = guard.get_mut(host_id)
+                        {
+                            h.agent_req_by_req_id.remove(&req.request_id);
+                            h.pending_optimistic_prompt_by_req_id.remove(&req.request_id);
+                            if let Some(ref mid) = req.message_id {
+                                let (mt, mh) =
+                                    h.rollback_optimistic_prompt_by_message_id(&req.agent_id, mid);
+                                mutated_timeline = mt;
+                                mutated_host = mh;
+                            }
+                            if mutated_timeline {
+                                record_agent_rpc_error(
+                                    h,
+                                    &req.agent_id,
+                                    reason,
+                                    format!("[send_prompt_failed] {reason}"),
+                                    false,
+                                );
+                            }
+                        }
+                        if mutated_host {
+                            let hid = host_id.to_string();
+                            emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
+                                revision: rev,
+                                host_id: hid,
+                            }));
+                        }
+                        if mutated_timeline {
+                            let hid = host_id.to_string();
+                            let aid = req.agent_id.clone();
+                            emit_ev(Box::new(move |rev| CoreNotification::TimelineChanged {
+                                revision: rev,
+                                host_id: hid,
+                                agent_id: aid,
+                            }));
+                        }
+                    }
+                };
             let _guard = writer.lock().await;
             let Some(handle) = hosts.read().ok().and_then(|hosts| {
                 let h = hosts.get(&host_id)?;
@@ -1661,6 +1729,14 @@ impl OrbitAppCore {
                         attempts = row.attempts,
                         "evicting poison-pill outbox entry after max retries"
                     );
+                    if let Ok(evicted_msg) = WireMessage::from_json_str(&row.payload_json) {
+                        rollback_evicted_send_prompt(
+                            &hosts,
+                            &host_id,
+                            &evicted_msg,
+                            "Prompt could not be delivered after repeated retries",
+                        );
+                    }
                     let rm_store = Arc::clone(&store);
                     let row_id = row.id;
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1687,6 +1763,14 @@ impl OrbitAppCore {
                         continue;
                     }
                 };
+                let evicted_prompt_info = match &msg {
+                    WireMessage::SendPrompt(req) => Some((
+                        req.request_id,
+                        req.agent_id.clone(),
+                        req.message_id.clone(),
+                    )),
+                    _ => None,
+                };
                 match handle.send_wire_confirmed(msg).await {
                     Ok(()) => {
                         let rm_store = Arc::clone(&store);
@@ -1705,6 +1789,29 @@ impl OrbitAppCore {
                             outbox_id = row.id,
                             "evicting non-encodable outbox frame"
                         );
+                        if let Some((req_id, aid, mid)) = evicted_prompt_info {
+                            let synth = WireMessage::SendPrompt(Box::new(
+                                orbit_protocol::SendPromptRequest {
+                                    request_id: req_id,
+                                    agent_id: aid,
+                                    prompt: String::new(),
+                                    display_prompt: None,
+                                    badges: Vec::new(),
+                                    active_turn_behavior: orbit_protocol::ActiveTurnBehavior::default(),
+                                    message_id: mid,
+                                    caller_agent_id: None,
+                                    caller_host_id: None,
+                                    caller_title: None,
+                                    notify_on_finish: None,
+                                },
+                            ));
+                            rollback_evicted_send_prompt(
+                                &hosts,
+                                &host_id,
+                                &synth,
+                                "Prompt could not be encoded for transport",
+                            );
+                        }
                         let rm_store = Arc::clone(&store);
                         let row_id = row.id;
                         let _ = tokio::task::spawn_blocking(move || {

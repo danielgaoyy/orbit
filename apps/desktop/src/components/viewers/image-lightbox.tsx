@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
-import { ChevronLeft, ChevronRight, FileSymlink, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileSymlink, X } from "lucide-react";
+import { downloadMediaFile } from "@/lib/download-media";
 import { usePanZoom } from "@/lib/drag/use-pan-zoom";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -157,6 +158,25 @@ export const ImageLightbox = memo(function ImageLightbox({
               onClick={(e) => e.stopPropagation()}
               className="fixed top-4 right-4 z-10 flex items-center gap-1.5"
             >
+              {current && (
+                <button
+                  type="button"
+                  title={t("media.download")}
+                  aria-label={t("media.download")}
+                  onClick={() =>
+                    void downloadMediaFile({
+                      hostId: current.hostId ?? null,
+                      cwd: current.cwd ?? null,
+                      path: current.path ?? null,
+                      url: current.url,
+                      filename: current.label,
+                    })
+                  }
+                  className="orbit-press inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-black/45 text-white/80 backdrop-blur-md transition-colors hover:bg-black/70 hover:text-white focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+                >
+                  <Download className="size-[14px] stroke-[1.8]" />
+                </button>
+              )}
               {canOpenInSidePanel && current && (
                 <button
                   type="button"

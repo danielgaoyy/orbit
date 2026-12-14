@@ -33,7 +33,6 @@ import {
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitDisclosureChevron,
-  OrbitSectionHeader,
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource,
   resolveHostStatusColor
@@ -231,7 +230,7 @@ export struct OrbitSettingsCloudSyncPage {
   build() {
     NavDestination() {
       Column({ space: 0 }) {
-        List({ space: 0 }) {
+        List({ space: OrbitTokens.SPACE_MD }) {
           ListItemGroup() {
             ListItem() {
               Row({ space: OrbitTokens.SPACE_SM }) {

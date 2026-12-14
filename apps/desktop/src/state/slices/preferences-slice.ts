@@ -943,19 +943,27 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
                 ...s,
                 cloudSyncDeviceFlow: null,
                 cloudSyncStatus: status,
-                cloudSyncError: null,
+                cloudSyncError: status.state === "error" ? (status.last_error ?? null) : null,
               }));
               // Bring Orbit Desktop back to the foreground as soon as GitHub approves.
               void orbitIpc.focusMainWindow().catch(() => undefined);
               if (status.state === "ready") {
                 await ctx.actions.reloadFleetAndHosts();
                 await ctx.actions.hydrateSyncedPreferencesFromCore();
+                notifyToast(
+                  status.account_login
+                    ? `Signed in to GitHub as @${status.account_login}`
+                    : "Signed in to GitHub",
+                );
+              } else if (status.state === "error" && status.last_error) {
+                notifyToast(status.last_error);
+              } else {
+                notifyToast(
+                  status.account_login
+                    ? `Signed in to GitHub as @${status.account_login}`
+                    : "Signed in to GitHub",
+                );
               }
-              notifyToast(
-                status.account_login
-                  ? `Signed in to GitHub as @${status.account_login}`
-                  : "Signed in to GitHub",
-              );
               return;
             }
             setState((s) => ({
@@ -1017,7 +1025,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           ...s,
           cloudSyncBusy: false,
           cloudSyncStatus: status,
-          cloudSyncError: null,
+          cloudSyncError: status.state === "error" ? (status.last_error ?? null) : null,
           cloudSyncDeviceFlow: null,
         }));
         if (status.state === "ready") {
@@ -1025,11 +1033,13 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           await ctx.actions.hydrateSyncedPreferencesFromCore();
         }
         notifyToast(
-          status.account_login
-            ? `Signed in to GitHub as @${status.account_login}`
-            : "Signed in to GitHub",
+          status.state === "error" && status.last_error
+            ? status.last_error
+            : status.account_login
+              ? `Signed in to GitHub as @${status.account_login}`
+              : "Signed in to GitHub",
         );
-        return true;
+        return status.state !== "error";
       } catch (err) {
         setState((s) => ({
           ...s,

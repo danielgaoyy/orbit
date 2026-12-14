@@ -12,7 +12,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Film, Maximize2, Music, Play } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  Film,
+  Maximize2,
+  Music,
+  Play,
+  RotateCw,
+} from "lucide-react";
 import { InlineMathSpan, MathBlockView } from "@/components/math-block";
 
 const LazyDiagramBlock = lazy(() =>
@@ -41,7 +53,8 @@ import {
   detectDiagramKind,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { basenameOfPath } from "@/lib/media-utils";
+import { basenameOfPath, resolveRelativeMediaPath } from "@/lib/media-utils";
+import { downloadMediaFile } from "@/lib/download-media";
 import { openOrbitLink, parseOrbitLinkTarget, prefetchOrbitLink } from "@/lib/file-links";
 import {
   cancelHoverPrefetch,
@@ -221,35 +234,43 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
   alt?: string;
   mediaKind: string;
 }) {
+  const { t } = useI18n();
   const linkCtx = useContext(MarkdownLinkContext);
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
   const selectedCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
   const hostId = linkCtx?.hostId || selectedHostId || "";
   const cwd = linkCtx?.cwd || selectedCwd || "~";
 
-  const isExternal = /^https?:\/\//i.test(url.trim());
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(isExternal ? url.trim() : null);
+  const normalizedPath = useMemo(
+    () => resolveRelativeMediaPath(url, linkCtx?.baseFilePath ?? null),
+    [url, linkCtx?.baseFilePath],
+  );
+  const isDirectPassthrough = /^(https?:|data:|blob:)/i.test(normalizedPath);
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(
+    isDirectPassthrough ? normalizedPath : null,
+  );
   const [failed, setFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
-    const clean = url.trim();
-    if (/^https?:\/\//i.test(clean)) {
-      setResolvedUrl(clean);
+    if (isDirectPassthrough) {
+      setResolvedUrl(normalizedPath);
       setFailed(false);
       return;
     }
-    if (!hostId || !clean) {
+    if (!hostId || !normalizedPath) {
       setResolvedUrl(null);
       return;
     }
     let cancelled = false;
     setFailed(false);
     void orbitIpc
-      .resolveMediaUrl(hostId, cwd, clean)
+      .resolveMediaUrl(hostId, cwd, normalizedPath)
       .then((res) => {
         if (!cancelled) {
-          setResolvedUrl(res?.url ?? null);
-          if (!res?.url) setFailed(true);
+          const nextUrl = res?.url ?? null;
+          setResolvedUrl(nextUrl ? (retryNonce > 0 ? `${nextUrl}${nextUrl.includes("?") ? "&" : "?"}r=${retryNonce}` : nextUrl) : null);
+          if (!nextUrl) setFailed(true);
         }
       })
       .catch(() => {
@@ -258,9 +279,9 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
     return () => {
       cancelled = true;
     };
-  }, [hostId, cwd, url]);
+  }, [hostId, cwd, normalizedPath, isDirectPassthrough, retryNonce]);
 
-  const label = alt?.trim() || basenameOfPath(url);
+  const label = alt?.trim() || basenameOfPath(normalizedPath || url);
   const openInViewer = useCallback(() => {
     const kind =
       mediaKind === "video" || mediaKind === "audio" || mediaKind === "pdf"
@@ -269,17 +290,37 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
     orbitActions.openMediaPreview({
       kind,
       filename: label,
-      path: isExternal ? null : url,
-      hostId: isExternal ? null : hostId,
-      cwd: isExternal ? null : cwd,
+      path: isDirectPassthrough ? null : normalizedPath,
+      hostId: isDirectPassthrough ? null : hostId,
+      cwd: isDirectPassthrough ? null : cwd,
       localUrl: resolvedUrl,
     });
-  }, [mediaKind, label, isExternal, url, hostId, cwd, resolvedUrl]);
+  }, [mediaKind, label, isDirectPassthrough, normalizedPath, hostId, cwd, resolvedUrl]);
+
+  const handleDownload = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      void downloadMediaFile({
+        hostId: isDirectPassthrough ? null : hostId,
+        cwd: isDirectPassthrough ? null : cwd,
+        path: isDirectPassthrough ? null : normalizedPath,
+        url: resolvedUrl ?? normalizedPath,
+        filename: label,
+      });
+    },
+    [isDirectPassthrough, hostId, cwd, normalizedPath, resolvedUrl, label],
+  );
+
+  const handleRetry = useCallback((e: React.MouseEvent) => {
+    e.stopPropagation();
+    setFailed(false);
+    setRetryNonce((n) => n + 1);
+  }, []);
 
   if (mediaKind === "video") {
     return (
       <figure className="my-2 flex flex-col gap-1.5">
-        <div className="bg-surface-recessed relative w-fit max-w-full overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
+        <div className="group/media bg-surface-recessed relative w-fit max-w-full overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
           {resolvedUrl && !failed ? (
             <>
               <video
@@ -290,25 +331,58 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
                 onError={() => setFailed(true)}
                 className="block max-h-[380px] max-w-full bg-black object-contain"
               />
+              <div className="absolute top-2 right-2 flex items-center gap-1 opacity-90 transition-opacity group-hover/media:opacity-100">
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  title={t("media.download")}
+                  aria-label={t("media.download")}
+                  className="orbit-press flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+                >
+                  <Download className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={openInViewer}
+                  title={t("media.openFullscreen")}
+                  aria-label={t("media.openFullscreen")}
+                  className="orbit-press flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+                >
+                  <Maximize2 className="size-3.5" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="flex items-center gap-1.5 px-3 py-2">
               <button
                 type="button"
                 onClick={openInViewer}
-                title="Open fullscreen player"
-                aria-label="Open fullscreen player"
-                className="absolute top-2 right-2 flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+                className="text-ink-secondary hover:text-ink-primary flex min-w-0 cursor-pointer items-center gap-2 text-[13px]"
               >
-                <Maximize2 className="size-3.5" />
+                <Film className="size-4 shrink-0 opacity-75" />
+                <span className="truncate">{label}</span>
               </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={openInViewer}
-              className="text-ink-secondary hover:text-ink-primary flex cursor-pointer items-center gap-2 px-3.5 py-2.5 text-[13px]"
-            >
-              <Film className="size-4 shrink-0 opacity-75" />
-              <span className="truncate">{label}</span>
-            </button>
+              {failed && (
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  title={t("common.retry")}
+                  aria-label={t("common.retry")}
+                  className="text-ink-tertiary hover:text-ink-primary flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+                >
+                  <RotateCw className="size-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleDownload}
+                title={t("media.download")}
+                aria-label={t("media.download")}
+                className="text-ink-tertiary hover:text-ink-primary flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+              >
+                <Download className="size-3.5" />
+              </button>
+            </div>
           )}
         </div>
         {alt?.trim() && (
@@ -336,9 +410,18 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
         </div>
         <button
           type="button"
+          onClick={handleDownload}
+          title={t("media.download")}
+          aria-label={t("media.download")}
+          className="text-ink-tertiary hover:text-ink-primary flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+        >
+          <Download className="size-3.5" />
+        </button>
+        <button
+          type="button"
           onClick={openInViewer}
-          title="Open audio player"
-          aria-label="Open audio player"
+          title={t("media.openFullscreen")}
+          aria-label={t("media.openFullscreen")}
           className="text-ink-tertiary hover:text-ink-primary flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
         >
           <Maximize2 className="size-3.5" />
@@ -350,29 +433,73 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
   return (
     <figure className="my-2 flex flex-col gap-1.5">
       {resolvedUrl && !failed ? (
-        <button
-          type="button"
-          onClick={openInViewer}
-          className="group relative block w-fit max-w-full cursor-zoom-in overflow-hidden rounded-xl bg-surface-recessed text-left ring-1 ring-black/10 ring-inset transition-transform duration-150 active:scale-[0.99] dark:ring-white/10"
-          aria-label={`Preview image ${label}`}
-        >
-          <img
-            src={resolvedUrl}
-            alt={label}
-            loading="lazy"
-            decoding="async"
-            onError={() => setFailed(true)}
-            className="block max-h-[380px] max-w-full object-contain"
-          />
-        </button>
+        <div className="group/media relative w-fit max-w-full overflow-hidden rounded-xl bg-surface-recessed ring-1 ring-black/10 ring-inset dark:ring-white/10">
+          <button
+            type="button"
+            onClick={openInViewer}
+            className="block cursor-zoom-in text-left transition-transform duration-150 active:scale-[0.99]"
+            aria-label={`Preview image ${label}`}
+          >
+            <img
+              src={resolvedUrl}
+              alt={label}
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailed(true)}
+              className="block max-h-[380px] max-w-full object-contain"
+            />
+          </button>
+          <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/media:pointer-events-auto group-hover/media:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={handleDownload}
+              title={t("media.download")}
+              aria-label={t("media.download")}
+              className="orbit-press flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+            >
+              <Download className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={openInViewer}
+              title={t("media.openFullscreen")}
+              aria-label={t("media.openFullscreen")}
+              className="orbit-press flex size-7 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+            >
+              <Maximize2 className="size-3.5" />
+            </button>
+          </div>
+        </div>
       ) : (
-        <button
-          type="button"
-          onClick={openInViewer}
-          className="bg-surface-recessed border-border-subtle text-ink-secondary hover:text-ink-primary flex w-fit max-w-full cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-[12.5px]"
-        >
-          <span className="truncate">{label}</span>
-        </button>
+        <div className="bg-surface-recessed border-border-subtle flex w-fit max-w-full items-center gap-1.5 rounded-xl border px-3 py-2 text-[12.5px]">
+          <button
+            type="button"
+            onClick={openInViewer}
+            className="text-ink-secondary hover:text-ink-primary min-w-0 cursor-pointer truncate"
+          >
+            {label}
+          </button>
+          {failed && (
+            <button
+              type="button"
+              onClick={handleRetry}
+              title={t("common.retry")}
+              aria-label={t("common.retry")}
+              className="text-ink-tertiary hover:text-ink-primary flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+            >
+              <RotateCw className="size-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleDownload}
+            title={t("media.download")}
+            aria-label={t("media.download")}
+            className="text-ink-tertiary hover:text-ink-primary flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors"
+          >
+            <Download className="size-3.5" />
+          </button>
+        </div>
       )}
       {alt?.trim() && (
         <figcaption className="text-ink-tertiary px-0.5 text-[11px]">{alt.trim()}</figcaption>

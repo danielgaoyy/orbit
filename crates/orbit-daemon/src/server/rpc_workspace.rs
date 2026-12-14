@@ -755,12 +755,13 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             let out_tx = ctx.out_tx.clone();
             let zstd = ctx.zstd;
             ctx.session.spawn_tracked(async move {
-                let trimmed_path = path.trim();
+                let normalized_path = orbit_protocol::media::normalize_media_path_input(&path);
+                let trimmed_path = normalized_path.trim();
                 let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
                     || trimmed_path.starts_with("~/")
                     || trimmed_path.starts_with(r"~\");
                 let (extra_allowed_roots, extra_allowed_temp_files) = if needs_host_roots {
-                    let path_for_check = path.clone();
+                    let path_for_check = normalized_path.clone();
                     tokio::task::spawn_blocking(move || {
                         let roots =
                             crate::server::upgrade::collect_authorized_host_roots_sync(&store);
@@ -780,7 +781,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                 };
                 match git::read_media_range_with_scope(
                     &expand_host_path(&cwd),
-                    &path,
+                    trimmed_path,
                     offset_bytes,
                     max_bytes,
                     expected_etag.as_deref(),

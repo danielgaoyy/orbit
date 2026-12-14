@@ -14,11 +14,11 @@ import {
   VolumeX,
 } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/overlays";
+import { downloadMediaFile } from "@/lib/download-media";
 import {
   base64ToBlobUrl,
   basenameOfPath,
   defaultMimeForMedia,
-  downloadBlobUrl,
   formatMediaDuration,
   formatTimestampCitation,
 } from "@/lib/media-utils";
@@ -210,8 +210,14 @@ export const MediaPlayer = memo(function MediaPlayer({
   };
 
   const handleDownload = () => {
-    if (!activeUrl) return;
-    downloadBlobUrl(activeUrl, displayName);
+    if (!activeUrl && !path) return;
+    void downloadMediaFile({
+      hostId: hostId ?? null,
+      cwd: cwd ?? null,
+      path: path ?? null,
+      url: activeUrl,
+      filename: displayName,
+    });
   };
 
   const progressRatio = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
@@ -283,7 +289,7 @@ export const MediaPlayer = memo(function MediaPlayer({
               </button>
             </SimpleTooltip>
           )}
-          {activeUrl && (
+          {(activeUrl || path) && (
             <SimpleTooltip label={`Download ${kind}`}>
               <button
                 type="button"

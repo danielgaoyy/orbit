@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  Download,
   Eye,
   FileWarning,
   GitCompareArrows,
@@ -39,6 +40,8 @@ import {
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { MediaPlayer } from "@/components/viewers/media-player";
 import { PdfViewer } from "@/components/viewers/pdf-viewer";
+import { downloadMediaFile } from "@/lib/download-media";
+import { detectAttachmentModality } from "@/lib/media-utils";
 import { formatLineRangeLabel, normalizeLineRange } from "@/lib/file-links";
 import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
@@ -155,16 +158,59 @@ export const FileViewerTab = memo(function FileViewerTab({
     setEditEntryFocusLine(null);
   }, [hostId, cwd, path, isTaskLogPath]);
 
+  const inferredMediaKind = useMemo(() => detectAttachmentModality(path), [path]);
+  const [directMediaUrl, setDirectMediaUrl] = useState<string | null>(null);
+  const [directMediaMime, setDirectMediaMime] = useState<string | null>(null);
+  const [directMediaProbeDone, setDirectMediaProbeDone] = useState(false);
+
   useEffect(() => {
-    if (hostId && path && !cacheEntry) {
-      void orbitActions.loadWorkspaceFile(hostId, cwd, path, false);
+    if (!inferredMediaKind || !hostId || !path) {
+      setDirectMediaUrl(null);
+      setDirectMediaMime(null);
+      setDirectMediaProbeDone(true);
+      return;
     }
-  }, [hostId, cwd, path, cacheEntry]);
+    let cancelled = false;
+    setDirectMediaUrl(null);
+    setDirectMediaMime(null);
+    setDirectMediaProbeDone(false);
+    void orbitIpc
+      .resolveMediaUrl(hostId, cwd, path)
+      .then((res) => {
+        if (!cancelled) {
+          setDirectMediaUrl(res?.url ?? null);
+          setDirectMediaMime(res?.mime_type ?? null);
+          setDirectMediaProbeDone(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDirectMediaUrl(null);
+          setDirectMediaMime(null);
+          setDirectMediaProbeDone(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inferredMediaKind, hostId, cwd, path]);
+
+  useEffect(() => {
+    if (!hostId || !path || cacheEntry) return;
+    if (inferredMediaKind && (!directMediaProbeDone || directMediaUrl)) return;
+    void orbitActions.loadWorkspaceFile(hostId, cwd, path, false);
+  }, [hostId, cwd, path, cacheEntry, inferredMediaKind, directMediaProbeDone, directMediaUrl]);
 
   const isCacheError = cacheEntry?.status === "error";
 
   const data = cacheEntry?.data ?? null;
-  const isInitialLoading = Boolean((!cacheEntry || cacheEntry.status === "loading") && !data);
+  const isInitialLoading = Boolean(
+    inferredMediaKind
+      ? !directMediaUrl &&
+          (!directMediaProbeDone ||
+            ((!cacheEntry || cacheEntry.status === "loading") && !data))
+      : (!cacheEntry || cacheEntry.status === "loading") && !data,
+  );
   const showLoadingIndicator = useDelayedLoading(isInitialLoading);
   const relPath = useMemo(() => stripWorkspacePrefix(path, cwd), [path, cwd]);
   const displayHeaderPath = useMemo(() => {
@@ -823,6 +869,23 @@ export const FileViewerTab = memo(function FileViewerTab({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {hostId && path && (
+            <SidePanelIconBtn
+              tooltip={t("media.download")}
+              aria-label={t("media.download")}
+              onClick={() =>
+                void downloadMediaFile({
+                  hostId,
+                  cwd,
+                  path,
+                  url: directMediaUrl,
+                  filename: relPath,
+                })
+              }
+            >
+              <Download className="size-[13px] stroke-[1.75]" />
+            </SidePanelIconBtn>
+          )}
           {(isMarkdown || isEditable) && (
             <SidePanelSegmented
               size="xs"
@@ -1080,6 +1143,58 @@ export const FileViewerTab = memo(function FileViewerTab({
               Retry
             </button>
           }
+        />
+      ) : directMediaUrl && inferredMediaKind === "image" ? (
+        <ScrollArea
+          className="min-h-0 flex-1"
+          viewportClassName="flex min-h-full items-center justify-center p-6"
+        >
+          <button
+            type="button"
+            onClick={() =>
+              orbitActions.openMediaPreview({
+                kind: "image",
+                filename: relPath,
+                path,
+                hostId,
+                cwd,
+                mimeType: directMediaMime ?? data?.mime_type ?? null,
+                localUrl: directMediaUrl,
+              })
+            }
+            className="cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10"
+            aria-label={`Preview image ${relPath}`}
+          >
+            <img
+              src={directMediaUrl}
+              alt={relPath}
+              className="block max-h-[75vh] max-w-full object-contain"
+            />
+          </button>
+        </ScrollArea>
+      ) : directMediaUrl && inferredMediaKind === "pdf" ? (
+        <PdfViewer
+          filename={relPath}
+          path={path}
+          hostId={hostId}
+          cwd={cwd}
+          sourceUrl={directMediaUrl}
+          sizeBytes={data?.size_bytes ?? null}
+          truncated={false}
+          hideHeaderTitle
+        />
+      ) : directMediaUrl && (inferredMediaKind === "video" || inferredMediaKind === "audio") ? (
+        <MediaPlayer
+          kind={inferredMediaKind}
+          filename={relPath}
+          path={path}
+          hostId={hostId}
+          cwd={cwd}
+          sourceUrl={directMediaUrl}
+          mimeType={directMediaMime ?? data?.mime_type ?? null}
+          sizeBytes={data?.size_bytes ?? null}
+          truncated={false}
+          hideHeaderTitle
         />
       ) : !data ? null : data.content_kind === "image" && data.mime_type ? (
         <ScrollArea

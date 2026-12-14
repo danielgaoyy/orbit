@@ -4,7 +4,7 @@
  * and concise citation formatting for Composer insertion.
  */
 
-import { stripWindowsVerbatimPrefix } from "@/lib/stage-cache";
+import { stripWindowsVerbatimPrefix } from "./stage-cache.ts";
 
 export type AttachmentModality = "image" | "pdf" | "audio" | "video";
 export type RichMediaKind = "pdf" | "audio" | "video";
@@ -19,9 +19,13 @@ const IMAGE_EXTS = new Set([
   "ico",
   "svg",
   "avif",
+  "heic",
+  "heif",
+  "tif",
+  "tiff",
 ]);
 const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus", "weba"]);
-const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm", "mkv"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi", "ogv"]);
 
 export function basenameOfPath(rawPath: string): string {
   const withoutVerbatim = stripWindowsVerbatimPrefix(rawPath);
@@ -292,9 +296,65 @@ export function formatTimestampCitation(filename: string, seconds: number): stri
   return `${basenameOfPath(filename)} @ ${formatMediaDuration(seconds)}`;
 }
 
+export function normalizeMediaPathInput(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
+  let stripped = trimmed;
+  if (/^file:\/\//i.test(stripped)) {
+    stripped = stripped.slice(7).replace(/^localhost\//i, "/");
+    stripped = stripped.split("#")[0]?.split("?")[0] ?? stripped;
+    if (/^\/[a-zA-Z]:/.test(stripped)) {
+      stripped = stripped.slice(1);
+    }
+  }
+  try {
+    return decodeURIComponent(stripped);
+  } catch {
+    return stripped;
+  }
+}
+
+export function resolveRelativeMediaPath(rawPath: string, baseFilePath?: string | null): string {
+  const clean = normalizeMediaPathInput(rawPath);
+  if (
+    !clean ||
+    !baseFilePath ||
+    /^(https?:|data:|blob:|\/|~\/|[a-zA-Z]:[\\/])/.test(clean)
+  ) {
+    return clean;
+  }
+  const normalizedBase = baseFilePath.replace(/\\/g, "/");
+  const slashIdx = normalizedBase.lastIndexOf("/");
+  if (slashIdx < 0) return clean;
+  const dir = normalizedBase.slice(0, slashIdx);
+  const parts = `${dir}/${clean}`.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else {
+        stack.push("..");
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  const prefix = normalizedBase.startsWith("/") ? "/" : "";
+  return `${prefix}${stack.join("/")}`;
+}
+
+export function appendDownloadQueryParam(url: string): string {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/m\//i.test(url)) return url;
+  if (/[?&]download=1(?:&|$)/i.test(url)) return url;
+  return url.includes("?") ? `${url}&download=1` : `${url}?download=1`;
+}
+
 export function downloadBlobUrl(url: string, filename: string): void {
   const link = document.createElement("a");
-  link.href = url;
+  link.href = appendDownloadQueryParam(url);
   link.download = basenameOfPath(filename) || "download";
   link.rel = "noopener";
   document.body.appendChild(link);

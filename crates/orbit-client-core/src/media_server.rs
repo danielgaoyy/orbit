@@ -8,11 +8,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use orbit_protocol::{
-    DEFAULT_MEDIA_RANGE_CHUNK_BYTES, MAX_MEDIA_RANGE_CHUNK_BYTES, MediaBinaryFrame, WireMessage,
+    MAX_MEDIA_RANGE_CHUNK_BYTES, MAX_MEDIA_STREAM_FILE_BYTES, MediaBinaryFrame, WireMessage,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +30,13 @@ const DISK_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 const MEDIA_RANGE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const DISK_STREAM_BUF_BYTES: usize = 64 * 1024;
+/// Streaming chunk size (1 MiB) and concurrent pipelined in-flight window for high-throughput
+/// remote image/video playback and local downloads over high-RTT E2EE relays.
+const STREAM_CHUNK_BYTES: u32 = MAX_MEDIA_RANGE_CHUNK_BYTES;
+const PIPELINE_CONCURRENCY: usize = 4;
+const CHUNK_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const META_CACHE_TTL: Duration = Duration::from_secs(15);
+const META_CACHE_MAX_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone)]
 struct MediaTicket {
@@ -61,6 +69,116 @@ pub(crate) struct MediaServerState {
     /// In-memory cache of recently fetched small remote files (used when `cache_dir` is None,
     /// e.g. in-memory test cores, and as a zero-syscall fast path for repeated thumbnail->lightbox).
     mem_cache: Mutex<InMemoryMediaCache>,
+    /// Bounded 1 MiB chunk-level LRU cache keyed by `(cache_key, etag, chunk_idx)` so `<video>`
+    /// range probes, scrubbing, and replays hit RAM in 0ms without re-fetching over Relay.
+    chunk_cache: Mutex<ChunkLruCache>,
+    /// Short-lived remote media metadata cache `(mime_type, etag, total_size)` to eliminate
+    /// redundant size-probe RTTs on suffix ranges and rapid `<video>` Range bursts.
+    meta_cache: Mutex<RemoteMediaMetaCache>,
+}
+
+#[derive(Clone)]
+struct RemoteMediaMeta {
+    mime_type: String,
+    etag: String,
+    total_size: u64,
+    cached_at: Instant,
+}
+
+#[derive(Default)]
+struct RemoteMediaMetaCache {
+    entries: HashMap<String, RemoteMediaMeta>,
+    order: VecDeque<String>,
+}
+
+impl RemoteMediaMetaCache {
+    fn get_fresh(&self, key: &str) -> Option<RemoteMediaMeta> {
+        let entry = self.entries.get(key)?;
+        if entry.cached_at.elapsed() <= META_CACHE_TTL {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: String, meta: RemoteMediaMeta) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
+        self.entries.insert(key.clone(), meta);
+        self.order.push_back(key);
+        while self.entries.len() > META_CACHE_MAX_ENTRIES {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ChunkCacheKey {
+    cache_key: String,
+    etag: String,
+    chunk_idx: u64,
+}
+
+struct ChunkLruCache {
+    entries: HashMap<ChunkCacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<ChunkCacheKey>,
+    total_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl Default for ChunkLruCache {
+    fn default() -> Self {
+        Self::with_budget(CHUNK_CACHE_BUDGET_BYTES)
+    }
+}
+
+impl ChunkLruCache {
+    fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            budget_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
+        let val = self.entries.get(key)?.clone();
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+        Some(val)
+    }
+
+    fn insert(&mut self, key: ChunkCacheKey, bytes: Arc<Vec<u8>>) {
+        if bytes.is_empty() || bytes.len() > self.budget_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|k| k != &key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.entries.insert(key.clone(), bytes);
+        self.order.push_back(key);
+        while self.total_bytes > self.budget_bytes {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -113,6 +231,8 @@ impl MediaServerState {
             inner: Mutex::new(None),
             legacy_fallback_hosts: Mutex::new(HashMap::new()),
             mem_cache: Mutex::new(InMemoryMediaCache::default()),
+            chunk_cache: Mutex::new(ChunkLruCache::default()),
+            meta_cache: Mutex::new(RemoteMediaMetaCache::default()),
         }
     }
 
@@ -146,7 +266,8 @@ impl MediaServerState {
         cwd: &str,
         path: &str,
     ) -> Result<MediaUrlView, String> {
-        let trimmed_path = path.trim();
+        let normalized_path = orbit_protocol::media::normalize_media_path_input(path);
+        let trimmed_path = normalized_path.trim();
         if trimmed_path.is_empty() {
             return Err("media path cannot be empty".to_string());
         }
@@ -160,8 +281,39 @@ impl MediaServerState {
             .map(|m| m.mime_type.to_string())
             .unwrap_or_else(|| "application/octet-stream".to_string());
 
-        // External HTTP(S) URLs pass through directly without wrapping in loopback proxy.
+        // External HTTP(S) URLs and safe inline data: media URIs pass through directly.
         let lower = trimmed_path.to_ascii_lowercase();
+        if lower.starts_with("data:image/")
+            || lower.starts_with("data:video/")
+            || lower.starts_with("data:audio/")
+            || lower.starts_with("data:application/pdf")
+        {
+            let data_mime = lower
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split([',', ';']).next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let data_modality = if data_mime.starts_with("image/") {
+                "image"
+            } else if data_mime.starts_with("video/") {
+                "video"
+            } else if data_mime.starts_with("audio/") {
+                "audio"
+            } else if data_mime == "application/pdf" {
+                "pdf"
+            } else {
+                "unknown"
+            }
+            .to_string();
+            return Ok(MediaUrlView {
+                url: trimmed_path.to_string(),
+                modality: data_modality,
+                mime_type: data_mime,
+                filename,
+            });
+        }
         if lower.starts_with("https://") || lower.starts_with("http://") {
             return Ok(MediaUrlView {
                 url: trimmed_path.to_string(),
@@ -440,7 +592,14 @@ async fn handle_http_connection(
         }
     };
     let raw_target = parts.next().unwrap_or("");
-    let path_only = raw_target.split('?').next().unwrap_or(raw_target);
+    let (path_only, query_str) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+    let force_download = query_str.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| matches!(pair, "download=1" | "download=true" | "download"))
+    });
 
     let mut range_header: Option<String> = None;
     let mut header_bytes = request_line.len();
@@ -497,6 +656,7 @@ async fn handle_http_connection(
         let _ = write_simple_status(&mut stream, 404, "Not Found", "ticket not found").await;
         return;
     };
+    let download_name = force_download.then(|| sanitize_url_filename(&ticket.path));
 
     // 1. Local host fast-path: direct authorized disk I/O with zero Base64 and zero copy.
     if core.is_host_local(&ticket.host_id) {
@@ -513,6 +673,7 @@ async fn handle_http_connection(
                     local.size_bytes,
                     &local.mime_type,
                     &local.etag,
+                    download_name.as_deref(),
                 )
                 .await;
             }
@@ -533,6 +694,7 @@ async fn handle_http_connection(
             &blob.bytes,
             &blob.mime_type,
             &blob.etag,
+            download_name.as_deref(),
         )
         .await;
         return;
@@ -546,6 +708,7 @@ async fn handle_http_connection(
             meta.size_bytes,
             &meta.mime_type,
             &meta.etag,
+            download_name.as_deref(),
         )
         .await;
         return;
@@ -561,10 +724,29 @@ async fn handle_http_connection(
         &core,
         &ticket,
         &cache_key,
+        download_name.as_deref(),
     )
     .await;
 }
 
+fn extra_media_response_headers(mime_type: &str, download_filename: Option<&str>) -> String {
+    let mut extra = String::new();
+    if mime_type.eq_ignore_ascii_case("image/svg+xml") {
+        extra.push_str(
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox\r\n\
+             X-Content-Type-Options: nosniff\r\n",
+        );
+    }
+    if let Some(name) = download_filename {
+        let safe_name = sanitize_url_filename(name);
+        extra.push_str(&format!(
+            "Content-Disposition: attachment; filename=\"{safe_name}\"\r\n"
+        ));
+    }
+    extra
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_local_file(
     stream: &mut TcpStream,
     method: HttpMethod,
@@ -573,6 +755,7 @@ async fn serve_local_file(
     size_bytes: u64,
     mime_type: &str,
     etag: &str,
+    download_filename: Option<&str>,
 ) {
     let (status_code, status_text, start, end) =
         match range_header.and_then(|h| parse_range_header(h, size_bytes)) {
@@ -599,6 +782,7 @@ async fn serve_local_file(
     } else {
         String::new()
     };
+    let extra_headers = extra_media_response_headers(mime_type, download_filename);
     let headers = format!(
         "HTTP/1.1 {status_code} {status_text}\r\n\
          Content-Type: {mime_type}\r\n\
@@ -607,6 +791,7 @@ async fn serve_local_file(
          ETag: \"{etag}\"\r\n\
          Cache-Control: private, max-age=3600\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         {extra_headers}\
          {range_line}\
          Connection: close\r\n\r\n"
     );
@@ -647,6 +832,7 @@ async fn serve_memory_bytes(
     bytes: &[u8],
     mime_type: &str,
     etag: &str,
+    download_filename: Option<&str>,
 ) {
     let size_bytes = bytes.len() as u64;
     let (status_code, status_text, start, end) =
@@ -674,6 +860,7 @@ async fn serve_memory_bytes(
     } else {
         String::new()
     };
+    let extra_headers = extra_media_response_headers(mime_type, download_filename);
     let headers = format!(
         "HTTP/1.1 {status_code} {status_text}\r\n\
          Content-Type: {mime_type}\r\n\
@@ -682,6 +869,7 @@ async fn serve_memory_bytes(
          ETag: \"{etag}\"\r\n\
          Cache-Control: private, max-age=3600\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         {extra_headers}\
          {range_line}\
          Connection: close\r\n\r\n"
     );
@@ -695,6 +883,7 @@ async fn serve_memory_bytes(
     let _ = stream.write_all(slice).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_remote_media(
     stream: &mut TcpStream,
     method: HttpMethod,
@@ -703,6 +892,7 @@ async fn serve_remote_media(
     core: &Arc<OrbitAppCore>,
     ticket: &MediaTicket,
     cache_key: &str,
+    download_filename: Option<&str>,
 ) {
     if server.is_legacy_fallback(&ticket.host_id) {
         serve_remote_legacy_fallback(
@@ -713,81 +903,127 @@ async fn serve_remote_media(
             core,
             ticket,
             cache_key,
+            download_filename,
         )
         .await;
         return;
     }
 
-    // Parse an initial hint for offset/len if a bounded Range header was provided so we fetch
-    // the exact requested window in ONE RTT (critical for AVPlayer / <video> moov-box probes!).
-    let (probe_offset, probe_len) = match range_header.and_then(parse_range_hint) {
-        Some((start, Some(end))) => {
-            let want = end
-                .saturating_sub(start)
-                .saturating_add(1)
-                .clamp(4096, MAX_MEDIA_RANGE_CHUNK_BYTES as u64) as u32;
-            (start, want)
-        }
-        Some((start, None)) => (start, DEFAULT_MEDIA_RANGE_CHUNK_BYTES),
-        None => {
-            if method == HttpMethod::Head {
-                (0, 4096)
-            } else {
-                (0, DEFAULT_MEDIA_RANGE_CHUNK_BYTES)
+    let chunk_size_u64 = STREAM_CHUNK_BYTES as u64;
+    let cached_meta = server
+        .meta_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.get_fresh(cache_key));
+
+    let (total_size, mime_type, etag, prefetched_chunk): (
+        u64,
+        String,
+        String,
+        Option<(u64, Vec<u8>)>,
+    ) = if let Some(meta) = cached_meta {
+        (meta.total_size, meta.mime_type, meta.etag, None)
+    } else {
+        // Align initial probe to a 1 MiB chunk boundary when possible so `<video>` moov probes
+        // and image fetches populate `chunk_cache` in ONE RTT without wasted suffix bytes.
+        let (probe_offset, probe_len) = match range_header.and_then(parse_range_hint) {
+            Some((start, _)) => (
+                (start / chunk_size_u64) * chunk_size_u64,
+                STREAM_CHUNK_BYTES,
+            ),
+            None => {
+                if method == HttpMethod::Head || range_header.is_some() {
+                    // Suffix range (`bytes=-N`) or HEAD: minimal 4 KiB metadata probe.
+                    (0, 4096)
+                } else {
+                    (0, STREAM_CHUNK_BYTES)
+                }
             }
-        }
-    };
+        };
 
-    let first_chunk = fetch_remote_media_range(
-        core,
-        &ticket.host_id,
-        &ticket.cwd,
-        &ticket.path,
-        probe_offset,
-        probe_len,
-        None,
-    )
-    .await;
+        let first_chunk = fetch_remote_media_range(
+            core,
+            &ticket.host_id,
+            &ticket.cwd,
+            &ticket.path,
+            probe_offset,
+            probe_len,
+            None,
+        )
+        .await;
 
-    let first = match first_chunk {
-        Ok(frame) => frame,
-        Err((code, msg)) => {
-            if code == "invalid_wire_message" {
-                server.mark_legacy_fallback(&ticket.host_id);
-                serve_remote_legacy_fallback(
-                    stream,
-                    method,
-                    range_header,
-                    server,
-                    core,
-                    ticket,
-                    cache_key,
-                )
-                .await;
+        let first = match first_chunk {
+            Ok(frame) => frame,
+            Err((code, msg)) => {
+                if code == "invalid_wire_message" {
+                    server.mark_legacy_fallback(&ticket.host_id);
+                    serve_remote_legacy_fallback(
+                        stream,
+                        method,
+                        range_header,
+                        server,
+                        core,
+                        ticket,
+                        cache_key,
+                        download_filename,
+                    )
+                    .await;
+                    return;
+                }
+                let status = if code == "read_media_failed" {
+                    404
+                } else {
+                    502
+                };
+                let text = if status == 404 {
+                    "Not Found"
+                } else {
+                    "Bad Gateway"
+                };
+                let _ = write_simple_status(stream, status, text, &msg).await;
                 return;
             }
-            let status = if code == "read_media_failed" {
-                404
-            } else {
-                502
-            };
-            let text = if status == 404 {
-                "Not Found"
-            } else {
-                "Bad Gateway"
-            };
-            let _ = write_simple_status(stream, status, text, &msg).await;
-            return;
-        }
-    };
+        };
 
-    let total_size = first.total_size_bytes;
-    let mime_type = if first.mime_type.is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        first.mime_type.clone()
+        let total = first.total_size_bytes;
+        let mime = if first.mime_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            first.mime_type.clone()
+        };
+        let tag = first.etag.clone();
+        if let Ok(mut mc) = server.meta_cache.lock() {
+            mc.insert(
+                cache_key.to_string(),
+                RemoteMediaMeta {
+                    mime_type: mime.clone(),
+                    etag: tag.clone(),
+                    total_size: total,
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        let prefetched = if !first.data.is_empty()
+            && (probe_len == STREAM_CHUNK_BYTES
+                || first.offset_bytes + first.data.len() as u64 == total)
+        {
+            let chunk_idx = first.offset_bytes / chunk_size_u64;
+            if let Ok(mut cc) = server.chunk_cache.lock() {
+                cc.insert(
+                    ChunkCacheKey {
+                        cache_key: cache_key.to_string(),
+                        etag: tag.clone(),
+                        chunk_idx,
+                    },
+                    Arc::new(first.data.clone()),
+                );
+            }
+            Some((first.offset_bytes, first.data))
+        } else {
+            None
+        };
+        (total, mime, tag, prefetched)
     };
-    let etag = first.etag.clone();
 
     let (status_code, status_text, req_start, req_end) =
         match range_header.and_then(|h| parse_range_header(h, total_size)) {
@@ -815,6 +1051,7 @@ async fn serve_remote_media(
     } else {
         String::new()
     };
+    let extra_headers = extra_media_response_headers(&mime_type, download_filename);
     let headers = format!(
         "HTTP/1.1 {status_code} {status_text}\r\n\
          Content-Type: {mime_type}\r\n\
@@ -823,6 +1060,7 @@ async fn serve_remote_media(
          ETag: \"{etag}\"\r\n\
          Cache-Control: private, max-age=3600\r\n\
          Access-Control-Allow-Origin: *\r\n\
+         {extra_headers}\
          {range_line}\
          Connection: close\r\n\r\n"
     );
@@ -842,57 +1080,126 @@ async fn serve_remote_media(
     };
 
     let mut cursor = req_start;
-    let mut end_exclusive = req_end.saturating_add(1);
-    if end_exclusive > total_size {
-        end_exclusive = total_size;
+    let end_exclusive = req_end.saturating_add(1).min(total_size);
+    let first_chunk_idx = req_start / chunk_size_u64;
+    let last_chunk_idx = end_exclusive.saturating_sub(1) / chunk_size_u64;
+
+    type ChunkFetchFuture = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(u64, Arc<Vec<u8>>), bool>> + Send>,
+    >;
+
+    // Sliding-window pipelined chunk fetcher (`PIPELINE_CONCURRENCY` x 1 MiB in flight).
+    let mut next_schedule_idx = first_chunk_idx;
+    let mut inflight: FuturesOrdered<ChunkFetchFuture> = FuturesOrdered::new();
+
+    let schedule_chunk = |chunk_idx: u64,
+                          prefetched: &Option<(u64, Vec<u8>)>,
+                          server: &Arc<MediaServerState>,
+                          core: &Arc<OrbitAppCore>,
+                          ticket: &MediaTicket,
+                          cache_key: &str,
+                          etag: &str|
+     -> ChunkFetchFuture {
+        let chunk_offset = chunk_idx.saturating_mul(chunk_size_u64);
+        if let Some((poff, pdata)) = prefetched
+            && *poff == chunk_offset
+        {
+            let arc = Arc::new(pdata.clone());
+            return Box::pin(async move { Ok((chunk_offset, arc)) });
+        }
+        let ck = ChunkCacheKey {
+            cache_key: cache_key.to_string(),
+            etag: etag.to_string(),
+            chunk_idx,
+        };
+        if let Some(hit) = server.chunk_cache.lock().ok().and_then(|mut g| g.get(&ck)) {
+            return Box::pin(async move { Ok((chunk_offset, hit)) });
+        }
+        let core_c = Arc::clone(core);
+        let server_c = Arc::clone(server);
+        let host_id = ticket.host_id.clone();
+        let cwd = ticket.cwd.clone();
+        let path = ticket.path.clone();
+        let etag_c = etag.to_string();
+        Box::pin(async move {
+            let frame = fetch_remote_media_range(
+                &core_c,
+                &host_id,
+                &cwd,
+                &path,
+                chunk_offset,
+                STREAM_CHUNK_BYTES,
+                Some(etag_c),
+            )
+            .await
+            .map_err(|_| false)?;
+            if frame.is_etag_mismatch() {
+                return Err(true);
+            }
+            if frame.data.is_empty() {
+                return Err(false);
+            }
+            let arc = Arc::new(frame.data);
+            if let Ok(mut cc) = server_c.chunk_cache.lock() {
+                cc.insert(ck, Arc::clone(&arc));
+            }
+            Ok((chunk_offset, arc))
+        })
+    };
+
+    while next_schedule_idx <= last_chunk_idx && inflight.len() < PIPELINE_CONCURRENCY {
+        inflight.push_back(schedule_chunk(
+            next_schedule_idx,
+            &prefetched_chunk,
+            server,
+            core,
+            ticket,
+            cache_key,
+            &etag,
+        ));
+        next_schedule_idx += 1;
     }
 
-    // Consume any overlapping bytes from our initial `first` probe frame before fetching more.
-    if first.offset_bytes <= cursor {
-        let first_end = first.offset_bytes.saturating_add(first.data.len() as u64);
-        if first_end > cursor {
-            let slice_start = (cursor - first.offset_bytes) as usize;
-            let slice_end = (end_exclusive.min(first_end) - first.offset_bytes) as usize;
-            let bytes = &first.data[slice_start..slice_end];
-            if stream.write_all(bytes).await.is_err() {
+    while let Some(res) = inflight.next().await {
+        while next_schedule_idx <= last_chunk_idx && inflight.len() < PIPELINE_CONCURRENCY {
+            inflight.push_back(schedule_chunk(
+                next_schedule_idx,
+                &prefetched_chunk,
+                server,
+                core,
+                ticket,
+                cache_key,
+                &etag,
+            ));
+            next_schedule_idx += 1;
+        }
+        let (chunk_offset, data) = match res {
+            Ok(pair) => pair,
+            Err(etag_changed) => {
+                if etag_changed && let Ok(mut mc) = server.meta_cache.lock() {
+                    mc.remove(cache_key);
+                }
                 return;
             }
-            if let Some(ref mut cb) = cache_buf {
-                cb.extend_from_slice(bytes);
-            }
-            cursor = cursor.saturating_add(bytes.len() as u64);
-        }
-    }
-
-    while cursor < end_exclusive {
-        let remaining = end_exclusive - cursor;
-        let chunk_want = remaining.min(DEFAULT_MEDIA_RANGE_CHUNK_BYTES as u64) as u32;
-        let next = fetch_remote_media_range(
-            core,
-            &ticket.host_id,
-            &ticket.cwd,
-            &ticket.path,
-            cursor,
-            chunk_want,
-            Some(etag.clone()),
-        )
-        .await;
-        let Ok(frame) = next else {
-            return;
         };
-        if frame.is_etag_mismatch() || frame.data.is_empty() {
+        let chunk_end = chunk_offset.saturating_add(data.len() as u64);
+        if chunk_end <= cursor {
+            continue;
+        }
+        let slice_start = cursor.saturating_sub(chunk_offset) as usize;
+        let slice_end = (end_exclusive.min(chunk_end).saturating_sub(chunk_offset)) as usize;
+        if slice_start >= slice_end || slice_end > data.len() {
             return;
         }
-        let take_len = (remaining as usize).min(frame.data.len());
-        let bytes = &frame.data[..take_len];
+        let bytes = &data[slice_start..slice_end];
         if stream.write_all(bytes).await.is_err() {
             return;
         }
         if let Some(ref mut cb) = cache_buf {
             cb.extend_from_slice(bytes);
         }
-        cursor = cursor.saturating_add(take_len as u64);
-        if frame.is_eof() {
+        cursor = cursor.saturating_add(bytes.len() as u64);
+        if cursor >= end_exclusive {
             break;
         }
     }
@@ -920,6 +1227,7 @@ async fn serve_remote_media(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_remote_legacy_fallback(
     stream: &mut TcpStream,
     method: HttpMethod,
@@ -928,6 +1236,7 @@ async fn serve_remote_legacy_fallback(
     core: &Arc<OrbitAppCore>,
     ticket: &MediaTicket,
     cache_key: &str,
+    download_filename: Option<&str>,
 ) {
     let req = ReadWorkspaceFileRequest {
         host_id: ticket.host_id.clone(),
@@ -979,7 +1288,16 @@ async fn serve_remote_legacy_fallback(
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let etag = file.etag.unwrap_or_else(|| format!("{:x}", bytes.len()));
 
-    serve_memory_bytes(stream, method, range_header, &bytes, &mime_type, &etag).await;
+    serve_memory_bytes(
+        stream,
+        method,
+        range_header,
+        &bytes,
+        &mime_type,
+        &etag,
+        download_filename,
+    )
+    .await;
 
     if let Ok(mut mem) = server.mem_cache.lock() {
         mem.insert(
@@ -1135,6 +1453,363 @@ fn unix_ms_now() -> i64 {
         .unwrap_or(0)
 }
 
+impl MediaServerState {
+    /// Stream a local, remote (via pipelined `ReadMediaRange` with `ReadWorkspaceFile` fallback),
+    /// `data:`, or external `http(s)://` media/workspace file directly to `dest_path` on the local
+    /// machine using atomic temp-file write + rename. Returns total bytes written.
+    pub(crate) async fn download_media_to_local_file(
+        self: &Arc<Self>,
+        core: &Arc<OrbitAppCore>,
+        host_id: &str,
+        cwd: &str,
+        raw_path: &str,
+        dest_path: &Path,
+    ) -> Result<u64, String> {
+        let normalized = orbit_protocol::media::normalize_media_path_input(raw_path);
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            return Err("download path cannot be empty".to_string());
+        }
+        let parent = dest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("failed to prepare destination folder: {e}"))?;
+
+        let tmp_name = format!(
+            ".{}.orbit-dl-{}.tmp",
+            dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file"),
+            Uuid::new_v4().simple()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let write_result = self
+            .stream_source_into_tmp(core, host_id, cwd, trimmed, &tmp_path)
+            .await;
+
+        match write_result {
+            Ok(written) => {
+                if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("failed to finalize downloaded file: {e}"));
+                }
+                Ok(written)
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn stream_source_into_tmp(
+        self: &Arc<Self>,
+        core: &Arc<OrbitAppCore>,
+        host_id: &str,
+        cwd: &str,
+        trimmed: &str,
+        tmp_path: &Path,
+    ) -> Result<u64, String> {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("data:") {
+            let bytes = decode_data_uri_bytes(trimmed)?;
+            tokio::fs::write(tmp_path, &bytes)
+                .await
+                .map_err(|e| format!("failed to write file: {e}"))?;
+            return Ok(bytes.len() as u64);
+        }
+
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()
+                .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
+            let mut resp = client
+                .get(trimmed)
+                .send()
+                .await
+                .map_err(|e| format!("download request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("download failed with HTTP {}", resp.status()));
+            }
+            if let Some(len) = resp.content_length()
+                && len > MAX_MEDIA_STREAM_FILE_BYTES
+            {
+                return Err("remote file exceeds 2 GiB download limit".to_string());
+            }
+            let mut file = tokio::fs::File::create(tmp_path)
+                .await
+                .map_err(|e| format!("failed to create target file: {e}"))?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("download stream error: {e}"))?
+            {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_MEDIA_STREAM_FILE_BYTES {
+                    return Err("remote file exceeds 2 GiB download limit".to_string());
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("failed to write downloaded bytes: {e}"))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| format!("failed to flush target file: {e}"))?;
+            return Ok(written);
+        }
+
+        // Local host: direct authorized disk copy (media fast-path or generic workspace file fallback).
+        if core.is_host_local(host_id) {
+            if let Ok(local) = core
+                .resolve_local_media_file_async(host_id, cwd, trimmed)
+                .await
+            {
+                let copied = tokio::fs::copy(&local.canonical_path, tmp_path)
+                    .await
+                    .map_err(|e| format!("failed to copy local file: {e}"))?;
+                return Ok(copied);
+            }
+            return write_workspace_file_fallback(core, host_id, cwd, trimmed, tmp_path).await;
+        }
+
+        // Remote host: hit RAM/disk cache first for instant 0-RTT download.
+        let cache_key = compute_cache_key(host_id, cwd, trimmed);
+        if let Some(blob) = self.mem_cache.lock().ok().and_then(|g| g.get(&cache_key)) {
+            tokio::fs::write(tmp_path, &blob.bytes)
+                .await
+                .map_err(|e| format!("failed to write cached media: {e}"))?;
+            return Ok(blob.bytes.len() as u64);
+        }
+        if let Some((bin_path, _meta)) = self.read_disk_cache_meta(&cache_key).await {
+            let copied = tokio::fs::copy(&bin_path, tmp_path)
+                .await
+                .map_err(|e| format!("failed to copy cached media: {e}"))?;
+            return Ok(copied);
+        }
+
+        // Remote host: pipelined 1 MiB binary Range streaming (`ReadMediaRange`), falling back
+        // to `ReadWorkspaceFile` for non-media files or legacy daemons.
+        if !self.is_legacy_fallback(host_id) {
+            match fetch_remote_media_range(core, host_id, cwd, trimmed, 0, STREAM_CHUNK_BYTES, None)
+                .await
+            {
+                Ok(first) => {
+                    let total_size = first.total_size_bytes;
+                    let etag = first.etag.clone();
+                    let mime_type = first.mime_type.clone();
+                    let chunk_size_u64 = STREAM_CHUNK_BYTES as u64;
+                    let mut file = tokio::fs::File::create(tmp_path)
+                        .await
+                        .map_err(|e| format!("failed to create target file: {e}"))?;
+                    if !first.data.is_empty() {
+                        file.write_all(&first.data)
+                            .await
+                            .map_err(|e| format!("failed to write chunk: {e}"))?;
+                    }
+                    let mut written = first.data.len() as u64;
+                    if !first.is_eof() && written < total_size {
+                        let first_next_idx = (written / chunk_size_u64).max(1);
+                        let last_idx = total_size.saturating_sub(1) / chunk_size_u64;
+                        let mut next_idx = first_next_idx;
+                        type DownloadChunkFuture = std::pin::Pin<
+                            Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>,
+                        >;
+                        let mut inflight: FuturesOrdered<DownloadChunkFuture> =
+                            FuturesOrdered::new();
+
+                        let schedule = |chunk_idx: u64,
+                                        server: &Arc<MediaServerState>,
+                                        core: &Arc<OrbitAppCore>,
+                                        host_id: &str,
+                                        cwd: &str,
+                                        path: &str,
+                                        cache_key: &str,
+                                        etag: &str| {
+                            let offset = chunk_idx.saturating_mul(chunk_size_u64);
+                            let ck = ChunkCacheKey {
+                                cache_key: cache_key.to_string(),
+                                etag: etag.to_string(),
+                                chunk_idx,
+                            };
+                            if let Some(hit) =
+                                server.chunk_cache.lock().ok().and_then(|mut g| g.get(&ck))
+                            {
+                                return Box::pin(async move { Ok((*hit).clone()) })
+                                    as std::pin::Pin<
+                                        Box<
+                                            dyn std::future::Future<
+                                                    Output = Result<Vec<u8>, String>,
+                                                > + Send,
+                                        >,
+                                    >;
+                            }
+                            let core_c = Arc::clone(core);
+                            let server_c = Arc::clone(server);
+                            let hid = host_id.to_string();
+                            let cwd_c = cwd.to_string();
+                            let path_c = path.to_string();
+                            let etag_c = etag.to_string();
+                            Box::pin(async move {
+                                let frame = fetch_remote_media_range(
+                                    &core_c,
+                                    &hid,
+                                    &cwd_c,
+                                    &path_c,
+                                    offset,
+                                    STREAM_CHUNK_BYTES,
+                                    Some(etag_c),
+                                )
+                                .await
+                                .map_err(|(_, msg)| msg)?;
+                                if frame.is_etag_mismatch() {
+                                    return Err(
+                                        "remote file changed while downloading; please retry"
+                                            .to_string(),
+                                    );
+                                }
+                                let arc = Arc::new(frame.data.clone());
+                                if let Ok(mut cc) = server_c.chunk_cache.lock() {
+                                    cc.insert(ck, arc);
+                                }
+                                Ok(frame.data)
+                            })
+                        };
+
+                        while next_idx <= last_idx && inflight.len() < PIPELINE_CONCURRENCY {
+                            inflight.push_back(schedule(
+                                next_idx, self, core, host_id, cwd, trimmed, &cache_key, &etag,
+                            ));
+                            next_idx += 1;
+                        }
+                        while let Some(res) = inflight.next().await {
+                            while next_idx <= last_idx && inflight.len() < PIPELINE_CONCURRENCY {
+                                inflight.push_back(schedule(
+                                    next_idx, self, core, host_id, cwd, trimmed, &cache_key, &etag,
+                                ));
+                                next_idx += 1;
+                            }
+                            let bytes = res?;
+                            if !bytes.is_empty() {
+                                file.write_all(&bytes)
+                                    .await
+                                    .map_err(|e| format!("failed to write chunk: {e}"))?;
+                                written = written.saturating_add(bytes.len() as u64);
+                            }
+                        }
+                    }
+                    file.flush()
+                        .await
+                        .map_err(|e| format!("failed to flush file: {e}"))?;
+                    if total_size > 0
+                        && total_size <= MAX_CACHEABLE_FILE_BYTES
+                        && written == total_size
+                    {
+                        let server_bg = Arc::clone(self);
+                        let key_bg = cache_key;
+                        let tmp_copy = tmp_path.to_path_buf();
+                        if let Ok(full_bytes) = tokio::fs::read(&tmp_copy).await {
+                            if let Ok(mut mem) = server_bg.mem_cache.lock() {
+                                mem.insert(
+                                    key_bg.clone(),
+                                    Arc::new(CachedMediaBlob {
+                                        mime_type: mime_type.clone(),
+                                        etag: etag.clone(),
+                                        bytes: full_bytes.clone(),
+                                    }),
+                                );
+                            }
+                            tokio::task::spawn_blocking(move || {
+                                server_bg.write_disk_cache_sync(
+                                    &key_bg,
+                                    &full_bytes,
+                                    &mime_type,
+                                    &etag,
+                                );
+                            });
+                        }
+                    }
+                    return Ok(written);
+                }
+                Err((code, _)) if code == "invalid_wire_message" => {
+                    self.mark_legacy_fallback(host_id);
+                }
+                Err((code, _)) if code == "read_media_failed" => {
+                    // Non-media workspace file (e.g. .md/.json/.zip): fall back to ReadWorkspaceFile.
+                }
+                Err((_, msg)) => return Err(msg),
+            }
+        }
+
+        write_workspace_file_fallback(core, host_id, cwd, trimmed, tmp_path).await
+    }
+}
+
+fn decode_data_uri_bytes(uri: &str) -> Result<Vec<u8>, String> {
+    let rest = uri
+        .strip_prefix("data:")
+        .ok_or_else(|| "invalid data URI".to_string())?;
+    let (meta, body) = rest
+        .split_once(',')
+        .ok_or_else(|| "malformed data URI".to_string())?;
+    if meta.to_ascii_lowercase().contains(";base64") {
+        B64.decode(body.trim())
+            .map_err(|e| format!("invalid base64 data URI: {e}"))
+    } else {
+        Ok(orbit_protocol::media::normalize_media_path_input(body).into_bytes())
+    }
+}
+
+async fn write_workspace_file_fallback(
+    core: &Arc<OrbitAppCore>,
+    host_id: &str,
+    cwd: &str,
+    path: &str,
+    tmp_path: &Path,
+) -> Result<u64, String> {
+    let file = core
+        .read_workspace_file_request_async(ReadWorkspaceFileRequest {
+            host_id: host_id.to_string(),
+            cwd: cwd.to_string(),
+            path: path.to_string(),
+            max_bytes: None,
+            offset_bytes: None,
+            expected_etag: None,
+        })
+        .await?;
+    if file.truncated && file.content.is_empty() {
+        return Err("file exceeds legacy inline transfer limit; upgrade remote daemon".to_string());
+    }
+    let is_base64_payload = matches!(
+        file.content_kind.as_str(),
+        "image" | "pdf" | "audio" | "video" | "binary"
+    );
+    let bytes = if is_base64_payload {
+        let trimmed = file.content.trim();
+        let body = if let Some(rest) = trimmed.strip_prefix("data:")
+            && let Some((_, b)) = rest.split_once(',')
+        {
+            b
+        } else {
+            trimmed
+        };
+        B64.decode(body)
+            .map_err(|e| format!("failed to decode binary file payload: {e}"))?
+    } else {
+        file.content.into_bytes()
+    };
+    tokio::fs::write(tmp_path, &bytes)
+        .await
+        .map_err(|e| format!("failed to write downloaded file: {e}"))?;
+    Ok(bytes.len() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1182,5 +1857,116 @@ mod tests {
         assert!(u1.url.ends_with("/demo.mp4"));
         assert_eq!(u1.modality, "video");
         assert_eq!(u1.mime_type, "video/mp4");
+    }
+
+    #[test]
+    fn resolve_media_url_normalizes_file_uri_and_passes_through_data_uri() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let data = core
+            .resolve_media_url("h1", "/repo", "data:image/png;base64,iVBORw0KGgo=")
+            .expect("data uri");
+        assert_eq!(data.url, "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(data.modality, "image");
+        assert_eq!(data.mime_type, "image/png");
+
+        let from_file_uri = core
+            .resolve_media_url("h1", "/repo", "file:///repo/clips/my%20demo.mp4")
+            .expect("file uri");
+        let from_plain = core
+            .resolve_media_url("h1", "/repo", "/repo/clips/my demo.mp4")
+            .expect("plain path");
+        assert_eq!(from_file_uri.url, from_plain.url);
+        assert_eq!(from_file_uri.modality, "video");
+    }
+
+    #[test]
+    fn chunk_lru_cache_tracks_hits_and_evicts_oldest_under_budget() {
+        let mut cache = ChunkLruCache::with_budget(10);
+        let k1 = ChunkCacheKey {
+            cache_key: "c".into(),
+            etag: "e1".into(),
+            chunk_idx: 0,
+        };
+        let k2 = ChunkCacheKey {
+            cache_key: "c".into(),
+            etag: "e1".into(),
+            chunk_idx: 1,
+        };
+        let k3 = ChunkCacheKey {
+            cache_key: "c".into(),
+            etag: "e1".into(),
+            chunk_idx: 2,
+        };
+        cache.insert(k1.clone(), Arc::new(vec![1u8; 5]));
+        cache.insert(k2.clone(), Arc::new(vec![2u8; 5]));
+        // Touch k1 so k2 becomes least-recently-used
+        assert_eq!(cache.get(&k1).as_deref(), Some(&vec![1u8; 5]));
+        // Inserting k3 (5 bytes) must evict k2 while preserving k1
+        cache.insert(k3.clone(), Arc::new(vec![3u8; 5]));
+        assert!(cache.get(&k2).is_none());
+        assert_eq!(cache.get(&k1).as_deref(), Some(&vec![1u8; 5]));
+        assert_eq!(cache.get(&k3).as_deref(), Some(&vec![3u8; 5]));
+    }
+
+    #[tokio::test]
+    async fn download_media_to_local_file_supports_data_uri_atomically() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let dir = std::env::temp_dir().join(format!("orbit-dl-test-{}", Uuid::new_v4().simple()));
+        let dest = dir.join("nested").join("hello.png");
+        let payload = b"\x89PNG\r\n\x1a\nhello-orbit";
+        let uri = format!("data:image/png;base64,{}", B64.encode(payload));
+
+        let written = core
+            .download_media_to_local_path_async("local", "~", &uri, &dest)
+            .await
+            .expect("download data uri");
+        assert_eq!(written, payload.len() as u64);
+        let saved = tokio::fs::read(&dest).await.expect("read saved");
+        assert_eq!(saved, payload);
+
+        // Verify no leftover atomic temp files remain in destination directory
+        let mut entries = tokio::fs::read_dir(dest.parent().expect("parent"))
+            .await
+            .expect("read dir");
+        let mut names = Vec::new();
+        while let Some(e) = entries.next_entry().await.expect("entry") {
+            names.push(e.file_name().to_string_lossy().to_string());
+        }
+        assert_eq!(names, vec!["hello.png".to_string()]);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn serve_memory_bytes_sets_download_disposition_and_svg_sandbox_csp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            serve_memory_bytes(
+                &mut stream,
+                HttpMethod::Get,
+                None,
+                b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                "image/svg+xml",
+                "etag-1",
+                Some("diagram.svg"),
+            )
+            .await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut raw = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut raw)
+            .await
+            .expect("read");
+        server_task.await.expect("join");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("200 OK"));
+        assert!(text.contains("Content-Disposition: attachment; filename=\"diagram.svg\""));
+        assert!(text.contains(
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        ));
     }
 }

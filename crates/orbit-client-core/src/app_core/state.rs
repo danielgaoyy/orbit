@@ -800,6 +800,10 @@ pub(super) struct HostMemoryState {
     pub(super) cancelled_optimistic_agents: HashSet<String>,
     pub(super) agent_req_by_req_id: HashMap<Uuid, String>,
     pub(super) pending_optimistic_prompt_by_req_id: HashMap<Uuid, (String, String)>,
+    /// Optimistic `seq == 0` `UserPrompt` `message_id`s whose `SendPrompt` left `pending_outbox`
+    /// before disconnect without receiving a daemon `Ack`, awaiting verification on the next
+    /// authoritative `TimelineCatchup` (`!has_more`).
+    pub(super) unacked_optimistic_prompts_awaiting_catchup: HashMap<String, HashSet<String>>,
     pub(super) replaced_optimistic_agents: HashMap<String, String>,
     pub(super) last_created_agent_id: Option<String>,
     pub(super) initial_agents_hydrated: bool,
@@ -1154,6 +1158,7 @@ impl HostMemoryState {
             cancelled_optimistic_agents: HashSet::new(),
             agent_req_by_req_id: HashMap::new(),
             pending_optimistic_prompt_by_req_id: HashMap::new(),
+            unacked_optimistic_prompts_awaiting_catchup: HashMap::new(),
             replaced_optimistic_agents: HashMap::new(),
             last_created_agent_id: None,
             initial_agents_hydrated: false,
@@ -1352,6 +1357,187 @@ impl HostMemoryState {
             .or_insert(0);
         *epoch = epoch.saturating_add(1);
         *epoch
+    }
+
+    pub(super) fn promote_pending_optimistic_prompts_to_catchup_check(&mut self) {
+        for (_, (agent_id, msg_id)) in self.pending_optimistic_prompt_by_req_id.drain() {
+            if !msg_id.is_empty() {
+                self.unacked_optimistic_prompts_awaiting_catchup
+                    .entry(agent_id)
+                    .or_default()
+                    .insert(msg_id);
+            }
+        }
+    }
+
+    pub(super) fn rollback_optimistic_prompt_by_message_id(
+        &mut self,
+        agent_id: &str,
+        opt_msg_id: &str,
+    ) -> (bool, bool) {
+        if let Some(set) = self
+            .unacked_optimistic_prompts_awaiting_catchup
+            .get_mut(agent_id)
+        {
+            set.remove(opt_msg_id);
+            if set.is_empty() {
+                self.unacked_optimistic_prompts_awaiting_catchup
+                    .remove(agent_id);
+            }
+        }
+        let mut mutated_timeline = false;
+        let mut mutated_host = false;
+        if let Some(list) = self.timelines.get_mut(agent_id) {
+            let before_len = list.len();
+            list.retain_local(|ev| {
+                !(ev.seq == 0
+                    && matches!(
+                        &ev.payload,
+                        TimelinePayload::UserPrompt { message_id, .. } if message_id == opt_msg_id
+                    ))
+            });
+            if list.len() != before_len {
+                mutated_timeline = true;
+                self.mark_stage_dirty(agent_id, 0, true);
+                self.rewound_agents.insert(agent_id.to_string());
+            }
+        }
+        if mutated_timeline
+            && let Some(ag) = self.agents.get_mut(agent_id)
+            && matches!(
+                &ag.status,
+                AgentStatus::Running { turn_id } if turn_id == "pending"
+            )
+        {
+            ag.status = AgentStatus::Idle;
+            self.mark_stage_meta_dirty(agent_id);
+            mutated_host = true;
+        }
+        (mutated_timeline, mutated_host)
+    }
+
+    pub(super) fn prune_unacked_optimistic_prompts_after_catchup(
+        &mut self,
+        agent_id: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> (bool, bool) {
+        const ORPHAN_UNTRACKED_GRACE_SECS: i64 = 15;
+        let awaiting = self
+            .unacked_optimistic_prompts_awaiting_catchup
+            .remove(agent_id)
+            .unwrap_or_default();
+        let active_tracked: HashSet<String> = self
+            .pending_optimistic_prompt_by_req_id
+            .values()
+            .filter(|(aid, _)| aid == agent_id)
+            .map(|(_, mid)| mid.clone())
+            .collect();
+        let mut mutated_timeline = false;
+        let mut mutated_host = false;
+        if let Some(list) = self.timelines.get_mut(agent_id) {
+            let before_len = list.len();
+            list.retain_local(|ev| {
+                if ev.seq != 0 {
+                    return true;
+                }
+                let TimelinePayload::UserPrompt { message_id, .. } = &ev.payload else {
+                    return true;
+                };
+                if awaiting.contains(message_id) {
+                    return false;
+                }
+                if !active_tracked.contains(message_id)
+                    && now.signed_duration_since(ev.timestamp).num_seconds()
+                        >= ORPHAN_UNTRACKED_GRACE_SECS
+                {
+                    return false;
+                }
+                true
+            });
+            if list.len() != before_len {
+                mutated_timeline = true;
+                self.mark_stage_dirty(agent_id, 0, true);
+                self.rewound_agents.insert(agent_id.to_string());
+            }
+        }
+        if mutated_timeline
+            && let Some(ag) = self.agents.get_mut(agent_id)
+            && matches!(
+                &ag.status,
+                AgentStatus::Running { turn_id } if turn_id == "pending"
+            )
+        {
+            ag.status = AgentStatus::Idle;
+            self.mark_stage_meta_dirty(agent_id);
+            mutated_host = true;
+        }
+        (mutated_timeline, mutated_host)
+    }
+
+    pub(super) fn prune_orphaned_optimistic_prompts_on_committed_prompt(
+        &mut self,
+        agent_id: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> bool {
+        const ORPHAN_UNTRACKED_GRACE_SECS: i64 = 15;
+        const STALE_UNACKED_PROMPT_SECS: i64 = 60;
+        let active_tracked: HashSet<String> = self
+            .pending_optimistic_prompt_by_req_id
+            .values()
+            .filter(|(aid, _)| aid == agent_id)
+            .map(|(_, mid)| mid.clone())
+            .collect();
+        let awaiting = self
+            .unacked_optimistic_prompts_awaiting_catchup
+            .get(agent_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut stale_msg_ids: Vec<String> = Vec::new();
+        let Some(list) = self.timelines.get_mut(agent_id) else {
+            return false;
+        };
+        let before_len = list.len();
+        list.retain_local(|ev| {
+            if ev.seq != 0 {
+                return true;
+            }
+            let TimelinePayload::UserPrompt { message_id, .. } = &ev.payload else {
+                return true;
+            };
+            let age_secs = now.signed_duration_since(ev.timestamp).num_seconds();
+            let drop_it = awaiting.contains(message_id)
+                || (!active_tracked.contains(message_id)
+                    && age_secs >= ORPHAN_UNTRACKED_GRACE_SECS)
+                || age_secs >= STALE_UNACKED_PROMPT_SECS;
+            if drop_it {
+                stale_msg_ids.push(message_id.clone());
+                return false;
+            }
+            true
+        });
+        if list.len() != before_len {
+            if !stale_msg_ids.is_empty() {
+                self.pending_optimistic_prompt_by_req_id
+                    .retain(|_, (aid, mid)| !(aid == agent_id && stale_msg_ids.contains(mid)));
+                if let Some(set) = self
+                    .unacked_optimistic_prompts_awaiting_catchup
+                    .get_mut(agent_id)
+                {
+                    for mid in &stale_msg_ids {
+                        set.remove(mid);
+                    }
+                    if set.is_empty() {
+                        self.unacked_optimistic_prompts_awaiting_catchup
+                            .remove(agent_id);
+                    }
+                }
+            }
+            self.mark_stage_dirty(agent_id, 0, true);
+            self.rewound_agents.insert(agent_id.to_string());
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {

@@ -27051,3 +27051,476 @@ fn mobile_network_offline_state_updates_flags_and_skips_reconnect() {
     assert!(core.network_online.load(Ordering::Acquire));
     assert!(core.network_is_cellular.load(Ordering::Acquire));
 }
+
+#[test]
+fn zyh_orphaned_optimistic_prompt_is_pruned_after_disconnect_catchup_and_never_sticks_at_bottom() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let hid = "h_zyh_repro".to_string();
+    let aid = "ag_zyh_repro".to_string();
+    let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+    let now = Utc::now();
+    {
+        let mut mem = HostMemoryState::new(SavedHostProfile {
+            host_id: hid.clone(),
+            hostname: "ZYH Repro Host".into(),
+            daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            state: HostConnectionState::OnlineDirect,
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+        });
+        mem.session_gen = 1;
+        mem.session = Some(handle1);
+        let _ = mem.session_gen_tx.send(1);
+        mem.agents.insert(
+            aid.clone(),
+            AgentSummary {
+                agent_id: aid.clone(),
+                workspace_id: "ws_1".into(),
+                cwd: "/tmp".into(),
+                title: "EDM".into(),
+                provider: ProviderKind::Antigravity,
+                acp_agent_id: None,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::AcceptEdits,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 10,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: Default::default(),
+                attention: AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: vec![],
+                read_seq: 10,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+        );
+        core.hosts.write().expect("write").insert(hid.clone(), mem);
+    }
+
+    // 1. Seed initial history ending at seq 10
+    core.handle_inbound_wire_for_gen(
+        &hid,
+        Some(1),
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: aid.clone(),
+            events: vec![
+                TimelineEvent {
+                    seq: 9,
+                    epoch: 1,
+                    agent_id: aid.clone(),
+                    turn_id: Some("turn_0".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u_0".into(),
+                        text: "initial".into(),
+                        badges: vec![],
+                    },
+                },
+                TimelineEvent {
+                    seq: 10,
+                    epoch: 1,
+                    agent_id: aid.clone(),
+                    turn_id: Some("turn_0".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "a_0".into(),
+                        text: "initial reply".into(),
+                        streaming: false,
+                    },
+                },
+            ],
+            outline_prompts: vec![],
+            has_more: false,
+            has_older_history: true,
+        },
+    );
+
+    // 2. Desktop sends lost prompt via fire-and-forget send_prompt_with_behavior
+    let lost_text = "日本的 你去日本的panda后台看邮件模板编号 217、216、212";
+    core.send_prompt_with_behavior(
+        &hid,
+        &aid,
+        lost_text,
+        Some(lost_text.into()),
+        vec![],
+        ActiveTurnBehavior::Steer,
+    );
+
+    let frame = core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("recv")
+            .expect("frame")
+    });
+    match frame {
+        crate::OutboundPayload::ConfirmedWire(WireMessage::SendPrompt(_), receipt) => {
+            receipt.send(Ok(())).expect("local write ok");
+        }
+        other => panic!("unexpected frame: {other:?}"),
+    }
+    core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core.store.has_pending_outbox(&hid).expect("outbox") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("outbox drained");
+    });
+
+    // 3. Disconnect before daemon Ack, reconnect, and receive authoritative catchup WITHOUT lost prompt
+    core.handle_unexpected_disconnect(&hid, Some(1));
+    let (handle2, _rx2) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("write");
+        let h = hosts.get_mut(&hid).expect("host");
+        h.session_gen = 2;
+        h.session = Some(handle2);
+        let _ = h.session_gen_tx.send(2);
+    }
+    core.handle_inbound_wire_for_gen(
+        &hid,
+        Some(2),
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: aid.clone(),
+            events: vec![],
+            outline_prompts: vec![],
+            has_more: false,
+            has_older_history: true,
+        },
+    );
+
+    // 4. Subsequent turns arrive via TimelineLive
+    for ev in [
+        TimelineEvent {
+            seq: 11,
+            epoch: 1,
+            agent_id: aid.clone(),
+            turn_id: Some("turn_1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_q".into(),
+                text: "？".into(),
+                badges: vec![],
+            },
+        },
+        TimelineEvent {
+            seq: 12,
+            epoch: 1,
+            agent_id: aid.clone(),
+            turn_id: Some("turn_2".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_retry".into(),
+                text: format!("你看不到我说的这句话吗！{lost_text}"),
+                badges: vec![],
+            },
+        },
+        TimelineEvent {
+            seq: 13,
+            epoch: 1,
+            agent_id: aid.clone(),
+            turn_id: Some("turn_3".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_edm".into(),
+                text: "现在我们做的这个什么edm bulider有要求模型吗".into(),
+                badges: vec![],
+            },
+        },
+    ] {
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(2),
+            WireMessage::TimelineLive {
+                event: Box::new(ev),
+            },
+        );
+    }
+
+    let delta = core.agent_stage_delta_with_options(&hid, &aid, 0, None, None);
+    let prompts: Vec<(u64, String)> = delta
+        .changed_turns
+        .iter()
+        .filter_map(|t| match &t.user_prompt {
+            Some(crate::viewmodel::TimelineItemView::UserPrompt { seq, text, .. }) => {
+                Some((*seq, text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        prompts.iter().all(|(seq, _)| *seq > 0),
+        "orphaned seq==0 prompt must be pruned after authoritative catchup, got: {prompts:?}"
+    );
+    assert_eq!(
+        prompts.last().expect("last").1,
+        "现在我们做的这个什么edm bulider有要求模型吗"
+    );
+}
+
+#[test]
+fn zyh_optimistic_prompt_committed_before_disconnect_is_preserved_on_reconnect_catchup() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let hid = "h_zyh_ok".to_string();
+    let aid = "ag_zyh_ok".to_string();
+    let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+    let now = Utc::now();
+    {
+        let mut mem = HostMemoryState::new(SavedHostProfile {
+            host_id: hid.clone(),
+            hostname: "ZYH Ok Host".into(),
+            daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            state: HostConnectionState::OnlineDirect,
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+        });
+        mem.session_gen = 1;
+        mem.session = Some(handle1);
+        let _ = mem.session_gen_tx.send(1);
+        core.hosts.write().expect("write").insert(hid.clone(), mem);
+    }
+    core.send_prompt_with_behavior_and_id(
+        &hid,
+        &aid,
+        "delivered before drop",
+        Some("delivered before drop".into()),
+        vec![],
+        ActiveTurnBehavior::Steer,
+        Some("u_committed_drop".into()),
+    );
+    let frame = core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("recv")
+            .expect("frame")
+    });
+    if let crate::OutboundPayload::ConfirmedWire(_, receipt) = frame {
+        receipt.send(Ok(())).expect("ok");
+    }
+    core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core.store.has_pending_outbox(&hid).expect("outbox") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("outbox drained");
+    });
+
+    core.handle_unexpected_disconnect(&hid, Some(1));
+    let (handle2, _rx2) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("write");
+        let h = hosts.get_mut(&hid).expect("host");
+        h.session_gen = 2;
+        h.session = Some(handle2);
+        let _ = h.session_gen_tx.send(2);
+    }
+    core.handle_inbound_wire_for_gen(
+        &hid,
+        Some(2),
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: aid.clone(),
+            events: vec![TimelineEvent {
+                seq: 21,
+                epoch: 1,
+                agent_id: aid.clone(),
+                turn_id: Some("t_21".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "u_committed_drop".into(),
+                    text: "delivered before drop".into(),
+                    badges: vec![],
+                },
+            }],
+            outline_prompts: vec![],
+            has_more: false,
+            has_older_history: false,
+        },
+    );
+    let delta = core.agent_stage_delta_with_options(&hid, &aid, 0, None, None);
+    let prompts: Vec<(u64, String)> = delta
+        .changed_turns
+        .iter()
+        .filter_map(|t| match &t.user_prompt {
+            Some(crate::viewmodel::TimelineItemView::UserPrompt { seq, text, .. }) => {
+                Some((*seq, text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec![(21, "delivered before drop".to_string())]);
+}
+
+#[test]
+fn zyh_outbox_eviction_rolls_back_optimistic_prompt_immediately() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let hid = "h_zyh_evict".to_string();
+    let aid = "ag_zyh_evict".to_string();
+    let now = Utc::now();
+    {
+        let mut mem = HostMemoryState::new(SavedHostProfile {
+            host_id: hid.clone(),
+            hostname: "ZYH Evict Host".into(),
+            daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            state: HostConnectionState::OnlineDirect,
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+        });
+        mem.session_gen = 1;
+        core.hosts.write().expect("write").insert(hid.clone(), mem);
+    }
+
+    // Seed one committed prompt via TimelineCatchup, then one optimistic prompt via send_prompt
+    core.handle_inbound_wire_for_gen(
+        &hid,
+        Some(1),
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: aid.clone(),
+            events: vec![TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: aid.clone(),
+                turn_id: Some("t_1".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "u_1".into(),
+                    text: "earlier prompt".into(),
+                    badges: vec![],
+                },
+            }],
+            outline_prompts: vec![],
+            has_more: false,
+            has_older_history: false,
+        },
+    );
+    core.send_prompt_with_behavior_and_id(
+        &hid,
+        &aid,
+        "doomed optimistic prompt",
+        Some("doomed optimistic prompt".into()),
+        vec![],
+        ActiveTurnBehavior::Steer,
+        Some("u_evicted".into()),
+    );
+
+    let (mutated_timeline, _) = {
+        let mut hosts = core.hosts.write().expect("write");
+        hosts
+            .get_mut(&hid)
+            .expect("host")
+            .rollback_optimistic_prompt_by_message_id(&aid, "u_evicted")
+    };
+    assert!(mutated_timeline);
+
+    let delta = core.agent_stage_delta_with_options(&hid, &aid, 0, None, None);
+    let prompts: Vec<(u64, String)> = delta
+        .changed_turns
+        .iter()
+        .filter_map(|t| match &t.user_prompt {
+            Some(crate::viewmodel::TimelineItemView::UserPrompt { seq, text, .. }) => {
+                Some((*seq, text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, vec![(1, "earlier prompt".to_string())]);
+}
+
+#[test]
+fn cloud_sync_auth_expired_disables_etag_polling_and_exposes_structured_backoff() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let future_backoff_ms = crate::cloud_sync::now_unix_ms() + 120_000;
+    // 1. AuthExpired error suppresses background ETag polling while keeping token state visible
+    let mut cfg = crate::cloud_sync::PersistedCloudSyncConfig {
+        provider: crate::cloud_sync::CloudSyncProviderKind::GithubGist,
+        auto_sync_enabled: true,
+        github_access_token: Some("gho_revoked_token".into()),
+        github_login: Some("alice".into()),
+        gist_id: Some("gist_123".into()),
+        last_error: Some("GitHub API error 401: Bad credentials".into()),
+        last_error_kind: Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired),
+        backoff_until_ms: None,
+        ..Default::default()
+    };
+    cfg.set_derived_key(&orbit_crypto::generate_random_vault_key());
+    crate::cloud_sync::save_sync_config_to_store(&core.store, &cfg).expect("save cfg");
+    let st_auth = core.cloud_sync_status();
+    assert!(
+        !core
+            .cloud_sync_poll_eligible
+            .load(std::sync::atomic::Ordering::Acquire),
+        "AuthExpired must stop background ETag polling until user signs in again"
+    );
+    assert_eq!(
+        st_auth.last_error_kind,
+        Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired)
+    );
+    assert_eq!(st_auth.retry_after_unix_ms, None);
+
+    // 2. RateLimited error exposes retry_after_unix_ms without marking auth expired
+    cfg.last_error = Some("GitHub API rate limit reached (HTTP 429)".into());
+    cfg.last_error_kind = Some(crate::cloud_sync::CloudSyncErrorKind::RateLimited);
+    cfg.backoff_until_ms = Some(future_backoff_ms);
+    crate::cloud_sync::save_sync_config_to_store(&core.store, &cfg).expect("save cfg 2");
+    let st_rate = core.cloud_sync_status();
+    assert!(
+        core.cloud_sync_poll_eligible
+            .load(std::sync::atomic::Ordering::Acquire),
+        "RateLimited must keep account eligible for polling after backoff expires"
+    );
+    assert_eq!(
+        st_rate.last_error_kind,
+        Some(crate::cloud_sync::CloudSyncErrorKind::RateLimited)
+    );
+    assert_eq!(st_rate.retry_after_unix_ms, Some(future_backoff_ms));
+}

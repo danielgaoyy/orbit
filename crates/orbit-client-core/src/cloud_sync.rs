@@ -189,7 +189,56 @@ pub enum CloudSyncError {
     Storage(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSyncErrorKind {
+    AuthExpired,
+    RateLimited,
+    Network,
+    VaultLocked,
+    Other,
+}
+
 impl CloudSyncError {
+    pub fn error_kind(&self) -> CloudSyncErrorKind {
+        match self {
+            Self::RateLimited { .. } => CloudSyncErrorKind::RateLimited,
+            Self::Auth(_)
+            | Self::MissingGistScope
+            | Self::NotSignedIn
+            | Self::GitHubApi { status: 401, .. } => CloudSyncErrorKind::AuthExpired,
+            Self::VaultLocked | Self::PassphraseRotationRequired => CloudSyncErrorKind::VaultLocked,
+            Self::Http(_)
+            | Self::GitHubApi {
+                status: 500..=599 | 408,
+                ..
+            } => CloudSyncErrorKind::Network,
+            _ => CloudSyncErrorKind::Other,
+        }
+    }
+
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(
+            self,
+            Self::GitHubApi { status: 401, .. } | Self::MissingGistScope
+        )
+    }
+
+    /// Returns `true` when an error during Device Flow polling is transient (network glitch,
+    /// HTTP 5xx, or HTTP 429 rate limit) and polling should back off and retry instead of
+    /// aborting the user's verification code.
+    pub fn is_transient_poll_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Http(_)
+                | Self::RateLimited { .. }
+                | Self::GitHubApi {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        )
+    }
+
     /// Suggested minimum backoff in seconds for transient/rate-limit errors, or `None` if non-retryable.
     pub fn backoff_hint_secs(&self) -> Option<u64> {
         match self {
@@ -288,6 +337,10 @@ pub struct CloudSyncStatusView {
     pub synced_host_count: u32,
     pub synced_project_count: u32,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<CloudSyncErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_unix_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -434,6 +487,10 @@ pub struct PersistedCloudSyncConfig {
     pub last_vault_revision: u64,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<CloudSyncErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_until_ms: Option<i64>,
     #[serde(default)]
     pub remote_vault_exists: bool,
     #[serde(default)]
@@ -469,6 +526,8 @@ impl Default for PersistedCloudSyncConfig {
             last_synced_at_ms: None,
             last_vault_revision: 0,
             last_error: None,
+            last_error_kind: None,
+            backoff_until_ms: None,
             remote_vault_exists: false,
             synced_host_count: 0,
             synced_project_count: 0,
@@ -534,6 +593,8 @@ impl PersistedCloudSyncConfig {
             synced_host_count: self.synced_host_count,
             synced_project_count: self.synced_project_count,
             last_error: self.last_error.clone(),
+            last_error_kind: self.last_error.as_ref().and(self.last_error_kind),
+            retry_after_unix_ms: self.backoff_until_ms.filter(|&ts| ts > now_unix_ms()),
         }
     }
 }
@@ -1663,13 +1724,23 @@ impl GitHubCloudClient {
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid GitHub response: {e}")))?;
+        let (status, headers, body) = read_github_json_response(
+            resp,
+            "failed to start GitHub Device Flow",
+            "invalid GitHub response",
+        )
+        .await?;
 
-        if !status.is_success() || body.get("error").is_some() {
+        if !status.is_success() {
+            return Err(github_api_error_from_response(
+                status,
+                &headers,
+                &body,
+                "failed to start GitHub Device Flow",
+            ));
+        }
+
+        if body.get("error").is_some() {
             let msg = body
                 .get("error_description")
                 .or_else(|| body.get("error"))
@@ -1733,10 +1804,21 @@ impl GitHubCloudClient {
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid token response: {e}")))?;
+        let (status, headers, body) = read_github_json_response(
+            resp,
+            "failed to poll GitHub OAuth token",
+            "invalid token response",
+        )
+        .await?;
+
+        if !status.is_success() {
+            return Err(github_api_error_from_response(
+                status,
+                &headers,
+                &body,
+                "GitHub OAuth token polling failed",
+            ));
+        }
 
         if let Some(token) = body
             .get("access_token")
@@ -1777,6 +1859,11 @@ impl GitHubCloudClient {
         if trimmed.is_empty() {
             return Err(CloudSyncError::Auth("GitHub token is empty".into()));
         }
+        if trimmed.starts_with("github_pat_") {
+            return Err(CloudSyncError::Auth(
+                "Fine-grained GitHub Personal Access Tokens (`github_pat_...`) do not support GitHub Gists. Create a Classic Personal Access Token (`ghp_...`) with the `gist` scope instead.".into(),
+            ));
+        }
         let url = format!("{}/user", self.api_base);
         let resp = self
             .http_client()?
@@ -1788,18 +1875,14 @@ impl GitHubCloudClient {
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let status = resp.status();
-        let headers = resp.headers().clone();
+        let (status, headers, body) =
+            read_github_json_response(resp, "invalid GitHub token", "invalid user response")
+                .await?;
         // Classic OAuth / classic PAT responses expose `X-OAuth-Scopes`; fine-grained PATs omit it.
         let scopes_header = headers
             .get("x-oauth-scopes")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid user response: {e}")))?;
 
         if !status.is_success() {
             return Err(github_api_error_from_response(
@@ -1815,7 +1898,7 @@ impl GitHubCloudClient {
                 .split(',')
                 .map(str::trim)
                 .any(|s| s.eq_ignore_ascii_case("gist"));
-            if !scopes.trim().is_empty() && !has_gist {
+            if !has_gist {
                 return Err(CloudSyncError::MissingGistScope);
             }
         }
@@ -1851,6 +1934,25 @@ impl GitHubCloudClient {
         cached_vault_gist_id: Option<&str>,
         cached_key_gist_id: Option<&str>,
     ) -> Result<(Option<RemoteVaultGist>, Option<RemoteAutoUnlockKey>), CloudSyncError> {
+        self.fetch_vault_and_auto_key_with_options(
+            token,
+            cached_vault_gist_id,
+            cached_key_gist_id,
+            true,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::fetch_vault_and_auto_key`] that skips scanning for the companion
+    /// auto-unlock key gist when `need_auto_key` is `false` (manual passphrase mode), avoiding
+    /// up to 5 pages of `/gists` API calls on every login/sync.
+    pub async fn fetch_vault_and_auto_key_with_options(
+        &self,
+        token: &str,
+        cached_vault_gist_id: Option<&str>,
+        cached_key_gist_id: Option<&str>,
+        need_auto_key: bool,
+    ) -> Result<(Option<RemoteVaultGist>, Option<RemoteAutoUnlockKey>), CloudSyncError> {
         let mut vault = if let Some(gid) = cached_vault_gist_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1859,14 +1961,15 @@ impl GitHubCloudClient {
         } else {
             None
         };
-        let mut auto_key =
-            if let Some(kid) = cached_key_gist_id.map(str::trim).filter(|s| !s.is_empty()) {
-                self.fetch_auto_unlock_key_by_id(token, kid).await?
-            } else {
-                None
-            };
+        let mut auto_key = if need_auto_key
+            && let Some(kid) = cached_key_gist_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.fetch_auto_unlock_key_by_id(token, kid).await?
+        } else {
+            None
+        };
 
-        if vault.is_some() && auto_key.is_some() {
+        if vault.is_some() && (!need_auto_key || auto_key.is_some()) {
             return Ok((vault, auto_key));
         }
 
@@ -1883,12 +1986,12 @@ impl GitHubCloudClient {
                 .await
                 .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let list: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| CloudSyncError::Http(format!("invalid gists list response: {e}")))?;
+            let (status, headers, list) = read_github_json_response(
+                resp,
+                "failed to list gists",
+                "invalid gists list response",
+            )
+            .await?;
 
             if !status.is_success() {
                 return Err(github_api_error_from_response(
@@ -1912,10 +2015,13 @@ impl GitHubCloudClient {
                 if vault.is_none() && files.contains_key(CLOUD_VAULT_GIST_FILENAME) {
                     vault = self.fetch_gist_by_id(token, gid).await?;
                 }
-                if auto_key.is_none() && files.contains_key(CLOUD_VAULT_KEY_GIST_FILENAME) {
+                if need_auto_key
+                    && auto_key.is_none()
+                    && files.contains_key(CLOUD_VAULT_KEY_GIST_FILENAME)
+                {
                     auto_key = self.fetch_auto_unlock_key_by_id(token, gid).await?;
                 }
-                if vault.is_some() && auto_key.is_some() {
+                if vault.is_some() && (!need_auto_key || auto_key.is_some()) {
                     return Ok((vault, auto_key));
                 }
             }
@@ -1942,15 +2048,15 @@ impl GitHubCloudClient {
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let status = resp.status();
-        if status.as_u16() == 404 {
+        if resp.status().as_u16() == 404 {
             return Ok(None);
         }
-        let headers = resp.headers().clone();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid key gist response: {e}")))?;
+        let (status, headers, body) = read_github_json_response(
+            resp,
+            "failed to fetch auto-unlock key gist",
+            "invalid key gist response",
+        )
+        .await?;
 
         if !status.is_success() {
             return Err(github_api_error_from_response(
@@ -1986,10 +2092,7 @@ impl GitHubCloudClient {
                 .send()
                 .await
                 .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            raw_resp
-                .text()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?
+            read_github_raw_text_response(raw_resp, "failed to fetch truncated key gist").await?
         } else {
             file_obj
                 .get("content")
@@ -2045,12 +2148,12 @@ impl GitHubCloudClient {
                 .await
                 .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let list: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|e| CloudSyncError::Http(format!("invalid gists list response: {e}")))?;
+            let (status, headers, list) = read_github_json_response(
+                resp,
+                "failed to list gists",
+                "invalid gists list response",
+            )
+            .await?;
 
             if !status.is_success() {
                 return Err(github_api_error_from_response(
@@ -2129,22 +2232,19 @@ impl GitHubCloudClient {
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let status = resp.status();
-        if status.as_u16() == 304 {
+        if resp.status().as_u16() == 304 {
             return Ok(GistConditionalFetch::NotModified);
         }
-        if status.as_u16() == 404 {
+        if resp.status().as_u16() == 404 {
             return Ok(GistConditionalFetch::NotFound);
         }
-        let headers = resp.headers().clone();
+        let (status, headers, body) =
+            read_github_json_response(resp, "failed to fetch gist", "invalid gist response")
+                .await?;
         let etag = headers
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid gist response: {e}")))?;
 
         if !status.is_success() {
             return Err(github_api_error_from_response(
@@ -2186,10 +2286,7 @@ impl GitHubCloudClient {
                 .send()
                 .await
                 .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            raw_resp
-                .text()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?
+            read_github_raw_text_response(raw_resp, "failed to fetch truncated vault gist").await?
         } else {
             file_obj
                 .get("content")
@@ -2274,15 +2371,16 @@ impl GitHubCloudClient {
             return Box::pin(self.save_vault_gist_with_etag(token, None, envelope)).await;
         }
 
-        let headers = resp.headers().clone();
+        let (status, headers, body) = read_github_json_response(
+            resp,
+            "failed to save vault gist",
+            "invalid gist save response",
+        )
+        .await?;
         let etag = headers
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid gist save response: {e}")))?;
 
         if !status.is_success() {
             return Err(github_api_error_from_response(
@@ -2390,11 +2488,12 @@ impl GitHubCloudClient {
             return Box::pin(self.save_auto_unlock_key_gist(token, None, key)).await;
         }
 
-        let headers = resp.headers().clone();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| CloudSyncError::Http(format!("invalid key gist save response: {e}")))?;
+        let (status, headers, body) = read_github_json_response(
+            resp,
+            "failed to save auto-unlock key gist",
+            "invalid key gist save response",
+        )
+        .await?;
 
         if !status.is_success() {
             return Err(github_api_error_from_response(
@@ -2442,6 +2541,72 @@ impl GitHubCloudClient {
     }
 }
 
+async fn read_github_json_response(
+    resp: reqwest::Response,
+    error_fallback: &str,
+    parse_context: &str,
+) -> Result<
+    (
+        reqwest::StatusCode,
+        reqwest::header::HeaderMap,
+        serde_json::Value,
+    ),
+    CloudSyncError,
+> {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw_text = resp
+        .text()
+        .await
+        .map_err(|e| CloudSyncError::Http(e.to_string()))?;
+    match serde_json::from_str::<serde_json::Value>(&raw_text) {
+        Ok(val) => Ok((status, headers, val)),
+        Err(e) => {
+            if !status.is_success() {
+                let snippet: String = raw_text
+                    .split_whitespace()
+                    .take(24)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let fallback_msg = if snippet.is_empty() {
+                    error_fallback.to_string()
+                } else {
+                    format!("{error_fallback} ({snippet})")
+                };
+                return Err(github_api_error_from_response(
+                    status,
+                    &headers,
+                    &serde_json::Value::Null,
+                    &fallback_msg,
+                ));
+            }
+            Err(CloudSyncError::Http(format!("{parse_context}: {e}")))
+        }
+    }
+}
+
+async fn read_github_raw_text_response(
+    resp: reqwest::Response,
+    error_fallback: &str,
+) -> Result<String, CloudSyncError> {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| CloudSyncError::Http(e.to_string()))?;
+    if !status.is_success() {
+        let parsed = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+        return Err(github_api_error_from_response(
+            status,
+            &headers,
+            &parsed,
+            error_fallback,
+        ));
+    }
+    Ok(text)
+}
+
 fn parse_rate_limit_retry_after_secs(
     headers: &reqwest::header::HeaderMap,
     now_unix_secs: u64,
@@ -2472,6 +2637,8 @@ fn github_api_error_from_response(
 ) -> CloudSyncError {
     let message = body
         .get("message")
+        .or_else(|| body.get("error_description"))
+        .or_else(|| body.get("error"))
         .and_then(|v| v.as_str())
         .unwrap_or(fallback)
         .to_string();
@@ -2481,7 +2648,10 @@ fn github_api_error_from_response(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "0");
     let has_retry_after = headers.contains_key(reqwest::header::RETRY_AFTER);
-    let msg_rate_limited = message.to_ascii_lowercase().contains("rate limit");
+    let lower_msg = message.to_ascii_lowercase();
+    let msg_rate_limited = lower_msg.contains("rate limit")
+        || lower_msg.contains("abuse detection")
+        || lower_msg.contains("too many requests");
     if status_u16 == 429
         || (status_u16 == 403 && (remaining_zero || msg_rate_limited || has_retry_after))
     {
@@ -3441,5 +3611,125 @@ mod tests {
                 .and_then(|n| n.fleet_id.as_deref()),
             Some("fleet_upgrade_1")
         );
+    }
+
+    #[test]
+    fn cloud_sync_error_classification_and_abuse_detection() {
+        let abuse = github_api_error_from_response(
+            reqwest::StatusCode::FORBIDDEN,
+            &reqwest::header::HeaderMap::new(),
+            &serde_json::json!({
+                "message": "You have triggered an abuse detection mechanism and have been temporarily blocked."
+            }),
+            "fallback",
+        );
+        assert!(matches!(
+            abuse,
+            CloudSyncError::RateLimited { status: 403, .. }
+        ));
+        assert_eq!(abuse.error_kind(), CloudSyncErrorKind::RateLimited);
+        assert!(!abuse.is_auth_expired());
+        assert!(abuse.is_transient_poll_error());
+
+        let auth_err = CloudSyncError::GitHubApi {
+            status: 401,
+            message: "Bad credentials".into(),
+        };
+        assert_eq!(auth_err.error_kind(), CloudSyncErrorKind::AuthExpired);
+        assert!(auth_err.is_auth_expired());
+        assert!(!auth_err.is_transient_poll_error());
+
+        let net_err = CloudSyncError::Http("connection reset".into());
+        assert_eq!(net_err.error_kind(), CloudSyncErrorKind::Network);
+        assert!(net_err.is_transient_poll_error());
+    }
+
+    #[tokio::test]
+    async fn github_client_handles_html_429_and_validates_pat_scopes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock github");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let resp = if first_line.contains("/login/device/code")
+                    || first_line.contains("/login/oauth/access_token")
+                {
+                    let body = "<html>Rate limit page</html>";
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    // Classic PAT without `gist` scope
+                    let body = "{\"login\":\"octocat\"}";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nX-OAuth-Scopes: read:user\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let client = GitHubCloudClient::with_bases(&base, &base);
+
+        // 1. HTML 429 on start_device_flow maps cleanly to RateLimited (never JSON parse error)
+        //    (Retry-After: 45 is clamped to the 60s minimum safety floor)
+        let err_start = client
+            .start_device_flow("Iv1.testclient")
+            .await
+            .expect_err("429 should error");
+        assert!(matches!(
+            err_start,
+            CloudSyncError::RateLimited {
+                status: 429,
+                retry_after_secs: 60,
+                ..
+            }
+        ));
+
+        // 2. HTML 429 on poll_device_flow_once also maps cleanly to RateLimited
+        let err_poll = client
+            .poll_device_flow_once("Iv1.testclient", "dev_code_123")
+            .await
+            .expect_err("429 poll should error");
+        assert!(matches!(
+            err_poll,
+            CloudSyncError::RateLimited {
+                status: 429,
+                retry_after_secs: 60,
+                ..
+            }
+        ));
+        assert!(err_poll.is_transient_poll_error());
+
+        // 3. Fine-grained PAT (`github_pat_`) is rejected before any network call
+        let err_fg = client
+            .verify_token("github_pat_11ABCDEF0123456789")
+            .await
+            .expect_err("fine-grained PAT must be rejected");
+        assert!(matches!(err_fg, CloudSyncError::Auth(_)));
+        assert!(err_fg.to_string().contains("Fine-grained"));
+
+        // 4. Classic PAT missing `gist` scope is rejected with typed MissingGistScope error
+        let err_scope = client
+            .verify_token("ghp_1234567890abcdef")
+            .await
+            .expect_err("missing gist scope must be rejected");
+        assert!(matches!(err_scope, CloudSyncError::MissingGistScope));
+        assert!(err_scope.to_string().contains("gist"));
+
+        let _ = server.await;
     }
 }

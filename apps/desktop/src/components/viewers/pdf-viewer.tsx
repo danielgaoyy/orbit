@@ -9,10 +9,10 @@ import {
   Quote,
 } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger, SimpleTooltip } from "@/components/ui/overlays";
+import { downloadMediaFile } from "@/lib/download-media";
 import {
   base64ToBlobUrl,
   basenameOfPath,
-  downloadBlobUrl,
   estimatePdfPageCount,
   parsePdfPageCitation,
 } from "@/lib/media-utils";
@@ -125,8 +125,14 @@ export const PdfViewer = memo(function PdfViewer({
   };
 
   const handleDownload = () => {
-    if (!activeUrl) return;
-    downloadBlobUrl(activeUrl, displayName);
+    if (!activeUrl && !path) return;
+    void downloadMediaFile({
+      hostId: hostId ?? null,
+      cwd: cwd ?? null,
+      path: path ?? null,
+      url: activeUrl,
+      filename: displayName,
+    });
   };
 
   const handleSubmitCitation = (e: React.FormEvent) => {

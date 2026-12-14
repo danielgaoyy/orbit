@@ -3003,6 +3003,17 @@ export const en = {
   "settings.taskRoutingCustomSourceUrlPlaceholder": "Leave blank for Orbit default manifest",
   "settings.acpUpdate": "Update agent",
   "composer.refreshModels": "Refresh latest models",
+  "media.download": "Download",
+  "media.openFullscreen": "Open full screen",
+  "media.savedTo": "Saved {name}",
+  "media.downloadFailed": "Download failed: {error}",
+  "settings.cloudRateLimitWait": "GitHub rate limit reached. Try again in {seconds}s.",
+  "settings.cloudRateLimitNoReauth": "Your GitHub session is still valid — no need to sign in again.",
+  "settings.cloudPatFineGrainedUnsupported": "Fine-grained GitHub tokens (github_pat_...) do not support Gist API. Please create a Classic token with the `gist` scope.",
+  "settings.cloudSignInPat": "Sign in with Classic PAT (gist scope)",
+  "settings.cloudPatDesc": "Alternative to Device Flow if your network or browser blocks GitHub OAuth. Only requires the classic `gist` scope.",
+  "settings.cloudPatCreateLink": "Create classic token",
+  "settings.cloudPatConnect": "Connect with token",
 } as const;
 
 export type MessageKey = keyof typeof en;

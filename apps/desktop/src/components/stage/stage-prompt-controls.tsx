@@ -19,6 +19,7 @@ import {
   ChevronRight,
   Copy,
   Crosshair,
+  Download,
   FileCode2,
   FileDiff,
   FileImage,
@@ -30,6 +31,7 @@ import {
   GitFork,
   GitPullRequest,
   Globe,
+  Maximize2,
   MessageSquareText,
   Music,
   Quote,
@@ -47,6 +49,8 @@ import {
 import type { ImageLightboxItem } from "@/components/viewers/image-lightbox";
 import { resolveSemanticFileIcon } from "@/lib/semantic-file-icon";
 import { resolveSlashCommandIcon } from "@/lib/slash-command-icon";
+import { downloadMediaFile } from "@/lib/download-media";
+import { orbitIpc } from "@/lib/orbit-ipc";
 
 const LazyImageLightbox = lazy(() =>
   import("@/components/viewers/image-lightbox").then((m) => ({ default: m.ImageLightbox })),
@@ -294,6 +298,120 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
       <FileImage className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
       <span className="max-w-[180px] truncate font-medium">{badge.label}</span>
     </span>
+  );
+});
+
+const PromptVideoPreview = memo(function PromptVideoPreview({
+  badge,
+  hostId,
+  cwd,
+}: {
+  badge: PromptBadge;
+  hostId: string;
+  cwd: string;
+}) {
+  const { t } = useI18n();
+  const fileTarget = badge.path?.trim() || badge.label;
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!hostId || !fileTarget) {
+      setResolvedUrl(null);
+      return;
+    }
+    let cancelled = false;
+    setFailed(false);
+    void orbitIpc
+      .resolveMediaUrl(hostId, cwd, fileTarget)
+      .then((res) => {
+        if (!cancelled) {
+          setResolvedUrl(res?.url ?? null);
+          if (!res?.url) setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostId, cwd, fileTarget]);
+
+  const openViewer = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      orbitActions.openMediaPreview({
+        kind: "video",
+        filename: badge.label,
+        path: fileTarget,
+        hostId,
+        cwd,
+        localUrl: resolvedUrl,
+      });
+    },
+    [badge.label, fileTarget, hostId, cwd, resolvedUrl],
+  );
+
+  const handleDownload = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      void downloadMediaFile({
+        hostId,
+        cwd,
+        path: fileTarget,
+        url: resolvedUrl,
+        filename: badge.label,
+      });
+    },
+    [hostId, cwd, fileTarget, resolvedUrl, badge.label],
+  );
+
+  if (resolvedUrl && !failed) {
+    return (
+      <div className="group/pvid bg-surface-recessed relative w-fit max-w-[360px] overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
+        <video
+          src={resolvedUrl}
+          controls
+          playsInline
+          preload="metadata"
+          onError={() => setFailed(true)}
+          className="block max-h-[220px] max-w-full bg-black object-contain"
+        />
+        <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-90 transition-opacity group-hover/pvid:opacity-100">
+          <button
+            type="button"
+            onClick={handleDownload}
+            title={t("media.download")}
+            aria-label={t("media.download")}
+            className="orbit-press flex size-6 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+          >
+            <Download className="size-3" />
+          </button>
+          <button
+            type="button"
+            onClick={openViewer}
+            title={t("media.openFullscreen")}
+            aria-label={t("media.openFullscreen")}
+            className="orbit-press flex size-6 cursor-pointer items-center justify-center rounded-full bg-black/55 text-white/90 backdrop-blur-xs transition-colors hover:bg-black/75"
+          >
+            <Maximize2 className="size-3" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      title={t("stage.preview", { name: badge.label })}
+      onClick={openViewer}
+      className="text-ink-secondary hover:text-foreground inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-border-subtle bg-surface-recessed px-2.5 py-1 text-[13px] leading-[18px] transition-colors hover:border-border-strong hover:bg-accent"
+    >
+      <Film className="text-muted-foreground size-3.5 shrink-0 stroke-[1.75]" />
+      <span className="max-w-[180px] truncate font-mono font-medium">{badge.label}</span>
+    </button>
   );
 });
 
@@ -962,8 +1080,24 @@ export const UserPromptBubble = memo(function UserPromptBubble({
     () => badges.find((b) => b.kind === "slash") ?? null,
     [badges],
   );
+  const videoBadges = useMemo(
+    () =>
+      badges.filter(
+        (b) =>
+          b.kind === "video" ||
+          (b.kind === "file" && detectRichMediaKind(b.path || b.label) === "video"),
+      ),
+    [badges],
+  );
   const attachmentBadges = useMemo(
-    () => badges.filter((b) => b.kind !== "slash" && b.kind !== "image"),
+    () =>
+      badges.filter(
+        (b) =>
+          b.kind !== "slash" &&
+          b.kind !== "image" &&
+          b.kind !== "video" &&
+          !(b.kind === "file" && detectRichMediaKind(b.path || b.label) === "video"),
+      ),
     [badges],
   );
   const slashDirectiveLabel = slashBadge ? normalizeDirectiveLabel(slashBadge.label) : "";
@@ -976,7 +1110,10 @@ export const UserPromptBubble = memo(function UserPromptBubble({
       ? item.timestamp_ms
       : null;
 
-  if ((isSystemNoise && imageBadges.length === 0 && !hasBubbleContent) || (!hasBubbleContent && imageBadges.length === 0)) {
+  if (
+    (isSystemNoise && imageBadges.length === 0 && videoBadges.length === 0 && !hasBubbleContent) ||
+    (!hasBubbleContent && imageBadges.length === 0 && videoBadges.length === 0)
+  ) {
     return null;
   }
 
@@ -1063,6 +1200,24 @@ export const UserPromptBubble = memo(function UserPromptBubble({
               agentId={agentId}
               cwd={cwd || "~"}
               onPreviewImage={onPreviewImage}
+            />
+          ))}
+        </div>
+      )}
+
+      {videoBadges.length > 0 && (
+        <div
+          className={cn(
+            "flex max-w-[80%] flex-wrap justify-end gap-1.5 select-none",
+            hasBubbleContent && "mb-1.5",
+          )}
+        >
+          {videoBadges.map((badge, idx) => (
+            <PromptVideoPreview
+              key={`uvid-${badge.path ?? badge.label}-${idx}`}
+              badge={badge}
+              hostId={hostId}
+              cwd={cwd || "~"}
             />
           ))}
         </div>

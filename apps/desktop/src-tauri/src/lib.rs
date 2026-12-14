@@ -372,6 +372,7 @@ pub fn run() {
             workspace::get_workspace_files,
             workspace::read_workspace_file,
             workspace::resolve_media_url,
+            workspace::save_media_file,
             workspace::search_workspace_symbols,
             workspace::write_workspace_file,
             workspace::create_workspace_entry,

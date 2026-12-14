@@ -1,5 +1,7 @@
 //! Workspace lifecycle, files, boards, dev scripts, worktree handoff, instructions, path rules, memory, LSP, and FIM commands.
 
+use std::path::PathBuf;
+
 use orbit_client_core::app_core::WorkspaceFileView;
 use orbit_client_core::contract::{
     CreateWorkspaceEntryRequest, DeletePathRuleRequest, DeleteWorkspaceEntryRequest,
@@ -11,7 +13,9 @@ use orbit_client_core::contract::{
     UpsertProjectMemoryRequest, WorkspaceEntryMutationResultView, WorkspaceFileWriteResultView,
     WorkspaceSymbolsView, WriteWorkspaceFileRequest,
 };
-use orbit_client_core::desktop_ops::list_local_workspace_files;
+use orbit_client_core::desktop_ops::{
+    list_local_workspace_files, pick_local_save_file_with_title, resolve_user_downloads_dir,
+};
 use orbit_client_core::render::{HighlightedLineView, highlight_code_lines_capped};
 use orbit_protocol::{
     FimConfig, InlineEditInput, InlineEditResult, LspCodeAction, LspCompletionItem, LspDiagnostic,
@@ -110,6 +114,65 @@ core_blocking! {
 core_blocking_try! {
     resolve_media_url(host_id: String, cwd: String, path: String) -> MediaUrlView
         => |c| c.resolve_media_url(&host_id, &cwd, &path);
+}
+
+#[tauri::command]
+pub async fn save_media_file(
+    state: tauri::State<'_, crate::DesktopAppState>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: String,
+    suggested_filename: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let normalized = orbit_protocol::media::normalize_media_path_input(&path);
+    let clean_path = normalized.trim().to_string();
+    if clean_path.is_empty() {
+        return Err("File path cannot be empty".to_string());
+    }
+    let fallback_name = clean_path
+        .split('#')
+        .next()
+        .unwrap_or(&clean_path)
+        .split('?')
+        .next()
+        .unwrap_or(&clean_path)
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download")
+        .to_string();
+    let effective_name = suggested_filename
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let ext = PathBuf::from(&effective_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_string();
+    let start_dir = initial_dir
+        .or_else(|| resolve_user_downloads_dir().map(|p| p.to_string_lossy().to_string()));
+
+    let chosen = crate::commands::run_blocking_try("save_media_file_dialog", move || {
+        pick_local_save_file_with_title(&effective_name, &ext, start_dir.as_deref(), "Save File")
+    })
+    .await?;
+
+    let Some(target) = chosen else {
+        return Ok(None);
+    };
+    let dest_path = PathBuf::from(&target);
+    state
+        .core
+        .download_media_to_local_path_async(
+            host_id.as_deref().unwrap_or(""),
+            cwd.as_deref().unwrap_or(""),
+            &clean_path,
+            &dest_path,
+        )
+        .await?;
+    Ok(Some(target))
 }
 
 core_async! {

@@ -106,12 +106,14 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
   const syncedClientIdRef = useRef<string | null>(null);
   const [deviceLinkOpen, setDeviceLinkOpen] = useState(false);
   const [deviceLinkInput, setDeviceLinkInput] = useState("");
+  const [patOpen, setPatOpen] = useState(false);
+  const [patInput, setPatInput] = useState("");
   const [passphraseInput, setPassphraseInput] = useState("");
   const [confirmPassphraseInput, setConfirmPassphraseInput] = useState("");
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
   const { copiedKey: copiedFlag, copy: copyWithFeedback } = useCopyFeedback<"code" | "key" | "link" | "manual">(1800);
   const [manualCodeCopiedFor, setManualCodeCopiedFor] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<"github" | "link" | "unlock" | null>(null);
+  const [pendingAction, setPendingAction] = useState<"github" | "link" | "pat" | "unlock" | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [clearHostsOnLogout, setClearHostsOnLogout] = useState(false);
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
@@ -143,12 +145,14 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
     }
   }, [status?.github_client_id_override]);
 
+  const retryAfterUnixMs = status?.retry_after_unix_ms ?? null;
   useEffect(() => {
-    if (!deviceFlow) return;
+    const needsTick = Boolean(deviceFlow) || Boolean(retryAfterUnixMs && retryAfterUnixMs > Date.now());
+    if (!needsTick) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [deviceFlow?.device_code, deviceFlow?.expiresAtMs]);
+  }, [deviceFlow?.device_code, deviceFlow?.expiresAtMs, retryAfterUnixMs]);
 
   useEffect(() => { if (!busy) setPendingAction(null); }, [busy]);
 
@@ -182,7 +186,24 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
   const canStartGithubLogin = !needsCustomClientId || Boolean(clientIdInput.trim());
   const lastSynced = status?.last_synced_at_ms ? new Date(status.last_synced_at_ms).toLocaleString(locale) : t("settings.neverSynced");
   const displayError = localError ?? storeError ?? status?.last_error ?? null;
-  const isAuthExpiredError = Boolean(displayError && /401|bad credentials|expired|revoked|unauthorized/i.test(displayError));
+  const errorKind = status?.last_error_kind ?? null;
+  const isRateLimitedError =
+    errorKind === "rate_limited" ||
+    Boolean(displayError && /rate limit|abuse detection|429|too many requests/i.test(displayError));
+  const isAuthExpiredError =
+    !isRateLimitedError &&
+    (errorKind === "auth_expired" ||
+      Boolean(displayError && /401|bad credentials|revoked|unauthorized|missing.*gist/i.test(displayError)));
+  const retryCountdownSecs =
+    retryAfterUnixMs && retryAfterUnixMs > nowMs
+      ? Math.max(1, Math.ceil((retryAfterUnixMs - nowMs) / 1000))
+      : 0;
+  const displayErrorWithHint =
+    displayError && isRateLimitedError
+      ? retryCountdownSecs > 0
+        ? `${displayError} (${t("settings.cloudRateLimitWait", { seconds: retryCountdownSecs })})`
+        : `${displayError} (${t("settings.cloudRateLimitNoReauth")})`
+      : displayError;
 
   const trimmedPass = passphraseInput.trim();
   const trimmedConfirm = confirmPassphraseInput.trim();
@@ -272,6 +293,21 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
     setPendingAction("link");
     if (await orbitActions.importCloudSyncDeviceLinkUri(deviceLinkInput)) {
       setDeviceLinkInput(""); setDeviceLinkOpen(false);
+    }
+  };
+
+  const handlePatLogin = async () => {
+    setLocalError(null);
+    const trimmed = patInput.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith("github_pat_")) {
+      setLocalError(t("settings.cloudPatFineGrainedUnsupported"));
+      return;
+    }
+    setPendingAction("pat");
+    if (await orbitActions.loginCloudSyncWithToken(trimmed)) {
+      setPatInput("");
+      setPatOpen(false);
     }
   };
 
@@ -397,6 +433,52 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                 )}
               </div>
 
+              <Collapsible open={patOpen} onOpenChange={(next) => { setPatOpen(next); if (next) setLocalError(null); }}>
+                <CollapsibleTrigger className={cn("group/pat text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
+                  <KeyRound className="text-ink-muted size-[14px] shrink-0" />
+                  <span className="flex-1 font-medium">{t("settings.cloudSignInPat")}</span>
+                  <ChevronRight className="text-ink-muted size-[13px] shrink-0 transition-transform group-data-[panel-open]/pat:rotate-90" />
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <form className="flex flex-col gap-3 px-4 pt-1 pb-4" {...imeFormProps(() => { if (!busy && patInput.trim()) void handlePatLogin(); })}>
+                    <Field>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <FieldDescription className="text-ink-secondary text-[12px] leading-[1.45]">{t("settings.cloudPatDesc")}</FieldDescription>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="link"
+                          className="h-auto p-0"
+                          onClick={() =>
+                            void orbitIpc.openExternalBrowserUrl(
+                              "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync",
+                            )
+                          }
+                        >
+                          {t("settings.cloudPatCreateLink")}<ExternalLink data-icon="inline-end" />
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          disabled={busy}
+                          aria-label={t("settings.cloudSignInPat")}
+                          value={patInput}
+                          onChange={(e) => setPatInput(e.target.value)}
+                          placeholder="ghp_…"
+                          className="min-w-0 flex-1 font-mono"
+                        />
+                        <Button type="submit" variant="outline" size="sm" disabled={busy || !patInput.trim()}>
+                          {busy && pendingAction === "pat" && <OrbitSpinner size={13} />}
+                          {t("settings.cloudPatConnect")}
+                        </Button>
+                      </div>
+                    </Field>
+                  </form>
+                </CollapsibleContent>
+              </Collapsible>
+
               <Collapsible open={deviceLinkOpen} onOpenChange={(next) => { setDeviceLinkOpen(next); if (next) setLocalError(null); }}>
                 <CollapsibleTrigger className={cn("group/link text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
                   <Link2 className="text-ink-muted size-[14px] shrink-0" />
@@ -461,12 +543,18 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       )}
 
       <SettingErrorBanner
-        message={displayError}
+        message={displayErrorWithHint}
         action={
-          displayError && (state === "error" || isAuthExpiredError) && !deviceFlow ? (
-            <Button variant="outline" size="sm" disabled={busy || !canStartGithubLogin} onClick={() => void handleStartDeviceLogin()}>
-              {t("settings.signInGithub")}
-            </Button>
+          displayError && !deviceFlow ? (
+            isRateLimitedError ? undefined : isAuthExpiredError ? (
+              <Button variant="outline" size="sm" disabled={busy || !canStartGithubLogin} onClick={() => void handleStartDeviceLogin()}>
+                {t("settings.signInGithub")}
+              </Button>
+            ) : unlocked ? (
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => void orbitActions.syncCloudNow()}>
+                {t("common.retry")}
+              </Button>
+            ) : undefined
           ) : undefined
         }
       />

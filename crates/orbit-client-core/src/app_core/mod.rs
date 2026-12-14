@@ -117,7 +117,7 @@ use crate::{
 const CLOUD_AUTO_SYNC_URGENT_DEBOUNCE_MS: u64 = 1_500;
 const CLOUD_AUTO_SYNC_URGENT_MIN_INTERVAL_MS: u64 = 5_000;
 const CLOUD_AUTO_SYNC_THROTTLED_MIN_INTERVAL_MS: u64 = 30_000;
-const CLOUD_SYNC_ETAG_POLL_INTERVAL_SECS: u64 = 30;
+const CLOUD_SYNC_ETAG_POLL_INTERVAL_SECS: u64 = 120;
 const MAX_PENDING_GIT_DIFF_REQUESTS: usize = 512;
 const MAX_PENDING_GIT_STATUS_REQUESTS: usize = 256;
 const KV_LOCAL_FLEET_ID: &str = "orbit_local_fleet_id_v1";
@@ -1158,8 +1158,19 @@ impl OrbitAppCore {
         }
         if !core.is_ephemeral_memory {
             let _ = core.store.prune_stale_outbox(7 * 24 * 60 * 60 * 1000);
+            let boot_cfg = load_sync_config_from_store(&core.store);
+            if let Some(until_ms) = boot_cfg.backoff_until_ms
+                && until_ms > 0
+            {
+                core.cloud_sync_backoff_until_ms
+                    .fetch_max(until_ms as u64, Ordering::SeqCst);
+            }
+            core.refresh_cloud_sync_poll_eligible(&boot_cfg);
             core.spawn_cloud_sync_etag_poller();
-            if core.store.cloud_dirty_revision().ok().flatten().is_some() {
+            if core.store.cloud_dirty_revision().ok().flatten().is_some()
+                && boot_cfg.last_error_kind
+                    != Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired)
+            {
                 core.schedule_cloud_auto_sync(false);
             }
         }
@@ -1279,7 +1290,8 @@ impl OrbitAppCore {
         let eligible = cfg.auto_sync_enabled
             && cfg.is_signed_in()
             && cfg.derived_key().is_some()
-            && cfg.gist_id.is_some();
+            && cfg.gist_id.is_some()
+            && cfg.last_error_kind != Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired);
         self.cloud_sync_poll_eligible
             .store(eligible, Ordering::Relaxed);
     }

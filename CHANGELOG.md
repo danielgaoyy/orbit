@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.23] - 2026-12-14
+
+### Fixed
+- Fixed secondary Antigravity personal Google OAuth account sign-in, status verification, quota probing, fingerprinting, and isolated ACP sessions on `agy` 1.5+: added unified OAuth token resolution (`antigravity-oauth-token-unified` alongside legacy `antigravity-oauth-token`), forced cross-platform file-backed token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, allowlisted in Windows `orbit-shim` sandbox filtering), refreshed `antigravity-keyring-unavailable` mtime to prevent 1-hour keyring fallback, preserved Linux D-Bus Secret Service blocking on short-lived CLI commands, and avoided slow `/usage` stalls on explicitly revoked/expired credentials ([#252](https://github.com/danielgaoyy/orbit/pull/252)).
+
+---
+
 ## [0.15.22] - 2026-12-14
 
 ### Changed

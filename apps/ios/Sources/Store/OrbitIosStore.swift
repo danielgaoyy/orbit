@@ -10547,7 +10547,7 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - Fleet Daemon Version & One-Click Over-the-Wire Update
 
     public var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.15.22"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.15.23"
     }
 
     public func isHostProtocolBehind(_ host: FfiHostCard) -> Bool {

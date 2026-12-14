@@ -2316,6 +2316,26 @@ pub(super) fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &m
             agent.queued_prompts = reordered;
         }
     }
+    if !agent.queued_prompts.is_empty() {
+        let pruned_opt_prompt = state.timelines.get_mut(ag_id).is_some_and(|list| {
+            let before_len = list.len();
+            list.retain_local(|ev| {
+                !matches!(
+                    &ev.payload,
+                    TimelinePayload::UserPrompt { message_id, .. }
+                        if !message_id.is_empty()
+                            && agent
+                                .queued_prompts
+                                .iter()
+                                .any(|q| q.queue_id.as_str() == message_id.as_str())
+                )
+            });
+            list.len() != before_len
+        });
+        if pruned_opt_prompt {
+            state.mark_stage_dirty(ag_id, 0, true);
+        }
+    }
 }
 
 pub(super) fn clear_pending_queue_op_by_req(

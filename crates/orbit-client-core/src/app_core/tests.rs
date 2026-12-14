@@ -26682,6 +26682,516 @@ fn coalesce_timeline_out_of_order_optimistic_commit_preserves_seq_order() {
 }
 
 #[test]
+fn backfill_sort_does_not_downgrade_or_duplicate_committed_turn_one_prompt() {
+    let now = Utc::now();
+    let mut combined = vec![
+        // Client local optimistic Turn 1 prompt still in memory when backfill runs
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "First turn message".into(),
+                badges: Vec::new(),
+            },
+        },
+        // Authoritative server timeline: Turn 1 + reply + background finish wakeup + latest reply
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "First turn message".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "First reply".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 3,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t_wake".into()),
+            timestamp: now,
+            payload: TimelinePayload::AgentMessage {
+                message_id: "am_wake_1".into(),
+                kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                source_agent_id: Some("ag_worker".into()),
+                source_host_id: None,
+                source_title: Some("Worker".into()),
+                event: Some("finished".into()),
+                text: "Worker finished.".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: Some("t_wake".into()),
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        },
+        TimelineEvent {
+            seq: 4,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t_wake".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m2".into(),
+                text: "Checking furnace...".into(),
+                streaming: false,
+            },
+        },
+    ];
+
+    // Mirrors `TimelineCatchup` (`is_backfill`) and `CachedTimeline::prepend_older` slow path.
+    combined.sort_by_key(|e| (e.seq == 0, e.seq));
+    let mut rebuilt = Vec::with_capacity(combined.len());
+    for ev in combined {
+        coalesce_or_push_timeline(&mut rebuilt, ev);
+    }
+
+    let seqs: Vec<u64> = rebuilt.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    let prompt_count = rebuilt
+        .iter()
+        .filter(|e| matches!(e.payload, TimelinePayload::UserPrompt { .. }))
+        .count();
+    assert_eq!(prompt_count, 1);
+
+    // Subsequent live event must append after latest reply, never ahead of Turn 1.
+    coalesce_or_push_timeline(
+        &mut rebuilt,
+        TimelineEvent {
+            seq: 5,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t_wake".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m3".into(),
+                text: "All done.".into(),
+                streaming: false,
+            },
+        },
+    );
+    let seqs_after_live: Vec<u64> = rebuilt.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs_after_live, vec![1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn coalesce_timeline_dedups_server_queued_prefix_and_create_agent_opt_prompt() {
+    let now = Utc::now();
+
+    // 1. Reverse backfill order with daemon `u_q_` server-queue prefix rewrite:
+    //    client sent `u_turn1`, daemon queued & committed `u_q_u_turn1`.
+    let queued_backfill = vec![
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_q_u_turn1".into(),
+                text: "First turn".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Reply 1".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "First turn".into(),
+                badges: Vec::new(),
+            },
+        },
+    ];
+    let mut rebuilt_queued = Vec::new();
+    for ev in queued_backfill {
+        coalesce_or_push_timeline(&mut rebuilt_queued, ev);
+    }
+    assert_eq!(
+        rebuilt_queued.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // 2. Forward live order with daemon `u_q_` server-queue prefix rewrite.
+    let mut live_queued = Vec::new();
+    coalesce_or_push_timeline(
+        &mut live_queued,
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn2".into(),
+                text: "Second turn".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    coalesce_or_push_timeline(
+        &mut live_queued,
+        TimelineEvent {
+            seq: 5,
+            epoch: 1,
+            agent_id: "ag_pa".into(),
+            turn_id: Some("t2".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_q_u_turn2".into(),
+                text: "Second turn".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(
+        live_queued.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![5]
+    );
+
+    // 3. Reverse backfill order for `create_agent_with_profile` (`opt_msg_` vs daemon `u_...`).
+    let mut create_rebuilt = Vec::new();
+    for ev in [
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_new".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_server_generated".into(),
+                text: "Initial prompt".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag_new".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Initial reply".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_new".into(),
+            turn_id: None,
+            timestamp: now - chrono::Duration::seconds(30),
+            payload: TimelinePayload::UserPrompt {
+                message_id: "opt_msg_req_1".into(),
+                text: "Initial prompt".into(),
+                badges: Vec::new(),
+            },
+        },
+    ] {
+        coalesce_or_push_timeline(&mut create_rebuilt, ev);
+    }
+    assert_eq!(
+        create_rebuilt.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // 4. Intentional repeated text in a later turn with a fresh client `u_` message_id
+    //    outside the short fallback window MUST NOT be dropped.
+    let mut repeated = Vec::new();
+    for ev in [
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_rep".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now - chrono::Duration::seconds(60),
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_old".into(),
+                text: "continue".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_rep".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_new".into(),
+                text: "continue".into(),
+                badges: Vec::new(),
+            },
+        },
+    ] {
+        coalesce_or_push_timeline(&mut repeated, ev);
+    }
+    assert_eq!(
+        repeated.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 0]
+    );
+}
+
+#[test]
+fn coalesce_timeline_places_out_of_order_seq_one_prompt_monotonically() {
+    let now = Utc::now();
+
+    // 1. Out-of-order `seq = 1` matching a trailing `seq == 0` optimistic slot after higher-seq
+    //    turn replies must move ahead of `seq = 2..4`, never overwrite in place at the bottom.
+    let mut with_opt = vec![
+        TimelineEvent {
+            seq: 2,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "Reply 1".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 3,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: Some("t2".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn2".into(),
+                text: "Turn 2".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 4,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: Some("t2".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m2".into(),
+                text: "Reply 2".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 0,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: None,
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "Turn 1".into(),
+                badges: Vec::new(),
+            },
+        },
+    ];
+    coalesce_or_push_timeline(
+        &mut with_opt,
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "Turn 1".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(
+        with_opt.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+
+    // 2. Unmatched out-of-order `seq = 1` arriving after `seq = 2..4` must insert at index 0.
+    let mut without_opt = with_opt[1..].to_vec();
+    coalesce_or_push_timeline(
+        &mut without_opt,
+        TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_ooo".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_turn1".into(),
+                text: "Turn 1".into(),
+                badges: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(
+        without_opt.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn reconcile_pending_queue_ops_prunes_optimistic_prompt_redirected_to_server_queue() {
+    let now = Utc::now();
+    let mut state = HostMemoryState::new(SavedHostProfile {
+        host_id: "h_pa_q".into(),
+        hostname: "pa-box".into(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::Auto,
+        remote_daemon_port: 7474,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: "pk".into(),
+        direct_endpoints: vec![],
+        relay_url: None,
+        pairing_secret: String::new(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::OnlineDirect,
+    });
+
+    let mut tl = CachedTimeline::default();
+    tl.push(TimelineEvent {
+        seq: 1,
+        epoch: 1,
+        agent_id: "ag_pa".into(),
+        turn_id: Some("t1".into()),
+        timestamp: now,
+        payload: TimelinePayload::UserPrompt {
+            message_id: "u_committed".into(),
+            text: "Committed turn".into(),
+            badges: Vec::new(),
+        },
+    });
+    tl.push(TimelineEvent {
+        seq: 0,
+        epoch: 1,
+        agent_id: "ag_pa".into(),
+        turn_id: None,
+        timestamp: now,
+        payload: TimelinePayload::UserPrompt {
+            message_id: "u_pa_busy".into(),
+            text: "Redirected to queue".into(),
+            badges: Vec::new(),
+        },
+    });
+    tl.push(TimelineEvent {
+        seq: 0,
+        epoch: 1,
+        agent_id: "ag_pa".into(),
+        turn_id: None,
+        timestamp: now,
+        payload: TimelinePayload::UserPrompt {
+            message_id: "u_other_inflight".into(),
+            text: "Still sending".into(),
+            badges: Vec::new(),
+        },
+    });
+    state.timelines.insert("ag_pa".into(), tl);
+
+    let mut agent = AgentSummary {
+        agent_id: "ag_pa".into(),
+        workspace_id: "ws_pa".into(),
+        cwd: "/tmp/ws_pa".into(),
+        title: "Personal Agent".into(),
+        provider: ProviderKind::ClaudeCode,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Default,
+        status: AgentStatus::Running {
+            turn_id: "t1".into(),
+        },
+        parent_agent_id: None,
+        parent_host_id: None,
+        latest_seq: 1,
+        timeline_epoch: 1,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: None,
+        queued_prompts: vec![QueuedPromptView {
+            queue_id: "u_pa_busy".into(),
+            display_text: "Redirected to queue".into(),
+            badges: Vec::new(),
+            created_at: now,
+        }],
+        read_seq: 1,
+        is_pinned: true,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+
+    reconcile_pending_queue_ops(&mut state, &mut agent);
+
+    let remaining_ids: Vec<&str> = state
+        .timelines
+        .get("ag_pa")
+        .expect("timeline present")
+        .iter()
+        .filter_map(|ev| match &ev.payload {
+            TimelinePayload::UserPrompt { message_id, .. } => Some(message_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(remaining_ids, vec!["u_committed", "u_other_inflight"]);
+    assert!(state.stage_dirty.contains_key("ag_pa"));
+}
+
+#[test]
 fn prepend_older_reuses_suffix_arcs_and_stamps_exact_turn_indices() {
     let now = Utc::now();
     let mut list = CachedTimeline::default();

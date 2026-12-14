@@ -1134,6 +1134,12 @@ pub(crate) fn is_pending_optimistic_prompt(ev: &TimelineEvent) -> bool {
     ev.seq == 0 && matches!(ev.payload, TimelinePayload::UserPrompt { .. })
 }
 
+fn user_prompt_ids_match(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.strip_prefix("u_q_") == Some(b) || b.strip_prefix("u_q_") == Some(a))
+}
+
 pub(crate) fn coalesce_timeline_slice(events: &[TimelineEvent]) -> Vec<TimelineEvent> {
     let mut coalesced = Vec::with_capacity(events.len());
     for ev in events {
@@ -1242,16 +1248,94 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
         0
     };
 
+    let incoming_seq = incoming.seq;
+    let incoming_ts = incoming.timestamp;
     match &mut incoming.payload {
         TimelinePayload::UserPrompt {
             text: inc_text,
             message_id: inc_mid,
             ..
         } => {
-            if incoming.seq > 0 {
-                // Replace optimistic `seq == 0` UserPrompt with matching message_id first, then text,
-                // keeping strictly monotonic `seq` ordering (never leaving a committed prompt after
-                // an earlier orphaned `seq == 0` local entry or higher-seq events).
+            if incoming_seq == 0 {
+                // Never allow a local optimistic `seq == 0` UserPrompt to downgrade an already
+                // committed `seq > 0` UserPrompt or duplicate it at the tail during `is_backfill`
+                // / `prepend_older` rebuilds (which sort `seq > 0` ahead of `seq == 0`).
+                let inc_trimmed = inc_text.trim();
+                let allow_text_fallback = inc_mid.is_empty() || inc_mid.starts_with("opt_msg_");
+                if let Some(idx) = list.iter().position(|ev| {
+                    let ev = ev.as_event();
+                    ev.seq > 0
+                        && matches!(
+                            &ev.payload,
+                            TimelinePayload::UserPrompt {
+                                message_id, text, ..
+                            } if user_prompt_ids_match(message_id.as_str(), inc_mid.as_str())
+                                || (!inc_trimmed.is_empty()
+                                    && text.trim() == inc_trimmed
+                                    && (allow_text_fallback
+                                        || (ev.timestamp - incoming_ts).num_seconds().abs() <= 5))
+                        )
+                }) {
+                    return idx;
+                }
+                if !inc_mid.is_empty()
+                    && let Some(idx) = list.iter().position(|ev| {
+                        let ev = ev.as_event();
+                        ev.seq == 0
+                            && matches!(
+                                &ev.payload,
+                                TimelinePayload::UserPrompt { message_id, .. }
+                                    if user_prompt_ids_match(message_id.as_str(), inc_mid.as_str())
+                            )
+                    })
+                {
+                    list[idx] = T::from_event(incoming);
+                    return idx;
+                }
+            } else {
+                // 1. If a committed (`seq > 0`) UserPrompt with matching `message_id` already
+                //    exists, update it in place and prune any lingering optimistic `seq == 0`
+                //    duplicate for the same prompt.
+                if !inc_mid.is_empty()
+                    && let Some(idx) = list.iter().position(|ev| {
+                        let ev = ev.as_event();
+                        ev.seq > 0
+                            && matches!(
+                                &ev.payload,
+                                TimelinePayload::UserPrompt { message_id, .. }
+                                    if user_prompt_ids_match(message_id.as_str(), inc_mid.as_str())
+                            )
+                    })
+                {
+                    let inc_mid_owned = inc_mid.clone();
+                    list[idx] = T::from_event(incoming);
+                    let mut adjusted_idx = idx;
+                    let mut i = 0;
+                    while i < list.len() {
+                        let is_stale_opt = i != adjusted_idx
+                            && list[i].as_event().seq == 0
+                            && matches!(
+                                &list[i].as_event().payload,
+                                TimelinePayload::UserPrompt { message_id, .. }
+                                    if user_prompt_ids_match(
+                                        message_id.as_str(),
+                                        inc_mid_owned.as_str()
+                                    )
+                            );
+                        if is_stale_opt {
+                            list.remove(i);
+                            if i < adjusted_idx {
+                                adjusted_idx -= 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    return adjusted_idx;
+                }
+                // 2. Replace optimistic `seq == 0` UserPrompt with matching message_id (including
+                //    daemon `u_q_` server-queue prefix) first, then text fallback, keeping
+                //    committed events ahead of orphaned `seq == 0` entries and later turn bodies.
                 let matched_idx = (!inc_mid.is_empty())
                     .then(|| {
                         list.iter().position(|ev| {
@@ -1259,7 +1343,11 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
                             ev.seq == 0
                                 && matches!(
                                     &ev.payload,
-                                    TimelinePayload::UserPrompt { message_id, .. } if message_id == inc_mid
+                                    TimelinePayload::UserPrompt { message_id, .. }
+                                        if user_prompt_ids_match(
+                                            message_id.as_str(),
+                                            inc_mid.as_str()
+                                        )
                                 )
                         })
                     })
@@ -1270,18 +1358,26 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
                             ev.seq == 0
                                 && matches!(
                                     &ev.payload,
-                                    TimelinePayload::UserPrompt { text, .. } if text.trim() == inc_text.trim()
+                                    TimelinePayload::UserPrompt { text, .. }
+                                        if text.trim() == inc_text.trim()
                                 )
                         })
                     });
                 if let Some(idx) = matched_idx {
-                    let preceding_needs_reorder =
-                        list[..idx].iter().any(|ev| ev.as_event().seq == 0);
+                    let preceding_needs_reorder = list[..idx].iter().any(|ev| {
+                        let ev = ev.as_event();
+                        ev.seq == 0
+                            || (ev.seq > incoming_seq
+                                && !matches!(ev.payload, TimelinePayload::UserPrompt { .. }))
+                    });
                     if preceding_needs_reorder {
                         list.remove(idx);
                         let insert_idx = list
                             .iter()
-                            .position(|ev| ev.as_event().seq == 0)
+                            .position(|ev| {
+                                let ev = ev.as_event();
+                                ev.seq == 0 || ev.seq > incoming_seq
+                            })
                             .unwrap_or(list.len());
                         list.insert(insert_idx, T::from_event(incoming));
                         return insert_idx;
@@ -1289,17 +1385,6 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
                     list[idx] = T::from_event(incoming);
                     return idx;
                 }
-            }
-            if !inc_mid.is_empty()
-                && let Some((idx, dup_slot)) = list.iter_mut().enumerate().find(|(_, ev)| {
-                    matches!(
-                        &ev.as_event().payload,
-                        TimelinePayload::UserPrompt { message_id, .. } if message_id == inc_mid
-                    )
-                })
-            {
-                *dup_slot = T::from_event(incoming);
-                return idx;
             }
         }
         TimelinePayload::AssistantMessage {
@@ -1467,7 +1552,10 @@ fn coalesce_or_push_timeline_slot<T: TimelineEventSlot>(
             *same_seq = T::from_event(incoming);
             return idx;
         }
-        if let Some(insert_idx) = list.iter().position(|ev| ev.as_event().seq == 0) {
+        if let Some(insert_idx) = list.iter().position(|ev| {
+            let ev = ev.as_event();
+            ev.seq == 0 || ev.seq > incoming.seq
+        }) {
             list.insert(insert_idx, T::from_event(incoming));
             return insert_idx;
         }

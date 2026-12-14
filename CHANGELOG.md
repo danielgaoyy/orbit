@@ -10,6 +10,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.22] - 2026-12-14
+
+### Changed
+- Polished HarmonyOS NEXT mobile UX: consolidated header workspace tools into a native menu (`dot_grid_2x2`), suppressed cold-start compact side-panel overlays, refined Composer Gestalt and destructive action safeguards, removed sidebar conversation left-swipe actions while applying semantic warning color to long-press Archive, and aligned `/btw` Side Question overlays with full Main Stage & Composer parity (including `+` popover, Provider/Model/Thinking Effort slider, Fast Mode toggle, and live streaming) ([#250](https://github.com/danielgaoyy/orbit/pull/250)).
+- Removed the floating top older-history loading capsule in HarmonyOS Stage views and eliminated scrolling/pagination jank across 90Hz real-device traces: fixed programmatic scroll-drift teleports during anchor restoration, added in-place boundary head-turn re-keying and stable `worked:<itemKey>` row keys, eliminated `@Trace` `ArrayProxy` storms on stage viewmodels, added a settled-item patch fast path, added a collapsed `StageStepGroupRow` fast path, deferred off-screen `FleetSidebar` updates while closed, and memoized `AdaptiveWorkspace` subagent summaries ([#250](https://github.com/danielgaoyy/orbit/pull/250)).
+
+### Fixed
+- Restored consistent vertical section spacing on the HarmonyOS Cloud Sync settings page ([#250](https://github.com/danielgaoyy/orbit/pull/250)).
+
+---
+
 ## [0.15.21] - 2026-12-14
 
 ### Changed

@@ -11147,6 +11147,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert peer sub");
     let work_a = AgentOrchestrator::compute_pending_async_work_in_store(
@@ -11176,6 +11177,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: true,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert self sub");
     store
@@ -11187,6 +11189,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: true,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert missing sub");
     assert!(
@@ -11210,6 +11213,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert owned sub");
     let work_with_sub = AgentOrchestrator::compute_pending_async_work_in_store(
@@ -11232,6 +11236,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: true,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert router sub");
     assert!(
@@ -11259,6 +11264,7 @@ async fn sibling_peer_finish_subscription_does_not_mark_idle_caller_working_whil
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("insert remote sub");
     assert!(
@@ -11304,6 +11310,7 @@ async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pen
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("fs_12");
     store
@@ -11315,6 +11322,7 @@ async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pen
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("fs_21");
     assert!(
@@ -11366,6 +11374,7 @@ async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pen
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: now,
+                min_settled_seq: None,
             })
             .expect("insert cycle edge");
     }
@@ -11424,6 +11433,7 @@ async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pen
             require_parent_owner: true,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("dag rm");
     store
@@ -11435,6 +11445,7 @@ async fn cyclic_finish_subscriptions_break_cleanly_while_acyclic_chains_stay_pen
             require_parent_owner: true,
             delivered_perm_ids: Vec::new(),
             created_at: now,
+            min_settled_seq: None,
         })
         .expect("dag ml");
     assert!(
@@ -11695,6 +11706,113 @@ async fn structured_waiting_on_counts_timers_subagents_and_excludes_handoff_grac
             goals: 0,
         }),
         "mixed waiting:3 background tasks with 2 timers + 1 bg task must NOT double-count"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn subagent_max_duration_watchdog_disarms_after_initial_turn_settles() {
+    let (tmp, store, orch) = test_orchestrator("max_dur_disarm").await;
+    let cwd = tmp.to_string_lossy().to_string();
+    seed_settlement_workspace(&store, "ws_md", &cwd);
+
+    // Worker 1 finishes Turn 1 quickly (Idle) and starts Turn 2 on the SAME launch generation:
+    // Turn 1's watchdog MUST have disarmed at Idle and MUST NOT kill Turn 2.
+    let mut w1 = make_settlement_test_agent(
+        "ag_md_reuse",
+        "ws_md",
+        &cwd,
+        AgentStatus::Initializing,
+        None,
+    );
+    store.upsert_agent(&w1, None).expect("upsert w1");
+    let g1 = orch.bump_generation("ag_md_reuse").await;
+    let mut rx1 = orch.broadcast_tx.subscribe();
+    let orch_wd1 = Arc::clone(&orch);
+    let wd1 = tokio::spawn(async move {
+        orch_wd1
+            .run_subagent_max_duration_watchdog(
+                "ag_md_reuse",
+                g1,
+                Duration::from_millis(120),
+                120,
+                &mut rx1,
+            )
+            .await;
+    });
+
+    // Boot Idle -> Turn 1 Running -> Turn 1 Idle (disarms watchdog!)
+    for status in [
+        AgentStatus::Idle,
+        AgentStatus::Running {
+            turn_id: "t1".into(),
+        },
+        AgentStatus::Idle,
+    ] {
+        w1.status = status;
+        store.upsert_agent(&w1, None).expect("update w1");
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(w1.clone()));
+    }
+    tokio::time::timeout(Duration::from_secs(1), wd1)
+        .await
+        .expect("watchdog must disarm immediately once Turn 1 settles to Idle")
+        .expect("wd1 join");
+
+    // Turn 2 runs past the original 120ms budget on the same generation and stays Running.
+    w1.status = AgentStatus::Running {
+        turn_id: "t2".into(),
+    };
+    store.upsert_agent(&w1, None).expect("start t2");
+    let _ = orch
+        .broadcast_tx
+        .send(DaemonBroadcast::AgentUpdated(w1.clone()));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let w1_now = store
+        .get_agent("ag_md_reuse")
+        .expect("get w1")
+        .expect("some");
+    assert!(
+        matches!(w1_now.status, AgentStatus::Running { ref turn_id } if turn_id == "t2"),
+        "Turn 2 on reused driver must not be killed by Turn 1's disarmed watchdog: {:?}",
+        w1_now.status
+    );
+
+    // Worker 2 stays stuck Running in Turn 1 past its 80ms budget: watchdog MUST mark Error.
+    let w2 = make_settlement_test_agent(
+        "ag_md_stuck",
+        "ws_md",
+        &cwd,
+        AgentStatus::Running {
+            turn_id: "t_stuck".into(),
+        },
+        None,
+    );
+    store.upsert_agent(&w2, None).expect("upsert w2");
+    let g2 = orch.bump_generation("ag_md_stuck").await;
+    let mut rx2 = orch.broadcast_tx.subscribe();
+    orch.run_subagent_max_duration_watchdog(
+        "ag_md_stuck",
+        g2,
+        Duration::from_millis(80),
+        80,
+        &mut rx2,
+    )
+    .await;
+    let w2_now = store
+        .get_agent("ag_md_stuck")
+        .expect("get w2")
+        .expect("some");
+    assert!(
+        matches!(
+            w2_now.status,
+            AgentStatus::Error { ref message, recoverable: true }
+                if message == "Subagent timed out after 80s"
+        ),
+        "Turn 1 exceeding max_duration_secs must still time out cleanly: {:?}",
+        w2_now.status
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

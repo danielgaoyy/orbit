@@ -2654,5 +2654,267 @@ async fn scenario_16_subagent_lifecycle_admission_depth_and_remote_kill() {
     drop(client_a);
 }
 
+// ============================================================================
+// Scenario 17: Resuming Errored Subagents (`send_agent_prompt` Local Async,
+//              Inline `wait=true`, and Cross-Host Remote) Must Never Emit Stale
+//              Duplicate Error Notifications or Drop Final Completion Reports
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_17_resume_errored_subagent_no_stale_error_echo_and_wait_barrier_parity() {
+    ensure_mock_claude_installed();
+    let home_a = new_temp_dir("s17_a");
+    let home_b = new_temp_dir("s17_b");
+    let repo_a = new_temp_dir("s17_ra");
+    let repo_b = new_temp_dir("s17_rb");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let (addr_a, rt_a) = spawn_embedded_daemon(home_a.to_path_buf(), None)
+        .await
+        .expect("daemon A");
+    let (addr_b, rt_b) = spawn_embedded_daemon(home_b.to_path_buf(), None)
+        .await
+        .expect("daemon B");
+    add_peer_and_wait_online(&rt_a, &rt_b, addr_b, "Peer-B").await;
+
+    let client_a = connect_direct_daemon(addr_a, &rt_a).await;
+    let root = create_agent_rpc(
+        &client_a,
+        &repo_a.to_string_lossy(),
+        "[MOCK:ECHO] s17-root-ready",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            rt_a.store
+                .get_agent(&root.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq > 0)
+        },
+        "root must be ready",
+    )
+    .await;
+
+    let count_finish_notes = |child_id: &str| -> (usize, usize) {
+        let (evs, _) = rt_a
+            .store
+            .fetch_timeline_tail_budgeted(&root.agent_id, 200, usize::MAX)
+            .unwrap_or_default();
+        let mut errored = 0usize;
+        let mut finished = 0usize;
+        for ev in evs {
+            if let TimelinePayload::AgentMessage {
+                kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                source_agent_id,
+                event,
+                ..
+            } = ev.payload
+                && source_agent_id.as_deref() == Some(child_id)
+            {
+                match event.as_deref() {
+                    Some("errored") => errored += 1,
+                    Some("finished") => finished += 1,
+                    _ => {}
+                }
+            }
+        }
+        (errored, finished)
+    };
+
+    // 1. Local async `send_agent_prompt` (`notify_on_finish: true`) resuming an `Error` subagent:
+    //    must deliver ZERO stale duplicate `errored` notifications and deliver the real `finished`
+    //    notification once Turn 2 completes!
+    let w_local = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "S17 Local Resumed Worker",
+            "initial_prompt": "[MOCK:FAIL_TURN]",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || count_finish_notes(&w_local) == (1, 0),
+        "parent must receive initial real errored notification for local subagent",
+    )
+    .await;
+    assert!(
+        matches!(
+            rt_a.store
+                .get_agent(&w_local)
+                .expect("get w_local")
+                .expect("exists")
+                .status,
+            AgentStatus::Error { .. }
+        ),
+        "local worker must be in Error state before resume"
+    );
+
+    let resume_local = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "send_agent_prompt",
+        json!({
+            "agent_id": w_local,
+            "prompt": "[MOCK:DELAY_ECHO] DELAY_MS=900 TEXT=S17_LOCAL_RECOVERED",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !resume_local.is_error,
+        "send_agent_prompt failed: {}",
+        resume_local.text
+    );
+
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || count_finish_notes(&w_local).1 == 1,
+        "parent must receive real finished notification after local worker recovers",
+    )
+    .await;
+    let (local_err_cnt, local_fin_cnt) = count_finish_notes(&w_local);
+    assert_eq!(
+        (local_err_cnt, local_fin_cnt),
+        (1, 1),
+        "resuming an Error subagent must emit 1 initial errored + 1 recovered finished (ZERO duplicate stale errors)"
+    );
+
+    // 2. Local inline `send_agent_prompt(..., wait=true)` resuming an `Error` subagent:
+    //    must wait for Turn 2 instead of immediately returning the stale Turn 1 `error`!
+    let w_wait = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "cwd": repo_a.to_string_lossy(),
+            "title": "S17 Wait Resume Worker",
+            "initial_prompt": "[MOCK:FAIL_TURN]",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(12),
+        || {
+            rt_a.store
+                .get_agent(&w_wait)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Error { .. }))
+        },
+        "wait worker must reach Error before inline-wait resume",
+    )
+    .await;
+
+    let wait_resume = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "send_agent_prompt",
+        json!({
+            "agent_id": w_wait,
+            "prompt": "[MOCK:DELAY_ECHO] DELAY_MS=600 TEXT=S17_WAIT_RECOVERED",
+            "wait": true,
+            "timeout_seconds": 15
+        }),
+    )
+    .await;
+    assert!(
+        !wait_resume.is_error,
+        "inline wait send_agent_prompt failed: {}",
+        wait_resume.text
+    );
+    assert_eq!(
+        wait_resume.structured["outcome"],
+        json!("completed"),
+        "inline wait on resumed Error subagent must settle as completed (not stale error): {}",
+        wait_resume.text
+    );
+    assert!(
+        wait_resume.structured["last_assistant_message"]
+            .as_str()
+            .is_some_and(|s| s.contains("S17_WAIT_RECOVERED")),
+        "inline wait must return Turn 2 reply: {}",
+        wait_resume.text
+    );
+
+    // 3. Cross-host remote `send_agent_prompt` (`host_id: rt_b`, `notify_on_finish: true`) resuming
+    //    a remote `Error` subagent: zero stale duplicate errors, real finished notification arrives.
+    let w_remote = exec_create_agent_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        json!({
+            "provider": "claude_code",
+            "host_id": rt_b.host_info.host_id,
+            "cwd": repo_b.to_string_lossy(),
+            "title": "S17 Remote Resumed Worker",
+            "initial_prompt": "[MOCK:FAIL_TURN]",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || count_finish_notes(&w_remote) == (1, 0),
+        "parent must receive initial real errored notification for remote subagent",
+    )
+    .await;
+
+    let resume_remote = orbit_daemon::tools::execute_tool(
+        &rt_a,
+        Some(&root.agent_id),
+        "send_agent_prompt",
+        json!({
+            "agent_id": w_remote,
+            "host_id": rt_b.host_info.host_id,
+            "prompt": "[MOCK:DELAY_ECHO] DELAY_MS=900 TEXT=S17_REMOTE_RECOVERED",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !resume_remote.is_error,
+        "remote send_agent_prompt failed: {}",
+        resume_remote.text
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        if count_finish_notes(&w_remote).1 == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (remote_err_cnt, remote_fin_cnt) = count_finish_notes(&w_remote);
+    if (remote_err_cnt, remote_fin_cnt) != (1, 1) {
+        let remote_ag = rt_b.store.get_agent(&w_remote).ok().flatten();
+        let remote_evs = rt_b
+            .store
+            .fetch_timeline_tail_budgeted(&w_remote, 40, usize::MAX)
+            .map(|(e, _)| e)
+            .unwrap_or_default();
+        let subs_a = rt_a.store.list_finish_subscriptions().unwrap_or_default();
+        let root_evs = rt_a
+            .store
+            .fetch_timeline_tail_budgeted(&root.agent_id, 40, usize::MAX)
+            .map(|(e, _)| e)
+            .unwrap_or_default();
+        panic!(
+            "remote resume mismatch: counts=({remote_err_cnt}, {remote_fin_cnt}), remote_ag={remote_ag:?}, subs_a={subs_a:?}, root_evs={root_evs:?}, remote_evs={remote_evs:?}"
+        );
+    }
+
+    drop(client_a);
+}
+
 #[path = "plugins/lifecycle.rs"]
 mod plugin_lifecycle;

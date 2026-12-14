@@ -270,6 +270,7 @@ fn orchestration_tables_soft_archive_detach_and_receipts() {
         require_parent_owner: true,
         delivered_perm_ids: Vec::new(),
         created_at: now,
+        min_settled_seq: Some(42),
     };
     store.upsert_finish_subscription(&sub).expect("upsert sub");
     assert!(
@@ -282,6 +283,7 @@ fn orchestration_tables_soft_archive_detach_and_receipts() {
         .expect("mark perm");
     let subs = store.list_finish_subscriptions().expect("list subs");
     assert_eq!(subs[0].delivered_perm_ids, vec!["perm_42".to_string()]);
+    assert_eq!(subs[0].min_settled_seq, Some(42));
 
     // Profiles
     let profile = orbit_protocol::AgentProfile {

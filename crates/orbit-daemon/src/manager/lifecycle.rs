@@ -1947,10 +1947,16 @@ impl AgentOrchestrator {
                     if let Some(secs) = max_duration_secs {
                         let mgr_wd = Arc::clone(&mgr);
                         let ag_id_wd = ag_id_bg.clone();
+                        let mut bcast_rx = mgr_wd.broadcast_tx.subscribe();
                         tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(secs)).await;
                             mgr_wd
-                                .enforce_subagent_max_duration(&ag_id_wd, launch_gen, secs)
+                                .run_subagent_max_duration_watchdog(
+                                    &ag_id_wd,
+                                    launch_gen,
+                                    Duration::from_secs(secs),
+                                    secs,
+                                    &mut bcast_rx,
+                                )
                                 .await;
                         });
                     }
@@ -2017,6 +2023,114 @@ impl AgentOrchestrator {
         });
 
         Ok(final_agent_opt.unwrap_or(summary))
+    }
+
+    pub(crate) async fn run_subagent_max_duration_watchdog(
+        &self,
+        agent_id: &str,
+        launch_gen: u64,
+        timeout: Duration,
+        reported_secs: u64,
+        bcast_rx: &mut tokio::sync::broadcast::Receiver<DaemonBroadcast>,
+    ) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut saw_active = false;
+        let aid_init = agent_id.to_string();
+        if let Ok(Some(ag)) = self
+            .with_store(move |s| s.get_agent(&aid_init).ok().flatten())
+            .await
+        {
+            if ag.archived_at.is_some()
+                || matches!(ag.status, AgentStatus::Error { .. } | AgentStatus::Closed)
+            {
+                return;
+            }
+            if matches!(
+                ag.status,
+                AgentStatus::Running { .. }
+                    | AgentStatus::AutonomousWakeup { .. }
+                    | AgentStatus::Waiting { .. }
+                    | AgentStatus::AwaitingPermission { .. }
+            ) {
+                saw_active = true;
+            }
+        }
+        loop {
+            if self.current_generation(agent_id).await != launch_gen {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, bcast_rx.recv()).await {
+                Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == agent_id => {
+                    if ag.archived_at.is_some()
+                        || matches!(ag.status, AgentStatus::Error { .. } | AgentStatus::Closed)
+                    {
+                        return;
+                    }
+                    match ag.status {
+                        AgentStatus::Running { .. }
+                        | AgentStatus::AutonomousWakeup { .. }
+                        | AgentStatus::Waiting { .. }
+                        | AgentStatus::AwaitingPermission { .. } => {
+                            saw_active = true;
+                        }
+                        AgentStatus::Idle if saw_active => {
+                            // Initial turn settled cleanly; disarm so follow-up turns on the
+                            // reused driver are never killed by Turn 1's expired wall-clock timer.
+                            return;
+                        }
+                        AgentStatus::Initializing | AgentStatus::Idle => {}
+                        AgentStatus::Error { .. } | AgentStatus::Closed => return,
+                    }
+                }
+                Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id))) if deleted_id == agent_id => {
+                    return;
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let aid_chk = agent_id.to_string();
+                    let snap = self
+                        .with_store(move |s| s.get_agent(&aid_chk).ok().flatten())
+                        .await
+                        .ok()
+                        .flatten();
+                    match snap {
+                        None => return,
+                        Some(ag) if ag.archived_at.is_some() => return,
+                        Some(ag)
+                            if matches!(
+                                ag.status,
+                                AgentStatus::Error { .. } | AgentStatus::Closed
+                            ) =>
+                        {
+                            return;
+                        }
+                        Some(ag)
+                            if matches!(
+                                ag.status,
+                                AgentStatus::Running { .. }
+                                    | AgentStatus::AutonomousWakeup { .. }
+                                    | AgentStatus::Waiting { .. }
+                                    | AgentStatus::AwaitingPermission { .. }
+                            ) =>
+                        {
+                            saw_active = true;
+                        }
+                        Some(ag) if matches!(ag.status, AgentStatus::Idle) && saw_active => {
+                            return;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
+                Ok(Ok(_)) => {}
+                Err(_) => break,
+            }
+        }
+        self.enforce_subagent_max_duration(agent_id, launch_gen, reported_secs)
+            .await;
     }
 
     async fn enforce_subagent_max_duration(&self, agent_id: &str, launch_gen: u64, secs: u64) {

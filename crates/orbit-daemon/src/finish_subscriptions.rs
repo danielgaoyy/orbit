@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageKind, AgentStatus, AgentSummary, PermissionCheckpointRef,
-    TimelinePayload, WireMessage,
+    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentMessageKind, AgentStatus, AgentSummary,
+    PermissionCheckpointRef, TimelineEvent, TimelinePayload, WireMessage,
 };
 use orbit_store::{OrbitStore, StoredFinishSubscription};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -97,6 +97,11 @@ impl FinishSubscriptionManager {
                     if extra.require_parent_owner {
                         primary.require_parent_owner = true;
                     }
+                    primary.min_settled_seq = match (primary.min_settled_seq, extra.min_settled_seq)
+                    {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
                     for perm_id in extra.delivered_perm_ids {
                         if !primary.delivered_perm_ids.iter().any(|p| p == &perm_id) {
                             primary.delivered_perm_ids.push(perm_id);
@@ -108,7 +113,7 @@ impl FinishSubscriptionManager {
                     let _ = self.store.upsert_finish_subscription(&primary);
                     cleaned_callers.insert(primary.caller_agent_id.clone());
                 }
-                self.spawn_watch(primary, true).await;
+                self.spawn_watch(primary, true, None).await;
             }
         }
         for caller_id in cleaned_callers {
@@ -126,6 +131,33 @@ impl FinishSubscriptionManager {
         target_host_id: Option<String>,
         require_parent_owner: bool,
     ) -> anyhow::Result<StoredFinishSubscription> {
+        self.register_with_baseline(
+            caller_agent_id,
+            child_agent_id,
+            target_host_id,
+            require_parent_owner,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Commit a durable finish subscription anchored to an optional pre-prompt `min_settled_seq`
+    /// baseline and optional local delivery acknowledgment receiver.
+    ///
+    /// When `min_settled_seq` is `Some(base)` (follow-up prompts such as `send_agent_prompt` or
+    /// `message_peer` on an existing agent), pre-existing `Idle`, `Error`, `Closed`, or archived
+    /// states at `<= base` are ignored while the new prompt wakes up and resumes the driver,
+    /// preventing duplicate stale failure notifications and preserving completion delivery.
+    pub async fn register_with_baseline(
+        self: &Arc<Self>,
+        caller_agent_id: String,
+        child_agent_id: String,
+        target_host_id: Option<String>,
+        require_parent_owner: bool,
+        min_settled_seq: Option<u64>,
+        delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
+    ) -> anyhow::Result<StoredFinishSubscription> {
         let normalized_host = target_host_id
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty() && h != &self.self_host_id);
@@ -140,9 +172,10 @@ impl FinishSubscriptionManager {
             require_parent_owner,
             delivered_perm_ids: Vec::new(),
             created_at: Utc::now(),
+            min_settled_seq,
         };
         self.store.upsert_finish_subscription(&sub)?;
-        self.spawn_watch(sub.clone(), false).await;
+        self.spawn_watch(sub.clone(), false, delivery_ack).await;
         self.orchestrator
             .refresh_ancestors_async_work_flag(&sub.caller_agent_id)
             .await;
@@ -236,7 +269,12 @@ impl FinishSubscriptionManager {
             .await;
     }
 
-    async fn spawn_watch(self: &Arc<Self>, sub: StoredFinishSubscription, is_recovery: bool) {
+    async fn spawn_watch(
+        self: &Arc<Self>,
+        sub: StoredFinishSubscription,
+        is_recovery: bool,
+        delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
+    ) {
         let key = WatchKey {
             caller_agent_id: sub.caller_agent_id.clone(),
             child_agent_id: sub.child_agent_id.clone(),
@@ -251,7 +289,7 @@ impl FinishSubscriptionManager {
             if sub.target_host_id.is_some() {
                 this.run_remote_watch(sub, is_recovery).await;
             } else {
-                this.run_local_watch(sub, is_recovery).await;
+                this.run_local_watch(sub, is_recovery, delivery_ack).await;
             }
             let mut active = this.active_watches.lock().await;
             if active
@@ -266,11 +304,109 @@ impl FinishSubscriptionManager {
         }
     }
 
-    fn has_completed_latest_turn(&self, agent_id: &str) -> bool {
-        let Ok((events, _)) = self.store.fetch_timeline_since(agent_id, 0, 500) else {
+    fn local_tail_events(&self, agent_id: &str) -> Vec<TimelineEvent> {
+        self.store
+            .fetch_timeline_tail_budgeted(agent_id, 200, usize::MAX)
+            .map(|(events, _)| events)
+            .unwrap_or_default()
+    }
+
+    async fn fetch_remote_tail_events(
+        &self,
+        mesh_id: &str,
+        target_host_id: &str,
+        child_agent_id: &str,
+    ) -> Option<Vec<TimelineEvent>> {
+        let tl_req = Uuid::new_v4();
+        match self
+            .connected_hosts
+            .send_rpc_in_mesh(
+                mesh_id,
+                target_host_id,
+                tl_req,
+                WireMessage::SubscribeTimeline {
+                    request_id: tl_req,
+                    agent_id: child_agent_id.to_string(),
+                    since_seq: 0,
+                    tail_limit: Some(200),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+        {
+            Ok(WireMessage::TimelineCatchup { events, .. }) => Some(events),
+            _ => None,
+        }
+    }
+
+    async fn delete_subscription_silently(&self, sub: &StoredFinishSubscription) {
+        let _ = self.store.delete_finish_subscription(&sub.id);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+            .await;
+    }
+
+    async fn should_settle_local_archived(
+        &self,
+        sub: &StoredFinishSubscription,
+        ag: &AgentSummary,
+        saw_running_or_perm: bool,
+    ) -> bool {
+        if ag.archived_at.is_none() {
             return false;
+        }
+        let Some(base) = sub.min_settled_seq else {
+            return true;
         };
-        timeline_has_completed_latest_turn(&events)
+        if self.delivery.has_pending(&ag.agent_id).await {
+            return false;
+        }
+        if saw_running_or_perm {
+            return true;
+        }
+        let events = self.local_tail_events(&ag.agent_id);
+        timeline_has_prompt_after(&events, base)
+    }
+
+    async fn should_settle_local_terminal(
+        &self,
+        sub: &StoredFinishSubscription,
+        ag: &AgentSummary,
+        saw_running_or_perm: bool,
+    ) -> bool {
+        if sub.min_settled_seq.is_none() {
+            return true;
+        }
+        if self.delivery.has_pending(&ag.agent_id).await {
+            return false;
+        }
+        let events = self.local_tail_events(&ag.agent_id);
+        timeline_ready_for_terminal_settlement(
+            &events,
+            sub.min_settled_seq,
+            saw_running_or_perm,
+            ag.latest_seq,
+            matches!(ag.status, AgentStatus::Closed),
+        )
+    }
+
+    async fn should_settle_local_idle(
+        &self,
+        sub: &StoredFinishSubscription,
+        ag: &AgentSummary,
+        saw_running_or_perm: bool,
+        is_recovery: bool,
+    ) -> bool {
+        if sub.min_settled_seq.is_some() && self.delivery.has_pending(&ag.agent_id).await {
+            return false;
+        }
+        let events = self.local_tail_events(&ag.agent_id);
+        timeline_ready_for_idle_settlement(
+            &events,
+            sub.min_settled_seq,
+            saw_running_or_perm,
+            is_recovery || sub.require_parent_owner,
+        )
     }
 
     async fn child_has_pending_async_work(
@@ -334,17 +470,30 @@ impl FinishSubscriptionManager {
         true
     }
 
-    async fn run_local_watch(&self, mut sub: StoredFinishSubscription, is_recovery: bool) {
+    async fn run_local_watch(
+        &self,
+        mut sub: StoredFinishSubscription,
+        is_recovery: bool,
+        mut delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
+    ) {
         let mut rx = self.orchestrator.broadcast_tx.subscribe();
         let mut saw_running_or_perm = false;
 
         // Inspect immediate persisted snapshot first (handles startup recovery or ultra-fast child completion).
-        // NOTE: Never treat `Initializing` -> init-`Idle` (before `SendPrompt` begins) as finished!
+        // NOTE: Never treat `Initializing` -> init-`Idle` (before `SendPrompt` begins) as finished,
+        // and when anchored to `min_settled_seq = Some(base)` (follow-up prompts such as
+        // `send_agent_prompt` / `message_peer`), never settle on stale pre-existing `Idle` / `Error` /
+        // `Closed` / archived states from the previous turn!
         if let Ok(Some(cur)) = self.store.get_agent(&sub.child_agent_id) {
             if !self.caller_should_receive(&sub, Some(&cur)).await {
-                let _ = self.store.delete_finish_subscription(&sub.id);
-                self.orchestrator
-                    .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                self.delete_subscription_silently(&sub).await;
+                return;
+            }
+            if self
+                .should_settle_local_archived(&sub, &cur, saw_running_or_perm)
+                .await
+            {
+                self.deliver_terminal_and_delete(&sub, &cur, Some("was closed"))
                     .await;
                 return;
             }
@@ -353,10 +502,18 @@ impl FinishSubscriptionManager {
                 AgentStatus::Running { .. }
                 | AgentStatus::AutonomousWakeup { .. }
                 | AgentStatus::Waiting { .. } => {
-                    saw_running_or_perm = true;
+                    if sub.min_settled_seq.is_none()
+                        || !self.delivery.has_pending(&cur.agent_id).await
+                    {
+                        saw_running_or_perm = true;
+                    }
                 }
                 AgentStatus::AwaitingPermission { request_id, .. } => {
-                    saw_running_or_perm = true;
+                    if sub.min_settled_seq.is_none()
+                        || !self.delivery.has_pending(&cur.agent_id).await
+                    {
+                        saw_running_or_perm = true;
+                    }
                     self.maybe_deliver_local_permission_checkpoint(&mut sub, &cur, request_id)
                         .await;
                 }
@@ -365,150 +522,254 @@ impl FinishSubscriptionManager {
                         .child_has_pending_async_work(&sub.caller_agent_id, &cur)
                         .await
                     {
-                        saw_running_or_perm = true;
-                    } else {
-                        // Only settle immediately on snapshot if:
-                        // - this is a brand-new child (`require_parent_owner`) or startup recovery AND its
-                        //   latest prompt already has a completed assistant reply (never an unanswered prompt).
-                        let already_finished = cur.archived_at.is_some()
-                            || ((is_recovery || sub.require_parent_owner)
-                                && self.has_completed_latest_turn(&cur.agent_id));
-                        if already_finished {
-                            self.deliver_terminal_and_delete(&sub, &cur, None).await;
-                            return;
+                        if sub.min_settled_seq.is_none()
+                            || !self.delivery.has_pending(&cur.agent_id).await
+                        {
+                            saw_running_or_perm = true;
                         }
+                    } else if self
+                        .should_settle_local_idle(&sub, &cur, saw_running_or_perm, is_recovery)
+                        .await
+                    {
+                        self.deliver_terminal_and_delete(&sub, &cur, Some("finished"))
+                            .await;
+                        return;
+                    } else if is_recovery
+                        && let Some(base) = sub.min_settled_seq
+                        && !self.delivery.has_pending(&cur.agent_id).await
+                        && !timeline_has_prompt_after(&self.local_tail_events(&cur.agent_id), base)
+                    {
+                        // Daemon restarted after an unclean crash before the queued follow-up
+                        // prompt was ever dispatched; drop the stale watch cleanly without
+                        // emitting a fabricated notification.
+                        self.delete_subscription_silently(&sub).await;
+                        return;
                     }
                 }
                 AgentStatus::Error { .. } | AgentStatus::Closed => {
-                    self.deliver_terminal_and_delete(&sub, &cur, None).await;
-                    return;
+                    if self
+                        .should_settle_local_terminal(&sub, &cur, saw_running_or_perm)
+                        .await
+                    {
+                        self.deliver_terminal_and_delete(&sub, &cur, None).await;
+                        return;
+                    } else if is_recovery
+                        && let Some(base) = sub.min_settled_seq
+                        && !self.delivery.has_pending(&cur.agent_id).await
+                        && !timeline_has_prompt_after(&self.local_tail_events(&cur.agent_id), base)
+                    {
+                        self.delete_subscription_silently(&sub).await;
+                        return;
+                    }
                 }
             }
         }
 
-        // Wait on live daemon broadcast stream
+        // Wait on live daemon broadcast stream (and optional follow-up delivery acknowledgment).
         loop {
-            match tokio::time::timeout(Duration::from_secs(30), rx.recv()).await {
-                Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == sub.child_agent_id => {
-                    if !self.caller_should_receive(&sub, Some(&ag)).await {
-                        let _ = self.store.delete_finish_subscription(&sub.id);
-                        self.orchestrator
-                            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
-                            .await;
+            tokio::select! {
+                ack_res = recv_delivery_ack(&mut delivery_ack) => {
+                    if let Err(dispatch_err) = ack_res {
+                        self.deliver_dispatch_error_and_delete(&sub, &dispatch_err).await;
                         return;
                     }
-                    if ag.archived_at.is_some() {
-                        self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                            .await;
-                        return;
-                    }
-                    match &ag.status {
-                        AgentStatus::Initializing => {}
-                        AgentStatus::Running { .. }
-                        | AgentStatus::AutonomousWakeup { .. }
-                        | AgentStatus::Waiting { .. } => {
-                            saw_running_or_perm = true;
-                        }
-                        AgentStatus::AwaitingPermission { request_id, .. } => {
-                            saw_running_or_perm = true;
-                            self.maybe_deliver_local_permission_checkpoint(
-                                &mut sub, &ag, request_id,
-                            )
-                            .await;
-                        }
-                        AgentStatus::Idle => {
+                }
+                recv_res = tokio::time::timeout(Duration::from_secs(30), rx.recv()) => {
+                    match recv_res {
+                        Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == sub.child_agent_id => {
+                            if !self.caller_should_receive(&sub, Some(&ag)).await {
+                                self.delete_subscription_silently(&sub).await;
+                                return;
+                            }
                             if self
-                                .child_has_pending_async_work(&sub.caller_agent_id, &ag)
+                                .should_settle_local_archived(&sub, &ag, saw_running_or_perm)
                                 .await
                             {
-                                saw_running_or_perm = true;
-                            } else if saw_running_or_perm
-                                || ((is_recovery || sub.require_parent_owner)
-                                    && self.has_completed_latest_turn(&ag.agent_id))
-                            {
-                                self.deliver_terminal_and_delete(&sub, &ag, Some("finished"))
-                                    .await;
-                                return;
-                            }
-                        }
-                        AgentStatus::Error { .. } => {
-                            self.deliver_terminal_and_delete(&sub, &ag, Some("errored"))
-                                .await;
-                            return;
-                        }
-                        AgentStatus::Closed => {
-                            self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-                Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id)))
-                    if deleted_id == sub.child_agent_id =>
-                {
-                    self.deliver_unavailable_and_delete(&sub, "is unavailable", None)
-                        .await;
-                    return;
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {
-                    // Periodic resync from SQLite in case a broadcast lagged
-                    match self.store.get_agent(&sub.child_agent_id) {
-                        Ok(Some(ag)) => {
-                            if !self.caller_should_receive(&sub, Some(&ag)).await {
-                                let _ = self.store.delete_finish_subscription(&sub.id);
-                                self.orchestrator
-                                    .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
-                                    .await;
-                                return;
-                            }
-                            if ag.archived_at.is_some() {
                                 self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
                                     .await;
                                 return;
                             }
                             match &ag.status {
-                                AgentStatus::Idle
-                                    if saw_running_or_perm
-                                        || self.has_completed_latest_turn(&ag.agent_id) =>
-                                {
+                                AgentStatus::Initializing => {}
+                                AgentStatus::Running { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::Waiting { .. } => {
+                                    if sub.min_settled_seq.is_none()
+                                        || !self.delivery.has_pending(&ag.agent_id).await
+                                    {
+                                        saw_running_or_perm = true;
+                                    }
+                                }
+                                AgentStatus::AwaitingPermission { request_id, .. } => {
+                                    if sub.min_settled_seq.is_none()
+                                        || !self.delivery.has_pending(&ag.agent_id).await
+                                    {
+                                        saw_running_or_perm = true;
+                                    }
+                                    self.maybe_deliver_local_permission_checkpoint(
+                                        &mut sub, &ag, request_id,
+                                    )
+                                    .await;
+                                }
+                                AgentStatus::Idle => {
                                     if self
                                         .child_has_pending_async_work(&sub.caller_agent_id, &ag)
                                         .await
                                     {
-                                        saw_running_or_perm = true;
-                                    } else {
-                                        self.deliver_terminal_and_delete(
+                                        if sub.min_settled_seq.is_none()
+                                            || !self.delivery.has_pending(&ag.agent_id).await
+                                        {
+                                            saw_running_or_perm = true;
+                                        }
+                                    } else if self
+                                        .should_settle_local_idle(
                                             &sub,
                                             &ag,
-                                            Some("finished"),
+                                            saw_running_or_perm,
+                                            is_recovery,
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        self.deliver_terminal_and_delete(&sub, &ag, Some("finished"))
+                                            .await;
                                         return;
                                     }
                                 }
                                 AgentStatus::Error { .. } => {
-                                    self.deliver_terminal_and_delete(&sub, &ag, Some("errored"))
-                                        .await;
-                                    return;
+                                    if self
+                                        .should_settle_local_terminal(&sub, &ag, saw_running_or_perm)
+                                        .await
+                                    {
+                                        self.deliver_terminal_and_delete(&sub, &ag, Some("errored"))
+                                            .await;
+                                        return;
+                                    }
                                 }
                                 AgentStatus::Closed => {
-                                    self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                                        .await;
-                                    return;
+                                    if self
+                                        .should_settle_local_terminal(&sub, &ag, saw_running_or_perm)
+                                        .await
+                                    {
+                                        self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
+                                            .await;
+                                        return;
+                                    }
                                 }
-                                _ => {}
                             }
                         }
-                        Ok(None) => {
+                        Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id)))
+                            if deleted_id == sub.child_agent_id =>
+                        {
                             self.deliver_unavailable_and_delete(&sub, "is unavailable", None)
                                 .await;
                             return;
                         }
-                        Err(_) => {}
+                        Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {
+                            // Periodic resync from SQLite in case a broadcast lagged
+                            match self.store.get_agent(&sub.child_agent_id) {
+                                Ok(Some(ag)) => {
+                                    if !self.caller_should_receive(&sub, Some(&ag)).await {
+                                        self.delete_subscription_silently(&sub).await;
+                                        return;
+                                    }
+                                    if self
+                                        .should_settle_local_archived(&sub, &ag, saw_running_or_perm)
+                                        .await
+                                    {
+                                        self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
+                                            .await;
+                                        return;
+                                    }
+                                    match &ag.status {
+                                        AgentStatus::Running { .. }
+                                        | AgentStatus::AutonomousWakeup { .. }
+                                        | AgentStatus::Waiting { .. }
+                                        | AgentStatus::AwaitingPermission { .. } => {
+                                            if sub.min_settled_seq.is_none()
+                                                || !self.delivery.has_pending(&ag.agent_id).await
+                                            {
+                                                saw_running_or_perm = true;
+                                            }
+                                        }
+                                        AgentStatus::Idle => {
+                                            if self
+                                                .child_has_pending_async_work(&sub.caller_agent_id, &ag)
+                                                .await
+                                            {
+                                                if sub.min_settled_seq.is_none()
+                                                    || !self.delivery.has_pending(&ag.agent_id).await
+                                                {
+                                                    saw_running_or_perm = true;
+                                                }
+                                            } else if self
+                                                .should_settle_local_idle(
+                                                    &sub,
+                                                    &ag,
+                                                    saw_running_or_perm,
+                                                    is_recovery,
+                                                )
+                                                .await
+                                            {
+                                                self.deliver_terminal_and_delete(
+                                                    &sub,
+                                                    &ag,
+                                                    Some("finished"),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                        AgentStatus::Error { .. } => {
+                                            if self
+                                                .should_settle_local_terminal(
+                                                    &sub,
+                                                    &ag,
+                                                    saw_running_or_perm,
+                                                )
+                                                .await
+                                            {
+                                                self.deliver_terminal_and_delete(
+                                                    &sub,
+                                                    &ag,
+                                                    Some("errored"),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                        AgentStatus::Closed => {
+                                            if self
+                                                .should_settle_local_terminal(
+                                                    &sub,
+                                                    &ag,
+                                                    saw_running_or_perm,
+                                                )
+                                                .await
+                                            {
+                                                self.deliver_terminal_and_delete(
+                                                    &sub,
+                                                    &ag,
+                                                    Some("was closed"),
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                        }
+                                        AgentStatus::Initializing => {}
+                                    }
+                                }
+                                Ok(None) => {
+                                    self.deliver_unavailable_and_delete(&sub, "is unavailable", None)
+                                        .await;
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(broadcast::error::RecvError::Closed)) => return,
                     }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(broadcast::error::RecvError::Closed)) => return,
             }
         }
     }
@@ -612,91 +873,19 @@ impl FinishSubscriptionManager {
                             return;
                         }
                         if child.archived_at.is_some() {
-                            self.deliver_remote_terminal(
-                                &sub,
-                                &child,
-                                &mesh_id,
-                                target_host_id,
-                                "was closed",
-                            )
-                            .await;
-                            return;
-                        }
-                        match &child.status {
-                            AgentStatus::Initializing => {}
-                            AgentStatus::Running { .. }
-                            | AgentStatus::AutonomousWakeup { .. }
-                            | AgentStatus::Waiting { .. } => {
-                                saw_running = true;
-                            }
-                            AgentStatus::AwaitingPermission { request_id, .. } => {
-                                saw_running = true;
-                                self.maybe_deliver_remote_permission_checkpoint(
-                                    &mut sub,
-                                    &child,
-                                    &mesh_id,
-                                    target_host_id,
-                                    request_id,
-                                )
-                                .await;
-                            }
-                            AgentStatus::Idle => {
-                                if child.has_pending_async_work {
-                                    saw_running = true;
-                                } else {
-                                    let settled = if saw_running {
-                                        true
-                                    } else if is_recovery || sub.require_parent_owner {
-                                        let tl_req = Uuid::new_v4();
-                                        match self
-                                            .connected_hosts
-                                            .send_rpc_in_mesh(
-                                                &mesh_id,
-                                                target_host_id,
-                                                tl_req,
-                                                WireMessage::SubscribeTimeline {
-                                                    request_id: tl_req,
-                                                    agent_id: child.agent_id.clone(),
-                                                    since_seq: 0,
-                                                    tail_limit: None,
-                                                },
-                                                Duration::from_secs(10),
-                                            )
-                                            .await
-                                        {
-                                            Ok(WireMessage::TimelineCatchup { events, .. }) => {
-                                                timeline_has_completed_latest_turn(&events)
-                                            }
-                                            _ => false,
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if settled {
-                                        self.deliver_remote_terminal(
-                                            &sub,
-                                            &child,
-                                            &mesh_id,
-                                            target_host_id,
-                                            "finished",
-                                        )
-                                        .await;
-                                        return;
-                                    }
-                                }
-                            }
-                            AgentStatus::Error { .. } => {
-                                self.deliver_remote_terminal(
-                                    &sub,
-                                    &child,
-                                    &mesh_id,
-                                    target_host_id,
-                                    "errored",
-                                )
-                                .await;
-                                return;
-                            }
-                            AgentStatus::Closed => {
+                            let archived_ready = match sub.min_settled_seq {
+                                None => true,
+                                Some(_) if saw_running => true,
+                                Some(base) => self
+                                    .fetch_remote_tail_events(
+                                        &mesh_id,
+                                        target_host_id,
+                                        &child.agent_id,
+                                    )
+                                    .await
+                                    .is_some_and(|evs| timeline_has_prompt_after(&evs, base)),
+                            };
+                            if archived_ready {
                                 self.deliver_remote_terminal(
                                     &sub,
                                     &child,
@@ -706,6 +895,139 @@ impl FinishSubscriptionManager {
                                 )
                                 .await;
                                 return;
+                            }
+                        } else {
+                            match &child.status {
+                                AgentStatus::Initializing => {}
+                                AgentStatus::Running { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                                | AgentStatus::Waiting { .. } => {
+                                    saw_running = true;
+                                }
+                                AgentStatus::AwaitingPermission { request_id, .. } => {
+                                    saw_running = true;
+                                    self.maybe_deliver_remote_permission_checkpoint(
+                                        &mut sub,
+                                        &child,
+                                        &mesh_id,
+                                        target_host_id,
+                                        request_id,
+                                    )
+                                    .await;
+                                }
+                                AgentStatus::Idle => {
+                                    if child.has_pending_async_work {
+                                        saw_running = true;
+                                    } else {
+                                        let settled = if sub.min_settled_seq.is_some() {
+                                            self.fetch_remote_tail_events(
+                                                &mesh_id,
+                                                target_host_id,
+                                                &child.agent_id,
+                                            )
+                                            .await
+                                            .is_some_and(|events| {
+                                                timeline_ready_for_idle_settlement(
+                                                    &events,
+                                                    sub.min_settled_seq,
+                                                    saw_running,
+                                                    false,
+                                                )
+                                            })
+                                        } else if saw_running {
+                                            true
+                                        } else if is_recovery || sub.require_parent_owner {
+                                            self.fetch_remote_tail_events(
+                                                &mesh_id,
+                                                target_host_id,
+                                                &child.agent_id,
+                                            )
+                                            .await
+                                            .is_some_and(|events| {
+                                                timeline_has_completed_latest_turn(&events)
+                                            })
+                                        } else {
+                                            false
+                                        };
+                                        if settled {
+                                            self.deliver_remote_terminal(
+                                                &sub,
+                                                &child,
+                                                &mesh_id,
+                                                target_host_id,
+                                                "finished",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                AgentStatus::Error { .. } => {
+                                    let settled =
+                                        if sub.min_settled_seq.is_none() {
+                                            true
+                                        } else {
+                                            self.fetch_remote_tail_events(
+                                                &mesh_id,
+                                                target_host_id,
+                                                &child.agent_id,
+                                            )
+                                            .await
+                                            .is_some_and(|events| {
+                                                timeline_ready_for_terminal_settlement(
+                                                    &events,
+                                                    sub.min_settled_seq,
+                                                    saw_running,
+                                                    child.latest_seq,
+                                                    false,
+                                                )
+                                            })
+                                        };
+                                    if settled {
+                                        self.deliver_remote_terminal(
+                                            &sub,
+                                            &child,
+                                            &mesh_id,
+                                            target_host_id,
+                                            "errored",
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                                AgentStatus::Closed => {
+                                    let settled =
+                                        if sub.min_settled_seq.is_none() {
+                                            true
+                                        } else {
+                                            self.fetch_remote_tail_events(
+                                                &mesh_id,
+                                                target_host_id,
+                                                &child.agent_id,
+                                            )
+                                            .await
+                                            .is_some_and(|events| {
+                                                timeline_ready_for_terminal_settlement(
+                                                    &events,
+                                                    sub.min_settled_seq,
+                                                    saw_running,
+                                                    child.latest_seq,
+                                                    true,
+                                                )
+                                            })
+                                        };
+                                    if settled {
+                                        self.deliver_remote_terminal(
+                                            &sub,
+                                            &child,
+                                            &mesh_id,
+                                            target_host_id,
+                                            "was closed",
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1036,6 +1358,29 @@ impl FinishSubscriptionManager {
         }
     }
 
+    async fn deliver_dispatch_error_and_delete(
+        &self,
+        sub: &StoredFinishSubscription,
+        dispatch_err: &str,
+    ) {
+        let child_opt = self.store.get_agent(&sub.child_agent_id).ok().flatten();
+        if !self.caller_should_receive(sub, child_opt.as_ref()).await {
+            self.delete_subscription_silently(sub).await;
+            return;
+        }
+        if let Some(mut child) = child_opt {
+            child.status = AgentStatus::Error {
+                message: format!("Follow-up prompt delivery failed: {dispatch_err}"),
+                recoverable: true,
+            };
+            self.deliver_terminal_and_delete(sub, &child, Some("errored"))
+                .await;
+        } else {
+            self.deliver_unavailable_and_delete(sub, "is unavailable", None)
+                .await;
+        }
+    }
+
     async fn deliver_terminal_and_delete(
         &self,
         sub: &StoredFinishSubscription,
@@ -1121,7 +1466,7 @@ impl FinishSubscriptionManager {
                     request_id: req_id,
                     agent_id: child.agent_id.clone(),
                     since_seq: 0,
-                    tail_limit: None,
+                    tail_limit: Some(200),
                 },
                 Duration::from_secs(10),
             )
@@ -1318,7 +1663,25 @@ fn format_terminal_notification_body(
     sections.join("\n\n")
 }
 
-pub(crate) fn timeline_has_completed_latest_turn(events: &[orbit_protocol::TimelineEvent]) -> bool {
+async fn recv_delivery_ack(
+    slot: &mut Option<oneshot::Receiver<Result<(), String>>>,
+) -> Result<(), String> {
+    match slot.as_mut() {
+        Some(rx) => match rx.await {
+            Ok(res) => {
+                *slot = None;
+                res
+            }
+            Err(_) => {
+                *slot = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) fn timeline_has_completed_latest_turn(events: &[TimelineEvent]) -> bool {
     let last_prompt_seq = events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. } => Some(e.seq),
         _ => None,
@@ -1334,6 +1697,128 @@ pub(crate) fn timeline_has_completed_latest_turn(events: &[orbit_protocol::Timel
         (None, Some(_)) => true,
         _ => false,
     }
+}
+
+pub(crate) fn timeline_has_prompt_after(events: &[TimelineEvent], base: u64) -> bool {
+    events.iter().rev().any(|e| {
+        e.seq > base
+            && matches!(
+                e.payload,
+                TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+            )
+    })
+}
+
+/// Shared settlement predicate for `AgentStatus::Idle` across `FinishSubscriptionManager` and
+/// `wait_barrier`. When `min_settled_seq` is `Some(base)` (follow-up prompt on an existing agent),
+/// returns `true` only once the new prompt (`seq > base`) is no longer `Queued` and either has a
+/// completed reply (`last_reply_seq > base && > last_prompt_seq`) or was observed actively running.
+pub(crate) fn timeline_ready_for_idle_settlement(
+    events: &[TimelineEvent],
+    min_settled_seq: Option<u64>,
+    saw_active: bool,
+    allow_unbaselined_completed: bool,
+) -> bool {
+    let latest_prompt = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::UserPrompt { .. } => Some((e.seq, false)),
+        TimelinePayload::AgentMessage {
+            delivery_status, ..
+        } => Some((
+            e.seq,
+            matches!(delivery_status, Some(AgentMessageDeliveryStatus::Queued)),
+        )),
+        _ => None,
+    });
+    if matches!(latest_prompt, Some((_, true))) {
+        return false;
+    }
+    let last_prompt_seq = latest_prompt.map(|(s, _)| s);
+    let last_reply_seq = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::AssistantMessage {
+            streaming: false, ..
+        } => Some(e.seq),
+        _ => None,
+    });
+    if let Some(base) = min_settled_seq {
+        let completed =
+            last_reply_seq.is_some_and(|r| r > base && last_prompt_seq.is_none_or(|p| r > p));
+        let active = saw_active && last_prompt_seq.is_some_and(|p| p > base);
+        completed || active
+    } else {
+        saw_active || (allow_unbaselined_completed && timeline_has_completed_latest_turn(events))
+    }
+}
+
+/// Shared settlement predicate for `AgentStatus::Error` and `AgentStatus::Closed` across
+/// `FinishSubscriptionManager` and `wait_barrier`.
+///
+/// When `min_settled_seq` is `Some(base)`, stale pre-existing `Error` / `Closed` statuses at
+/// `<= base` from the previous turn (and torn two-RPC snapshots where `events` already progressed
+/// to a non-terminal `StatusChanged` past `snapshot_latest_seq`) are ignored until either:
+/// - the latest `StatusChanged` is a brand-new `Error | Closed` at `seq > base` (and `> last_prompt_seq`), or
+/// - `status_is_closed` (supporting status-only `kill_agent` closures) after the follow-up prompt
+///   (`last_prompt_seq > base`) actually entered active execution.
+pub(crate) fn timeline_ready_for_terminal_settlement(
+    events: &[TimelineEvent],
+    min_settled_seq: Option<u64>,
+    saw_active: bool,
+    snapshot_latest_seq: u64,
+    status_is_closed: bool,
+) -> bool {
+    let Some(base) = min_settled_seq else {
+        return true;
+    };
+    let latest_prompt = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::UserPrompt { .. } => Some((e.seq, false)),
+        TimelinePayload::AgentMessage {
+            delivery_status, ..
+        } => Some((
+            e.seq,
+            matches!(delivery_status, Some(AgentMessageDeliveryStatus::Queued)),
+        )),
+        _ => None,
+    });
+    let last_prompt_seq = latest_prompt.map(|(s, _)| s);
+    let latest_prompt_queued = matches!(latest_prompt, Some((_, true)));
+    let last_status_event = events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::StatusChanged { status } => Some((e.seq, status)),
+        _ => None,
+    });
+    // Torn-read guard: if the timeline already contains a newer non-terminal `StatusChanged`
+    // beyond `snapshot_latest_seq`, the `Error`/`Closed` snapshot was already superseded.
+    if let Some((status_seq, status)) = last_status_event
+        && !matches!(status, AgentStatus::Error { .. } | AgentStatus::Closed)
+        && status_seq > snapshot_latest_seq
+    {
+        return false;
+    }
+    if let Some((status_seq, status)) = last_status_event
+        && matches!(status, AgentStatus::Error { .. } | AgentStatus::Closed)
+        && status_seq > base
+        && last_prompt_seq.is_none_or(|p| status_seq > p)
+    {
+        return true;
+    }
+    if status_is_closed
+        && let Some(prompt_seq) = last_prompt_seq
+        && prompt_seq > base
+    {
+        let last_active_status_seq = events.iter().rev().find_map(|e| match &e.payload {
+            TimelinePayload::StatusChanged {
+                status:
+                    AgentStatus::Running { .. }
+                    | AgentStatus::AutonomousWakeup { .. }
+                    | AgentStatus::Waiting { .. }
+                    | AgentStatus::AwaitingPermission { .. },
+            } => Some(e.seq),
+            _ => None,
+        });
+        let active_after_prompt = last_active_status_seq.is_some_and(|a| a > prompt_seq);
+        if (saw_active && !latest_prompt_queued) || active_after_prompt {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1622,6 +2107,7 @@ mod tests {
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: now,
+                min_settled_seq: None,
             })
             .expect("fs_ab");
         store
@@ -1633,6 +2119,7 @@ mod tests {
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: now,
+                min_settled_seq: None,
             })
             .expect("fs_ba");
 
@@ -1686,6 +2173,7 @@ mod tests {
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: Utc::now(),
+                min_settled_seq: None,
             })
             .expect("insert legacy self");
         finish_subs.start_recovery().await;
@@ -1790,6 +2278,7 @@ mod tests {
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: now,
+                min_settled_seq: None,
             })
             .expect("insert sub 1");
         store
@@ -1801,6 +2290,7 @@ mod tests {
                 require_parent_owner: false,
                 delivered_perm_ids: Vec::new(),
                 created_at: now + chrono::Duration::seconds(1),
+                min_settled_seq: None,
             })
             .expect("insert self-host dup");
 
@@ -1849,5 +2339,511 @@ mod tests {
         assert_eq!(delivered.lock().await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_watch_ignores_stale_error_until_resumed_turn_finishes() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, orch, finish_subs, delivered, _) =
+            setup_test_finish_subs("followup_stale_err", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        seed_ws_and_agent(&store, "ws_e", &cwd, "ag_parent_e", AgentStatus::Idle, None);
+        let stale_err = AgentStatus::Error {
+            message: "Subagent timed out after 900s".into(),
+            recoverable: true,
+        };
+        let mut child = seed_ws_and_agent(
+            &store,
+            "ws_e",
+            &cwd,
+            "ag_child_e",
+            stale_err.clone(),
+            Some("ag_parent_e"),
+        );
+        let err_ev = store
+            .append_timeline_event(
+                "ag_child_e",
+                1,
+                None,
+                TimelinePayload::StatusChanged {
+                    status: stale_err.clone(),
+                },
+            )
+            .expect("append stale error");
+        let baseline = err_ev.seq;
+
+        // Register a follow-up watch (simulating `send_agent_prompt` on a timed-out subagent).
+        finish_subs
+            .register_with_baseline(
+                "ag_parent_e".into(),
+                "ag_child_e".into(),
+                None,
+                false,
+                Some(baseline),
+                None,
+            )
+            .await
+            .expect("register followup");
+
+        // Simulate unrelated metadata broadcast + follow-up `AgentMessage(Queued)` landing while
+        // the resuming driver has not yet transitioned out of the old `Error` status (Astra-4 order).
+        child.latest_seq = baseline;
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(child.clone()));
+        let queued_ev = store
+            .append_timeline_event(
+                "ag_child_e",
+                1,
+                Some("t_resume"),
+                TimelinePayload::AgentMessage {
+                    message_id: "am_resume".into(),
+                    kind: AgentMessageKind::DirectMessage,
+                    source_agent_id: Some("ag_parent_e".into()),
+                    source_host_id: Some("host_local".into()),
+                    source_title: Some("Parent".into()),
+                    event: None,
+                    text: "continue finishing".into(),
+                    permission_context: None,
+                    delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                    delivery_turn_id: Some("t_resume".into()),
+                    blocking_turn_id: None,
+                    queued_at_ms: Some(1),
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            )
+            .expect("append queued prompt");
+        child.latest_seq = queued_ev.seq;
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(child.clone()));
+
+        // Wait well past delivery coalesce window (10ms in unit harness): MUST NOT fire stale error!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            delivered.lock().await.is_empty(),
+            "follow-up watch must NEVER fire stale Error from prior turn: {:?}",
+            delivered.lock().await
+        );
+        assert_eq!(
+            store.list_finish_subscriptions().expect("list").len(),
+            1,
+            "watch row must stay armed while resuming driver boots"
+        );
+
+        // Now driver boots (Idle -> Running), dispatches message, and finishes cleanly.
+        let _ = store.append_timeline_event(
+            "ag_child_e",
+            1,
+            Some("t_resume"),
+            TimelinePayload::AgentMessageDeliveryUpdated {
+                message_id: "am_resume".into(),
+                status: AgentMessageDeliveryStatus::Dispatched,
+                delivery_turn_id: Some("t_resume".into()),
+                blocking_turn_id: None,
+                timestamp_ms: 2,
+            },
+        );
+        child.status = AgentStatus::Running {
+            turn_id: "t_resume".into(),
+        };
+        store.upsert_agent(&child, None).expect("set running");
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(child.clone()));
+
+        let reply_ev = store
+            .append_timeline_event(
+                "ag_child_e",
+                1,
+                Some("t_resume"),
+                TimelinePayload::AssistantMessage {
+                    item_id: "m_resume".into(),
+                    text: "ASTRA_RESUME_COMPLETE".into(),
+                    streaming: false,
+                },
+            )
+            .expect("append reply");
+        child.status = AgentStatus::Idle;
+        child.latest_seq = reply_ev.seq;
+        store.upsert_agent(&child, None).expect("set idle");
+        let _ = orch.broadcast_tx.send(DaemonBroadcast::AgentUpdated(child));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty()
+                && !delivered.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let msgs = delivered.lock().await.clone();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "expected exactly 1 final notification: {msgs:?}"
+        );
+        assert!(
+            msgs[0].1.contains("finished.") && msgs[0].1.contains("ASTRA_RESUME_COMPLETE"),
+            "expected real finished reply, got: {}",
+            msgs[0].1
+        );
+        assert!(
+            !msgs[0].1.contains("Subagent timed out after 900s"),
+            "stale timeout error must not leak into resumed completion: {}",
+            msgs[0].1
+        );
+        assert!(store.list_finish_subscriptions().expect("list").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn followup_watch_settles_on_new_error_and_dispatch_failure_and_purges_unflushed_recovery()
+     {
+        let fail = Arc::new(AtomicBool::new(false));
+        let (dir, store, orch, finish_subs, delivered, _) =
+            setup_test_finish_subs("followup_err_paths", fail).await;
+        let cwd = dir.to_string_lossy().to_string();
+
+        seed_ws_and_agent(&store, "ws_ep", &cwd, "ag_p", AgentStatus::Idle, None);
+        let old_err = AgentStatus::Error {
+            message: "Subagent timed out after 900s".into(),
+            recoverable: true,
+        };
+        let mut c1 = seed_ws_and_agent(
+            &store,
+            "ws_ep",
+            &cwd,
+            "ag_c1",
+            old_err.clone(),
+            Some("ag_p"),
+        );
+        let base1 = store
+            .append_timeline_event(
+                "ag_c1",
+                1,
+                None,
+                TimelinePayload::StatusChanged { status: old_err },
+            )
+            .expect("old err")
+            .seq;
+
+        // Case A: A genuinely NEW `StatusChanged(Error)` after the follow-up prompt must settle
+        // immediately even if the watch never observed an intermediate `Running` broadcast.
+        finish_subs
+            .register_with_baseline(
+                "ag_p".into(),
+                "ag_c1".into(),
+                None,
+                false,
+                Some(base1),
+                None,
+            )
+            .await
+            .expect("reg c1");
+        let _ = store.append_timeline_event(
+            "ag_c1",
+            1,
+            Some("t2"),
+            TimelinePayload::AgentMessage {
+                message_id: "am_c1_2".into(),
+                kind: AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_p".into()),
+                source_host_id: Some("host_local".into()),
+                source_title: None,
+                event: None,
+                text: "retry".into(),
+                permission_context: None,
+                delivery_status: Some(AgentMessageDeliveryStatus::Queued),
+                delivery_turn_id: Some("t2".into()),
+                blocking_turn_id: None,
+                queued_at_ms: Some(1),
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        );
+        let new_err = AgentStatus::Error {
+            message: "Fresh retry error".into(),
+            recoverable: true,
+        };
+        let new_err_ev = store
+            .append_timeline_event(
+                "ag_c1",
+                1,
+                Some("t2"),
+                TimelinePayload::StatusChanged {
+                    status: new_err.clone(),
+                },
+            )
+            .expect("new err");
+        c1.status = new_err;
+        c1.latest_seq = new_err_ev.seq;
+        store.upsert_agent(&c1, None).expect("update c1");
+        let _ = orch.broadcast_tx.send(DaemonBroadcast::AgentUpdated(c1));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if !delivered.lock().await.is_empty()
+                && store.list_finish_subscriptions().expect("list").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(delivered.lock().await.len(), 1);
+        assert!(
+            delivered.lock().await[0].1.contains("Fresh retry error"),
+            "must report new error, got: {}",
+            delivered.lock().await[0].1
+        );
+
+        // Case B: Dispatch failure via `delivery_ack` reports immediately instead of hanging.
+        seed_ws_and_agent(
+            &store,
+            "ws_ep",
+            &cwd,
+            "ag_c2",
+            AgentStatus::Closed,
+            Some("ag_p"),
+        );
+        let (ack_tx, ack_rx) = oneshot::channel();
+        finish_subs
+            .register_with_baseline(
+                "ag_p".into(),
+                "ag_c2".into(),
+                None,
+                false,
+                Some(5),
+                Some(ack_rx),
+            )
+            .await
+            .expect("reg c2");
+        let _ = ack_tx.send(Err("driver binary missing".into()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if delivered.lock().await.len() >= 2
+                && store.list_finish_subscriptions().expect("list").is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(delivered.lock().await.len(), 2);
+        assert!(
+            delivered.lock().await[1]
+                .1
+                .contains("Follow-up prompt delivery failed: driver binary missing"),
+            "must report delivery failure, got: {}",
+            delivered.lock().await[1].1
+        );
+
+        // Case C: Recovery of a baselined watch whose queued prompt was lost before dispatch
+        // cleans up silently with zero fabricated stale error notifications.
+        seed_ws_and_agent(
+            &store,
+            "ws_ep",
+            &cwd,
+            "ag_c3",
+            AgentStatus::Error {
+                message: "Old crash error".into(),
+                recoverable: true,
+            },
+            Some("ag_p"),
+        );
+        store
+            .upsert_finish_subscription(&StoredFinishSubscription {
+                id: "fs_unflushed_c3".into(),
+                caller_agent_id: "ag_p".into(),
+                child_agent_id: "ag_c3".into(),
+                target_host_id: None,
+                require_parent_owner: false,
+                delivered_perm_ids: Vec::new(),
+                created_at: Utc::now(),
+                min_settled_seq: Some(10),
+            })
+            .expect("seed unflushed sub");
+        finish_subs.start_recovery().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if store.list_finish_subscriptions().expect("list").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            store.list_finish_subscriptions().expect("list").is_empty(),
+            "unflushed baselined watch must be purged cleanly on recovery"
+        );
+        assert_eq!(
+            delivered.lock().await.len(),
+            2,
+            "purged unflushed watch must not emit a fabricated stale error notification"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_settlement_predicates_enforce_baseline_for_error_closed_and_queued_turns() {
+        let mk = |seq: u64, payload: TimelinePayload| TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: "ag_pred".into(),
+            turn_id: None,
+            timestamp: Utc::now(),
+            payload,
+        };
+        let mk_msg = |seq: u64, status: AgentMessageDeliveryStatus| {
+            mk(
+                seq,
+                TimelinePayload::AgentMessage {
+                    message_id: format!("am_{seq}"),
+                    kind: AgentMessageKind::DirectMessage,
+                    source_agent_id: Some("ag_parent".into()),
+                    source_host_id: None,
+                    source_title: None,
+                    event: None,
+                    text: "follow up".into(),
+                    permission_context: None,
+                    delivery_status: Some(status),
+                    delivery_turn_id: None,
+                    blocking_turn_id: None,
+                    queued_at_ms: Some(1),
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            )
+        };
+        let old_err = mk(
+            100,
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Error {
+                    message: "Subagent timed out after 900s".into(),
+                    recoverable: true,
+                },
+            },
+        );
+
+        // No baseline -> existing behavior: terminal error settles immediately.
+        assert!(timeline_ready_for_terminal_settlement(
+            std::slice::from_ref(&old_err),
+            None,
+            false,
+            100,
+            false
+        ));
+
+        // Baselined at 100: old Error at 100 (even after queued follow-up at 101) MUST NOT settle.
+        assert!(!timeline_ready_for_terminal_settlement(
+            std::slice::from_ref(&old_err),
+            Some(100),
+            false,
+            100,
+            false
+        ));
+        let queued_101 = mk_msg(101, AgentMessageDeliveryStatus::Queued);
+        assert!(!timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone()],
+            Some(100),
+            false,
+            101,
+            false
+        ));
+        // Even if saw_active was true from Turn 1 while Turn 2 is still Queued at 101:
+        assert!(!timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone()],
+            Some(100),
+            true,
+            101,
+            false
+        ));
+
+        // Torn two-RPC snapshot: stale `Error` snapshot (`latest_seq=101`) paired with timeline
+        // that already advanced to `Running` at `seq=102` MUST NOT falsely settle as `Error` or `Closed`!
+        let running_102 = mk(
+            102,
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Running {
+                    turn_id: "t2".into(),
+                },
+            },
+        );
+        assert!(!timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone(), running_102.clone()],
+            Some(100),
+            false,
+            101,
+            false
+        ));
+        assert!(!timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone(), running_102.clone()],
+            Some(100),
+            false,
+            101,
+            true
+        ));
+
+        // Status-only `kill_agent` (`Closed` without a new `StatusChanged` row) AFTER `Running`
+        // at seq 102 (`snapshot_latest_seq = 102`) MUST settle.
+        assert!(timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone(), running_102],
+            Some(100),
+            true,
+            102,
+            true
+        ));
+
+        // Brand-new `StatusChanged(Error)` at 102 > prompt 101 MUST settle even without `saw_active`.
+        let new_err_102 = mk(
+            102,
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Error {
+                    message: "fresh error".into(),
+                    recoverable: true,
+                },
+            },
+        );
+        assert!(timeline_ready_for_terminal_settlement(
+            &[old_err.clone(), queued_101.clone(), new_err_102],
+            Some(100),
+            false,
+            102,
+            false
+        ));
+
+        // Queued prompt at 101 must also block `Idle` settlement even with old reply <= 100.
+        let old_reply_99 = mk(
+            99,
+            TimelinePayload::AssistantMessage {
+                item_id: "r99".into(),
+                text: "old".into(),
+                streaming: false,
+            },
+        );
+        assert!(!timeline_ready_for_idle_settlement(
+            &[old_reply_99.clone(), queued_101],
+            Some(100),
+            true,
+            true
+        ));
+        let dispatched_101 = mk_msg(101, AgentMessageDeliveryStatus::Dispatched);
+        let new_reply_103 = mk(
+            103,
+            TimelinePayload::AssistantMessage {
+                item_id: "r103".into(),
+                text: "recovered".into(),
+                streaming: false,
+            },
+        );
+        assert!(timeline_ready_for_idle_settlement(
+            &[old_reply_99, dispatched_101, new_reply_103],
+            Some(100),
+            false,
+            false
+        ));
     }
 }

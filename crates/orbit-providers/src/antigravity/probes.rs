@@ -225,6 +225,18 @@ pub(super) async fn run_agy_print_json_cmd(
     run_agy_print_json_cmd_with_home(executable, slash_cmd, timeout, None).await
 }
 
+/// Apply after the shell snapshot, only to short-lived isolated OAuth commands.
+/// HOME alone does not isolate Linux Secret Service. Force agy's file fallback
+/// even if the keyring bypass marker is ignored or removed during sign-in.
+pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &Path) {
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("AGY_ADC_AUTH")
+        .env_remove("GEMINI_API_KEY");
+    #[cfg(target_os = "linux")]
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+}
+
 pub(super) async fn run_agy_print_json_cmd_with_home(
     executable: &Path,
     slash_cmd: &str,
@@ -240,8 +252,7 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
         .kill_on_drop(true);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
     if let Some(home) = isolated_home {
-        cmd.env("HOME", home);
-        cmd.env("USERPROFILE", home);
+        configure_isolated_agy_command(&mut cmd, home);
     }
 
     let mut child = cmd.spawn()?;
@@ -694,6 +705,32 @@ pub fn parse_agy_login_status_output(output: &str) -> AntigravityLoginStatus {
     AntigravityLoginStatus::default()
 }
 
+// Confirm a file-backed login independently when login --status fails.
+// Require a successful authenticated command and reject conflicting identities.
+async fn verify_slot_usage(executable: &Path, home: &Path) -> Option<AntigravityLoginStatus> {
+    let data_dir = home.join(".gemini/antigravity-cli");
+    let email = crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir)?;
+    let out =
+        run_agy_print_json_cmd_with_home(executable, "/usage", AGY_USAGE_PROBE_TIMEOUT, Some(home))
+            .await
+            .ok()?;
+    let usage: AgyUsageEnvelope = serde_json::from_slice(&out.stdout).ok()?;
+    if !out.status.success() || usage.status.as_deref() != Some("SUCCESS") || usage.error.is_some()
+    {
+        return None;
+    }
+    let data = usage.command?.data?;
+    let reported = data.email.or(data.account)?;
+    if !reported.trim().eq_ignore_ascii_case(&email) {
+        return None;
+    }
+    Some(AntigravityLoginStatus {
+        logged_in: true,
+        email: Some(email),
+        auth_method: Some("Google OAuth".into()),
+    })
+}
+
 /// Probe `agy login --status` for either the host default keyring (`isolated_home = None`,
 /// serialized through `AgyProbeGuard`) or an isolated OAuth slot home directory.
 pub async fn probe_antigravity_login_status(
@@ -734,8 +771,7 @@ pub async fn probe_antigravity_login_status(
         .kill_on_drop(true);
     crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
     if let Some(home) = isolated_home {
-        cmd.env("HOME", home);
-        cmd.env("USERPROFILE", home);
+        configure_isolated_agy_command(&mut cmd, home);
     }
 
     let Ok(mut child) = cmd.spawn() else {
@@ -785,6 +821,11 @@ pub async fn probe_antigravity_login_status(
             out_task.abort();
             err_task.abort();
             let _ = child.kill().await;
+            if let Some(home) = isolated_home {
+                return verify_slot_usage(executable, home)
+                    .await
+                    .unwrap_or_default();
+            }
             AntigravityLoginStatus::default()
         }
     }

@@ -164,6 +164,16 @@ impl AccountLoginManager {
             cmd.env(k, v);
         }
 
+        if provider == ProviderKind::Antigravity
+            && target_isolation == AccountIsolationKind::EnvDir
+            && target_slot_id != DEFAULT_ACCOUNT_SLOT_ID
+        {
+            orbit_providers::antigravity::configure_isolated_agy_command(
+                &mut cmd,
+                &slots_mgr.slot_dir(provider, &target_slot_id),
+            );
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
@@ -320,7 +330,7 @@ impl AccountLoginManager {
                         &slots_mgr,
                         &broadcast_tx,
                         &sid_bg,
-                        provider,
+                        (provider, target_isolation),
                         &slot_bg,
                         created_fresh_slot,
                     )
@@ -469,7 +479,7 @@ async fn finalize_successful_login(
     slots_mgr: &Arc<AccountSlotsManager>,
     broadcast_tx: &broadcast::Sender<DaemonBroadcast>,
     session_id: &str,
-    provider: ProviderKind,
+    (provider, isolation): (ProviderKind, AccountIsolationKind),
     slot_id: &str,
     created_fresh_slot: bool,
 ) -> Option<AccountLoginSession> {
@@ -484,13 +494,27 @@ async fn finalize_successful_login(
         probe_slot_identity_after_login(provider, slot_dir.as_deref()).await;
 
     if !logged_in {
+        let error = match (provider, isolation, slot_dir.as_deref()) {
+            (ProviderKind::Antigravity, AccountIsolationKind::EnvDir, Some(home)) => {
+                if home
+                    .join(".gemini/antigravity-cli")
+                    .join(orbit_providers::auth_fingerprint::AGY_OAUTH_TOKEN_FILENAME)
+                    .is_file()
+                {
+                    "Antigravity saved credentials, but agy login --status could not verify the account. Please retry."
+                } else {
+                    "Antigravity did not save credentials in the isolated account directory. Check your default account before retrying."
+                }
+            }
+            _ => "Sign-in process exited but no active credentials were found.",
+        };
         if created_fresh_slot {
             let _ = slots_mgr.delete_slot(provider, slot_id).await;
             let _ = broadcast_tx.send(DaemonBroadcast::AccountSlotsUpdated);
         }
         return update_session(active, session_id, |s| {
             s.status = AccountLoginSessionStatus::Failed;
-            s.error = Some("Sign-in process exited but no active credentials were found.".into());
+            s.error = Some(error.into());
             s.detail = s.error.clone();
         })
         .await;
@@ -712,16 +736,10 @@ fn build_login_command(
             if remote_mode {
                 args.push("--no-browser".to_string());
             }
-            let mut env = Vec::new();
             if !is_default {
                 crate::account_slots::prepare_antigravity_oauth_slot_dir(&slot_dir)?;
-                env.push(("HOME".to_string(), slot_dir.to_string_lossy().to_string()));
-                env.push((
-                    "USERPROFILE".to_string(),
-                    slot_dir.to_string_lossy().to_string(),
-                ));
             }
-            Ok((exe, args, env, remote_mode))
+            Ok((exe, args, Vec::new(), remote_mode))
         }
         (ProviderKind::Codex, _) => {
             let exe = find_provider_executable(ProviderKind::Codex)
@@ -878,4 +896,57 @@ mod tests {
         );
         assert_eq!(parse_device_code_from_line("not-a-code"), None);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires installed agy and interactive Google OAuth in a local browser"]
+async fn interactive_agy_second_account_login() {
+    let root = tempfile::tempdir().expect("test home");
+    let slots = AccountSlotsManager::open(root.path());
+    let manager = AccountLoginManager::new(root.path());
+    let (tx, _) = broadcast::channel(32);
+    let provider = ProviderKind::Antigravity;
+    let exe = find_provider_executable(provider).expect("agy");
+    let before = orbit_providers::probe_antigravity_login_status(&exe, None).await;
+    assert!(
+        before.email.is_some(),
+        "sign in to the default account first"
+    );
+    let mut session = manager
+        .start_login(Arc::clone(&slots), tx, provider, None, None, None, false)
+        .await
+        .expect("start login");
+    let mut opened = false;
+    loop {
+        match session.status {
+            AccountLoginSessionStatus::Completed => break,
+            AccountLoginSessionStatus::Failed
+            | AccountLoginSessionStatus::Cancelled
+            | AccountLoginSessionStatus::DuplicateAccount => {
+                panic!("login ended with {:?}", session.status)
+            }
+            _ => {}
+        }
+        if !opened && let Some(url) = session.auth_url.as_deref() {
+            assert!(url.starts_with("https://accounts.google.com/"));
+            let status = tokio::process::Command::new("xdg-open")
+                .arg(url)
+                .status()
+                .await
+                .expect("launch browser");
+            assert!(status.success());
+            opened = true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        session = manager
+            .get_session(&session.session_id)
+            .await
+            .expect("session");
+    }
+    let dir = slots.slot_dir(provider, &session.slot_id);
+    let second = orbit_providers::probe_antigravity_login_status(&exe, Some(&dir)).await;
+    let after = orbit_providers::probe_antigravity_login_status(&exe, None).await;
+    assert!(second.email.is_some() && second.email == session.account_email);
+    assert!(before.email == after.email && before.email != second.email);
 }

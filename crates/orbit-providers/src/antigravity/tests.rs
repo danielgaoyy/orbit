@@ -16875,3 +16875,79 @@ async fn native_subagent_wait_enters_waiting_for_subagent_and_dispatches_prompts
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_dir_all(&agy_data);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn isolated_agy_login_and_status_use_slot_files_without_session_keyring() {
+    let home = std::env::temp_dir().join(format!("orbit_agy_slot_{}", uuid::Uuid::new_v4()));
+    let data = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&data).expect("create slot");
+    let exe = home.join("agy");
+    write_executable_mock_agy_script(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+test "$HOME" = "$(dirname "$0")"
+test "$USERPROFILE" = "$HOME"
+test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null
+test "$1" = login
+token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+if test "${2:-}" = --status; then
+    test -f "$token"
+    echo 'Signed in as second@example.com (Google OAuth).'
+else
+    touch "$token"
+fi
+"#,
+    );
+    assert!(
+        !probe_antigravity_login_status(&exe, Some(&home))
+            .await
+            .logged_in
+    );
+    let mut login = tokio::process::Command::new(&exe);
+    login
+        .arg("login")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/mock/bus");
+    configure_isolated_agy_command(&mut login, &home);
+    assert!(login.status().await.expect("login").success());
+    let status = probe_antigravity_login_status(&exe, Some(&home)).await;
+    assert_eq!(status.email.as_deref(), Some("second@example.com"));
+    std::fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_agy_login_recovers_only_with_verified_usage() {
+    let home = std::env::temp_dir().join(format!("orbit_agy_usage_{}", uuid::Uuid::new_v4()));
+    let data = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&data).expect("create slot");
+    let exe = home.join("agy");
+    write_executable_mock_agy_script(
+        &exe,
+        r#"#!/bin/sh
+set -eu
+test "$1" = -p
+test "$2" = /usage
+cat "$HOME/usage"
+"#,
+    );
+    std::fs::write(
+        data.join("antigravity-oauth-token"),
+        r#"{"id_token_email":"second@example.com"}"#,
+    )
+    .expect("fixture");
+    for (status, email, expected) in [
+        ("ERROR", "second@example.com", false),
+        ("SUCCESS", "", false),
+        ("SUCCESS", "default@example.com", false),
+        ("SUCCESS", "second@example.com", true),
+    ] {
+        let usage = serde_json::json!({"status":status,"command":{"data":{"email":email}}});
+        std::fs::write(home.join("usage"), usage.to_string()).expect("usage");
+        let result = probe_antigravity_login_status(&exe, Some(&home)).await;
+        assert_eq!(result.logged_in, expected);
+        assert_eq!(result.email.as_deref(), expected.then_some(email));
+    }
+    std::fs::remove_dir_all(home).expect("cleanup");
+}

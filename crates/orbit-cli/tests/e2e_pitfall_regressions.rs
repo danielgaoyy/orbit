@@ -4464,6 +4464,7 @@ async fn pitfall_20_message_peer_no_orphan_sub_no_cycle_deadlock_and_no_false_wo
             require_parent_owner: false,
             delivered_perm_ids: Vec::new(),
             created_at: chrono::Utc::now(),
+            min_settled_seq: None,
         })
         .expect("seed reverse sub");
     let wait_res = exec_tool_ok(

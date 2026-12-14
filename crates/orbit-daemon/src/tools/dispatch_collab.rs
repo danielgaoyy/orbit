@@ -369,17 +369,7 @@ pub(super) async fn execute_tool_inner_collab(
                 .unwrap_or_else(|| format!("@{sender_handle}"));
             let mut delivered = Vec::new();
             for peer in targets {
-                let reg = if notify_on_finish
-                    && let Some(cid) = ctx.caller_id
-                    && cid != peer.agent_id
-                {
-                    rt.finish_subs
-                        .register(cid.to_string(), peer.agent_id.clone(), None, false)
-                        .await
-                        .is_ok()
-                } else {
-                    false
-                };
+                let baseline = Some(local_agent_max_seq(rt, &peer));
                 let qmsg = QueuedAgentMessage {
                     recipient_id: peer.agent_id.clone(),
                     message_id: format!("pm_{}", Uuid::new_v4().simple()),
@@ -393,15 +383,23 @@ pub(super) async fn execute_tool_inner_collab(
                     },
                     body: prompt.clone(), active_turn_behavior: behavior, session_mode: None, unarchive: true,
                 };
-                let (mid, _) = match rt.delivery.enqueue(qmsg).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if reg && let Some(cid) = ctx.caller_id {
-                            rt.finish_subs.cancel_for_pair(cid, &peer.agent_id, None).await;
-                        }
-                        return Err(e);
-                    }
-                };
+                let (mid, ack_rx) = rt.delivery.enqueue(qmsg).await?;
+                if notify_on_finish
+                    && let Some(cid) = ctx.caller_id
+                    && cid != peer.agent_id
+                {
+                    let _ = rt
+                        .finish_subs
+                        .register_with_baseline(
+                            cid.to_string(),
+                            peer.agent_id.clone(),
+                            None,
+                            false,
+                            baseline,
+                            Some(ack_rx),
+                        )
+                        .await;
+                }
                 let peer_h = peer.handle.clone().unwrap_or_else(|| "peer".into());
                 if let Ok(ws_ev) = rt.store.append_workspace_event(
                     &ws_id, ctx.caller_id, Some(&sender_handle), orbit_protocol::WorkspaceEventKind::PeerMessage,
@@ -508,7 +506,7 @@ pub(super) async fn execute_tool_inner_collab(
             });
             if wait {
                 let local_ctx = ToolCtx { mesh: None, host: None, ..ctx };
-                local_ctx.attach_inline_wait(&peer.agent_id, None, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
+                local_ctx.attach_inline_wait(&peer.agent_id, None, None, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
             }
             Ok(res)
         })

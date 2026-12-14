@@ -5,14 +5,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use orbit_protocol::{
-    AgentMessageDeliveryStatus, AgentStatus, AgentSummary, PendingPermissionSummary, TimelineEvent,
-    TimelinePayload, WireMessage,
+    AgentStatus, AgentSummary, PendingPermissionSummary, TimelineEvent, TimelinePayload,
+    WireMessage,
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::DaemonRuntime;
 use crate::connected_hosts::RemoteHostEvent;
+use crate::finish_subscriptions::{
+    timeline_has_prompt_after, timeline_ready_for_idle_settlement,
+    timeline_ready_for_terminal_settlement,
+};
 use crate::manager::{AgentOrchestrator, DaemonBroadcast};
 
 use super::*;
@@ -43,10 +48,10 @@ impl WaitMode {
     }
 }
 
-#[derive(Debug, Clone)]
 pub(super) struct WaitTargetSpec {
     pub(super) agent_id: String,
     pub(super) min_settled_seq: Option<u64>,
+    pub(super) delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +136,28 @@ struct WaitTargetState {
     saw_active: bool,
     existed_at_start: bool,
     disappeared: bool,
+    delivery_error: Option<String>,
     settled: Option<WaitSettledResult>,
+}
+
+impl WaitTargetState {
+    fn poll_delivery_ack(&mut self) {
+        if let Some(ref mut rx) = self.spec.delivery_ack {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.spec.delivery_ack = None;
+                }
+                Ok(Err(err)) => {
+                    self.spec.delivery_ack = None;
+                    self.delivery_error = Some(err);
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.spec.delivery_ack = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+    }
 }
 
 fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Option<String>, bool) {
@@ -162,34 +188,7 @@ fn timeline_ready_for_wait(
     min_settled_seq: Option<u64>,
     saw_active: bool,
 ) -> bool {
-    let latest_prompt = events.iter().rev().find_map(|e| match &e.payload {
-        TimelinePayload::UserPrompt { .. } => Some((e.seq, false)),
-        TimelinePayload::AgentMessage {
-            delivery_status, ..
-        } => Some((
-            e.seq,
-            matches!(delivery_status, Some(AgentMessageDeliveryStatus::Queued)),
-        )),
-        _ => None,
-    });
-    if matches!(latest_prompt, Some((_, true))) {
-        return false;
-    }
-    let last_prompt_seq = latest_prompt.map(|(s, _)| s);
-    let last_reply_seq = events.iter().rev().find_map(|e| match &e.payload {
-        TimelinePayload::AssistantMessage {
-            streaming: false, ..
-        } => Some(e.seq),
-        _ => None,
-    });
-    if let Some(base) = min_settled_seq {
-        let completed =
-            last_reply_seq.is_some_and(|r| r > base && last_prompt_seq.is_none_or(|p| r > p));
-        let active = saw_active && last_prompt_seq.is_some_and(|p| p > base);
-        completed || active
-    } else {
-        saw_active || crate::finish_subscriptions::timeline_has_completed_latest_turn(events)
-    }
+    timeline_ready_for_idle_settlement(events, min_settled_seq, saw_active, true)
 }
 
 fn latest_non_streaming_assistant_text(events: &[TimelineEvent]) -> Option<String> {
@@ -433,31 +432,35 @@ impl<'a> WaitBackend<'a> {
         }
     }
 
-    async fn has_pending_work(&self, ag: &AgentSummary) -> bool {
+    async fn has_delivery_pending(&self, aid: &str) -> bool {
+        match *self {
+            Self::Local { rt, .. } => rt.delivery.has_pending(aid).await,
+            Self::Remote { .. } => false,
+        }
+    }
+
+    async fn has_pending_async_work(&self, ag: &AgentSummary) -> bool {
         match *self {
             Self::Local {
                 rt,
                 caller_agent_id,
-            } => {
-                rt.delivery.has_pending(&ag.agent_id).await
-                    || local_child_has_pending_async_work(rt, caller_agent_id, ag).await
-            }
+            } => local_child_has_pending_async_work(rt, caller_agent_id, ag).await,
             Self::Remote { .. } => ag.has_pending_async_work,
         }
     }
 
-    async fn fetch_idle_timeline(&self, aid: &str) -> Vec<TimelineEvent> {
+    async fn fetch_tail_timeline(&self, aid: &str) -> Vec<TimelineEvent> {
         match *self {
             Self::Local { rt, .. } => rt
                 .store
-                .fetch_timeline_tail_budgeted(aid, 80, usize::MAX)
+                .fetch_timeline_tail_budgeted(aid, 200, usize::MAX)
                 .map(|(e, _)| e)
                 .unwrap_or_default(),
             Self::Remote {
                 rt,
                 mesh_id,
                 host_id,
-            } => fetch_remote_timeline_tail(rt, mesh_id, host_id, aid, 80)
+            } => fetch_remote_timeline_tail(rt, mesh_id, host_id, aid, 200)
                 .await
                 .unwrap_or_default(),
         }
@@ -531,60 +534,129 @@ async fn evaluate_target(
         }
     };
 
-    if ag.archived_at.is_some() {
+    state.poll_delivery_ack();
+    if let Some(dispatch_err) = state.delivery_error.clone() {
         let raw = ec.backend.last_assistant_text(&aid).await;
-        state.settled = Some(make("archived", None, raw, Vec::new()));
-        return EvalBreak::default();
+        state.settled = Some(make(
+            "error",
+            Some(format!("Follow-up prompt delivery failed: {dispatch_err}")),
+            raw,
+            Vec::new(),
+        ));
+        return EvalBreak {
+            permission: false,
+            error: ec.opts.break_on_error,
+        };
     }
 
-    match &ag.status {
-        AgentStatus::Initializing => {}
-        AgentStatus::Running { .. }
-        | AgentStatus::AutonomousWakeup { .. }
-        | AgentStatus::Waiting { .. } => {
-            state.saw_active = true;
-        }
-        AgentStatus::AwaitingPermission { request_id, .. } => {
-            state.saw_active = true;
-            if ec.opts.break_on_permission
-                && let Some(perms) = ec
-                    .backend
-                    .fetch_permissions_with_retry(&aid, request_id, ec.deadline)
-                    .await
-            {
-                let raw = ec.backend.last_assistant_text(&aid).await;
-                state.settled = Some(make("awaiting_permission", None, raw, perms));
-                return EvalBreak {
-                    permission: true,
-                    error: false,
-                };
+    let delivery_pending = ec.backend.has_delivery_pending(&aid).await;
+    if ag.archived_at.is_some() {
+        let archived_ready = match state.spec.min_settled_seq {
+            None => true,
+            Some(_) if delivery_pending => false,
+            Some(_) if state.saw_active => true,
+            Some(base) => {
+                let events = ec.backend.fetch_tail_timeline(&aid).await;
+                timeline_has_prompt_after(&events, base)
             }
-        }
-        AgentStatus::Error { message, .. } => {
+        };
+        if archived_ready {
             let raw = ec.backend.last_assistant_text(&aid).await;
-            state.settled = Some(make("error", Some(message.clone()), raw, Vec::new()));
-            return EvalBreak {
-                permission: false,
-                error: ec.opts.break_on_error,
-            };
+            state.settled = Some(make("archived", None, raw, Vec::new()));
+            return EvalBreak::default();
         }
-        AgentStatus::Closed => {
-            let raw = ec.backend.last_assistant_text(&aid).await;
-            state.settled = Some(make("closed", None, raw, Vec::new()));
-            return EvalBreak {
-                permission: false,
-                error: ec.opts.break_on_error,
-            };
-        }
-        AgentStatus::Idle => {
-            if ec.backend.has_pending_work(ag).await {
-                state.saw_active = true;
-            } else {
-                let events = ec.backend.fetch_idle_timeline(&aid).await;
-                if timeline_ready_for_wait(&events, state.spec.min_settled_seq, state.saw_active) {
-                    let raw = ec.backend.completed_assistant_text(&aid, &events);
-                    state.settled = Some(make("completed", None, raw, Vec::new()));
-                    return EvalBreak::default();
+    } else {
+        match &ag.status {
+            AgentStatus::Initializing => {}
+            AgentStatus::Running { .. }
+            | AgentStatus::AutonomousWakeup { .. }
+            | AgentStatus::Waiting { .. } => {
+                if state.spec.min_settled_seq.is_none() || !delivery_pending {
+                    state.saw_active = true;
+                }
+            }
+            AgentStatus::AwaitingPermission { request_id, .. } => {
+                if state.spec.min_settled_seq.is_none() || !delivery_pending {
+                    state.saw_active = true;
+                }
+                if ec.opts.break_on_permission
+                    && let Some(perms) = ec
+                        .backend
+                        .fetch_permissions_with_retry(&aid, request_id, ec.deadline)
+                        .await
+                {
+                    let raw = ec.backend.last_assistant_text(&aid).await;
+                    state.settled = Some(make("awaiting_permission", None, raw, perms));
+                    return EvalBreak {
+                        permission: true,
+                        error: false,
+                    };
+                }
+            }
+            AgentStatus::Error { message, .. } => {
+                let terminal_ready = if state.spec.min_settled_seq.is_none() {
+                    true
+                } else if delivery_pending {
+                    false
+                } else {
+                    let events = ec.backend.fetch_tail_timeline(&aid).await;
+                    timeline_ready_for_terminal_settlement(
+                        &events,
+                        state.spec.min_settled_seq,
+                        state.saw_active,
+                        ag.latest_seq,
+                        false,
+                    )
+                };
+                if terminal_ready {
+                    let raw = ec.backend.last_assistant_text(&aid).await;
+                    state.settled = Some(make("error", Some(message.clone()), raw, Vec::new()));
+                    return EvalBreak {
+                        permission: false,
+                        error: ec.opts.break_on_error,
+                    };
+                }
+            }
+            AgentStatus::Closed => {
+                let terminal_ready = if state.spec.min_settled_seq.is_none() {
+                    true
+                } else if delivery_pending {
+                    false
+                } else {
+                    let events = ec.backend.fetch_tail_timeline(&aid).await;
+                    timeline_ready_for_terminal_settlement(
+                        &events,
+                        state.spec.min_settled_seq,
+                        state.saw_active,
+                        ag.latest_seq,
+                        true,
+                    )
+                };
+                if terminal_ready {
+                    let raw = ec.backend.last_assistant_text(&aid).await;
+                    state.settled = Some(make("closed", None, raw, Vec::new()));
+                    return EvalBreak {
+                        permission: false,
+                        error: ec.opts.break_on_error,
+                    };
+                }
+            }
+            AgentStatus::Idle => {
+                if state.spec.min_settled_seq.is_some() && delivery_pending {
+                    // Wait for the queued follow-up prompt to dispatch before settling.
+                } else if ec.backend.has_pending_async_work(ag).await {
+                    state.saw_active = true;
+                } else {
+                    let events = ec.backend.fetch_tail_timeline(&aid).await;
+                    if timeline_ready_for_wait(
+                        &events,
+                        state.spec.min_settled_seq,
+                        state.saw_active,
+                    ) {
+                        let raw = ec.backend.completed_assistant_text(&aid, &events);
+                        state.settled = Some(make("completed", None, raw, Vec::new()));
+                        return EvalBreak::default();
+                    }
                 }
             }
         }
@@ -665,7 +737,7 @@ pub(super) async fn await_agents_barrier(
     caller_agent_id: Option<&str>,
     target_mesh_id: Option<&str>,
     target_host: Option<&str>,
-    targets: &[WaitTargetSpec],
+    targets: Vec<WaitTargetSpec>,
     opts: &WaitBarrierOptions,
 ) -> anyhow::Result<Value> {
     let (mut seen, mut states) = (HashSet::new(), Vec::new());
@@ -683,10 +755,12 @@ pub(super) async fn await_agents_barrier(
                 spec: WaitTargetSpec {
                     agent_id: aid.to_string(),
                     min_settled_seq: spec.min_settled_seq,
+                    delivery_ack: spec.delivery_ack,
                 },
                 saw_active: false,
                 existed_at_start: false,
                 disappeared: false,
+                delivery_error: None,
                 settled: None,
             });
         }
@@ -881,6 +955,7 @@ pub(super) async fn run_inline_wait_with_fallback(
     target_host: Option<&str>,
     child_agent_id: &str,
     min_settled_seq: Option<u64>,
+    delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
     explicit_notify: Option<bool>,
     require_parent_owner: bool,
     args: &Value,
@@ -889,13 +964,14 @@ pub(super) async fn run_inline_wait_with_fallback(
     let target = WaitTargetSpec {
         agent_id: child_agent_id.to_string(),
         min_settled_seq,
+        delivery_ack,
     };
     let barrier = Box::pin(await_agents_barrier(
         rt,
         caller_agent_id,
         target_mesh_id,
         target_host,
-        &[target],
+        vec![target],
         &opts,
     ))
     .await?;
@@ -904,11 +980,13 @@ pub(super) async fn run_inline_wait_with_fallback(
         && let Some(cid) = caller_agent_id
     {
         rt.finish_subs
-            .register(
+            .register_with_baseline(
                 cid.to_string(),
                 child_agent_id.to_string(),
                 target_host.map(ToOwned::to_owned),
                 require_parent_owner,
+                min_settled_seq,
+                None,
             )
             .await?;
         true

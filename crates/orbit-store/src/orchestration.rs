@@ -31,6 +31,8 @@ pub struct StoredFinishSubscription {
     pub require_parent_owner: bool,
     pub delivered_perm_ids: Vec<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_settled_seq: Option<u64>,
 }
 
 /// Default logical Mesh identifier for legacy / single-mesh registrations.
@@ -158,7 +160,8 @@ pub(crate) fn migrate_orchestration_schema(
             target_host_id          TEXT,
             require_parent_owner    INTEGER NOT NULL DEFAULT 1,
             delivered_perm_ids_json TEXT NOT NULL DEFAULT '[]',
-            created_at              TEXT NOT NULL
+            created_at              TEXT NOT NULL,
+            min_settled_seq         INTEGER
         );
 
         CREATE INDEX IF NOT EXISTS idx_finsub_pair
@@ -316,6 +319,7 @@ pub(crate) fn migrate_orchestration_schema(
             "INTEGER NOT NULL DEFAULT 0",
         ),
         ("schedules", "mesh_scope_json", "TEXT"),
+        ("finish_subscriptions", "min_settled_seq", "INTEGER"),
     ] {
         cols.ensure_column(conn, table, col, col_def)?;
     }
@@ -973,18 +977,20 @@ impl OrbitStore {
             }
         }
         let perms_json = serde_json::to_string(&sub.delivered_perm_ids)?;
+        let min_settled_seq_i64 = sub.min_settled_seq.and_then(|s| i64::try_from(s).ok());
         tx.execute(
             "INSERT INTO finish_subscriptions (
                 id, caller_agent_id, child_agent_id, target_host_id,
-                require_parent_owner, delivered_perm_ids_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                require_parent_owner, delivered_perm_ids_json, created_at, min_settled_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                 caller_agent_id = excluded.caller_agent_id,
                 child_agent_id = excluded.child_agent_id,
                 target_host_id = excluded.target_host_id,
                 require_parent_owner = excluded.require_parent_owner,
                 delivered_perm_ids_json = excluded.delivered_perm_ids_json,
-                created_at = excluded.created_at",
+                created_at = excluded.created_at,
+                min_settled_seq = excluded.min_settled_seq",
             params![
                 sub.id,
                 sub.caller_agent_id,
@@ -993,6 +999,7 @@ impl OrbitStore {
                 i32::from(sub.require_parent_owner),
                 perms_json,
                 sub.created_at.to_rfc3339(),
+                min_settled_seq_i64,
             ],
         )?;
         tx.commit()?;
@@ -1003,12 +1010,15 @@ impl OrbitStore {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, caller_agent_id, child_agent_id, target_host_id,
-                    require_parent_owner, delivered_perm_ids_json, created_at
+                    require_parent_owner, delivered_perm_ids_json, created_at, min_settled_seq
              FROM finish_subscriptions ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let perms_str: String = row.get(5)?;
             let ts: String = row.get(6)?;
+            let min_settled_seq = row
+                .get::<_, Option<i64>>(7)?
+                .and_then(|n| u64::try_from(n).ok());
             Ok(StoredFinishSubscription {
                 id: row.get(0)?,
                 caller_agent_id: row.get(1)?,
@@ -1017,6 +1027,7 @@ impl OrbitStore {
                 require_parent_owner: row.get::<_, i32>(4)? != 0,
                 delivered_perm_ids: serde_json::from_str(&perms_str).unwrap_or_default(),
                 created_at: parse_ts(&ts),
+                min_settled_seq,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1029,7 +1040,7 @@ impl OrbitStore {
         let conn = self.read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, caller_agent_id, child_agent_id, target_host_id,
-                    require_parent_owner, delivered_perm_ids_json, created_at
+                    require_parent_owner, delivered_perm_ids_json, created_at, min_settled_seq
              FROM finish_subscriptions
              WHERE caller_agent_id = ?1
              ORDER BY created_at ASC",
@@ -1037,6 +1048,9 @@ impl OrbitStore {
         let rows = stmt.query_map(params![caller_agent_id], |row| {
             let perms_str: String = row.get(5)?;
             let ts: String = row.get(6)?;
+            let min_settled_seq = row
+                .get::<_, Option<i64>>(7)?
+                .and_then(|n| u64::try_from(n).ok());
             Ok(StoredFinishSubscription {
                 id: row.get(0)?,
                 caller_agent_id: row.get(1)?,
@@ -1045,6 +1059,7 @@ impl OrbitStore {
                 require_parent_owner: row.get::<_, i32>(4)? != 0,
                 delivered_perm_ids: serde_json::from_str(&perms_str).unwrap_or_default(),
                 created_at: parse_ts(&ts),
+                min_settled_seq,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -3741,6 +3756,7 @@ mod tests {
                     require_parent_owner: false,
                     delivered_perm_ids: Vec::new(),
                     created_at: now + chrono::Duration::seconds(idx as i64),
+                    min_settled_seq: Some(idx as u64 * 10),
                 })
                 .expect("upsert local sub");
         }
@@ -3755,6 +3771,7 @@ mod tests {
                 require_parent_owner: true,
                 delivered_perm_ids: Vec::new(),
                 created_at: now + chrono::Duration::seconds(10),
+                min_settled_seq: None,
             })
             .expect("upsert other child");
         store
@@ -3766,6 +3783,7 @@ mod tests {
                 require_parent_owner: true,
                 delivered_perm_ids: Vec::new(),
                 created_at: now + chrono::Duration::seconds(11),
+                min_settled_seq: Some(11),
             })
             .expect("upsert remote 1");
         store
@@ -3777,6 +3795,7 @@ mod tests {
                 require_parent_owner: true,
                 delivered_perm_ids: Vec::new(),
                 created_at: now + chrono::Duration::seconds(12),
+                min_settled_seq: Some(12),
             })
             .expect("upsert remote 2");
 

@@ -288,7 +288,7 @@ pub(super) async fn execute_tool_inner(
                 "status": created_agent.status, "notify_on_finish": notify_on_finish,
             });
             if wait {
-                ctx.attach_inline_wait(&created_agent.agent_id, None, explicit_notify, true, true, args, &mut notify_on_finish, &mut result).await?;
+                ctx.attach_inline_wait(&created_agent.agent_id, None, None, explicit_notify, true, true, args, &mut notify_on_finish, &mut result).await?;
             }
             if let Some(ref idem) = idempotency_key {
                 let _ = rt.store.commit_receipt("create_agent", idem, &result.to_string());
@@ -311,8 +311,9 @@ pub(super) async fn execute_tool_inner(
             let (wait, explicit_notify, mut notify_on_finish) = resolve_wait_notify(args, ctx.caller_id);
             let message_id = opt_str(args, "message_id").unwrap_or_else(|| format!("am_{}", Uuid::new_v4().simple()));
 
-            let (baseline_latest_seq, final_message_id) = if let Some(remote) = ctx.host {
-                let baseline = if wait {
+            let (baseline_latest_seq, final_message_id, wait_delivery_ack) = if let Some(remote) = ctx.host {
+                let needs_baseline = wait || (notify_on_finish && ctx.caller_id.is_some());
+                let baseline = if needs_baseline {
                     Some(fetch_remote_agent_summary(rt, ctx.mesh, remote, &agent_id).await?.latest_seq)
                 } else {
                     None
@@ -332,19 +333,23 @@ pub(super) async fn execute_tool_inner(
                     anyhow::bail!("remote send_agent_prompt failed: {message}");
                 }
                 if notify_on_finish && let Some(cid) = ctx.caller_id {
-                    rt.finish_subs.register(cid.to_string(), agent_id.clone(), Some(remote.to_string()), false).await?;
+                    rt.finish_subs
+                        .register_with_baseline(
+                            cid.to_string(),
+                            agent_id.clone(),
+                            Some(remote.to_string()),
+                            false,
+                            baseline,
+                            None,
+                        )
+                        .await?;
                 }
-                (baseline, message_id)
+                (baseline, message_id, None)
             } else {
                 let target_agent = rt.store.get_agent(&agent_id)?.ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
-                let baseline = wait.then(|| local_agent_max_seq(rt, &target_agent));
-                let reg_sub = if notify_on_finish && let Some(cid) = ctx.caller_id && cid != agent_id {
-                    rt.finish_subs.register(cid.to_string(), agent_id.clone(), None, false).await?;
-                    true
-                } else {
-                    false
-                };
-                let (queued_id, _) = match rt
+                let baseline = Some(local_agent_max_seq(rt, &target_agent));
+                let wants_sub = notify_on_finish && ctx.caller_id.is_some_and(|cid| cid != agent_id);
+                let (queued_id, ack_rx) = rt
                     .delivery
                     .enqueue(QueuedAgentMessage {
                         recipient_id: agent_id.clone(), message_id,
@@ -355,17 +360,36 @@ pub(super) async fn execute_tool_inner(
                         }),
                         body: prompt, active_turn_behavior: behavior, session_mode, unarchive: true,
                     })
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if reg_sub && let Some(cid) = ctx.caller_id {
-                            rt.finish_subs.cancel_for_pair(cid, &agent_id, None).await;
-                        }
-                        return Err(e);
+                    .await?;
+                let (sub_ack, wait_ack) = match (wants_sub, wait) {
+                    (true, true) => {
+                        let (tx1, rx1) = tokio::sync::oneshot::channel();
+                        let (tx2, rx2) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            if let Ok(res) = ack_rx.await {
+                                let _ = tx1.send(res.clone());
+                                let _ = tx2.send(res);
+                            }
+                        });
+                        (Some(rx1), Some(rx2))
                     }
+                    (true, false) => (Some(ack_rx), None),
+                    (false, true) => (None, Some(ack_rx)),
+                    (false, false) => (None, None),
                 };
-                (baseline, queued_id)
+                if wants_sub && let Some(cid) = ctx.caller_id {
+                    rt.finish_subs
+                        .register_with_baseline(
+                            cid.to_string(),
+                            agent_id.clone(),
+                            None,
+                            false,
+                            baseline,
+                            sub_ack,
+                        )
+                        .await?;
+                }
+                (baseline, queued_id, wait_ack)
             };
 
             let mut res = json!({
@@ -373,7 +397,7 @@ pub(super) async fn execute_tool_inner(
                 "message_id": final_message_id, "notify_on_finish": notify_on_finish,
             });
             if wait {
-                ctx.attach_inline_wait(&agent_id, baseline_latest_seq, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
+                ctx.attach_inline_wait(&agent_id, baseline_latest_seq, wait_delivery_ack, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
             }
             Ok(res)
         })
@@ -384,13 +408,13 @@ pub(super) async fn execute_tool_inner(
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .map(|agent_id| WaitTargetSpec { agent_id, min_settled_seq: None })
+                .map(|agent_id| WaitTargetSpec { agent_id, min_settled_seq: None, delivery_ack: None })
                 .collect();
             if targets.is_empty() && let Some(single) = opt_str(args, "agent_id") {
-                targets.push(WaitTargetSpec { agent_id: single, min_settled_seq: None });
+                targets.push(WaitTargetSpec { agent_id: single, min_settled_seq: None, delivery_ack: None });
             }
             let opts = WaitBarrierOptions::from_args(args, true)?;
-            await_agents_barrier(rt, ctx.caller_id, ctx.mesh, ctx.host, &targets, &opts).await
+            await_agents_barrier(rt, ctx.caller_id, ctx.mesh, ctx.host, targets, &opts).await
         })
         .await,
 

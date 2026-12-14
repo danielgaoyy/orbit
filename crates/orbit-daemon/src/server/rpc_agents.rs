@@ -409,16 +409,28 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 let resolved_title = r
                     .caller_title
                     .or_else(|| local_caller.as_ref().map(agent_display_title));
-                if r.notify_on_finish == Some(true)
+                let wants_sub = r.notify_on_finish == Some(true)
                     && is_local
                     && caller_id != r.agent_id
-                    && local_caller.is_some()
-                {
-                    let _ = runtime
-                        .finish_subs
-                        .register(caller_id.clone(), r.agent_id.clone(), None, false)
-                        .await;
-                }
+                    && local_caller.is_some();
+                let target_baseline = if wants_sub {
+                    let target_id = r.agent_id.clone();
+                    run_blocking_store(&runtime.store, move |s| {
+                        let ag = s.get_agent(&target_id).ok().flatten();
+                        let tail_seq = s
+                            .fetch_timeline_tail_budgeted(&target_id, 4, usize::MAX)
+                            .ok()
+                            .and_then(|(evs, _)| evs.last().map(|e| e.seq))
+                            .unwrap_or(0);
+                        Ok::<_, anyhow::Error>(ag.map(|a| a.latest_seq.max(tail_seq)))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                let target_id = r.agent_id.clone();
                 let qmsg = QueuedAgentMessage {
                     message_id: r
                         .message_id
@@ -430,7 +442,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                     unarchive: true,
                     source: AgentPromptSource {
                         kind: AgentMessageKind::DirectMessage,
-                        source_agent_id: Some(caller_id),
+                        source_agent_id: Some(caller_id.clone()),
                         source_host_id: Some(
                             r.caller_host_id
                                 .unwrap_or_else(|| runtime.host_info.host_id.clone()),
@@ -440,11 +452,28 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                         permission_context: None,
                     },
                 };
-                rpc_ack(
-                    r.request_id,
-                    "send_prompt_failed",
-                    runtime.delivery.enqueue(qmsg).await,
-                )
+                let enqueue_res = runtime.delivery.enqueue(qmsg).await;
+                match enqueue_res {
+                    Ok((_, ack_rx)) => {
+                        if wants_sub {
+                            let _ = runtime
+                                .finish_subs
+                                .register_with_baseline(
+                                    caller_id,
+                                    target_id,
+                                    None,
+                                    false,
+                                    target_baseline,
+                                    Some(ack_rx),
+                                )
+                                .await;
+                        }
+                        rpc_ack::<(), anyhow::Error>(r.request_id, "send_prompt_failed", Ok(()))
+                    }
+                    Err(e) => {
+                        rpc_ack::<(), anyhow::Error>(r.request_id, "send_prompt_failed", Err(e))
+                    }
+                }
             } else {
                 maybe_adopt_session_mesh_scope_for_legacy_agent_async(
                     runtime,

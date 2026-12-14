@@ -48,11 +48,13 @@ pub fn principal_hash_for_identity(raw: &str) -> String {
 
 /// Prepare an isolated Antigravity Personal Google OAuth slot directory.
 ///
-/// Creates `<slot_dir>/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable` so `agy`
-/// (`agy login`, `agy usage`, and `agy acp --gemini-dir <slot_dir>/.gemini`) uses isolated file
-/// token storage (`antigravity-oauth-token`) without touching OS Keyring, while symlinking
-/// non-auth user customizations (`config`, `settings.json`, `skills`, `builtin`, `mcp`, `bin`)
-/// from the host's `~/.gemini` directory.
+/// Creates/refreshes `<slot_dir>/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable`
+/// (paired with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` at launch) so `agy` (`agy login`,
+/// `agy login --status`, `agy -p /usage`, and `agy acp --gemini-dir <slot_dir>/.gemini`) uses
+/// isolated file token storage (`antigravity-oauth-token-unified` or legacy
+/// `antigravity-oauth-token`) without touching OS Keyring, while symlinking non-auth user
+/// customizations (`config`, `settings.json`, `skills`, `builtin`, `mcp`, `bin`) from the host's
+/// `~/.gemini` directory.
 pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()> {
     ensure_private_dir(slot_dir)?;
     let gemini_dir = slot_dir.join(".gemini");
@@ -62,23 +64,7 @@ pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()
     ensure_private_dir(&app_dir)?;
     ensure_private_dir(&cache_dir)?;
 
-    let marker = cache_dir.join("antigravity-keyring-unavailable");
-    if !marker.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&marker)?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&marker, b"")?;
-        }
-    }
+    orbit_providers::antigravity::refresh_antigravity_slot_isolation_markers(slot_dir);
 
     #[cfg(unix)]
     if let Some(real_home) = std::env::var_os("HOME")
@@ -166,6 +152,8 @@ pub struct AccountSlotsManager {
     in_flight_keys: Arc<RwLock<HashSet<String>>>,
     last_spare_probe_at: Arc<RwLock<Option<Instant>>>,
     last_known_quotas: Arc<RwLock<Vec<ProviderQuotaSnapshot>>>,
+    #[cfg(test)]
+    agy_exe_override: Option<PathBuf>,
 }
 
 impl AccountSlotsManager {
@@ -181,7 +169,34 @@ impl AccountSlotsManager {
             in_flight_keys: Arc::new(RwLock::new(HashSet::new())),
             last_spare_probe_at: Arc::new(RwLock::new(None)),
             last_known_quotas: Arc::new(RwLock::new(Vec::new())),
+            #[cfg(test)]
+            agy_exe_override: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_agy_override(home_dir: &Path, agy_exe: PathBuf) -> Arc<Self> {
+        let loaded = load_accounts_file(home_dir).unwrap_or_default();
+        Arc::new(Self {
+            home_dir: home_dir.to_path_buf(),
+            store_data: Arc::new(RwLock::new(loaded)),
+            detected_defaults: Arc::new(RwLock::new(HashMap::new())),
+            last_default_scan_at: Arc::new(RwLock::new(None)),
+            failover_states: Arc::new(RwLock::new(HashMap::new())),
+            blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
+            in_flight_keys: Arc::new(RwLock::new(HashSet::new())),
+            last_spare_probe_at: Arc::new(RwLock::new(None)),
+            last_known_quotas: Arc::new(RwLock::new(Vec::new())),
+            agy_exe_override: Some(agy_exe),
+        })
+    }
+
+    fn antigravity_exe(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref exe) = self.agy_exe_override {
+            return Some(exe.clone());
+        }
+        find_provider_executable(ProviderKind::Antigravity)
     }
 
     pub async fn update_cached_quotas(&self, snapshots: &[ProviderQuotaSnapshot]) {
@@ -364,7 +379,10 @@ impl AccountSlotsManager {
         &self,
         provider: ProviderKind,
     ) -> Option<(Option<String>, Option<String>)> {
-        let probed = probe_default_account_for(provider).await;
+        let agy_exe = (provider == ProviderKind::Antigravity)
+            .then(|| self.antigravity_exe())
+            .flatten();
+        let probed = probe_default_account_for(provider, agy_exe.as_deref()).await;
         let mut map = self.detected_defaults.write().await;
         match probed {
             Some((email, principal_key)) => {
@@ -425,10 +443,11 @@ impl AccountSlotsManager {
         }
         *self.last_default_scan_at.write().await = Some(Instant::now());
 
+        let agy_exe = self.antigravity_exe();
         let (agy_res, codex_res, claude_res) = tokio::join!(
-            probe_default_account_for(ProviderKind::Antigravity),
-            probe_default_account_for(ProviderKind::Codex),
-            probe_default_account_for(ProviderKind::ClaudeCode),
+            probe_default_account_for(ProviderKind::Antigravity, agy_exe.as_deref()),
+            probe_default_account_for(ProviderKind::Codex, None),
+            probe_default_account_for(ProviderKind::ClaudeCode, None),
         );
 
         let quotas = self.last_known_quotas.read().await.clone();
@@ -516,7 +535,7 @@ impl AccountSlotsManager {
             let dir = self.slot_dir(slot.provider, &slot.slot_id);
             match (slot.provider, slot.isolation_kind) {
                 (ProviderKind::Antigravity, AccountIsolationKind::EnvDir) => {
-                    if let Some(exe) = find_provider_executable(ProviderKind::Antigravity) {
+                    if let Some(exe) = self.antigravity_exe() {
                         let st =
                             orbit_providers::probe_antigravity_login_status(&exe, Some(&dir)).await;
                         if st.logged_in {
@@ -647,7 +666,7 @@ impl AccountSlotsManager {
         let dir = self.slot_dir(provider, slot_id);
         let mut snap = match provider {
             ProviderKind::Antigravity => {
-                let exe = find_provider_executable(ProviderKind::Antigravity)?;
+                let exe = self.antigravity_exe()?;
                 if is_default {
                     orbit_providers::antigravity::probe_antigravity_quota(&exe).await
                 } else {
@@ -708,7 +727,10 @@ impl AccountSlotsManager {
                         orbit_providers::auth_fingerprint::claude_auth_fingerprint_in_dir(&dir)
                     }
                     ProviderKind::Antigravity => {
-                        orbit_providers::auth_fingerprint::antigravity_auth_fingerprint_in_dir(&dir)
+                        let agy_data_dir = dir.join(".gemini").join("antigravity-cli");
+                        orbit_providers::auth_fingerprint::antigravity_auth_fingerprint_in_dir(
+                            &agy_data_dir,
+                        )
                     }
                     _ => None,
                 };
@@ -1039,6 +1061,12 @@ impl AccountSlotsManager {
                     "ANTIGRAVITY_EXECUTABLE_DATA_DIR".to_string(),
                     app_data_dir.to_string_lossy().to_string(),
                 );
+                env.insert(
+                    orbit_providers::antigravity::AGY_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+                    "1".to_string(),
+                );
+                env.insert("AGY_ADC_AUTH".to_string(), String::new());
+                env.insert("GEMINI_API_KEY".to_string(), String::new());
             }
             (ProviderKind::Antigravity, AccountIsolationKind::GcpAdc) => {
                 env.insert("AGY_ADC_AUTH".to_string(), "true".to_string());
@@ -1132,7 +1160,7 @@ impl AccountSlotsManager {
         let mut slots = self.list_slots().await;
         orbit_protocol::sort_provider_account_slots(&mut slots);
         let prev_cached = self.last_known_quotas.read().await.clone();
-        let agy_exe = find_provider_executable(ProviderKind::Antigravity);
+        let agy_exe = self.antigravity_exe();
         let mut out = Vec::new();
         for slot in slots {
             if !slot.is_default && !probe_spares {
@@ -1665,10 +1693,13 @@ impl AccountSlotsManager {
 
 async fn probe_default_account_for(
     provider: ProviderKind,
+    agy_exe_override: Option<&Path>,
 ) -> Option<(Option<String>, Option<String>)> {
     match provider {
         ProviderKind::Antigravity => {
-            let exe = find_provider_executable(ProviderKind::Antigravity)?;
+            let exe = agy_exe_override
+                .map(PathBuf::from)
+                .or_else(|| find_provider_executable(ProviderKind::Antigravity))?;
             let st = orbit_providers::probe_antigravity_login_status(&exe, None).await;
             st.logged_in.then(|| {
                 let key = st.email.clone();
@@ -1880,6 +1911,14 @@ mod tests {
             .await;
         assert!(agy_env.contains_key("ORBIT_AGY_GEMINI_DIR"));
         assert!(agy_env.contains_key("ANTIGRAVITY_EXECUTABLE_DATA_DIR"));
+        assert_eq!(
+            agy_env
+                .get(orbit_providers::antigravity::AGY_FORCE_FILE_TOKEN_STORAGE_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(agy_env.get("AGY_ADC_AUTH").map(String::as_str), Some(""));
+        assert_eq!(agy_env.get("GEMINI_API_KEY").map(String::as_str), Some(""));
 
         let (agy_adc, _, _) = mgr
             .create_slot(
@@ -2267,6 +2306,81 @@ mod tests {
             .get(&(ProviderKind::Codex, slot.slot_id))
             .cloned()
             .expect("slot fp 2");
+        assert_ne!(v1, v2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_slot_fingerprints_and_marker_refresh_handle_unified_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_agy_slot_fp_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mgr = AccountSlotsManager::open(&dir);
+        let (slot, _, _) = mgr
+            .create_slot(ProviderKind::Antigravity, "Spare".into(), None)
+            .await
+            .expect("create agy slot");
+        let slot_dir = mgr.slot_dir(ProviderKind::Antigravity, &slot.slot_id);
+        let gemini_dir = slot_dir.join(".gemini");
+        let data_dir = gemini_dir.join("antigravity-cli");
+        let marker = data_dir.join("cache/antigravity-keyring-unavailable");
+
+        // Simulate a >2h stale marker and a legacy `.gemini/antigravity-unified-session` flag.
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&marker)
+            .expect("open marker")
+            .set_modified(stale_time)
+            .expect("set stale mtime");
+        std::fs::write(gemini_dir.join("antigravity-unified-session"), b"").expect("legacy flag");
+        std::fs::write(
+            data_dir.join("antigravity-oauth-token-unified"),
+            r#"{"auth_method":"consumer","id_token_email":"spare1@example.com","token":{"refresh_token":"r1"}}"#,
+        )
+        .expect("write unified token 1");
+
+        // Preparing the slot refreshes marker mtime and bridges the unified session flag for
+        // `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`.
+        let env = mgr
+            .slot_env_for(ProviderKind::Antigravity, &slot.slot_id)
+            .await;
+        assert_eq!(
+            env.get(orbit_providers::antigravity::AGY_FORCE_FILE_TOKEN_STORAGE_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
+        let refreshed_mtime = std::fs::metadata(&marker)
+            .expect("marker meta")
+            .modified()
+            .expect("mtime");
+        assert!(refreshed_mtime > stale_time);
+        assert!(
+            data_dir
+                .join("antigravity-oauth-token-unified-session")
+                .is_file()
+        );
+
+        let fp1 = mgr.slot_auth_fingerprints().await;
+        let v1 = fp1
+            .get(&(ProviderKind::Antigravity, slot.slot_id.clone()))
+            .cloned()
+            .expect("antigravity slot fingerprint 1");
+        assert!(v1.starts_with(&format!("slot:{}:sha256:", slot.slot_id)));
+
+        std::fs::write(
+            data_dir.join("antigravity-oauth-token-unified"),
+            r#"{"auth_method":"consumer","id_token_email":"spare2@example.com","token":{"refresh_token":"r2"}}"#,
+        )
+        .expect("write unified token 2");
+        let fp2 = mgr.slot_auth_fingerprints().await;
+        let v2 = fp2
+            .get(&(ProviderKind::Antigravity, slot.slot_id))
+            .cloned()
+            .expect("antigravity slot fingerprint 2");
         assert_ne!(v1, v2);
 
         let _ = std::fs::remove_dir_all(&dir);

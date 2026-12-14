@@ -393,6 +393,10 @@ impl SandboxCommand {
 #[cfg(windows)]
 pub fn sensitive_env(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
+    // Non-secret boolean mode flag forcing isolated file token storage for secondary Antigravity slots.
+    if k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
+        return false;
+    }
     [
         "TOKEN",
         "SECRET",

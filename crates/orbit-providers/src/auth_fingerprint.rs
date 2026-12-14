@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const AGY_OAUTH_TOKEN_FILENAME: &str = "antigravity-oauth-token";
+pub const AGY_UNIFIED_OAUTH_TOKEN_FILENAME: &str = "antigravity-oauth-token-unified";
+pub const AGY_UNIFIED_SESSION_FLAG_FILENAME: &str = "antigravity-oauth-token-unified-session";
+pub const AGY_LEGACY_UNIFIED_SESSION_FLAG_FILENAME: &str = "antigravity-unified-session";
 pub const CODEX_AUTH_FILENAME: &str = "auth.json";
 pub const CLAUDE_CREDENTIALS_FILENAME: &str = ".credentials.json";
 pub const CLAUDE_META_FILENAME: &str = ".claude.json";
@@ -89,6 +92,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 struct AgyOAuthFile {
     auth_method: Option<String>,
     id_token_email: Option<String>,
+    email: Option<String>,
     token: Option<AgyOAuthTokenEntry>,
 }
 
@@ -97,12 +101,55 @@ struct AgyOAuthTokenEntry {
     refresh_token: Option<String>,
 }
 
-/// Extract the signed-in Google OAuth email from `$AGY_DATA_DIR/antigravity-oauth-token`, if present.
+/// Resolve the active Antigravity OAuth token file inside `agy_data_dir`, supporting both
+/// `agy` 1.5+ unified OAuth (`antigravity-oauth-token-unified`) and legacy OAuth
+/// (`antigravity-oauth-token`) layouts.
+///
+/// Mirrors `agy`'s slotted token storage precedence: when a unified session marker is present
+/// (`<agy_data_dir>/antigravity-oauth-token-unified-session` under file-forced storage, or
+/// `<agy_data_dir>/../antigravity-unified-session`), prefer `antigravity-oauth-token-unified`;
+/// otherwise prefer `antigravity-oauth-token` and fall back to the other file if only one exists.
+pub fn resolve_antigravity_oauth_token_path_in_dir(agy_data_dir: &Path) -> Option<PathBuf> {
+    let unified_path = agy_data_dir.join(AGY_UNIFIED_OAUTH_TOKEN_FILENAME);
+    let legacy_path = agy_data_dir.join(AGY_OAUTH_TOKEN_FILENAME);
+    let unified_active = agy_data_dir
+        .join(AGY_UNIFIED_SESSION_FLAG_FILENAME)
+        .is_file()
+        || agy_data_dir
+            .parent()
+            .is_some_and(|p| p.join(AGY_LEGACY_UNIFIED_SESSION_FLAG_FILENAME).is_file());
+
+    if unified_active {
+        if unified_path.is_file() {
+            Some(unified_path)
+        } else if legacy_path.is_file() {
+            Some(legacy_path)
+        } else {
+            None
+        }
+    } else if legacy_path.is_file() {
+        Some(legacy_path)
+    } else if unified_path.is_file() {
+        Some(unified_path)
+    } else {
+        None
+    }
+}
+
+/// Return `true` when `agy_data_dir` contains either a unified or legacy Antigravity OAuth token file.
+pub fn has_antigravity_oauth_token_in_dir(agy_data_dir: &Path) -> bool {
+    resolve_antigravity_oauth_token_path_in_dir(agy_data_dir).is_some()
+}
+
+/// Extract the signed-in Google OAuth email from the active Antigravity OAuth token file inside
+/// `agy_data_dir`, if present.
 pub fn read_antigravity_oauth_email_in_dir(agy_data_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(agy_data_dir.join(AGY_OAUTH_TOKEN_FILENAME)).ok()?;
+    let path = resolve_antigravity_oauth_token_path_in_dir(agy_data_dir)?;
+    let bytes = std::fs::read(path).ok()?;
     let parsed: AgyOAuthFile = serde_json::from_slice(&bytes).ok()?;
     parsed
         .id_token_email
+        .or(parsed.email)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -112,12 +159,14 @@ pub fn read_antigravity_oauth_email_in_dir(agy_data_dir: &Path) -> Option<String
 /// Ignores `access_token`, `expiry`, and `expires_in` so routine token refreshes preserve the
 /// same identity, while account switches or `agy logout` produce a new fingerprint (or `None`).
 pub fn antigravity_auth_fingerprint_in_dir(agy_data_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(agy_data_dir.join(AGY_OAUTH_TOKEN_FILENAME)).ok()?;
+    let path = resolve_antigravity_oauth_token_path_in_dir(agy_data_dir)?;
+    let bytes = std::fs::read(path).ok()?;
     if let Ok(parsed) = serde_json::from_slice::<AgyOAuthFile>(&bytes) {
         let method = parsed.auth_method.as_deref().map(str::trim).unwrap_or("");
         if let Some(email) = parsed
             .id_token_email
             .as_deref()
+            .or(parsed.email.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -374,12 +423,18 @@ pub fn resolve_default_provider_auth_fingerprints() -> ProviderAuthFingerprints 
 
 /// Return the host credential directories and filenames to watch via non-recursive OS file watch.
 pub fn default_provider_auth_watch_targets() -> Vec<ProviderAuthWatchTarget> {
+    let agy_dir = crate::antigravity::resolve_agy_data_dir();
     let claude_dir = crate::claude::resolve_default_claude_config_dir();
     let mut targets = vec![
         ProviderAuthWatchTarget {
             provider: ProviderKind::Antigravity,
-            dir: crate::antigravity::resolve_agy_data_dir(),
+            dir: agy_dir.clone(),
             file_name: AGY_OAUTH_TOKEN_FILENAME,
+        },
+        ProviderAuthWatchTarget {
+            provider: ProviderKind::Antigravity,
+            dir: agy_dir,
+            file_name: AGY_UNIFIED_OAUTH_TOKEN_FILENAME,
         },
         ProviderAuthWatchTarget {
             provider: ProviderKind::Codex,
@@ -510,6 +565,106 @@ mod tests {
         assert_eq!(read_antigravity_oauth_email_in_dir(&dir), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_unified_token_resolution_fingerprint_and_watch_targets() {
+        let root = temp_dir("agy_unified");
+        let gemini_dir = root.join(".gemini");
+        let data_dir = gemini_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&data_dir).expect("mkdir antigravity-cli");
+
+        let legacy_path = data_dir.join(AGY_OAUTH_TOKEN_FILENAME);
+        let unified_path = data_dir.join(AGY_UNIFIED_OAUTH_TOKEN_FILENAME);
+        let forced_flag = data_dir.join(AGY_UNIFIED_SESSION_FLAG_FILENAME);
+        let legacy_flag = gemini_dir.join(AGY_LEGACY_UNIFIED_SESSION_FLAG_FILENAME);
+
+        // Unified-only layout (`agy` 1.5+ with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`).
+        std::fs::write(&forced_flag, b"").expect("write forced unified flag");
+        std::fs::write(
+            &unified_path,
+            r#"{
+              "auth_method": "consumer",
+              "id_token_email": "Second@Example.com",
+              "token": {
+                "access_token": "ya29.u1",
+                "refresh_token": "1//uref_1"
+              }
+            }"#,
+        )
+        .expect("write unified token");
+        assert!(has_antigravity_oauth_token_in_dir(&data_dir));
+        assert_eq!(
+            resolve_antigravity_oauth_token_path_in_dir(&data_dir).as_deref(),
+            Some(unified_path.as_path())
+        );
+        assert_eq!(
+            read_antigravity_oauth_email_in_dir(&data_dir).as_deref(),
+            Some("Second@Example.com")
+        );
+        let fp_u1 = antigravity_auth_fingerprint_in_dir(&data_dir).expect("fp u1");
+
+        // Rotating access_token in unified token preserves fingerprint.
+        std::fs::write(
+            &unified_path,
+            r#"{
+              "auth_method": "consumer",
+              "id_token_email": "second@example.com",
+              "token": {
+                "access_token": "ya29.u2",
+                "refresh_token": "1//uref_1"
+              }
+            }"#,
+        )
+        .expect("write rotated unified token");
+        assert_eq!(
+            antigravity_auth_fingerprint_in_dir(&data_dir).as_deref(),
+            Some(fp_u1.as_str())
+        );
+
+        // When both legacy and unified exist, unified flag selects unified token.
+        std::fs::write(
+            &legacy_path,
+            r#"{"auth_method":"consumer","id_token_email":"old@example.com","token":{"refresh_token":"1//old"}}"#,
+        )
+        .expect("write legacy token");
+        assert_eq!(
+            read_antigravity_oauth_email_in_dir(&data_dir).as_deref(),
+            Some("second@example.com")
+        );
+
+        // Parent `.gemini/antigravity-unified-session` flag also activates unified precedence.
+        std::fs::remove_file(&forced_flag).expect("remove forced flag");
+        std::fs::write(&legacy_flag, b"").expect("write legacy unified flag");
+        assert_eq!(
+            read_antigravity_oauth_email_in_dir(&data_dir).as_deref(),
+            Some("second@example.com")
+        );
+
+        // Removing both unified flags returns precedence to legacy token.
+        std::fs::remove_file(&legacy_flag).expect("remove legacy unified flag");
+        assert_eq!(
+            read_antigravity_oauth_email_in_dir(&data_dir).as_deref(),
+            Some("old@example.com")
+        );
+
+        // Removing legacy token falls back cleanly to unified token.
+        std::fs::remove_file(&legacy_path).expect("remove legacy token");
+        assert_eq!(
+            read_antigravity_oauth_email_in_dir(&data_dir).as_deref(),
+            Some("second@example.com")
+        );
+
+        let watch_targets = default_provider_auth_watch_targets();
+        assert!(watch_targets.iter().any(|t| {
+            t.provider == ProviderKind::Antigravity && t.file_name == AGY_OAUTH_TOKEN_FILENAME
+        }));
+        assert!(watch_targets.iter().any(|t| {
+            t.provider == ProviderKind::Antigravity
+                && t.file_name == AGY_UNIFIED_OAUTH_TOKEN_FILENAME
+        }));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

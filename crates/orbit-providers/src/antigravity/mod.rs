@@ -35,9 +35,10 @@ use crate::driver::{
 };
 
 pub use probes::{
-    AntigravityLoginStatus, antigravity_model_supports_fast_mode, configure_isolated_agy_command,
-    fallback_antigravity_models, parse_agy_login_status_output, probe_antigravity_login_status,
-    probe_antigravity_models, probe_antigravity_quota, probe_antigravity_quota_in_dir,
+    AGY_FORCE_FILE_TOKEN_STORAGE_ENV, AntigravityLoginStatus, antigravity_model_supports_fast_mode,
+    configure_isolated_agy_command, fallback_antigravity_models, parse_agy_login_status_output,
+    probe_antigravity_login_status, probe_antigravity_models, probe_antigravity_quota,
+    probe_antigravity_quota_in_dir, refresh_antigravity_slot_isolation_markers,
     resolve_agy_data_dir, set_agy_data_dir_override,
 };
 

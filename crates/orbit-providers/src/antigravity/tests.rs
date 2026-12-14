@@ -16876,30 +16876,46 @@ async fn native_subagent_wait_enters_waiting_for_subagent_and_dispatches_prompts
     let _ = std::fs::remove_dir_all(&agy_data);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
-async fn isolated_agy_login_and_status_use_slot_files_without_session_keyring() {
+async fn isolated_agy_login_status_and_quota_support_unified_and_legacy_file_tokens() {
     let home = std::env::temp_dir().join(format!("orbit_agy_slot_{}", uuid::Uuid::new_v4()));
     let data = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&data).expect("create slot");
     let exe = home.join("agy");
-    write_executable_mock_agy_script(
-        &exe,
+    #[cfg(target_os = "linux")]
+    let dbus_check = r#"test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null"#;
+    #[cfg(not(target_os = "linux"))]
+    let dbus_check = "true";
+    let script = format!(
         r#"#!/bin/sh
 set -eu
 test "$HOME" = "$(dirname "$0")"
 test "$USERPROFILE" = "$HOME"
-test "$DBUS_SESSION_BUS_ADDRESS" = unix:path=/dev/null
-test "$1" = login
-token="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-if test "${2:-}" = --status; then
-    test -f "$token"
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+test -f "$HOME/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable"
+{dbus_check}
+flag="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+unified="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+if test "$1" = login && test "${{2:-}}" = --status; then
+    test -f "$flag"
+    test -f "$unified"
     echo 'Signed in as second@example.com (Google OAuth).'
+elif test "$1" = login; then
+    touch "$flag"
+    printf '%s' '{{"auth_method":"consumer","id_token_email":"second@example.com","token":{{"refresh_token":"r1"}}}}' > "$unified"
+elif test "$1" = -p && test "$2" = /usage; then
+    test -f "$flag"
+    test -f "$unified"
+    printf '%s' '{{"status":"SUCCESS","command":{{"data":{{"email":"second@example.com","groups":[{{"name":"Models","buckets":[{{"name":"Flash","remaining_fraction":0.75}}]}}]}}}}}}'
+elif test "$1" = -p && test "$2" = /credits; then
+    printf '%s' '{{"status":"SUCCESS","command":{{"data":{{}}}}}}'
 else
-    touch "$token"
+    exit 1
 fi
-"#,
+"#
     );
+    write_executable_mock_agy_script(&exe, &script);
     assert!(
         !probe_antigravity_login_status(&exe, Some(&home))
             .await
@@ -16911,14 +16927,30 @@ fi
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/mock/bus");
     configure_isolated_agy_command(&mut login, &home);
     assert!(login.status().await.expect("login").success());
+
+    // Unified token file ONLY (no legacy `antigravity-oauth-token`) must verify cleanly for both
+    // login status and quota probing.
+    assert!(!data.join("antigravity-oauth-token").exists());
+    assert!(data.join("antigravity-oauth-token-unified").is_file());
+    assert!(
+        data.join("antigravity-oauth-token-unified-session")
+            .is_file()
+    );
     let status = probe_antigravity_login_status(&exe, Some(&home)).await;
+    assert!(status.logged_in);
     assert_eq!(status.email.as_deref(), Some("second@example.com"));
+
+    let quota = probe_antigravity_quota_in_dir(&exe, &home, "slot_1").await;
+    assert_eq!(quota.status, Some(orbit_protocol::QuotaProbeStatus::Ready));
+    assert_eq!(quota.account_slot_id.as_deref(), Some("slot_1"));
+    assert_eq!(quota.account_label.as_deref(), Some("second@example.com"));
+    assert_eq!(quota.windows.len(), 1);
     std::fs::remove_dir_all(home).expect("cleanup");
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn isolated_agy_login_recovers_only_with_verified_usage() {
+async fn isolated_agy_login_recovers_only_with_verified_usage_and_skips_revoked_tokens() {
     let home = std::env::temp_dir().join(format!("orbit_agy_usage_{}", uuid::Uuid::new_v4()));
     let data = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&data).expect("create slot");
@@ -16927,13 +16959,22 @@ async fn isolated_agy_login_recovers_only_with_verified_usage() {
         &exe,
         r#"#!/bin/sh
 set -eu
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+if test "$1" = login && test "${2:-}" = --status; then
+    if test -f "$HOME/status_msg"; then
+        cat "$HOME/status_msg" >&2
+    fi
+    exit 1
+fi
 test "$1" = -p
 test "$2" = /usage
+touch "$HOME/usage_called"
 cat "$HOME/usage"
 "#,
     );
+    std::fs::write(data.join("antigravity-oauth-token-unified-session"), b"").expect("flag");
     std::fs::write(
-        data.join("antigravity-oauth-token"),
+        data.join("antigravity-oauth-token-unified"),
         r#"{"id_token_email":"second@example.com"}"#,
     )
     .expect("fixture");
@@ -16949,5 +16990,30 @@ cat "$HOME/usage"
         assert_eq!(result.logged_in, expected);
         assert_eq!(result.email.as_deref(), expected.then_some(email));
     }
+
+    // Unified token without embedded `id_token_email` still verifies via isolated `/usage`.
+    std::fs::write(
+        data.join("antigravity-oauth-token-unified"),
+        r#"{"auth_method":"consumer","token":{"refresh_token":"1//ref"}}"#,
+    )
+    .expect("fixture without email");
+    let usage =
+        serde_json::json!({"status":"SUCCESS","command":{"data":{"email":"second@example.com"}}});
+    std::fs::write(home.join("usage"), usage.to_string()).expect("usage");
+    let result = probe_antigravity_login_status(&exe, Some(&home)).await;
+    assert!(result.logged_in);
+    assert_eq!(result.email.as_deref(), Some("second@example.com"));
+
+    // Explicitly expired/revoked `agy login --status` must NOT spawn `/usage` (avoids 18s stall).
+    let _ = std::fs::remove_file(home.join("usage_called"));
+    std::fs::write(
+        home.join("status_msg"),
+        "Error: not signed in (saved credentials are expired or revoked); run 'agy login' to sign in\n",
+    )
+    .expect("status msg");
+    let revoked = probe_antigravity_login_status(&exe, Some(&home)).await;
+    assert!(!revoked.logged_in);
+    assert!(!home.join("usage_called").exists());
+
     std::fs::remove_dir_all(home).expect("cleanup");
 }

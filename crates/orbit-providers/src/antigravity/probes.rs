@@ -225,12 +225,74 @@ pub(super) async fn run_agy_print_json_cmd(
     run_agy_print_json_cmd_with_home(executable, slash_cmd, timeout, None).await
 }
 
-/// Apply after the shell snapshot, only to short-lived isolated OAuth commands.
-/// HOME alone does not isolate Linux Secret Service. Force agy's file fallback
-/// even if the keyring bypass marker is ignored or removed during sign-in.
+pub const AGY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+const AGY_KEYRING_UNAVAILABLE_MARKER: &str = "antigravity-keyring-unavailable";
+
+/// Refresh the `cache/antigravity-keyring-unavailable` mtime inside an isolated slot home so
+/// older `agy` binaries (which expire this marker after 1 hour) never fall back to the host OS
+/// keyring, and migrate any legacy `<home>/.gemini/antigravity-unified-session` flag into
+/// `<home>/.gemini/antigravity-cli/antigravity-oauth-token-unified-session` for
+/// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`.
+pub fn refresh_antigravity_slot_isolation_markers(home: &Path) {
+    let gemini_dir = home.join(".gemini");
+    let app_dir = gemini_dir.join("antigravity-cli");
+    let cache_dir = app_dir.join("cache");
+    if std::fs::create_dir_all(&cache_dir).is_ok() {
+        let marker = cache_dir.join(AGY_KEYRING_UNAVAILABLE_MARKER);
+        let write_marker = |path: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(path)
+                {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(path)
+                {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+            }
+        };
+        write_marker(&marker);
+
+        let legacy_unified_flag =
+            gemini_dir.join(crate::auth_fingerprint::AGY_LEGACY_UNIFIED_SESSION_FLAG_FILENAME);
+        let forced_unified_flag =
+            app_dir.join(crate::auth_fingerprint::AGY_UNIFIED_SESSION_FLAG_FILENAME);
+        let unified_token = app_dir.join(crate::auth_fingerprint::AGY_UNIFIED_OAUTH_TOKEN_FILENAME);
+        if legacy_unified_flag.is_file()
+            && unified_token.is_file()
+            && !forced_unified_flag.is_file()
+        {
+            write_marker(&forced_unified_flag);
+        }
+    }
+}
+
+/// Apply after the shell snapshot, only to short-lived isolated OAuth commands (`agy login`,
+/// `agy login --status`, `agy -p /usage`, `agy -p /credits`).
+///
+/// Sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so `agy` 1.5+ bypasses OS Keyring across Linux,
+/// macOS, and Windows without a 1-hour expiry and scopes the unified session flag inside the
+/// slot's `antigravity-cli/` directory; also refreshes `antigravity-keyring-unavailable` for
+/// older `agy` versions and blocks Linux D-Bus Secret Service as defense-in-depth.
 pub fn configure_isolated_agy_command(cmd: &mut tokio::process::Command, home: &Path) {
+    refresh_antigravity_slot_isolation_markers(home);
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
+        .env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1")
         .env_remove("AGY_ADC_AUTH")
         .env_remove("GEMINI_API_KEY");
     #[cfg(target_os = "linux")]
@@ -530,15 +592,14 @@ pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot
 }
 
 /// Read-only per-slot Antigravity quota probe running `agy -p /usage` inside an isolated
-/// slot home directory (`<slot_dir>/.gemini/antigravity-cli/antigravity-oauth-token`).
+/// slot home directory (`<slot_dir>/.gemini/antigravity-cli/antigravity-oauth-token[-unified]`).
 pub async fn probe_antigravity_quota_in_dir(
     executable: &Path,
     isolated_home: &Path,
     slot_id: &str,
 ) -> ProviderQuotaSnapshot {
     let agy_data_dir = isolated_home.join(".gemini").join("antigravity-cli");
-    let token_file = agy_data_dir.join("antigravity-oauth-token");
-    if !token_file.is_file() {
+    if !crate::auth_fingerprint::has_antigravity_oauth_token_in_dir(&agy_data_dir) {
         return ProviderQuotaSnapshot {
             provider: ProviderKind::Antigravity,
             status: Some(QuotaProbeStatus::Unauthenticated),
@@ -705,11 +766,15 @@ pub fn parse_agy_login_status_output(output: &str) -> AntigravityLoginStatus {
     AntigravityLoginStatus::default()
 }
 
-// Confirm a file-backed login independently when login --status fails.
-// Require a successful authenticated command and reject conflicting identities.
+// Confirm a file-backed isolated slot login independently when `agy login --status` fails
+// unexpectedly. Requires a successful isolated `/usage` response (with file storage forced so
+// host keyring cannot be read) and rejects conflicting identities when the token file records one.
 async fn verify_slot_usage(executable: &Path, home: &Path) -> Option<AntigravityLoginStatus> {
-    let data_dir = home.join(".gemini/antigravity-cli");
-    let email = crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir)?;
+    let data_dir = home.join(".gemini").join("antigravity-cli");
+    if !crate::auth_fingerprint::has_antigravity_oauth_token_in_dir(&data_dir) {
+        return None;
+    }
+    let file_email = crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir);
     let out =
         run_agy_print_json_cmd_with_home(executable, "/usage", AGY_USAGE_PROBE_TIMEOUT, Some(home))
             .await
@@ -720,15 +785,28 @@ async fn verify_slot_usage(executable: &Path, home: &Path) -> Option<Antigravity
         return None;
     }
     let data = usage.command?.data?;
-    let reported = data.email.or(data.account)?;
-    if !reported.trim().eq_ignore_ascii_case(&email) {
+    let reported = data
+        .email
+        .or(data.account)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    if let Some(ref expected) = file_email
+        && !reported.eq_ignore_ascii_case(expected)
+    {
         return None;
     }
     Some(AntigravityLoginStatus {
         logged_in: true,
-        email: Some(email),
+        email: Some(file_email.unwrap_or(reported)),
         auth_method: Some("Google OAuth".into()),
     })
+}
+
+fn login_status_explicitly_invalid(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("expired or revoked")
+        || lower.contains("not signed in; run")
+        || lower.contains("not logged in; run")
 }
 
 /// Probe `agy login --status` for either the host default keyring (`isolated_home = None`,
@@ -738,11 +816,8 @@ pub async fn probe_antigravity_login_status(
     isolated_home: Option<&Path>,
 ) -> AntigravityLoginStatus {
     if let Some(home) = isolated_home {
-        let token_file = home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("antigravity-oauth-token");
-        if !token_file.is_file() {
+        let agy_data_dir = home.join(".gemini").join("antigravity-cli");
+        if !crate::auth_fingerprint::has_antigravity_oauth_token_in_dir(&agy_data_dir) {
             return AntigravityLoginStatus::default();
         }
     }
@@ -795,7 +870,7 @@ pub async fn probe_antigravity_login_status(
     });
 
     match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
-        Ok(Ok(status)) if status.success() => {
+        Ok(Ok(status)) => {
             let out_bytes = tokio::time::timeout(Duration::from_millis(400), &mut out_task)
                 .await
                 .ok()
@@ -811,11 +886,28 @@ pub async fn probe_antigravity_login_status(
                 String::from_utf8_lossy(&out_bytes),
                 String::from_utf8_lossy(&err_bytes)
             );
-            let mut parsed = parse_agy_login_status_output(&combined);
-            if !parsed.logged_in {
-                parsed.logged_in = true;
+            if status.success() {
+                let mut parsed = parse_agy_login_status_output(&combined);
+                if !parsed.logged_in {
+                    parsed.logged_in = true;
+                }
+                if parsed.email.is_none()
+                    && let Some(home) = isolated_home
+                {
+                    let data_dir = home.join(".gemini").join("antigravity-cli");
+                    parsed.email =
+                        crate::auth_fingerprint::read_antigravity_oauth_email_in_dir(&data_dir);
+                }
+                parsed
+            } else if let Some(home) = isolated_home
+                && !login_status_explicitly_invalid(&combined)
+            {
+                verify_slot_usage(executable, home)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                AntigravityLoginStatus::default()
             }
-            parsed
         }
         _ => {
             out_task.abort();

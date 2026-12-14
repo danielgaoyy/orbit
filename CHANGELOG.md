@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.24] - 2026-12-14
+
+### Added
+- High-performance inline image & video viewing across Stage conversations and Side Panel: added a 64 MiB chunk LRU cache, 15s remote metadata cache, and 4-way 1 MiB sliding-window pipelined `ReadMediaRange` fetcher in `media_server.rs` (with sandboxed SVG CSP and `data:` URI passthrough), HTML `<video><source>` / `<audio><source>` parsing, auto-promoted inline previews for local/workspace/`file://` Markdown media links, inline playable `PromptVideoPreview` for user-attached videos, expanded viewer sniffing (`SVG`, `AVIF`, `HEIC`, `TIFF`, `AVI`, `OGV`), and zero-Base64 loopback streaming in `FileViewerTab` ([#255](https://github.com/danielgaoyy/orbit/pull/255)).
+- One-click native local file downloads (`save_media_file` → atomic streaming into the user's Downloads folder via local copy, 0-RTT cache hit, 4-way pipelined remote `ReadMediaRange`, `ReadWorkspaceFile` fallback, `data:` URI, or external HTTP stream, with `?download=1` fallback on Web) wired across inline media cards, `ImageLightbox`, `MediaPlayer`, `PdfViewer`, `PromptVideoPreview`, and Side Panel `FileViewerTab` with `en`/`zh-CN`/`ja` i18n parity ([#255](https://github.com/danielgaoyy/orbit/pull/255)).
+- Added Classic Personal Access Token (`gist` scope) sign-in fallback in Desktop Settings → Cloud Sync with upfront fine-grained `github_pat_` and missing-scope rejection ([#255](https://github.com/danielgaoyy/orbit/pull/255)).
+
+### Fixed
+- Fixed orphaned `seq == 0` optimistic user prompt bubbles sticking permanently at the bottom of remote conversations after disconnects or outbox eviction by promoting unacknowledged prompts across reconnects and pruning them on `TimelineCatchup` (`!has_more`), subsequent committed `TimelineLive` `UserPrompt`, or outbox eviction ([#255](https://github.com/danielgaoyy/orbit/pull/255)).
+- Overhauled GitHub Cloud Sync login reliability and rate-limit handling: check HTTP status & rate-limit headers (including `"abuse detection"` secondary limits) before JSON parsing across Device Flow and REST endpoints, persist verified tokens before Gist discovery to avoid burning GitHub's 10-token OAuth cap, clear stale `gist_id`/`last_etag` on account switch, sync Desktop/CLI tokens cleanly, raise ETag polling to 120s with conditional `If-None-Match` on clean `sync_now`, persist rate-limit backoff across restarts, and expose structured `last_error_kind` so rate limits display live countdowns instead of prompting re-authentication ([#255](https://github.com/danielgaoyy/orbit/pull/255)).
+
+---
+
 ## [0.15.23] - 2026-12-14
 
 ### Fixed

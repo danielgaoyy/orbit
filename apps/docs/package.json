@@ -1,7 +1,7 @@
 {
   "name": "orbit-docs",
   "type": "module",
-  "version": "0.15.23",
+  "version": "0.15.24",
   "private": true,
   "scripts": {
     "sync-assets": "node scripts/sync-assets.mjs",

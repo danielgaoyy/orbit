@@ -11,18 +11,17 @@ import {
   ORBIT_COLOR,
   ORBIT_SHEET_CONTAINED_SCROLL,
   ORBIT_SHEET_NESTED_SCROLL,
-  OrbitSurfaceModifier,
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
   orbitMenuCustomItem,
   orbitNativeMenuOptions,
-  orbitSurface,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
 import {
   OrbitBottomScrollSettler,
   OrbitCopyIconButton,
+  OrbitDisclosureChevron,
   OrbitIcon,
   OrbitInsetScrollBar,
   OrbitJumpToBottomButton,
@@ -53,15 +52,23 @@ import { StageAgentMessageCard, StageDelegatedDirectiveCard } from './StageAgent
 import { StageChangesBar } from './StageChangesBar';
 import {
   RelativeTimestampParts,
-  StepFoldSliceResult,
+  formatElapsedDurationSec,
   formatRelativeTimestampParts,
-  isThoughtOnlyStepGroup,
-  resolveStepFoldSlice,
   resolveStepGroupEffectiveExpanded,
   shouldRenderUserPromptAsDelegatedDirective
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
-import { StageStepGroup } from './StageStepGroup';
+import {
+  STEP_ROW_PRESS_BG_MOD,
+  StageStepGroup,
+  localizeWorkSummaryLabel
+} from './StageStepGroup';
+import {
+  STAGE_ALERT_ICON_SPEC,
+  StageToolStepGlyph,
+  TRACE_HEADER_ROW_MIN_HEIGHT_VP,
+  TRACE_ICON_SLOT_VP
+} from './StageToolRow';
 import {
   EMPTY_STAGE_ACTIVITY_WAVE_MODEL,
   StageActivityWaveModel,
@@ -79,13 +86,6 @@ const FOOTER_ACTION_HIT_REGION: Rectangle = {
   height: OrbitTokens.HIT_COMPACT
 };
 const FOOTER_ACTION_OPTICAL_OUTDENT_VP: number = -(OrbitTokens.CONTROL_SM - 14) / 2;
-
-export const LOAD_OLDER_PILL_SURFACE_MOD: OrbitSurfaceModifier = orbitSurface(
-  ORBIT_COLOR.overlay,
-  ORBIT_COLOR.hairline,
-  OrbitTokens.HAIRLINE,
-  ShadowStyle.OUTER_DEFAULT_XS
-);
 
 const EMPTY_TABLE_HEADER_SPANS: OrbitInlineSpanModel[][] = [];
 
@@ -118,47 +118,28 @@ export function resolveRichRowReuseId(row: OrbitStageRow): string {
 }
 
 export function resolveStepGroupReuseId(row: OrbitStageRow): string {
-  if (row.stepItems.length === 0) {
+  if (row.stepItems.length === 0 || !row.stepCanExpandCollapsed) {
     return 'step_group:static';
+  }
+  if (row.stepIsActive) {
+    return 'step_group:active';
   }
   const seg = row.segment;
   const userExpand: number = seg !== null ? seg.userStepsExpandState : row.turn.userStepsExpandState;
-  const earlierRevealed: boolean =
-    seg !== null ? seg.earlierStepsRevealed : row.turn.earlierStepsRevealed;
-  const isThoughtOnly: boolean =
-    row.stepDisclosureMode !== 'worked' && isThoughtOnlyStepGroup(row.stepItems);
-  const foldSlice: StepFoldSliceResult = resolveStepFoldSlice(
-    row.stepItems,
-    row.stepFoldHint,
-    earlierRevealed
-  );
-  const visibleCount: number = Math.max(0, row.stepItems.length - foldSlice.startIndex);
-  const isSingleThought: boolean =
-    isThoughtOnly && foldSlice.hiddenCount === 0 && visibleCount === 1;
-  if (isSingleThought) {
-    const singleText: string = row.stepItems[foldSlice.startIndex].rawText.trim();
-    if (singleText.length === 0) {
-      return 'step_group:static';
-    }
-  }
   const stepMode = OrbitHarmonyStore.getInstance().stepDisplayMode;
-  const candidate =
-    stepMode === 'expand_active' &&
-    row.stepDisclosureMode !== 'worked' &&
-    row.stepIsActive &&
-    row.stepIsTrailingLatest &&
-    row.stepItems.length > 0;
   const expanded: boolean = resolveStepGroupEffectiveExpanded(
     userExpand,
     row.stepAutoOpenForError,
     stepMode,
-    candidate,
+    false,
     false
   );
   if (!expanded) {
     return 'step_group:collapsed';
   }
-  return isSingleThought ? 'step_group:expanded_thought' : 'step_group:expanded_list';
+  return row.stepIsThoughtOnly && row.stepItems.length === 1
+    ? 'step_group:expanded_thought'
+    : 'step_group:expanded_list';
 }
 
 export function resolveTurnMetaReuseId(row: OrbitStageRow): string {
@@ -337,6 +318,139 @@ export struct StageStepGroupRow {
   @Param crewAgentId: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  // Retains mounted `StageStepGroup` across an active trailing group's `active -> settled`
+  // 300ms auto-collapse cooldown without forcing historical collapsed rows off the fast path.
+  @Local private stickyFullGroupKey: string = '';
+
+  aboutToAppear(): void {
+    if (this.row.stepIsActive) {
+      this.stickyFullGroupKey = this.row.rowKey;
+    }
+  }
+
+  aboutToReuse(): void {
+    this.stickyFullGroupKey = this.row.stepIsActive ? this.row.rowKey : '';
+  }
+
+  aboutToRecycle(): void {
+    if (this.stickyFullGroupKey.length > 0) {
+      this.stickyFullGroupKey = '';
+    }
+  }
+
+  @Computed
+  get shouldMountFullStepGroup(): boolean {
+    if (this.row.stepIsActive || this.stickyFullGroupKey === this.row.rowKey) {
+      return true;
+    }
+    const seg = this.row.segment;
+    const userExpand = seg !== null ? seg.userStepsExpandState : this.row.turn.userStepsExpandState;
+    if (userExpand > 0) {
+      return true;
+    }
+    if (userExpand < 0) {
+      return false;
+    }
+    return this.store.stepDisplayMode === 'always_expanded' || this.row.stepAutoOpenForError;
+  }
+
+  @Computed
+  get collapsedHeaderTitle(): ResourceStr {
+    if (this.row.stepDisclosureMode === 'worked') {
+      if (this.row.stepWorkDurationMs >= 1000) {
+        const dur = formatElapsedDurationSec(Math.round(this.row.stepWorkDurationMs / 1000));
+        return $r('app.string.stage_worked_for', dur);
+      }
+      if (this.row.stepWorkSummaryLabel.trim().length > 0) {
+        return localizeWorkSummaryLabel(this.row.stepWorkSummaryLabel, this.store.appLanguage);
+      }
+      return $r('app.string.stage_worked');
+    }
+    if (this.row.stepIsThoughtOnly) {
+      if (this.row.stepThoughtDurationMs >= 1000) {
+        const dur = formatElapsedDurationSec(Math.round(this.row.stepThoughtDurationMs / 1000));
+        return $r('app.string.stage_thought_for', dur);
+      }
+      return this.row.stepItemsVersion >= 0 && this.row.stepItems.length > 1
+        ? $r('app.string.stage_thought_process')
+        : $r('app.string.stage_thought_about_it');
+    }
+    if (this.row.stepWorkSummaryLabel.trim().length > 0) {
+      return localizeWorkSummaryLabel(this.row.stepWorkSummaryLabel, this.store.appLanguage);
+    }
+    return $r('app.string.stage_worked');
+  }
+
+  @Computed
+  get collapsedShowFailureSuffix(): boolean {
+    return (
+      this.row.stepUnrecoveredFailureCount > 0 &&
+      (this.row.stepDisclosureMode === 'worked' || !this.row.stepWorkSummaryIncludesFailure)
+    );
+  }
+
+  @Builder
+  private renderCollapsedHeaderContent(): void {
+    if (this.row.stepIsThoughtOnly) {
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitIcon({
+          icon: OrbitGlyph.BRAIN,
+          iconSize: 13,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+          .accessibilityLevel('no')
+      }
+      .width(TRACE_ICON_SLOT_VP)
+      .height(TRACE_ICON_SLOT_VP)
+      .flexShrink(0)
+      .accessibilityLevel('no')
+    } else if (this.row.stepHasUnrecoveredFailure) {
+      StageToolStepGlyph({
+        spec: STAGE_ALERT_ICON_SPEC,
+        iconSize: 13,
+        iconColor: ORBIT_COLOR.statusDanger,
+        slotSize: TRACE_ICON_SLOT_VP
+      })
+        .accessibilityLevel('no')
+    }
+
+    Text(this.collapsedHeaderTitle)
+      .attributeModifier(
+        orbitTextMeta(
+          this.row.stepHasUnrecoveredFailure ? ORBIT_COLOR.statusDanger : ORBIT_COLOR.fgMuted,
+          FontWeight.Medium
+        )
+      )
+      .fontFeature('"tnum" 1')
+      .maxLines(1)
+      .wordBreak(WordBreak.BREAK_ALL)
+      .textOverflow({ overflow: TextOverflow.Ellipsis })
+      .flexShrink(1)
+
+    if (this.collapsedShowFailureSuffix) {
+      Text('·') // i18n-ignore
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
+        .flexShrink(0)
+        .accessibilityLevel('no')
+      Text($r('app.string.stage_failed_count_suffix', this.row.stepUnrecoveredFailureCount))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
+        .fontFeature('"tnum" 1')
+        .maxLines(1)
+        .flexShrink(0)
+    }
+
+    if (this.row.stepCanExpandCollapsed) {
+      OrbitDisclosureChevron({
+        expanded: false,
+        iconSize: 12,
+        slotSize: TRACE_ICON_SLOT_VP,
+        iconColor: this.row.stepHasUnrecoveredFailure
+          ? ORBIT_COLOR.statusDanger
+          : ORBIT_COLOR.fgMuted
+      })
+        .accessibilityLevel('no')
+    }
+  }
 
   private handleToggleExpanded(nextExpanded: boolean): void {
     const nextState = nextExpanded ? 1 : -1;
@@ -378,46 +492,89 @@ export struct StageStepGroupRow {
 
   build() {
     Column() {
-      StageStepGroup({
-        items: this.row.stepItems,
-        foldHint: this.row.stepFoldHint,
-        earlierStepsRevealed: this.row.segment !== null
-          ? this.row.segment.earlierStepsRevealed
-          : this.row.turn.earlierStepsRevealed,
-        groupKey: this.row.rowKey,
-        disclosureMode: this.row.stepDisclosureMode,
-        stepDisplayMode: this.store.stepDisplayMode,
-        userExpandState: this.row.segment !== null
-          ? this.row.segment.userStepsExpandState
-          : this.row.turn.userStepsExpandState,
-        autoOpenForError: this.row.stepAutoOpenForError,
-        showSummaryHeader: true,
-        isActive: this.row.stepIsActive,
-        isTrailingLatest: this.row.stepIsTrailingLatest,
-        workSummaryLabel: this.row.stepWorkSummaryLabel,
-        workSummaryLiveLabel: this.row.stepWorkSummaryLiveLabel,
-        workSummaryIncludesFailure: this.row.stepWorkSummaryIncludesFailure,
-        unrecoveredFailureCount: this.row.stepUnrecoveredFailureCount,
-        workDurationMs: this.row.stepWorkDurationMs,
-        thoughtDurationMs: this.row.stepThoughtDurationMs,
-        startedAtMs: this.row.stepStartedAtMs,
-        turnIndex: this.row.turn.plainTurnIndex,
-        hostId: this.hostId,
-        agentId: this.agentId,
-        cwd: this.cwd,
-        crewHostId: this.crewHostId,
-        crewAgentId: this.crewAgentId,
-        onToggleStepsExpanded: (nextExpanded: boolean): void => {
-          this.handleToggleExpanded(nextExpanded);
-        },
-        onRevealEarlier: (): void => {
-          this.handleRevealEarlier();
-        },
-        onHideEarlier: (): void => {
-          this.handleHideEarlier();
+      if (this.shouldMountFullStepGroup) {
+        StageStepGroup({
+          items: this.row.stepItemsVersion >= 0 ? this.row.stepItems : [],
+          foldHint: this.row.stepFoldHint,
+          earlierStepsRevealed: this.row.segment !== null
+            ? this.row.segment.earlierStepsRevealed
+            : this.row.turn.earlierStepsRevealed,
+          groupKey: this.row.rowKey,
+          disclosureMode: this.row.stepDisclosureMode,
+          stepDisplayMode: this.store.stepDisplayMode,
+          userExpandState: this.row.segment !== null
+            ? this.row.segment.userStepsExpandState
+            : this.row.turn.userStepsExpandState,
+          autoOpenForError: this.row.stepAutoOpenForError,
+          showSummaryHeader: true,
+          isActive: this.row.stepIsActive,
+          isTrailingLatest: this.row.stepIsTrailingLatest,
+          workSummaryLabel: this.row.stepWorkSummaryLabel,
+          workSummaryLiveLabel: this.row.stepWorkSummaryLiveLabel,
+          workSummaryIncludesFailure: this.row.stepWorkSummaryIncludesFailure,
+          unrecoveredFailureCount: this.row.stepUnrecoveredFailureCount,
+          workDurationMs: this.row.stepWorkDurationMs,
+          thoughtDurationMs: this.row.stepThoughtDurationMs,
+          startedAtMs: this.row.stepStartedAtMs,
+          turnIndex: this.row.turn.plainTurnIndex,
+          hostId: this.hostId,
+          agentId: this.agentId,
+          cwd: this.cwd,
+          crewHostId: this.crewHostId,
+          crewAgentId: this.crewAgentId,
+          onToggleStepsExpanded: (nextExpanded: boolean): void => {
+            this.handleToggleExpanded(nextExpanded);
+          },
+          onRevealEarlier: (): void => {
+            this.handleRevealEarlier();
+          },
+          onHideEarlier: (): void => {
+            this.handleHideEarlier();
+          }
+        })
+          .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+      } else if (this.row.stepItemsVersion >= 0 && this.row.stepItems.length > 0) {
+        // Ultra-fast settled collapsed fast path: renders the exact same single-line trace header
+        // with zero child `StageStepGroup` instantiation, zero 27-param sync, and zero item-array
+        // fold/thought/failure scans during 90/120Hz scrolling & recycle.
+        Column() {
+          if (this.row.stepCanExpandCollapsed) {
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              this.renderCollapsedHeaderContent()
+            }
+            .width('100%')
+            .constraintSize({ minHeight: TRACE_HEADER_ROW_MIN_HEIGHT_VP })
+            .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
+            .borderRadius(OrbitTokens.RADIUS_SM)
+            .attributeModifier(STEP_ROW_PRESS_BG_MOD)
+            .hoverEffect(HoverEffect.Highlight)
+            .alignItems(VerticalAlign.Center)
+            .accessibilityGroup(true)
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+            .accessibilityStateDescription($r('app.string.a11y_state_collapsed'))
+            .onClick((): void => {
+              guardClickAgainstDrawerSwipe((): void => {
+                this.handleToggleExpanded(true);
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+          } else {
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              this.renderCollapsedHeaderContent()
+            }
+            .width('100%')
+            .constraintSize({ minHeight: TRACE_HEADER_ROW_MIN_HEIGHT_VP })
+            .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
+            .borderRadius(OrbitTokens.RADIUS_SM)
+            .backgroundColor(Color.Transparent)
+            .hoverEffect(HoverEffect.None)
+            .hitTestBehavior(HitTestMode.None)
+            .alignItems(VerticalAlign.Center)
+          }
         }
-      })
+        .width('100%')
         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+        .alignItems(HorizontalAlign.Start)
+      }
     }
     .width('100%')
     .padding({
@@ -879,8 +1036,8 @@ export struct StageMarkdownMediaRow {
             diagramKind: this.row.block.diagramKind,
             diagramLanguage: this.row.block.language,
             diagramSource: this.row.block.rawCode,
-            diagramRawCodeLines: this.row.block.rawCodeLines,
-            diagramLines: this.row.block.codeLines,
+            diagramRawCodeLines: this.row.block.blockVersion >= 0 ? this.row.block.rawCodeLines : [],
+            diagramLines: this.row.block.blockVersion >= 0 ? this.row.block.codeLines : [],
             diagramContentKey: this.row.block.contentSig,
             diagramBlockId: this.row.rowKey,
             isStreaming: this.row.isTurnActive && this.row.item !== null && this.row.item.streaming === true

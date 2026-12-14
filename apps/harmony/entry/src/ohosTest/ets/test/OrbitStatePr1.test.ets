@@ -33,9 +33,14 @@ import {
 import {
   OrbitStageRow,
   computeOlderPrefetchThresholdRows,
-  ensureStageRowListUniqueKeys
+  ensureStageRowListUniqueKeys,
+  projectTurnToStageRows
 } from '../../../main/ets/model/viewmodels/OrbitStageRows';
-import { OrbitStageTurnModel } from '../../../main/ets/model/viewmodels/OrbitStageModels';
+import {
+  OrbitStageTurnModel,
+  OrbitTimelineItemModel
+} from '../../../main/ets/model/viewmodels/OrbitStageModels';
+import { resolveStepGroupReuseId } from '../../../main/ets/components/stage/StageRowViews';
 
 function emptyWorkCounts(): TurnWorkCountsDto {
   return {
@@ -1505,6 +1510,329 @@ export default function orbitStatePr1Test(): void {
       expect(rows[0].rowKey).assertEqual('msg:shared:p#0');
       expect(rows[1].rowKey).assertEqual('msg:shared:p#0~d2');
       expect(rows[2].rowKey).assertEqual('msg:existing:p#0~d2');
+    });
+
+    it('applyPrependDeltaRekeysBoundaryHeadTurnInPlacePreservingRowAndBlockIdentity', 0, () => {
+      const store = new OrbitStageStore();
+      const session = store.getOrCreateSession('h1', 'a1');
+      const replyItem: TimelineItemDto = {
+        item_type: 'assistant_message',
+        seq: 20,
+        item_id: 'msg-20',
+        text: 'Boundary reply',
+        streaming: false,
+        blocks: [{
+          kind: 'paragraph',
+          content_hash: 'h-para-20',
+          spans: [{
+            text: 'Boundary reply',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null
+          }]
+        }]
+      };
+      const stepItem: TimelineItemDto = {
+        item_type: 'tool_call',
+        seq: 19,
+        call_id: 'call-19',
+        status: 'completed',
+        title: 'Ran build'
+      };
+      const partialHeadTurn: StageTurnDto = {
+        key: 'turn-init-19',
+        turn_index: 0,
+        anchor_seq: 19,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [stepItem],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: 'Ran 1 command',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: 1200,
+        terminal_reply: replyItem,
+        notices: [],
+        live_segments: [
+          {
+            key: 'seg-19',
+            kind: 'step_group',
+            items: [stepItem],
+            summary: {
+              counts: {
+                edited_file_count: 0,
+                created_file_count: 0,
+                command_count: 1,
+                read_file_count: 0,
+                search_count: 0,
+                subagent_count: 0,
+                mcp_server_count: 0,
+                other_tool_count: 0,
+                thought_count: 0,
+                narration_count: 0,
+                action_steps: 1,
+                total_steps: 1,
+                failed_count: 0,
+                denied_count: 0,
+                unrecovered_failure_count: 0,
+                additions: 0,
+                deletions: 0
+              },
+              label: 'Ran 1 command',
+              live_label: '',
+              label_includes_failure: false
+            }
+          },
+          {
+            key: 'seg-20',
+            kind: 'assistant_message',
+            item: replyItem
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1000,
+        completed_at_ms: 2200
+      };
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'h1',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [partialHeadTurn],
+        total_turn_count: 1,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 20,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: true,
+        oldest_loaded_seq: 19
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+      expect(session.hasStageRows).assertTrue();
+      const origTurnModel = session.turns[0];
+      origTurnModel.userStepsExpandState = 1;
+      const origWorkedRow = session.stageRows[0];
+      const origReplyRow = session.stageRows[1];
+      const origBlockRef = origReplyRow.block;
+      expect(origWorkedRow.rowKey).assertEqual('worked:assistant_message:msg-20');
+
+      const promptItem: TimelineItemDto = {
+        item_type: 'user_prompt',
+        seq: 18,
+        item_id: 'prompt-18',
+        text: 'Run the build'
+      };
+      const mergedHeadTurn: StageTurnDto = {
+        key: 'turn-18',
+        turn_index: 0,
+        anchor_seq: 18,
+        user_prompt: promptItem,
+        is_compaction_command: false,
+        folded_steps: [stepItem],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: 'Ran 1 command',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: 1200,
+        terminal_reply: replyItem,
+        notices: [],
+        live_segments: partialHeadTurn.live_segments,
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1000,
+        completed_at_ms: 2200
+      };
+      const prependDelta: AgentStagePrependDeltaDto = {
+        revision: 2,
+        host_id: 'h1',
+        agent: null,
+        fallback_full: false,
+        replace_head_count: 1,
+        prepended_turns: [mergedHeadTurn],
+        tail_replace_from_turn_index: 1,
+        tail_changed_turns: [],
+        total_turn_count: 1,
+        window_start_turn_index: 0,
+        has_older_turns: false,
+        has_older_history: false,
+        oldest_loaded_seq: 18,
+        latest_seq: 20,
+        aux_revision: 1,
+        aux_unchanged: true,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        active_turn_key: null
+      };
+      expect(store.applyPrependDelta(session, prependDelta, session.generation, true)).assertTrue();
+      // Exact turn/block/row identities and user disclosure state survive boundary re-keying,
+      // and anchoring `worked:<itemKey>` yields a pure head ADD (`pure_head_prepend`)!
+      expect(session.turns[0] === origTurnModel).assertTrue();
+      expect(session.turns[0].turnKey).assertEqual('turn-18');
+      expect(session.turns[0].userStepsExpandState).assertEqual(1);
+      expect(session.lastRowSyncKind).assertEqual('pure_head_prepend');
+      expect(session.lastHeadPrependInsertedRows).assertEqual(1);
+      expect(session.stageRows[0].kind).assertEqual('user_prompt');
+      expect(session.stageRows[1] === origWorkedRow).assertTrue();
+      expect(session.stageRows[2] === origReplyRow).assertTrue();
+      expect(session.stageRows[2].block === origBlockRef).assertTrue();
+
+      session.clearTurnsAndIndex();
+      expect(session.hasStageRows).assertFalse();
+      store.dispose();
+    });
+
+    it('stageRowPrecomputesStepGroupMetadataAndRoutesReuseIdsInO1', 0, () => {
+      const emptyThought: TimelineItemDto = {
+        item_type: 'assistant_thinking',
+        seq: 1,
+        item_id: 'th-1',
+        text: '   '
+      };
+      const richThought: TimelineItemDto = {
+        item_type: 'assistant_thinking',
+        seq: 2,
+        item_id: 'th-2',
+        text: 'Analyzing layout cost'
+      };
+      const failedTool: TimelineItemDto = {
+        item_type: 'tool_call',
+        seq: 3,
+        call_id: 'call-fail',
+        status: 'failed',
+        title: 'cargo test'
+      };
+      const turnDto: StageTurnDto = {
+        key: 'turn-meta-check',
+        turn_index: 0,
+        anchor_seq: 1,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [
+          {
+            key: 'seg-static',
+            kind: 'step_group',
+            items: [emptyThought],
+            has_following_content: true
+          },
+          {
+            key: 'seg-thought',
+            kind: 'step_group',
+            items: [richThought],
+            has_following_content: true
+          },
+          {
+            key: 'seg-failed',
+            kind: 'step_group',
+            items: [failedTool],
+            has_following_content: false
+          }
+        ],
+        turn_diffs: [],
+        has_error: true,
+        has_unrecovered_error: true,
+        has_active_item: false,
+        started_at_ms: 1000,
+        completed_at_ms: 2000
+      };
+      const turn = new OrbitStageTurnModel(turnDto, false);
+      const rows = projectTurnToStageRows(turn, {
+        turnListIndex: 0,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: true,
+        loadingOlderAtTop: false
+      });
+      expect(rows.length >= 3).assertTrue();
+      // Empty single-thought group cannot expand -> static reuse pool
+      expect(rows[0].stepIsThoughtOnly).assertTrue();
+      expect(rows[0].stepCanExpandCollapsed).assertFalse();
+      expect(resolveStepGroupReuseId(rows[0])).assertEqual('step_group:static');
+
+      // Populated thought-only group collapsed by default -> collapsed reuse pool
+      expect(rows[1].stepIsThoughtOnly).assertTrue();
+      expect(rows[1].stepCanExpandCollapsed).assertTrue();
+      expect(resolveStepGroupReuseId(rows[1])).assertEqual('step_group:collapsed');
+      if (rows[1].segment !== null) {
+        rows[1].segment.userStepsExpandState = 1;
+      }
+      expect(resolveStepGroupReuseId(rows[1])).assertEqual('step_group:expanded_thought');
+
+      // Trailing unrecovered failure auto-opens -> expanded_list pool
+      expect(rows[2].stepHasUnrecoveredFailure).assertTrue();
+      expect(rows[2].stepAutoOpenForError).assertTrue();
+      expect(resolveStepGroupReuseId(rows[2])).assertEqual('step_group:expanded_list');
+
+      // Active step group routes to dedicated `step_group:active` pool
+      rows[2].stepIsActive = true;
+      expect(resolveStepGroupReuseId(rows[2])).assertEqual('step_group:active');
+    });
+
+    it('timelineItemSettledFastPathSkipsUnchangedAndAppliesMutations', 0, () => {
+      const settledToolDto: TimelineItemDto = {
+        item_type: 'tool_call',
+        seq: 10,
+        call_id: 'call-10',
+        status: 'completed',
+        title: 'Edit file',
+        text: 'done',
+        diff_files: [{
+          path: 'src/a.ets',
+          additions: 2,
+          deletions: 1,
+          lines: [{ kind: 'added', old_line: null, new_line: 1, content: 'const x = 1;' }]
+        }]
+      };
+      const item = new OrbitTimelineItemModel(settledToolDto);
+      expect(item.patchFromDto(settledToolDto)).assertFalse();
+      expect(item.lastPatchMetaChanged).assertFalse();
+
+      // Mutating status or diff_files must bypass fast path and apply cleanly
+      const updatedToolDto: TimelineItemDto = {
+        item_type: 'tool_call',
+        seq: 10,
+        call_id: 'call-10',
+        status: 'failed',
+        title: 'Edit file',
+        text: 'failed',
+        diff_files: [{
+          path: 'src/a.ets',
+          additions: 3,
+          deletions: 1,
+          lines: [
+            { kind: 'added', old_line: null, new_line: 1, content: 'const x = 1;' },
+            { kind: 'added', old_line: null, new_line: 2, content: 'const y = 2;' }
+          ]
+        }]
+      };
+      expect(item.patchFromDto(updatedToolDto)).assertTrue();
+      expect(item.status).assertEqual('failed');
+      expect(item.diffFiles[0].additions).assertEqual(3);
     });
   });
 }

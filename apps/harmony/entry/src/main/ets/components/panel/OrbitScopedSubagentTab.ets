@@ -685,8 +685,7 @@ export struct OrbitScopedSubagentTabView {
   @Computed
   get hasDisplayRows(): boolean {
     const session = this.activeSessionForDisplay;
-    const _rev = session.commitRevision;
-    return _rev >= 0 && session.stageRows.length > 0;
+    return session.hasStageRows;
   }
 
   @Computed

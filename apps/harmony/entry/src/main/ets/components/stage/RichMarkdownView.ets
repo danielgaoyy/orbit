@@ -662,6 +662,9 @@ export struct MarkdownTableBox {
 
   @Computed
   get effectiveRowModels(): OrbitTableRowModel[] {
+    if (this.contentVersion < 0) {
+      return [];
+    }
     if (this.rowModels.length > 0) {
       return this.rowModels;
     }
@@ -1344,8 +1347,8 @@ export struct RichMarkdownView {
                   diagramKind: blk.diagramKind,
                   diagramLanguage: blk.language,
                   diagramSource: blk.rawCode,
-                  diagramRawCodeLines: blk.rawCodeLines,
-                  diagramLines: blk.codeLines,
+                  diagramRawCodeLines: blk.blockVersion >= 0 ? blk.rawCodeLines : [],
+                  diagramLines: blk.blockVersion >= 0 ? blk.codeLines : [],
                   diagramContentKey: blk.contentSig,
                   diagramBlockId: blk.blockKey,
                   isStreaming: this.isStreaming

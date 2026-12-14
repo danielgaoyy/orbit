@@ -11,6 +11,7 @@ import {
   countTrailingUnrecoveredFailures,
   filterVisibleDisplaySegments,
   isLiveCompactionSegment,
+  isThoughtOnlyStepGroup,
   resolveEffectiveWorkDurationMs,
   resolveTurnFooterModel
 } from '../../components/stage/StageFoldLogic';
@@ -70,11 +71,13 @@ function timelineItemRefsEqual(
   return true;
 }
 
+const EMPTY_STEP_ITEMS: OrbitTimelineItemModel[] = [];
+
 @ObservedV2
 export class OrbitStageRow {
   readonly rowKey: string;
   readonly kind: OrbitStageRowKind;
-  readonly turnKey: string;
+  turnKey: string;
   @Trace topMarginVp: number = 0;
   @Trace isTurnActive: boolean = false;
   @Trace isLastTurn: boolean = false;
@@ -98,7 +101,13 @@ export class OrbitStageRow {
   @Trace stepWorkDurationMs: number = 0;
   @Trace stepThoughtDurationMs: number = 0;
   @Trace stepStartedAtMs: number = 0;
-  @Trace stepItems: OrbitTimelineItemModel[] = [];
+  @Trace stepIsThoughtOnly: boolean = false;
+  @Trace stepCanExpandCollapsed: boolean = true;
+  @Trace stepHasUnrecoveredFailure: boolean = false;
+  // Kept non-`@Trace` to avoid allocating an ArkUI V2 `ArrayProxy` on every non-step row;
+  // `@Trace stepItemsVersion` invalidates `StageStepGroupRow` whenever step items change.
+  stepItems: OrbitTimelineItemModel[] = EMPTY_STEP_ITEMS;
+  @Trace stepItemsVersion: number = 0;
   @Trace stepFoldHint: TurnFoldHintDto | null = null;
 
   // Notice / divider / stall / working metadata
@@ -126,6 +135,7 @@ export class OrbitStageRow {
   }
 
   public syncFrom(other: OrbitStageRow): void {
+    this.turnKey = other.turnKey;
     if (this.turn !== other.turn) {
       this.turn = other.turn;
     }
@@ -182,8 +192,21 @@ export class OrbitStageRow {
       if (this.stepStartedAtMs !== other.stepStartedAtMs) {
         this.stepStartedAtMs = other.stepStartedAtMs;
       }
+      if (this.stepIsThoughtOnly !== other.stepIsThoughtOnly) {
+        this.stepIsThoughtOnly = other.stepIsThoughtOnly;
+      }
+      if (this.stepCanExpandCollapsed !== other.stepCanExpandCollapsed) {
+        this.stepCanExpandCollapsed = other.stepCanExpandCollapsed;
+      }
+      if (this.stepHasUnrecoveredFailure !== other.stepHasUnrecoveredFailure) {
+        this.stepHasUnrecoveredFailure = other.stepHasUnrecoveredFailure;
+      }
       if (!timelineItemRefsEqual(this.stepItems, other.stepItems)) {
         this.stepItems = other.stepItems;
+        this.stepItemsVersion += 1;
+      } else if (this.stepItemsVersion !== other.stepItemsVersion && other.stepItemsVersion > 0) {
+        this.stepItems = other.stepItems;
+        this.stepItemsVersion = other.stepItemsVersion;
       }
       if (this.stepFoldHint !== other.stepFoldHint) {
         this.stepFoldHint = other.stepFoldHint;
@@ -594,9 +617,12 @@ export function projectTurnToStageRows(
 
     if (workedFoldable && combinedWorked.length > 0 && workedReply !== null) {
       const failCount = countTrailingUnrecoveredFailures(combinedWorked);
-      const stepRow = new OrbitStageRow(`${turn.turnKey}:worked`, 'step_group', turn);
+      // Anchor worked step row to the stable `workedReply.itemKey` rather than `turn.turnKey`
+      // so `turn-init-*` boundary merges preserve row identity and emit a pure head `ADD`.
+      const stepRow = new OrbitStageRow(`worked:${workedReply.itemKey}`, 'step_group', turn);
       stepRow.stepDisclosureMode = 'worked';
       stepRow.stepItems = combinedWorked;
+      stepRow.stepItemsVersion = turn.structureRevision;
       stepRow.stepFoldHint = turn.foldHint;
       stepRow.stepIsActive = false;
       stepRow.stepIsTrailingLatest = false;
@@ -608,6 +634,14 @@ export function projectTurnToStageRows(
       stepRow.stepWorkDurationMs = effectiveWorkMs;
       stepRow.stepThoughtDurationMs = turn.thoughtDurationMs;
       stepRow.stepStartedAtMs = turn.startedAtMs;
+      stepRow.stepIsThoughtOnly = false;
+      stepRow.stepCanExpandCollapsed = combinedWorked.length > 0;
+      stepRow.stepHasUnrecoveredFailure =
+        failCount > 0 ||
+        turn.workSummaryIncludesFailure ||
+        (turn.foldHint !== null &&
+          turn.foldHint.trailing_failure_start !== undefined &&
+          turn.foldHint.trailing_failure_start !== null);
       pushRow(stepRow, false);
 
       const gapBeforeReply = nextTopGap();
@@ -637,6 +671,7 @@ export function projectTurnToStageRows(
           stepRow.segment = seg;
           stepRow.stepDisclosureMode = 'activity';
           stepRow.stepItems = seg.items;
+          stepRow.stepItemsVersion = seg.itemsVersion;
           stepRow.stepFoldHint = seg.foldHint;
           stepRow.stepIsActive = active;
           stepRow.stepIsTrailingLatest = opts.isLastTurn && isLastVisibleSeg && !seg.hasFollowingContent;
@@ -658,6 +693,18 @@ export function projectTurnToStageRows(
               : (active && turn.trailingActivityStartedAtMs > 0
                   ? turn.trailingActivityStartedAtMs
                   : turn.startedAtMs);
+          const thoughtOnly = isThoughtOnlyStepGroup(seg.items);
+          stepRow.stepIsThoughtOnly = thoughtOnly;
+          stepRow.stepCanExpandCollapsed =
+            seg.items.length > 0 &&
+            !(thoughtOnly && seg.items.length === 1 && seg.items[0].rawText.trim().length === 0);
+          stepRow.stepHasUnrecoveredFailure =
+            !active &&
+            (failCount > 0 ||
+              stepRow.stepWorkSummaryIncludesFailure ||
+              (seg.foldHint !== null &&
+                seg.foldHint.trailing_failure_start !== undefined &&
+                seg.foldHint.trailing_failure_start !== null));
           pushRow(stepRow, false);
         } else if (seg.kind === 'assistant_message' && seg.item !== null) {
           const gap = nextTopGap();
@@ -726,6 +773,7 @@ export function projectTurnToStageRows(
       const stepRow = new OrbitStageRow(`${turn.turnKey}:legacy_steps`, 'step_group', turn);
       stepRow.stepDisclosureMode = isTurnWorkedOnlyFoldableSettled(turn, false) ? 'worked' : 'activity';
       stepRow.stepItems = turn.foldedSteps;
+      stepRow.stepItemsVersion = turn.structureRevision;
       stepRow.stepFoldHint = turn.foldHint;
       stepRow.stepIsActive = false;
       stepRow.stepIsTrailingLatest = false;
@@ -737,6 +785,20 @@ export function projectTurnToStageRows(
       stepRow.stepWorkDurationMs = effectiveWorkMs;
       stepRow.stepThoughtDurationMs = turn.thoughtDurationMs;
       stepRow.stepStartedAtMs = turn.startedAtMs;
+      const legacyThoughtOnly =
+        stepRow.stepDisclosureMode !== 'worked' && isThoughtOnlyStepGroup(turn.foldedSteps);
+      stepRow.stepIsThoughtOnly = legacyThoughtOnly;
+      stepRow.stepCanExpandCollapsed =
+        turn.foldedSteps.length > 0 &&
+        !(legacyThoughtOnly &&
+          turn.foldedSteps.length === 1 &&
+          turn.foldedSteps[0].rawText.trim().length === 0);
+      stepRow.stepHasUnrecoveredFailure =
+        failCount > 0 ||
+        turn.workSummaryIncludesFailure ||
+        (turn.foldHint !== null &&
+          turn.foldHint.trailing_failure_start !== undefined &&
+          turn.foldHint.trailing_failure_start !== null);
       pushRow(stepRow, false);
     }
     for (let cIdx = 0; cIdx < turn.compactions.length; cIdx++) {

@@ -166,64 +166,38 @@ export struct StageChangesBar {
     if (this.turn.turnDiffs.length > 0) {
       Column() {
         Column({ space: 0 }) {
-          if (this.turn.turnDiffs.length === 1) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              this.renderHeaderContent()
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .attributeModifier(CHANGES_HEADER_PRESS_MOD)
-            .hoverEffect(HoverEffect.Highlight)
-            .alignItems(VerticalAlign.Center)
-            .accessibilityGroup(true)
-            .accessibilityRole(AccessibilityRoleType.BUTTON)
-            .accessibilityText(this.turn.turnDiffs[0].path)
-            .accessibilityDescription($r('app.string.stage_review_changes'))
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.openDiffFile(this.turn.turnDiffs[0].path);
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
-          } else {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              this.renderHeaderContent()
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .attributeModifier(CHANGES_HEADER_PRESS_MOD)
-            .hoverEffect(HoverEffect.Highlight)
-            .alignItems(VerticalAlign.Center)
-            .accessibilityGroup(true)
-            .accessibilityRole(AccessibilityRoleType.BUTTON)
-            .accessibilityText($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
-            .accessibilityStateDescription(
-              this.turn.changesExpanded
-                ? $r('app.string.a11y_state_expanded')
-                : $r('app.string.a11y_state_collapsed')
-            )
-            .accessibilityDescription(
-              this.turn.changesExpanded
-                ? $r('app.string.action_collapse')
-                : $r('app.string.action_expand')
-            )
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.toggleExpanded();
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            this.renderHeaderContent()
           }
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .attributeModifier(CHANGES_HEADER_PRESS_MOD)
+          .hoverEffect(HoverEffect.Highlight)
+          .alignItems(VerticalAlign.Center)
+          .accessibilityGroup(true)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+          .accessibilityDescription(
+            this.turn.turnDiffs.length === 1
+              ? $r('app.string.stage_review_changes')
+              : (this.turn.changesExpanded
+                  ? $r('app.string.action_collapse')
+                  : $r('app.string.action_expand'))
+          )
+          .onClick((): void => {
+            guardClickAgainstDrawerSwipe((): void => {
+              if (this.turn.turnDiffs.length === 1) {
+                this.openDiffFile(this.turn.turnDiffs[0].path);
+              } else {
+                this.toggleExpanded();
+              }
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
 
           if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {
             Repeat<TurnFileDiffSummaryDto>(this.turn.turnDiffs)

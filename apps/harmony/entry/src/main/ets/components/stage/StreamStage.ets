@@ -24,7 +24,6 @@ import {
   orbitInputMono,
   orbitMenuCustomItem,
   orbitNativeMenuOptions,
-  orbitSurface,
   orbitTextBody,
   orbitTextMeta,
   orbitTextSubhead,
@@ -147,7 +146,6 @@ export struct StreamStage {
   @Local private isScrolledAwayFromBottom: boolean = false;
   @Local private isScrollBarScrubbing: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
-  @Local private loadOlderBarAtTopBand: boolean = false;
   @Local private projectMenuOpen: boolean = false;
   @Local private hostMenuOpen: boolean = false;
   @Local private execMenuOpen: boolean = false;
@@ -192,6 +190,7 @@ export struct StreamStage {
   private consecutiveNoProgressOlderLoads: number = 0;
   private olderLoadArmedByUserDrag: boolean = false;
   private isUserDraggingList: boolean = false;
+  private lastWillScrollUserInitiated: boolean = false;
   private currentScrollState: ScrollState = ScrollState.Idle;
   private activeScrollDeferralKey: string = '';
   private initialBottomScrollPending: boolean = true;
@@ -442,6 +441,7 @@ export struct StreamStage {
     this.execMenuOpen = false;
     this.isUserDraggingUpward = false;
     this.isUserDraggingList = false;
+    this.lastWillScrollUserInitiated = false;
     this.userDragAccumY = 0;
     this.clearResizeTimers();
     this.clearStageHydrationTimers(true);
@@ -456,7 +456,7 @@ export struct StreamStage {
 
   @Computed
   get hasStageRows(): boolean {
-    return this.store.stageRows.length > 0;
+    return this.store.hasStageRows;
   }
 
   @Computed
@@ -712,28 +712,11 @@ export struct StreamStage {
       if (this.showLoadOlderBar) {
         this.showLoadOlderBar = false;
       }
-      if (this.loadOlderBarAtTopBand) {
-        this.loadOlderBarAtTopBand = false;
-      }
       return;
     }
+    // Only show the unobtrusive top-band manual trigger when actually parked above row 0;
+    // never flash a floating loading capsule over conversation content while scrolling/prefetching.
     const atTop = !this.pendingOlderRestoreActive && this.isAtReservedLoadOlderBand(prefetchedRect0);
-    if (this.loadOlderBarAtTopBand !== atTop) {
-      this.loadOlderBarAtTopBand = atTop;
-    }
-    if (this.store.stageLoadingOlder) {
-      // Hide floating top spinner pill if user explicitly jumped back to the bottom (clearing
-      // pendingOlderAnchorKey) while a remote older-history request is still winding down.
-      const shouldShowLoading =
-        atTop ||
-        this.pendingOlderAnchorKey.length > 0 ||
-        this.hasUserScrolledUp ||
-        !this.atBottomEdge;
-      if (this.showLoadOlderBar !== shouldShowLoading) {
-        this.showLoadOlderBar = shouldShowLoading;
-      }
-      return;
-    }
     if (this.showLoadOlderBar !== atTop) {
       this.showLoadOlderBar = atTop;
     }
@@ -741,10 +724,10 @@ export struct StreamStage {
 
   @Computed
   get activityWaveSummary(): StageActivityWaveModel {
-    // Depend only on auxiliary activity signals (NEVER `activeRevision`, which ticks on every
-    // streamed token) so `StageActivityWaveRow` never recalculates at 60Hz during prose streaming.
+    // Depend only on activity-wave signals (NEVER `activeRevision` or `activeAuxRevision`, which
+    // tick on streamed tokens and older-history diff/insight growth) so `StreamStage` never
+    // rerenders during prose streaming or history pagination.
     const _rev =
-      this.stageStore.activeAuxRevision +
       this.store.panelDataRevision +
       this.fleetStore.hostDetailRevision +
       this.store.providerSubagentRevision +
@@ -767,7 +750,7 @@ export struct StreamStage {
     const hasActiveGoal = this.store.hasScopedStandaloneActiveGoal(hostId, agentId, false);
     const isFgRunning =
       activeSess !== null &&
-      activeSess.stageRows.length > 0 &&
+      activeSess.hasStageRows &&
       (activeSess.activeTurnKey.length > 0 ||
         (activeCard !== null && isAgentCardForegroundRunning(activeCard)));
     return summarizeStageActivityWave({
@@ -809,8 +792,7 @@ export struct StreamStage {
   get activityWaveShouldShimmer(): boolean {
     const _rev =
       this.store.appBackgroundSeq +
-      this.fleetStore.hostDetailRevision +
-      this.stageStore.activeAuxRevision;
+      this.fleetStore.hostDetailRevision;
     if (_rev < 0) {
       return false;
     }
@@ -1319,7 +1301,8 @@ export struct StreamStage {
         return;
       }
       const errY = postY - targetY;
-      if (Math.abs(errY) > 1.5) {
+      const maxSafeAdjustVp = Math.max(this.viewportHeightVp, 900) * 1.25;
+      if (Math.abs(errY) > 1.5 && Math.abs(errY) <= maxSafeAdjustVp) {
         this.isApplyingOlderAnchor = true;
         try {
           // Sign-proof pixel-exact adjustment: newItemY = postY - dy == targetY => dy = postY - targetY.
@@ -1407,11 +1390,15 @@ export struct StreamStage {
         return;
       }
 
+      const maxSafeAdjustVp = Math.max(this.viewportHeightVp, 900) * 1.25;
       this.isApplyingOlderAnchor = true;
       try {
         if (curAnchorH > 0 && Number.isFinite(curAnchorY)) {
+          const adjustY = curAnchorY - targetY;
           // Anchor item is already visible on screen — exact single-frame pixel correction!
-          this.listScroller.scrollBy(0, curAnchorY - targetY);
+          if (Math.abs(adjustY) <= maxSafeAdjustVp) {
+            this.listScroller.scrollBy(0, adjustY);
+          }
         } else {
           // Anchor item was pushed offscreen — bring it to viewport start, then fine-tune in Stage 2.
           this.listScroller.scrollToIndex(freshListIdx, false, ScrollAlign.START);
@@ -1700,11 +1687,11 @@ export struct StreamStage {
     this.userDragAccumY = 0;
     this.olderLoadArmedByUserDrag = false;
     this.isUserDraggingList = false;
+    this.lastWillScrollUserInitiated = false;
     this.currentScrollState = ScrollState.Idle;
     this.syncActiveScrollDeferral(false);
     this.isScrollBarScrubbing = false;
     this.showLoadOlderBar = false;
-    this.loadOlderBarAtTopBand = false;
     this.initialBottomScrollPending = true;
     this.pendingInitialHeaderVeilSnap = true;
     this.lastOlderTriggerAtMs = 0;
@@ -1743,6 +1730,7 @@ export struct StreamStage {
     this.hasUserScrolledUp = false;
     this.isUserDraggingUpward = false;
     this.isUserDraggingList = false;
+    this.lastWillScrollUserInitiated = false;
     this.userDragAccumY = 0;
     this.olderLoadArmedByUserDrag = false;
     this.setAtBottomEdge(true);
@@ -2713,6 +2701,7 @@ export struct StreamStage {
                 this.isScrollBarScrubbing = false;
                 this.isUserDraggingUpward = false;
                 this.isUserDraggingList = false;
+                this.lastWillScrollUserInitiated = false;
                 this.currentScrollState = ScrollState.Idle;
                 this.syncActiveScrollDeferral(false);
                 this.userDragAccumY = 0;
@@ -2755,6 +2744,7 @@ export struct StreamStage {
                   }
                   this.currentScrollState = scrollState;
                   this.isUserDraggingList = isUserScroll && scrollState === ScrollState.Scroll;
+                  this.lastWillScrollUserInitiated = isUserScroll && scrollState !== ScrollState.Idle;
                   if (scrollState === ScrollState.Idle) {
                     this.userDragAccumY = 0;
                     this.isUserDraggingUpward = false;
@@ -2854,16 +2844,20 @@ export struct StreamStage {
                     this.isScrollBarScrubbing = false;
                   }
                   this.isUserDraggingUpward = false;
+                  this.lastWillScrollUserInitiated = false;
                   this.userDragAccumY = 0;
                   this.syncActiveScrollDeferral(false);
                 } else {
                   this.syncActiveScrollDeferral(true);
                 }
-                // Accumulate actual applied scroll delta (post edge/bounce clamping) throughout
-                // the entire pending older-load + post-frame restore window (zero per-frame getItemRect!).
+                // Accumulate ONLY user-initiated scroll delta during the async fetch window
+                // BEFORE restore begins. Never accumulate programmatic `scrollToIndex`/`scrollBy`
+                // offsets (which can be 10,000+ vp and would cause a multi-screen jump & layout stall).
                 if (
-                  (this.pendingOlderAnchorKey.length > 0 || this.pendingOlderRestoreActive) &&
+                  this.pendingOlderAnchorKey.length > 0 &&
+                  !this.pendingOlderRestoreActive &&
                   !this.isApplyingOlderAnchor &&
+                  this.lastWillScrollUserInitiated &&
                   Math.abs(scrollOffset) > 0.1
                 ) {
                   this.pendingOlderDriftY += scrollOffset;
@@ -2899,6 +2893,7 @@ export struct StreamStage {
                 }
                 this.isUserDraggingList = false;
                 this.isUserDraggingUpward = false;
+                this.lastWillScrollUserInitiated = false;
                 this.currentScrollState = ScrollState.Idle;
                 this.syncActiveScrollDeferral(false);
                 this.userDragAccumY = 0;
@@ -3020,88 +3015,40 @@ export struct StreamStage {
             .zIndex(1)
         }
 
-        if (this.showLoadOlderBar && this.store.stageHasOlderHistory) {
-          // Top "Load earlier history" overlay sits inside `List.contentStartOffset(48)` instead
-          // of occupying List index 0, so `LazyForEach` begins at index 0 and ArkUI
-          // `maintainVisibleContentPosition(true)` + post-layout anchoring keep visible rows
-          // completely motionless while older turns prepend above.
-          // Offline / reconnecting state is now surfaced cleanly in AdaptiveWorkspace Header Line 2
-          // without blocking Load Earlier History.
+        if (this.showLoadOlderBar && this.store.stageHasOlderHistory && !this.store.stageLoadingOlder) {
+          // Top "Load earlier history" manual trigger sits quietly inside `List.contentStartOffset(48)`
+          // ONLY when parked above row 0 and idle — never flashes a loading capsule or transient
+          // spinner during fast history pagination.
           Row() {
-            if (this.store.stageLoadingOlder) {
-              if (this.loadOlderBarAtTopBand) {
-                OrbitSpinner({
-                  spinnerSize: 13,
-                  tone: 'muted',
-                  accessibilityLabel: $r('app.string.stage_loading_older')
-                })
-              } else {
-                Row({ space: OrbitTokens.SPACE_XS }) {
-                  OrbitSpinner({
-                    spinnerSize: 12,
-                    tone: 'muted'
-                  })
-                  Text($r('app.string.stage_loading_older'))
-                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-                    .maxLines(1)
-                }
-                .padding({
-                  left: OrbitTokens.SPACE_MD,
-                  right: OrbitTokens.SPACE_MD,
-                  top: OrbitTokens.SPACE_XS,
-                  bottom: OrbitTokens.SPACE_XS
-                })
-                .borderRadius(999)
-                .attributeModifier(
-                  orbitSurface(
-                    ORBIT_COLOR.overlay,
-                    ORBIT_COLOR.hairline,
-                    OrbitTokens.HAIRLINE,
-                    ShadowStyle.OUTER_DEFAULT_XS
-                  )
-                )
-                .alignItems(VerticalAlign.Center)
-                .accessibilityGroup(true)
-                .accessibilityText($r('app.string.stage_loading_older'))
-                .hitTestBehavior(HitTestMode.None)
-              }
-            } else if (this.loadOlderBarAtTopBand) {
-              Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                Text($r('app.string.stage_load_older'))
-                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-              }
-              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-              .padding({
-                left: OrbitTokens.SPACE_MD,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_XS,
-                bottom: OrbitTokens.SPACE_XS
-              })
-              .backgroundColor(Color.Transparent)
-              .accessibilityText($r('app.string.stage_load_older'))
-              .onClick((): void => {
-                guardClickAgainstDrawerSwipe((): void => {
-                  this.triggerLoadOlderPreservingAnchor(true);
-                  this.store.triggerHapticPreset('selection');
-                });
-              }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Text($r('app.string.stage_load_older'))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
             }
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .backgroundColor(Color.Transparent)
+            .accessibilityText($r('app.string.stage_load_older'))
+            .onClick((): void => {
+              guardClickAgainstDrawerSwipe((): void => {
+                this.triggerLoadOlderPreservingAnchor(true);
+                this.store.triggerHapticPreset('selection');
+              });
+            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
           }
           .position({
             x: 0,
-            y: this.store.stageLoadingOlder && !this.loadOlderBarAtTopBand
-              ? Math.max(0, this.topHeaderInsetVp) + OrbitTokens.HEADER_FEATHER_TAIL_VP + OrbitTokens.SPACE_XS
-              : Math.max(0, this.topHeaderInsetVp)
+            y: Math.max(0, this.topHeaderInsetVp)
           })
           .width('100%')
-          .constraintSize({
-            minHeight: this.store.stageLoadingOlder && !this.loadOlderBarAtTopBand
-              ? OrbitTokens.CONTROL_PILL_SM
-              : OrbitTokens.HIT_MIN
-          })
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
-          .hitTestBehavior(this.store.stageLoadingOlder ? HitTestMode.None : HitTestMode.Transparent)
+          .hitTestBehavior(HitTestMode.Transparent)
           .zIndex(2)
         }
 

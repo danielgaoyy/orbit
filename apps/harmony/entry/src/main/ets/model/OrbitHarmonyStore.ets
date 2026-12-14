@@ -2591,6 +2591,10 @@ export class OrbitHarmonyStore {
       : EMPTY_STAGE_ROWS;
   }
 
+  public get hasStageRows(): boolean {
+    return this.stageStore.activeSession !== null && this.stageStore.activeSession.hasStageRows;
+  }
+
   public get stageRowsDataSource(): OrbitStageRowsDataSource {
     return this.stageStore.activeSession !== null
       ? this.stageStore.activeSession.stageRowsDataSource

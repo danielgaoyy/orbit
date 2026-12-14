@@ -430,6 +430,13 @@ interface RenderedPlainTextResult {
 }
 
 const EMPTY_QUOTE_MAPPINGS: RenderedQuoteRangeMapping[] = [];
+const EMPTY_INLINE_SPAN_MODELS: OrbitInlineSpanModel[] = [];
+const EMPTY_STRINGS: string[] = [];
+const EMPTY_STRING_ROWS: string[][] = [];
+const EMPTY_HIGHLIGHTED_LINES: HighlightedLineDto[] = [];
+const EMPTY_TABLE_ROW_MODELS: OrbitTableRowModel[] = [];
+const EMPTY_HEADER_SPANS: InlineSpanDto[][] = [];
+const EMPTY_TIMELINE_ITEMS: OrbitTimelineItemModel[] = [];
 const ARRAY_PUSH_CHUNK_SIZE: number = 1024;
 
 function pushAllChunked<T>(target: T[], items: T[]): void {
@@ -944,28 +951,63 @@ function foldHintsEqual(a: TurnFoldHintDto | null, b: TurnFoldHintDto | null): b
   );
 }
 
+function computeDiffFilesQuickSig(files: DiffFileDto[] | undefined): string {
+  if (files === undefined || files.length === 0) {
+    return '';
+  }
+  let sig = `${files.length}`;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const lc = f.lines.length;
+    const first = lc > 0 ? f.lines[0].content : '';
+    const last = lc > 1 ? f.lines[lc - 1].content : '';
+    sig += `|${f.path}:${f.additions}:${f.deletions}:${lc}:${first.length}:${last.length}`;
+  }
+  return sig;
+}
+
+function computeToolDetailQuickSig(d: ToolCallDetailDto | null | undefined): string {
+  if (d === undefined || d === null) {
+    return '';
+  }
+  const out = d.output_preview ?? '';
+  const diff = d.unified_diff ?? '';
+  const prompt = d.prompt_preview ?? '';
+  const args = d.arguments_json ?? '';
+  return `${d.kind}|${d.command ?? ''}|${d.path ?? ''}|${d.exit_code ?? ''}|${d.query ?? ''}|${d.tool_name ?? ''}|${d.child_agent_id ?? ''}|${out.length}|${diff.length}|${prompt.length}|${args.length}`;
+}
+
+function computeStepDescQuickSig(s: ToolStepDescriptorDto | null | undefined): string {
+  if (s === undefined || s === null) {
+    return '';
+  }
+  return `${s.kind}|${s.icon_kind}|${s.verb}|${s.target}|${s.secondary_meta ?? ''}|${s.additions ?? ''}|${s.deletions ?? ''}|${s.exit_code ?? ''}|${s.is_running ? 1 : 0}${s.is_failed ? 1 : 0}${s.is_denied ? 1 : 0}${s.has_expandable_detail ? 1 : 0}`;
+}
+
 @ObservedV2
 export class OrbitRichBlockModel {
   readonly blockKey: string;
   @Trace kind: string = '';
   @Trace level: number = 0;
-  @Trace spans: OrbitInlineSpanModel[] = [];
+  // Array payloads are kept plain (non-`@Trace`) to eliminate 8 ArkUI V2 `ArrayProxy` wrappers
+  // per markdown block; every consumer tracks `@Trace blockVersion` / `@Trace tableContentVersion`.
+  spans: OrbitInlineSpanModel[] = EMPTY_INLINE_SPAN_MODELS;
   @Trace plainText: string = '';
   @Trace renderedPlainText: string = '';
   @Trace language: string = '';
   @Trace rawCode: string = '';
-  @Trace rawCodeLines: string[] = [];
-  @Trace codeLines: HighlightedLineDto[] = [];
+  rawCodeLines: string[] = EMPTY_STRINGS;
+  codeLines: HighlightedLineDto[] = EMPTY_HIGHLIGHTED_LINES;
   @Trace diagramKind: string = '';
   @Trace ordered: boolean = false;
   @Trace listIndex: number = 0;
   @Trace depth: number = 0;
-  @Trace tableAlignments: string[] = [];
-  @Trace tableHeaderTexts: string[] = [];
-  @Trace tableRowTexts: string[][] = [];
-  @Trace tableRowModels: OrbitTableRowModel[] = [];
+  tableAlignments: string[] = EMPTY_STRINGS;
+  tableHeaderTexts: string[] = EMPTY_STRINGS;
+  tableRowTexts: string[][] = EMPTY_STRING_ROWS;
+  tableRowModels: OrbitTableRowModel[] = EMPTY_TABLE_ROW_MODELS;
   @Trace tableContentVersion: number = 0;
-  @Trace renderedQuoteMappings: RenderedQuoteRangeMapping[] = [];
+  renderedQuoteMappings: RenderedQuoteRangeMapping[] = EMPTY_QUOTE_MAPPINGS;
   @Trace mathTex: string = '';
   @Trace mathMl: string = '';
   @Trace mathUnicode: string = '';
@@ -976,7 +1018,8 @@ export class OrbitRichBlockModel {
   @Trace isPlainSingleSpan: boolean = false;
   @Trace blockVersion: number = 0;
   contentSig: string = '';
-  tableHeaderSpans: InlineSpanDto[][] = [];
+  rawContentHash: string = '';
+  tableHeaderSpans: InlineSpanDto[][] = EMPTY_HEADER_SPANS;
   cachedTableColWidthsKey: string = '';
   cachedTableNaturalWidths: number[] = [];
 
@@ -996,6 +1039,7 @@ export class OrbitRichBlockModel {
       return false;
     }
     this.contentSig = nextSig;
+    this.rawContentHash = dto.content_hash ?? '';
     let structureChanged = this.blockVersion === 0;
 
     if (this.kind !== dto.kind) {
@@ -1013,17 +1057,19 @@ export class OrbitRichBlockModel {
     if (this.language !== nextLang) {
       this.language = nextLang;
     }
-    const incomingCodeLines = dto.lines ?? [];
+    const incomingCodeLines = dto.lines;
+    const hasIncomingCodeLines = incomingCodeLines !== undefined && incomingCodeLines.length > 0;
     const prevCode = this.rawCode;
     const nextCode = dto.raw_code ?? '';
     const needsRawCodeLines =
-      dto.kind === 'code_block' && incomingCodeLines.length === 0 && nextCode.length > 0;
+      dto.kind === 'code_block' && !hasIncomingCodeLines && nextCode.length > 0;
     if (prevCode !== nextCode) {
       this.rawCode = nextCode;
       if (needsRawCodeLines) {
         if (
           prevCode.length > 0 &&
           this.rawCodeLines.length > 0 &&
+          this.rawCodeLines !== EMPTY_STRINGS &&
           nextCode.length > prevCode.length &&
           nextCode.startsWith(prevCode)
         ) {
@@ -1045,20 +1091,22 @@ export class OrbitRichBlockModel {
           this.rawCodeLines = nextCode.split('\n');
         }
       } else if (this.rawCodeLines.length > 0) {
-        this.rawCodeLines = [];
+        this.rawCodeLines = EMPTY_STRINGS;
       }
     } else if (needsRawCodeLines && this.rawCodeLines.length === 0) {
       this.rawCodeLines = nextCode.split('\n');
     } else if (!needsRawCodeLines && this.rawCodeLines.length > 0) {
-      this.rawCodeLines = [];
+      this.rawCodeLines = EMPTY_STRINGS;
     }
     const nextDiagram = dto.diagram_kind ?? '';
     if (this.diagramKind !== nextDiagram) {
       this.diagramKind = nextDiagram;
       structureChanged = true;
     }
-    if (incomingCodeLines.length > 0 || this.codeLines.length > 0) {
-      this.codeLines = incomingCodeLines;
+    if (hasIncomingCodeLines) {
+      this.codeLines = incomingCodeLines as HighlightedLineDto[];
+    } else if (this.codeLines.length > 0) {
+      this.codeLines = EMPTY_HIGHLIGHTED_LINES;
     }
     const nextOrdered = dto.ordered === true;
     if (this.ordered !== nextOrdered) {
@@ -1101,7 +1149,7 @@ export class OrbitRichBlockModel {
       this.mediaKind = nextMediaKind;
     }
     if (dto.kind === 'table') {
-      const nextAlignments = dto.alignments ?? [];
+      const nextAlignments = dto.alignments ?? EMPTY_STRINGS;
       const tableHeaders = normalizeTableHeaders(dto.headers);
       const tableRows = normalizeTableRows(dto.rows);
       const nextHeaderTexts = tableHeadersToStrings(tableHeaders);
@@ -1120,9 +1168,13 @@ export class OrbitRichBlockModel {
       this.tableHeaderSpans = nextHeaderSpans;
       this.tableHeaderTexts = nextHeaderTexts;
       this.tableRowTexts = nextRowTexts;
-      const prevRowModelCount = this.tableRowModels.length;
-      let addedTableRows: OrbitTableRowModel[] | null = null;
+      const prevModels = this.tableRowModels;
+      const prevRowModelCount = prevModels.length;
       let tableMutated = prevRowModelCount !== nextRowTexts.length;
+      const lengthChanged = prevRowModelCount !== nextRowTexts.length;
+      const nextModels: OrbitTableRowModel[] = lengthChanged
+        ? []
+        : (prevModels === EMPTY_TABLE_ROW_MODELS ? [] : prevModels);
       for (let r = 0; r < nextRowTexts.length; r++) {
         const rowCells = nextRowTexts[r];
         const rowCellSpans: InlineSpanDto[][] = [];
@@ -1133,25 +1185,20 @@ export class OrbitRichBlockModel {
           }
         }
         if (r < prevRowModelCount) {
-          if (this.tableRowModels[r].patchCells(rowCells, rowCellSpans)) {
+          const existing = prevModels[r];
+          if (existing.patchCells(rowCells, rowCellSpans)) {
             tableMutated = true;
           }
-        } else {
-          if (addedTableRows === null) {
-            addedTableRows = [];
+          if (lengthChanged) {
+            nextModels.push(existing);
           }
-          addedTableRows.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells, rowCellSpans));
+        } else {
+          nextModels.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells, rowCellSpans));
           tableMutated = true;
         }
       }
-      if (addedTableRows !== null) {
-        pushAllChunked<OrbitTableRowModel>(this.tableRowModels, addedTableRows);
-      } else if (prevRowModelCount > nextRowTexts.length) {
-        this.tableRowModels.splice(
-          nextRowTexts.length,
-          prevRowModelCount - nextRowTexts.length
-        );
-        tableMutated = true;
+      if (nextModels !== this.tableRowModels) {
+        this.tableRowModels = nextModels.length > 0 ? nextModels : EMPTY_TABLE_ROW_MODELS;
       }
       if (tableMutated || headersOrAlignChanged || this.tableContentVersion === 0) {
         this.tableContentVersion += 1;
@@ -1163,24 +1210,25 @@ export class OrbitRichBlockModel {
       this.tableHeaderTexts.length > 0 ||
       this.tableHeaderSpans.length > 0
     ) {
-      this.tableAlignments = [];
-      this.tableHeaderSpans = [];
-      this.tableHeaderTexts = [];
-      this.tableRowTexts = [];
-      this.tableRowModels = [];
+      this.tableAlignments = EMPTY_STRINGS;
+      this.tableHeaderSpans = EMPTY_HEADER_SPANS;
+      this.tableHeaderTexts = EMPTY_STRINGS;
+      this.tableRowTexts = EMPTY_STRING_ROWS;
+      this.tableRowModels = EMPTY_TABLE_ROW_MODELS;
       this.cachedTableColWidthsKey = '';
       this.cachedTableNaturalWidths = [];
     }
 
-    const incomingSpans = dto.spans ?? [];
-    const nextPlain = incomingSpans.length > 0
+    const incomingSpans = dto.spans;
+    const incomingSpanLen = incomingSpans !== undefined ? incomingSpans.length : 0;
+    const nextPlain = incomingSpanLen > 0
       ? spansToPlainText(incomingSpans)
       : (dto.raw_code ?? dto.tex ?? '');
     if (this.plainText !== nextPlain) {
       this.plainText = nextPlain;
     }
     let nextIsPlainSingle = false;
-    if (incomingSpans.length === 1) {
+    if (incomingSpanLen === 1 && incomingSpans !== undefined) {
       const only = incomingSpans[0];
       const hasMath =
         (only.math_ml !== undefined && only.math_ml !== null && only.math_ml.length > 0) ||
@@ -1198,21 +1246,21 @@ export class OrbitRichBlockModel {
       this.isPlainSingleSpan = nextIsPlainSingle;
       structureChanged = true;
     }
-    if (nextIsPlainSingle || incomingSpans.length === 0) {
+    if (nextIsPlainSingle || incomingSpanLen === 0 || incomingSpans === undefined) {
       if (this.renderedPlainText !== nextPlain) {
         this.renderedPlainText = nextPlain;
       }
       if (this.renderedQuoteMappings.length > 0) {
-        this.renderedQuoteMappings = [];
+        this.renderedQuoteMappings = EMPTY_QUOTE_MAPPINGS;
       }
       // Plain single-span blocks and zero-span blocks (code/table/math_block/hr) do not use
       // `OrbitInlineSpanModel` objects or inline math capsule resolution.
       if (this.spans.length > 0) {
-        this.spans.splice(0, this.spans.length);
+        this.spans = EMPTY_INLINE_SPAN_MODELS;
       }
     } else {
       let mathCapsulePiece = '';
-      for (let i = 0; i < incomingSpans.length; i++) {
+      for (let i = 0; i < incomingSpanLen; i++) {
         if (incomingSpans[i].math_complex === true) {
           mathCapsulePiece = resolveInlineMathCapsulePiece();
           break;
@@ -1224,27 +1272,37 @@ export class OrbitRichBlockModel {
       }
       if (!quoteMappingsEqual(this.renderedQuoteMappings, renderedRes.mappings)) {
         this.renderedQuoteMappings =
-          renderedRes.mappings.length === 0 ? [] : renderedRes.mappings;
+          renderedRes.mappings.length === 0 ? EMPTY_QUOTE_MAPPINGS : renderedRes.mappings;
       }
-      const prevSpanCount = this.spans.length;
-      let addedSpans: OrbitInlineSpanModel[] | null = null;
-      for (let i = 0; i < incomingSpans.length; i++) {
-        const spDto = incomingSpans[i];
-        if (i < prevSpanCount) {
-          this.spans[i].patchFromDto(spDto, mathCapsulePiece);
-        } else {
-          if (addedSpans === null) {
-            addedSpans = [];
-          }
-          addedSpans.push(
-            new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, spDto, mathCapsulePiece)
+      if (this.spans === EMPTY_INLINE_SPAN_MODELS) {
+        const nextSpans: OrbitInlineSpanModel[] = [];
+        for (let i = 0; i < incomingSpanLen; i++) {
+          nextSpans.push(
+            new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, incomingSpans[i], mathCapsulePiece)
           );
         }
-      }
-      if (addedSpans !== null) {
-        pushAllChunked<OrbitInlineSpanModel>(this.spans, addedSpans);
-      } else if (prevSpanCount > incomingSpans.length) {
-        this.spans.splice(incomingSpans.length, prevSpanCount - incomingSpans.length);
+        this.spans = nextSpans;
+      } else {
+        const prevSpanCount = this.spans.length;
+        let addedSpans: OrbitInlineSpanModel[] | null = null;
+        for (let i = 0; i < incomingSpanLen; i++) {
+          const spDto = incomingSpans[i];
+          if (i < prevSpanCount) {
+            this.spans[i].patchFromDto(spDto, mathCapsulePiece);
+          } else {
+            if (addedSpans === null) {
+              addedSpans = [];
+            }
+            addedSpans.push(
+              new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, spDto, mathCapsulePiece)
+            );
+          }
+        }
+        if (addedSpans !== null) {
+          pushAllChunked<OrbitInlineSpanModel>(this.spans, addedSpans);
+        } else if (prevSpanCount > incomingSpanLen) {
+          this.spans.splice(incomingSpanLen, prevSpanCount - incomingSpanLen);
+        }
       }
     }
     this.blockVersion += 1;
@@ -1326,11 +1384,116 @@ export class OrbitTimelineItemModel {
   /** Set during `patchFromDto` when `seq` or `rawText` changed (settled footer/fork metadata). */
   lastPatchMetaChanged: boolean = false;
 
+  // Non-reactive settled-item mirrors for O(1) unchanged-item short-circuiting during live tail
+  // streaming & boundary turn merge (avoids 41 `@Trace` getter traps + O(lines) diff scans).
+  private plainItemType: string = '';
+  private plainSeq: number = 0;
+  private plainStatus: string = '';
+  private plainTitle: string = '';
+  private plainRawText: string = '';
+  private plainDisplayText: string = '';
+  private plainSlashDirective: string = '';
+  private plainLevel: string = '';
+  private plainStreaming: boolean = false;
+  private plainStartedAtMs: number = 0;
+  private plainDispatchedMs: number = 0;
+  private plainSettledMs: number = 0;
+  private plainBadgeCount: number = 0;
+  private plainInferredBadgeCount: number = 0;
+  private plainDetailSig: string = '';
+  private plainStepDescSig: string = '';
+  private plainDiffSig: string = '';
+
   private blockByKey: Map<string, OrbitRichBlockModel> = new Map<string, OrbitRichBlockModel>();
 
   constructor(dto: TimelineItemDto) {
     this.itemKey = deriveTimelineItemKey(dto);
     this.patchFromDto(dto);
+  }
+
+  private matchesSettledFastPath(dto: TimelineItemDto): boolean {
+    if (this.plainItemType.length === 0 || this.plainItemType !== dto.item_type) {
+      return false;
+    }
+    const kind = dto.item_type;
+    if (
+      kind !== 'tool_call' &&
+      kind !== 'assistant_thinking' &&
+      kind !== 'assistant_message' &&
+      kind !== 'user_prompt' &&
+      kind !== 'notice'
+    ) {
+      return false;
+    }
+    if (this.plainStreaming || dto.streaming === true || this.plainSeq !== dto.seq) {
+      return false;
+    }
+    const nextStatus = dto.status ?? '';
+    if (this.plainStatus !== nextStatus) {
+      return false;
+    }
+    const nextRawText = dto.text ?? dto.message ?? '';
+    if (this.plainRawText !== nextRawText) {
+      return false;
+    }
+    const nextTitle = dto.title ?? dto.summary_title ?? '';
+    if (this.plainTitle !== nextTitle) {
+      return false;
+    }
+    if (
+      this.plainStartedAtMs !== (dto.timestamp_ms ?? 0) ||
+      this.plainDispatchedMs !== (dto.dispatched_at_ms ?? 0) ||
+      this.plainSettledMs !== (dto.settled_at_ms ?? 0)
+    ) {
+      return false;
+    }
+    if (kind === 'tool_call') {
+      if (nextStatus !== 'completed' && nextStatus !== 'failed' && nextStatus !== 'denied') {
+        return false;
+      }
+      if (dto.step_descriptor !== undefined && dto.step_descriptor !== null && dto.step_descriptor.is_running) {
+        return false;
+      }
+      if (
+        computeStepDescQuickSig(dto.step_descriptor) !== this.plainStepDescSig ||
+        computeToolDetailQuickSig(dto.detail) !== this.plainDetailSig ||
+        computeDiffFilesQuickSig(dto.diff_files) !== this.plainDiffSig
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (kind === 'assistant_message') {
+      const incomingBlocks = dto.blocks;
+      const incomingLen = incomingBlocks !== undefined ? incomingBlocks.length : 0;
+      const existingBlocks = this.blocks;
+      if (incomingLen !== existingBlocks.length) {
+        return false;
+      }
+      if (incomingBlocks !== undefined) {
+        for (let i = 0; i < incomingLen; i++) {
+          const hash = incomingBlocks[i].content_hash;
+          if (hash === undefined || hash.length === 0 || existingBlocks[i].rawContentHash !== hash) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (kind === 'user_prompt') {
+      const nextDisplayText = dto.display_text !== undefined ? dto.display_text : nextRawText;
+      return (
+        this.plainDisplayText === nextDisplayText &&
+        this.plainSlashDirective === (dto.slash_directive ?? '') &&
+        this.plainBadgeCount === (dto.badges !== undefined ? dto.badges.length : 0) &&
+        this.plainInferredBadgeCount === (dto.inferred_badges !== undefined ? dto.inferred_badges.length : 0)
+      );
+    }
+    if (kind === 'notice') {
+      return this.plainLevel === (dto.level ?? '');
+    }
+    // `assistant_thinking`: rawText/title/seq/timestamps/streaming already verified equal.
+    return true;
   }
 
   /**
@@ -1339,12 +1502,16 @@ export class OrbitTimelineItemModel {
    * Returns `true` iff fields affecting flattened `OrbitStageRow` structure changed.
    */
   public patchFromDto(dto: TimelineItemDto): boolean {
-    const prevItemType = this.itemType;
-    const prevSeq = this.seq;
-    const prevStatus = this.status;
-    const prevRawText = this.rawText;
+    if (this.matchesSettledFastPath(dto)) {
+      this.lastPatchMetaChanged = false;
+      return false;
+    }
+    const prevItemType = this.plainItemType;
+    const prevSeq = this.plainSeq;
+    const prevStatus = this.plainStatus;
+    const prevRawText = this.plainRawText;
     const prevVisibility = this.agentVisibility;
-    const prevLevel = this.level;
+    const prevLevel = this.plainLevel;
     const prevDescRunning = this.stepDescriptor !== null && this.stepDescriptor.is_running;
     let structureChanged = prevItemType.length === 0;
 
@@ -1534,7 +1701,14 @@ export class OrbitTimelineItemModel {
       }
     }
 
-    const blocksStructureChanged = this.patchBlocks(dto.blocks ?? []);
+    // Only `assistant_message` and `agent_message` render parsed `OrbitRichBlockModel[]`;
+    // skipping `patchBlocks` for `assistant_thinking`/`tool_call`/`user_prompt`/`notice` avoids
+    // constructing hundreds of unused `@ObservedV2` block models inside collapsed step groups.
+    const needsRenderedBlocks =
+      dto.item_type === 'assistant_message' || dto.item_type === 'agent_message';
+    const blocksStructureChanged = needsRenderedBlocks
+      ? this.patchBlocks(dto.blocks ?? [])
+      : (this.blocks.length > 0 ? this.patchBlocks([]) : false);
     if (blocksStructureChanged) {
       structureChanged = true;
     }
@@ -1545,18 +1719,35 @@ export class OrbitTimelineItemModel {
     if (dto.item_type === 'agent_message' && prevVisibility !== this.agentVisibility) {
       structureChanged = true;
     }
-    if (dto.item_type === 'notice' && (prevLevel !== this.level || prevRawText !== this.rawText)) {
+    if (dto.item_type === 'notice' && (prevLevel !== nextLevel || prevRawText !== nextRawText)) {
       structureChanged = true;
     }
-    if (dto.item_type === 'assistant_message' && prevRawText !== this.rawText) {
+    if (dto.item_type === 'assistant_message' && prevRawText !== nextRawText) {
       if (
         this.blocks.length === 0 ||
-        (prevRawText.trim().length > 0) !== (this.rawText.trim().length > 0)
+        (prevRawText.trim().length > 0) !== (nextRawText.trim().length > 0)
       ) {
         structureChanged = true;
       }
     }
-    this.lastPatchMetaChanged = prevSeq !== this.seq || prevRawText !== this.rawText || prevStatus !== this.status;
+    this.plainItemType = dto.item_type;
+    this.plainSeq = dto.seq;
+    this.plainStatus = nextStatus;
+    this.plainTitle = nextTitle;
+    this.plainRawText = nextRawText;
+    this.plainDisplayText = nextDisplayText;
+    this.plainSlashDirective = nextSlashDirective;
+    this.plainLevel = nextLevel;
+    this.plainStreaming = nextStreaming;
+    this.plainStartedAtMs = nextStartedAtMs;
+    this.plainDispatchedMs = dispatchedMs;
+    this.plainSettledMs = settledMs;
+    this.plainBadgeCount = dto.badges !== undefined ? dto.badges.length : 0;
+    this.plainInferredBadgeCount = dto.inferred_badges !== undefined ? dto.inferred_badges.length : 0;
+    this.plainDetailSig = computeToolDetailQuickSig(nextDetail);
+    this.plainStepDescSig = computeStepDescQuickSig(nextDesc);
+    this.plainDiffSig = computeDiffFilesQuickSig(dto.diff_files);
+    this.lastPatchMetaChanged = prevSeq !== dto.seq || prevRawText !== nextRawText || prevStatus !== nextStatus;
     return structureChanged;
   }
 
@@ -1630,7 +1821,10 @@ export class OrbitTimelineItemModel {
 export class OrbitLiveSegmentModel {
   readonly segKey: string;
   @Trace kind: string = '';
-  @Trace items: OrbitTimelineItemModel[] = [];
+  // Plain array replaced by reference on structural mutation (`itemsVersion` tracks updates) so
+  // historical collapsed segments avoid ArkUI V2 `ArrayProxy` allocation overhead.
+  items: OrbitTimelineItemModel[] = EMPTY_TIMELINE_ITEMS;
+  itemsVersion: number = 0;
   @Trace item: OrbitTimelineItemModel | null = null;
   @Trace summary: string = '';
   @Trace liveSummaryLabel: string = '';
@@ -1771,47 +1965,39 @@ export class OrbitLiveSegmentModel {
     const incomingItems = dto.items ?? [];
     if (incomingItems.length === 0) {
       if (this.items.length > 0) {
-        this.items.splice(0, this.items.length);
+        this.items = EMPTY_TIMELINE_ITEMS;
+        this.itemsVersion += 1;
         structureChanged = true;
       }
       if (this.itemByKey.size > 0) {
         this.itemByKey.clear();
       }
     } else if (resolveItem !== undefined) {
-      const prevItemCount = this.items.length;
-      if (prevItemCount !== incomingItems.length) {
-        structureChanged = true;
-      }
-      let addedItems: OrbitTimelineItemModel[] | null = null;
+      const prevItems = this.items;
+      const prevItemCount = prevItems.length;
+      let listChanged = prevItemCount !== incomingItems.length;
+      const resolvedItems: OrbitTimelineItemModel[] = [];
       for (let i = 0; i < incomingItems.length; i++) {
         const model = resolveItem(incomingItems[i]);
-        if (i < prevItemCount) {
-          if (this.items[i] !== model) {
-            this.items[i] = model;
-            structureChanged = true;
-          }
-        } else {
-          if (addedItems === null) {
-            addedItems = [];
-          }
-          addedItems.push(model);
+        resolvedItems.push(model);
+        if (!listChanged && prevItems[i] !== model) {
+          listChanged = true;
         }
       }
-      if (addedItems !== null) {
-        pushAllChunked<OrbitTimelineItemModel>(this.items, addedItems);
-      } else if (prevItemCount > incomingItems.length) {
-        this.items.splice(incomingItems.length, prevItemCount - incomingItems.length);
+      if (listChanged) {
+        this.items = resolvedItems;
+        this.itemsVersion += 1;
+        structureChanged = true;
       }
       if (this.itemByKey.size > 0) {
         this.itemByKey.clear();
       }
     } else {
-      const prevItemCount = this.items.length;
-      if (prevItemCount !== incomingItems.length) {
-        structureChanged = true;
-      }
+      const prevItems = this.items;
+      const prevItemCount = prevItems.length;
+      let listChanged = prevItemCount !== incomingItems.length;
       let replacedOrRemoved = prevItemCount > incomingItems.length;
-      let addedItems: OrbitTimelineItemModel[] | null = null;
+      const resolvedItems: OrbitTimelineItemModel[] = [];
       for (let i = 0; i < incomingItems.length; i++) {
         const itemDto = incomingItems[i];
         const key = deriveTimelineItemKey(itemDto);
@@ -1825,23 +2011,16 @@ export class OrbitLiveSegmentModel {
           this.itemByKey.set(key, model);
           structureChanged = true;
         }
-        if (i < prevItemCount) {
-          if (this.items[i] !== model) {
-            this.items[i] = model;
-            replacedOrRemoved = true;
-            structureChanged = true;
-          }
-        } else {
-          if (addedItems === null) {
-            addedItems = [];
-          }
-          addedItems.push(model);
+        resolvedItems.push(model);
+        if (!listChanged && prevItems[i] !== model) {
+          listChanged = true;
+          replacedOrRemoved = true;
         }
       }
-      if (addedItems !== null) {
-        pushAllChunked<OrbitTimelineItemModel>(this.items, addedItems);
-      } else if (prevItemCount > incomingItems.length) {
-        this.items.splice(incomingItems.length, prevItemCount - incomingItems.length);
+      if (listChanged) {
+        this.items = resolvedItems;
+        this.itemsVersion += 1;
+        structureChanged = true;
       }
       if (this.itemByKey.size > incomingItems.length || replacedOrRemoved) {
         const nextKeys: Set<string> = new Set<string>();
@@ -1947,20 +2126,23 @@ function turnDiffsEqual(a: TurnFileDiffSummaryDto[], b: TurnFileDiffSummaryDto[]
 
 @ObservedV2
 export class OrbitStageTurnModel {
-  readonly turnKey: string;
+  // Mutable solely via `rekeyForBoundaryMerge` when a partial `turn-init-*` boundary turn absorbs
+  // its prepended opener without discarding already-mounted item/block/row identities.
+  turnKey: string;
   @Trace turnIndex: number = 0;
   @Trace anchorSeq: number = 0;
   @Trace workOrdinal: number = 0;
   @Trace isCompactionCommand: boolean = false;
   @Trace userPrompt: OrbitTimelineItemModel | null = null;
   @Trace agentMessage: OrbitTimelineItemModel | null = null;
-  @Trace foldedSteps: OrbitTimelineItemModel[] = [];
-  @Trace liveSegments: OrbitLiveSegmentModel[] = [];
-  @Trace displaySegments: OrbitLiveSegmentModel[] = [];
+  // Projection-only arrays kept non-`@Trace` (only `turnDiffs` is bound directly by `StageChangesBar`).
+  foldedSteps: OrbitTimelineItemModel[] = [];
+  liveSegments: OrbitLiveSegmentModel[] = [];
+  displaySegments: OrbitLiveSegmentModel[] = [];
   @Trace terminalReply: OrbitTimelineItemModel | null = null;
   @Trace lastAssistantReply: OrbitTimelineItemModel | null = null;
-  @Trace notices: OrbitTimelineItemModel[] = [];
-  @Trace compactions: OrbitCompactionModel[] = [];
+  notices: OrbitTimelineItemModel[] = [];
+  compactions: OrbitCompactionModel[] = [];
   @Trace turnDiffs: TurnFileDiffSummaryDto[] = [];
   @Trace workSummaryLabel: string = '';
   @Trace workSummaryLiveLabel: string = '';
@@ -2007,6 +2189,59 @@ export class OrbitStageTurnModel {
     this.turnKey = dto !== undefined ? dto.key : '';
     if (dto !== undefined) {
       this.patchFromDto(dto, syncFlags);
+    }
+  }
+
+  /**
+   * Returns `true` iff `dto` shares at least one pooled timeline item with this turn model
+   * (used to identify when a partial `turn-init-*` boundary turn absorbed its earlier opener
+   * during older-history pagination and can be re-keyed in place with zero row/block churn).
+   */
+  public sharesTimelineItemWithDto(dto: StageTurnDto): boolean {
+    if (this.turnItemPool.size === 0) {
+      return false;
+    }
+    if (dto.terminal_reply !== null && this.turnItemPool.has(deriveTimelineItemKey(dto.terminal_reply))) {
+      return true;
+    }
+    if (
+      dto.last_assistant_reply !== undefined &&
+      dto.last_assistant_reply !== null &&
+      this.turnItemPool.has(deriveTimelineItemKey(dto.last_assistant_reply))
+    ) {
+      return true;
+    }
+    if (dto.user_prompt !== null && this.turnItemPool.has(deriveTimelineItemKey(dto.user_prompt))) {
+      return true;
+    }
+    if (
+      dto.agent_message !== undefined &&
+      dto.agent_message !== null &&
+      this.turnItemPool.has(deriveTimelineItemKey(dto.agent_message))
+    ) {
+      return true;
+    }
+    const segs = dto.display_segments !== undefined && dto.display_segments !== null
+      ? dto.display_segments
+      : dto.live_segments;
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const seg = segs[i];
+      if (seg.item !== undefined && this.turnItemPool.has(deriveTimelineItemKey(seg.item))) {
+        return true;
+      }
+      if (seg.items !== undefined && seg.items.length > 0) {
+        const lastItem = seg.items[seg.items.length - 1];
+        if (this.turnItemPool.has(deriveTimelineItemKey(lastItem))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public rekeyForBoundaryMerge(nextTurnKey: string): void {
+    if (nextTurnKey.length > 0 && this.turnKey !== nextTurnKey) {
+      this.turnKey = nextTurnKey;
     }
   }
 

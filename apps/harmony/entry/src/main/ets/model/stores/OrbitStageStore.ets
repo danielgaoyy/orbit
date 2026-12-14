@@ -39,7 +39,7 @@ import {
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
 export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 8;
-export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 100;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 60;
 const MAX_CACHED_STAGE_SESSIONS: number = 14;
 const ORBIT_STAGE_LOADING_OLDER_TIMEOUT_MS: number = 10_000;
 const ORBIT_STAGE_REFETCH_PACE_MS: number = 16;
@@ -419,8 +419,13 @@ export class OrbitStageSession {
   @Trace public revision: number = 0;
   @Trace public commitRevision: number = 0;
   @Trace public auxRevision: number = 0;
-  @Trace turns: OrbitStageTurnModel[] = [];
-  @Trace stageRows: OrbitStageRow[] = [];
+  // Kept intentionally non-`@Trace` raw arrays: `List` consumes `stageRows` strictly through
+  // `stageRowsDataSource` (`LazyForEach`), and non-empty presence is tracked by `@Trace hasStageRows`.
+  // Making these plain arrays eliminates hundreds of ArkUI V2 `Proxy.[[Set]]` traps and prevents
+  // head-prepend splices from invalidating every mounted `ListItem` and parent shell component.
+  turns: OrbitStageTurnModel[] = [];
+  stageRows: OrbitStageRow[] = [];
+  @Trace hasStageRows: boolean = false;
   readonly stageRowsDataSource: OrbitStageRowsDataSource;
   @Trace totalTurnCount: number = 0;
   @Trace windowStartTurnIndex: number = 0;
@@ -532,6 +537,38 @@ export class OrbitStageSession {
     this.turnByKey.set(turn.turnKey, turn);
   }
 
+  /**
+   * Re-keys an existing `OrbitStageTurnModel` in place when a partial `turn-init-*` boundary turn
+   * absorbs its prepended opener during remote older-history pagination, preserving all pooled
+   * item/block/segment/row identities and user disclosure states with zero mounted-row churn.
+   */
+  public rekeyTurnForBoundaryMerge(oldKey: string, nextKey: string): OrbitStageTurnModel | undefined {
+    if (oldKey.length === 0 || nextKey.length === 0 || oldKey === nextKey) {
+      return this.turnByKey.get(nextKey);
+    }
+    const existing = this.turnByKey.get(oldKey);
+    if (existing === undefined || this.turnByKey.has(nextKey)) {
+      return undefined;
+    }
+    this.turnByKey.delete(oldKey);
+    existing.rekeyForBoundaryMerge(nextKey);
+    this.turnByKey.set(nextKey, existing);
+    const cachedRows = this.cachedTurnRows.get(oldKey);
+    if (cachedRows !== undefined) {
+      this.cachedTurnRows.delete(oldKey);
+      this.cachedTurnRows.set(nextKey, cachedRows);
+    }
+    this.snapshotSigByKey.delete(oldKey);
+    this.snapshotSigByKey.delete(nextKey);
+    if (this.lastActiveTurnKey === oldKey) {
+      this.lastActiveTurnKey = nextKey;
+    }
+    if (this.activeTurnKey === oldKey) {
+      this.activeTurnKey = nextKey;
+    }
+    return existing;
+  }
+
   public invalidateSnapshotSig(turnKey: string): void {
     if (this.snapshotSigByKey.size > 0) {
       this.snapshotSigByKey.delete(turnKey);
@@ -611,6 +648,13 @@ export class OrbitStageSession {
     this.lastActiveTurnIndex = nextIdx;
   }
 
+  private syncHasStageRowsFlag(): void {
+    const next = this.stageRows.length > 0;
+    if (this.hasStageRows !== next) {
+      this.hasStageRows = next;
+    }
+  }
+
   public clearTurnsAndIndex(): void {
     if (this.turns.length > 0) {
       this.turns.splice(0, this.turns.length);
@@ -620,6 +664,7 @@ export class OrbitStageSession {
       this.stageRows.splice(0, prevLen);
       this.stageRowsDataSource.notifyDelete(0, prevLen);
     }
+    this.syncHasStageRowsFlag();
     this.turnByKey.clear();
     this.snapshotSigByKey.clear();
     this.cachedTurnRows.clear();
@@ -644,6 +689,7 @@ export class OrbitStageSession {
         this.stageRows.splice(0, prevLen);
         this.stageRowsDataSource.notifyDelete(0, prevLen);
       }
+      this.syncHasStageRowsFlag();
       this.cachedTurnRows.clear();
       this.invalidatePrefixRowCounts();
       return;
@@ -714,6 +760,7 @@ export class OrbitStageSession {
     this.prefixRowCountsCanFork = canForkSession;
     this.lastRowSyncKind = 'full_rebuild';
     this.lastHeadPrependInsertedRows = 0;
+    this.syncHasStageRowsFlag();
   }
 
   private syncAllCachedTurnRowsFromFlat(flat: OrbitStageRow[], prefixCounts: number[]): void {
@@ -918,6 +965,7 @@ export class OrbitStageSession {
       this.lastRowSyncKind = 'tail_only';
       this.lastHeadPrependInsertedRows = 0;
     }
+    this.syncHasStageRowsFlag();
   }
 
   private pruneCachedTurnRowsIfNeeded(): void {
@@ -1159,6 +1207,7 @@ export class OrbitStageSession {
       this.lastHeadPrependInsertedRows = 0;
     }
     this.invalidatePrefixRowCounts();
+    this.syncHasStageRowsFlag();
   }
 
   public updateActiveTurnKeyFromAgent(
@@ -2300,6 +2349,24 @@ export class OrbitStageStore {
       }
 
       const prependedDtos = delta.prepended_turns ?? [];
+      // When Rust merges newly loaded earlier events into a partial `turn-init-*` head turn
+      // (changing its key to `turn-<prompt_seq>`), re-key the existing `OrbitStageTurnModel` in
+      // place BEFORE patching so every pooled item, rich block, segment, and mounted `OrbitStageRow`
+      // retains identical object references (0 `CustomNodeUpdate`s on visible rows!).
+      if (replaceHeadCount === 1 && prependedDtos.length > 0 && session.turns.length > 0) {
+        const oldHead = session.turns[0];
+        const boundaryDto = prependedDtos[prependedDtos.length - 1];
+        if (
+          oldHead.turnKey !== boundaryDto.key &&
+          session.getTurnByKey(boundaryDto.key) === undefined &&
+          oldHead.sharesTimelineItemWithDto(boundaryDto)
+        ) {
+          const adopted = session.rekeyTurnForBoundaryMerge(oldHead.turnKey, boundaryDto.key);
+          if (adopted !== undefined) {
+            replacedHeadKeys[0] = boundaryDto.key;
+          }
+        }
+      }
       const prependedModels: OrbitStageTurnModel[] = [];
       for (let i = 0; i < prependedDtos.length; i++) {
         const turnDto = prependedDtos[i];

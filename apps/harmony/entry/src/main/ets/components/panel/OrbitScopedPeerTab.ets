@@ -317,8 +317,7 @@ export struct OrbitScopedPeerTabView {
     if (this.boundSession === null) {
       return false;
     }
-    const _rev = this.boundSession.commitRevision;
-    return _rev >= 0 && this.boundSession.stageRows.length > 0;
+    return this.boundSession.hasStageRows;
   }
 
   @Computed

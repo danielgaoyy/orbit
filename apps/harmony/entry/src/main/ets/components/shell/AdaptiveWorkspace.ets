@@ -444,7 +444,7 @@ export struct AdaptiveWorkspace {
 
   @Computed
   get hasStageRows(): boolean {
-    return this.store.stageRows.length > 0;
+    return this.store.hasStageRows;
   }
 
   private effectiveTopHeaderHeightVp(): number {
@@ -815,9 +815,12 @@ export struct AdaptiveWorkspace {
     return this.store.palette.fgMuted;
   }
 
+  private lastSubagentSummary: WorkspaceSubagentSummary = EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
+
   @Computed
   get scopedSubagentSummary(): WorkspaceSubagentSummary {
     if (!this.hasActiveConversation()) {
+      this.lastSubagentSummary = EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
       return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
     }
     const _rev =
@@ -828,6 +831,7 @@ export struct AdaptiveWorkspace {
     const _turnKey = this.stageStore.activeTurnKey;
     const _insights = this.stageStore.activeSession?.insights ?? null;
     if (_rev < 0 && _turnKey.length < 0 && _insights === null) {
+      this.lastSubagentSummary = EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
       return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
     }
     const subs = this.store.getScopedSubagentsForSession(
@@ -835,18 +839,28 @@ export struct AdaptiveWorkspace {
       this.store.selectedAgentId
     );
     if (subs.length === 0) {
+      this.lastSubagentSummary = EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
       return EMPTY_WORKSPACE_SUBAGENT_SUMMARY;
     }
-    let hasActiveSub = false;
+    let tone: 'none' | 'active' | 'awaiting_permission' = 'none';
     for (let i = 0; i < subs.length; i++) {
       if (subs[i].status.toLowerCase() === 'awaiting_permission') {
-        return { hasAny: true, count: subs.length, tone: 'awaiting_permission' };
+        tone = 'awaiting_permission';
+        break;
       }
       if (isSubagentActiveStatus(subs[i].status)) {
-        hasActiveSub = true;
+        tone = 'active';
       }
     }
-    return { hasAny: true, count: subs.length, tone: hasActiveSub ? 'active' : 'none' };
+    const prev = this.lastSubagentSummary;
+    if (prev.hasAny && prev.count === subs.length && prev.tone === tone) {
+      // Return identical object reference so ArkUI V2 `@Computed` skips downstream rerenders
+      // of `AdaptiveWorkspace` when `activeAuxRevision` bumps without changing subagent state.
+      return prev;
+    }
+    const next: WorkspaceSubagentSummary = { hasAny: true, count: subs.length, tone: tone };
+    this.lastSubagentSummary = next;
+    return next;
   }
 
   @Computed
@@ -2679,7 +2693,12 @@ export struct AdaptiveWorkspace {
 
           // Warm Overlay Drawer Panel (always-mounted offscreen GPU node for zero frame-1 pop)
           Column() {
-            FleetSidebar()
+            FleetSidebar({
+              isVisible:
+                this.renderedSidebarVisible ||
+                this.isSwipingCompactDrawer ||
+                this.compactDrawerScrimBlocking
+            })
           }
           .width(this.shellLayout.sidebarWidthVp)
           .height('100%')
@@ -2733,7 +2752,7 @@ export struct AdaptiveWorkspace {
           // Left Pane: FleetSidebar + lg draggable right-edge resize sash (240–360 vp persisted)
           Row({ space: 0 }) {
             Column() {
-              FleetSidebar()
+              FleetSidebar({ isVisible: this.shellStore.sidebarOpen })
             }
             .layoutWeight(1)
             .height('100%')

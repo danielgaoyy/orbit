@@ -95,6 +95,9 @@ interface TableRemainderEntry {
 let latestStageHostContext: common.Context | undefined = undefined;
 
 export function recordStageHostContext(uiContext: UIContext): void {
+  if (latestStageHostContext !== undefined) {
+    return;
+  }
   try {
     const ctx = uiContext.getHostContext();
     if (ctx !== undefined) {

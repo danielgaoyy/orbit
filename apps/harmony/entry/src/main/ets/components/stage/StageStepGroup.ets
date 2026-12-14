@@ -50,7 +50,7 @@ import {
 const STEP_FAILURE_SUFFIX_REGEX: RegExp = /\s+with\s+(\d+)\s+failures?$/i;
 const STEP_SHIMMER_DURATION_MS: number = 1800;
 
-const STEP_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
+export const STEP_ROW_PRESS_BG_MOD: OrbitInteractiveRowModifier = orbitInteractiveRowBg(
   Color.Transparent,
   ORBIT_COLOR.headerBtnPressed,
   true
@@ -177,7 +177,7 @@ function localizeWorkSummaryClauseZh(clause: string): string {
   return c;
 }
 
-function localizeWorkSummaryLabel(raw: string, appLanguage: string): string {
+export function localizeWorkSummaryLabel(raw: string, appLanguage: string): string {
   const clean = raw.trim();
   if (clean.length === 0) {
     return '';

@@ -28,7 +28,6 @@ import {
   OrbitJumpToBottomButton,
   OrbitMenuActionParams,
   OrbitMenuActionRow,
-  OrbitSpinner,
   dismissHarmonyKeyboard,
   isListScrollerTrulyAtTop,
   isScrollerTrulyAtBottom,
@@ -73,7 +72,6 @@ import { StageActivityWaveRow } from './StageActivityWaveRow';
 // Copy & Fork are 36vp (`CONTROL_SM`) separated by 4vp (`SPACE_XS`) => 40vp center-to-center.
 // Symmetric `[-2, 38]` and `[38, 78]` regions expose full 40x40vp hit targets with zero overlap.
 import {
-  LOAD_OLDER_PILL_SURFACE_MOD,
   StageMarkdownCodeRow,
   StageMarkdownPlainRow,
   StageMarkdownRichRow,
@@ -109,7 +107,6 @@ export struct StageScopedRowsList {
   @Local private showJumpToLatestBtn: boolean = false;
   @Local private isScrollBarScrubbing: boolean = false;
   @Local private showLoadOlderBar: boolean = false;
-  @Local private loadOlderBarAtTopBand: boolean = false;
   @Local private allowSheetPullDismiss: boolean = false;
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
@@ -233,7 +230,6 @@ export struct StageScopedRowsList {
     this.lastViewportHeightVp = 0;
     this.showJumpToLatestBtn = false;
     this.showLoadOlderBar = false;
-    this.loadOlderBarAtTopBand = false;
   }
 
   @Monitor('session.commitRevision')
@@ -262,8 +258,6 @@ export struct StageScopedRowsList {
       return EMPTY_STAGE_ACTIVITY_WAVE_MODEL;
     }
     const _rev =
-      this.session.revision +
-      this.session.auxRevision +
       this.store.fleetStore.hostDetailRevision +
       this.store.providerSubagentRevision +
       this.store.panelDataRevision +
@@ -300,8 +294,7 @@ export struct StageScopedRowsList {
   get scopedActivityWaveShouldShimmer(): boolean {
     const _rev =
       this.store.appBackgroundSeq +
-      this.store.fleetStore.hostDetailRevision +
-      this.session.auxRevision;
+      this.store.fleetStore.hostDetailRevision;
     if (_rev < 0) {
       return false;
     }
@@ -387,18 +380,11 @@ export struct StageScopedRowsList {
       if (this.showLoadOlderBar) {
         this.showLoadOlderBar = false;
       }
-      if (this.loadOlderBarAtTopBand) {
-        this.loadOlderBarAtTopBand = false;
-      }
       return;
     }
     const atTop = this.isAtReservedLoadOlderBand();
-    if (this.loadOlderBarAtTopBand !== atTop) {
-      this.loadOlderBarAtTopBand = atTop;
-    }
-    const nextShow = this.session.loadingOlder || atTop;
-    if (this.showLoadOlderBar !== nextShow) {
-      this.showLoadOlderBar = nextShow;
+    if (this.showLoadOlderBar !== atTop) {
+      this.showLoadOlderBar = atTop;
     }
   }
 
@@ -875,75 +861,34 @@ export struct StageScopedRowsList {
         .position({ end: LengthMetrics.vp(0), top: LengthMetrics.vp(0) })
         .zIndex(2)
 
-      if (this.showLoadOlderBar && this.session.hasOlderHistory) {
+      if (this.showLoadOlderBar && this.session.hasOlderHistory && !this.session.loadingOlder) {
         Row() {
-          if (this.session.loadingOlder) {
-            if (this.loadOlderBarAtTopBand) {
-              OrbitSpinner({
-                spinnerSize: 13,
-                tone: 'muted',
-                accessibilityLabel: $r('app.string.stage_loading_older')
-              })
-            } else {
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                OrbitSpinner({
-                  spinnerSize: 12,
-                  tone: 'muted'
-                })
-                Text($r('app.string.stage_loading_older'))
-                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-                  .maxLines(1)
-              }
-              .padding({
-                left: OrbitTokens.SPACE_MD,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_XS,
-                bottom: OrbitTokens.SPACE_XS
-              })
-              .borderRadius(999)
-              .attributeModifier(LOAD_OLDER_PILL_SURFACE_MOD)
-              .alignItems(VerticalAlign.Center)
-              .accessibilityGroup(true)
-              .accessibilityText($r('app.string.stage_loading_older'))
-              .hitTestBehavior(HitTestMode.None)
-            }
-          } else if (this.loadOlderBarAtTopBand) {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Text($r('app.string.stage_load_older'))
-                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
-            }
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(Color.Transparent)
-            .accessibilityText($r('app.string.stage_load_older'))
-            .onClick((): void => {
-              guardClickAgainstDrawerSwipe((): void => {
-                this.triggerLoadOlder(true);
-                this.store.triggerHapticPreset('selection');
-              });
-            }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Text($r('app.string.stage_load_older'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
           }
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            top: OrbitTokens.SPACE_XS,
+            bottom: OrbitTokens.SPACE_XS
+          })
+          .backgroundColor(Color.Transparent)
+          .accessibilityText($r('app.string.stage_load_older'))
+          .onClick((): void => {
+            guardClickAgainstDrawerSwipe((): void => {
+              this.triggerLoadOlder(true);
+              this.store.triggerHapticPreset('selection');
+            });
+          }, ORBIT_CLICK_DISTANCE_THRESHOLD_VP)
         }
-        .position({
-          x: 0,
-          y: this.session.loadingOlder && !this.loadOlderBarAtTopBand
-            ? OrbitTokens.SPACE_XS
-            : 0
-        })
+        .position({ x: 0, y: 0 })
         .width('100%')
-        .constraintSize({
-          minHeight: this.session.loadingOlder && !this.loadOlderBarAtTopBand
-            ? OrbitTokens.CONTROL_PILL_SM
-            : OrbitTokens.HIT_MIN
-        })
+        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .hitTestBehavior(this.session.loadingOlder ? HitTestMode.None : HitTestMode.Transparent)
+        .hitTestBehavior(HitTestMode.Transparent)
         .zIndex(2)
       }
 

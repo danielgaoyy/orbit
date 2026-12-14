@@ -131,12 +131,16 @@ export interface OrbitSideQuestionEntryItem {
   id: string;
   question: string;
   answer: string;
+  thinking: string;
   error: string;
   streaming: boolean;
   cancelled: boolean;
   strategy: string;
+  provider: string;
+  model: string | null;
   steps: SideQuestionStepDto[];
   writeBlocks: string[];
+  attachments: ComposerAttachmentItem[];
 }
 
 export interface OrbitScopedBoardData {
@@ -201,7 +205,13 @@ export interface OrbitScopedSideQuestionState {
   cwd: string;
   provider: string;
   model: string | null;
+  effort: string;
+  fastMode: boolean;
+  hasModelOverride: boolean;
   draft: string;
+  stagedAttachments: ComposerAttachmentItem[];
+  isStagingAttachment: boolean;
+  attachmentGeneration: number;
   prompt: string;
   answer: string;
   error: string;

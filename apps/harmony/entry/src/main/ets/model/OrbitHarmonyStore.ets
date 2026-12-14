@@ -736,16 +736,22 @@ class OrbitStoreSideQuestionHostAdapter implements OrbitSideQuestionHost {
   constructor(owner: OrbitHarmonyStore) { this.owner = owner; }
   getBridge(): OrbitCoreBridge | null { return this.owner.getBridgeRef(); }
   getSidePanelStore(): OrbitSidePanelStore { return this.owner.sidePanelStore; }
+  getAppCacheDir(): string { return this.owner.getAppCacheDir(); }
   getSelectedHostId(): string { return this.owner.selectedHostId; }
   getSelectedAgentId(): string { return this.owner.selectedAgentId; }
   isNewSessionDraft(): boolean { return this.owner.isNewSessionDraft; }
   getActiveCwd(): string { return this.owner.activeCwd; }
   getComposerProvider(): string { return this.owner.composerProvider; }
   getComposerModel(): string { return this.owner.composerModel; }
+  getComposerEffort(): string { return this.owner.composerEffort; }
+  getComposerFastMode(): boolean { return this.owner.composerFastMode; }
   getHosts(): HostCardDto[] { return this.owner.hosts; }
   getHostRemovalEpoch(hostId: string): number { return this.owner.getHostRemovalEpoch(hostId); }
   resolveCurrentScopeTuple(): [string, string | null, string] { return this.owner.resolveCurrentSideQuestionScopeTuple(); }
   resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] { return this.owner.resolveModelSnapshotForScope(hostId, agentId); }
+  resolveExecutionDefaultsForScope(hostId: string, agentId: string | null): [string, string | null, string, boolean] { return this.owner.resolveExecutionDefaultsForScope(hostId, agentId); }
+  resolveModelSelectionForHost(hostId: string, provider: string, desiredModel: string, desiredEffort: string): ResolvedModelSelectionDto | null { return this.owner.resolveModelSelectionFromCore(provider, desiredModel, desiredEffort, hostId); }
+  providerModelSupportsFastModeForHost(hostId: string, provider: string, modelId: string): boolean { return this.owner.providerModelSupportsFastMode(provider, modelId, hostId); }
   reloadHostAfterPromote(hostId: string): void { this.owner.reloadHost(hostId); }
   selectAgentAfterPromote(agentId: string): void { this.owner.selectAgent(agentId); }
   showToast(message: string, isError: boolean): void { this.owner.showToast(message, isError); }
@@ -8257,21 +8263,26 @@ export class OrbitHarmonyStore {
   public resolveModelSelectionFromCore(
     provider: string,
     desiredModel: string,
-    desiredEffort: string
+    desiredEffort: string,
+    hostIdOverride?: string
   ): ResolvedModelSelectionDto | null {
     if (this.bridge === null) {
       return null;
     }
+    const targetHostId =
+      hostIdOverride !== undefined && hostIdOverride.trim().length > 0
+        ? hostIdOverride.trim()
+        : this.selectedHostId;
     const cleanModel = desiredModel.trim();
     const cleanEffort = desiredEffort.trim();
-    const cacheKey = `${this.selectedHostId}|${this.fleetStore.hostDetailRevision}|${provider}|${cleanModel}|${cleanEffort}`;
+    const cacheKey = `${targetHostId}|${this.fleetStore.hostDetailRevision}|${provider}|${cleanModel}|${cleanEffort}`;
     const cached = this.modelSelectionCache.get(cacheKey);
     if (cached !== undefined) {
       return cached;
     }
     try {
       const req: ModelSelectionRequestDto = {
-        host_id: this.selectedHostId.length > 0 ? this.selectedHostId : null,
+        host_id: targetHostId.length > 0 ? targetHostId : null,
         provider: provider,
         desired_model: cleanModel.length > 0 ? cleanModel : null,
         desired_effort: cleanEffort.length > 0 ? cleanEffort : null
@@ -8837,10 +8848,19 @@ export class OrbitHarmonyStore {
    * Pure in-memory Desktop-parity Fast Mode support check (ZERO FFI calls in `build()`).
    * Mirrors `apps/desktop/src/lib/model-catalog.ts:63-71`.
    */
-  public providerModelSupportsFastMode(provider: string, modelId: string): boolean {
+  public providerModelSupportsFastMode(
+    provider: string,
+    modelId: string,
+    hostIdOverride?: string
+  ): boolean {
     const cleanProvider = provider.trim();
-    const models = this.modelsForProvider(cleanProvider);
-    const catalog = this.catalogForProvider(cleanProvider);
+    const cleanHost = hostIdOverride !== undefined ? hostIdOverride.trim() : '';
+    const models = cleanHost.length > 0
+      ? this.modelsForHostProvider(cleanHost, cleanProvider)
+      : this.modelsForProvider(cleanProvider);
+    const catalog = cleanHost.length > 0
+      ? this.catalogForHostProvider(cleanHost, cleanProvider)
+      : this.catalogForProvider(cleanProvider);
     const cleanModel = modelId.trim();
     let activeSpec: ProviderModelSpecDto | null = null;
     if (cleanModel.length > 0) {
@@ -15205,6 +15225,36 @@ export class OrbitHarmonyStore {
     return [defaultProvider, defaultModel];
   }
 
+  public resolveExecutionDefaultsForScope(
+    hostId: string,
+    agentId: string | null
+  ): [string, string | null, string, boolean] {
+    if (agentId !== null && agentId.trim().length > 0) {
+      const card = this.findAgentCardOnHost(hostId, agentId.trim());
+      if (card !== null && card.provider.trim().length > 0) {
+        const provider = card.provider.trim();
+        const modelVal = (card.model !== null && card.model.trim().length > 0) ? card.model.trim() : null;
+        const effortVal =
+          card.effort !== undefined && card.effort !== null && card.effort.trim().length > 0
+            ? card.effort.trim()
+            : (hostId === this.selectedHostId && agentId.trim() === this.selectedAgentId
+              ? this.composerEffort.trim()
+              : '');
+        const fastVal =
+          card.fast_mode !== undefined && card.fast_mode !== null
+            ? card.fast_mode
+            : (hostId === this.selectedHostId && agentId.trim() === this.selectedAgentId
+              ? this.composerFastMode
+              : false);
+        return [provider, modelVal, effortVal, fastVal];
+      }
+    }
+    const snap = this.resolveModelSnapshotForScope(hostId, agentId);
+    const effortVal = hostId === this.selectedHostId ? this.composerEffort.trim() : '';
+    const fastVal = hostId === this.selectedHostId ? this.composerFastMode : false;
+    return [snap[0], snap[1], effortVal, fastVal];
+  }
+
   public getScopedSideQuestionState(
     scopeKey: string,
     hostId: string,
@@ -15212,6 +15262,98 @@ export class OrbitHarmonyStore {
     cwd: string
   ): OrbitScopedSideQuestionState {
     return this.sideQuestionStore.getState(scopeKey, hostId, agentId, cwd);
+  }
+
+  public selectScopedSideQuestionProvider(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    provider: string
+  ): void {
+    this.sideQuestionStore.selectProvider(scopeKey, hostId, agentId, cwd, provider);
+  }
+
+  public selectScopedSideQuestionModelEffort(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    provider: string,
+    model: string,
+    effort: string
+  ): void {
+    this.sideQuestionStore.selectModelAndEffort(scopeKey, hostId, agentId, cwd, provider, model, effort);
+  }
+
+  public selectScopedSideQuestionEffort(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    effort: string
+  ): void {
+    this.sideQuestionStore.selectEffort(scopeKey, hostId, agentId, cwd, effort);
+  }
+
+  public toggleScopedSideQuestionFastMode(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string
+  ): void {
+    this.sideQuestionStore.toggleFastMode(scopeKey, hostId, agentId, cwd);
+  }
+
+  public async attachScopedSideQuestionPhotoUri(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    uri: string
+  ): Promise<boolean> {
+    return await this.sideQuestionStore.attachUri(
+      scopeKey,
+      hostId,
+      agentId,
+      cwd,
+      uri,
+      'photo.jpg',
+      'image/jpeg',
+      true
+    );
+  }
+
+  public async attachScopedSideQuestionDocumentUri(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string,
+    uri: string
+  ): Promise<boolean> {
+    return await this.sideQuestionStore.attachUri(
+      scopeKey,
+      hostId,
+      agentId,
+      cwd,
+      uri,
+      'attachment.txt',
+      'application/octet-stream',
+      false
+    );
+  }
+
+  public async pasteScopedSideQuestionClipboardImage(
+    scopeKey: string,
+    hostId: string,
+    agentId: string | null,
+    cwd: string
+  ): Promise<boolean> {
+    return await this.sideQuestionStore.pasteClipboardImage(scopeKey, hostId, agentId, cwd);
+  }
+
+  public removeScopedSideQuestionAttachment(scopeKey: string, attachmentId: string): void {
+    this.sideQuestionStore.removeAttachment(scopeKey, attachmentId);
   }
 
   public hydrateAndWarmScopedSideQuestion(

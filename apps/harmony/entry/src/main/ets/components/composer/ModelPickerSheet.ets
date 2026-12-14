@@ -236,20 +236,72 @@ export struct OrbitProviderBrandIcon {
 
 @ComponentV2
 export struct ModelPickerSheet {
+  @Param customMode: boolean = false;
+  @Param customHostId: string = '';
+  @Param customProvider: string = '';
+  @Param customModel: string = '';
+  @Param customEffort: string = '';
+  @Param forceShowProviderSwitcher: boolean = false;
+  @Event onSelectProvider: (provider: string) => void = (_provider: string): void => {};
+  @Event onSelectModelEffort: (provider: string, model: string, effort: string) => void = (
+    _provider: string,
+    _model: string,
+    _effort: string
+  ): void => {};
+  @Event onSelectEffort: (effort: string) => void = (_effort: string): void => {};
+  @Event onRequestClose: () => void = (): void => {};
+
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   private autoRevalidate: OrbitAutoRevalidateController | null = null;
   private sheetMounted: boolean = false;
 
+  @Computed
+  get effectiveHostId(): string {
+    if (this.customMode && this.customHostId.trim().length > 0) {
+      return this.customHostId.trim();
+    }
+    return this.store.selectedHostId;
+  }
+
+  @Computed
+  get effectiveProvider(): string {
+    if (this.customMode && this.customProvider.trim().length > 0) {
+      return this.customProvider.trim();
+    }
+    return this.store.composerProvider;
+  }
+
+  @Computed
+  get effectiveModel(): string {
+    if (this.customMode) {
+      return this.customModel;
+    }
+    return this.store.composerModel;
+  }
+
+  @Computed
+  get effectiveEffort(): string {
+    if (this.customMode) {
+      return this.customEffort;
+    }
+    return this.store.composerEffort;
+  }
+
   private ensureAutoRevalidate(): OrbitAutoRevalidateController {
     if (this.autoRevalidate === null) {
       this.autoRevalidate = createOrbitAutoRevalidateController({
-        scopeKey: `model_picker:${this.store.selectedHostId}`,
+        scopeKey: `model_picker:${this.effectiveHostId}`,
         focusCooldownMs: 15_000,
         pollIntervalMs: 30_000,
-        shouldSkip: (): boolean => !this.sheetMounted || this.store.selectedHostId.trim().length === 0,
+        shouldSkip: (): boolean => !this.sheetMounted || this.effectiveHostId.trim().length === 0,
         onRevalidate: async (): Promise<void> => {
-          this.store.refreshModelsAndQuotas(false);
+          const targetHost = this.effectiveHostId.trim();
+          if (this.customMode && targetHost.length > 0 && targetHost !== this.store.selectedHostId.trim()) {
+            this.store.refreshModelsForHostSilent(targetHost, false);
+          } else {
+            this.store.refreshModelsAndQuotas(false);
+          }
         }
       });
     }
@@ -275,7 +327,10 @@ export struct ModelPickerSheet {
   @Computed
   get detectedProviders(): string[] {
     const _rev = this.fleetStore.hostDetailRevision;
-    const detail = _rev >= 0 ? this.store.currentHostDetail : this.store.currentHostDetail;
+    const targetHost = this.effectiveHostId;
+    const detail = _rev >= 0
+      ? (this.customMode ? this.store.getScopedHostDetail(targetHost) : this.store.currentHostDetail)
+      : (this.customMode ? this.store.getScopedHostDetail(targetHost) : this.store.currentHostDetail);
     if (detail !== null && detail.host.available_providers.length > 0) {
       const unique: string[] = [];
       for (let i = 0; i < detail.host.available_providers.length; i++) {
@@ -293,34 +348,41 @@ export struct ModelPickerSheet {
 
   @Computed
   get showAgentSwitcher(): boolean {
-    return this.isNewSession && this.detectedProviders.length > 1;
+    return (this.forceShowProviderSwitcher || this.isNewSession) && this.detectedProviders.length > 1;
   }
 
   @Computed
   get activeCatalog(): ProviderModelCatalogDto | null {
     const _rev = this.fleetStore.hostDetailRevision;
-    const _hostId = this.fleetStore.selectedHostId;
-    if (_rev < 0 && _hostId.length < 0) {
+    const hostId = this.effectiveHostId;
+    if (_rev < 0 && hostId.length < 0) {
       return null;
     }
-    return this.store.catalogForProvider(this.store.composerProvider);
+    if (this.customMode) {
+      return this.store.catalogForHostProvider(hostId, this.effectiveProvider);
+    }
+    return this.store.catalogForProvider(this.effectiveProvider);
   }
 
   @Computed
   get providerModels(): ProviderModelSpecDto[] {
     const _rev = this.fleetStore.hostDetailRevision;
-    const _hostId = this.fleetStore.selectedHostId;
-    if (_rev < 0 && _hostId.length < 0) {
+    const hostId = this.effectiveHostId;
+    if (_rev < 0 && hostId.length < 0) {
       return [];
     }
-    return this.store.modelsForProvider(this.store.composerProvider);
+    if (this.customMode) {
+      return this.store.modelsForHostProvider(hostId, this.effectiveProvider);
+    }
+    return this.store.modelsForProvider(this.effectiveProvider);
   }
 
   @Computed
   get activeModelSpec(): ProviderModelSpecDto | null {
     const models = this.providerModels;
+    const selectedModelId = this.effectiveModel;
     for (let i = 0; i < models.length; i++) {
-      if (models[i].id === this.store.composerModel) {
+      if (models[i].id === selectedModelId) {
         return models[i];
       }
     }
@@ -347,7 +409,7 @@ export struct ModelPickerSheet {
     if (active !== null) {
       const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
       return normalizeEffortSlug(
-        resolveLocalSupportedEffort(active, this.store.composerEffort, catalogDefault)
+        resolveLocalSupportedEffort(active, this.effectiveEffort, catalogDefault)
       );
     }
     const efforts = this.availableEfforts;
@@ -361,10 +423,10 @@ export struct ModelPickerSheet {
   get modelRows(): ModelPickerRowModel[] {
     const models = this.providerModels;
     const active = this.activeModelSpec;
-    const activeId = active !== null ? active.id : this.store.composerModel;
+    const activeId = active !== null ? active.id : this.effectiveModel;
     const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
-    const desiredActiveEffort = this.store.composerEffort;
-    const provider = this.store.composerProvider;
+    const desiredActiveEffort = this.effectiveEffort;
+    const provider = this.effectiveProvider;
     const out: ModelPickerRowModel[] = [];
     for (let i = 0; i < models.length; i++) {
       const spec = models[i];
@@ -396,8 +458,9 @@ export struct ModelPickerSheet {
 
   private isSelectedProvider(provider: string): boolean {
     const provs = this.detectedProviders;
-    const active = provs.includes(this.store.composerProvider)
-      ? this.store.composerProvider
+    const current = this.effectiveProvider;
+    const active = provs.includes(current)
+      ? current
       : (provs.length > 0 ? provs[0] : '');
     return active === provider;
   }
@@ -447,7 +510,11 @@ export struct ModelPickerSheet {
                     .accessibilityText(formatProviderLabel(ri.item))
                     .accessibilitySelected(this.isSelectedProvider(ri.item))
                     .onClick((): void => {
-                      this.store.switchDraftProvider(ri.item);
+                      if (this.customMode) {
+                        this.onSelectProvider(ri.item);
+                      } else {
+                        this.store.switchDraftProvider(ri.item);
+                      }
                     })
                   })
                   .key((prov: string): string => `provider_tab_${prov}`)
@@ -495,7 +562,11 @@ export struct ModelPickerSheet {
                   .accessibilityText(formatProviderLabel(ri.item))
                   .accessibilitySelected(this.isSelectedProvider(ri.item))
                   .onClick((): void => {
-                    this.store.switchDraftProvider(ri.item);
+                    if (this.customMode) {
+                      this.onSelectProvider(ri.item);
+                    } else {
+                      this.store.switchDraftProvider(ri.item);
+                    }
                   })
                 })
                 .key((prov: string): string => `provider_tab_${prov}`)
@@ -514,8 +585,8 @@ export struct ModelPickerSheet {
 
       // Provider Header Row
       Row({ space: OrbitTokens.SPACE_XS }) {
-        OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 13 })
-        Text(formatProviderLabel(this.store.composerProvider))
+        OrbitProviderBrandIcon({ provider: this.effectiveProvider, iconSize: 13 })
+        Text(formatProviderLabel(this.effectiveProvider))
           .fontSize(11)
           .fontWeight(FontWeight.Medium)
           .fontColor(ORBIT_COLOR.fgMuted)
@@ -610,20 +681,35 @@ export struct ModelPickerSheet {
                   const row = ri.item;
                   if (row.isSelected) {
                     this.store.triggerHapticPreset('selection');
-                    this.store.showModelPickerSheet = false;
+                    if (this.customMode) {
+                      this.onRequestClose();
+                    } else {
+                      this.store.showModelPickerSheet = false;
+                    }
                     return;
                   }
-                  this.store.applyProviderModelEffort(
-                    this.store.composerProvider,
-                    row.spec.id,
-                    row.effortSlug
-                  );
-                  if (row.spec.thinking_options.length === 0) {
-                    this.store.showModelPickerSheet = false;
+                  if (this.customMode) {
+                    this.onSelectModelEffort(
+                      this.effectiveProvider,
+                      row.spec.id,
+                      row.effortSlug
+                    );
+                    if (row.spec.thinking_options.length === 0) {
+                      this.onRequestClose();
+                    }
+                  } else {
+                    this.store.applyProviderModelEffort(
+                      this.store.composerProvider,
+                      row.spec.id,
+                      row.effortSlug
+                    );
+                    if (row.spec.thinking_options.length === 0) {
+                      this.store.showModelPickerSheet = false;
+                    }
                   }
                 })
               })
-              .key((row: ModelPickerRowModel): string => `${this.store.composerProvider}_${row.spec.id}`)
+              .key((row: ModelPickerRowModel): string => `${this.effectiveProvider}_${row.spec.id}`)
           }
         }
         .width('100%')
@@ -654,7 +740,11 @@ export struct ModelPickerSheet {
               activeEffortSlug: this.activeEffortSlug,
               reducedMotion: this.store.shellStore.reducedMotion,
               onCommitEffort: (effort: string): void => {
-                this.store.selectEffort(effort);
+                if (this.customMode) {
+                  this.onSelectEffort(effort);
+                } else {
+                  this.store.selectEffort(effort);
+                }
               },
               onTriggerHaptic: (preset: OrbitHapticPreset): void => {
                 this.store.triggerHapticPreset(preset);

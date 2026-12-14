@@ -275,6 +275,20 @@ export interface SideQuestionStepDto {
   status: string;
 }
 
+export interface SideQuestionAttachmentDto {
+  path: string;
+  display_name?: string | null;
+  mime_type?: string | null;
+}
+
+export interface SideQuestionQuoteDto {
+  label: string;
+  content: string;
+  path?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+}
+
 export interface SideQuestionWriteBlockDto {
   tool_name: string;
   reason: string;
@@ -284,6 +298,8 @@ export interface SideQuestionEntryDto {
   entry_id: string;
   seq: number;
   question: string;
+  attachments?: SideQuestionAttachmentDto[];
+  quotes?: SideQuestionQuoteDto[];
   answer: string;
   thinking?: string | null;
   steps?: SideQuestionStepDto[];
@@ -348,6 +364,8 @@ export interface AskSideQuestionRequestDto {
   fast_mode?: boolean | null;
   question: string;
   context_summary: string | null;
+  attachments?: SideQuestionAttachmentDto[];
+  quotes?: SideQuestionQuoteDto[];
   force_fresh_fork?: boolean;
   entry_id?: string | null;
 }

@@ -958,3 +958,28 @@ Claude Code 驱动的 PR #276 于 2026-12-15 13:45 UTC 合入 `main` 的 `113810
 | `crates/orbit-providers/src/codex/commands.rs` | `58541bf71d2a0dd3c058d7654eb3221c847f5bcf` | 1–668 | 对照迁移定义及依赖 |
 
 驱动入口由 1,702 行降至 1,052 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## Codex 驱动验收
+
+这组改动将启动和线程恢复、模型与账号、回合投递、审批、事件处理和原生子线程迁入各自模块。即时和排队的提示共用同一投递方法。审批和投递按原有顺序持久化与确认，子线程按会话 ID 分发。驱动入口由 8,803 行降至 1,052 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | app-server 参数、线程启动与恢复、计划模式和审批请求 |
+| `crates/orbit-providers/src/codex/usage.rs` | `bbb3a418b09b1a43f8132edb83a99d1f4d867606` | 1–431 | 用量累计、上下文压缩、回放去重和缓存输入 |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `8a33285e7a027a6965633abe17fdc9010719cce6` | 1–230 | 启动握手、模型和账号请求的测试 |
+
+`fe01e3f8` 四线程 Provider 库测试 301 项与 CLI pitfall 端到端测试 23 项通过。Provider 全目标严格 Clippy、全仓格式、文档索引和版本同步检查通过。发布版 CLI 使用新建数据目录执行 `doctor` 成功。
+
+以 `11381060` 为对照，两个版本均使用 Linux x86_64 和 Rust 1.100.1，执行 `cargo build --release --locked -p orbit-cli --bin orbit`。压缩使用 `gzip -n -9`。
+
+| 指标 | `11381060` | `fe01e3f8` | 差值 |
+| --- | ---: | ---: | ---: |
+| CLI 字节数 | 53,934,400 | 53,933,856 | −544 |
+| gzip 字节数 | 18,561,457 | 18,562,783 | +1,326 |
+
+基线二进制的 SHA-256 为 `3053fd03eedea2e97b69570fab7f718556614bc7a1e0d708c980283da99e9d32`。重构版本的 SHA-256 为 `49809efe0a7d99bbffe34b07ed0b23c323d6830f356905f1017af0571270154e`。迁移后的启动、审批、回合和子线程测试仍有逐行审阅待补。各端 CI、实机耗电与视觉对照继续在整仓验收中跟踪。
+
+## 上游同步 · `f3247b0c`
+
+同步 Harmony 模型选择修复（#278）与媒体预览（#275），合入无冲突。两项更新未触及 Provider crate。检查了全仓、CLI 和 daemon 的新增媒体依赖，以及 `HostInfo.supports_media_preview` 在旧对端缺失时的默认值和 Core 入站消费路径。Codex 体积对照的两个构建均早于此次依赖更新。上游其他源码的逐行区间仍待登记。

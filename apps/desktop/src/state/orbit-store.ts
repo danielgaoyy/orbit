@@ -461,6 +461,7 @@ function syncDraftMutations(prev: OrbitUiState, next: OrbitUiState): void {
 // Reject pending input even if an A → B → A switch is batched into one React commit.
 let terminalInputEpoch = 0;
 let inputScopeEpoch = 0;
+const getTerminalInputEpoch = () => terminalInputEpoch;
 const getInputScopeEpoch = () => inputScopeEpoch;
 
 function setState(updater: (prev: OrbitUiState) => OrbitUiState, persist = false): void {
@@ -1080,13 +1081,12 @@ function subscribeCoreEvents(): Promise<void> {
 }
 
 const storeContext: OrbitStoreContext = {
+  getTerminalInputEpoch,
   getInputScopeEpoch,
   getState: () => kernel.getState(),
   setState,
   replaceStateSilent: (next) => kernel.replaceStateSilent(next),
-  get actions(): OrbitCrossSliceActions {
-    return orbitActions;
-  },
+  get actions(): OrbitCrossSliceActions { return orbitActions; },
   isInitialized: () => initialized,
   setInitialized: (value) => {
     initialized = value;
@@ -1144,7 +1144,7 @@ export function getOrbitState(): OrbitUiState {
 }
 
 export const orbitActions = {
-  getTerminalInputEpoch: () => terminalInputEpoch,
+  getTerminalInputEpoch,
   getInputScopeEpoch,
   ...fleetSlice,
   ...updaterSlice,

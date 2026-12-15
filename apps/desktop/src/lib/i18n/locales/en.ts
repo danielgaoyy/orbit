@@ -75,6 +75,7 @@ export const en = {
   "shell.cliAdded": "Installed at {path} and added {dir} to PATH.",
   "shell.cliReady": "Installed at {path}. {dir} is already on PATH.",
   "shell.cliRestart": "Open a new terminal to use orbit.",
+  "terminal.attachFailed": "Could not attach terminal. {error}",
   "terminal.deliveryFailed": "Terminal input failed. {error}",
   "shell.install": "Add orbit CLI to PATH",
   "shell.installed": "On PATH",

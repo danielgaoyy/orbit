@@ -420,6 +420,7 @@ export interface OrbitCrossSliceActions {
 }
 
 export interface OrbitStoreContext {
+  getTerminalInputEpoch(): number;
   getInputScopeEpoch(): number;
   getState(): OrbitUiState;
   setState(updater: (prev: OrbitUiState) => OrbitUiState, persist?: boolean): void;

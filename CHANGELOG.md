@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.29] - 2026-12-15
+
+### Added
+- Made reactive async subagent wakeup the default orchestration experience and added anti-polling guards across Orbit MCP: Antigravity sessions with Orbit MCP enabled now receive a compact static `<orbit_mcp_orchestration>` directive via `_meta.antigravity.systemPrompt.append`, async dispatch tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`, `message_peer`, `fork_agent`) and wait timeouts return honest `notify_on_finish` and host/mesh-aware `next_step` guidance, and active inspection tools (`get_agent_status`, `get_agent_activity`, `read_peer_context`, `list_agents`, `workspace_peers`) track consecutive active polls and escalate with `polling_detected: true` (`poll_count >= 2`) while excluding `/btw` read-only side tokens ([#277](https://github.com/danielgaoyy/orbit/pull/277)).
+
+### Changed
+- Modularized the Codex app-server driver into cohesive submodules ([#280](https://github.com/danielgaoyy/orbit/pull/280)).
+
+---
+
 ## [0.15.28] - 2026-12-15
 
 ### Added

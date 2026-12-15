@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.28] - 2026-12-15
+
+### Added
+- Ultra-fast remote image & video preview and streaming over standard zero-knowledge E2EE Relay with zero user setup and full backward compatibility: split `SecureChannel` onto lock-free full-duplex `SecureSender`/`SecureReceiver` (`StatelessTransportState`), raised SSH Relay flow-control window to `16 MiB`, added `HostInfo::supports_media_preview` / `ReadMediaPreview` (`ImageThumbnail`, `VideoPoster`, `VideoFastStream`) / `CancelMediaStream` / `orbit-media-lane`, added short-TTL daemon media authorization caching + pure-Rust EXIF-aware image downscaling (`image`, zero C deps) + pure-Rust MP4 layout inspection + opportunistic `ffmpeg` video poster and `+faststart`/720p proxy caching (32 MiB RAM + 512 MiB `0600` disk LRU) behind a 3-tier biased priority writer (`Wire`/`Terminal` > fast media > bulk media), upgraded `orbit-client-core` with a lazy 2-lane dedicated Relay E2EE media tunnel pool, `256 KiB` 10-way pipelined single-flight streaming, 96 MiB RAM + 512 MiB persistent file & chunk disk LRU cache, MP4 tail `moov` speculative prefetch, RAII stream cancellation, and HTTP/1.1 Keep-Alive, and delivered progressive instant-preview → full-res lightbox upgrades, click-to-play video poster cards, and a `Fast` / `Original` playback toggle across Desktop (`en`/`zh-CN`/`ja`), iOS, Android, and HarmonyOS ([#275](https://github.com/danielgaoyy/orbit/pull/275)).
+
+### Fixed
+- Fixed HarmonyOS composer model picker live UI refresh, layout alignment, ACP/`/btw` parity, and concurrent selection race guards ([#278](https://github.com/danielgaoyy/orbit/pull/278)).
+
+### Changed
+- Modularized the Claude Code driver, daemon shim reattachment & turn recovery, driver event persistence/shutdown, and frontend Chrome smoke lifecycle with offline PWA verification ([#271](https://github.com/danielgaoyy/orbit/pull/271), [#272](https://github.com/danielgaoyy/orbit/pull/272), [#273](https://github.com/danielgaoyy/orbit/pull/273), [#276](https://github.com/danielgaoyy/orbit/pull/276)).
+
+---
+
 ## [0.15.27] - 2026-12-15
 
 ### Fixed

@@ -2270,3 +2270,19 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/workflows.rs` | `68e12f660cbef2c7230087c421a0e34105a24a53` | 75–94 | 工作流的共享字段定义 |
 
 展开九个查询的常量并归一化空白，逐个与旧版 SQL 比对一致。Store 四线程 124 项及全目标 Clippy 通过。这里减少可漂移的列定义，运行时组装 SQL 可能多一次字符串分配，未作速度或内存收益推断。
+
+## 接手批次一百一十七 · 旧订阅的本机标识在恢复和取消时保持一致
+
+恢复时把显式写有本机 ID 的单条旧订阅归为本地监听，数据库却仍保留原始 ID。取消时内存按本地键删除成功，SQLite 按空值删除未命中，旧订阅会在下次启动时重新出现。先用真实临时库复现取消后 `has_pending_for_caller` 仍为真。现在只在合并重复订阅或主机标识发生变化时保存规范化结果，保留原有归属要求、已通知记录和进度。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `9560ee4ce7579d7d51403d6c165e99c08c654242` | 87–225、232–251、331–432 | 恢复归组、注册、按目标取消、任务清理 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `c676d01f554b601ae7dda8debacf3c9dcd02dc1e` | 111–165 | 保留原字段用于比对，恢复时将监听键同步到 SQLite |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `2ac316080f496ca04ab9a5c9ab242a6c2797c37d` | 1–159、188–206、324–359 | 本机夹具与已有旧记录用例 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `1cdb36f64a21a7862c7dd0ff137ce63ad6a313e5` | 324–371 | 单条本地记录恢复、取消、再恢复 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 891–900 | 重接、建立网格和恢复顺序 |
+| `crates/orbit-daemon/src/manager/async_work.rs` | `fe034a04ffedc5d8d220dea59a9080040cf3a567` | 516–561 | 订阅参与调用方活动状态计算的条件 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 922–1150、3741–3834 | 订阅持久化、删除、读取和本地远端共存测试 |
+
+新用例修复前 0 通过、1 失败，修复后 Daemon `finish_subscriptions::` 11 项通过。新增断言核对整行只变更目标标识。上游 `83462308` 为 v0.15.31 版本同步，已读增量，待合入复验。

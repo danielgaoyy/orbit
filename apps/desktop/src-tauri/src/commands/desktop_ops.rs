@@ -17,7 +17,7 @@ use orbit_providers::{
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 use crate::commands::{core_async, core_blocking_try, run_blocking, run_blocking_try};
-use crate::{DesktopAppState, next_unique_local_tag, qr, tray, zoom};
+use crate::{DesktopAppState, next_unique_local_tag, qr, shell_prefs, tray, window_state, zoom};
 
 // --- Window Theme & System Tray ---
 
@@ -30,8 +30,9 @@ pub fn set_window_theme(app: AppHandle, state: State<'_, DesktopAppState>, theme
     };
     state.set_window_theme_override(target);
     for win in app.webview_windows().values() {
-        let _ = win.set_theme(target);
+        shell_prefs::apply_window_theme_and_background(win, target);
     }
+    tray::sync_windows_tray_icon_theme(&app, target);
 }
 
 #[tauri::command]
@@ -119,14 +120,23 @@ pub async fn open_browser_popout_window(
         .unwrap_or(trimmed);
     let explicit_theme = state.window_theme_override();
 
-    let window = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
+    let mut builder = WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed))
         .title(win_title)
         .theme(explicit_theme)
         .inner_size(1120.0, 760.0)
         .min_inner_size(420.0, 360.0)
-        .on_navigation(|target| matches!(target.scheme(), "http" | "https" | "about"))
+        .on_navigation(|target| matches!(target.scheme(), "http" | "https" | "about"));
+
+    if let Some((x, y)) =
+        window_state::next_cascaded_window_position(&app, 1120, 760, "orbit-browser-")
+    {
+        builder = builder.position(x, y);
+    }
+
+    let window = builder
         .build()
         .map_err(|e| format!("Failed to open browser window: {e}"))?;
+    shell_prefs::apply_window_theme_and_background(&window, explicit_theme);
     zoom::inherit(&window);
 
     Ok(())
@@ -227,12 +237,12 @@ pub struct ClipboardImagePayload {
     pub data_b64: String,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 25 * 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 const MAX_CLIPBOARD_URI_IMAGES: usize = 10;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn image_mime_for_extension(ext_lower: &str) -> Option<&'static str> {
     match ext_lower {
         "png" => Some("image/png"),
@@ -245,6 +255,117 @@ fn image_mime_for_extension(ext_lower: &str) -> Option<&'static str> {
         "ico" => Some("image/x-icon"),
         _ => None,
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("clipboard image has zero dimensions".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "clipboard image dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "clipboard RGBA buffer size mismatch (expected {expected}, got {})",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("failed to write PNG header: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("failed to encode PNG data: {e}"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn load_clipboard_image_files(
+    paths: &[std::path::PathBuf],
+) -> Vec<ClipboardImagePayload> {
+    use base64::Engine as _;
+
+    let mut out = Vec::new();
+    for path in paths {
+        if out.len() >= MAX_CLIPBOARD_URI_IMAGES {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+            continue;
+        }
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let Some(mime) = image_mime_for_extension(&ext) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            continue;
+        }
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("clipboard-image.{ext}"));
+        out.push(ClipboardImagePayload {
+            filename,
+            mime_type: mime.to_string(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_clipboard_images() -> Vec<ClipboardImagePayload> {
+    use base64::Engine as _;
+
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return Vec::new();
+    };
+
+    // 1. Prefer image files copied from Windows Explorer (CF_HDROP) so original PNG/JPEG/WebP/GIF bytes stay intact.
+    if let Ok(files) = clipboard.get().file_list() {
+        let payloads = load_clipboard_image_files(&files);
+        if !payloads.is_empty() {
+            return payloads;
+        }
+    }
+
+    // 2. Fall back to native bitmap/DIB clipboard image (e.g., Snipping Tool / PrintScreen / browser Copy Image).
+    if let Ok(image) = clipboard.get_image()
+        && let (Ok(w), Ok(h)) = (u32::try_from(image.width), u32::try_from(image.height))
+        && let Ok(png_bytes) = encode_rgba_to_png(w, h, &image.bytes)
+        && !png_bytes.is_empty()
+        && png_bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+    {
+        return vec![ClipboardImagePayload {
+            filename: "clipboard-image.png".to_string(),
+            mime_type: "image/png".to_string(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(png_bytes),
+        }];
+    }
+
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -365,8 +486,8 @@ fn read_linux_gtk_clipboard_images() -> Vec<ClipboardImagePayload> {
     Vec::new()
 }
 
-/// Reads images from the native Linux GTK clipboard, bypassing WebKitGTK's `DataTransfer::allowsFileAccess()`
-/// restriction (CVE-2025-13947 regression) that leaves `e.clipboardData.items` empty for pasted images.
+/// Reads images from the native OS clipboard on Linux (GTK) and Windows (Explorer CF_HDROP
+/// file lists + native DIB/bitmap RGBA encoded to PNG).
 #[tauri::command]
 pub async fn read_clipboard_images(app: AppHandle) -> Result<Vec<ClipboardImagePayload>, String> {
     #[cfg(target_os = "linux")]
@@ -384,7 +505,21 @@ pub async fn read_clipboard_images(app: AppHandle) -> Result<Vec<ClipboardImageP
             Err(_) => Err("Timed out reading Linux clipboard".into()),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(read_windows_clipboard_images),
+        )
+        .await
+        {
+            Ok(Ok(images)) => Ok(images),
+            Ok(Err(e)) => Err(format!("Clipboard reader task failed: {e}")),
+            Err(_) => Err("Timed out reading Windows clipboard".into()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = app;
         Ok(Vec::new())
@@ -536,6 +671,76 @@ fn parse_macos_audio_inputs(json: &str) -> Vec<SystemAudioInputDevice> {
     out
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn infer_windows_audio_transport(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("bluetooth")
+        || lower.contains("airpods")
+        || lower.contains("buds")
+        || lower.contains("hands-free")
+        || lower.contains("headset")
+        || lower.contains("bth")
+    {
+        Some("bluetooth".to_string())
+    } else if lower.contains("usb") {
+        Some("usb".to_string())
+    } else if lower.contains("realtek")
+        || lower.contains("array")
+        || lower.contains("internal")
+        || lower.contains("built-in")
+        || lower.contains("intel")
+    {
+        Some("builtin".to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn dedupe_windows_audio_inputs(
+    raw_names: Vec<String>,
+    default_name: Option<&str>,
+) -> Vec<SystemAudioInputDevice> {
+    let mut out: Vec<SystemAudioInputDevice> = Vec::new();
+    for raw in raw_names {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let is_default = default_name.is_some_and(|def| def.trim().eq_ignore_ascii_case(name));
+        let transport = infer_windows_audio_transport(name);
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        {
+            existing.is_default |= is_default;
+            if existing.transport.is_none() {
+                existing.transport = transport;
+            }
+        } else {
+            out.push(SystemAudioInputDevice {
+                name: name.to_string(),
+                is_default,
+                transport,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_windows_audio_inputs() -> Vec<SystemAudioInputDevice> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|dev| dev.name().ok());
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let names: Vec<String> = devices.filter_map(|dev| dev.name().ok()).collect();
+    dedupe_windows_audio_inputs(names, default_name.as_deref())
+}
+
 #[tauri::command]
 pub async fn list_system_audio_inputs() -> Vec<SystemAudioInputDevice> {
     #[cfg(target_os = "macos")]
@@ -555,7 +760,19 @@ pub async fn list_system_audio_inputs() -> Vec<SystemAudioInputDevice> {
             _ => Vec::new(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::task::spawn_blocking(enumerate_windows_audio_inputs),
+        )
+        .await
+        {
+            Ok(Ok(devices)) => devices,
+            _ => Vec::new(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -614,5 +831,71 @@ mod tests {
             ]
         );
         assert!(parse_macos_audio_inputs("not json").is_empty());
+    }
+
+    #[test]
+    fn encodes_windows_clipboard_rgba_bitmap_to_valid_png() {
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png_bytes = encode_rgba_to_png(2, 2, &rgba).expect("encode 2x2 RGBA PNG");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert!(encode_rgba_to_png(0, 2, &[]).is_err());
+        assert!(encode_rgba_to_png(2, 2, &[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn loads_clipboard_image_files_and_skips_non_images() {
+        let dir = std::env::temp_dir().join(format!("orbit-win-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let img_path = dir.join("screenshot.png");
+        let txt_path = dir.join("notes.txt");
+        let png_bytes = encode_rgba_to_png(1, 1, &[12, 34, 56, 255]).expect("png");
+        std::fs::write(&img_path, &png_bytes).expect("write png");
+        std::fs::write(&txt_path, b"not an image").expect("write txt");
+
+        let payloads = load_clipboard_image_files(&[txt_path, img_path]);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].filename, "screenshot.png");
+        assert_eq!(payloads[0].mime_type, "image/png");
+        assert!(!payloads[0].data_b64.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedupes_windows_audio_inputs_and_infers_transport() {
+        let devices = dedupe_windows_audio_inputs(
+            vec![
+                "Microphone Array (Realtek(R) Audio)".to_string(),
+                "Headset (AirPods Pro Hands-Free)".to_string(),
+                "Shure MV7 USB Microphone".to_string(),
+                "microphone array (realtek(r) audio)".to_string(),
+            ],
+            Some("Shure MV7 USB Microphone"),
+        );
+        assert_eq!(
+            devices,
+            vec![
+                SystemAudioInputDevice {
+                    name: "Microphone Array (Realtek(R) Audio)".to_string(),
+                    is_default: false,
+                    transport: Some("builtin".to_string()),
+                },
+                SystemAudioInputDevice {
+                    name: "Headset (AirPods Pro Hands-Free)".to_string(),
+                    is_default: false,
+                    transport: Some("bluetooth".to_string()),
+                },
+                SystemAudioInputDevice {
+                    name: "Shure MV7 USB Microphone".to_string(),
+                    is_default: true,
+                    transport: Some("usb".to_string()),
+                },
+            ]
+        );
     }
 }

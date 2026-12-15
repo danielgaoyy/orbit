@@ -9,7 +9,9 @@ use tauri::{
 };
 
 use crate::commands::core_passthrough;
-use crate::{DesktopAppState, remove_window_terminal_subscription, tray, zoom};
+use crate::{
+    DesktopAppState, remove_window_terminal_subscription, shell_prefs, tray, window_state, zoom,
+};
 
 pub(crate) const DETACHED_TERMINAL_WINDOW_PREFIX: &str = "orbit-terminal-";
 const REATTACH_TERMINAL_EVENT: &str = "orbit://reattach-terminal";
@@ -262,21 +264,64 @@ pub async fn open_detached_terminal_window(
     let app_url =
         build_detached_terminal_url(trimmed_host, trimmed_tid, &effective_title, cwd.as_deref());
     let explicit_theme = state.window_theme_override();
-    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(app_url)))
-        .title(&effective_title)
-        .theme(explicit_theme)
-        .inner_size(860.0, 540.0)
-        .min_inner_size(460.0, 300.0);
+    let (init_w, init_h) = window_state::detached_terminal_size(&app);
+    let mut builder =
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(app_url)))
+            .title(&effective_title)
+            .theme(explicit_theme)
+            .inner_size(f64::from(init_w), f64::from(init_h))
+            .min_inner_size(
+                f64::from(window_state::MIN_DETACHED_TERMINAL_WIDTH),
+                f64::from(window_state::MIN_DETACHED_TERMINAL_HEIGHT),
+            );
+
+    if let Some((x, y)) = window_state::next_cascaded_window_position(
+        &app,
+        init_w,
+        init_h,
+        DETACHED_TERMINAL_WINDOW_PREFIX,
+    ) {
+        builder = builder.position(x, y);
+    }
 
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true);
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
 
     let window = builder
         .build()
         .map_err(|e| format!("Failed to open detached terminal window: {e}"))?;
+    shell_prefs::apply_window_theme_and_background(&window, explicit_theme);
     zoom::inherit(&window);
+
+    let app_for_resize = app.clone();
+    let win_for_resize = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Resized(physical) = event
+            && physical.width > 0
+            && physical.height > 0
+            && !win_for_resize.is_minimized().unwrap_or(false)
+            && !win_for_resize.is_maximized().unwrap_or(false)
+        {
+            let scale = win_for_resize.scale_factor().unwrap_or(1.0);
+            let safe_scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            let logical: tauri::LogicalSize<f64> = physical.to_logical(safe_scale);
+            let w = logical.width.round().max(0.0) as u32;
+            let h = logical.height.round().max(0.0) as u32;
+            if w >= window_state::MIN_DETACHED_TERMINAL_WIDTH
+                && h >= window_state::MIN_DETACHED_TERMINAL_HEIGHT
+            {
+                window_state::record_detached_terminal_size(&app_for_resize, w, h);
+            }
+        }
+    });
 
     Ok(label)
 }

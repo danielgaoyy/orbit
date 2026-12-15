@@ -190,6 +190,24 @@ pub fn inherit(window: &WebviewWindow) {
     }
 }
 
+/// Re-apply the current native zoom after initial navigation completes (`PageLoadEvent::Finished`)
+/// so WebView2's first navigation cannot reset `set_zoom` back to 100% (`W-P2-07`).
+pub fn reapply_for_webview(webview: &tauri::Webview) {
+    if is_orbit_ui_window(webview.label())
+        && let Some(controller) = webview.try_state::<ZoomController>()
+    {
+        let percent = controller.current();
+        if let Err(error) = webview.set_zoom(f64::from(percent) / 100.0) {
+            tracing::warn!(
+                %error,
+                window = webview.label(),
+                percent,
+                "Failed to re-apply desktop zoom on page load"
+            );
+        }
+    }
+}
+
 #[tauri::command]
 pub fn get_ui_zoom(state: State<'_, ZoomController>) -> UiZoomState {
     UiZoomState::new(state.current())

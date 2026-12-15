@@ -444,3 +444,25 @@ PR #266 的 10 项已运行检查通过，两项 iOS 和一项 Android 按变更
 
 - 生产段（不含测试声明）1,691 → 1,557 行。原 9 项内联测试去缩进并按同版 rustfmt 排版后与迁移段一致，另加 1 项。代码与测试合计 2,781 → 2,711 行。无协议、存储、依赖变化。日志共用投递文案，远端记录保留主机字段。
 - 10 项订阅测试通过。四线程全量中的编排 19 项、Pitfall 23 项、Relay 11 项通过。严格 workspace Clippy、格式、文档、版本、Desktop 与 Mobile guard 通过。全量最终结果另记。无基线且已观察到运行的远端订阅仍沿用旧的 Idle 快照优先级，需独立复核。同步等待的终态正文只读 60 条并排除流式回复，暂不合并这两种查询。
+
+## 前端构建与视觉对照 · Linux x86_64
+
+比较 `d5fd60e9` 与 `d4ddc5dc` 两棵独立工作树，包含期间上游的版本、历史翻页与计划栏改动。Node 22.22.0、Vite 7.3.8、Chrome for Testing 159.0.8154.59。在各树的 `apps/desktop`、`apps/web` 依次执行 `npm ci` 和 `npm run build`，Web 使用独立的 `CARGO_TARGET_DIR`。配置 `CHROME_BIN` 后运行 `python3 docs/engineering/refactor/evidence/frontend.py <基线树> <候选树> <新输出目录>`。各文件独立 gzip -9 后求和。入口统计 index.html 引用的三个 JS 文件，实际首屏请求还取决于动态加载。
+
+| 资产 | 原始字节（前 → 后） | gzip 字节（前 → 后） |
+| --- | ---: | ---: |
+| Desktop 入口与预加载 | 1,892,154 → 1,892,211 | 565,766 → 565,902 |
+| Desktop 全部 JS（94 份） | 4,814,993 → 4,814,992 | 1,478,055 → 1,478,253 |
+| Web 入口与预加载 | 2,081,748 → 2,081,805 | 628,906 → 629,124 |
+| Web 全部 JS（含 SW，95 份） | 5,009,560 → 5,009,559 | 1,543,673 → 1,543,969 |
+| Web WASM | 12,926,489 → 12,923,100 | 3,512,324 → 3,512,224 |
+
+- WASM 减少 3,389 原始字节、100 压缩字节。Desktop / Web 的全量 JS 压缩后各增 198 / 296 字节。两树构建均报告 Vite 大块警告和 wasm-bindgen 缺少 target_features 的提示。尚未定位每项体积差异的独立贡献。
+- Desktop 复用多主机 Personal Agent、Briefing 和计划栏场景，统一脚本中的版本标签和时钟。首次复拍一致，另一次的加载指示器在 22 × 22 范围内有 163–187 个变化像素。将循环动画停在第 0 帧，无区域遮罩。连续两组各自比较基线、候选、候选复拍，主题和内容检查通过，2880 × 1800 PNG 逐字节相同。深色 SHA-256 为 `2341d4f48f0a1219c612bb7d59663a17a3c1794a35089225f7f531cab12afe56`，浅色为 `3ba444b4f94c82f3f9deb4fed03ce4a5228b250ab311df8845710041d84f5543`。覆盖 Linux Chrome 的单一模拟场景，仍待真实连接、动效、原生窗口和移动端对照。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 工具链版本、WASM release、TS 与 Vite |
+| `apps/web/vite.config.ts` | `e50896318db1f66094e8b30bf154c50b64de79d8` | 1–69 | 与 Desktop 共用打包配置、预缓存资源和版本 |
+| `apps/desktop/scripts/capture-showcase-screenshots.mjs` | `5fce74fb765d00c06cf1e0fa02e3b26de9c9850b` | 1–115、1599–1617、2196–2632 | 主题、时间、浏览器控制、场景校验、产物落点和清理 |
+| `docs/engineering/refactor/evidence/frontend.py` | `183617eef6e5f8e4646e6b35f3a2488913fd6890` | 1–90 | 比较两个构建，固定相同输入和循环动画采样时间 |

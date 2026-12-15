@@ -622,6 +622,8 @@ export function switchSidePanelScope(
     };
   }
 
+  // Saving an uncached session can evict the very snapshot we are opening.
+  const incoming = nextKey && nextKey !== currentKey ? s.sidePanelByScope[nextKey] : undefined;
   let nextByScope = s.sidePanelByScope;
   if (currentKey) {
     const currentIsArchived = Boolean(s.archivedThreads[currentKey]);
@@ -646,7 +648,6 @@ export function switchSidePanelScope(
     }
   }
 
-  const incoming = nextKey ? nextByScope[nextKey] : undefined;
   return loadSnapshotIntoLive(s, nextKey, incoming, nextByScope, true);
 }
 

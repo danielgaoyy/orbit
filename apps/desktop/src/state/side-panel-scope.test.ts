@@ -2319,3 +2319,27 @@ it("blocks Markdown Run in Terminal while native stream is errored or fails befo
     orbitIpc.writeTerminalInput = originalWrite;
   }
 });
+
+it("restores the oldest side question tab when leaving an uncached session at capacity", () => {
+  let state = makeBaseState();
+  const first = state.sidePanelScopeKey;
+  for (let i = 0; i <= SIDE_PANEL_MAX_SCOPES; i++) {
+    state = applyOpenSidePanelTab(state, {
+      id: sideQuestionTabId("t1"), kind: "side_question", title: "Question " + i,
+      hostId: "host-a", agentId: state.selectedAgentId, sideQuestionThreadKey: "t1",
+    });
+    if (i === SIDE_PANEL_MAX_SCOPES) break;
+    const agent = "ag-" + i;
+    state = switchSidePanelScope(state, "host-a::" + agent, { now: i + 1 });
+    state = { ...state, selectedAgentId: agent };
+  }
+
+  const restored = switchSidePanelScope(state, first, { now: 1000 });
+  assert.equal(restored.activeSidePanelTabId, sideQuestionTabId("t1"));
+  assert.equal(restored.sidePanelTabs[0].title, "Question 0");
+  assert.equal(Object.keys(restored.sidePanelByScope).length, SIDE_PANEL_MAX_SCOPES);
+  const saved = serializeSidePanelPersistence(restored, 1001).byScope;
+  assert.equal(Object.keys(saved).length, SIDE_PANEL_MAX_SCOPES);
+  assert.equal(saved["host-a::agent-a"].tabs[0].title, "Question 0");
+  assert.equal(saved["host-a::ag-0"], undefined);
+});

@@ -43,19 +43,8 @@ import { createTerminalSlice, terminalOwnerChanged } from "./slices/terminal-sli
 import { createUpdaterSlice } from "./slices/updater-slice";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 import {
-  SIDE_PANEL_STORAGE_KEY,
-  collectSideQuestionsForBaseScope,
-  createSideQuestionThreadKey,
-  doesSideQuestionScopeBelongToBase,
-  formatSideQuestionTabTitle,
   loadPersistedSidePanelSnapshots,
-  parseSideQuestionStateScopeKey,
-  resolveSidePanelScopeKey,
   savePersistedSidePanelSnapshots,
-  sidePanelTabScopeKey,
-  sideQuestionStateScopeKey,
-  sideQuestionTabId,
-  sideQuestionTabStateKey,
 } from "./side-panel-scope";
 import {
   MAX_NOTIFIED_TERMINAL_GOALS,
@@ -109,23 +98,25 @@ import type {
 
 export {
   SIDE_PANEL_STORAGE_KEY,
-  STORE_TOPICS,
-  TOPIC_BIT,
   collectSideQuestionsForBaseScope,
-  composerScopeKey,
   createSideQuestionThreadKey,
   doesSideQuestionScopeBelongToBase,
-  fileCacheKey,
   formatSideQuestionTabTitle,
-  isSubagentArchived,
   parseSideQuestionStateScopeKey,
-  resolveFleetTargetVersion,
   resolveSidePanelScopeKey,
   sidePanelTabScopeKey,
-  sideQuestionScopeKey,
   sideQuestionStateScopeKey,
   sideQuestionTabId,
   sideQuestionTabStateKey,
+} from "./side-panel-scope";
+export {
+  STORE_TOPICS,
+  TOPIC_BIT,
+  composerScopeKey,
+  fileCacheKey,
+  isSubagentArchived,
+  resolveFleetTargetVersion,
+  sideQuestionScopeKey,
   subagentArchiveKey,
   threadScopeKey,
 };

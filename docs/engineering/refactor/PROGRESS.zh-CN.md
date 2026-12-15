@@ -1806,3 +1806,33 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2901–2926、3004–3059 | 步骤和流事件字段 |
 
 提取前后 22 项通过，TypeScript、Tauri 格式、IPC 守卫、文档索引与版本一致性通过。侧栏操作降至 906 行，事件处理 248 行。全量构建、视觉比较和最终回放另记。
+
+## 接手批次九十一 · Windows 上游与侧栏动作整合
+
+`70903798..175422c7` 的四个重叠文件包含跨主机开文件的归属、路径与列定位、平台样式、输入代际和终端接口。逐行检查这些改动后，将客户端提交移到含上游的 `71521241`，核对四个文件相对 `99f8575b` 增删行内容与上游完全相同。其余 Windows 改动仍按同步记录待审。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `310f28a15b09051679fd96c161fb265b9daad65c` · 22–24、43、201、207–215、1086–1088、1471 | `98298a5e03b2b5c5c7d997f1fb8b3860e23cd4ba` · 22、41、199、205、461–466、472–476、1084–1085、1089、1147–1148、1474 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` · 1253–1254 | `3a5cd06911bfb3d4ed6cc542629c468866fa58ac` · 1253–1255 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `fe88c029255cf3b7287ee1490a0655285b98df5f` · 921、1140 | `9ce3f2c27d64b2805df8e1d1ec2901d5d4d95f1a` · 1、902、923、943、946、958、988、1146 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` · 281 | `04dc9e2b0466bc1eb1d770b59ce54948e3c2decd` · 281、423–424 |
+
+同一组变更在客户端拆分后的位置。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` · 22–24、44、202、208–216、1087–1089、1474 | `156573fb01865f9b1a56007c779f05dad3420a24` · 22、42、200、206、462–467、473–477、1085–1086、1090、1149–1150、1477 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` · 1254–1255 | `59da403b45e5ffa4178c8fc1394f0dcd134ccbe4` · 1254–1256 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `7ceb39dcb33907f65c4808cc7515a4f73cbbf61c` · 796、1015 | `523cf12191ae192f420d931fa0ae5b40acbadbd7` · 1、777、798、818、821、833、863、1021 |
+| `apps/desktop/src/state/store-runtime.ts` | `b0bfe77438584f2db7e4b760bf30079a669f386a` · 303 | `8f7d3f885c12ebc185ffab94ab135ab77ed05ccf` · 303、414–415 |
+
+合并后 676 项 Desktop 测试有 1 项失败，Store 入口按原测试口径为 1,502 行，超过 1,500 行限制。侧栏作用域的 11 个纯转发符号改为从来源模块直接导出，仅本地读写快照保留导入。TypeScript 语法树比对全部 72 个具名转导出，集合不变。入口按相同口径降至 1,493 行（物理行 1,492）。未调整守卫阈值。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `156573fb01865f9b1a56007c779f05dad3420a24` | 1–142、1075–1158、1420–1501 | 整合前的导入、导出、分片注册与外部订阅 |
+| `apps/desktop/src/state/orbit-store.ts` | `2019821ee8b6f59d5815a33981e65314ee842263` | 43–51、98–122 | 快照导入与公开重导出 |
+| `apps/desktop/src/state/store-slices.test.ts` | `619ebf1a7c896e6709e03402972530c90f1005f8` | 319–391 | 公共导出、分片和行数约束 |
+
+复验通过 TypeScript、676 项 Desktop 测试、生产构建、8 个 Chrome 冒烟场景（含模拟 Windows 外壳，控制台错误为零）、Web PWA 生产构建与在线及离线配对入口（缓存 102 项）、Desktop 和 Windows 守卫、移动端守卫、版本与文档索引、Tauri 格式。Linux 本机缺 GTK 与 WebKitGTK 开发包，原生 Tauri 构建、Clippy 与测试由平台 CI 另验。

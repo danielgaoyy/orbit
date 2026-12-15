@@ -2038,3 +2038,20 @@ Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控
 | `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 47–72、1466–1525 | 核对启用状态及主机元数据写入 |
 
 旧版新用例在停用后第一次轮询失败。修改后 `connected_hosts::` 四线程 17 项通过，`git diff --check` 通过。生产路径 +52 / −71 行，测试净增 53 行。普通断线与旧任务状态回写的交错仍待验证。
+
+## 接手批次一百零一 · 分离对端升级和连接测试
+
+按需升级自行建立短连接，订阅和请求复用常驻连接。升级报告、版本比较、并发调用和版本用例放在 upgrade.rs，从原模块重新导出四个公开符号。其他内联测试移入 tests.rs，保持外部调用和测试断言。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 1706–1875、1897–2196、2200–2413 | 接续基线审阅至文件结尾，核对升级响应、RPC 提取、同名主机、删除重放和旧版默认网格 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `8f2b5c3a55d1a471fb55982dc0c0d2165d116130` | 1665–1675、1850–1880 | 确认拆分边界与测试模块声明 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `9989e103d3d6b7a355608056b717dee407852d95` | 36–52 | 原路径重新导出升级接口 |
+| `crates/orbit-daemon/src/connected_hosts/upgrade.rs` | `ef73e91ac0f847312b37b93f39f96fc0b344e4e1` | 1–211 | 按原始 blob 逐行核对 9–210 与基线 1693–1894 完全相同，另核对导入和末尾花括号 |
+| `crates/orbit-daemon/src/connected_hosts/tests.rs` | `74f64578791e9a6e4944a13931bda56e4bcb6c86` | 1–518 | 基线 1896–2412 去除模块缩进，核对 rustfmt 的闭包换行并比较全部非空白字符 |
+| `crates/orbit-cli/src/service.rs` | `e4952e4e09cbf4752b9283847067dfd667ec7e08` | 1355–1433 | 命令行按网格调用升级并展示四种结果 |
+
+`connected_hosts::` 四线程 17 项、`cargo check --locked -p orbit-cli`、`git diff --check` 通过。连接主文件 2,395 → 1,679 行，含子模块净增 13 行，无依赖变化。未对真实对端触发升级。
+
+Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `87a2cdbc`。`87a2cdbc` 与本分支起点 `96462b75` 的 Git 树均为 `8ece2d1ad3e62407e9d672dd11c69ad604d39523`。#285 两次 iOS 设备任务因运行器容量取消，另查合入后 CI。

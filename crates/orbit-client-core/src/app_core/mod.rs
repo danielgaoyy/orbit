@@ -133,6 +133,7 @@ mod fleet_mesh;
 mod git_review;
 mod inbound;
 mod notifications;
+mod preview_tunnel;
 mod replica_writer;
 mod stage_cache;
 mod state;
@@ -149,7 +150,6 @@ pub use notifications::{
 pub(crate) use stage_cache::merge_persisted_and_memory_timeline;
 
 use git_review::*;
-use inbound::*;
 use notifications::*;
 use replica_writer::*;
 use rpc_mux::*;

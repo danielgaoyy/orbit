@@ -243,6 +243,8 @@ impl OrbitAppCore {
             h.session = None;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.supports_media_preview = false;
+            self.media_server.invalidate_host_media_lanes(&host_id);
             reset_host_composer_draft_session_state(h);
             h.session_gen = h.session_gen.wrapping_add(1);
             let dial_gen = h.session_gen;
@@ -295,6 +297,7 @@ impl OrbitAppCore {
             }
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.supports_media_preview = false;
             reset_host_composer_draft_session_state(h);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
@@ -548,6 +551,9 @@ impl OrbitAppCore {
                     h.supports_rich_side_sessions = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.supports_rich_side_sessions);
+                    h.supports_media_preview = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_media_preview);
                     h.last_sent_composer_draft.clear();
                     for draft in h.synced_composer_drafts.values_mut() {
                         draft.revision = 0;
@@ -555,6 +561,7 @@ impl OrbitAppCore {
                     fail_pending_host_requests(h, "Host session replaced before request completed");
                     h.session = Some(handle.clone());
                     self.media_server.clear_host_legacy_fallback(host_id);
+                    self.media_server.invalidate_host_media_lanes(host_id);
                     h.board_cas_supported = false;
                     h.caught_up_agents.clear();
                     h.slot_attach_dispatched_gen.clear();
@@ -1146,6 +1153,8 @@ impl OrbitAppCore {
                 h.via_ssh_tunnel = false;
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
+                h.supports_media_preview = false;
+                self.media_server.invalidate_host_media_lanes(host_id);
                 reset_host_composer_draft_session_state(h);
                 h.last_error = Some(err.to_string());
                 h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
@@ -1322,6 +1331,8 @@ impl OrbitAppCore {
             h.via_ssh_tunnel = false;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.supports_media_preview = false;
+            self.media_server.invalidate_host_media_lanes(host_id);
             reset_host_composer_draft_session_state(h);
             h.session = None;
             let _ = h.session_gen_tx.send(h.session_gen);

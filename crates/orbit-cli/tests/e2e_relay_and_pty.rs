@@ -1304,3 +1304,208 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
     drop(rt);
     relay_handle.abort();
 }
+
+#[tokio::test]
+async fn full_stack_e2ee_relay_media_preview_and_streaming() {
+    init_orbit_exe_override();
+    let temp_home = new_temp_dir("relay_media");
+    let fx = start_relay_with_daemon(&temp_home, &[]).await;
+
+    // Build an isolated workspace dir plus an outside-workspace sibling file to test security bounds.
+    let work_parent = new_temp_dir("relay_media_ws");
+    let repo_dir = work_parent.join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    // 1. Generate a high-entropy 2000x1400 opaque PNG (~1.5+ MiB) simulating a large static collage.
+    let mut img = image::RgbImage::new(2000, 1400);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xFF) as u8;
+        let g = ((x / 8).wrapping_add(y.wrapping_mul(7)) & 0xFF) as u8;
+        let b = ((x.wrapping_mul(13).wrapping_add(y / 5)) & 0xFF) as u8;
+        *px = image::Rgb([r, g, b]);
+    }
+    let png_path = repo_dir.join("overview_blind.png");
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .expect("write test png");
+    let orig_png_bytes = std::fs::read(&png_path).expect("read test png");
+    assert!(
+        orig_png_bytes.len() > 300 * 1024,
+        "test PNG should be large enough to trigger thumbnail downscaling (got {} bytes)",
+        orig_png_bytes.len()
+    );
+
+    // 2. Generate a synthetic 1.5 MiB non-faststart MP4 (`ftyp` + `mdat` + trailing `moov`).
+    let mut mp4_bytes = Vec::new();
+    mp4_bytes.extend_from_slice(&20u32.to_be_bytes());
+    mp4_bytes.extend_from_slice(b"ftypisom\0\0\0\x01isom");
+    let mdat_payload_len: usize = 1_450_000;
+    let mdat_size = (8 + mdat_payload_len) as u32;
+    mp4_bytes.extend_from_slice(&mdat_size.to_be_bytes());
+    mp4_bytes.extend_from_slice(b"mdat");
+    for i in 0..mdat_payload_len {
+        mp4_bytes.push(((i.wrapping_mul(73)) & 0xFF) as u8);
+    }
+    let moov_offset = mp4_bytes.len();
+    let moov_payload_len: usize = 8192;
+    mp4_bytes.extend_from_slice(&((8 + moov_payload_len) as u32).to_be_bytes());
+    mp4_bytes.extend_from_slice(b"moov");
+    for i in 0..moov_payload_len {
+        mp4_bytes.push(((i ^ 0xA5) & 0xFF) as u8);
+    }
+    let mp4_path = repo_dir.join("clip.mp4");
+    std::fs::write(&mp4_path, &mp4_bytes).expect("write test mp4");
+
+    // 3. Non-media text file and outside-workspace PNG for security boundary verification.
+    std::fs::write(repo_dir.join("secret.txt"), b"top-secret-token=12345").expect("write secret");
+    let outside_png = work_parent.join("outside.png");
+    std::fs::write(&outside_png, &orig_png_bytes[..1024]).expect("write outside png");
+
+    // 4. Connect OrbitAppCore over Relay-only route.
+    let core = OrbitAppCore::open_in_memory().expect("open core");
+    let qr_uri = fx.relay_only_qr_uri();
+    let paired = core.pair_host(&qr_uri).expect("pair relay host");
+    let host_id = paired.host_id;
+
+    let wait_relay = || async {
+        for _ in 0..120 {
+            if let Some(d) = core.host_detail(&host_id)
+                && d.host.connection_state == HostConnectionState::OnlineRelay
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    assert!(
+        wait_relay().await,
+        "OrbitAppCore must connect over E2EE Relay"
+    );
+
+    let repo_cwd = repo_dir.to_string_lossy().to_string();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("http client");
+
+    // 5. Server-side image thumbnail preview (`?preview=1&w=640&q=80`) over E2EE Relay!
+    let png_media = core
+        .resolve_media_url(&host_id, &repo_cwd, "overview_blind.png")
+        .expect("resolve png url");
+    let preview_url = format!("{}?preview=1&w=640&q=80", png_media.url);
+    let preview_resp = http.get(&preview_url).send().await.expect("get preview");
+    assert_eq!(preview_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        preview_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg"),
+        "opaque PNG preview must transcode to compact JPEG"
+    );
+    let preview_bytes = preview_resp.bytes().await.expect("preview body");
+    assert!(
+        preview_bytes.len() < orig_png_bytes.len() / 3,
+        "preview ({} bytes) must be much smaller than original PNG ({} bytes)",
+        preview_bytes.len(),
+        orig_png_bytes.len()
+    );
+    let decoded_preview =
+        image::load_from_memory(&preview_bytes).expect("decode returned jpeg preview");
+    assert_eq!(decoded_preview.width().max(decoded_preview.height()), 640);
+
+    // Repeat preview request on Keep-Alive connection -> exact cached bytes!
+    let cached_resp = http
+        .get(&preview_url)
+        .send()
+        .await
+        .expect("get cached preview");
+    assert_eq!(cached_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        cached_resp.bytes().await.expect("cached preview body"),
+        preview_bytes
+    );
+
+    // 6. `?download=1` always returns the exact untouched original PNG with attachment header!
+    let dl_url = format!("{}?preview=1&w=640&download=1", png_media.url);
+    let dl_resp = http.get(&dl_url).send().await.expect("get download");
+    assert_eq!(dl_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let disp = dl_resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(disp.contains("attachment"), "expected attachment: {disp}");
+    let dl_bytes = dl_resp.bytes().await.expect("download body");
+    assert_eq!(dl_bytes.as_ref(), orig_png_bytes.as_slice());
+
+    // 7. Multi-chunk 256 KiB pipelined MP4 Range streaming + tail `moov` Range seek over Relay!
+    let mp4_media = core
+        .resolve_media_url(&host_id, &repo_cwd, "clip.mp4")
+        .expect("resolve mp4 url");
+    let head_resp = http
+        .get(&mp4_media.url)
+        .header(reqwest::header::RANGE, "bytes=0-65535")
+        .send()
+        .await
+        .expect("get mp4 head range");
+    assert_eq!(head_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let head_bytes = head_resp.bytes().await.expect("mp4 head body");
+    assert_eq!(head_bytes.as_ref(), &mp4_bytes[..65536]);
+
+    // Tail `moov` range seek (triggers speculative prefetch / persistent chunk path!)
+    let tail_range = format!("bytes={moov_offset}-{}", mp4_bytes.len() - 1);
+    let tail_resp = http
+        .get(&mp4_media.url)
+        .header(reqwest::header::RANGE, &tail_range)
+        .send()
+        .await
+        .expect("get mp4 tail range");
+    assert_eq!(tail_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    let tail_bytes = tail_resp.bytes().await.expect("mp4 tail body");
+    assert_eq!(tail_bytes.as_ref(), &mp4_bytes[moov_offset..]);
+
+    // Full 1.5 MiB stream across 6x 256 KiB chunks + dedicated Relay media lane pool!
+    let full_mp4_resp = http.get(&mp4_media.url).send().await.expect("get full mp4");
+    assert_eq!(full_mp4_resp.status(), reqwest::StatusCode::OK);
+    let full_mp4_bytes = full_mp4_resp.bytes().await.expect("full mp4 body");
+    assert_eq!(full_mp4_bytes.as_ref(), mp4_bytes.as_slice());
+
+    // 8. Security boundaries: non-media text file & outside-workspace file must be strictly denied!
+    let secret_media = core
+        .resolve_media_url(&host_id, &repo_cwd, "secret.txt")
+        .expect("resolve secret ticket");
+    let secret_resp = http
+        .get(format!("{}?preview=1&w=640", secret_media.url))
+        .send()
+        .await
+        .expect("get secret preview");
+    assert!(
+        secret_resp.status().is_client_error(),
+        "non-media file must be denied, got {}",
+        secret_resp.status()
+    );
+
+    let outside_media = core
+        .resolve_media_url(&host_id, &repo_cwd, "../outside.png")
+        .expect("resolve outside ticket");
+    let outside_resp = http
+        .get(format!("{}?preview=1&w=640", outside_media.url))
+        .send()
+        .await
+        .expect("get outside preview");
+    assert!(
+        outside_resp.status().is_client_error(),
+        "outside-workspace path must be denied, got {}",
+        outside_resp.status()
+    );
+
+    drop_core(core).await;
+}

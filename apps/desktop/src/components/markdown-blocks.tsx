@@ -54,7 +54,13 @@ import {
   detectDiagramKind,
   orbitIpc,
 } from "@/lib/orbit-ipc";
-import { basenameOfPath, resolveRelativeMediaPath } from "@/lib/media-utils";
+import {
+  basenameOfPath,
+  buildMediaVariantUrl,
+  isLoopbackMediaUrl,
+  resolveRelativeMediaPath,
+} from "@/lib/media-utils";
+import { isLocalHostCard } from "@/lib/projects";
 import { downloadMediaFile } from "@/lib/download-media";
 import { openOrbitLink, parseOrbitLinkTarget, prefetchOrbitLink } from "@/lib/file-links";
 import {
@@ -241,6 +247,10 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
   const selectedCwd = useOrbitSelector((s) => s.selectedWorkspaceCwd);
   const hostId = linkCtx?.hostId || selectedHostId || "";
   const cwd = linkCtx?.cwd || selectedCwd || "~";
+  const isLocalHost = useOrbitSelector((s) => {
+    const host = hostId ? s.hostDetails[hostId]?.host : null;
+    return host ? isLocalHostCard(host) : false;
+  });
 
   const normalizedPath = useMemo(
     () => resolveRelativeMediaPath(url, linkCtx?.baseFilePath ?? null),
@@ -252,8 +262,18 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
   );
   const [failed, setFailed] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [previewFallback, setPreviewFallback] = useState(false);
+  const [playingInlineVideo, setPlayingInlineVideo] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [videoStreamFallback, setVideoStreamFallback] = useState(false);
 
   useEffect(() => {
+    setImageLoaded(false);
+    setPreviewFallback(false);
+    setPlayingInlineVideo(false);
+    setPosterFailed(false);
+    setVideoStreamFallback(false);
     if (isDirectPassthrough) {
       setResolvedUrl(normalizedPath);
       setFailed(false);
@@ -282,6 +302,36 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
     };
   }, [hostId, cwd, normalizedPath, isDirectPassthrough, retryNonce]);
 
+  const canUseRemotePreview = Boolean(
+    !isLocalHost && !isDirectPassthrough && resolvedUrl && isLoopbackMediaUrl(resolvedUrl),
+  );
+  const inlineImageSrc = useMemo(() => {
+    if (!resolvedUrl) return null;
+    if (canUseRemotePreview && !previewFallback) {
+      return (
+        buildMediaVariantUrl(resolvedUrl, {
+          kind: "image-preview",
+          maxEdge: 1280,
+          quality: 82,
+        }) ?? resolvedUrl
+      );
+    }
+    return resolvedUrl;
+  }, [resolvedUrl, canUseRemotePreview, previewFallback]);
+  const videoPosterSrc = useMemo(() => {
+    if (!resolvedUrl || !canUseRemotePreview || posterFailed) return null;
+    return buildMediaVariantUrl(resolvedUrl, { kind: "video-poster", maxEdge: 960 });
+  }, [resolvedUrl, canUseRemotePreview, posterFailed]);
+  const videoPlaybackSrc = useMemo(() => {
+    if (!resolvedUrl) return null;
+    if (canUseRemotePreview && !videoStreamFallback) {
+      return (
+        buildMediaVariantUrl(resolvedUrl, { kind: "video-stream-preview" }) ?? resolvedUrl
+      );
+    }
+    return resolvedUrl;
+  }, [resolvedUrl, canUseRemotePreview, videoStreamFallback]);
+
   const label = alt?.trim() || basenameOfPath(normalizedPath || url);
   const openInViewer = useCallback(() => {
     const kind =
@@ -295,8 +345,21 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
       hostId: isDirectPassthrough ? null : hostId,
       cwd: isDirectPassthrough ? null : cwd,
       localUrl: resolvedUrl,
+      previewUrl:
+        kind === "image" && inlineImageSrc && inlineImageSrc !== resolvedUrl
+          ? inlineImageSrc
+          : null,
     });
-  }, [mediaKind, label, isDirectPassthrough, normalizedPath, hostId, cwd, resolvedUrl]);
+  }, [
+    mediaKind,
+    label,
+    isDirectPassthrough,
+    normalizedPath,
+    hostId,
+    cwd,
+    resolvedUrl,
+    inlineImageSrc,
+  ]);
 
   const handleDownload = useCallback(
     (e: React.MouseEvent) => {
@@ -319,19 +382,61 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
   }, []);
 
   if (mediaKind === "video") {
+    const showPosterCard = Boolean(canUseRemotePreview && !playingInlineVideo);
     return (
       <figure className="my-2 flex flex-col gap-1.5">
         <div className="group/media bg-surface-recessed relative w-fit max-w-full overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
           {resolvedUrl && !failed ? (
             <>
-              <video
-                src={resolvedUrl}
-                controls
-                playsInline
-                preload="metadata"
-                onError={() => setFailed(true)}
-                className="block max-h-[380px] max-w-full bg-black object-contain"
-              />
+              {showPosterCard ? (
+                <button
+                  type="button"
+                  onClick={() => setPlayingInlineVideo(true)}
+                  aria-label={`${t("media.playVideo")}: ${label}`}
+                  className="group/play relative flex min-h-[168px] min-w-[260px] max-w-full cursor-pointer items-center justify-center bg-neutral-950/92 text-left"
+                >
+                  {videoPosterSrc ? (
+                    <img
+                      src={videoPosterSrc}
+                      alt={label}
+                      loading="lazy"
+                      decoding="async"
+                      onError={() => setPosterFailed(true)}
+                      className="block max-h-[380px] max-w-full object-contain"
+                    />
+                  ) : (
+                    <div className="flex h-[180px] w-[320px] max-w-full flex-col items-center justify-end px-4 pb-3.5">
+                      <span className="max-w-full truncate font-mono text-[11.5px] text-white/70">
+                        {label}
+                      </span>
+                    </div>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15 transition-colors duration-150 group-hover/play:bg-black/25"
+                  >
+                    <span className="flex size-12 items-center justify-center rounded-full bg-black/60 text-white shadow-md ring-1 ring-white/20 backdrop-blur-md transition-transform duration-150 ease-[var(--ease-out-expo)] group-hover/play:scale-105 motion-reduce:transition-none">
+                      <Play className="ml-0.5 size-5 fill-current" />
+                    </span>
+                  </span>
+                </button>
+              ) : (
+                <video
+                  src={videoPlaybackSrc ?? resolvedUrl}
+                  autoPlay={playingInlineVideo}
+                  controls
+                  playsInline
+                  preload={playingInlineVideo ? "auto" : "metadata"}
+                  onError={() => {
+                    if (canUseRemotePreview && !videoStreamFallback) {
+                      setVideoStreamFallback(true);
+                    } else {
+                      setFailed(true);
+                    }
+                  }}
+                  className="block max-h-[380px] max-w-full bg-black object-contain"
+                />
+              )}
               <div className="absolute top-2 right-2 flex items-center gap-1 opacity-90 transition-opacity group-hover/media:opacity-100">
                 <button
                   type="button"
@@ -433,8 +538,19 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
 
   return (
     <figure className="my-2 flex flex-col gap-1.5">
-      {resolvedUrl && !failed ? (
-        <div className="group/media relative w-fit max-w-full overflow-hidden rounded-xl bg-surface-recessed ring-1 ring-black/10 ring-inset dark:ring-white/10">
+      {inlineImageSrc && !failed ? (
+        <div
+          className={cn(
+            "group/media relative w-fit max-w-full overflow-hidden rounded-xl bg-surface-recessed ring-1 ring-black/10 ring-inset dark:ring-white/10",
+            !imageLoaded && "min-h-[120px] min-w-[180px]",
+          )}
+        >
+          {!imageLoaded && (
+            <div
+              aria-hidden="true"
+              className="bg-muted/45 pointer-events-none absolute inset-0 animate-pulse motion-reduce:animate-none"
+            />
+          )}
           <button
             type="button"
             onClick={openInViewer}
@@ -442,12 +558,22 @@ const InlineMediaBlock = memo(function InlineMediaBlock({
             aria-label={`Preview image ${label}`}
           >
             <img
-              src={resolvedUrl}
+              src={inlineImageSrc}
               alt={label}
               loading="lazy"
               decoding="async"
-              onError={() => setFailed(true)}
-              className="block max-h-[380px] max-w-full object-contain"
+              onLoad={() => setImageLoaded(true)}
+              onError={() => {
+                if (canUseRemotePreview && !previewFallback) {
+                  setPreviewFallback(true);
+                } else {
+                  setFailed(true);
+                }
+              }}
+              className={cn(
+                "block max-h-[380px] max-w-full object-contain transition-opacity duration-150 ease-out motion-reduce:transition-none",
+                imageLoaded ? "opacity-100" : "opacity-0",
+              )}
             />
           </button>
           <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/media:pointer-events-auto group-hover/media:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">

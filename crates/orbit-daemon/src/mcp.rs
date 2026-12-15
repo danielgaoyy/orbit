@@ -23,8 +23,8 @@ use uuid::Uuid;
 use crate::DaemonRuntime;
 use crate::hooks::{HOOK_ORIGIN_TOKEN_HTTP_HEADER, HookOriginContext};
 use crate::tools::{
-    execute_tool_with_context, is_read_only_mcp_invocation, list_tool_definitions_for_caller,
-    resolve_caller_policy,
+    execute_tool_with_scope_and_context, is_read_only_mcp_invocation,
+    list_tool_definitions_for_caller, resolve_caller_policy,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -329,7 +329,7 @@ async fn handle_single_rpc(
                         "name": "orbit-orchestrator",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Orbit built-in multi-agent & Mission Workspace orchestration server. Barrier-first subagent pattern: for blocking delegation to a single child, prefer `create_agent(..., wait=true)` or `send_agent_prompt(..., wait=true)`; for fan-out parallelism, launch workers with `create_agent(..., notify_on_finish=false)` and await them in-turn via `orbit_agent(action=\"wait\", agent_ids=[...], wait_mode=\"all\"|\"any\", timeout_seconds=...)` so orchestration stays inside one turn instead of fragmenting into async wakeups. Permission inheritance: omit `mode` (or pass `\"inherit\"`) on `create_agent`, `spawn_workspace_peer`, `orbit_schedule`, and `orbit_workflow` so child agents inherit your calling session's active permission mode (never pass `mode: \"plan\"` for routine read-only reviews unless interactive Plan mode is explicitly desired; subagents cannot escalate above their parent's mode). Reserve `notify_on_finish=true` and `orbit_timer` for truly long background jobs or Mission Workspace peers; inside a Mission Workspace, coordinate with `workspace_peers`, `message_peer`, `workspace_board` (`expected_revision` CAS), `spawn_workspace_peer(worktree=true)`, `orbit_agent(action=\"fork\", worktree=true)`, `handoff_worktree`, and `orbit_timer(condition=\"all_peers\"|\"sender:@handle\")`. When waking from an internal timer or routine subagent notification without new actionable findings for the user, stay silent or complete cleanup cleanly. For deferred capabilities (browser, schedules, workflows, goals/monitors, terminals, artifacts, LSP), use `orbit_tool_search(action=\"search\"|\"call\", ...)`."
+                    "instructions": "Orbit built-in multi-agent & Mission Workspace orchestration server. Reactive async wakeup (default): `create_agent`, `send_agent_prompt`, and `spawn_workspace_peer` run asynchronously with durable `notify_on_finish=true` for Orbit-managed sessions. NEVER poll `orbit_agent(action=\"status\"|\"activity\"|\"list\")` or `workspace_peers` in a loop while waiting — continue independent work or end your turn (call no more tools), and Orbit will automatically wake your session with an `<orbit-system>` notification containing the child's result (or any permission request) as soon as it finishes. Finish notifications queue while your turn is active and deliver once your turn ends, so polling inside the same turn delays delivery. Use `wait=true` or a single `orbit_agent(action=\"wait\", agent_ids=[...], wait_mode=\"all\"|\"any\", timeout_seconds=...)` call only when you explicitly need an in-turn blocking barrier or when running as a standalone external MCP client (`notify_on_finish=false`). Permission inheritance: omit `mode` (or pass `\"inherit\"`) on `create_agent`, `spawn_workspace_peer`, `orbit_schedule`, and `orbit_workflow` so child agents inherit your calling session's active permission mode (never pass `mode: \"plan\"` for routine read-only reviews unless interactive Plan mode is explicitly desired; subagents cannot escalate above their parent's mode). Inside a Mission Workspace, coordinate with `workspace_peers`, `message_peer`, `workspace_board` (`expected_revision` CAS), `spawn_workspace_peer(worktree=true)`, `orbit_agent(action=\"fork\", worktree=true)`, `handoff_worktree`, and `orbit_timer(condition=\"all_peers\"|\"sender:@handle\")`. When waking from an internal timer or routine subagent notification without new actionable findings for the user, stay silent or complete cleanup cleanly. For deferred capabilities (browser, schedules, workflows, goals/monitors, terminals, artifacts, LSP), use `orbit_tool_search(action=\"search\"|\"call\", ...)`."
                 }
             }))
         }
@@ -381,9 +381,10 @@ async fn handle_single_rpc(
                     }
                 }));
             }
-            let exec = Box::pin(execute_tool_with_context(
+            let exec = Box::pin(execute_tool_with_scope_and_context(
                 runtime,
                 caller_agent_id,
+                auth_scope.is_side_read_only(),
                 tool_name,
                 args,
                 hook_origin,
@@ -555,5 +556,38 @@ mod tests {
         ));
         assert!(!is_read_only_mcp_invocation("orbit_plugin", &json!({})));
         assert!(!is_read_only_mcp_invocation("unknown_tool", &json!({})));
+    }
+
+    #[tokio::test]
+    async fn initialize_instructions_advertise_reactive_async_wakeup_without_polling() {
+        let tmp_home =
+            std::env::temp_dir().join(format!("orbit-mcp-init-instr-{}", Uuid::new_v4().simple()));
+        let rt = DaemonRuntime::bootstrap(&tmp_home)
+            .await
+            .expect("bootstrap runtime");
+        let resp = handle_single_rpc(
+            &rt,
+            &McpAuthScope::BoundAgent {
+                caller_agent_id: "ag_parent".into(),
+            },
+            &HookOriginContext::default(),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+            }),
+        )
+        .await
+        .expect("initialize response");
+        let instr = resp
+            .pointer("/result/instructions")
+            .and_then(Value::as_str)
+            .expect("instructions string");
+        assert!(instr.contains("Reactive async wakeup"));
+        assert!(instr.contains("NEVER poll"));
+        assert!(instr.contains("end your turn"));
+        assert!(instr.contains("queues") || instr.contains("queue while your turn is active"));
+        let _ = std::fs::remove_dir_all(&tmp_home);
     }
 }

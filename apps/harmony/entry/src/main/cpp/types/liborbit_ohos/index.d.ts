@@ -65,7 +65,7 @@ export class OrbitHarmonyCore {
   interruptAgent(hostId: string, agentId: string): void;
   interruptAgentAndContinue(hostId: string, agentId: string): void;
   setSessionMode(hostId: string, agentId: string, mode: string): void;
-  setAgentConfig(hostId: string, agentId: string, model?: string | null, effort?: string | null): void;
+  setAgentConfig(hostId: string, agentId: string, model?: string | null, effort?: string | null, fastMode?: boolean | null): void;
   setAgentFastMode(hostId: string, agentId: string, fastMode: boolean): void;
   switchAgentProvider(hostId: string, agentId: string, provider: string, model?: string | null, effort?: string | null, acpAgentId?: string | null): void;
   archiveAgent(hostId: string, agentId: string): void;

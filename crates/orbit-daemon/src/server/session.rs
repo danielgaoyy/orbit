@@ -2,7 +2,7 @@
 //! (`SessionContext` / `SessionTaskTracker` / `SessionCleanupGuard`), wire frame codec
 //! (offloading >64 KiB zstd compression to `spawn_blocking`), and terminal/bridge/tunnel multiplexers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -56,6 +56,14 @@ pub(crate) fn extract_request_id_from_malformed_json(raw: &str) -> Option<Uuid> 
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
     let id_str = val.get("request_id")?.as_str()?;
     Uuid::parse_str(id_str).ok()
+}
+
+/// Best-effort extraction of `"request_id"` from a malformed Zstd-compressed JSON `WireMessage`
+/// so forward-incompatible requests receive an immediate correlated `RpcError` instead of timing out.
+pub(crate) fn extract_request_id_from_malformed_zstd(compressed: &[u8]) -> Option<Uuid> {
+    let raw = WireMessage::decompress_zstd_raw(compressed).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    extract_request_id_from_malformed_json(text)
 }
 
 /// Fast, zero-allocation estimate of serialized JSON size for a `WireMessage` used to decide
@@ -643,15 +651,110 @@ impl SessionTaskTracker {
     }
 }
 
+/// Outbound binary media frame tagged with an optional `stream_id` for zero-cost cancellation
+/// before encryption or socket transmission.
+pub(crate) struct MediaOutboundFrame {
+    pub(crate) frame: MediaBinaryFrame,
+    pub(crate) stream_id: u64,
+}
+
+const MAX_CANCELLED_MEDIA_STREAMS: usize = 512;
+
+/// Per-session active media stream task tracker & bounded cancelled-stream set.
+#[derive(Default)]
+pub(crate) struct MediaStreamRegistry {
+    inner: StdMutex<MediaStreamRegistryInner>,
+}
+
+#[derive(Default)]
+struct MediaStreamRegistryInner {
+    cancelled: HashSet<u64>,
+    cancelled_order: VecDeque<u64>,
+    active_tasks: HashMap<u64, Vec<tokio::task::AbortHandle>>,
+}
+
+impl MediaStreamRegistry {
+    pub(crate) fn is_cancelled(&self, stream_id: u64) -> bool {
+        if stream_id == 0 {
+            return false;
+        }
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.cancelled.contains(&stream_id))
+    }
+
+    pub(crate) fn register_task(&self, stream_id: u64, handle: tokio::task::AbortHandle) {
+        if stream_id == 0 {
+            return;
+        }
+        let abort_now = match self.inner.lock() {
+            Ok(mut g) => {
+                if g.cancelled.contains(&stream_id) {
+                    true
+                } else {
+                    let entry = g.active_tasks.entry(stream_id).or_default();
+                    entry.retain(|h| !h.is_finished());
+                    entry.push(handle.clone());
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if abort_now {
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn cancel(&self, stream_id: u64) {
+        if stream_id == 0 {
+            return;
+        }
+        let to_abort = if let Ok(mut g) = self.inner.lock() {
+            if g.cancelled.insert(stream_id) {
+                g.cancelled_order.push_back(stream_id);
+                while g.cancelled_order.len() > MAX_CANCELLED_MEDIA_STREAMS {
+                    if let Some(evicted) = g.cancelled_order.pop_front() {
+                        g.cancelled.remove(&evicted);
+                    }
+                }
+            }
+            g.active_tasks.remove(&stream_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for handle in to_abort {
+            handle.abort();
+        }
+    }
+}
+
+/// Optional prioritized media outbound channels wired into a live WebSocket/E2EE writer task.
+#[derive(Clone)]
+pub(crate) struct SessionMediaChannels {
+    pub(crate) fast_tx: mpsc::Sender<MediaOutboundFrame>,
+    pub(crate) bulk_tx: mpsc::Sender<MediaOutboundFrame>,
+    pub(crate) streams: Arc<MediaStreamRegistry>,
+}
+
 /// Lightweight per-session handle passed to RPC handlers to spawn revocation-tracked async tasks.
 #[derive(Clone)]
 pub(crate) struct SessionContext {
     tasks: SessionTaskTracker,
+    media: Option<SessionMediaChannels>,
 }
 
 impl SessionContext {
+    #[allow(dead_code)]
     pub(crate) fn new(tasks: SessionTaskTracker) -> Self {
-        Self { tasks }
+        Self { tasks, media: None }
+    }
+
+    pub(crate) fn with_media(
+        tasks: SessionTaskTracker,
+        media: Option<SessionMediaChannels>,
+    ) -> Self {
+        Self { tasks, media }
     }
 
     /// Spawn a session-scoped async task that will be immediately aborted on credential rotation,
@@ -661,6 +764,60 @@ impl SessionContext {
         F: Future<Output = ()> + Send + 'static,
     {
         self.tasks.spawn_tracked(fut)
+    }
+
+    /// Spawn a tracked media read task bound to `stream_id` so `CancelMediaStream` can abort it.
+    pub(crate) fn spawn_media_task<F>(&self, stream_id: u64, fut: F) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if self.is_media_stream_cancelled(stream_id) {
+            let h = tokio::spawn(async {}).abort_handle();
+            h.abort();
+            return h;
+        }
+        let handle = self.tasks.spawn_tracked(fut);
+        if let Some(ref media) = self.media {
+            media.streams.register_task(stream_id, handle.clone());
+        }
+        handle
+    }
+
+    pub(crate) fn is_media_stream_cancelled(&self, stream_id: u64) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| m.streams.is_cancelled(stream_id))
+    }
+
+    pub(crate) fn cancel_media_stream(&self, stream_id: u64) {
+        if let Some(ref media) = self.media {
+            media.streams.cancel(stream_id);
+        }
+    }
+
+    /// Dispatch a binary media frame over the prioritized media queue when wired, falling back
+    /// cleanly to `fallback_out_tx` in lightweight test harnesses.
+    pub(crate) async fn send_media_frame(
+        &self,
+        frame: MediaBinaryFrame,
+        stream_id: u64,
+        high_priority: bool,
+        fallback_out_tx: &mpsc::Sender<SessionFrame>,
+    ) {
+        if self.is_media_stream_cancelled(stream_id) {
+            return;
+        }
+        if let Some(ref media) = self.media {
+            let item = MediaOutboundFrame { frame, stream_id };
+            let tx = if high_priority {
+                &media.fast_tx
+            } else {
+                &media.bulk_tx
+            };
+            let _ = tx.send(item).await;
+        } else {
+            let _ = fallback_out_tx.send(SessionFrame::Media(frame)).await;
+        }
     }
 }
 
@@ -685,8 +842,13 @@ impl SessionCleanupGuard {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn context(&self) -> SessionContext {
         SessionContext::new(self.tasks.clone())
+    }
+
+    pub(crate) fn context_with_media(&self, media: Option<SessionMediaChannels>) -> SessionContext {
+        SessionContext::with_media(self.tasks.clone(), media)
     }
 }
 
@@ -708,10 +870,22 @@ impl Drop for SessionCleanupGuard {
 /// Supervise `run_client_session_loop` alongside an independent event-driven revocation watcher so
 /// rotating/deleting `pairing_secret` or revoking a scoped mesh token cancels 100% of in-flight
 /// RPC tasks, drops broadcast subscriptions, and terminates the session immediately.
+#[cfg(test)]
 pub(crate) async fn run_supervised_client_session(
     runtime: Arc<DaemonRuntime>,
     in_rx: mpsc::Receiver<SessionFrame>,
     out_tx: mpsc::Sender<SessionFrame>,
+    auth: SessionAuth,
+    initial_msg: Option<WireMessage>,
+) -> SessionExitReason {
+    run_supervised_client_session_with_media(runtime, in_rx, out_tx, None, auth, initial_msg).await
+}
+
+pub(crate) async fn run_supervised_client_session_with_media(
+    runtime: Arc<DaemonRuntime>,
+    in_rx: mpsc::Receiver<SessionFrame>,
+    out_tx: mpsc::Sender<SessionFrame>,
+    media: Option<SessionMediaChannels>,
     auth: SessionAuth,
     initial_msg: Option<WireMessage>,
 ) -> SessionExitReason {
@@ -724,7 +898,7 @@ pub(crate) async fn run_supervised_client_session(
             warn!(session_id = %session_id, "Closing client session: credential rotated or revoked");
             SessionExitReason::Revoked
         }
-        () = run_client_session_loop(runtime, session_id, in_rx, out_tx, auth, initial_msg) => {
+        () = run_client_session_loop(runtime, session_id, in_rx, out_tx, media, auth, initial_msg) => {
             SessionExitReason::Normal
         }
     }
@@ -806,11 +980,28 @@ pub(crate) async fn maybe_adopt_session_mesh_scope_for_legacy_agent_async(
     }
 }
 
+async fn recv_optional_broadcast<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Result<T, broadcast::error::RecvError> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn is_media_lane_hello(msg: &WireMessage) -> bool {
+    matches!(
+        msg,
+        WireMessage::Hello { client_name, .. } if client_name == orbit_protocol::MEDIA_LANE_CLIENT_NAME
+    )
+}
+
 async fn run_client_session_loop(
     runtime: Arc<DaemonRuntime>,
     session_id: Uuid,
     mut in_rx: mpsc::Receiver<SessionFrame>,
     out_tx: mpsc::Sender<SessionFrame>,
+    media: Option<SessionMediaChannels>,
     auth: SessionAuth,
     initial_msg: Option<WireMessage>,
 ) {
@@ -821,9 +1012,12 @@ async fn run_client_session_loop(
         Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut subscribed_provider_subagents: HashSet<(String, String)> = HashSet::new();
     let mut cleanup = SessionCleanupGuard::new();
-    let session = cleanup.context();
-    let mut bcast_rx = runtime.orchestrator.broadcast_tx.subscribe();
-    let mut host_status_rx = runtime.connected_hosts.status_updates_tx.subscribe();
+    let session = cleanup.context_with_media(media);
+    let initial_is_media_lane = initial_msg.as_ref().is_some_and(is_media_lane_hello);
+    let mut bcast_rx =
+        (!initial_is_media_lane).then(|| runtime.orchestrator.broadcast_tx.subscribe());
+    let mut host_status_rx =
+        (!initial_is_media_lane).then(|| runtime.connected_hosts.status_updates_tx.subscribe());
 
     if let Some(msg) = initial_msg {
         if !auth
@@ -1005,7 +1199,14 @@ async fn run_client_session_loop(
                                     t.task.abort();
                                 }
                             }
+                            WireMessage::CancelMediaStream { stream_id } if !auth.is_mesh_token() => {
+                                session.cancel_media_stream(stream_id);
+                            }
                             other => {
+                                if is_media_lane_hello(&other) {
+                                    bcast_rx = None;
+                                    host_status_rx = None;
+                                }
                                 if let Some(reply) = Box::pin(handle_wire_rpc(
                                     &runtime,
                                     session_id,
@@ -1040,7 +1241,7 @@ async fn run_client_session_loop(
                 }
             }
 
-            bcast_res = bcast_rx.recv() => {
+            bcast_res = recv_optional_broadcast(&mut bcast_rx) => {
                 let bcast = match bcast_res {
                     Ok(b) => b,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1232,7 +1433,7 @@ async fn run_client_session_loop(
                 }
             }
 
-            Ok((event_mesh_id, host)) = host_status_rx.recv() => {
+            Ok((event_mesh_id, host)) = recv_optional_broadcast(&mut host_status_rx) => {
                 if !auth.is_mesh_token()
                     && session_scope
                         .as_ref()

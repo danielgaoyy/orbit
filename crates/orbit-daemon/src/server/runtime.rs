@@ -366,6 +366,7 @@ pub struct DaemonRuntime {
     pub task_router: Arc<crate::task_router::TaskRouterManager>,
     pub push: Arc<PushManager>,
     pub(crate) voice: voice::VoiceService,
+    pub(crate) media_preview: Arc<crate::media_preview::MediaPreviewService>,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
     provider_catalogs_auth_fingerprints:
         Arc<RwLock<Option<orbit_providers::ProviderAuthFingerprints>>>,
@@ -699,6 +700,7 @@ impl DaemonRuntime {
             composer_draft_sync_supported: true,
             supports_rich_side_sessions: true,
             supports_exact_create_mode: true,
+            supports_media_preview: true,
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
@@ -848,6 +850,7 @@ impl DaemonRuntime {
             task_router,
             push,
             voice: voice::VoiceService::new(home_dir),
+            media_preview: Arc::new(crate::media_preview::MediaPreviewService::new(home_dir)),
             provider_catalogs,
             provider_catalogs_auth_fingerprints: Arc::new(RwLock::new(None)),
             quota_cache: Arc::new(RwLock::new(None)),

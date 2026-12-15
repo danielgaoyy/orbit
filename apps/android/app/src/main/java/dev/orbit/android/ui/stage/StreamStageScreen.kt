@@ -446,7 +446,12 @@ fun StreamStageScreen(
                     initialIndex = 0,
                 )
             } else if (mediaKind != null && currentHostId.isNotBlank()) {
-                val streamUrl = store.resolveMediaUrl(currentHostId, ui.activeCwd, path)?.url
+                val rawStreamUrl = store.resolveMediaUrl(currentHostId, ui.activeCwd, path)?.url
+                val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                    OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                } else {
+                    rawStreamUrl
+                }
                 if (!streamUrl.isNullOrBlank()) {
                     nativeMediaRequest = OrbitNativeMediaRequest(
                         kind = mediaKind,
@@ -2429,7 +2434,12 @@ internal fun StageFileLinkPreviewDialog(
                                 )
                                 androidx.compose.material3.FilledTonalButton(
                                     onClick = {
-                                        val streamUrl = store.resolveMediaUrl(request.hostId, request.cwd, request.path)?.url
+                                        val rawStreamUrl = store.resolveMediaUrl(request.hostId, request.cwd, request.path)?.url
+                                        val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                                            OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                                        } else {
+                                            rawStreamUrl
+                                        }
                                         if (!streamUrl.isNullOrBlank()) {
                                             previewMediaReq = OrbitNativeMediaRequest(
                                                 kind = mediaKind,

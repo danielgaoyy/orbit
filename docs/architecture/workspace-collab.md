@@ -51,9 +51,13 @@ Renaming a session's title or `@handle` must never break existing peer reference
 
 ---
 
-## 6. Barrier-First Subagent Orchestration
+## 6. Reactive Async Wakeup & Wait-Barrier Subagent Orchestration
 
-- **Explicit wait primitive (`orbit_agent(action="wait" | "await")`)**: Accepts `agent_ids`, `wait_mode="all" | "any"`, `timeout_seconds=1..=1800`, `break_on_permission=true`, `break_on_error=false`, `suppress_finish_notifications=true`, and `max_response_chars=200..=16000`. `create_agent`, `send_agent_prompt`, and `spawn_workspace_peer` also expose inline `wait=true`.
+- **Reactive-first async wakeup & anti-polling contract**:
+  - `create_agent`, `send_agent_prompt`, and `spawn_workspace_peer` default to durable async finish notifications (`notify_on_finish=true` for managed callers) and return explicit `next_step` guidance directing callers to end their turn (or continue independent work) rather than polling `status`/`activity` in a loop.
+  - Because Antigravity (`agy`) loads external MCP tools lazily without injecting MCP `initialize.instructions` into context, `driver_supervisor.rs` appends a compact static `<orbit_mcp_orchestration>` directive via `_meta.antigravity.systemPrompt.append` for MCP-enabled non-router Antigravity sessions (preserving Claude `/btw` prompt-cache parity, Codex `developer_instructions`, and generic ACP first-turn prompts).
+  - Active-inspection calls (`get_agent_status`, `get_agent_activity`, `read_peer_context`, `list_agents`, and `workspace_peers` rosters over watched active targets; skipped for `/btw` side read-only tokens) inspect `FinishSubscriptionManager::has_active_watch` and track bounded per-target consecutive polls (`record_active_status_poll`), emitting host/mesh-aware non-polling `next_step` guidance on first peek and escalating to `polling_detected: true` (`poll_count >= 2`) on repeated checks until the target settles, awaits permission, is cancelled/archived, or is awaited via `wait`.
+- **Explicit wait primitive (`orbit_agent(action="wait" | "await")`)**: Accepts `agent_ids`, `wait_mode="all" | "any"`, `timeout_seconds=1..=1800`, `break_on_permission=true`, `break_on_error=false`, `suppress_finish_notifications=true`, and `max_response_chars=200..=16000`. `create_agent`, `send_agent_prompt`, and `spawn_workspace_peer` also expose inline `wait=true` for callers that need an in-turn barrier or run as standalone external MCP clients (`notify_on_finish=false`).
 - **Zero false settles & deadlock-free concurrency**:
   - `send_agent_prompt(wait=true)` captures the target's `latest_seq` baseline before dispatch (`min_settled_seq`), flushes local queues immediately, and returns only after the new turn settles (falling back to async finish notification on timeout unless disabled).
   - Nested subagent waits temporarily yield concurrency slots via `SubagentScheduler::suspend_for_wait`. Non-top-level spawns enforce `OrchestrationConfig.max_subagent_depth` (default `4`, `0` = unlimited), rejecting excess recursion with `subagent_depth_limit_exceeded`.

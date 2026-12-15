@@ -583,3 +583,238 @@ PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生�
 - 两处迁移的函数体和注释逐行一致。主文件 3,724 → 3,253 行，新增子模块 480 行，两文件合计增加 9 行。
 - 四线程定向测试 13 项通过，涵盖自然退出排空、代际游标、重接、繁忙会话输入、流式合并和有积压时的回放。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
 - 冷重接的缺口处理、SQLite 快照和恢复仍待审阅。本批的发布包体积与实机能耗未测。
+
+## 接手批次二十一 · Daemon 启动快照
+
+将启动所需的 SQLite 快照和提示投递核对移到 `driver_supervisor/boot_snapshot.rs`。启动入口先探查 shim 并持久化事件缺口，再读取已确认的游标、核对待投递记录，最后恢复活动轮次和流式片段。快照继续在 Tokio 的阻塞池内读取。生成标识和已持久化游标由 SQLite 在同一事务中读取。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1591–3435 | 缺口验证与原子写入、旧版流式快照、发送回执、启动快照、从已确认游标恢复 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `be7742126e65a3a4d40a333658baea7ca402b9ae` | 77–114、477–585、2010–2592 | 快照结构、完整实现、调用与广播顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 72–88、452–535 | 模块导入、预检查和恢复的调用顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/boot_snapshot.rs` | `9bbebe04bc7042a2703c562dc58f0671e870f656` | 1–585 | 迁移后快照类型与完整加载方法 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 543–574、1460–1479 | SQLite 阻塞池与错误传播 |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 636–750、1260–1338、1421–1448、2100–2187、2535–2617 | 缺口事务、游标代际、兼容修复、历史流式片段 |
+| `crates/orbit-store/src/prompt_queue.rs` | `89005d82d4934d2b0ab3f4695803353da2482a73` | 492–532、864–903、1413–1450 | 待确认、已投递与延迟队列排序 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 24–70、1454–1498 | 回执快照、物理实例标识和保留容量 |
+| `crates/orbit-shim/src/client.rs` | `8fb6212ac7eb54471c16f47d35381804ff2e1c94` | 607–675 | 快照截断后的定向补查和旧版回退 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 22–57、1175–1295、2505–2620 | 从截断快照之外恢复已投递和延迟提示的测试 |
+
+- 原始 supervisor 审阅累计 3,724/3,724 行。本次主文件 3,253 → 2,677 行，新增快照模块 585 行，共增加 9 行。源码对照验证快照加载方法与调用代码一致，改动为模块导入、可见性和字段换行。
+- 依赖提交 `7fd32f4e` 的 daemon 库四线程全套测试为 657 通过、1 项交互式登录跳过。快照拆分后的 8 个定向回归全部通过，覆盖已投递及延迟提示、流式片段恢复、权限记录、旧版快照、回执溢出与发送中断。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
+- SQLite 恢复函数及迁移的整份源码尚待审阅。本批未测发布包体积、设备内存和能耗。
+
+## 合入记录 · Driver 事件处理
+
+PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0` 的代码树与受测提交 `7fd32f4e` 一致。启动快照提交移到该合并点，移植前后代码树一致。
+
+## Linux CLI 体积对照
+
+使用 x86_64 Linux GNU 目标的 Cargo release 配置。候选 `aa51f318` 以 `cargo build --locked --release -p orbit-cli` 构建，用 `stat` 读取原始体积，压缩口径为 `gzip -n -9 -c`。临时 `ORBIT_HOME` 下运行候选 `orbit doctor`，退出码为 0。
+
+| 提交 | 版本 | 原始字节 | gzip 字节 | SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| `d5fd60e9` | 0.15.25 | 53,799,360 | 18,498,268 | `2d88a29b8d43684bb2ed9828ded969a42f2c0b3d3e05d39326bedf01f54afdf4` |
+| `aa51f318` | 0.15.27 | 53,915,584 | 18,551,473 | `4fe8003f39b77ce2ce5a471c91a85803b8dc45645772e0938eff8745f6bd1954` |
+
+这段提交区间包含 v0.15.26 和 v0.15.27 的上游变更。原始二进制增加 116,224 字节（0.216%），gzip 增加 53,205 字节（0.288%）。正式 Linux musl 包、其他平台发布包和设备能耗仍待对照。
+
+## 接手批次二十二 · SQLite 帧缺口写入
+
+将运行中发现的单条缺口和冷重接时发现的批量缺口交给同一个 SQLite 写入方法。两条路径共用摘要规范化、快照编码和重复记录的元数据补全。批量路径仍使用一个 IMMEDIATE 事务和同一个时间戳，只返回新增记录，写入错误向上传播。生产代码净减 30 行，SQLite 表、列和对外接口保持原样。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 1–3423（累计） | 摘要和三态快照、代际游标、缺口记录及事务化修复、活动轮次判定、流式片段恢复与回放检查点 |
+| `crates/orbit-store/src/shim_recovery.rs` | `a8ff88392bb8af4203f13857b1b143b6ba90e94d` | 571–673 | 共用写入方法、单条连接和批量事务调用 |
+| `crates/orbit-store/src/migrations.rs` | `7f01310df4a4a241ad24235ec010382f7f8b3902` | 641–740 | 旧版摘要补全、筛除重复摘要、缺口快照列与相邻迁移 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 557–682 | 运行中设置轮次写入边界、编码证据、写入缺口后才推进检查点 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 1840–1912 | 重接时先提交缺口，再进入后续恢复 |
+
+- Store 库 122 项通过。Daemon 的 R28–R32 五组定向回归通过，覆盖缺口写入失败后的恢复、同实例摘要校验和旧版流式前缀保护。两个包的严格 Clippy、格式、文档索引、版本和差异检查通过。
+- PR #273 保留为 daemon 恢复模块的草稿。新批次先在本地提交，汇总启动、重接、缺口及未完成轮次恢复的验证后一起更新 PR。
+
+## 接手批次二十三 · SQLite 恢复模块
+
+按事务职责拆出 shim 游标与进程标识、帧缺口与原子重建、回放检查点与未刷盘尾部三个模块。轮次与流式片段的查询保留在原文件。对外导出的类型和方法保留原入口。十段迁移前后的代码逐字节一致。主文件由 3,393 行减至 1,767 行，本次增加 41 行模块声明、导入及边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/shim_recovery.rs` | `a8ff88392bb8af4203f13857b1b143b6ba90e94d` | 1–3393 | 原实现与拆分前完整源块 |
+| `crates/orbit-store/src/shim_recovery.rs` | `8643a0a2b52e54d87fecf96fc498bc627365b6da` | 1–1767 | 导出与保留的轮次及片段恢复实现 |
+| `crates/orbit-store/src/shim_recovery/cursor.rs` | `bc98b84bf1c2a2eec769e9b02180d8393b41bc18` | 1–328 | 代际和进程绑定、连续游标及关联清理 |
+| `crates/orbit-store/src/shim_recovery/frame_gaps.rs` | `744f5a6c7ad4e7159ebd778dcf179a8b6a609a98` | 1–1035 | 缺口证据、持久化和原子重建 |
+| `crates/orbit-store/src/shim_recovery/replay.rs` | `b4540a65c8414611f382a0f1c101ddb113f4feef` | 1–304 | 回放检查点、清理标记、尾部补写 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 3200–3395 | 缺口恢复事务提交后才广播、解除写入边界和清理已确认日志 |
+
+- Store 库 122 项通过。Daemon 的 R14–R34 共 22 组回归通过，涵盖有积压时的退出排空、跨代际重接、发送回执缺失、旧版前缀保留、控制操作和崩溃恢复。格式、文档索引、版本和差异检查通过。
+
+## 接手批次二十四 · Daemon 启动与重接恢复
+
+将 shim 探测、回执核对、回放证据审核和驱动恢复状态组装移入 `driver_supervisor/reattach.rs`。启动入口依次调用 shim 探测、SQLite 快照加载和驱动状态恢复。重接阶段先持久化帧缺口，再核对待投递提示，最后合并流式片段并恢复游标。对照检查两个函数和三个数据类型的源码，只调整了模块可见性。启动入口的三个调用及其前后顺序逐字节一致。主文件由 2,677 行降至 896 行，本批增加 7 行模块边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 82–112、460–562、907–2658 | 原数据类型、启动调用和完整重接实现 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `a9be1ada88c15e9b883ce712ba83445bc49f56b0` | 77–82、434–538 | 模块入口、启动阶段排序和状态传递 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/reattach.rs` | `8feb228a80ad888e556a1f8ae85abd64d29f4ae5` | 1–1788 | shim 实例校验、提示回执、帧证据、流式片段和控制状态恢复 |
+
+- Daemon 库四线程全套 657 项通过，1 项交互式登录测试跳过。Store 库 122 项通过。严格 Clippy 覆盖两个包的全部目标。格式、文档索引、版本和差异检查通过。
+- 同口径 Linux GNU CLI release 原始体积 53,913,792 字节，`gzip -n -9 -c` 为 18,552,364 字节，SHA-256 为 `f360a60935d9a019099d5caa996a36a1b25c2ff8b04ded4902141485be4d6a02`。临时 `ORBIT_HOME` 的 `orbit doctor` 退出码为 0。相对同版本启动快照候选 `aa51f318`，原始体积减少 1,792 字节，gzip 体积增加 891 字节。正式发布包、其他平台、跨版本升级和设备内存与能耗继续按计划验收。
+
+## 接手批次二十五 · Claude 后台任务
+
+把 Claude 的后台命令、定时器和子代理事件移入 `claude/background_tasks.rs`。系统帧入口按原有事件名调用启动、更新和完成处理。完成处理先更新工具缓存及任务映射，再发送结束事件，并根据当前轮次与剩余任务更新 Waiting 或 Idle。四个测试随对应实现迁移，mock shim 到 actor 的测试保留在原测试模块。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 744–772、829–855、874–1066、2435–2646、6112–6134、6661–6838、7723–7745、9447–9508、10286–10362 | 基线任务状态、重接恢复、等待统计和四项测试 |
+| `crates/orbit-providers/src/claude.rs` | `8f684031857418b85de714c9c69dde21406ee3b4` | 749–777、834–860、879–1071、2435–2646、3310–3334、3604–3630、5498–5520、6047–6224、7067–7089、8612–8673、8856–8932 | 当前事件处理、失败轮次收尾、重接时状态恢复及迁移前测试 |
+| `crates/orbit-providers/src/claude.rs` | `a7c0d33af12dcd44889d583c51759c859a678411` | 35–45、2188–2190 | 模块导入和系统帧转发 |
+| `crates/orbit-providers/src/claude/background_tasks.rs` | `9d14d2ca821d18ac0a5da96edff4fc8554c98483` | 1–508 | 分类、状态恢复、更新、完成和等待汇总 |
+| `crates/orbit-providers/src/claude/background_tasks/tests.rs` | `ed6f4c69b9727c9112f576ae7b7d56b56b195a7b` | 1–345 | 重启后后台命令与子代理完成、分类、缓存上限、等待统计 |
+
+主文件从 8,933 行降至 8,109 行，模块声明、方法签名及相关接线增加 29 行。五个辅助函数的主体逐字节一致，三组事件分支与四个测试对照了迁移前后的缩进及格式。Provider 库 300 项全部通过，含四项迁移测试和 mock shim 后台任务唤醒回归。Provider 严格 Clippy、格式、文档索引、版本和差异检查通过。本批纳入 Claude 驱动功能模块继续验收。
+
+## 接手批次二十六 · Claude 会话启动
+
+在 `claude/launch.rs` 集中构建启动参数、管理会话的 MCP 配置文件、选择新建或恢复或分叉路径，以及启动独立 shim 和完成初始化握手。Actor 继续负责会话运行和失败后的恢复决策。Daemon 在尝试重接之前采集 MCP 配置快照，待恢复完成后只回收无活跃会话持有的配置。四段生产代码对照后仅有两项声明的模块可见性调整。六个测试随配置和启动逻辑迁移，其中一处调用参数由格式化工具重新换行。主文件由 8,109 行降至 7,140 行，模块接线和测试导入共增加 29 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 35–257、321–424、469–707、4533–4578、6227–6238、6343–6363、6365–6390、6419–6439、6882–6996、6998–7156 | 基线配置生命周期、启动参数、会话启动及测试 |
+| `crates/orbit-providers/src/claude.rs` | `a7c0d33af12dcd44889d583c51759c859a678411` | 46–268、332–435、480–718、2042–2149、3463–3508、5049–5144、5249–5269、5271–5296、5325–5345、5567–5681、5683–5841 | 原实现、Actor 的分叉失败处理和迁移前测试 |
+| `crates/orbit-providers/src/claude.rs` | `361509d01b81999cd6e60cdafd54ce3f8f021bc1` | 24–49 | 模块导入与原入口导出 |
+| `crates/orbit-providers/src/claude/launch.rs` | `445c99389ea0da4dac7a53f1467a2cc0ff2e4457` | 1–637 | 配置生成及清理、启动参数、shim 和初始化握手 |
+| `crates/orbit-providers/src/claude/launch/tests.rs` | `7c78e15a728966e21df66ca7cfda9ce2eeae7651` | 1–361 | 启动分支、参数、MCP 文件内容及回收 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 1638–1674 | Daemon 启动时保护重接会话的 MCP 配置 |
+
+Provider 库四线程全套 300 项通过，严格 Clippy 覆盖全部目标。格式、文档索引、版本和差异检查通过。Claude 模型目录、运行期帧处理及跨平台验收留在本功能模块内继续推进。
+
+## 接手批次二十七 · Claude 模型发现
+
+将模型清单、CLI 初始化响应解析、版本筛选和快速模式能力判断集中到 `claude/catalog.rs`。发现顺序仍是 CLI 初始化、版本探测、内置清单。快速模式优先使用缓存的实时能力，再查内置清单。对照基线和拆分前代码，生产逻辑只有解析函数的模块可见性调整。原快速模式测试中的控制帧断言和模型能力断言各自归入对应实现。主文件由 7,140 行降至 6,496 行，模块和测试边界共增加 19 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 295–319、5605–6110、6393–6417、7748–7840 | 基线模型发现及测试 |
+| `crates/orbit-providers/src/claude.rs` | `361509d01b81999cd6e60cdafd54ce3f8f021bc1` | 86–110、3923–4428、4627–4652、5439–5532 | 拆分前的模型实现及测试 |
+| `crates/orbit-providers/src/claude.rs` | `c914d575622e6dc0f7adfae05e79aa39aaa75c96` | 35–49、4096–4103 | 模型目录导出与控制帧测试 |
+| `crates/orbit-providers/src/claude/catalog.rs` | `1b30eec3f15e555d416d191df1b4fd4f9bad857c` | 1–546 | 模型清单、探测顺序、默认模型与推理强度 |
+| `crates/orbit-providers/src/claude/catalog/tests.rs` | `8ebd15f0ac82039f692804e9e3b30c2cd3eaa78c` | 1–117 | 快速模式、重复模型合并和默认配置 |
+| `crates/orbit-providers/src/lib.rs` | `403a198dd33f82d0e48a03cab56db31f3983a281` | 750–764、775–800、828–841、960–984 | 跨 Provider 模型发现和快速模式能力选择 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。继续在 Claude 驱动模块内审阅会话迁移、账号探测和运行期帧处理。
+
+## 接手批次二十八 · Claude 账号槽位会话迁移
+
+将 Claude 会话记录的 JSONL 迁移集中到 `claude/transfer.rs`。迁移校验记录中的工作目录、移除思考块、重接父记录，并报告是否存在未结束的工具调用。Daemon 据此决定沿用会话还是交接上下文，回退时清理目标槽位中新导入的会话记录。生产代码逐字节匹配基线和拆分前版本，既有测试只调整模块导入和缩进。主文件由 6,496 行降至 6,200 行，模块边界和导入共增加 14 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 5272–5484、9363–9445 | 基线会话迁移和跨槽位测试 |
+| `crates/orbit-providers/src/claude.rs` | `c914d575622e6dc0f7adfae05e79aa39aaa75c96` | 3566–3778、6232–6314 | 原迁移实现和测试 |
+| `crates/orbit-providers/src/claude.rs` | `7f205ce9f34992885c3ed12a8221318344faf6c5` | 35–52 | 模块接线与公开导出 |
+| `crates/orbit-providers/src/claude/transfer.rs` | `4c0fc95890d5cbbd8ed26dc64e89baaca8b8f66b` | 1–223 | 工作目录校验、记录转换、临时文件写入与改名 |
+| `crates/orbit-providers/src/claude/transfer/tests.rs` | `caff5562511075a56a63a7ce4bb72e8a43c7ef1d` | 1–87 | 目录编码冲突、思考块过滤、父记录和工具循环 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4159–4230 | 槽位迁移决策、回退与存储更新 |
+
+Provider 库四线程全套 301 项通过，含迁移回归。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## 接手批次二十九 · Claude 账号与配额
+
+将只读账号识别、凭证读取、配额探测和钥匙串回退缓存集中到 `claude/account.rs`。账号识别复用配额和凭证监听已有的默认配置目录解析函数。对照两个旧目录解析分支，环境变量、用户目录和当前目录的回退顺序一致。生产代码其余部分逐字节匹配，原测试的两处调用在移动后由格式化工具重新换行。主文件由 6,200 行降至 5,619 行，模块与导入共增加 5 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 4945–5270、5486–5593、8857–9005 | 基线账号和配额实现、凭证测试 |
+| `crates/orbit-providers/src/claude.rs` | `7f205ce9f34992885c3ed12a8221318344faf6c5` | 3241–3675、5693–5841 | 原账号识别、配置目录解析、配额探测、钥匙串策略和测试 |
+| `crates/orbit-providers/src/claude.rs` | `90aed75dcbacb83fb8f484670d1d53d5ec5929a8` | 31–43、3254–3261 | 模块接线、原入口和测试导入 |
+| `crates/orbit-providers/src/claude/account.rs` | `6fd2b86eaa49a5eff0f702c3fb64a88095e0dc78` | 1–436 | 账号身份和只读配额探测 |
+| `crates/orbit-providers/src/claude/account/tests.rs` | `3d86377d9df1e759bef0a5d69f46b915404217d6` | 1–150 | 本地凭证优先、钥匙串启用条件、失败退避及失效 |
+| `crates/orbit-providers/src/auth_fingerprint.rs` | `04a5d650c830bc8cadd05be27c1e65c165ebd028` | 412–437 | 默认凭证身份指纹和监听目录 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `8b064e24db00703fcbdb1abdb694d8151ff828c2` | 1038–1062 | 默认身份变化后清理配额和模型缓存 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。真实账号、macOS 钥匙串及电量对照留给整体验收。
+
+## 接手批次三十 · Claude 流式输出与工具结果
+
+将文本和思考片段、助手消息及工具结果的解析放入 `claude/streaming.rs`。Actor 入口先确认帧归属及重接轮次，再调用相应处理方法。流式片段读取已有前缀并按帧序号去重。助手消息分别处理主轮次用量和子代理时间线。工具结果更新工具缓存，再发出完成或后台运行事件。与拆分前比较，三个方法只调整可见性，两个辅助函数逐字节一致。与原始基线的差异集中在前序批次已更新的用量字段。主文件由 5,619 行降至 5,215 行，本批增加 14 行模块边界和导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 2702–3083、4922–4943 | 基线帧处理和输出提取 |
+| `crates/orbit-providers/src/claude.rs` | `90aed75dcbacb83fb8f484670d1d53d5ec5929a8` | 1348–1462、1662–2042、3221–3242 | Actor 帧归属、原解析实现和输出辅助函数 |
+| `crates/orbit-providers/src/claude.rs` | `67a09d3c26937153c656a4bf6696d3a139974f66` | 30–55、1348–1462 | 模块接线和调用顺序 |
+| `crates/orbit-providers/src/claude/streaming.rs` | `6199d1d704b85eb728cc9319a295aa66e62423f1` | 1–418 | 流块、主轮次、子代理输出、工具完成与后台状态 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。控制回执与轮次结果的审阅另记台账。
+
+## 接手批次三十一 · Claude 轮次结果
+
+将最终结果帧的轮次收尾移入 `claude/result.rs`。流式输出仍由 Actor 的帧入口确定归属。最终结果处理先归集用量和投递回执，再决定恢复历史轮次、恢复挂起的活动轮次或继续队列，最后发出等待或结束状态。相对拆分前的方法只调整了可见性，相对原始基线的实现差异来自已经记录的分步用量累计和回报。主文件由 5,215 行降至 5,023 行，总计增加 10 行模块边界和导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 3297–3484 | 基线轮次结果 |
+| `crates/orbit-providers/src/claude.rs` | `67a09d3c26937153c656a4bf6696d3a139974f66` | 1875–2061 | 拆分前的结果处理 |
+| `crates/orbit-providers/src/claude.rs` | `de0a2eaee8d0f68395c0b55ebba01d323f3add6c` | 2150–2304 | 重接等待、活动轮次恢复、帧归属、退出和回执重试 |
+| `crates/orbit-providers/src/claude/result.rs` | `e4e3e2e3990633a8f6cf0946c738cdd2d704c78b` | 1–202 | 用量、历史帧、轮次完成和队列交接 |
+
+Provider 库四线程全套 301 项通过，严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## 接手批次三十二 · Claude 运行时设置与回执
+
+集中运行时设置的请求构造、批次投递及回执处理。模式、模型、推理力度、Fast Mode 按原顺序提交。回执按待完成的计划审批、在线设置批次、早期 Fast Mode 请求、重接后的控制请求依次匹配。模式映射同时服务启动和运行时设置。自动对照确认移动的九个生产定义和两个测试仅有可见性变化。入口文件由 5,023 行降至 4,554 行，本批增加 18 行模块边界和导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `de0a2eaee8d0f68395c0b55ebba01d323f3add6c` | 54–131、263–297、618–726、1083–1105、1659–1869、2136–2150、2286–2317、2857–2865、3651–3661 | 原设置请求、模式映射和回执 |
+| `crates/orbit-providers/src/claude/control.rs` | `d362f998c79503033894b7af34d4be0774998208` | 1–487 | 设置批次、计划审批回执、兼容路径和请求格式测试 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## 接手批次三十三 · Claude 工具权限与提问
+
+将权限请求解析、授权决定、计划审批和提问回填集中到 `claude/permissions.rs`。保留控制请求的帧序号判重。普通权限决定仍在 shim 写入成功后登记解决状态，计划批准仍等待权限模式回执。中断清理和审批后的状态选择沿用原顺序。自动对照验证请求内容与状态更新一致，三处提前结束计划审批的返回由命令入口的 `true` 移至子方法的 `return`，命令循环继续运行。入口文件由 4,554 行降至 4,093 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `1ef6954900cc7d8a19b7e1fb79093f45c1dbe0dc` | 54–74、261–326、882–1072、1209–1234、1583–1630、1870–2105 | 拆分前的权限状态、命令、帧接线和重接恢复 |
+| `crates/orbit-providers/src/claude.rs` | `dc67aa98989d9165344d6316f3bdad9e8c7b83c8` | 817–848、985–1011 | 权限命令和相关帧的分发 |
+| `crates/orbit-providers/src/claude/permissions.rs` | `15d8961e4fe2b236b35012e03b00b84061d4fbfe` | 1–513 | 请求解析、计划确认、回复和状态更新 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## Daemon 与 SQLite 恢复里程碑合入
+
+PR #273 的 13 项检查均通过，包括 Rust 全套、四组 E2E、桌面前端、macOS Tauri、Windows、Android、HarmonyOS 及两项 iOS 检查。初次运行未分配到 iOS runner，两项检查于 GitHub Actions 运行 `49541562575` 的重试通过。2026 年 12 月 15 日以 `d91f491e` 合入 `main`，合入文件树与通过 CI 的 `df063e42` 一致，均为 `ab7489ab69014288c68464d600091785b95e931f`。Claude 驱动的独立提交从该合入点继续。
+
+## 接手批次三十四 · Claude 驱动回归测试
+
+将十项现有测试移至独立文件。启动与输入帧测试使用共用启动配置，控制场景覆盖模型、推理力度、Fast Mode 和权限，轮次场景覆盖排队、连续插话、中断、后台唤醒和重接。六份相同的 shim 标准输出帧写入合为一份。对照验证测试输入、断言与平台条件一致。格式化工具在一处匹配分支为 `break` 补上了代码块。入口文件由 4,093 行降至 1,749 行，总源代码减少 60 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `dc67aa98989d9165344d6316f3bdad9e8c7b83c8` | 1749–2167 | 两套启动配置、启动测试及 Fast Mode 回执场景 |
+| `crates/orbit-providers/src/claude/tests.rs` | `401ef4c778065c7c26f8a3c135c3e1af5f25c73a` | 1–212 | 共享配置、shim 帧写入和启动断言 |
+| `crates/orbit-providers/src/claude/tests/control.rs` | `716054afe32460f32d2eb2914cf169867c51c7a8` | 671–688 | 复核格式化后的权限等待断言 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。迁移测试的完整逐行审阅继续记入驱动台账。
+
+## Claude 驱动模块复核
+
+当前驱动入口保留 Actor 状态、命令和帧路由，以及 shim 启动后的恢复和事件循环。读完入口及迁移后的回归场景。排队回执和实际写入回执分别触发。重接时根据帧边界恢复已有轮次后再归属帧。历史回放期间暂存仍在运行的前台轮次，并在回放结束后恢复。启动回退会清理进程级用量追踪，并在新会话重送首次提示。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `b9a610c9eb897c1d72737b2462807252c7e42035` | 1–1749 | 驱动入口、投递与回执顺序、恢复和重放、退出及工具详情 |
+| `crates/orbit-providers/src/claude/tests/control.rs` | `716054afe32460f32d2eb2914cf169867c51c7a8` | 1–968 | 设置兼容、提示排队、审批顺序、中断及 FullAccess 的提问和计划审批 |
+| `crates/orbit-providers/src/claude/tests/turns.rs` | `c7f0bc35d3721ed08ebcdf3586aed75b14a8c883` | 1–1104 | 轮次队列、用户连续插话、后台唤醒、重接帧去重与旧数据隔离 |
+
+相对 `d91f491e`，驱动入口由 8,933 行降至 1,749 行。将入口和新增模块的非测试部分合计，生产源码由 5,521 行增至 5,682 行，含导入、注释和空行。目录划分增加了 161 行生产源码，测试去除了五份重复的帧写入实现。
+
+模块验收中，Provider 库 301 项和 CLI `e2e_pitfall_regressions` 23 项通过，Provider 全目标严格 Clippy 通过。CLI 回归使用隔离的 `ORBIT_HOME` 和四个测试线程，测试程序用时 34.41 秒。
+
+在 x86_64 Linux GNU 上使用 Rust 1.100.1 和 `cargo build --release --locked -p orbit-cli --bin orbit` 构建 `e7e65105`。CLI 原始体积 53,934,400 字节，`gzip -n -9 -c` 为 18,561,457 字节，SHA-256 为 `3053fd03eedea2e97b69570fab7f718556614bc7a1e0d708c980283da99e9d32`。相对同版本 daemon 恢复里程碑的测量，分别增加 20,608 字节和 9,093 字节。全新 `ORBIT_HOME` 下的 `orbit doctor` 退出码为 0。设备内存、能耗和正式发布包留待相应平台验收。

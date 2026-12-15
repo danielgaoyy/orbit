@@ -899,6 +899,7 @@ mod checked_tests {
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         };
         for _ in 0..2 {

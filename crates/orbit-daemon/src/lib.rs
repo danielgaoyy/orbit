@@ -36,6 +36,7 @@ pub mod lsp;
 pub mod manager;
 pub mod mcp;
 pub mod mcp_servers;
+pub(crate) mod media_preview;
 mod memory;
 pub mod messaging;
 pub mod permission_rules;

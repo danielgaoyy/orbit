@@ -206,6 +206,7 @@ impl OrbitAppCore {
                         request_composer_drafts_after_welcome = true;
                     }
                     state.supports_rich_side_sessions = host.supports_rich_side_sessions;
+                    state.supports_media_preview = host.supports_media_preview;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     if !host.available_providers.is_empty() {
                         state.available_providers = host.available_providers;

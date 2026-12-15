@@ -8,12 +8,14 @@
 mod cache;
 mod download;
 mod http;
+mod lanes;
 mod remote;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::TcpListener;
@@ -22,8 +24,11 @@ use uuid::Uuid;
 use crate::app_core::OrbitAppCore;
 use crate::contract::MediaUrlView;
 
-use cache::{ChunkLruCache, InMemoryMediaCache, RemoteMediaMetaCache};
+use cache::{ChunkCacheKey, ChunkLruCache, InMemoryMediaCache, RemoteMediaMetaCache};
 use http::accept_loop;
+use lanes::MediaLanePool;
+pub(crate) use lanes::MediaLaneRelayTarget;
+use remote::InflightChunkRx;
 
 const MAX_TICKETS: usize = 2048;
 
@@ -47,15 +52,20 @@ pub(crate) struct MediaServerState {
     inner: Mutex<Option<MediaServerInner>>,
     /// Per-host fallback flag when a connected legacy daemon rejects `ReadMediaRange`.
     legacy_fallback_hosts: Mutex<HashMap<String, bool>>,
-    /// In-memory cache of recently fetched small remote files (used when `cache_dir` is None,
-    /// e.g. in-memory test cores, and as a zero-syscall fast path for repeated thumbnail->lightbox).
+    /// In-memory cache of recently fetched small remote files & previews (zero-syscall fast path).
     mem_cache: Mutex<InMemoryMediaCache>,
-    /// Bounded 1 MiB chunk-level LRU cache keyed by `(cache_key, etag, chunk_idx)` so `<video>`
+    /// Bounded 96 MiB chunk-level LRU cache keyed by `(cache_key, etag, chunk_idx)` so `<video>`
     /// range probes, scrubbing, and replays hit RAM in 0ms without re-fetching over Relay.
     chunk_cache: Mutex<ChunkLruCache>,
+    /// Single-flight map coalescing concurrent remote chunk reads for the exact same chunk key.
+    inflight_chunks: Mutex<HashMap<ChunkCacheKey, InflightChunkRx>>,
     /// Short-lived remote media metadata cache `(mime_type, etag, total_size)` to eliminate
     /// redundant size-probe RTTs on suffix ranges and rapid `<video>` Range bursts.
     meta_cache: Mutex<RemoteMediaMetaCache>,
+    /// Lazy 2-lane dedicated E2EE Relay tunnel pool isolating media transfers from control traffic.
+    lanes: Arc<MediaLanePool>,
+    /// Monotonic local stream identifier used to cancel orphaned remote reads on seek/close.
+    next_stream_id: AtomicU64,
 }
 
 impl MediaServerState {
@@ -66,8 +76,20 @@ impl MediaServerState {
             legacy_fallback_hosts: Mutex::new(HashMap::new()),
             mem_cache: Mutex::new(InMemoryMediaCache::default()),
             chunk_cache: Mutex::new(ChunkLruCache::default()),
+            inflight_chunks: Mutex::new(HashMap::new()),
             meta_cache: Mutex::new(RemoteMediaMetaCache::default()),
+            lanes: Arc::new(MediaLanePool::default()),
+            next_stream_id: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn next_stream_id(&self) -> u64 {
+        let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 { 1 } else { id }
+    }
+
+    pub(crate) fn invalidate_host_media_lanes(&self, host_id: &str) {
+        self.lanes.invalidate_host(host_id);
     }
 
     pub(crate) fn clear_host_legacy_fallback(&self, host_id: &str) {

@@ -8,6 +8,8 @@ import { cn } from "@/lib/utils";
 
 export interface ImageLightboxItem {
   url: string;
+  /** Optional instant preview URL displayed at 0ms while full-resolution `url` loads in background. */
+  previewUrl?: string | null;
   label: string;
   path?: string | null;
   hostId?: string;
@@ -44,12 +46,45 @@ export const ImageLightbox = memo(function ImageLightbox({
   const [activeIndex, setActiveIndex] = useState(initialIndex);
   const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const loadedFullUrlsRef = useRef<Set<string>>(new Set());
+  const [, setFullUpgradeTick] = useState(0);
 
   const count = items.length;
   const safeIndex = count > 0 ? Math.min(Math.max(activeIndex, 0), count - 1) : 0;
   const current = count > 0 ? items[safeIndex] : null;
   const hasGallery = count > 1;
   const isOpen = open && current !== null;
+
+  const needsProgressiveUpgrade = Boolean(
+    isOpen &&
+      current &&
+      current.previewUrl &&
+      current.previewUrl !== current.url &&
+      !loadedFullUrlsRef.current.has(current.url),
+  );
+
+  useEffect(() => {
+    if (!needsProgressiveUpgrade || !current) return;
+    const fullUrl = current.url;
+    let cancelled = false;
+    const preloader = new Image();
+    preloader.decoding = "async";
+    preloader.onload = () => {
+      if (cancelled) return;
+      loadedFullUrlsRef.current.add(fullUrl);
+      setFullUpgradeTick((n) => n + 1);
+    };
+    preloader.src = fullUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [needsProgressiveUpgrade, current]);
+
+  const activeImageSrc = current
+    ? needsProgressiveUpgrade && current.previewUrl
+      ? current.previewUrl
+      : current.url
+    : "";
 
   const {
     zoom,
@@ -231,10 +266,16 @@ export const ImageLightbox = memo(function ImageLightbox({
             {current && (
               <img
                 ref={imgRef}
-                src={current.url}
+                src={activeImageSrc}
                 alt={current.label}
                 draggable={false}
                 onClick={handleImageClick}
+                onError={() => {
+                  if (needsProgressiveUpgrade) {
+                    loadedFullUrlsRef.current.add(current.url);
+                    setFullUpgradeTick((n) => n + 1);
+                  }
+                }}
                 {...pointerHandlers}
                 style={transformStyle}
                 className={cn(

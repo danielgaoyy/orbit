@@ -331,10 +331,82 @@ export function resolveRelativeMediaPath(rawPath: string, baseFilePath?: string 
   return resolvePathAgainstBase(clean, baseFilePath).direct;
 }
 
+const LOOPBACK_MEDIA_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/m\//i;
+
+export type MediaUrlVariant =
+  | { kind: "image-preview"; maxEdge?: number; quality?: number }
+  | { kind: "video-poster"; maxEdge?: number }
+  | { kind: "video-stream-preview" };
+
+export function isLoopbackMediaUrl(url: string | null | undefined): boolean {
+  return Boolean(url && LOOPBACK_MEDIA_URL_RE.test(url));
+}
+
+/**
+ * Derive a fast-preview, video-poster, or fast-stream URL from an Orbit loopback `/m/` URL.
+ * External `https://`, `data:`, and `blob:` URLs are returned unchanged (or `null` for
+ * `video-poster`, since external hosts do not implement Orbit's `?poster=1` endpoint).
+ */
+export function buildMediaVariantUrl(
+  url: string | null | undefined,
+  variant: MediaUrlVariant,
+): string | null {
+  if (!url) return null;
+  if (!LOOPBACK_MEDIA_URL_RE.test(url)) {
+    return variant.kind === "video-poster" ? null : url;
+  }
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.delete("preview");
+    parsed.searchParams.delete("poster");
+    parsed.searchParams.delete("stream");
+    parsed.searchParams.delete("w");
+    parsed.searchParams.delete("q");
+    parsed.searchParams.delete("download");
+    switch (variant.kind) {
+      case "image-preview": {
+        parsed.searchParams.set("preview", "1");
+        if (variant.maxEdge != null) {
+          parsed.searchParams.set("w", String(Math.round(variant.maxEdge)));
+        }
+        if (variant.quality != null) {
+          parsed.searchParams.set("q", String(Math.round(variant.quality)));
+        }
+        break;
+      }
+      case "video-poster": {
+        parsed.searchParams.set("poster", "1");
+        if (variant.maxEdge != null) {
+          parsed.searchParams.set("w", String(Math.round(variant.maxEdge)));
+        }
+        break;
+      }
+      case "video-stream-preview": {
+        parsed.searchParams.set("stream", "preview");
+        break;
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return variant.kind === "video-poster" ? null : url;
+  }
+}
+
 export function appendDownloadQueryParam(url: string): string {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/m\//i.test(url)) return url;
-  if (/[?&]download=1(?:&|$)/i.test(url)) return url;
-  return url.includes("?") ? `${url}&download=1` : `${url}?download=1`;
+  if (!LOOPBACK_MEDIA_URL_RE.test(url)) return url;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.delete("preview");
+    parsed.searchParams.delete("poster");
+    parsed.searchParams.delete("stream");
+    parsed.searchParams.delete("w");
+    parsed.searchParams.delete("q");
+    parsed.searchParams.set("download", "1");
+    return parsed.toString();
+  } catch {
+    if (/[?&]download=1(?:&|$)/i.test(url)) return url;
+    return url.includes("?") ? `${url}&download=1` : `${url}?download=1`;
+  }
 }
 
 export function downloadBlobUrl(url: string, filename: string): void {

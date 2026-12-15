@@ -303,12 +303,14 @@ export interface UserPromptPresentation {
 
 export interface PromptImagePreviewTarget {
   url: string;
+  previewUrl?: string | null;
   label: string;
   path: string | null;
   hostId: string;
   cwd: string;
   gallery?: ReadonlyArray<{
     url: string;
+    previewUrl?: string | null;
     label: string;
     path?: string | null;
     hostId?: string;

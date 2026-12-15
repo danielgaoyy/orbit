@@ -2723,6 +2723,8 @@ impl OrbitAppCore {
                 h.applied_workspace_scripts_request_ids.clear();
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
+                h.supports_media_preview = false;
+                self.media_server.invalidate_host_media_lanes(host_id);
                 reset_host_composer_draft_session_state(h);
                 h.session_gen = h.session_gen.wrapping_add(1);
                 let _ = h.session_gen_tx.send(h.session_gen);

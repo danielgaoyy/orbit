@@ -571,10 +571,14 @@ pub(crate) fn classify_wire_rpc(req: &WireMessage) -> RpcAccessPolicy<'_> {
         WireMessage::AskSideQuestion(r) => RpcAccessPolicy::MasterOnly {
             request_id: Some(r.request_id),
         },
+        WireMessage::ReadMediaPreview(r) => RpcAccessPolicy::MasterOnly {
+            request_id: Some(r.request_id),
+        },
 
         // Master-only fire-and-forget / streaming frames without a `request_id`
         WireMessage::SyncComposerDraft { .. }
         | WireMessage::ListComposerDrafts
+        | WireMessage::CancelMediaStream { .. }
         | WireMessage::PeerBridgeData { .. }
         | WireMessage::PeerBridgeClosed { .. }
         | WireMessage::PreviewTunnelData { .. }

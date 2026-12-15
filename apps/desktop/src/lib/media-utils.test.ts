@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   appendDownloadQueryParam,
+  buildMediaVariantUrl,
   detectAttachmentModality,
   normalizeMediaPathInput,
   resolveRelativeMediaPath,
@@ -79,5 +80,37 @@ describe("media-utils path normalization, relative resolution & download URLs", 
     assert.equal(detectAttachmentModality("scan.tiff"), "image");
     assert.equal(detectAttachmentModality("capture.avi"), "video");
     assert.equal(detectAttachmentModality("demo.ogv"), "video");
+  });
+
+  it("builds loopback preview, poster, and fast-stream URLs while leaving external URLs untouched", () => {
+    const base = "http://127.0.0.1:54321/m/tok/tid/overview.png";
+    assert.equal(
+      buildMediaVariantUrl(base, { kind: "image-preview", maxEdge: 1280, quality: 82 }),
+      "http://127.0.0.1:54321/m/tok/tid/overview.png?preview=1&w=1280&q=82",
+    );
+    assert.equal(
+      buildMediaVariantUrl(`${base}?r=2`, { kind: "video-poster", maxEdge: 960 }),
+      "http://127.0.0.1:54321/m/tok/tid/overview.png?r=2&poster=1&w=960",
+    );
+    assert.equal(
+      buildMediaVariantUrl(`${base}?preview=1&w=640`, { kind: "video-stream-preview" }),
+      "http://127.0.0.1:54321/m/tok/tid/overview.png?stream=preview",
+    );
+    // Download strips preview/stream params so user always gets untouched original
+    assert.equal(
+      appendDownloadQueryParam(`${base}?preview=1&w=1280&q=82`),
+      "http://127.0.0.1:54321/m/tok/tid/overview.png?download=1",
+    );
+    assert.equal(
+      buildMediaVariantUrl("https://cdn.example.com/a.png", {
+        kind: "image-preview",
+        maxEdge: 1280,
+      }),
+      "https://cdn.example.com/a.png",
+    );
+    assert.equal(
+      buildMediaVariantUrl("https://cdn.example.com/a.mp4", { kind: "video-poster" }),
+      null,
+    );
   });
 });

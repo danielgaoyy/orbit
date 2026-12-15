@@ -60,8 +60,8 @@ impl OhosCoreFacade {
             self.inner.refresh_provider_models(host_id, force_refresh);
         pub fn set_session_mode(&self, host_id: &str, agent_id: &str, mode_str: &str) =>
             self.inner.set_session_mode(host_id, agent_id, parse_mode_str(mode_str));
-        pub fn set_agent_config(&self, host_id: &str, agent_id: &str, model: Option<String>, effort_str: Option<&str>) =>
-            self.inner.set_agent_config(host_id, agent_id, model, parse_effort_opt(effort_str));
+        pub fn set_agent_config(&self, host_id: &str, agent_id: &str, model: Option<String>, effort_str: Option<&str>, fast_mode: Option<bool>) =>
+            self.inner.set_agent_config_with_fast_mode(host_id, agent_id, model, parse_effort_opt(effort_str), fast_mode);
         pub fn set_agent_fast_mode(&self, host_id: &str, agent_id: &str, fast_mode: bool) =>
             self.inner.set_agent_fast_mode(host_id, agent_id, fast_mode);
         pub fn switch_agent_provider(

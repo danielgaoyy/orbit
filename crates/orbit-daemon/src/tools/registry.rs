@@ -699,7 +699,7 @@ fn build_router_tool_definitions() -> Vec<PackToolDefinition> {
     vec![
         tool_def!(
             Core, "dispatch_conversation",
-            "Launch a user-visible Sidebar Conversation on the local or remote host inside a Project or Mission Workspace (notifies you asynchronously on completion).",
+            "Launch a user-visible Sidebar Conversation on the local or remote host inside a Project or Mission Workspace (notifies you asynchronously on completion; do not poll status — end your turn for auto-wakeup).",
             req: ["initial_prompt"], strict: true,
             s: ["mesh_id", "provider", "acp_agent_id", "model", "profile_id", "branch", "base_ref", "title", "handle", "initial_prompt", "idempotency_key"],
             b: ["fast_mode", "worktree"],
@@ -764,7 +764,7 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "spawn_workspace_peer",
-            "Spawn a sibling peer in the current Mission Workspace with `@handle` (`worktree=true` isolates edits, `wait=true` awaits completion inline).",
+            "Spawn workspace peer (`@handle`, `worktree=true`; async notify default — end turn, never poll, or `wait=true`).",
             req: ["initial_prompt"], strict: false,
             s: ["handle", "acp_agent_id", "model", "profile_id", "cwd", "branch", "base_ref", "title", "task_type", "initial_prompt", "workspace_id"],
             b: ["fast_mode", "worktree", "wait"], i: ["timeout_seconds"],
@@ -784,7 +784,7 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "create_agent",
-            "Launch child/remote agent (`wait=true`, `auto_archive`, `max_duration_secs`; default async notify).",
+            "Launch child/remote agent async (notify default — end turn for auto-wakeup, never poll, or `wait=true`).",
             req: ["initial_prompt"], strict: false,
             s: ["provider", "acp_agent_id", "model", "profile_id", "workspace_id", "cwd", "base_ref", "branch", "title", "task_type", "initial_prompt", "host_id", "mesh_id", "idempotency_key"],
             b: ["fast_mode", "worktree", "background", "auto_archive", "wait"], i: ["timeout_seconds", "max_duration_secs"],
@@ -792,14 +792,14 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "send_agent_prompt",
-            "Send a follow-up prompt (`queue`, `steer`, or `interrupt`; `wait=true` awaits reply inline).",
+            "Send follow-up prompt (`queue`|`steer`|`interrupt`; async notify — end turn, never poll, or `wait=true`).",
             req: ["agent_id", "prompt"], strict: false,
             s: ["agent_id", "prompt", "host_id", "mesh_id", "message_id"], b: ["wait"], i: ["timeout_seconds"],
             x: { "active_turn_behavior": p_turn_behavior(), "session_mode": p_runtime_mode(), "notify_on_finish": bd(true) }
         ),
         tool_def!(
             Core, "orbit_agent",
-            "Manage agents: list, status, activity, wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
+            "Manage agents: list, status/activity (no poll loops), wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
             req: ["action"], strict: false,
             s: ["agent_id", "workspace_id", "target_workspace_id", "new_workspace_title", "branch", "base_ref", "title", "task_type", "initial_prompt", "summary_note", "model", "effort", "host_id", "mesh_id"],
             b: ["break_on_permission", "break_on_error", "suppress_finish_notifications", "worktree", "notify_on_finish", "append_to_workspace_board", "fast_mode", "include_archived", "include_background"],

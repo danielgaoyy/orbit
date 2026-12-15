@@ -2197,3 +2197,18 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 62–79、846–878 | 旧版等待表插入和清除时机 |
 
 Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、128、1024 个等待项，候选均为 0。仅量化存活条目，不据此推算 RSS 或实机能耗。脚本语法、CSV 八条断言和文档检查通过。对照构建与整仓共用构建目录时，首轮整仓 1981 项通过、10 忽略，但四个文档目标找不到 rlib。对照已结束，后续单独复验。
+
+## 接手批次一百一十二 · 防止旧连接的缓存写入恢复已删除主机
+
+用原表和原 UPSERT 语句在内存 SQLite 依次执行读取、用户改名和停用、旧快照回写。标签、更新时间、启用位由 `Edited/200/0` 退回 `Original/100/1`。删除后再回写还会新增一行。现在仅对登记 ID、主机 ID 都匹配且启用的行更新缓存两列，空值沿用上次的主机名和提供方。数据库结构及登记的更新时间不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1–76、210–241、296–343、1445–1720、2803–2839、3261–3360 | 表、迁移、读写字段次序、删除与网格测试 |
+| `crates/orbit-store/src/orchestration.rs` | `382b1c40e031b7a47d91c525083210a7c1f37198` | 1625–1647、3291–3378 | 定向 UPDATE 以及改名、空值、其他主机、停用和删除测试 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 319–351 | 内存库回退和独立读写锁 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `e02e0154803e52a1ca6f9e306a4dbffd952552bb` | 166–229 | 原缓存用完整登记行回写 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `95c69eb2386af4db2974390cdc0b8fc81c0cc28b` | 204–231 | 仅更新有效且变化的字段，保留状态摘要查表次序 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `fa150eca62e67a488d4f64b561908bdd73ec2afe` | 15–21 | 复算时一并取候选版本依赖的 Store 实现，批次一百一十一两版所用的该文件相同 |
+
+同一组 SQL 重新执行，改名、停用和版本保留，删除后为零行。合入 `f313043f` 后，四线程整仓编出的 Store `connected_host` 3 项、Daemon `connected_hosts::` 26 项单独通过。脚本语法通过。整仓与平台检查待汇总。

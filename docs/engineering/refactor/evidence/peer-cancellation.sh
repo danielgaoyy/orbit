@@ -15,7 +15,7 @@ printf 'revision,cancelled,retained_waiters\n'
 for rev in "$base" "$candidate"; do
     count='pending.lock().await.len()'
     if [[ $rev == "$candidate" ]]; then
-        git archive "$candidate" "$src.rs" "$src" | tar -x -C "$tmp"
+        git archive "$candidate" "$src.rs" "$src" crates/orbit-store/src/orchestration.rs | tar -x -C "$tmp"
         count='pending.len()'
     fi
     {

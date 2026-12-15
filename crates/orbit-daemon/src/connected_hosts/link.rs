@@ -206,16 +206,19 @@ impl LinkTask {
                 .store
                 .pin_connected_host_id(registration_id, &info.host_id);
         }
-        if let Ok(Some(mut row)) = manager.store.get_connected_host(registration_id) {
-            if let Some(ref info) = remote_info {
-                let next_hostname = Some(info.hostname.clone()).filter(|s| !s.is_empty());
-                if row.cached_hostname != next_hostname
-                    || row.cached_providers != info.available_providers
-                {
-                    row.cached_hostname = next_hostname;
-                    row.cached_providers = info.available_providers.clone();
-                    let _ = manager.store.upsert_connected_host(&row);
-                }
+        if let Ok(Some(row)) = manager.store.get_connected_host(registration_id) {
+            if let Some(info) = &remote_info
+                && ((!info.hostname.is_empty()
+                    && row.cached_hostname.as_deref() != Some(info.hostname.as_str()))
+                    || (!info.available_providers.is_empty()
+                        && row.cached_providers != info.available_providers))
+            {
+                let _ = manager.store.update_connected_host_cache(
+                    registration_id,
+                    &info.host_id,
+                    &info.hostname,
+                    &info.available_providers,
+                );
             }
             let links = manager.links.read().await;
             let Some(link) = links.get(registration_id).filter(|link| self.owns(link)) else {

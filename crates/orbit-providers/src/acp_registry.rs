@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
 
 /// Default official ACP Registry CDN URL.
@@ -27,7 +28,31 @@ pub const DEFAULT_ACP_REGISTRY_URL: &str =
 pub const MAX_REMOTE_REGISTRY_BYTES: usize = 5 * 1024 * 1024;
 
 /// Maximum wall-clock timeout for a live ACP `initialize` handshake probe.
-pub const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum wall-clock timeout for a live ACP `initialize` + `session/new` model discovery probe.
+pub const ACP_MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Grace period after closing stdin EOF before sending `SIGTERM` to a probe process group.
+const PROBE_EOF_GRACE: Duration = Duration::from_millis(1_500);
+/// Grace period after `SIGTERM` before escalating to `SIGKILL` (gives Python/Hermes processes
+/// time to flush `auth.json` OAuth rotations and close SQLite handles cleanly).
+const PROBE_TERM_GRACE: Duration = Duration::from_secs(3);
+
+static MODEL_PROBE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn model_probe_lock_for(agent_id: &str) -> Arc<AsyncMutex<()>> {
+    let key = agent_id.trim().to_ascii_lowercase();
+    let mut guard = MODEL_PROBE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
+}
 
 /// Upper bound on stdout bytes read during an ACP handshake probe (512 KiB).
 const MAX_PROBE_STDOUT_BYTES: usize = 512 * 1024;
@@ -1454,6 +1479,53 @@ async fn kill_process_group_and_reap(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+/// Gracefully terminate a probe ACP process group: close stdin EOF first, then escalate to
+/// `SIGTERM` (PGID-safe `-- -<pid>` on Unix), and only force `SIGKILL` if the grace window
+/// elapses. Prevents aborting mid-flight OAuth token commits or SQLite writes in agents like Hermes.
+async fn terminate_process_group_gracefully(
+    child: &mut tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    eof_grace: Duration,
+    term_grace: Duration,
+) {
+    drop(stdin);
+    if tokio::time::timeout(eof_grace, child.wait()).await.is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && pid > 1
+    {
+        let pgid_arg = format!("-{pid}");
+        let _ = Command::new("/bin/kill")
+            .args(["-s", "TERM", "--", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if tokio::time::timeout(term_grace, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let pid_str = pid.to_string();
+        let mut term_cmd = Command::new("taskkill");
+        term_cmd
+            .args(["/PID", &pid_str, "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = term_cmd.status().await;
+        if tokio::time::timeout(term_grace, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    kill_process_group_and_reap(child).await;
+}
+
 fn format_stderr_tail(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     let trimmed = text.trim();
@@ -1539,7 +1611,7 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
     {
         cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
     cmd.env("NO_COLOR", "1");
     if spec.source != AcpAgentSource::RemoteRegistry {
         for (k, v) in &spec.env {
@@ -1548,6 +1620,7 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
             }
         }
     }
+    crate::system_proxy::apply_system_proxy_to_command(&mut cmd).await;
     if let Some(dir) = cwd
         && dir.is_dir()
     {
@@ -1705,8 +1778,8 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
     })
     .await;
 
-    drop(stdin);
-    kill_process_group_and_reap(&mut child).await;
+    terminate_process_group_gracefully(&mut child, Some(stdin), PROBE_EOF_GRACE, PROBE_TERM_GRACE)
+        .await;
 
     let stderr_tail = if let Some(task) = stderr_task {
         tokio::time::timeout(Duration::from_millis(250), task)
@@ -1785,6 +1858,10 @@ pub async fn probe_acp_agent_models(
     cwd: Option<&Path>,
 ) -> Result<Vec<ProviderModelSpec>, String> {
     validate_acp_agent_spec(spec)?;
+    // Serialize concurrent probes for the same ACP agent ID so two ephemeral processes never race
+    // on single-use OAuth refresh locks (e.g., Hermes `~/.hermes/auth.lock`).
+    let probe_lock = model_probe_lock_for(&spec.id);
+    let _probe_guard = probe_lock.lock().await;
     let cmd_str = spec.command.clone();
     let resolved = tokio::task::spawn_blocking(move || resolve_acp_agent_command(&cmd_str))
         .await
@@ -1806,7 +1883,7 @@ pub async fn probe_acp_agent_models(
     {
         cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
-    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    crate::shell_snapshot::apply_login_shell_env_async(&mut cmd).await;
     cmd.env("NO_COLOR", "1");
     if spec.source != AcpAgentSource::RemoteRegistry {
         for (k, v) in &spec.env {
@@ -1815,6 +1892,7 @@ pub async fn probe_acp_agent_models(
             }
         }
     }
+    crate::system_proxy::apply_system_proxy_to_command(&mut cmd).await;
     let effective_cwd = cwd
         .filter(|d| d.is_dir())
         .map(Path::to_path_buf)
@@ -1857,7 +1935,7 @@ pub async fn probe_acp_agent_models(
         }
     });
 
-    let probe_timeout = Duration::from_secs(12);
+    let probe_timeout = ACP_MODEL_PROBE_TIMEOUT;
     let outcome = tokio::time::timeout(probe_timeout, async {
         let mut wire = init_req.to_string();
         wire.push('\n');
@@ -1923,8 +2001,8 @@ pub async fn probe_acp_agent_models(
     })
     .await;
 
-    drop(stdin);
-    kill_process_group_and_reap(&mut child).await;
+    terminate_process_group_gracefully(&mut child, Some(stdin), PROBE_EOF_GRACE, PROBE_TERM_GRACE)
+        .await;
 
     match outcome {
         Ok(res) => res,
@@ -2408,6 +2486,106 @@ done
             err.contains("missing API_KEY in env"),
             "expected stderr tail in probe error, got: {err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_acp_agent_models_gracefully_terminates_and_serializes_per_agent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("orbit_acp_graceful_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let marker = dir.join("shutdown.marker");
+        let trace = dir.join("overlap.trace");
+        let script = dir.join("mock-hermes-acp");
+        // Responds to `initialize` + `session/new`, then sleeps briefly while trapping SIGTERM
+        // (and ignoring stdin EOF) so we prove `terminate_process_group_gracefully` delivers
+        // SIGTERM and waits for clean exit instead of immediately SIGKILLing.
+        let script_body = format!(
+            r#"#!/bin/sh
+MARKER="{marker}"
+TRACE="{trace}"
+echo "START $$" >> "$TRACE"
+trap 'echo "TERM_CLEAN" >> "$MARKER"; echo "END $$" >> "$TRACE"; exit 0' TERM
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"mock-hermes","version":"1.0"}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s1","models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon","name":"Gemini 4 Neon"}}]}}}}}}'
+      break
+      ;;
+  esac
+done
+# Simulate lingering OAuth token write after stdin EOF until SIGTERM arrives.
+sleep 5
+echo "TIMEOUT_EXIT" >> "$MARKER"
+echo "END $$" >> "$TRACE"
+"#,
+            marker = marker.display(),
+            trace = trace.display()
+        );
+        std::fs::write(&script, script_body).expect("write mock script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let spec = AcpAgentSpec {
+            id: format!("mock-hermes-{}", uuid::Uuid::new_v4().simple()),
+            name: "Mock Hermes".into(),
+            description: String::new(),
+            command: script.to_string_lossy().to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            install_hint: None,
+            homepage: None,
+            version: None,
+            source: AcpAgentSource::Custom,
+            enabled: true,
+        };
+
+        // Run two probes concurrently for the same agent id — per-agent single-flight lock must
+        // serialize them strictly (START A, END A, START B, END B) and both must exit via SIGTERM.
+        let (res_a, res_b) = tokio::join!(
+            probe_acp_agent_models(&spec, Some(&dir)),
+            probe_acp_agent_models(&spec, Some(&dir))
+        );
+        let models_a = res_a.expect("probe A succeeds");
+        let models_b = res_b.expect("probe B succeeds");
+        assert_eq!(models_a.len(), 1);
+        assert_eq!(models_a[0].id, "gemini-4-neon");
+        assert_eq!(models_b.len(), 1);
+
+        let marker_contents = std::fs::read_to_string(&marker).expect("read shutdown marker");
+        let term_count = marker_contents
+            .lines()
+            .filter(|l| l.trim() == "TERM_CLEAN")
+            .count();
+        assert_eq!(
+            term_count, 2,
+            "expected graceful SIGTERM cleanup on both probes, got: {marker_contents:?}"
+        );
+
+        let trace_lines: Vec<String> = std::fs::read_to_string(&trace)
+            .expect("read overlap trace")
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            trace_lines.len(),
+            4,
+            "expected 4 trace lines (2 START + 2 END), got: {trace_lines:?}"
+        );
+        assert!(trace_lines[0].starts_with("START "));
+        assert!(
+            trace_lines[1].starts_with("END "),
+            "concurrent probes overlapped instead of serializing: {trace_lines:?}"
+        );
+        assert!(trace_lines[2].starts_with("START "));
+        assert!(trace_lines[3].starts_with("END "));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

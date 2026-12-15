@@ -1079,6 +1079,18 @@ pub fn apply_cached_shell_env(cmd: &mut tokio::process::Command) -> bool {
     apply_cached_std_shell_env(cmd.as_std_mut())
 }
 
+/// Async variant of [`apply_cached_shell_env`] that awaits the bounded (`<= 3s`) login-shell
+/// snapshot on a cold cache miss so the very first ACP/provider launch after daemon boot still
+/// receives the user's shell PATH and proxy environment variables.
+pub async fn apply_login_shell_env_async(cmd: &mut tokio::process::Command) -> bool {
+    let snapshot = resolve_login_shell_env().await;
+    if !snapshot.is_empty() {
+        apply_shell_env_to_command(cmd, &snapshot);
+        return true;
+    }
+    false
+}
+
 /// Merge cached login-shell `PATH` & non-conflicting environment variables into a
 /// `std::process::Command` without overwriting any explicit caller env vars.
 /// Returns `true` when a warm snapshot was applied.
@@ -1146,6 +1158,17 @@ pub fn merge_cached_shell_env_into_map(target: &mut HashMap<String, String>) -> 
     if let Some(snapshot) = resolve_login_shell_env_cached()
         && !snapshot.is_empty()
     {
+        merge_shell_env_into_map(&snapshot, target);
+        return true;
+    }
+    false
+}
+
+/// Async variant of [`merge_cached_shell_env_into_map`] that awaits the bounded (`<= 3s`)
+/// login-shell snapshot on cold miss so first-boot ACP shims never spawn with an empty shell env.
+pub async fn merge_login_shell_env_into_map_async(target: &mut HashMap<String, String>) -> bool {
+    let snapshot = resolve_login_shell_env().await;
+    if !snapshot.is_empty() {
         merge_shell_env_into_map(&snapshot, target);
         return true;
     }

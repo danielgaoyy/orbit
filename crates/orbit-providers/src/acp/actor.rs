@@ -2240,10 +2240,13 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                     output_tokens: parsed.output_tokens,
                     cache_read_tokens: parsed.cache_read_tokens,
                     cache_write_tokens: parsed.cache_write_tokens,
-                    last_call_prompt_tokens: parsed
+                    // Prefer instantaneous `usage_update.used` over cumulative `/result/usage`
+                    // prompt sums so multi-step ACP turns don't inflate context occupancy.
+                    last_call_prompt_tokens: settled_usage
                         .last_call_prompt_tokens
-                        .or(settled_usage.last_call_prompt_tokens),
+                        .or(parsed.last_call_prompt_tokens),
                     context_window_tokens: settled_usage.context_window_tokens,
+                    inference_steps: None,
                     reported_cost_usd: parsed.reported_cost_usd.or(settled_usage.reported_cost_usd),
                     model: settled_usage.model.or_else(|| state.current_model.clone()),
                 })
@@ -2262,6 +2265,7 @@ async fn handle_acp_jsonrpc_response(state: &mut AcpActorState, val: &Value) -> 
                     cache_write_tokens: settled_usage.cache_write_tokens,
                     last_call_prompt_tokens: settled_usage.last_call_prompt_tokens,
                     context_window_tokens: settled_usage.context_window_tokens,
+                    inference_steps: None,
                     reported_cost_usd: settled_usage.reported_cost_usd,
                     model: settled_usage.model.or_else(|| state.current_model.clone()),
                 })

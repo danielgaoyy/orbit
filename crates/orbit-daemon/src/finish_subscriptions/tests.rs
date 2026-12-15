@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use orbit_protocol::{
-    AttentionState, OrchestrationConfig, ProviderKind, SessionMode, WorkspaceSetupStatus,
-    WorkspaceSummary,
+    AgentMessageDeliveryStatus, AttentionState, OrchestrationConfig, ProviderKind, SessionMode,
+    WorkspaceSetupStatus, WorkspaceSummary,
 };
 use tokio::sync::RwLock;
 

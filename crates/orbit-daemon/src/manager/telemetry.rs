@@ -2,6 +2,7 @@
 //! active generation window, and token/cache/cost telemetry.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -9,7 +10,7 @@ use orbit_protocol::{
     SessionTelemetrySnapshot, SessionTelemetryStats, SessionUsage, ToolCallStatus, TurnTelemetry,
     UsageLedgerEntry,
 };
-use orbit_store::{SessionTelemetryTotals, TurnTimingMetrics};
+use orbit_store::{SessionTelemetryTotals, TurnTimingMetrics, UsageEntryKind};
 
 use super::slots::AgentSlotState;
 use super::{AgentOrchestrator, DaemonBroadcast};
@@ -31,6 +32,7 @@ pub(super) struct SettledTurnUsage {
     pub(super) output_tokens: u64,
     pub(super) cache_read_tokens: u64,
     pub(super) cache_write_tokens: u64,
+    pub(super) inference_steps: Option<u32>,
     pub(super) estimated_cost_usd: f64,
     pub(super) cost_is_official: bool,
     pub(super) is_estimated: bool,
@@ -39,11 +41,14 @@ pub(super) struct SettledTurnUsage {
 
 #[derive(Debug, Clone)]
 pub(super) struct LiveUsageProgressInput<'a> {
+    pub(super) home_dir: Option<&'a Path>,
     pub(super) provider_slug: Option<&'a str>,
     pub(super) input_tokens: u64,
     pub(super) output_tokens: u64,
     pub(super) cache_read_tokens: u64,
     pub(super) cache_write_tokens: u64,
+    pub(super) last_call_prompt_tokens: Option<u64>,
+    pub(super) inference_steps: Option<u32>,
     pub(super) reported_cost_usd: Option<f64>,
     pub(super) model: Option<String>,
 }
@@ -72,15 +77,18 @@ pub(super) struct TurnTelemetryTracker {
     pub(super) is_active: bool,
     turn_seq: u64,
     active_turn_id: Option<String>,
+    last_settled_turn_id: Option<String>,
     turn_started_at_ms: i64,
     first_token_at_ms: Option<i64>,
     last_stream_chunk_at_ms: Option<i64>,
+    last_stream_item_id: Option<String>,
     last_live_emit_ms: i64,
     last_usage_emit_ms: i64,
     active_generation_ms: u64,
     model_duration_ms: u64,
     tool_duration_ms: u64,
     steps: u32,
+    authoritative_steps: Option<u32>,
     current_step_counted: bool,
     step_llm_wait_started_at_ms: Option<i64>,
     step_first_token_seen: bool,
@@ -95,7 +103,13 @@ pub(super) struct TurnTelemetryTracker {
     item_token_counts: HashMap<String, u32>,
     item_weighted_units: HashMap<String, (usize, usize)>,
     est_output_tokens: u64,
-    sliding_samples: VecDeque<(i64, u32)>,
+    /// Estimated tokens strictly generated during measured live-streaming intervals
+    /// (`is_live_streaming == true`, same item, `dt <= MAX_CHUNK_GAP_MS`). Always scope-matched
+    /// with `active_generation_ms` so unstreamed multi-step tokens never inflate TPS.
+    timed_stream_tokens: u64,
+    /// Cumulative `(timestamp_ms, timed_stream_tokens)` anchors inside the current contiguous
+    /// live-streaming segment.
+    sliding_samples: VecDeque<(i64, u64)>,
     live_usage: Option<LiveTurnUsage>,
     pub(super) last_settled: Option<TurnTelemetry>,
 }
@@ -103,6 +117,20 @@ pub(super) struct TurnTelemetryTracker {
 impl TurnTelemetryTracker {
     pub(super) fn current_turn_seq(&self) -> u64 {
         self.turn_seq
+    }
+
+    pub(super) fn active_turn_id(&self) -> Option<&str> {
+        self.active_turn_id.as_deref()
+    }
+
+    pub(super) fn last_settled_turn_id(&self) -> Option<&str> {
+        self.last_settled_turn_id.as_deref()
+    }
+
+    fn reset_stream_segment(&mut self) {
+        self.last_stream_chunk_at_ms = None;
+        self.last_stream_item_id = None;
+        self.sliding_samples.clear();
     }
 
     pub(super) fn on_turn_started(
@@ -140,25 +168,18 @@ impl TurnTelemetryTracker {
         self.model = normalized_model;
     }
 
-    /// Record cumulative `full_text` for a streaming thinking/assistant `item_id`.
+    /// Record cumulative `full_text` for a thinking/assistant `item_id`.
+    /// When `is_live_streaming` is `false` (final snapshot or transcript replay), the text updates
+    /// token/step baselines without contributing to live-streaming `active_generation_ms` or
+    /// `timed_stream_tokens`.
     /// Returns `true` when throttled live telemetry should be broadcast.
-    pub(super) fn on_stream_text(&mut self, item_id: &str, full_text: &str, now_ms: i64) -> bool {
-        if !self.is_active {
-            self.on_turn_started(now_ms, None, None);
-        }
-        if !self.active_tool_ids.is_empty() {
-            if !self.in_human_gate {
-                self.flush_open_tool_span(now_ms);
-            } else {
-                self.tool_span_started_at_ms = None;
-            }
-            self.active_tool_ids.clear();
-            self.current_step_counted = false;
-            self.step_first_token_seen = false;
-        }
-        if self.in_human_gate {
-            self.in_human_gate = false;
-        }
+    pub(super) fn on_stream_text(
+        &mut self,
+        item_id: &str,
+        full_text: &str,
+        is_live_streaming: bool,
+        now_ms: i64,
+    ) -> bool {
         let (prev_len, prev_units) = self
             .item_weighted_units
             .get(item_id)
@@ -180,9 +201,28 @@ impl TurnTelemetryTracker {
         };
         let new_total = new_units.div_ceil(4).min(u32::MAX as usize) as u32;
         if new_total <= prev_total {
+            if !is_live_streaming {
+                self.reset_stream_segment();
+            }
             return false;
         }
         let delta = new_total - prev_total;
+        if !self.is_active {
+            self.on_turn_started(now_ms, None, None);
+        }
+        if !self.active_tool_ids.is_empty() {
+            if !self.in_human_gate {
+                self.flush_open_tool_span(now_ms);
+            } else {
+                self.tool_span_started_at_ms = None;
+            }
+            self.active_tool_ids.clear();
+            self.current_step_counted = false;
+            self.step_first_token_seen = false;
+        }
+        if self.in_human_gate {
+            self.in_human_gate = false;
+        }
         self.item_weighted_units
             .insert(item_id.to_string(), (full_text.len(), new_units));
         self.item_token_counts
@@ -207,27 +247,57 @@ impl TurnTelemetryTracker {
                 }
             }
         }
-        if !self.paused_for_tool_or_gate
-            && let Some(prev_ts) = self.last_stream_chunk_at_ms
-        {
-            let dt = now_ms.saturating_sub(prev_ts).max(0) as u64;
-            if dt <= MAX_CHUNK_GAP_MS as u64 {
-                self.active_generation_ms = self.active_generation_ms.saturating_add(dt);
-                self.model_duration_ms = self.model_duration_ms.saturating_add(dt);
+        if !is_live_streaming {
+            self.reset_stream_segment();
+        } else {
+            let same_item = self.last_stream_item_id.as_deref() == Some(item_id);
+            let mut joined_segment = false;
+            if !self.paused_for_tool_or_gate
+                && same_item
+                && let Some(prev_ts) = self.last_stream_chunk_at_ms
+            {
+                let dt = now_ms.saturating_sub(prev_ts);
+                if dt > 0 && dt <= MAX_CHUNK_GAP_MS {
+                    let dt_u64 = dt as u64;
+                    self.active_generation_ms = self.active_generation_ms.saturating_add(dt_u64);
+                    self.model_duration_ms = self.model_duration_ms.saturating_add(dt_u64);
+                    self.timed_stream_tokens =
+                        self.timed_stream_tokens.saturating_add(u64::from(delta));
+                    self.sliding_samples
+                        .push_back((now_ms, self.timed_stream_tokens));
+                    joined_segment = true;
+                } else if dt == 0 {
+                    if self.sliding_samples.len() >= 2 {
+                        self.timed_stream_tokens =
+                            self.timed_stream_tokens.saturating_add(u64::from(delta));
+                        if let Some(back) = self.sliding_samples.back_mut() {
+                            back.1 = self.timed_stream_tokens;
+                        }
+                    } else if let Some(back) = self.sliding_samples.back_mut() {
+                        back.0 = now_ms;
+                        back.1 = self.timed_stream_tokens;
+                    }
+                    joined_segment = true;
+                }
             }
-        }
-        self.paused_for_tool_or_gate = false;
-        self.last_stream_chunk_at_ms = Some(now_ms);
+            if !joined_segment {
+                self.sliding_samples.clear();
+                self.sliding_samples
+                    .push_back((now_ms, self.timed_stream_tokens));
+            }
+            self.paused_for_tool_or_gate = false;
+            self.last_stream_chunk_at_ms = Some(now_ms);
+            self.last_stream_item_id = Some(item_id.to_string());
 
-        self.sliding_samples.push_back((now_ms, delta));
-        let cutoff = now_ms.saturating_sub(SLIDING_WINDOW_MS);
-        while self.sliding_samples.len() > 1
-            && self
-                .sliding_samples
-                .front()
-                .is_some_and(|(ts, _)| *ts < cutoff)
-        {
-            self.sliding_samples.pop_front();
+            let cutoff = now_ms.saturating_sub(SLIDING_WINDOW_MS);
+            while self.sliding_samples.len() > 2
+                && self
+                    .sliding_samples
+                    .get(1)
+                    .is_some_and(|(ts, _)| *ts <= cutoff)
+            {
+                self.sliding_samples.pop_front();
+            }
         }
 
         if self.last_live_emit_ms == 0
@@ -254,7 +324,7 @@ impl TurnTelemetryTracker {
             ToolCallStatus::Running => {
                 self.paused_for_tool_or_gate = true;
                 self.saw_tool_or_gate = true;
-                self.last_stream_chunk_at_ms = None;
+                self.reset_stream_segment();
                 if !self.current_step_counted {
                     self.steps = self.steps.saturating_add(1);
                     self.current_step_counted = true;
@@ -306,7 +376,7 @@ impl TurnTelemetryTracker {
         self.in_human_gate = true;
         self.paused_for_tool_or_gate = true;
         self.saw_tool_or_gate = true;
-        self.last_stream_chunk_at_ms = None;
+        self.reset_stream_segment();
     }
 
     pub(super) fn on_human_gate_exited(&mut self, now_ms: i64) {
@@ -331,6 +401,13 @@ impl TurnTelemetryTracker {
         if !self.is_active {
             return false;
         }
+        let mut steps_changed = false;
+        if let Some(steps) = input.inference_steps.filter(|&s| s > 0)
+            && self.authoritative_steps != Some(steps)
+        {
+            self.authoritative_steps = Some(steps);
+            steps_changed = true;
+        }
         let normalized_model = input
             .model
             .map(|m| m.trim().to_string())
@@ -342,7 +419,7 @@ impl TurnTelemetryTracker {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or(effective_provider);
         let (table_cost, table_savings) = crate::usage::estimate_at(
-            None,
+            input.home_dir,
             effective_provider,
             effective_model,
             [
@@ -351,10 +428,7 @@ impl TurnTelemetryTracker {
                 input.cache_read_tokens,
                 input.cache_write_tokens,
             ],
-            input
-                .input_tokens
-                .saturating_add(input.cache_read_tokens)
-                .saturating_add(input.cache_write_tokens),
+            input.last_call_prompt_tokens.unwrap_or(input.input_tokens),
         );
         let (estimated_cost_usd, cost_is_official) = match input.reported_cost_usd {
             Some(c) if c.is_finite() && c >= 0.0 => (c, true),
@@ -374,7 +448,7 @@ impl TurnTelemetryTracker {
             self.model = normalized_model;
         }
         let was_empty = self.live_usage.is_none();
-        if self.live_usage.as_ref() == Some(&next) {
+        if self.live_usage.as_ref() == Some(&next) && !steps_changed {
             return false;
         }
         self.live_usage = Some(next);
@@ -404,12 +478,15 @@ impl TurnTelemetryTracker {
             ttft_ms,
             total_duration_ms,
             active_gen_ms,
+            timed_stream_tokens,
+            est_output_tokens,
             saw_tool_or_gate,
             steps,
             model_duration_ms,
             tool_duration_ms,
             ttft_sum_ms,
             ttft_samples,
+            settled_turn_id,
         ) = if self.is_active {
             if !self.in_human_gate {
                 self.flush_open_tool_span(now_ms);
@@ -421,7 +498,7 @@ impl TurnTelemetryTracker {
                 .first_token_at_ms
                 .map(|ft| ft.saturating_sub(self.turn_started_at_ms).max(0) as u64);
             let total = now_ms.saturating_sub(self.turn_started_at_ms).max(0) as u64;
-            let resolved_steps = if self.steps > 0 {
+            let heuristic_steps = if self.steps > 0 {
                 self.steps
             } else if self.first_token_at_ms.is_some()
                 || input.output_tokens > 0
@@ -432,71 +509,104 @@ impl TurnTelemetryTracker {
             } else {
                 0
             };
+            let resolved_steps = input
+                .inference_steps
+                .filter(|&s| s > 0)
+                .or(self.authoritative_steps.filter(|&s| s > 0))
+                .unwrap_or(heuristic_steps);
             (
                 ttft,
                 total,
                 self.active_generation_ms,
+                self.timed_stream_tokens,
+                self.est_output_tokens,
                 self.saw_tool_or_gate,
                 resolved_steps,
                 self.model_duration_ms,
                 self.tool_duration_ms,
                 self.ttft_sum_ms,
                 self.ttft_samples,
+                self.active_turn_id.clone(),
             )
         } else if let Some(ref prev) = self.last_settled
             && prev.is_estimated
             && now_ms.saturating_sub(prev.updated_at_ms) <= 10_000
         {
+            let resolved_steps = input
+                .inference_steps
+                .filter(|&s| s > 0)
+                .unwrap_or_else(|| prev.steps.max(1));
             (
                 prev.ttft_ms,
                 prev.total_duration_ms,
                 prev.active_generation_ms,
-                prev.total_duration_ms > prev.active_generation_ms.saturating_add(1_500),
-                prev.steps.max(1),
+                prev.timed_output_tokens,
+                prev.output_tokens,
+                prev.total_duration_ms > prev.active_generation_ms.saturating_add(1_500)
+                    || prev.tool_duration_ms > 0,
+                resolved_steps,
                 prev.model_duration_ms,
                 prev.tool_duration_ms,
                 prev.ttft_sum_ms,
                 prev.ttft_samples,
+                self.last_settled_turn_id.clone(),
             )
         } else {
-            (
-                None,
-                0,
-                0,
-                false,
+            let resolved_steps = input.inference_steps.filter(|&s| s > 0).unwrap_or_else(|| {
                 u32::from(
                     input.output_tokens > 0
                         || input.input_tokens > 0
                         || input.cache_read_tokens > 0,
-                ),
-                0,
-                0,
-                0,
-                0,
-            )
+                )
+            });
+            (None, 0, 0, 0, 0, false, resolved_steps, 0, 0, 0, 0, None)
         };
 
-        let (resolved_active_ms, output_tps, is_estimated) = if active_gen_ms >= MIN_ACTIVE_GEN_MS
-            && input.output_tokens > 0
-        {
-            let tps = clamp_tps((input.output_tokens as f64) / ((active_gen_ms as f64) / 1000.0));
-            (active_gen_ms, tps, input.is_estimated)
-        } else if !saw_tool_or_gate
-            && input.output_tokens > 0
-            && (MIN_ACTIVE_GEN_MS..=60_000).contains(&total_duration_ms)
-        {
-            let tps =
-                clamp_tps((input.output_tokens as f64) / ((total_duration_ms as f64) / 1000.0));
-            (total_duration_ms, tps, true)
-        } else {
-            (active_gen_ms, None, input.is_estimated)
-        };
+        let (resolved_active_ms, resolved_timed_tokens, output_tps, is_estimated) =
+            if active_gen_ms >= MIN_ACTIVE_GEN_MS && timed_stream_tokens >= MIN_LIVE_TOKENS {
+                // Only calibrate to authoritative provider `output_tokens` for single-step pure
+                // streaming turns where the timed stream genuinely covered the turn output.
+                // Multi-step turns (tool-call JSON, hidden thinking, snapshot-only steps) stay
+                // strictly scoped to matched `(timed_stream_tokens, active_gen_ms)`.
+                let can_calibrate_single_step = !saw_tool_or_gate
+                    && steps <= 1
+                    && !input.is_estimated
+                    && input.output_tokens > 0
+                    && est_output_tokens > 0
+                    && (timed_stream_tokens as f64 / est_output_tokens as f64) >= 0.5
+                    && {
+                        let ratio = input.output_tokens as f64 / est_output_tokens as f64;
+                        (0.5..=2.0).contains(&ratio)
+                    };
+                let effective_timed_tokens = if can_calibrate_single_step {
+                    input.output_tokens
+                } else {
+                    timed_stream_tokens
+                };
+                let tps =
+                    clamp_tps((effective_timed_tokens as f64) / ((active_gen_ms as f64) / 1000.0));
+                if tps.is_some() {
+                    (
+                        active_gen_ms,
+                        effective_timed_tokens,
+                        tps,
+                        input.is_estimated,
+                    )
+                } else {
+                    (0, 0, None, input.is_estimated)
+                }
+            } else {
+                // Option A: no reliable live-streaming sample -> hide TPS and record zero timed
+                // generation metrics so session-wide TPS is never diluted or inflated.
+                (0, 0, None, input.is_estimated)
+            };
 
         let resolved_model_ms = model_duration_ms.max(resolved_active_ms);
         let telemetry = TurnTelemetry {
             output_tps,
             ttft_ms,
             active_generation_ms: resolved_active_ms,
+            timed_output_tokens: resolved_timed_tokens,
             total_duration_ms,
             steps,
             model_duration_ms: resolved_model_ms,
@@ -515,6 +625,7 @@ impl TurnTelemetryTracker {
             updated_at_ms: now_ms,
         };
         self.last_settled = Some(telemetry.clone());
+        self.last_settled_turn_id = settled_turn_id;
         self.reset_active_only();
         telemetry
     }
@@ -591,11 +702,22 @@ impl TurnTelemetryTracker {
                 .map_or(self.est_output_tokens, |lu| {
                     lu.output_tokens.max(self.est_output_tokens)
                 });
-            let output_tps = if self.active_generation_ms >= MIN_ACTIVE_GEN_MS && live_out > 0 {
-                clamp_tps((live_out as f64) / ((self.active_generation_ms as f64) / 1000.0))
-            } else {
-                None
-            };
+            let (resolved_active_ms, resolved_timed_tokens, output_tps) =
+                if self.active_generation_ms >= MIN_ACTIVE_GEN_MS
+                    && self.timed_stream_tokens >= MIN_LIVE_TOKENS
+                {
+                    let tps = clamp_tps(
+                        (self.timed_stream_tokens as f64)
+                            / ((self.active_generation_ms as f64) / 1000.0),
+                    );
+                    if tps.is_some() {
+                        (self.active_generation_ms, self.timed_stream_tokens, tps)
+                    } else {
+                        (0, 0, None)
+                    }
+                } else {
+                    (0, 0, None)
+                };
             let (input_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, official) =
                 match self.live_usage.as_ref() {
                     Some(lu) => (
@@ -607,13 +729,18 @@ impl TurnTelemetryTracker {
                     ),
                     None => (0, 0, 0, 0.0, false),
                 };
+            let resolved_steps = self
+                .authoritative_steps
+                .filter(|&s| s > 0)
+                .unwrap_or_else(|| self.steps.max(1));
             let settled = TurnTelemetry {
                 output_tps,
                 ttft_ms,
-                active_generation_ms: self.active_generation_ms,
+                active_generation_ms: resolved_active_ms,
+                timed_output_tokens: resolved_timed_tokens,
                 total_duration_ms,
-                steps: self.steps.max(1),
-                model_duration_ms: self.model_duration_ms.max(self.active_generation_ms),
+                steps: resolved_steps,
+                model_duration_ms: self.model_duration_ms.max(resolved_active_ms),
                 tool_duration_ms: self.tool_duration_ms,
                 ttft_sum_ms: self.ttft_sum_ms,
                 ttft_samples: self.ttft_samples,
@@ -633,6 +760,7 @@ impl TurnTelemetryTracker {
                 updated_at_ms: now_ms,
             };
             self.last_settled = Some(settled.clone());
+            self.last_settled_turn_id = self.active_turn_id.clone();
             Some(settled)
         } else {
             None
@@ -670,8 +798,12 @@ impl TurnTelemetryTracker {
                 output_tps,
                 ttft_ms,
                 active_generation_ms: self.active_generation_ms,
+                timed_output_tokens: self.timed_stream_tokens,
                 total_duration_ms,
-                steps: self.steps,
+                steps: self
+                    .authoritative_steps
+                    .filter(|&s| s > 0)
+                    .unwrap_or(self.steps),
                 model_duration_ms: self.live_model_duration_ms(now_ms),
                 tool_duration_ms: self.live_tool_duration_ms(now_ms),
                 ttft_sum_ms: self.ttft_sum_ms,
@@ -724,30 +856,21 @@ impl TurnTelemetryTracker {
 
     fn live_tps(&self, now_ms: i64) -> Option<f64> {
         if !self.paused_for_tool_or_gate
-            && let (Some(&(first_ts, _)), Some(&(last_ts, _))) =
+            && self.sliding_samples.len() >= 2
+            && let (Some(&(first_ts, first_tok)), Some(&(last_ts, last_tok))) =
                 (self.sliding_samples.front(), self.sliding_samples.back())
+            && now_ms.saturating_sub(last_ts) <= MAX_CHUNK_GAP_MS
         {
-            let window_end = last_ts.max(now_ms);
-            let span_ms = window_end.saturating_sub(first_ts);
-            let cutoff = now_ms.saturating_sub(SLIDING_WINDOW_MS);
-            let sum_tokens: u64 = self
-                .sliding_samples
-                .iter()
-                .filter(|(ts, _)| *ts >= cutoff)
-                .map(|(_, tok)| u64::from(*tok))
-                .sum();
-            if span_ms >= MIN_LIVE_WINDOW_MS && sum_tokens >= MIN_LIVE_TOKENS {
-                return clamp_tps((sum_tokens as f64) / ((span_ms as f64) / 1000.0));
+            let span_ms = last_ts.saturating_sub(first_ts);
+            let delta_tokens = last_tok.saturating_sub(first_tok);
+            if span_ms >= MIN_LIVE_WINDOW_MS && delta_tokens >= MIN_LIVE_TOKENS {
+                return clamp_tps((delta_tokens as f64) / ((span_ms as f64) / 1000.0));
             }
         }
-        let eff_tokens = self
-            .live_usage
-            .as_ref()
-            .map_or(self.est_output_tokens, |lu| {
-                lu.output_tokens.max(self.est_output_tokens)
-            });
-        if self.active_generation_ms >= 400 && eff_tokens >= 8 {
-            return clamp_tps((eff_tokens as f64) / ((self.active_generation_ms as f64) / 1000.0));
+        if self.active_generation_ms >= 400 && self.timed_stream_tokens >= 8 {
+            return clamp_tps(
+                (self.timed_stream_tokens as f64) / ((self.active_generation_ms as f64) / 1000.0),
+            );
         }
         None
     }
@@ -757,12 +880,14 @@ impl TurnTelemetryTracker {
         self.active_turn_id = None;
         self.first_token_at_ms = None;
         self.last_stream_chunk_at_ms = None;
+        self.last_stream_item_id = None;
         self.last_live_emit_ms = 0;
         self.last_usage_emit_ms = 0;
         self.active_generation_ms = 0;
         self.model_duration_ms = 0;
         self.tool_duration_ms = 0;
         self.steps = 0;
+        self.authoritative_steps = None;
         self.current_step_counted = false;
         self.step_llm_wait_started_at_ms = None;
         self.step_first_token_seen = false;
@@ -776,20 +901,40 @@ impl TurnTelemetryTracker {
         self.item_token_counts.clear();
         self.item_weighted_units.clear();
         self.est_output_tokens = 0;
+        self.timed_stream_tokens = 0;
         self.sliding_samples.clear();
         self.live_usage = None;
     }
 }
 
-pub(super) fn timing_metrics_from_turn_telemetry(t: &TurnTelemetry) -> TurnTimingMetrics {
+pub(super) fn timing_metrics_from_turn_telemetry(
+    t: &TurnTelemetry,
+    entry_kind: UsageEntryKind,
+    turn_id: Option<String>,
+) -> TurnTimingMetrics {
     TurnTimingMetrics {
         steps: t.steps,
         model_duration_ms: t.model_duration_ms,
         tool_duration_ms: t.tool_duration_ms,
         active_generation_ms: t.active_generation_ms,
+        timed_output_tokens: t.timed_output_tokens,
         ttft_sum_ms: t.ttft_sum_ms,
         ttft_samples: t.ttft_samples,
         cost_is_official: t.cost_is_official,
+        entry_kind,
+        turn_id,
+    }
+}
+
+pub(super) fn apply_cached_telemetry_totals(
+    st: &mut AgentSlotState,
+    totals: SessionTelemetryTotals,
+    rev: u64,
+) {
+    if rev > st.telemetry_totals_rev || st.cached_telemetry_totals.is_none() {
+        st.cached_telemetry_totals = Some(totals);
+        st.telemetry_totals_rev = rev;
+        st.telemetry_totals_hydrated = true;
     }
 }
 
@@ -836,12 +981,19 @@ pub(super) fn assemble_telemetry_snapshot(
             || live_turn.cache_read_tokens > 0
             || live_turn.model_duration_ms > 0
             || live_turn.tool_duration_ms > 0;
-        let combined_active_ms = base
-            .active_generation_ms
-            .saturating_add(live_turn.active_generation_ms);
-        let combined_timed_out = base
-            .timed_output_tokens
-            .saturating_add(live_turn.output_tokens);
+        let (overlay_active_ms, overlay_timed_out) = if live_turn.active_generation_ms
+            >= MIN_ACTIVE_GEN_MS
+            && live_turn.timed_output_tokens >= MIN_LIVE_TOKENS
+        {
+            (
+                live_turn.active_generation_ms,
+                live_turn.timed_output_tokens,
+            )
+        } else {
+            (0, 0)
+        };
+        let combined_active_ms = base.active_generation_ms.saturating_add(overlay_active_ms);
+        let combined_timed_out = base.timed_output_tokens.saturating_add(overlay_timed_out);
         let calibrated_session_tps =
             if combined_active_ms >= MIN_ACTIVE_GEN_MS && combined_timed_out > 0 {
                 clamp_tps((combined_timed_out as f64) / ((combined_active_ms as f64) / 1000.0))
@@ -933,9 +1085,12 @@ fn fallback_turn_telemetry_from_ledger(
     entry: UsageLedgerEntry,
     metrics: TurnTimingMetrics,
 ) -> TurnTelemetry {
-    let output_tps = if metrics.active_generation_ms >= MIN_ACTIVE_GEN_MS && entry.output_tokens > 0
+    let output_tps = if metrics.active_generation_ms >= MIN_ACTIVE_GEN_MS
+        && metrics.timed_output_tokens > 0
     {
-        clamp_tps((entry.output_tokens as f64) / ((metrics.active_generation_ms as f64) / 1000.0))
+        clamp_tps(
+            (metrics.timed_output_tokens as f64) / ((metrics.active_generation_ms as f64) / 1000.0),
+        )
     } else {
         None
     };
@@ -947,6 +1102,7 @@ fn fallback_turn_telemetry_from_ledger(
         output_tps,
         ttft_ms,
         active_generation_ms: metrics.active_generation_ms,
+        timed_output_tokens: metrics.timed_output_tokens,
         total_duration_ms: metrics
             .model_duration_ms
             .saturating_add(metrics.tool_duration_ms),
@@ -1006,16 +1162,13 @@ impl AgentOrchestrator {
                 tokio::spawn(async move {
                     let aid_q = aid.clone();
                     let fetched = mgr
-                        .with_store(move |s| s.session_telemetry_totals(&aid_q))
+                        .with_store(move |s| s.session_telemetry_totals_with_rev(&aid_q))
                         .await;
                     let now = Utc::now().timestamp_millis();
                     let snap = mgr.slots.with_existing_state_mut(&aid, |st| {
                         st.telemetry_totals_hydrating = false;
-                        if let Ok(Ok(totals)) = fetched {
-                            st.telemetry_totals_hydrated = true;
-                            if st.cached_telemetry_totals.is_none() {
-                                st.cached_telemetry_totals = Some(totals);
-                            }
+                        if let Ok(Ok((totals, rev))) = fetched {
+                            apply_cached_telemetry_totals(st, totals, rev);
                         }
                         assemble_telemetry_snapshot(&aid, Some(st), None, None, now)
                     });
@@ -1040,15 +1193,20 @@ impl AgentOrchestrator {
 
     pub fn build_session_telemetry_snapshot(&self, agent_id: &str) -> SessionTelemetrySnapshot {
         let now_ms = Utc::now().timestamp_millis();
-        let totals = self
+        let (totals, rev) = self
             .store
-            .session_telemetry_totals(agent_id)
-            .unwrap_or_else(|_| SessionTelemetryTotals {
-                usage: SessionUsage {
-                    agent_id: agent_id.to_string(),
-                    ..Default::default()
-                },
-                ..Default::default()
+            .session_telemetry_totals_with_rev(agent_id)
+            .unwrap_or_else(|_| {
+                (
+                    SessionTelemetryTotals {
+                        usage: SessionUsage {
+                            agent_id: agent_id.to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    0,
+                )
             });
         let agent_meta = self.store.get_agent(agent_id).ok().flatten();
         let fallback_last_turn = self
@@ -1059,7 +1217,7 @@ impl AgentOrchestrator {
             .map(|(entry, metrics)| fallback_turn_telemetry_from_ledger(entry, metrics));
         self.slots
             .with_existing_state_mut(agent_id, |st| {
-                st.cached_telemetry_totals = Some(totals.clone());
+                apply_cached_telemetry_totals(st, totals.clone(), rev);
                 if let Some(ref ag) = agent_meta {
                     st.telemetry_provider_slug = Some(ag.provider.slug().to_string());
                     st.telemetry_fallback_model = ag.model.clone();
@@ -1094,13 +1252,13 @@ mod tests {
         tr.on_turn_started(1_000, Some("turn_1"), Some("claude-opus-4-6".into()));
 
         // Chunk 1 at +400ms (TTFT = 400ms) -> immediate emit
-        assert!(tr.on_stream_text("msg_1", "Hello world from Orbit", 1_400));
+        assert!(tr.on_stream_text("msg_1", "Hello world from Orbit", true, 1_400));
         // Duplicate identical text heartbeat -> ignored, zero inflation
-        assert!(!tr.on_stream_text("msg_1", "Hello world from Orbit", 1_900));
+        assert!(!tr.on_stream_text("msg_1", "Hello world from Orbit", true, 1_900));
 
         // Chunk 2 at +900ms (500ms active generation)
         let long_chunk = "Hello world from Orbit ".repeat(12);
-        assert!(tr.on_stream_text("msg_1", &long_chunk, 1_900));
+        assert!(tr.on_stream_text("msg_1", &long_chunk, true, 1_900));
         let live = tr.current_snapshot(1_900).expect("live snapshot");
         assert!(live.is_streaming);
         assert!(live.is_estimated);
@@ -1110,7 +1268,7 @@ mod tests {
 
         // Chunk 3 at +2400ms (another 1500ms active generation -> total 2000ms active)
         let longer_chunk = "Hello world from Orbit ".repeat(30);
-        assert!(tr.on_stream_text("msg_1", &longer_chunk, 3_400));
+        assert!(tr.on_stream_text("msg_1", &longer_chunk, true, 3_400));
 
         // Authoritative TurnUsage with 160 output tokens across 2_000ms active = 80.0 tok/s
         let settled = tr.on_turn_settled(
@@ -1119,6 +1277,7 @@ mod tests {
                 output_tokens: 160,
                 cache_read_tokens: 800,
                 cache_write_tokens: 0,
+                inference_steps: None,
                 estimated_cost_usd: 0.015,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1146,10 +1305,11 @@ mod tests {
         tr.on_turn_started(10_000, Some("turn_2"), None);
 
         // Thinking phase: 500ms TTFT + 1000ms active generation (10_500 -> 11_500)
-        assert!(tr.on_stream_text("th_1", "Analyzing repository layout", 10_500));
+        assert!(tr.on_stream_text("th_1", "Analyzing repository layout", true, 10_500));
         assert!(tr.on_stream_text(
             "th_1",
             "Analyzing repository layout and checking workspace crate dependencies now.",
+            true,
             11_500,
         ));
 
@@ -1160,19 +1320,22 @@ mod tests {
         tr.on_tool_call("c1", ToolCallStatus::Completed, false, 31_000);
 
         // Final answer phase: wait 500ms (31_000 -> 31_500 TTFT step 2), then 1000ms generation (31_500 -> 32_500)
-        assert!(tr.on_stream_text("msg_2", "Everything looks clean and ready.", 31_500));
+        assert!(tr.on_stream_text("msg_2", "Everything looks clean and ready.", true, 31_500));
         assert!(tr.on_stream_text(
             "msg_2",
             "Everything looks clean and ready. Here are the verified test outputs and notes.",
+            true,
             32_500,
         ));
 
+        let expected_timed = tr.timed_stream_tokens;
         let settled = tr.on_turn_settled(
             SettledTurnUsage {
                 input_tokens: 4_000,
                 output_tokens: 180,
                 cache_read_tokens: 2_500,
                 cache_write_tokens: 100,
+                inference_steps: Some(2),
                 estimated_cost_usd: 0.02,
                 cost_is_official: true,
                 is_estimated: false,
@@ -1180,8 +1343,10 @@ mod tests {
             },
             32_600,
         );
-        // Active generation is 2_000ms (NOT 22_600ms total!), so 180 / 2.0 = 90.0 tok/s
+        // Active generation is 2_000ms (NOT 22_600ms total!), and multi-step TPS uses strictly
+        // matched `timed_stream_tokens / 2.0s` (never inflated by unstreamed tool-call tokens).
         assert_eq!(settled.active_generation_ms, 2_000);
+        assert_eq!(settled.timed_output_tokens, expected_timed);
         assert_eq!(settled.steps, 2);
         assert_eq!(settled.tool_duration_ms, 1_000);
         assert_eq!(settled.model_duration_ms, 3_000); // 2 * 500ms TTFT + 2_000ms gen
@@ -1190,7 +1355,11 @@ mod tests {
         assert!(settled.cost_is_official);
         assert_eq!(settled.total_duration_ms, 22_600);
         let tps = settled.output_tps.expect("tps excludes tool wait");
-        assert!((tps - 90.0).abs() < 0.01, "expected 90.0 tok/s, got {tps}");
+        let expected_tps = (expected_timed as f64) / 2.0;
+        assert!(
+            (tps - expected_tps).abs() < 0.01,
+            "expected {expected_tps:.2} tok/s, got {tps}"
+        );
     }
 
     #[test]
@@ -1202,7 +1371,7 @@ mod tests {
         assert!(!tr.on_tool_call("bg_1", ToolCallStatus::Running, true, 1_100));
 
         // Step 1 streams at 1_300ms (TTFT = 300ms), then launches 2 parallel tools c1 & c2 at 1_500ms
-        assert!(tr.on_stream_text("m1", "Checking multiple files now...", 1_300));
+        assert!(tr.on_stream_text("m1", "Checking multiple files now...", true, 1_300));
         tr.on_tool_call("c1", ToolCallStatus::Running, false, 1_500);
         tr.on_tool_call("c2", ToolCallStatus::Running, false, 1_600);
         // c1 finishes at 3_000ms, c2 finishes at 4_500ms -> parallel wall duration = 4_500 - 1_500 = 3_000ms (NOT 4_400ms!)
@@ -1210,10 +1379,11 @@ mod tests {
         tr.on_tool_call("c2", ToolCallStatus::Completed, false, 4_500);
 
         // Step 2 streams at 5_200ms (TTFT = 700ms) -> 6_200ms
-        assert!(tr.on_stream_text("m2", "Both checks completed cleanly.", 5_200));
+        assert!(tr.on_stream_text("m2", "Both checks completed cleanly.", true, 5_200));
         assert!(tr.on_stream_text(
             "m2",
             "Both checks completed cleanly and all assertions passed.",
+            true,
             6_200,
         ));
 
@@ -1223,6 +1393,7 @@ mod tests {
                 output_tokens: 120,
                 cache_read_tokens: 1_000,
                 cache_write_tokens: 0,
+                inference_steps: None,
                 estimated_cost_usd: 0.01,
                 cost_is_official: false,
                 is_estimated: false,
@@ -1266,14 +1437,17 @@ mod tests {
         slot.telemetry
             .on_turn_started(50_000, Some("turn_live"), Some("claude-opus-4-6".into()));
         slot.telemetry
-            .on_stream_text("m_live", "Generating reply now...", 50_600);
+            .on_stream_text("m_live", "Generating reply now...", true, 50_600);
         assert!(slot.telemetry.on_live_usage_progress(
             LiveUsageProgressInput {
+                home_dir: None,
                 provider_slug: Some("claude_code"),
                 input_tokens: 2_000,
                 output_tokens: 400,
                 cache_read_tokens: 20_000,
                 cache_write_tokens: 0,
+                last_call_prompt_tokens: Some(22_000),
+                inference_steps: Some(1),
                 reported_cost_usd: Some(0.05),
                 model: Some("claude-opus-4-6".into()),
             },
@@ -1286,6 +1460,11 @@ mod tests {
         assert_eq!(mid_snap.session_stats.input_tokens, 12_000);
         assert_eq!(mid_snap.session_stats.output_tokens, 1_400);
         assert_eq!(mid_snap.session_stats.cache_read_tokens, 60_000);
+        // Zero-duration live overlay must NOT add untimed `output_tokens` into session TPS!
+        assert!(
+            (mid_snap.session_stats.output_tps.expect("persisted tps") - 200.0).abs() < 0.01,
+            "zero-duration live turn must not inflate persisted 200 tok/s"
+        );
         assert!((mid_snap.session_stats.cost_usd - 0.15).abs() < 1e-9);
         assert!(mid_snap.session_stats.cost_is_official);
 
@@ -1296,6 +1475,7 @@ mod tests {
                 output_tokens: 400,
                 cache_read_tokens: 20_000,
                 cache_write_tokens: 0,
+                inference_steps: Some(1),
                 estimated_cost_usd: 0.05,
                 cost_is_official: true,
                 is_estimated: false,
@@ -1342,7 +1522,7 @@ mod tests {
     fn turn_started_is_idempotent_across_turn_activated_and_running_status() {
         let mut tr = TurnTelemetryTracker::default();
         tr.on_turn_started(5_000, Some("t_same"), None);
-        assert!(tr.on_stream_text("m1", "First chunk arrives", 5_300));
+        assert!(tr.on_stream_text("m1", "First chunk arrives", true, 5_300));
         // Duplicate StatusChanged(Running) for same turn must NOT reset TTFT
         tr.on_turn_started(5_400, Some("t_same"), Some("gpt-5.4".into()));
         let live = tr.current_snapshot(5_400).expect("live");
@@ -1354,16 +1534,18 @@ mod tests {
     fn interrupted_turn_freezes_without_staying_streaming() {
         let mut tr = TurnTelemetryTracker::default();
         tr.on_turn_started(1_000, Some("t_abort"), None);
-        assert!(tr.on_stream_text("m1", "Partial output streaming text...", 1_200));
+        assert!(tr.on_stream_text("m1", "Partial output streaming text...", true, 1_200));
         assert!(tr.on_stream_text(
             "m1",
             "Partial output streaming text continues for another second before abort.",
+            true,
             1_800,
         ));
         let aborted = tr.on_turn_aborted(2_000).expect("aborted snapshot");
         assert!(!aborted.is_streaming);
         assert!(aborted.is_estimated);
         assert_eq!(aborted.active_generation_ms, 600);
+        assert!(aborted.timed_output_tokens >= MIN_LIVE_TOKENS);
         assert!(aborted.output_tps.is_some());
     }
 
@@ -1372,7 +1554,7 @@ mod tests {
         let mut tr = TurnTelemetryTracker::default();
         tr.on_turn_started(1_000, Some("turn_a"), None);
         let seq_a = tr.current_turn_seq();
-        assert!(tr.on_stream_text("m1", "Turn A partial text", 1_300));
+        assert!(tr.on_stream_text("m1", "Turn A partial text", true, 1_300));
 
         // Next turn starts before delayed fallback finishes.
         tr.on_turn_started(2_000, Some("turn_b"), None);
@@ -1387,6 +1569,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
+                    inference_steps: None,
                     estimated_cost_usd: 0.01,
                     cost_is_official: false,
                     is_estimated: true,
@@ -1411,7 +1594,7 @@ mod tests {
             "   Hello, 世界! More ASCII words and 中文内容.",
         ];
         for (idx, s) in samples.iter().enumerate() {
-            tr.on_stream_text("item_1", s, 1_000 + (idx as i64) * 400);
+            tr.on_stream_text("item_1", s, true, 1_000 + (idx as i64) * 400);
         }
         assert_eq!(
             tr.est_output_tokens,
@@ -1503,9 +1686,12 @@ mod tests {
                     model_duration_ms: 900,
                     tool_duration_ms: 0,
                     active_generation_ms: 500,
+                    timed_output_tokens: 0,
                     ttft_sum_ms: 400,
                     ttft_samples: 0,
                     cost_is_official: true,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: None,
                 }),
             )
             .expect("record partial metrics entry");
@@ -1516,8 +1702,12 @@ mod tests {
             .expect("partial session must expose fallback last_turn");
         assert_eq!(lt_partial.ttft_ms, None);
         assert_eq!(lt_partial.ttft_samples, 0);
+        assert_eq!(
+            lt_partial.output_tps, None,
+            "legacy row with timed_output_tokens=0 must hide TPS under Option A"
+        );
 
-        // 3. Valid row with positive ttft_samples computes average TTFT accurately.
+        // 3. Valid row with positive ttft_samples and matched timed_output_tokens computes TPS accurately.
         store
             .record_usage_entry_with_metrics(
                 &UsageLedgerEntry {
@@ -1540,9 +1730,12 @@ mod tests {
                     model_duration_ms: 2_500,
                     tool_duration_ms: 500,
                     active_generation_ms: 1_000,
+                    timed_output_tokens: 200,
                     ttft_sum_ms: 1_500,
                     ttft_samples: 3,
                     cost_is_official: true,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("turn_valid".into()),
                 }),
             )
             .expect("record valid metrics entry");
@@ -1586,5 +1779,177 @@ mod tests {
         assert_eq!(zero_sum_turn.ttft_ms, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option_a_hides_tps_for_non_streaming_snapshots_and_prevents_83_step_inflation() {
+        // Reproduces the 83-step Antigravity scenario: 82 single-shot tool/thinking steps
+        // (no multi-chunk streaming) plus 1 short streamed final reply -> provider reports
+        // 35_000 billable output tokens across all 83 steps. TPS must reflect ONLY the
+        // measured streaming segment (never 35_000 / 2s = 17_500 -> 1171 tok/s!).
+        let mut tr = TurnTelemetryTracker::default();
+        tr.on_turn_started(1_000, Some("turn_83"), Some("gemini-4-neon-xhigh".into()));
+
+        // Simulate 5 non-streaming snapshot steps with tool calls (zero timed streaming).
+        let mut ts = 2_000i64;
+        for step in 0..5 {
+            assert!(tr.on_stream_text(
+                &format!("th_snap_{step}"),
+                "Planning the next tool call in a single non-streaming snapshot.",
+                true,
+                ts,
+            ));
+            ts += 50;
+            tr.on_stream_text(
+                &format!("msg_snap_{step}"),
+                "Running verification command now.",
+                false,
+                ts,
+            );
+            tr.on_tool_call(&format!("call_{step}"), ToolCallStatus::Running, false, ts);
+            ts += 500;
+            tr.on_tool_call(
+                &format!("call_{step}"),
+                ToolCallStatus::Completed,
+                false,
+                ts,
+            );
+            ts += 500;
+        }
+
+        // Before any multi-chunk live streaming happens, live TPS must be None (Option A).
+        assert!(tr.on_live_usage_progress(
+            LiveUsageProgressInput {
+                home_dir: None,
+                provider_slug: Some("antigravity"),
+                input_tokens: 400_000,
+                output_tokens: 34_800,
+                cache_read_tokens: 2_600_000,
+                cache_write_tokens: 0,
+                last_call_prompt_tokens: Some(120_000),
+                inference_steps: Some(82),
+                reported_cost_usd: None,
+                model: Some("gemini-4-neon-xhigh".into()),
+            },
+            ts,
+        ));
+        let mid = tr.current_snapshot(ts).expect("mid snapshot");
+        assert_eq!(mid.steps, 82);
+        assert_eq!(
+            mid.output_tps, None,
+            "snapshot-only steps must hide TPS even with 34.8K live output tokens"
+        );
+
+        // Final reply streams incrementally at ~60 tok/s over 1_000ms.
+        let base = "Final summary of all verified findings: ";
+        assert!(tr.on_stream_text("final_msg", base, true, ts + 400));
+        let grown = format!("{base}{}", "verified token stream item ".repeat(10));
+        assert!(tr.on_stream_text("final_msg", &grown, true, ts + 1_400));
+        let expected_timed = tr.timed_stream_tokens;
+        assert!(expected_timed > 0 && expected_timed < 120);
+
+        let settled = tr.on_turn_settled(
+            SettledTurnUsage {
+                input_tokens: 450_000,
+                output_tokens: 35_000,
+                cache_read_tokens: 2_650_000,
+                cache_write_tokens: 0,
+                inference_steps: Some(83),
+                estimated_cost_usd: 1.66,
+                cost_is_official: false,
+                is_estimated: false,
+                model: Some("gemini-4-neon-xhigh".into()),
+            },
+            ts + 1_500,
+        );
+        assert_eq!(settled.steps, 83);
+        assert_eq!(settled.active_generation_ms, 1_000);
+        assert_eq!(settled.timed_output_tokens, expected_timed);
+        let tps = settled.output_tps.expect("timed streaming segment TPS");
+        assert!(
+            tps < 150.0,
+            "TPS must reflect measured stream (~60 tok/s), never 35_000/1s inflation (got {tps})"
+        );
+
+        // Pure non-streaming turn (Option A): zero multi-chunk intervals -> TPS is None,
+        // active_generation_ms = 0, timed_output_tokens = 0.
+        let mut tr_snap = TurnTelemetryTracker::default();
+        tr_snap.on_turn_started(10_000, Some("turn_snap"), None);
+        tr_snap.on_stream_text(
+            "m_snap",
+            "Complete non-streaming reply arriving in a single final payload.",
+            false,
+            12_000,
+        );
+        let settled_snap = tr_snap.on_turn_settled(
+            SettledTurnUsage {
+                input_tokens: 5_000,
+                output_tokens: 1_200,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                inference_steps: Some(1),
+                estimated_cost_usd: 0.02,
+                cost_is_official: false,
+                is_estimated: false,
+                model: None,
+            },
+            12_500,
+        );
+        assert_eq!(settled_snap.output_tps, None);
+        assert_eq!(settled_snap.active_generation_ms, 0);
+        assert_eq!(settled_snap.timed_output_tokens, 0);
+    }
+
+    #[test]
+    fn duplicate_stream_text_does_not_clear_active_tools_or_distort_tool_duration() {
+        let mut tr = TurnTelemetryTracker::default();
+        tr.on_turn_started(1_000, Some("turn_dup"), None);
+        assert!(tr.on_stream_text("m1", "Running tool now", true, 1_200));
+        tr.on_tool_call("c1", ToolCallStatus::Running, false, 1_500);
+        // Re-emitting finalized identical pre-tool text while tool is running must be a no-op
+        // on `active_tool_ids` and `tool_duration_ms`.
+        assert!(!tr.on_stream_text("m1", "Running tool now", false, 2_000));
+        tr.on_tool_call("c1", ToolCallStatus::Completed, false, 4_500);
+
+        let settled = tr.on_turn_settled(
+            SettledTurnUsage {
+                input_tokens: 1_000,
+                output_tokens: 100,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                inference_steps: None,
+                estimated_cost_usd: 0.01,
+                cost_is_official: false,
+                is_estimated: false,
+                model: None,
+            },
+            4_600,
+        );
+        assert_eq!(
+            settled.tool_duration_ms, 3_000,
+            "tool span 1_500..4_500 must not be prematurely truncated at 2_000"
+        );
+        assert_eq!(settled.steps, 1);
+    }
+
+    #[test]
+    fn sliding_window_live_tps_has_no_first_sample_bias() {
+        let mut tr = TurnTelemetryTracker::default();
+        tr.on_turn_started(1_000, Some("turn_slide"), None);
+        // Large initial anchor chunk (40 tokens) at t=1_500 must NOT inflate subsequent rate.
+        let anchor = "abcd ".repeat(40);
+        assert!(tr.on_stream_text("m1", &anchor, true, 1_500));
+        assert_eq!(tr.current_snapshot(1_500).and_then(|s| s.output_tps), None);
+        // Add 20 tokens over 1_000ms (t=1_500 -> t=2_500) -> exact 20 tok/s (not 60 tok/s!).
+        let next = format!("{anchor}{}", "abcd ".repeat(16));
+        assert!(tr.on_stream_text("m1", &next, true, 2_500));
+        let tps = tr
+            .current_snapshot(2_500)
+            .and_then(|s| s.output_tps)
+            .expect("sliding tps");
+        assert!(
+            (tps - 20.0).abs() < 2.0,
+            "expected ~20 tok/s without anchor bias, got {tps}"
+        );
     }
 }

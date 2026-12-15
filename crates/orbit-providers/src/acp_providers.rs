@@ -321,14 +321,15 @@ pub async fn probe_acp_provider_models(
     }
 }
 
-fn try_build_acp_spawn_spec(
+async fn try_build_acp_spawn_spec(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,
 ) -> Result<ShimSpawnSpec, String> {
     let args = override_args.unwrap_or_else(|| acp_spawn_args(cfg.provider, &cfg.executable));
     let mut env = cfg.extra_env.clone();
     env.insert("NO_COLOR".into(), "1".into());
-    crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
+    crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
+    crate::system_proxy::apply_system_proxy_to_map(&mut env).await;
 
     let launch = crate::resolve_executable_for_launch(&cfg.executable);
     let final_args = launch.build_checked_args(&args)?;
@@ -347,18 +348,20 @@ fn try_build_acp_spawn_spec(
 }
 
 #[cfg(all(test, unix))]
-fn build_acp_spawn_spec(
+async fn build_acp_spawn_spec(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,
 ) -> ShimSpawnSpec {
-    try_build_acp_spawn_spec(cfg, override_args).expect("valid acp spawn spec")
+    try_build_acp_spawn_spec(cfg, override_args)
+        .await
+        .expect("valid acp spawn spec")
 }
 
 pub(crate) async fn spawn_fresh_builtin_acp_shim(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,
 ) -> Result<ShimClient, String> {
-    let spec = try_build_acp_spawn_spec(cfg, override_args)?;
+    let spec = try_build_acp_spawn_spec(cfg, override_args).await?;
     spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
         .await
         .map_err(|e| format!("failed to spawn {} shim: {e}", cfg.provider.display_name()))
@@ -785,7 +788,7 @@ done
             &tmp,
             Arc::clone(&seq_tracker),
         );
-        let spec = build_acp_spawn_spec(&cfg, None);
+        let spec = build_acp_spawn_spec(&cfg, None).await;
         let (shim_task, shim_client) = start_inprocess_shim(sock_path.clone(), spec).await;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -1004,7 +1007,7 @@ done
         cfg.fallback_handoff_context =
             Some("[Prior Conversation Context in this Workspace]\nUser: Build ACP driver".into());
 
-        let spec = build_acp_spawn_spec(&cfg, None);
+        let spec = build_acp_spawn_spec(&cfg, None).await;
         let (shim_task, shim_client) = start_inprocess_shim(sock_path.clone(), spec).await;
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (evt_tx, mut evt_rx) = mpsc::channel(64);
@@ -1130,7 +1133,7 @@ done
         cfg1.mcp_spec = None;
         cfg1.model = None;
 
-        let spec = build_acp_spawn_spec(&cfg1, None);
+        let spec = build_acp_spawn_spec(&cfg1, None).await;
         let (shim_task, shim_client_1) = start_inprocess_shim(sock_path.clone(), spec).await;
         let (cmd_tx1, cmd_rx1) = mpsc::channel(16);
         let (evt_tx1, mut evt_rx1) = mpsc::channel(64);

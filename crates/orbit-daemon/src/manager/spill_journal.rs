@@ -6,7 +6,7 @@ use super::*;
 pub(super) const UNFINALIZED_EVENT_BUF_SOFT_CAP: usize = 512;
 pub(super) const UNFINALIZED_EVENT_BUF_MEM_CAP: usize = 4096;
 pub(super) const PROMPT_DELIVERY_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
-pub(super) const DRIVER_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(40);
+pub(super) const DRIVER_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub(super) struct UnfinalizedSentPrompt {

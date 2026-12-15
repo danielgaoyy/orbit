@@ -4375,4 +4375,146 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             assert!(live.iter().all(|e| !e.contains("127.0.0.1")));
         }
     }
+
+    #[tokio::test]
+    async fn bind_daemon_listener_retries_transient_conflict_and_prevents_permanent_drift() {
+        let base = std::env::temp_dir().join(format!(
+            "orbit_port_drift_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        // 1. Transient AddrInUse released within the retry window binds the EXACT requested port.
+        let transient_holder = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind transient holder");
+        let requested_transient = transient_holder.local_addr().expect("addr");
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(transient_holder);
+        });
+        let home_retry = base.join("home_retry");
+        std::fs::create_dir_all(&home_retry).expect("mkdir retry");
+        let bound_retry = super::bind_daemon_listener(
+            requested_transient,
+            &home_retry,
+            "host_self",
+            None,
+            6,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("retry bind succeeds");
+        release_task.await.expect("release task");
+        assert_eq!(
+            bound_retry.local_addr().expect("bound addr"),
+            requested_transient,
+            "transient conflict must recover onto the requested port instead of drifting"
+        );
+        assert!(
+            crate::DaemonPersistedConfig::load(&home_retry)
+                .listen_addr
+                .is_none()
+        );
+        drop(bound_retry);
+
+        // 2. Non-Orbit process holding port -> falls back ephemerally WITHOUT polluting config.json.
+        let foreign_holder = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind foreign holder");
+        let foreign_addr = foreign_holder.local_addr().expect("foreign addr");
+        let home_foreign = base.join("home_foreign");
+        std::fs::create_dir_all(&home_foreign).expect("mkdir foreign");
+        let bound_foreign = super::bind_daemon_listener(
+            foreign_addr,
+            &home_foreign,
+            "host_self",
+            None,
+            2,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("foreign fallback succeeds");
+        assert_ne!(
+            bound_foreign.local_addr().expect("addr"),
+            foreign_addr,
+            "must fall back to ephemeral port when held by foreign process"
+        );
+        assert!(
+            crate::DaemonPersistedConfig::load(&home_foreign)
+                .listen_addr
+                .is_none(),
+            "non-Orbit transient port occupation must NEVER permanently overwrite config.json"
+        );
+        drop(bound_foreign);
+        drop(foreign_holder);
+
+        // 3. Another Orbit daemon (distinct host_id on /healthz) holding port with no prior
+        //    persisted listen_addr -> auto-isolates AND persists new listen_addr (multi-user contract).
+        let other_orbit = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind other orbit");
+        let other_orbit_addr = other_orbit.local_addr().expect("other addr");
+        let healthz_app = axum::Router::new().route(
+            "/healthz",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({ "ok": true, "host_id": "host_other_user" }))
+            }),
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(other_orbit, healthz_app).await;
+        });
+
+        let home_multi = base.join("home_multi");
+        std::fs::create_dir_all(&home_multi).expect("mkdir multi");
+        let bound_multi = super::bind_daemon_listener(
+            other_orbit_addr,
+            &home_multi,
+            "host_self",
+            None,
+            2,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("multi-user isolation bind succeeds");
+        let isolated_addr = bound_multi.local_addr().expect("isolated addr");
+        assert_ne!(isolated_addr, other_orbit_addr);
+        assert_eq!(
+            crate::DaemonPersistedConfig::load(&home_multi).listen_addr,
+            Some(isolated_addr),
+            "multi-user isolation must persist the isolated listen_addr when another Orbit daemon owns the port"
+        );
+        drop(bound_multi);
+
+        // 4. Explicit persisted listen_addr already configured -> NEVER overwritten even if another
+        //    Orbit daemon transiently occupies the port.
+        let home_explicit = base.join("home_explicit");
+        std::fs::create_dir_all(&home_explicit).expect("mkdir explicit");
+        let explicit_cfg = crate::DaemonPersistedConfig {
+            listen_addr: Some(other_orbit_addr),
+            ..Default::default()
+        };
+        explicit_cfg
+            .save(&home_explicit)
+            .expect("save explicit config");
+        let bound_explicit = super::bind_daemon_listener(
+            other_orbit_addr,
+            &home_explicit,
+            "host_self",
+            Some(other_orbit_addr),
+            2,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("explicit fallback succeeds");
+        assert_ne!(bound_explicit.local_addr().expect("addr"), other_orbit_addr);
+        assert_eq!(
+            crate::DaemonPersistedConfig::load(&home_explicit).listen_addr,
+            Some(other_orbit_addr),
+            "explicitly persisted listen_addr must never be overwritten on fallback"
+        );
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

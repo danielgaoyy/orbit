@@ -77,7 +77,7 @@ pub use triggers::{
 };
 pub use usage::{
     AgentContextTelemetry, QUOTA_SAMPLES_RETENTION_MS, QuotaSampleRecord, SessionTelemetryTotals,
-    TurnTimingMetrics, USAGE_LEDGER_RETENTION_MS,
+    TurnTimingMetrics, USAGE_LEDGER_RETENTION_MS, UsageEntryKind,
 };
 pub use workspace_sync::{
     AgentContextSnippet, DEFAULT_BOARD_GOAL_PLACEHOLDER, LABEL_HANDLE_ALIASES,
@@ -102,6 +102,7 @@ pub(crate) use workspaces::{
 
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -259,6 +260,7 @@ pub struct OrbitStore {
     pub(crate) secrets: secrets::SecretEnvelope,
     pub(crate) db_path: Option<std::path::PathBuf>,
     pub(crate) control_handoff_io_lock: std::sync::Arc<Mutex<()>>,
+    pub(crate) usage_write_rev: AtomicU64,
 }
 
 pub(crate) fn shared_control_handoff_io_lock(db_path: Option<&Path>) -> std::sync::Arc<Mutex<()>> {

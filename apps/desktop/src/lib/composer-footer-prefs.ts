@@ -384,22 +384,117 @@ export interface QuotaSummaryView {
   creditsRemaining: number | null;
 }
 
+export interface QuotaWindowLike {
+  label?: string;
+  used_percent: number;
+  unknown?: boolean;
+}
+
+export interface QuotaSummaryContext {
+  provider?: string | null;
+  model?: string | null;
+}
+
+/**
+ * Filter multi-pool provider quota windows to those relevant to the active `(provider, model)` so
+ * exhausting an unrelated model pool (e.g. Antigravity's `Claude & GPT Models` while running
+ * Gemini, or Claude's `Weekly Opus` while running Sonnet/Haiku) never falsely flags the active
+ * composer pill as `0%` remaining. Falls back to all windows when model context is absent or no
+ * pool label matches.
+ */
+export function filterRelevantQuotaWindows<T extends QuotaWindowLike>(
+  windows: readonly T[],
+  context?: QuotaSummaryContext,
+): readonly T[] {
+  if (windows.length <= 1 || !context) return windows;
+  const provider = (context.provider ?? "").trim().toLowerCase();
+  const model = (context.model ?? "").trim().toLowerCase();
+  if (!model) return windows;
+
+  const labelOf = (w: T): string => (w.label ?? "").trim().toLowerCase();
+
+  if (provider === "antigravity" || provider === "agy") {
+    const isGeminiModel = model.includes("gemini");
+    const isClaudeOrGptModel =
+      model.includes("claude") ||
+      model.includes("opus") ||
+      model.includes("sonnet") ||
+      model.includes("haiku") ||
+      model.includes("gpt");
+
+    if (isGeminiModel) {
+      const matched = windows.filter((w) => {
+        const lbl = labelOf(w);
+        if (!lbl) return true;
+        if (lbl.includes("gemini")) return true;
+        if (
+          lbl.includes("claude") ||
+          lbl.includes("gpt") ||
+          lbl.includes("opus") ||
+          lbl.includes("sonnet")
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (matched.length > 0) return matched;
+    } else if (isClaudeOrGptModel) {
+      const matched = windows.filter((w) => {
+        const lbl = labelOf(w);
+        if (!lbl) return true;
+        if (
+          lbl.includes("claude") ||
+          lbl.includes("gpt") ||
+          lbl.includes("opus") ||
+          lbl.includes("sonnet")
+        ) {
+          return true;
+        }
+        if (lbl.includes("gemini")) return false;
+        return true;
+      });
+      if (matched.length > 0) return matched;
+    }
+  }
+
+  if (provider === "claude_code" || provider === "claude") {
+    const isOpus = model.includes("opus");
+    if (!isOpus && (model.includes("sonnet") || model.includes("haiku"))) {
+      const matched = windows.filter((w) => !labelOf(w).includes("opus"));
+      if (matched.length > 0) return matched;
+    }
+  }
+
+  return windows;
+}
+
 /**
  * Summarize a provider quota snapshot by taking the lowest known window remaining percentage
- * (`<= 10%` danger, `<= 25%` warning) plus optional remaining credits.
+ * across windows relevant to the active `(provider, model)` (`<= 10%` danger, `<= 25%` warning)
+ * plus optional remaining credits.
  */
 export function resolveQuotaSummary(
   snapshot:
     | {
-        windows: readonly { used_percent: number; unknown?: boolean }[];
+        provider?: string | null;
+        windows: readonly QuotaWindowLike[];
         credits_remaining: number | null;
       }
     | null
     | undefined,
+  context?: QuotaSummaryContext,
 ): QuotaSummaryView | null {
   if (!snapshot) return null;
+  const effectiveContext: QuotaSummaryContext | undefined =
+    context || snapshot.provider
+      ? {
+          provider: context?.provider ?? snapshot.provider ?? null,
+          model: context?.model ?? null,
+        }
+      : undefined;
+  const relevantWindows = filterRelevantQuotaWindows(snapshot.windows, effectiveContext);
   let minRemaining: number | null = null;
-  for (const w of snapshot.windows) {
+  for (const w of relevantWindows) {
     if (w.unknown || !Number.isFinite(w.used_percent)) continue;
     const rem = Math.max(0, Math.min(100, 100 - w.used_percent));
     minRemaining = minRemaining === null ? rem : Math.min(minRemaining, rem);

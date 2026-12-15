@@ -15036,6 +15036,8 @@ async fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            last_call_prompt_tokens,
+            inference_steps,
             reported_cost_usd,
             model,
         } => {
@@ -15043,6 +15045,8 @@ async fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             assert_eq!(output_tokens, 5_700);
             assert_eq!(cache_read_tokens, 435_000);
             assert_eq!(cache_write_tokens, 1_000);
+            assert_eq!(last_call_prompt_tokens, Some(18_000));
+            assert_eq!(inference_steps, Some(2));
             assert!(reported_cost_usd.is_none());
             assert_eq!(model.as_deref(), Some("gemini-3.1-pro-high"));
         }
@@ -15057,6 +15061,7 @@ async fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             cache_write_tokens,
             last_call_prompt_tokens,
             context_window_tokens,
+            inference_steps,
             reported_cost_usd,
             model,
         } => {
@@ -15066,6 +15071,7 @@ async fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
             assert_eq!(cache_write_tokens, 1_000);
             assert_eq!(last_call_prompt_tokens, Some(18_000));
             assert_eq!(context_window_tokens, Some(512_000));
+            assert_eq!(inference_steps, Some(2));
             assert!(reported_cost_usd.is_none());
             assert_eq!(model.as_deref(), Some("gemini-3.1-pro-high"));
         }

@@ -385,6 +385,106 @@ pub async fn run_daemon_until(
     run_daemon_until_with_web(config, exporter, None, shutdown).await
 }
 
+const PORT_BIND_RETRY_ATTEMPTS: usize = 5;
+const PORT_BIND_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+async fn occupied_by_other_orbit_daemon(requested: SocketAddr, self_host_id: &str) -> bool {
+    let probe_ip = if requested.ip().is_unspecified() {
+        if requested.is_ipv6() {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        } else {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+    } else {
+        requested.ip()
+    };
+    let probe_addr = SocketAddr::new(probe_ip, requested.port());
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(format!("http://{probe_addr}/healthz"))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    body.get("host_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|hid| !hid.is_empty() && hid != self_host_id)
+}
+
+pub(crate) async fn bind_daemon_listener(
+    requested: SocketAddr,
+    home_dir: &Path,
+    self_host_id: &str,
+    persisted_listen_addr: Option<SocketAddr>,
+    retry_attempts: usize,
+    retry_delay: Duration,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    let mut last_err = match tokio::net::TcpListener::bind(requested).await {
+        Ok(l) => return Ok(l),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && requested.port() != 0 => e,
+        Err(e) => return Err(e.into()),
+    };
+
+    // Short retry absorbs graceful hot-restart / TIME_WAIT handoffs without drifting off 6868.
+    for _ in 0..retry_attempts {
+        tokio::time::sleep(retry_delay).await;
+        match tokio::net::TcpListener::bind(requested).await {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                last_err = e;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    // Only persist an auto-isolated fallback port into `config.json` for brand-new multi-user
+    // installations where another Orbit daemon already owns `requested`. Already-configured single
+    // users (or transient non-Orbit conflicts) fall back ephemerally via `daemon.addr` so the next
+    // restart automatically returns to the configured port (e.g. `6868`).
+    let persist_isolation = persisted_listen_addr.is_none()
+        && occupied_by_other_orbit_daemon(requested, self_host_id).await;
+
+    for candidate_port in 6868u16..=6999 {
+        if candidate_port == requested.port() {
+            continue;
+        }
+        let addr = SocketAddr::new(requested.ip(), candidate_port);
+        if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
+            if persist_isolation {
+                warn!(
+                    requested = %requested,
+                    rebound = %addr,
+                    "Requested port already in use by another Orbit daemon; automatically isolated and persisted free port"
+                );
+                DaemonPersistedConfig::update(home_dir, |cfg| cfg.listen_addr = Some(addr))?;
+            } else {
+                warn!(
+                    requested = %requested,
+                    rebound = %addr,
+                    "Requested port temporarily in use; bound ephemeral fallback port without overwriting configured listen_addr"
+                );
+            }
+            return Ok(l);
+        }
+    }
+
+    Err(last_err.into())
+}
+
 pub async fn run_daemon_until_with_web(
     config: DaemonConfig,
     exporter: Option<Arc<telemetry::Exporter>>,
@@ -407,35 +507,15 @@ pub async fn run_daemon_until_with_web(
     if let Some(handle) = exporter {
         let _ = runtime.exporter.set(handle);
     }
-    let listener = match tokio::net::TcpListener::bind(config.listen_addr).await {
-        Ok(l) => l,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && config.listen_addr.port() != 0 => {
-            let mut fallback_listener = None;
-            for candidate_port in 6868u16..=6999 {
-                if candidate_port == config.listen_addr.port() {
-                    continue;
-                }
-                let addr = SocketAddr::new(config.listen_addr.ip(), candidate_port);
-                if let Ok(l) = tokio::net::TcpListener::bind(addr).await {
-                    warn!(
-                        requested = %config.listen_addr,
-                        rebound = %addr,
-                        "Requested port already in use by another user/process; automatically isolated onto free port"
-                    );
-                    DaemonPersistedConfig::update(&config.home_dir, |cfg| {
-                        cfg.listen_addr = Some(addr)
-                    })?;
-                    fallback_listener = Some(l);
-                    break;
-                }
-            }
-            match fallback_listener {
-                Some(l) => l,
-                None => return Err(e.into()),
-            }
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let listener = bind_daemon_listener(
+        config.listen_addr,
+        &config.home_dir,
+        &runtime.host_info.host_id,
+        persisted.listen_addr,
+        PORT_BIND_RETRY_ATTEMPTS,
+        PORT_BIND_RETRY_DELAY,
+    )
+    .await?;
     let bound_addr = listener.local_addr()?;
     runtime.activate_server(bound_addr).await;
 

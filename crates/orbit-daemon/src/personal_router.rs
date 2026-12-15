@@ -464,14 +464,22 @@ impl PersonalRouterManager {
     pub async fn status_snapshot(&self) -> RouterStatusSnapshot {
         let config = self.state.read().await.config.clone();
         let host_capabilities = self.probe_local_capabilities().await;
-        if host_capabilities.hermes_installed {
-            self.maybe_warm_acp_models_in_background("hermes");
-        }
         let router_agent = config
             .router_agent_id
             .as_deref()
             .and_then(|id| self.store.get_agent(id).ok().flatten())
             .filter(|a| a.archived_at.is_none());
+        let hermes_session_busy = router_agent.as_ref().is_some_and(|ag| {
+            ag.provider == ProviderKind::Acp
+                && ag.acp_agent_id.as_deref() == Some("hermes")
+                && matches!(
+                    ag.status,
+                    AgentStatus::Initializing | AgentStatus::Running { .. }
+                )
+        });
+        if host_capabilities.hermes_installed && !hermes_session_busy {
+            self.maybe_warm_acp_models_in_background("hermes");
+        }
 
         let workers = self
             .store

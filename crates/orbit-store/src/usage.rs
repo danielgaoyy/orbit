@@ -35,16 +35,52 @@ pub struct AgentContextTelemetry {
     pub recorded_at_ms: i64,
 }
 
-/// Optional per-turn runtime timing & cost provenance metrics stored alongside `usage_ledger`.
+/// Logical provenance of a `usage_ledger` row.
+///
+/// Only `Primary` rows increment a conversation's `turns` counter; `Subagent` and `AuxModel` rows
+/// still roll into session token & cost totals without inflating user turn counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageEntryKind {
+    #[default]
+    Primary,
+    Subagent,
+    AuxModel,
+}
+
+impl UsageEntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Subagent => "subagent",
+            Self::AuxModel => "aux_model",
+        }
+    }
+
+    pub fn from_db_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("subagent") => Self::Subagent,
+            Some("aux_model") => Self::AuxModel,
+            _ => Self::Primary,
+        }
+    }
+}
+
+/// Optional per-turn runtime timing & cost provenance metrics stored alongside `usage_ledger`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnTimingMetrics {
     pub steps: u32,
     pub model_duration_ms: u64,
     pub tool_duration_ms: u64,
     pub active_generation_ms: u64,
+    /// Strictly matched-scope output tokens generated during `active_generation_ms` (zero when
+    /// no valid live streaming window was observed).
+    pub timed_output_tokens: u64,
     pub ttft_sum_ms: u64,
     pub ttft_samples: u32,
     pub cost_is_official: bool,
+    pub entry_kind: UsageEntryKind,
+    /// Optional logical turn identifier for idempotent primary-turn deduplication.
+    pub turn_id: Option<String>,
 }
 
 /// Aggregated session usage & timing totals loaded from `usage_ledger` without bumping schema version.
@@ -86,9 +122,12 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
             model_duration_ms    INTEGER NOT NULL DEFAULT 0,
             tool_duration_ms     INTEGER NOT NULL DEFAULT 0,
             active_generation_ms INTEGER NOT NULL DEFAULT 0,
+            timed_output_tokens  INTEGER NOT NULL DEFAULT 0,
             ttft_sum_ms          INTEGER NOT NULL DEFAULT 0,
             ttft_samples         INTEGER NOT NULL DEFAULT 0,
-            cost_is_official     INTEGER NOT NULL DEFAULT 0
+            cost_is_official     INTEGER NOT NULL DEFAULT 0,
+            entry_kind           TEXT NOT NULL DEFAULT 'primary',
+            turn_id              TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_usage_ledger_recorded_at
@@ -163,11 +202,26 @@ pub(crate) fn migrate_usage_schema(conn: &Connection) -> Result<(), StoreError> 
         "cost_is_official",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column_exists(
+        conn,
+        "usage_ledger",
+        "timed_output_tokens",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(
+        conn,
+        "usage_ledger",
+        "entry_kind",
+        "TEXT NOT NULL DEFAULT 'primary'",
+    )?;
+    ensure_column_exists(conn, "usage_ledger", "turn_id", "TEXT")?;
     ensure_column_exists(conn, "quota_samples", "account_slot_id", "TEXT")?;
     ensure_column_exists(conn, "quota_samples", "account_fingerprint", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_quota_samples_slot_series
-            ON quota_samples(provider, account_slot_id, window_label, sampled_at_ms DESC);",
+            ON quota_samples(provider, account_slot_id, window_label, sampled_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_usage_ledger_agent_turn
+            ON usage_ledger(agent_id, turn_id, entry_kind);",
     )?;
     Ok(())
 }
@@ -267,15 +321,35 @@ impl OrbitStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let estimated_cost_usd = sanitize_non_negative_f64(entry.estimated_cost_usd);
         let cache_savings_usd = sanitize_non_negative_f64(entry.cache_savings_usd);
-        let m = metrics.copied().unwrap_or_default();
+        let m = metrics.cloned().unwrap_or_default();
+        let entry_kind_str = m.entry_kind.as_str();
+        let normalized_turn_id = m
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Idempotent primary-turn deduplication: if an estimated fallback row was already written
+        // for the same logical `(agent_id, turn_id)`, replace it atomically instead of double-counting.
+        if m.entry_kind == UsageEntryKind::Primary
+            && let Some(tid) = normalized_turn_id
+        {
+            tx.execute(
+                "DELETE FROM usage_ledger
+                 WHERE agent_id = ?1
+                   AND turn_id = ?2
+                   AND COALESCE(entry_kind, 'primary') = 'primary'",
+                params![entry.agent_id, tid],
+            )?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO usage_ledger (
                 id, agent_id, workspace_cwd, provider, account_slot_id, model,
                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                 estimated_cost_usd, cache_savings_usd, recorded_at_ms,
                 steps, model_duration_ms, tool_duration_ms, active_generation_ms,
-                ttft_sum_ms, ttft_samples, cost_is_official
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                timed_output_tokens, ttft_sum_ms, ttft_samples, cost_is_official,
+                entry_kind, turn_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 entry.id,
                 entry.agent_id,
@@ -294,9 +368,12 @@ impl OrbitStore {
                 m.model_duration_ms.min(i64::MAX as u64) as i64,
                 m.tool_duration_ms.min(i64::MAX as u64) as i64,
                 m.active_generation_ms.min(i64::MAX as u64) as i64,
+                m.timed_output_tokens.min(i64::MAX as u64) as i64,
                 m.ttft_sum_ms.min(i64::MAX as u64) as i64,
                 i64::from(m.ttft_samples),
                 i64::from(u8::from(m.cost_is_official)),
+                entry_kind_str,
+                normalized_turn_id,
             ],
         )?;
         let prune_before = entry
@@ -307,6 +384,8 @@ impl OrbitStore {
             params![prune_before],
         )?;
         tx.commit()?;
+        self.usage_write_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -328,23 +407,40 @@ impl OrbitStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Return the most recent `usage_ledger` entry for `agent_id`, if any.
+    /// Return aggregated per-session usage totals for `agent_id` (`turns` counts primary turns only).
     pub fn session_usage(
         &self,
         agent_id: &str,
     ) -> Result<orbit_protocol::SessionUsage, StoreError> {
         let conn = self.read_conn()?;
-        Ok(conn.query_row("SELECT COUNT(*),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(cache_read_tokens),0),COALESCE(SUM(cache_write_tokens),0),TOTAL(estimated_cost_usd),TOTAL(cache_savings_usd) FROM usage_ledger WHERE agent_id=?1",[agent_id],|r| Ok(orbit_protocol::SessionUsage{agent_id:agent_id.into(),turns:r.get(0)?,input_tokens:r.get(1)?,output_tokens:r.get(2)?,cache_read_tokens:r.get(3)?,cache_write_tokens:r.get(4)?,estimated_cost_usd:r.get(5)?,cache_savings_usd:r.get(6)?}))?)
+        Ok(conn.query_row("SELECT COALESCE(SUM(CASE WHEN COALESCE(entry_kind,'primary')='primary' THEN 1 ELSE 0 END),0),COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),COALESCE(SUM(cache_read_tokens),0),COALESCE(SUM(cache_write_tokens),0),TOTAL(estimated_cost_usd),TOTAL(cache_savings_usd) FROM usage_ledger WHERE agent_id=?1",[agent_id],|r| Ok(orbit_protocol::SessionUsage{agent_id:agent_id.into(),turns:r.get(0)?,input_tokens:r.get(1)?,output_tokens:r.get(2)?,cache_read_tokens:r.get(3)?,cache_write_tokens:r.get(4)?,estimated_cost_usd:r.get(5)?,cache_savings_usd:r.get(6)?}))?)
     }
 
     /// Return aggregated session usage + persisted runtime timing metrics for `agent_id`.
+    ///
+    /// Both `active_generation_ms` and `timed_output_tokens` only aggregate rows with
+    /// `active_generation_ms >= 250 AND timed_output_tokens > 0` so sub-threshold fragments and
+    /// legacy pre-fix rows (whose `timed_output_tokens` defaulted to 0) never skew session TPS.
     pub fn session_telemetry_totals(
         &self,
         agent_id: &str,
     ) -> Result<SessionTelemetryTotals, StoreError> {
+        self.session_telemetry_totals_with_rev(agent_id)
+            .map(|(totals, _)| totals)
+    }
+
+    /// Return aggregated session usage + persisted runtime timing metrics along with a linearizable
+    /// `usage_ledger` write revision so async daemon cache updates never overwrite newer totals.
+    pub fn session_telemetry_totals_with_rev(
+        &self,
+        agent_id: &str,
+    ) -> Result<(SessionTelemetryTotals, u64), StoreError> {
+        let rev = self
+            .usage_write_rev
+            .load(std::sync::atomic::Ordering::Acquire);
         let conn = self.read_conn()?;
-        Ok(conn.query_row(
-            "SELECT COUNT(*),
+        let totals = conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN COALESCE(entry_kind, 'primary') = 'primary' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(input_tokens),0),
                     COALESCE(SUM(output_tokens),0),
                     COALESCE(SUM(cache_read_tokens),0),
@@ -354,10 +450,10 @@ impl OrbitStore {
                     COALESCE(SUM(steps),0),
                     COALESCE(SUM(model_duration_ms),0),
                     COALESCE(SUM(tool_duration_ms),0),
-                    COALESCE(SUM(active_generation_ms),0),
+                    COALESCE(SUM(CASE WHEN active_generation_ms >= 250 AND timed_output_tokens > 0 THEN active_generation_ms ELSE 0 END),0),
                     COALESCE(SUM(ttft_sum_ms),0),
                     COALESCE(SUM(ttft_samples),0),
-                    COALESCE(SUM(CASE WHEN active_generation_ms > 0 THEN output_tokens ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN active_generation_ms >= 250 AND timed_output_tokens > 0 THEN timed_output_tokens ELSE 0 END),0),
                     COALESCE(SUM(CASE WHEN estimated_cost_usd > 0 AND cost_is_official = 1 THEN 1 ELSE 0 END),0),
                     COALESCE(SUM(CASE WHEN estimated_cost_usd > 0 AND cost_is_official = 0 THEN 1 ELSE 0 END),0)
              FROM usage_ledger
@@ -387,7 +483,8 @@ impl OrbitStore {
                     cost_is_official: official_paid > 0 && estimated_paid == 0,
                 })
             },
-        )?)
+        )?;
+        Ok((totals, rev))
     }
 
     pub fn latest_usage_entry_for_agent(
@@ -420,10 +517,12 @@ impl OrbitStore {
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     estimated_cost_usd, cache_savings_usd, recorded_at_ms,
                     steps, model_duration_ms, tool_duration_ms, active_generation_ms,
-                    ttft_sum_ms, ttft_samples, cost_is_official
+                    timed_output_tokens, ttft_sum_ms, ttft_samples, cost_is_official,
+                    entry_kind, turn_id
              FROM usage_ledger
              WHERE agent_id = ?1
-             ORDER BY recorded_at_ms DESC, id DESC
+             ORDER BY CASE WHEN COALESCE(entry_kind, 'primary') = 'primary' THEN 0 ELSE 1 END ASC,
+                      recorded_at_ms DESC, id DESC
              LIMIT 1",
             params![agent_id],
             |row| {
@@ -432,9 +531,12 @@ impl OrbitStore {
                 let model_dur_i64: i64 = row.get(14)?;
                 let tool_dur_i64: i64 = row.get(15)?;
                 let active_gen_i64: i64 = row.get(16)?;
-                let ttft_sum_i64: i64 = row.get(17)?;
-                let ttft_samples_i64: i64 = row.get(18)?;
-                let cost_is_official_i64: i64 = row.get(19)?;
+                let timed_out_i64: i64 = row.get(17)?;
+                let ttft_sum_i64: i64 = row.get(18)?;
+                let ttft_samples_i64: i64 = row.get(19)?;
+                let cost_is_official_i64: i64 = row.get(20)?;
+                let entry_kind_raw: Option<String> = row.get(21)?;
+                let turn_id: Option<String> = row.get(22)?;
                 Ok((
                     entry,
                     TurnTimingMetrics {
@@ -442,9 +544,12 @@ impl OrbitStore {
                         model_duration_ms: model_dur_i64.max(0) as u64,
                         tool_duration_ms: tool_dur_i64.max(0) as u64,
                         active_generation_ms: active_gen_i64.max(0) as u64,
+                        timed_output_tokens: timed_out_i64.max(0) as u64,
                         ttft_sum_ms: ttft_sum_i64.max(0) as u64,
                         ttft_samples: ttft_samples_i64.max(0).min(i64::from(u32::MAX)) as u32,
                         cost_is_official: cost_is_official_i64 != 0,
+                        entry_kind: UsageEntryKind::from_db_str(entry_kind_raw.as_deref()),
+                        turn_id,
                     },
                 ))
             },
@@ -489,6 +594,8 @@ impl OrbitStore {
             )?;
         }
         tx.commit()?;
+        self.usage_write_rev
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -788,9 +895,12 @@ mod tests {
             model_duration_ms: 14_500,
             tool_duration_ms: 28_000,
             active_generation_ms: 4_000,
+            timed_output_tokens: 1_000,
             ttft_sum_ms: 4_800,
             ttft_samples: 8,
             cost_is_official: true,
+            entry_kind: UsageEntryKind::Primary,
+            turn_id: Some("turn_1".into()),
         };
         store
             .record_usage_entry_with_metrics(
@@ -849,9 +959,12 @@ mod tests {
                     model_duration_ms: 1_000,
                     tool_duration_ms: 0,
                     active_generation_ms: 800,
+                    timed_output_tokens: 200,
                     ttft_sum_ms: 200,
                     ttft_samples: 1,
                     cost_is_official: false,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("turn_2".into()),
                 }),
             )
             .expect("record est");
@@ -870,5 +983,214 @@ mod tests {
         assert_eq!(latest_entry.id, "u_est");
         assert_eq!(latest_metrics.steps, 1);
         assert!(!latest_metrics.cost_is_official);
+    }
+
+    #[test]
+    fn usage_ledger_entry_kind_turn_id_idempotency_and_rev_monotonicity() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now_ms: i64 = 1_760_000_000_000;
+        let (_, rev0) = store
+            .session_telemetry_totals_with_rev("ag_idem")
+            .expect("rev0");
+
+        // 1. Estimated fallback primary row for turn_1.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_fb_1".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-opus-4-6".into(),
+                    input_tokens: 1_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.01,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    model_duration_ms: 1_000,
+                    tool_duration_ms: 0,
+                    active_generation_ms: 500,
+                    timed_output_tokens: 100,
+                    ttft_sum_ms: 200,
+                    ttft_samples: 1,
+                    cost_is_official: false,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("turn_1".into()),
+                }),
+            )
+            .expect("record fallback");
+
+        // 2. Authoritative TurnUsage arrives for the SAME `(agent_id, turn_1)` -> replaces fallback atomically.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_auth_1".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-opus-4-6".into(),
+                    input_tokens: 2_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 10_000,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.05,
+                    cache_savings_usd: 0.04,
+                    recorded_at_ms: now_ms + 100,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 3,
+                    model_duration_ms: 3_000,
+                    tool_duration_ms: 1_500,
+                    active_generation_ms: 1_000,
+                    timed_output_tokens: 400,
+                    ttft_sum_ms: 600,
+                    ttft_samples: 2,
+                    cost_is_official: true,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("turn_1".into()),
+                }),
+            )
+            .expect("record auth primary");
+
+        // 3. Subagent & AuxModel rows for the same session: included in tokens/cost, excluded from `turns`!
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_sub_1".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-haiku-4-5".into(),
+                    input_tokens: 500,
+                    output_tokens: 100,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.002,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 200,
+                },
+                Some(&TurnTimingMetrics {
+                    entry_kind: UsageEntryKind::AuxModel,
+                    turn_id: Some("turn_1".into()),
+                    cost_is_official: true,
+                    ..Default::default()
+                }),
+            )
+            .expect("record aux model");
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_sub_2".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-sonnet-4-6".into(),
+                    input_tokens: 300,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.003,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 300,
+                },
+                Some(&TurnTimingMetrics {
+                    entry_kind: UsageEntryKind::Subagent,
+                    turn_id: Some("turn_1".into()),
+                    cost_is_official: true,
+                    ..Default::default()
+                }),
+            )
+            .expect("record subagent");
+
+        // 4. Sub-threshold primary turn (< 250ms active_generation_ms) must not contribute to timed TPS totals.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_short_2".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-opus-4-6".into(),
+                    input_tokens: 200,
+                    output_tokens: 80,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.005,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 400,
+                },
+                Some(&TurnTimingMetrics {
+                    steps: 1,
+                    model_duration_ms: 200,
+                    tool_duration_ms: 0,
+                    active_generation_ms: 120,
+                    timed_output_tokens: 80,
+                    ttft_sum_ms: 80,
+                    ttft_samples: 1,
+                    cost_is_official: true,
+                    entry_kind: UsageEntryKind::Primary,
+                    turn_id: Some("turn_2".into()),
+                }),
+            )
+            .expect("record sub-threshold");
+
+        let (totals, rev1) = store
+            .session_telemetry_totals_with_rev("ag_idem")
+            .expect("totals");
+        assert!(rev1 > rev0, "usage_write_rev must monotonically advance");
+        assert_eq!(totals.usage.turns, 2, "only primary turns count");
+        assert_eq!(
+            store.session_usage("ag_idem").expect("session_usage").turns,
+            2
+        );
+        // Tokens = auth_1 (2000/500) + aux (500/100) + sub (300/50) + short_2 (200/80); fallback u_fb_1 was replaced!
+        assert_eq!(totals.usage.input_tokens, 3_000);
+        assert_eq!(totals.usage.output_tokens, 730);
+        assert!((totals.usage.estimated_cost_usd - 0.06).abs() < 1e-9);
+        assert_eq!(totals.steps, 4);
+        // Timed totals strictly exclude sub-threshold 120ms row!
+        assert_eq!(totals.active_generation_ms, 1_000);
+        assert_eq!(totals.timed_output_tokens, 400);
+
+        // Latest fallback row prefers `primary` even if a later `subagent` row exists.
+        store
+            .record_usage_entry_with_metrics(
+                &UsageLedgerEntry {
+                    id: "u_sub_latest".into(),
+                    agent_id: "ag_idem".into(),
+                    workspace_cwd: "/repo/a".into(),
+                    provider: "claude_code".into(),
+                    account_slot_id: None,
+                    model: "claude-haiku-4-5".into(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    estimated_cost_usd: 0.0001,
+                    cache_savings_usd: 0.0,
+                    recorded_at_ms: now_ms + 900,
+                },
+                Some(&TurnTimingMetrics {
+                    entry_kind: UsageEntryKind::Subagent,
+                    ..Default::default()
+                }),
+            )
+            .expect("record later subagent");
+        let (latest_entry, latest_metrics) = store
+            .latest_usage_entry_with_metrics_for_agent("ag_idem")
+            .expect("latest")
+            .expect("some");
+        assert_eq!(latest_entry.id, "u_short_2");
+        assert_eq!(latest_metrics.entry_kind, UsageEntryKind::Primary);
     }
 }

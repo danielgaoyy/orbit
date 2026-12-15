@@ -37,10 +37,21 @@ use crate::orchestration_cli::{
 };
 use crate::service::self_upgrade_cli;
 
+#[cfg(windows)]
+const HELP_EXAMPLES: &str = "Examples (PowerShell)
+  orbit daemon up
+  orbit completions powershell | Out-String | Invoke-Expression";
+#[cfg(not(windows))]
+const HELP_EXAMPLES: &str = "Examples
+  orbit daemon up
+  orbit completions bash > orbit.bash
+  orbit completions zsh > _orbit";
+
 #[derive(Parser)]
 #[command(
     name = "orbit",
     version,
+    after_help = HELP_EXAMPLES,
     about = "Ultra-fast Multi-Host AI Coding Agent Orchestrator (13 Native Coding Agents)"
 )]
 struct Cli {
@@ -68,6 +79,11 @@ struct AgentIdArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Generate shell completions on stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     ServiceRun {
@@ -247,6 +263,16 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::var_os("ORBIT_INTERNAL_BROWSER_INTERCEPT").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        let url = std::env::args_os()
+            .nth(1)
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| anyhow::anyhow!("missing browser URL"))?;
+        anyhow::ensure!(std::env::args_os().nth(2).is_none(), "expected one URL");
+        return emit_auth_url(&url, std::io::stderr().lock());
+    }
     #[cfg(windows)]
     {
         let handle = std::thread::Builder::new()
@@ -254,6 +280,10 @@ fn main() -> anyhow::Result<()> {
             .stack_size(8 * 1024 * 1024)
             .spawn(main_impl)?;
         match handle.join() {
+            Ok(Err(err)) if err.is::<service::ElevationRequiredError>() => {
+                eprintln!("{err:#}");
+                std::process::exit(5)
+            }
             Ok(res) => res,
             Err(payload) => std::panic::resume_unwind(payload),
         }
@@ -295,6 +325,19 @@ fn main_impl() -> anyhow::Result<()> {
 
 async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow::Result<()> {
     let home_dir = resolve_home(cli.home);
+    #[cfg(windows)]
+    if let Commands::Daemon(DaemonArgs {
+        action:
+            Some(cli::daemon_cmd::DaemonAction::WindowsLifecycle {
+                action,
+                install_dir,
+            }),
+        ..
+    }) = &cli.command
+        && action == "status"
+    {
+        return service::lifecycle(action, &home_dir, install_dir.as_deref());
+    }
     let explicit_server =
         resolve_effective_explicit_server(home_from_cli, cli.server, server_from_cli);
     let server = resolve_server_url(&home_dir, explicit_server.clone());
@@ -308,7 +351,7 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let init_log = !matches!(
         cli.command,
-        Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
+        Commands::Completions { .. } | Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
     );
     #[cfg(target_os = "linux")]
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
@@ -326,6 +369,16 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let (h, s, r, j) = (&ctx.home_dir, ctx.server.as_str(), ctx.via_relay, ctx.json);
     match cli.command {
+        Commands::Completions { shell } => {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut buf);
+            if let Err(err) = std::io::stdout().write_all(&buf)
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
+        }
         #[cfg(windows)]
         Commands::ServiceRun { role } => service::dispatch(
             if role == "relay" {
@@ -409,6 +462,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completions_cover_desktop_shells() {
+        for name in ["powershell", "bash", "zsh", "fish"] {
+            let cli = Cli::try_parse_from(["orbit", "completions", name]).expect("valid shell");
+            let Commands::Completions { shell } = cli.command else {
+                panic!("wrong command")
+            };
+            let mut bytes = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut bytes);
+            assert!(String::from_utf8_lossy(&bytes).contains("daemon"));
+        }
+    }
+
+    #[test]
     fn cli_parses_run_send_pair_and_shim_flags() {
         let run_default = Cli::try_parse_from(["orbit", "run", "hello"]).expect("run default");
         assert!(
@@ -438,4 +504,27 @@ mod tests {
             .is_err()
         );
     }
+}
+
+fn emit_auth_url(url: &str, mut out: impl std::io::Write) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !url.chars().any(char::is_control)
+            && (url.starts_with("http://") || url.starts_with("https://"))
+            && reqwest::Url::parse(url).is_ok_and(|u| u.has_host()),
+        "invalid browser URL"
+    );
+    writeln!(out, "ORBIT_AUTH_URL={url}")?;
+    Ok(())
+}
+
+#[test]
+fn oauth_url_is_data() -> anyhow::Result<()> {
+    let url = "https://example.org/login?client_id=x&state=abc!^ xy&scope=read%20write&redirect_uri=http://127.0.0.1:8080/cb";
+    let mut bytes = Vec::new();
+    emit_auth_url(url, &mut bytes)?;
+    assert_eq!(String::from_utf8(bytes)?, format!("ORBIT_AUTH_URL={url}\n"));
+    for invalid in ["file:///etc/passwd", "https://a/\r\nx", "http://"] {
+        assert!(emit_auth_url(invalid, std::io::sink()).is_err());
+    }
+    Ok(())
 }

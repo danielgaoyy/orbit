@@ -421,6 +421,9 @@ pub(super) async fn spawn_claude_shim_and_init(
     }
     crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
 
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let final_args = launch.build_checked_args(&args)?;
+
     let cleanup_paths = mcp_path_opt
         .map(|p| vec![p.to_path_buf()])
         .unwrap_or_default();
@@ -429,8 +432,8 @@ pub(super) async fn spawn_claude_shim_and_init(
         egress_proxy_url: None,
         shim_id: format!("claude_{}", cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths,

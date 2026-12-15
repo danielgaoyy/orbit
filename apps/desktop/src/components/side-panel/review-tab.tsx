@@ -1,3 +1,4 @@
+import { hostPathKey } from "@/lib/host-path";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
@@ -53,7 +54,7 @@ import {
 } from "@/lib/git-patch";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
+import { formatChordForDisplay } from "@/lib/shortcut-registry";
 import {
   orbitIpc,
   type DiffFileView,
@@ -107,11 +108,8 @@ function statusBadgeClass(status: string): string {
 }
 
 function pathsMatch(a: string, b: string, cwd: string): boolean {
-  if (a === b) return true;
-  return (
-    stripWorkspacePrefix(a, cwd).replace(/^\.\//, "") ===
-    stripWorkspacePrefix(b, cwd).replace(/^\.\//, "")
-  );
+  const key = (path: string) => hostPathKey(stripWorkspacePrefix(path, cwd).replace(/^\.\//, ""), cwd);
+  return key(a) === key(b);
 }
 
 function updateStringSet(prev: Set<string>, key: string, include: boolean): Set<string> {
@@ -988,7 +986,7 @@ export const ReviewTab = memo(function ReviewTab({
     () => deriveDefaultPrTitle(branchName, lastCommitSummary),
     [branchName, lastCommitSummary],
   );
-  const commitShortcutLabel = `${modSymbol()}↵`;
+  const commitShortcutLabel = formatChordForDisplay("Mod+Enter");
   const showBulkStageButton =
     isWorkingTreeWritable && (diffStaged ? stagedCount > 0 : unstagedCount > 0);
 

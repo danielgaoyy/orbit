@@ -134,37 +134,129 @@ fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
-#[allow(dead_code)]
-fn ps_single_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "''"))
+/// Quote a value for a `cmd.exe` command line: Windows paths cannot contain `"`, so wrapping
+/// in double quotes neutralizes spaces, `&`, `|`, `^`, `(` and `)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_double_quote(raw: &str) -> String {
+    format!("\"{}\"", raw.replace('"', ""))
 }
 
-#[allow(dead_code)]
+/// Options for the detached Windows self-upgrade restart helper.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct WindowsSelfUpgradeScriptOpts<'a> {
+    pub install_path: &'a Path,
+    pub custom_home: Option<&'a Path>,
+    /// Exact live bind address (`IP:PORT`) to preserve LAN / Tailscale listeners.
+    pub listen_addr: Option<SocketAddr>,
+    pub port: u16,
+    pub restart_relay: bool,
+    /// `$ORBIT_HOME/logs/daemon.log`; output is appended (never discarded) for diagnosis.
+    pub log_path: Option<&'a Path>,
+}
+
+/// Build the PowerShell body of the Windows hot-restart helper.
+///
+/// After a 400ms delay (so the RPC ack flushes), each step runs through
+/// `cmd.exe /d /s /c "<orbit> ... >> "<log>" 2>&1"` launched with a raw
+/// `ProcessStartInfo.Arguments` line: output is appended byte-for-byte to `daemon.log` via a
+/// *file* handle (a pipe would be inherited by the re-spawned daemon and hang the helper), and
+/// no argument is ever re-quoted. The Relay URL is deliberately absent: it is passed through
+/// the `ORBIT_RELAY_URL` environment variable so credentials never appear in any process argv.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn build_windows_self_upgrade_ps_script_with_opts(
+    opts: &WindowsSelfUpgradeScriptOpts<'_>,
+) -> String {
+    let exe = cmd_double_quote(&opts.install_path.to_string_lossy());
+    let home_flag = opts
+        .custom_home
+        .map(|h| format!(" --home {}", cmd_double_quote(&h.to_string_lossy())))
+        .unwrap_or_default();
+    let listen_flag = if let Some(addr) = opts.listen_addr {
+        format!(" --listen {addr}")
+    } else if opts.port > 0 {
+        format!(" --port {}", opts.port)
+    } else {
+        String::new()
+    };
+    let redirect = opts
+        .log_path
+        .map(|log| format!(" >> {} 2>&1", cmd_double_quote(&log.to_string_lossy())))
+        .unwrap_or_else(|| " >nul 2>&1".to_string());
+    let mut steps = vec![format!(
+        "/d /s /c \"{exe}{home_flag} daemon up{listen_flag}{redirect}\""
+    )];
+    if opts.restart_relay {
+        steps.push(format!("/d /s /c \"{exe}{home_flag} relay up{redirect}\""));
+    }
+    let steps_literal = steps
+        .iter()
+        .map(|s| crate::platform::powershell_single_quote(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Start-Sleep -Milliseconds 400; $__orbitComspec = if ($env:ComSpec) {{ $env:ComSpec }} else {{ 'cmd.exe' }}; foreach ($__orbitArgs in @({steps_literal})) {{ $__orbitPsi = New-Object System.Diagnostics.ProcessStartInfo $__orbitComspec; $__orbitPsi.Arguments = $__orbitArgs; $__orbitPsi.UseShellExecute = $false; $__orbitPsi.CreateNoWindow = $true; $__orbitProc = [System.Diagnostics.Process]::Start($__orbitPsi); $__orbitProc.WaitForExit(); if ($__orbitProc.ExitCode -ne 0) {{ break }} }}"
+    )
+}
+
+/// Backward-compatible wrapper (no live listen address / log path).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_windows_self_upgrade_ps_script(
     install_path: &Path,
     custom_home: Option<&Path>,
     port: u16,
     restart_relay: bool,
 ) -> String {
-    let exe_q = ps_single_quote(&install_path.to_string_lossy());
-    let home_prefix = match custom_home {
-        Some(h) => format!("'--home', {}, ", ps_single_quote(&h.to_string_lossy())),
-        None => String::new(),
-    };
-    let port_suffix = if port > 0 {
-        format!(", '--port', '{port}'")
-    } else {
-        String::new()
-    };
-    let mut script = format!(
-        "Start-Sleep -Milliseconds 400; & {exe_q} @({home_prefix}'daemon', 'up'{port_suffix}) *>$null"
-    );
-    if restart_relay {
-        script.push_str(&format!(
-            "; & {exe_q} @({home_prefix}'relay', 'up') *>$null"
-        ));
+    build_windows_self_upgrade_ps_script_with_opts(&WindowsSelfUpgradeScriptOpts {
+        install_path,
+        custom_home,
+        listen_addr: None,
+        port,
+        restart_relay,
+        log_path: None,
+    })
+}
+
+/// Pick where a daemon self-upgrade installs the new binary.
+///
+/// - Unix, or Windows with the daemon already running from the stable user runtime
+///   (`<home>/.local/bin`): `<home>/.local/bin/orbit[.exe]` (unchanged behavior).
+/// - Windows non-interactive service context (`LocalService` / `NetworkService` / `SYSTEM`
+///   profile) running a custom / managed exe: upgrade that managed runtime exe in place instead of
+///   writing into a service profile's `%USERPROFILE%\.local\bin` nobody launches.
+/// - Otherwise (interactive Windows user): the stable user runtime.
+pub(crate) fn resolve_self_upgrade_install_path(
+    home: &Path,
+    current_exe: Option<&Path>,
+    windows: bool,
+    service_context: bool,
+) -> PathBuf {
+    let exe_name = if windows { "orbit.exe" } else { "orbit" };
+    let stable = home.join(".local").join("bin").join(exe_name);
+    if !windows {
+        return stable;
     }
-    script
+    let Some(exe) = current_exe else {
+        return stable;
+    };
+    let exe_key =
+        crate::platform::normalize_workspace_cwd_key(&exe.to_string_lossy()).to_ascii_lowercase();
+    let stable_dir_key = crate::platform::normalize_workspace_cwd_key(
+        &home.join(".local").join("bin").to_string_lossy(),
+    )
+    .to_ascii_lowercase();
+    let (exe_dir_key, exe_basename) = match exe_key.rsplit_once('/') {
+        Some((dir, base)) => (Some(dir), base),
+        None => (None, exe_key.as_str()),
+    };
+    if exe_dir_key.is_some_and(|dir| dir == stable_dir_key) {
+        return stable;
+    }
+    let looks_like_orbit = exe_basename.starts_with("orbit");
+    let in_temp = exe_key.contains("/temp/") || exe_key.contains("/tmp/");
+    if service_context && looks_like_orbit && !in_temp {
+        return exe.to_path_buf();
+    }
+    stable
 }
 
 /// Connect timeout for GitHub Release downloads.
@@ -195,8 +287,42 @@ pub(crate) fn daemon_release_asset_name() -> anyhow::Result<&'static str> {
         ("linux", "x86_64") => Ok("orbit-cli-linux-x64"),
         ("linux", "aarch64") => Ok("orbit-cli-linux-arm64"),
         ("windows", "x86_64") => Ok("orbit-windows-x86_64.exe"),
+        ("windows", "aarch64") => Ok("orbit-windows-aarch64.exe"),
         (os, arch) => anyhow::bail!("Unsupported platform for self-upgrade: {os}/{arch}"),
     }
+}
+
+#[cfg(any(windows, test))]
+fn check_service_upgrade(service: bool, exe: &Path, program_data: &Path) -> anyhow::Result<()> {
+    fn normalize(path: &Path) -> String {
+        let path = path.to_string_lossy().replace('\\', "/");
+        path.trim_start_matches("//?/").to_lowercase()
+    }
+    let machine = normalize(&program_data.join("Orbit").join("bin"));
+    anyhow::ensure!(
+        !service
+            && !normalize(exe)
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| parent == machine),
+        "SCM self-upgrade requires elevation. Run `orbit upgrade` as Administrator."
+    );
+    Ok(())
+}
+
+#[test]
+fn machine_upgrade_requires_administrator() {
+    assert!(
+        check_service_upgrade(
+            false,
+            Path::new(r"\\?\C:\PROGRAMDATA/Orbit\bin/orbit.exe"),
+            Path::new("c:/ProgramData")
+        )
+        .is_err()
+    );
+    let root = Path::new("ProgramData");
+    assert!(check_service_upgrade(true, Path::new("orbit.exe"), root).is_err());
+    assert!(check_service_upgrade(false, &root.join("Orbit/bin/orbit.exe"), root).is_err());
+    assert!(check_service_upgrade(false, Path::new("user/orbit.exe"), root).is_ok());
 }
 
 impl DaemonRuntime {
@@ -208,16 +334,35 @@ impl DaemonRuntime {
         &self,
         target_version: Option<String>,
     ) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        check_service_upgrade(
+            crate::platform::is_windows_service_context()
+                || std::env::args_os().any(|arg| arg == "service-run"),
+            &crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
+            &PathBuf::from(
+                std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
+            ),
+        )?;
         let _upgrade_guard = self.upgrade_lock.lock().await;
         let started = std::time::Instant::now();
 
         let asset = daemon_release_asset_name()?;
         let home = crate::platform::resolve_user_home_dir()
             .ok_or_else(|| anyhow::anyhow!("Unable to resolve user home directory"))?;
-        let install_dir = home.join(".local").join("bin");
+        let current_exe = std::env::current_exe()
+            .ok()
+            .map(|p| crate::platform::strip_windows_verbatim_prefix(&p));
+        let install_path = resolve_self_upgrade_install_path(
+            &home,
+            current_exe.as_deref(),
+            cfg!(windows),
+            crate::platform::is_windows_service_context(),
+        );
+        let install_dir = install_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(".local").join("bin"));
         std::fs::create_dir_all(&install_dir)?;
-        let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-        let install_path = install_dir.join(exe_name);
         let tmp_name = if cfg!(windows) {
             format!(
                 "orbit.upgrade.{}.{}.exe",
@@ -302,12 +447,17 @@ impl DaemonRuntime {
         let restart_relay = detect_running_local_relay(&self.home_dir).await;
         let active_relay_url = self.relay_url.read().await.clone();
         let custom_home = (!is_default_home).then_some(self.home_dir.as_path());
+        let active_relay_url = active_relay_url
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        // The Relay URL travels via `ORBIT_RELAY_URL` (read by `orbit daemon up`) instead of
+        // `--relay` so relay credentials / fleet tokens never appear in any process argv.
         let restart_script = build_self_upgrade_restart_script_with_opts(
             &install_path,
             custom_home,
             live_listen,
             port,
-            active_relay_url.as_deref(),
+            None,
             restart_relay,
         );
 
@@ -327,6 +477,10 @@ impl DaemonRuntime {
             let detached_script =
                 build_detached_restart_shell_script(&restart_script, &restart_log);
             let mut cmd = std::process::Command::new("sh");
+            match active_relay_url.as_deref() {
+                Some(relay) => cmd.env("ORBIT_RELAY_URL", relay),
+                None => cmd.env_remove("ORBIT_RELAY_URL"),
+            };
             cmd.args(["-c", &detached_script])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -342,37 +496,58 @@ impl DaemonRuntime {
         {
             let _ = restart_script;
             use std::os::windows::process::CommandExt;
-            // Delay 400ms in a detached background PowerShell helper so the current RPC ack flushes
-            // cleanly over WebSocket/Relay before `orbit.exe daemon up` restarts the daemon (and
-            // optionally `orbit.exe relay up`), matching Unix hot-upgrade behavior.
-            let ps_script = build_windows_self_upgrade_ps_script(
-                &install_path,
-                custom_home,
-                port,
-                restart_relay,
-            );
-            let mut cmd = std::process::Command::new("powershell.exe");
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_script,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(
-                crate::platform::WIN_CREATE_NEW_PROCESS_GROUP
-                    | crate::platform::WIN_CREATE_NO_WINDOW,
-            );
-            cmd.spawn()
+            // Delay 400ms in a detached hidden PowerShell helper so the current RPC ack flushes
+            // cleanly over WebSocket/Relay before `orbit.exe daemon up --listen <live addr>`
+            // restarts the daemon (and optionally `orbit.exe relay up`), appending all output to
+            // `$ORBIT_HOME/logs/daemon.log`, matching Unix hot-upgrade behavior.
+            let logs_dir = self.home_dir.join("logs");
+            let _ = std::fs::create_dir_all(&logs_dir);
+            let restart_log = logs_dir.join("daemon.log");
+            let ps_script =
+                build_windows_self_upgrade_ps_script_with_opts(&WindowsSelfUpgradeScriptOpts {
+                    install_path: &install_path,
+                    custom_home,
+                    listen_addr: live_listen,
+                    port,
+                    restart_relay,
+                    log_path: Some(&restart_log),
+                });
+            let powershell = crate::platform::resolve_windows_powershell();
+            let encoded = crate::platform::encode_powershell_command(&ps_script);
+            let spawn_helper = |extra_flags: u32| {
+                let mut cmd = std::process::Command::new(&powershell);
+                match active_relay_url.as_deref() {
+                    Some(relay) => cmd.env("ORBIT_RELAY_URL", relay),
+                    None => cmd.env_remove("ORBIT_RELAY_URL"),
+                };
+                cmd.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(
+                    crate::platform::WIN_CREATE_NEW_PROCESS_GROUP
+                        | crate::platform::WIN_CREATE_NO_WINDOW
+                        | extra_flags,
+                );
+                cmd.spawn()
+            };
+            // Break away from a Task Scheduler / SCM job so stopping the old daemon's job can
+            // never kill the restart helper mid-flight; fall back when breakaway is disallowed.
+            spawn_helper(crate::platform::WIN_CREATE_BREAKAWAY_FROM_JOB)
+                .or_else(|_| spawn_helper(0))
                 .map_err(|e| anyhow::anyhow!("Failed to spawn Windows daemon hot-restart: {e}"))?;
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = restart_script;
+            let _ = (restart_script, active_relay_url);
         }
 
         tracing::info!(
@@ -925,10 +1100,13 @@ pub(crate) fn is_user_home_dir_path(candidate: &Path) -> bool {
     let Some(home) = crate::platform::resolve_user_home_dir() else {
         return false;
     };
-    let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
-    let canon_candidate =
-        std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    canon_candidate == canon_home
+    let canon_home = crate::platform::canonicalize_clean(&home).unwrap_or(home);
+    let canon_candidate = crate::platform::canonicalize_clean(candidate)
+        .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(candidate));
+    crate::platform::workspace_cwds_equivalent(
+        &canon_candidate.to_string_lossy(),
+        &canon_home.to_string_lossy(),
+    )
 }
 
 pub(crate) async fn authorize_optional_skills_cwd(

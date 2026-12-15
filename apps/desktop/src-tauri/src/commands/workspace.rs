@@ -392,6 +392,25 @@ core_async! {
 }
 
 #[tauri::command]
+pub async fn resolve_host_home_dir(
+    state: tauri::State<'_, crate::DesktopAppState>,
+    host_id: String,
+) -> Result<String, String> {
+    resolve_host_home_dir_impl(&state.core, &host_id).await
+}
+
+async fn resolve_host_home_dir_impl(
+    core: &std::sync::Arc<orbit_client_core::app_core::OrbitAppCore>,
+    host_id: &str,
+) -> Result<String, String> {
+    let trimmed_host = host_id.trim();
+    if trimmed_host.is_empty() {
+        return Err("host_id is required".into());
+    }
+    core.resolve_host_home_dir(trimmed_host).await
+}
+
+#[tauri::command]
 pub async fn highlight_workspace_code(
     language: String,
     content: String,
@@ -402,4 +421,27 @@ pub async fn highlight_workspace_code(
         highlight_code_lines_capped(&language, &content, cap)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_host_home_dir_rejects_empty_and_unknown_host() {
+        let core = orbit_client_core::app_core::OrbitAppCore::open_in_memory_with_discovery(false)
+            .expect("core");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let empty_err = rt
+            .block_on(resolve_host_home_dir_impl(&core, "   "))
+            .expect_err("empty host_id must fail");
+        assert!(empty_err.contains("host_id is required"));
+        assert!(
+            rt.block_on(resolve_host_home_dir_impl(&core, "missing-host"))
+                .is_err()
+        );
+    }
 }

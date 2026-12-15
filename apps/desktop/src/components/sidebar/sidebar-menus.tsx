@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   Archive,
   ArrowLeftRight,
@@ -443,9 +444,7 @@ export function SharedConversationMenu({
                 icon={Hash}
                 label={t("sidebar.copyId")}
                 onSelect={() =>
-                  void navigator.clipboard
-                    .writeText(agent.agent_id)
-                    .then(() => orbitActions.showToast(t("sidebar.copiedId", { id: agent.agent_id })))
+                  void copyTextToClipboard(agent.agent_id, () => orbitActions.showToast(t("sidebar.copiedId", { id: agent.agent_id })))
                 }
               />
             </DropdownMenuGroup>
@@ -549,8 +548,7 @@ export function SharedProjectMenu({
           icon={Copy}
           label={t("sidebar.copyPath")}
           onSelect={() => {
-            void navigator.clipboard.writeText(proj.primary_cwd);
-            orbitActions.showToast(t("sidebar.copiedProjectPath"));
+            void copyTextToClipboard(proj.primary_cwd, () => orbitActions.showToast(t("sidebar.copiedProjectPath")));
           }}
         />
         {!isLocal && isDisconnected && (

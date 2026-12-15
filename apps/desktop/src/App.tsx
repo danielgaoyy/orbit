@@ -44,6 +44,7 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
+import { handleIncomingReattachTerminalEvent } from "@/state/slices/terminal-slice";
 import { cn, prefersReducedMotion } from "@/lib/utils";
 
 const LazyDetachedTerminalWindow = lazy(() =>
@@ -162,6 +163,7 @@ export default function App() {
       <TooltipProvider>
         <Suspense fallback={<PanelChunkFallback />}>
           <LazyDetachedTerminalWindow {...detachedTerminal} />
+          <GlobalToastHost />
         </Suspense>
       </TooltipProvider>
     );
@@ -203,21 +205,14 @@ function MainDesktopApp() {
     let active = true;
     let unlisten: (() => void) | null = null;
     void orbitIpc
-      .onReattachTerminal(({ host_id, terminal_id, title, cwd, slot }) => {
-        if (!host_id || !terminal_id) return;
-        const snap = orbitActions.getSnapshot();
-        const detail = snap.hostDetails[host_id];
-        const termMeta = detail?.terminals.find((t) => t.terminal_id === terminal_id);
-        const resolvedCwd = cwd || termMeta?.cwd || snap.selectedWorkspaceCwd || "~";
-        const resolvedTitle = title || termMeta?.title || "shell";
-        orbitActions.closeSettings();
-        void orbitActions.attachExistingTerminal(
-          host_id,
-          terminal_id,
-          resolvedCwd,
-          resolvedTitle,
-          slot ?? null,
-        );
+      .onReattachTerminal((payload) => {
+        void handleIncomingReattachTerminalEvent(payload, {
+          isActive: () => active,
+          reattach: (hostId, terminalId, cwd, title, slot) =>
+            orbitActions.reattachTerminalFromDetachedWindow(hostId, terminalId, cwd, title, slot),
+          ack: (requestId, ok, error) =>
+            orbitIpc.ackTerminalReattach(requestId, ok, error),
+        });
       })
       .then((fn) => {
         if (!active) {

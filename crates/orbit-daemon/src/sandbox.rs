@@ -150,14 +150,14 @@ impl Boundary {
     ) -> Result<(Command, Option<SandboxCommand>), String> {
         let c = original.as_std();
         let orbit_exe = crate::manager::resolve_orbit_exe();
-        let plan = SandboxCommand::prepare_with_bridge(
+        let plan = SandboxCommand::prepare_scoped(
             c.get_program(),
             c.get_args().map(Into::into).collect(),
             cwd,
             Some(policy),
             self.url().as_deref(),
-            self.bridge_socket(),
-            Some(orbit_exe.as_path()),
+            (self.bridge_socket(), Some(orbit_exe.as_path())),
+            self.orbit_home.as_deref(),
         )
         .map_err(|e| {
             if let Some(st) = self.store.clone() {

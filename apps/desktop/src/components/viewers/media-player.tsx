@@ -405,7 +405,7 @@ export const MediaPlayer = memo(function MediaPlayer({
           {mediaError && <div className="max-w-sm text-[11.5px] opacity-75">{mediaError}</div>}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-y-auto p-5">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 orbit-native-scroll overflow-y-auto p-5">
           {kind === "video" ? (
             <div className="border-border relative flex max-h-[62vh] w-full max-w-4xl items-center justify-center overflow-hidden rounded-xl border bg-black/92 shadow-xs">
               <video

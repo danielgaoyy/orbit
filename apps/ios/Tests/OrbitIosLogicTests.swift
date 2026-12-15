@@ -4066,6 +4066,94 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(queried.filteredIds, ["h1::a2"])
         try checkEqual(queried.sections.map(\.bucket), [.thisWeek])
     }
+
+    func testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter() throws {
+        // Exercises the exact shared production `OrbitDirectoryPathLogic` used by `DirectoryBrowserSheet`
+        // (zero duplicated test implementations).
+        func crumbTuples(_ path: String) -> [(String, String, Bool)] {
+            OrbitDirectoryPathLogic.computeBreadcrumbSegments(for: path).map {
+                ($0.label, $0.targetPath, $0.isEllipsis)
+            }
+        }
+
+        // 1. OrbitPathLogic Windows drive, verbatim & UNC canonicalization
+        try checkEqual(OrbitPathLogic.normalizePath("C:\\"), "C:/")
+        try checkEqual(OrbitPathLogic.normalizePath("C:/"), "C:/")
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\C:\\Users\\alice\\orbit\\"), "C:/Users/alice/orbit")
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\UNC\\filesrv\\share\\repos\\orbit\\"), "//filesrv/share/repos/orbit")
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("C:\\Users\\alice\\orbit", "C:/Users/alice/orbit/"))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("\\\\?\\C:\\Users\\alice\\orbit", "C:\\Users\\alice\\orbit"))
+        try checkEqual(OrbitPathLogic.compactPath("C:\\Users\\alice\\orbit"), "~/orbit")
+
+        // 2. Drive roots (`C:\`, `C:/`, `C:`)
+        let cBack = crumbTuples("C:\\")
+        try checkEqual(cBack.count, 1)
+        try checkEqual(cBack[0].0, "C:\\")
+        try checkEqual(cBack[0].1, "C:\\")
+        let cFwd = crumbTuples("C:/")
+        try checkEqual(cFwd.count, 1)
+        try checkEqual(cFwd[0].0, "C:/")
+        try checkEqual(cFwd[0].1, "C:/")
+        let cBare = crumbTuples("C:")
+        try checkEqual(cBare.count, 1)
+        try checkEqual(cBare[0].0, "C:\\")
+        try checkEqual(cBare[0].1, "C:\\")
+
+        // 3. Nested Windows drive paths (backslash, forward slash, verbatim & mixed slashes + ellipsis)
+        let winVerbatim = crumbTuples("\\\\?\\C:\\Users\\alice\\orbit")
+        try checkEqual(winVerbatim.map(\.0), ["C:\\", "Users", "alice", "orbit"])
+        try checkEqual(winVerbatim.map(\.1), ["C:\\", "C:\\Users", "C:\\Users\\alice", "C:\\Users\\alice\\orbit"])
+
+        let winForward = crumbTuples("C:/Users/alice/orbit")
+        try checkEqual(winForward.map(\.0), ["C:/", "Users", "alice", "orbit"])
+        try checkEqual(winForward.map(\.1), ["C:/", "C:/Users", "C:/Users/alice", "C:/Users/alice/orbit"])
+
+        let winDeep = crumbTuples("C:\\Users/alice\\work\\orbit\\apps")
+        try checkEqual(winDeep.map(\.0), ["C:\\", "…", "orbit", "apps"])
+        try checkEqual(winDeep.map(\.1), ["C:\\", "", "C:\\Users\\alice\\work\\orbit", "C:\\Users\\alice\\work\\orbit\\apps"])
+        try checkEqual(winDeep.map(\.2), [false, true, false, false])
+
+        // 4. UNC share roots (`\\server\share`, `\\?\UNC\...`, and `//server/share`)
+        let uncRoot = crumbTuples("\\\\filesrv\\share")
+        try checkEqual(uncRoot.map(\.0), ["\\\\filesrv\\share"])
+        try checkEqual(uncRoot.map(\.1), ["\\\\filesrv\\share"])
+
+        let uncVerbatim = crumbTuples("\\\\?\\UNC\\filesrv\\share\\repos\\orbit")
+        try checkEqual(uncVerbatim.map(\.0), ["\\\\filesrv\\share", "repos", "orbit"])
+        try checkEqual(uncVerbatim.map(\.1), ["\\\\filesrv\\share", "\\\\filesrv\\share\\repos", "\\\\filesrv\\share\\repos\\orbit"])
+
+        let uncFwd = crumbTuples("//filesrv/share/repos")
+        try checkEqual(uncFwd.map(\.0), ["//filesrv/share", "repos"])
+        try checkEqual(uncFwd.map(\.1), ["//filesrv/share", "//filesrv/share/repos"])
+
+        // 5. POSIX paths preserve literal backslashes in filenames (never split POSIX on `\`)
+        let posixBackslash = crumbTuples("/home/alice/my\\folder/repo")
+        try checkEqual(posixBackslash.map(\.0), ["~", "my\\folder", "repo"])
+        try checkEqual(posixBackslash.map(\.1), ["/home/alice", "/home/alice/my\\folder", "/home/alice/my\\folder/repo"])
+        try checkEqual(OrbitDirectoryPathLogic.resolveFolderName(for: "/home/alice/my\\folder"), "my\\folder")
+        try checkEqual(OrbitDirectoryPathLogic.resolveFolderName(for: "C:\\Users\\alice\\orbit"), "orbit")
+        try checkEqual(OrbitDirectoryPathLogic.resolveFolderName(for: "\\\\filesrv\\share"), "\\\\filesrv\\share")
+
+        // 6. Requested-path satisfaction: case-sensitive for POSIX tilde/absolute paths, case-insensitive for Windows
+        try checkTrue(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "~/Work", resolved: "/home/alice/Work"))
+        try checkFalse(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "~/Work", resolved: "/home/alice/work"))
+        try checkFalse(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "~/Missing", resolved: "/home/alice"))
+        try checkTrue(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "/home/alice/My\\Dir", resolved: "/home/alice/My\\Dir"))
+        try checkFalse(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "/home/alice/Work", resolved: "/home/alice/work"))
+        try checkTrue(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "C:\\Users\\Alice\\Work", resolved: "c:/users/alice/work"))
+        try checkTrue(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "~/Work", resolved: "C:\\Users\\Alice\\work"))
+        try checkTrue(OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: "\\\\filesrv\\Share\\Repo", resolved: "\\\\FILESRV\\share\\repo"))
+
+        // 7. Worktree exclusion covers Windows `\worktrees\` (case-insensitive) and POSIX `/worktrees/` (slash-only, case-sensitive)
+        try checkTrue(OrbitDirectoryPathLogic.isWorktreePath("C:\\Users\\alice\\.orbit\\worktrees\\feat-win"))
+        try checkTrue(OrbitDirectoryPathLogic.isWorktreePath("\\\\?\\C:\\Users\\alice\\.orbit\\WORKTREES\\feat-win"))
+        try checkTrue(OrbitDirectoryPathLogic.isWorktreePath("\\\\filesrv\\share\\.orbit\\worktrees\\wt1"))
+        try checkTrue(OrbitDirectoryPathLogic.isWorktreePath("/Users/alice/.orbit/worktrees/wt2"))
+        try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("/Users/alice/foo\\worktrees\\bar"))
+        try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("/Users/alice/.orbit/WORKTREES/wt2"))
+        try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("C:\\Users\\alice\\repos\\orbit"))
+        try checkFalse(OrbitDirectoryPathLogic.isWorktreePath("\\\\filesrv\\share\\repos\\orbit"))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -4175,6 +4263,7 @@ enum OrbitLogicCliMain {
             ("testIosStatusStabilityPulseCurveInteractionRetryAndPrecedence", suite.testIosStatusStabilityPulseCurveInteractionRetryAndPrecedence),
             ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
             ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
+            ("testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter", suite.testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter),
         ]
 
         var passed = 0

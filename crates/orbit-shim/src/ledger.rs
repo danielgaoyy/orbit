@@ -18,7 +18,8 @@ use tokio::sync::oneshot;
 use crate::process::generate_shim_session_marker;
 use crate::transport::ENDPOINT_TMP_SEQ;
 #[cfg(unix)]
-use crate::transport::{current_unix_uid, reject_if_symlink};
+use crate::transport::current_unix_uid;
+use crate::{atomic_replace_file, reject_if_symlink};
 
 /// Outbound prompt write recorded by a surviving stdio `orbit-shim` process so repeated writes
 /// for the same stable `message_id` never duplicate `child_stdin` delivery and cold-reattaching
@@ -197,7 +198,6 @@ pub(crate) fn write_exit_ledger_atomic(path: &Path, snap: &ShimExitLedgerSnapsho
     if !parent.is_dir() {
         return;
     }
-    #[cfg(unix)]
     if reject_if_symlink(path).is_err() {
         return;
     }
@@ -219,13 +219,16 @@ pub(crate) fn write_exit_ledger_atomic(path: &Path, snap: &ShimExitLedgerSnapsho
     let Ok(mut file) = opts.open(&tmp) else {
         return;
     };
-    if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
+    if crate::private::harden_new_file(&tmp).is_err()
+        || file.write_all(&bytes).is_err()
+        || file.sync_all().is_err()
+    {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return;
     }
     drop(file);
-    if std::fs::rename(&tmp, path).is_err() {
+    if atomic_replace_file(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -236,6 +239,7 @@ pub fn read_verified_exit_ledger(
     path: &Path,
     expected_shim_instance_id: &str,
 ) -> Option<ShimExitLedgerSnapshot> {
+    reject_if_symlink(path).ok()?;
     let expected = expected_shim_instance_id.trim();
     if expected.is_empty() {
         return None;
@@ -494,6 +498,8 @@ pub(crate) fn write_self_sealed_control_response_ledger_0600(
     path: &Path,
     records: &[ShimControlResponseRecord],
 ) -> std::io::Result<()> {
+    #[cfg(windows)]
+    reject_if_symlink(path)?;
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -546,8 +552,8 @@ pub(crate) fn write_self_sealed_control_response_ledger_0600(
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    if let Err(err) = file
-        .write_all(encoded.as_bytes())
+    if let Err(err) = crate::private::harden_new_file(&tmp_path)
+        .and_then(|()| file.write_all(encoded.as_bytes()))
         .and_then(|()| file.sync_all())
     {
         drop(file);
@@ -555,7 +561,7 @@ pub(crate) fn write_self_sealed_control_response_ledger_0600(
         return Err(err);
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    if let Err(err) = atomic_replace_file(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -930,6 +936,11 @@ where
     F: FnMut(&[ShimControlResponseRecord]) -> std::io::Result<()>,
 {
     let seal_path = legacy_control_response_seal_path(path);
+    #[cfg(windows)]
+    {
+        reject_if_symlink(path)?;
+        reject_if_symlink(&seal_path)?;
+    }
     let seal_exists = match std::fs::symlink_metadata(&seal_path) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -1130,7 +1141,6 @@ impl ControlWriteDiskLedger {
         let Some(ref path) = self.disk_path else {
             return ControlDiskLookup::Indeterminate;
         };
-        #[cfg(unix)]
         if reject_if_symlink(path).is_err() {
             return ControlDiskLookup::Indeterminate;
         }
@@ -1207,7 +1217,6 @@ impl ControlWriteDiskLedger {
             if !self.disk_healthy {
                 return;
             }
-            #[cfg(unix)]
             if reject_if_symlink(path).is_err() {
                 self.disk_healthy = false;
                 return;
@@ -1221,6 +1230,11 @@ impl ControlWriteDiskLedger {
             }
             match opts.open(path) {
                 Ok(mut file) => {
+                    #[cfg(windows)]
+                    if self.committed_records == 0 && crate::harden_private_file(path).is_err() {
+                        self.disk_healthy = false;
+                        return;
+                    }
                     let mut line = String::with_capacity(norm.len() + 1);
                     line.push_str(norm);
                     line.push('\n');

@@ -34,8 +34,10 @@ mod tests;
 use commands::{build_pi_prompt_command_async, handle_pi_driver_command};
 use extension_ui::{PendingExtensionRequest, restore_pending_extension_requests};
 use frames::handle_pi_shim_step;
+#[cfg(test)]
+use launch::build_pi_spawn_spec;
 use launch::{
-    boot_pi_get_state, build_pi_spawn_spec, kill_and_wait_shim, write_pi_mcp_config_file,
+    boot_pi_get_state, kill_and_wait_shim, try_build_pi_spawn_spec, write_pi_mcp_config_file,
 };
 pub use launch::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files, spawn_pi_session};
 use settings::{PiSettingEffect, apply_settled_pi_field};
@@ -317,11 +319,24 @@ async fn run_pi_actor_with_readiness(
                     }
                     None => None,
                 };
-                let fresh_spec = build_pi_spawn_spec(
+                let fresh_spec = match try_build_pi_spawn_spec(
                     &cfg,
                     false,
                     fresh_mcp_guard.as_ref().and_then(|g| g.path()),
-                );
+                ) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        let _ = evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                message: format!(
+                                    "Pi startup failed: {first_err} (fresh launch spec failed: {e})"
+                                ),
+                                recoverable: false,
+                            }))
+                            .await;
+                        return;
+                    }
+                };
                 match spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &fresh_spec).await {
                     Ok(mut fresh_shim) => {
                         if let Some(ref mut guard) = fresh_mcp_guard {

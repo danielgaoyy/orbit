@@ -1,10 +1,6 @@
+import { isMacDesktop } from "./platform.ts";
+import { isTextInputEvent, ownsTextEditing, type ShortcutInput } from "./input-guards.ts";
 import type { MessageKey } from "./i18n/locales/en.ts";
-
-function detectMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
-}
-const isMacDesktop = detectMacPlatform;
 
 export type ShortcutScope = "global" | "stage" | "approvals" | "panels" | "composer";
 
@@ -368,7 +364,7 @@ export function normalizeChord(raw: string): string | null {
   return tokens.join("+");
 }
 
-export interface KeyboardEventLike {
+export interface KeyboardEventLike extends ShortcutInput {
   key: string;
   code?: string;
   metaKey: boolean;
@@ -384,6 +380,7 @@ export function eventToChord(
   e: KeyboardEventLike,
   isMac = isMacDesktop(),
 ): string | null {
+  if (isTextInputEvent(e, isMac)) return null;
   const baseKey = normalizeBaseKey(e.key, e.code);
   if (!baseKey) return null;
 
@@ -406,20 +403,39 @@ export function eventToChord(
   return tokens.join("+");
 }
 
-export function isOsReservedChord(chord: string): boolean {
+function physicalChord(chord: string, mac: boolean) {
+  return mac ? chord : chord.replace(/^(?:Mod\+)?Ctrl\+/, "Mod+");
+}
+
+export function isReservedPlatformShortcut(chord: string, isMac = isMacDesktop()) {
   const norm = normalizeChord(chord);
-  return norm !== null && OS_RESERVED_CHORDS.has(norm);
+  if (!norm || isMac) return false;
+  const key = physicalChord(norm, isMac);
+  return /^(?:.*\+)?F(?:5|7|11)$/.test(key) ||
+    ["Mod+R", "Mod+U", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key);
+}
+
+export function isOsReservedChord(chord: string, mac = isMacDesktop()): boolean {
+  const norm = normalizeChord(chord);
+  if (!norm) return false;
+  const key = physicalChord(norm, mac);
+  if (isReservedPlatformShortcut(key, mac)) return true;
+  if (/^Mod\+[1-9]$/.test(key) ||
+      ["Mod+Shift+D", "Mod+Alt+D", "Mod+Enter", "Shift+Enter", "Mod+Shift+Enter"].includes(key)) return true;
+  return OS_RESERVED_CHORDS.has(key) || (!mac &&
+    ["Mod+Shift+C", "Mod+Shift+V", "Mod+Shift+K"].includes(key));
 }
 
 export function sanitizeCustomKeybindings(
   raw: unknown,
+  isMac = isMacDesktop(),
 ): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!(key in SHORTCUT_ACTION_MAP) || typeof val !== "string") continue;
     const norm = normalizeChord(val);
-    if (!norm || OS_RESERVED_CHORDS.has(norm)) continue;
+    if (!norm || isOsReservedChord(norm, isMac)) continue;
     const def = SHORTCUT_ACTION_MAP[key as ShortcutActionId];
     if (norm !== def.defaultChord) {
       out[key] = norm;
@@ -431,12 +447,13 @@ export function sanitizeCustomKeybindings(
 export function getEffectiveChord(
   actionId: ShortcutActionId,
   customKeybindings?: Readonly<Record<string, string>>,
+  isMac = isMacDesktop(),
 ): string {
   const def = SHORTCUT_ACTION_MAP[actionId];
   const override = customKeybindings?.[actionId];
   if (override) {
     const norm = normalizeChord(override);
-    if (norm && !OS_RESERVED_CHORDS.has(norm)) {
+    if (norm && !isOsReservedChord(norm, isMac)) {
       return norm;
     }
   }
@@ -451,13 +468,27 @@ export function matchesActionChord(
 ): boolean {
   const chord = eventToChord(e, isMac);
   if (!chord) return false;
-  const effective = getEffectiveChord(actionId, customKeybindings);
-  if (chord === effective) return true;
+  const effective = getEffectiveChord(actionId, customKeybindings, isMac);
+  if (chord === physicalChord(effective, isMac)) return true;
   const def = SHORTCUT_ACTION_MAP[actionId];
-  if (!customKeybindings?.[actionId] && def.altDefaultChord && chord === def.altDefaultChord) {
+  if (!customKeybindings?.[actionId] && def.altDefaultChord && chord === physicalChord(def.altDefaultChord, isMac)) {
     return true;
   }
   return false;
+}
+
+/** Editing commands (especially Windows Redo) must never resolve a decision. */
+export function matchApprovalShortcut(
+  event: KeyboardEventLike & { target?: EventTarget | null },
+  activeElement: EventTarget | null,
+  custom?: Readonly<Record<string, string>>,
+  isMac = isMacDesktop(),
+) {
+  if (ownsTextEditing(event.target ?? null) || ownsTextEditing(activeElement)) return null;
+  for (const action of ["approve_allow", "approve_always", "approve_deny"] as const) {
+    if (matchesActionChord(event, action, custom, isMac)) return action;
+  }
+  return null;
 }
 
 export function formatChordForDisplay(
@@ -521,32 +552,26 @@ export function getActionShortcutDisplay(
   customKeybindings?: Readonly<Record<string, string>>,
   isMac = isMacDesktop(),
 ): string {
-  const chord = getEffectiveChord(actionId, customKeybindings);
+  const chord = getEffectiveChord(actionId, customKeybindings, isMac);
   return formatChordForDisplay(chord, isMac);
 }
 
-function scopesCanCollide(a: ShortcutScope, b: ShortcutScope): boolean {
-  return a === b || a === "global" || b === "global";
-}
-
-/**
- * Finds any other registered shortcut in the same (or colliding global) scope that is
- * currently bound to `candidateChord`.
- */
+// All registry scopes participate in the same window dispatch chain.
 export function findShortcutConflicts(
   actionId: ShortcutActionId,
   candidateChord: string,
   customKeybindings?: Readonly<Record<string, string>>,
+  isMac = isMacDesktop(),
 ): ShortcutActionDefinition[] {
   const norm = normalizeChord(candidateChord);
   if (!norm) return [];
-  const targetDef = SHORTCUT_ACTION_MAP[actionId];
   const conflicts: ShortcutActionDefinition[] = [];
+  const candidate = physicalChord(norm, isMac);
   for (const def of SHORTCUT_ACTIONS) {
     if (def.id === actionId) continue;
-    if (!scopesCanCollide(targetDef.scope, def.scope)) continue;
-    const eff = getEffectiveChord(def.id, customKeybindings);
-    if (eff === norm) {
+    const eff = getEffectiveChord(def.id, customKeybindings, isMac);
+    const alt = !customKeybindings?.[def.id] && def.altDefaultChord;
+    if (physicalChord(eff, isMac) === candidate || (alt && physicalChord(alt, isMac) === candidate)) {
       conflicts.push(def);
     }
   }
@@ -561,12 +586,13 @@ export function swapShortcutBinding(
   candidateChord: string,
   conflictActionId: ShortcutActionId,
   customKeybindings?: Readonly<Record<string, string>>,
+  isMac = isMacDesktop(),
 ): Record<string, string> {
   const norm = normalizeChord(candidateChord);
-  if (!norm || OS_RESERVED_CHORDS.has(norm)) {
+  const prevChordForTarget = getEffectiveChord(actionId, customKeybindings, isMac);
+  if (!norm || isOsReservedChord(norm, isMac) || isOsReservedChord(prevChordForTarget, isMac)) {
     return { ...(customKeybindings ?? {}) };
   }
-  const prevChordForTarget = getEffectiveChord(actionId, customKeybindings);
   const next: Record<string, string> = { ...(customKeybindings ?? {}) };
 
   const targetDef = SHORTCUT_ACTION_MAP[actionId];

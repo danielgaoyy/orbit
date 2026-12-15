@@ -888,23 +888,8 @@ pub fn delete_custom_acp_agent(home_dir: &Path, agent_id: &str) -> Result<bool, 
 
 /// Resolve an ACP agent command to a concrete executable path on this host.
 pub fn resolve_acp_agent_command(command: &str) -> Option<PathBuf> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rel) = trimmed.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-            .map(PathBuf::from)?;
-        let candidate = home.join(rel);
-        return crate::is_executable_file(&candidate).then_some(candidate);
-    }
-    if trimmed.contains('/') || trimmed.contains('\\') {
-        let candidate = PathBuf::from(trimmed);
-        return crate::is_executable_file(&candidate).then_some(candidate);
-    }
-    crate::find_executable(trimmed)
+    let search_dirs = crate::default_executable_search_dirs();
+    crate::resolve_command_path_in_dirs(command, &search_dirs)
 }
 
 /// Merge built-in catalog, cached remote registry overlay, and user custom agents (custom wins).
@@ -1597,9 +1582,24 @@ pub async fn probe_acp_agent(spec: &AcpAgentSpec, cwd: Option<&Path>) -> AcpProb
         };
     };
 
-    let mut cmd = Command::new(&resolved);
-    cmd.args(&spec.args)
-        .stdin(Stdio::piped())
+    let launch = crate::resolve_executable_for_launch(&resolved);
+    let mut cmd = match launch.to_checked_tokio_command(&spec.args) {
+        Ok(c) => c,
+        Err(err) => {
+            return AcpProbeResult {
+                agent_id: spec.id.clone(),
+                ok: false,
+                protocol_version: None,
+                server_name: None,
+                server_version: None,
+                capabilities_summary: Vec::new(),
+                auth_methods: Vec::new(),
+                latency_ms: elapsed_ms(),
+                error: Some(err),
+            };
+        }
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1869,9 +1869,9 @@ pub async fn probe_acp_agent_models(
         .flatten()
         .ok_or_else(|| format!("Executable `{}` not found on PATH", spec.command))?;
 
-    let mut cmd = Command::new(&resolved);
-    cmd.args(&spec.args)
-        .stdin(Stdio::piped())
+    let launch = crate::resolve_executable_for_launch(&resolved);
+    let mut cmd = launch.to_checked_tokio_command(&spec.args)?;
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);

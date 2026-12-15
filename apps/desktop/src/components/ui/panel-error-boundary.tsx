@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import * as React from "react";
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, RotateCw } from "lucide-react";
 import { subscribeLocale, t } from "@/lib/i18n";
@@ -135,20 +136,16 @@ export class PanelErrorBoundary extends React.Component<
   };
 
   private handleCopyDetails = (details: string): void => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard
-      .writeText(`${this.props.panelName}\n\n${details}`)
-      .then(() => {
-        this.clearCopiedTimer();
-        this.setState({ copied: true });
-        if (typeof window !== "undefined") {
-          this.copiedTimer = window.setTimeout(() => {
-            this.copiedTimer = null;
-            this.setState({ copied: false });
-          }, 1500);
-        }
-      })
-      .catch(() => undefined);
+    void copyTextToClipboard(`${this.props.panelName}\n\n${details}`, () => {
+      this.clearCopiedTimer();
+      this.setState({ copied: true });
+      if (typeof window !== "undefined") {
+        this.copiedTimer = window.setTimeout(() => {
+          this.copiedTimer = null;
+          this.setState({ copied: false });
+        }, 1500);
+      }
+    });
   };
 
   render(): React.ReactNode {
@@ -165,7 +162,7 @@ export class PanelErrorBoundary extends React.Component<
         role="alert"
         data-slot="panel-error-boundary"
         className={cn(
-          "flex h-full min-h-[160px] w-full flex-1 items-center justify-center overflow-auto",
+          "flex h-full min-h-[160px] w-full flex-1 items-center justify-center orbit-native-scroll orbit-stable-scroll overflow-auto",
           compact ? "p-3" : "p-6",
           className,
         )}
@@ -205,7 +202,7 @@ export class PanelErrorBoundary extends React.Component<
             </button>
 
             {detailsOpen && (
-              <pre className="selectable-text border-border/80 bg-canvas/85 text-muted-foreground max-h-36 overflow-auto rounded-lg border p-2.5 font-mono text-[10.5px] leading-[1.45] whitespace-pre-wrap break-words">
+              <pre className="selectable-text border-border/80 bg-canvas/85 text-muted-foreground max-h-36 orbit-native-scroll orbit-stable-scroll overflow-auto rounded-lg border p-2.5 font-mono text-[10.5px] leading-[1.45] whitespace-pre-wrap break-words">
                 {summary.details}
               </pre>
             )}

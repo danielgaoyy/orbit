@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -444,10 +445,10 @@ export const FileViewerTab = memo(function FileViewerTab({
     if (!isEditMode || !tab.focusNonce || focusRange.startLine == null) return;
     setEditorJumpTarget({
       line: focusRange.startLine,
-      col: 1,
+      col: tab.focusColumn ?? 1,
       nonce: tab.focusNonce,
     });
-  }, [isEditMode, tab.focusNonce, focusRange.startLine]);
+  }, [isEditMode, tab.focusNonce, tab.focusColumn, focusRange.startLine]);
 
   const hasGitDiff = useMemo(() => {
     if (!gitStatusFiles) return false;
@@ -703,6 +704,7 @@ export const FileViewerTab = memo(function FileViewerTab({
   ]);
 
   const handleAskSideQuestion = () => {
+    if (orbitActions.getSnapshot().selectedHostId !== hostId) return;
     const selectedText = window.getSelection()?.toString()?.trim() ?? "";
     const sourceText = isEditMode && draft ? draft.content : data?.content;
     const raw =
@@ -910,7 +912,7 @@ export const FileViewerTab = memo(function FileViewerTab({
               }}
               className="bg-signal-info/[0.12] text-signal-info hover:bg-signal-info/[0.18] tabular-nums shrink-0 cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] font-medium transition-colors"
             >
-              {focusLabel}
+              {focusLabel}{tab.focusColumn ? ":" + tab.focusColumn : ""}
             </button>
           )}
         </div>
@@ -1048,7 +1050,7 @@ export const FileViewerTab = memo(function FileViewerTab({
 
       {/* Collapsible LSP Diagnostics Drawer */}
       {diagDrawerOpen && diagnostics.length > 0 && (
-        <div className="border-border bg-elevated/75 max-h-[168px] shrink-0 overflow-auto border-b">
+        <div className="border-border bg-elevated/75 max-h-[168px] shrink-0 orbit-native-scroll orbit-stable-scroll overflow-auto border-b">
           <div className="divide-border/60 divide-y">
             {diagnostics.slice(0, 50).map((d, idx) => (
               <button
@@ -1347,8 +1349,7 @@ export const FileViewerTab = memo(function FileViewerTab({
             }}
             onDismissError={() => orbitActions.clearFileEditorError(hostId, cwd, path)}
             onCopyMine={() => {
-              void navigator.clipboard.writeText(draft.content);
-              orbitActions.showToast("Copied editor buffer to clipboard");
+              void copyTextToClipboard(draft.content, () => orbitActions.showToast(t("common.copied")));
             }}
           />
         </Suspense>

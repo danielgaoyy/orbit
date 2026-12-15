@@ -56,9 +56,9 @@ pub async fn detect_claude_account_identity(
     }
 
     if let Some(exe) = executable {
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.args(["auth", "status"])
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["auth".to_string(), "status".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

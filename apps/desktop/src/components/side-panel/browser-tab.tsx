@@ -850,7 +850,7 @@ export const BrowserTab = memo(function BrowserTab({
 
       {/* Collapsible Console Errors Strip */}
       {isCdpMode && activeCdpSession && consoleOpen && (
-        <div className="border-border bg-canvas/90 max-h-28 shrink-0 overflow-y-auto border-b px-3 py-1.5 font-mono text-[11px]">
+        <div className="border-border bg-canvas/90 max-h-28 shrink-0 orbit-native-scroll orbit-stable-scroll overflow-y-auto border-b px-3 py-1.5 font-mono text-[11px]">
           {activeCdpSession.console_errors.length === 0 ? (
             <div className="text-muted-foreground">No console errors captured.</div>
           ) : (
@@ -891,7 +891,7 @@ export const BrowserTab = memo(function BrowserTab({
       )}
 
       {/* Main Stage: Live CDP View OR Existing Embedded Web Preview */}
-      <div ref={stageRef} className="bg-canvas relative flex min-h-0 flex-1 flex-col overflow-auto">
+      <div ref={stageRef} className="bg-canvas relative flex min-h-0 flex-1 flex-col orbit-native-scroll orbit-stable-scroll overflow-auto">
         {isCdpMode ? (
           !activeCdpSession ? (
             <SidePanelEmptyState
@@ -1114,7 +1114,7 @@ export const BrowserTab = memo(function BrowserTab({
 
       {/* Collapsible CDP Action Audit Drawer */}
       {isCdpMode && activeCdpSession && auditOpen && (
-        <div className="border-border bg-sidebar max-h-44 shrink-0 overflow-y-auto border-t">
+        <div className="border-border bg-sidebar max-h-44 shrink-0 orbit-native-scroll orbit-stable-scroll overflow-y-auto border-t">
           <div className="border-border text-muted-foreground flex items-center justify-between border-b px-3 py-1 text-[10.5px] font-medium">
             <span>Action Audit Log ({activeCdpSession.recent_actions.length})</span>
             <span className="font-mono">

@@ -181,9 +181,11 @@ impl McpAuthScope {
 /// Load or create the 256-bit local MCP Bearer token (`$ORBIT_HOME/mcp-token`, mode `0600`).
 pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
     let token_path = home_dir.join("mcp-token");
-    if token_path.is_file()
-        && let Ok(existing) = std::fs::read_to_string(&token_path)
-    {
+    crate::platform::ensure_private_dir_hardened(home_dir)?;
+    crate::platform::reject_link_or_reparse_point(&token_path)?;
+    if token_path.try_exists()? {
+        crate::platform::harden_private_file(&token_path)?;
+        let existing = std::fs::read_to_string(&token_path)?;
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 32 {
             return Ok(trimmed);
@@ -191,12 +193,9 @@ pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
     }
     std::fs::create_dir_all(home_dir)?;
     let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    std::fs::write(&token_path, &generated)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Temp file + 0600 / protected Windows DACL + atomic rename: no world-readable window and
+    // never writes through a pre-planted symlink / junction.
+    crate::platform::write_private_file_atomic(&token_path, generated.as_bytes())?;
     Ok(generated)
 }
 

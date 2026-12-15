@@ -60,3 +60,23 @@ for (const { size, scale, filename } of images) {
 
 // macOS menu bar template: 36px tall (18pt @2x); tray-icon scales it to 18pt.
 await png(tray, 0, "apps/desktop/src-tauri/icons/tray-template@2x.png", { height: 36 });
+
+// Windows taskbar tray icons: dedicated high-contrast full-bleed 64x64 square PNGs
+// for dark taskbars (white glyph) and light taskbars (dark charcoal glyph).
+async function winTrayPng(colorHex, out) {
+  const recolored = Buffer.from(
+    tray.toString("utf8").replaceAll('stroke="#000"', `stroke="${colorHex}"`).replaceAll('fill="#000"', `fill="${colorHex}"`),
+    "utf8",
+  );
+  const file = join(root, out);
+  mkdirSync(dirname(file), { recursive: true });
+  await sharp(recolored, { density: 576 })
+    .resize({ width: 60, height: 60, fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .extend({ top: 2, bottom: 2, left: 2, right: 2, background: { r: 0, g: 0, b: 0, alpha: 0 } })
+    .png({ compressionLevel: 9 })
+    .toFile(file);
+  console.log("wrote", out);
+}
+
+await winTrayPng("#ffffff", "apps/desktop/src-tauri/icons/tray-win-dark.png");
+await winTrayPng("#181a20", "apps/desktop/src-tauri/icons/tray-win-light.png");

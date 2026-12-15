@@ -1279,7 +1279,15 @@ impl super::actor::AgyActorState {
                             .log_path
                             .or_else(|| tracked_info.as_ref().and_then(|i| i.log_path.clone()));
                         let output_tail = match log_path.as_deref() {
-                            Some(p) => read_log_tail_async(PathBuf::from(p), 1500).await,
+                            Some(p) => {
+                                read_log_tail_async(
+                                    PathBuf::from(p),
+                                    1500,
+                                    self.cfg.cwd.clone(),
+                                    self.agy_data_dir.clone(),
+                                )
+                                .await
+                            }
                             None => None,
                         };
                         if let Some(ref info) = tracked_info

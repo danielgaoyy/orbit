@@ -1,3 +1,8 @@
+import { readLogicalLine, type XtermBufferLike } from "./xterm-search.ts";
+
+type LineSource = XtermBufferLike | ((row: number) => string);
+
+import { isTextInputEvent, type ShortcutInput } from "./input-guards.ts";
 export const MAX_OSC133_BLOCKS = 200;
 
 export type Osc133MarkerKind = "A" | "B" | "C" | "D" | "P";
@@ -20,6 +25,10 @@ export interface Osc133CommandBlock {
   finishedAt: number | null;
 }
 
+export function selectedCommand(blocks: readonly Osc133CommandBlock[], id: number | null) {
+  return blocks.find(block => block.id === id) ?? null;
+}
+
 export interface Osc133CursorPos {
   /** 0-based absolute buffer row (`buffer.active.baseY + buffer.active.cursorY`) */
   row: number;
@@ -31,7 +40,7 @@ export interface Osc133Tracker {
   handleOsc(
     data: string,
     cursor: Osc133CursorPos,
-    readLine?: (row: number) => string,
+    readLine?: LineSource,
   ): Osc133CommandBlock[] | null;
   getBlocks(): readonly Osc133CommandBlock[];
   reset(): void;
@@ -44,7 +53,7 @@ export type TerminalPaneShortcutAction =
   | "next_command"
   | null;
 
-export interface TerminalPaneShortcutEventLike {
+export interface TerminalPaneShortcutEventLike extends ShortcutInput {
   key: string;
   code?: string;
   metaKey: boolean;
@@ -53,6 +62,24 @@ export interface TerminalPaneShortcutEventLike {
   altKey: boolean;
   isComposing?: boolean;
   defaultPrevented?: boolean;
+}
+
+/** Null leaves the keystroke to xterm, including Ctrl+C (ETX) and Ctrl+K. */
+export function terminalEditingAction(
+  event: TerminalPaneShortcutEventLike,
+  isMac: boolean,
+  hasSelection: boolean,
+): "copy" | "paste" | "clear" | null {
+  if (isTextInputEvent(event, isMac) || event.altKey) return null;
+  const key = event.key.toLowerCase();
+  if (isMac) {
+    return event.metaKey && !event.ctrlKey && !event.shiftKey && key === "k" ? "clear" : null;
+  }
+  if (!event.ctrlKey || event.metaKey) return null;
+  if (key === "c" && (hasSelection || event.shiftKey)) return "copy";
+  if (key === "v" && event.shiftKey) return "paste";
+  if (key === "k" && event.shiftKey) return "clear";
+  return null;
 }
 
 export interface TerminalPaneShortcutContext {
@@ -94,26 +121,39 @@ export function parseOsc133Payload(rawData: string): Osc133Event | null {
   return { kind: "D", exitCode: null };
 }
 
+function readBlockLines(source: LineSource, start: number, end: number, startCol: number,
+  isWrapped?: (row: number) => boolean) {
+  const buffer: XtermBufferLike = typeof source === "function" ? {
+    length: end + 1,
+    getLine(row) {
+      if (row > end) return;
+      return {
+        isWrapped: isWrapped?.(row),
+        translateToString: (_trim, col) => (source(row) ?? "").slice(col),
+      };
+    },
+  } : source;
+  const lines: string[] = [];
+  for (let row = start; row <= end;) {
+    const line = readLogicalLine(buffer, row, { startColumn: row === start ? startCol : 0, endRow: end });
+    lines.push(line.text.trimEnd());
+    row = line.nextRow;
+  }
+  return lines;
+}
+
 function readCommandLineFromBuffer(
   startRow: number,
   startCol: number,
   endRow: number,
-  readLine?: (row: number) => string,
+  readLine?: LineSource,
+  options?: { isWrapped?: (row: number) => boolean },
 ): string {
   if (!readLine) return "";
-  const safeStart = Math.max(0, startRow);
-  const safeEnd = Math.max(safeStart, endRow);
-  const maxSpan = Math.min(safeEnd, safeStart + 8);
-  const segments: string[] = [];
-  for (let r = safeStart; r <= maxSpan; r += 1) {
-    const line = readLine(r) ?? "";
-    const slice = r === safeStart && startCol > 0 ? line.slice(startCol) : line;
-    const trimmed = slice.trim();
-    if (trimmed.length > 0) {
-      segments.push(trimmed);
-    }
-  }
-  return segments.join(" ").trim();
+  const start = Math.max(0, startRow);
+  const end = Math.min(Math.max(start, endRow), start + 8);
+  return readBlockLines(readLine, start, end, startCol, options?.isWrapped)
+    .filter(line => line.trim()).join(" ").trim();
 }
 
 /**
@@ -124,25 +164,84 @@ function readCommandLineFromBuffer(
 export function createOsc133Tracker(opts?: {
   maxBlocks?: number;
   now?: () => number;
+  registerMarker?: (row: number) => { readonly line: number; dispose(): void } | undefined;
+  isWrapped?: (row: number) => boolean;
 }): Osc133Tracker {
   const maxBlocks = Math.max(1, opts?.maxBlocks ?? MAX_OSC133_BLOCKS);
   const now = opts?.now ?? (() => Date.now());
   let blocks: Osc133CommandBlock[] = [];
+  let pendingExpired = false;
   let pendingPromptRow: number | null = null;
   let pendingCmdRow: number | null = null;
   let pendingCmdCol: number | null = null;
   let activeBlock: Osc133CommandBlock | null = null;
   let nextId = 1;
 
+  type RowKey = "promptRow" | "commandStartRow" | "outputStartRow" | "endRow";
+  type Marker = { readonly line: number; dispose(): void };
+  let promptMarker: Marker | undefined;
+  let commandMarker: Marker | undefined;
+  const resetPending = () => {
+    promptMarker?.dispose();
+    commandMarker?.dispose();
+    promptMarker = commandMarker = undefined;
+    pendingPromptRow = pendingCmdRow = pendingCmdCol = null;
+  };
+  const anchors = new Map<number, Map<RowKey, Marker>>();
+  const release = (id: number) => {
+    anchors.get(id)?.forEach(marker => marker.dispose());
+    anchors.delete(id);
+  };
+  const track = (block: Osc133CommandBlock) => {
+    if (!opts?.registerMarker) return;
+    const markers = anchors.get(block.id) ?? new Map<RowKey, Marker>();
+    for (const key of ["promptRow", "commandStartRow", "outputStartRow", "endRow"] as const) {
+      const row = block[key];
+      if (row == null || markers.has(key)) continue;
+      const marker = opts.registerMarker(row);
+      if (marker) markers.set(key, marker);
+    }
+    anchors.set(block.id, markers);
+  };
+  const refresh = () => {
+    if (promptMarker) pendingPromptRow = promptMarker.line;
+    if (commandMarker) pendingCmdRow = commandMarker.line;
+    if (pendingPromptRow === -1 || pendingCmdRow === -1) {
+      pendingExpired = true;
+      resetPending();
+    }
+    if (!anchors.size) return;
+    let changed = false;
+    const refreshed = blocks.flatMap(block => {
+      const next = { ...block };
+      for (const [key, marker] of anchors.get(block.id) ?? []) {
+        if (marker.line < 0) {
+          changed = true;
+          release(block.id);
+          if (activeBlock?.id === block.id) activeBlock = null;
+          return [];
+        }
+        if (next[key] !== marker.line) changed = true;
+        next[key] = marker.line;
+      }
+      if (activeBlock?.id === next.id) activeBlock = next;
+      return [next];
+    });
+    if (changed) blocks = refreshed;
+  };
+
   const pushBlock = (block: Osc133CommandBlock): Osc133CommandBlock[] => {
+    track(block);
     blocks = [...blocks, block];
     if (blocks.length > maxBlocks) {
+      release(blocks[0].id);
       blocks = blocks.slice(blocks.length - maxBlocks);
     }
     return blocks;
   };
 
   const replaceActive = (updated: Osc133CommandBlock): Osc133CommandBlock[] => {
+    track(updated);
     const idx = blocks.findIndex((b) => b.id === updated.id);
     if (idx >= 0) {
       const next = blocks.slice();
@@ -158,14 +257,16 @@ export function createOsc133Tracker(opts?: {
     handleOsc(
       data: string,
       cursor: Osc133CursorPos,
-      readLine?: (row: number) => string,
+      readLine?: LineSource,
     ): Osc133CommandBlock[] | null {
       const ev = parseOsc133Payload(data);
       if (!ev || ev.kind === "P") return null;
+      refresh();
       const row = Math.max(0, Math.floor(cursor.row));
       const col = Math.max(0, Math.floor(cursor.col));
 
       if (ev.kind === "A") {
+        pendingExpired = false;
         let changed = false;
         // If the previous command never emitted `133;D` before the next prompt, close it cleanly.
         if (activeBlock && activeBlock.finishedAt === null) {
@@ -178,16 +279,20 @@ export function createOsc133Tracker(opts?: {
           activeBlock = null;
           changed = true;
         }
+        resetPending();
         pendingPromptRow = row;
-        pendingCmdRow = null;
-        pendingCmdCol = null;
+        promptMarker = opts?.registerMarker?.(row);
         return changed ? blocks : null;
       }
 
+      if (pendingExpired) return null;
       if (ev.kind === "B") {
         if (pendingPromptRow === null) {
           pendingPromptRow = row;
+          promptMarker = opts?.registerMarker?.(row);
         }
+        commandMarker?.dispose();
+        commandMarker = opts?.registerMarker?.(row);
         pendingCmdRow = row;
         pendingCmdCol = col;
         return null;
@@ -205,6 +310,7 @@ export function createOsc133Tracker(opts?: {
           cmdStartCol,
           cmdEndRow,
           readLine,
+          opts,
         );
         const created: Osc133CommandBlock = {
           id: nextId++,
@@ -219,9 +325,7 @@ export function createOsc133Tracker(opts?: {
           finishedAt: null,
         };
         activeBlock = created;
-        pendingPromptRow = null;
-        pendingCmdRow = null;
-        pendingCmdCol = null;
+        resetPending();
         return pushBlock(created);
       }
 
@@ -247,6 +351,7 @@ export function createOsc133Tracker(opts?: {
             pendingCmdCol ?? 0,
             row,
             readLine,
+            opts,
           ),
           promptRow: pendingPromptRow,
           commandStartRow: pendingCmdRow,
@@ -257,27 +362,24 @@ export function createOsc133Tracker(opts?: {
           startedAt: now(),
           finishedAt: now(),
         };
-        pendingPromptRow = null;
-        pendingCmdRow = null;
-        pendingCmdCol = null;
+        resetPending();
         return pushBlock(synthetic);
       }
 
-      pendingPromptRow = null;
-      pendingCmdRow = null;
-      pendingCmdCol = null;
+      resetPending();
       return null;
     },
 
     getBlocks(): readonly Osc133CommandBlock[] {
+      refresh();
       return blocks;
     },
 
     reset(): void {
+      anchors.forEach((_, id) => release(id));
       blocks = [];
-      pendingPromptRow = null;
-      pendingCmdRow = null;
-      pendingCmdCol = null;
+      pendingExpired = false;
+      resetPending();
       activeBlock = null;
     },
   };
@@ -327,19 +429,17 @@ export function findAdjacentOsc133Block(
  */
 export function extractOsc133BlockOutput(
   block: Osc133CommandBlock,
-  readLine: (row: number) => string,
+  readLine: LineSource,
   bufferLength: number,
   maxLines = 200,
+  isWrapped?: (row: number) => boolean,
 ): string {
   if (bufferLength <= 0) return "";
   const start = Math.max(0, block.outputStartRow ?? block.promptRow);
   const rawEnd = block.endRow !== null ? Math.min(block.endRow, bufferLength - 1) : bufferLength - 1;
   if (start > rawEnd) return "";
 
-  const lines: string[] = [];
-  for (let row = start; row <= rawEnd; row += 1) {
-    lines.push((readLine(row) ?? "").trimEnd());
-  }
+  const lines = readBlockLines(readLine, start, rawEnd, 0, isWrapped);
 
   // Trim leading/trailing blank rows introduced by the shell newline before prompt redraw
   while (lines.length > 0 && lines[0].length === 0) {
@@ -375,7 +475,7 @@ export function resolveTerminalPaneShortcut(
   event: TerminalPaneShortcutEventLike,
   ctx: TerminalPaneShortcutContext,
 ): TerminalPaneShortcutAction {
-  if (event.defaultPrevented || event.isComposing || !ctx.terminalHasFocus || ctx.findOpen) {
+  if (event.defaultPrevented || isTextInputEvent(event, ctx.isMac) || !ctx.terminalHasFocus || ctx.findOpen) {
     return null;
   }
   const mod = ctx.isMac ? event.metaKey : event.ctrlKey;

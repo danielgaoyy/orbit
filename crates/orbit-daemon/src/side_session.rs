@@ -35,10 +35,29 @@ use stream::SideTurnStream;
 const SIDE_TURN_IDLE_TIMEOUT: Duration = DEFAULT_SIDE_TURN_IDLE_TIMEOUT;
 const SIDE_TURN_MAX_TIMEOUT: Duration = DEFAULT_SIDE_TURN_MAX_TIMEOUT;
 
+fn normalize_account_slot_id(slot_id: Option<&str>) -> Option<String> {
+    slot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+        .map(ToOwned::to_owned)
+}
+
+fn sorted_env_pairs(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> =
+        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    pairs.sort();
+    pairs
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WarmWorkerKey {
     provider: ProviderKind,
     acp_agent_id: Option<String>,
+    /// Normalized active account slot ID (`None` for the default OS account, `Some(id)` for an
+    /// isolated slot), guaranteeing `/btw` workers never cross-contaminate credentials.
+    account_slot_id: Option<String>,
+    /// Deterministic sorted snapshot of `slot_env_for` overrides for this worker.
+    account_env: Vec<(String, String)>,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
@@ -48,6 +67,9 @@ struct WarmWorkerKey {
     /// unnecessarily churn warm OS-sandboxed workers.
     fallback_parent_mode: Option<SessionMode>,
 }
+
+/// Pool key for shared Codex `/btw` app-servers: strictly isolated by `(account_slot_id, exe)`.
+type CodexSidePoolKey = (Option<String>, PathBuf);
 
 struct WarmPoolEntry {
     worker_key: WarmWorkerKey,
@@ -120,7 +142,9 @@ pub struct SideSessionManager {
     orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
     spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    shared_codex: RwLock<Option<Arc<SharedCodexSideServer>>>,
+    /// Account-slot-isolated pool of warm Codex `app-server` multiplexers keyed by
+    /// `(normalized_account_slot_id, executable_path)`.
+    shared_codex: RwLock<HashMap<CodexSidePoolKey, Arc<SharedCodexSideServer>>>,
     shared_codex_init: AsyncMutex<()>,
     in_flight: Mutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
 }
@@ -181,11 +205,12 @@ impl SideSessionManager {
             orch_config,
             sessions: AsyncMutex::new(HashMap::new()),
             spawn_locks: AsyncMutex::new(HashMap::new()),
-            shared_codex: RwLock::new(None),
+            shared_codex: RwLock::new(HashMap::new()),
             shared_codex_init: AsyncMutex::new(()),
             in_flight: Mutex::new(HashMap::new()),
         });
         Self::spawn_idle_reaper(Arc::downgrade(&mgr));
+        Self::spawn_account_invalidation_listener(Arc::clone(&mgr));
         mgr
     }
 
@@ -531,6 +556,8 @@ struct ResolvedSideTarget {
     extra_dirs: Vec<PathBuf>,
     provider: ProviderKind,
     acp_agent_id: Option<String>,
+    account_slot_id: Option<String>,
+    account_env: HashMap<String, String>,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     fast_mode: bool,

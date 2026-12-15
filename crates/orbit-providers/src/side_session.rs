@@ -19,6 +19,7 @@
 //! - **Real end-to-end cancellation** (`interrupt` / `turn/interrupt` / `session/cancel` / `abort`)
 //!   and isolated process groups with `-- -<pgid>` safe Unix termination (`pitfall_07`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -177,6 +178,10 @@ pub struct WarmSideLaunchConfig {
     pub on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Whether this side session belongs to an existing conversation vs a draft new session.
     pub has_parent_agent: bool,
+    /// Extra provider account-slot environment variables (e.g. `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+    /// `PI_CODING_AGENT_DIR`, `HOME`/`USERPROFILE`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`) inherited
+    /// from the parent conversation's active account slot (`W-P1-29`).
+    pub env: HashMap<String, String>,
     /// Deterministic read-only gate evaluated for every tool / permission callback.
     pub read_only_policy: Arc<dyn SideReadOnlyPolicy>,
 }
@@ -324,7 +329,10 @@ pub async fn spawn_warm_side_session(
         ProviderKind::Codex => {
             let server = match codex_server {
                 Some(existing) if existing.is_alive() => existing,
-                _ => Arc::new(SharedCodexSideServer::spawn(&cfg.executable, &cfg.cwd).await?),
+                _ => Arc::new(
+                    SharedCodexSideServer::spawn_with_env(&cfg.executable, &cfg.cwd, &cfg.env)
+                        .await?,
+                ),
             };
             codex::spawn_codex_warm_side_session(cfg, server).await
         }
@@ -398,6 +406,7 @@ mod tests {
             side_sandbox_tier: orbit_shim::sandbox::SideSandboxTier::None,
             on_cleanup: None,
             has_parent_agent: true,
+            env: HashMap::new(),
             read_only_policy: Arc::new(DefaultSideReadOnlyPolicy),
         }
     }

@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   createContext,
   memo,
@@ -836,8 +837,7 @@ export function useCopyFeedback<K extends string = "default">(timeoutMs = 1800) 
   }, []);
   const copy = useCallback(async (text: string, key: K = "default" as K): Promise<boolean> => {
     try {
-      if (!navigator.clipboard?.writeText) return false;
-      await navigator.clipboard.writeText(text);
+      if (!await copyTextToClipboard(text)) return false;
       if (!mountedRef.current) return true;
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       setCopiedKey(key);

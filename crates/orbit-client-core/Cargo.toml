@@ -51,3 +51,8 @@ mermaid-rs-renderer.workspace = true
 # Upstream PR 155 routes layout timing through performance.now() on browsers.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-mermaid = { package = "mermaid-rs-renderer", git = "https://github.com/1jehuang/mermaid-rs-renderer", rev = "91cc92bcf54ba42088653cc42ba5627bb306d451", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+open.workspace = true
+rfd.workspace = true
+dirs.workspace = true

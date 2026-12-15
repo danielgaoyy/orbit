@@ -1539,3 +1539,31 @@ Linux x86_64、rustc 1.100.1、v0.15.29，分别执行 `cargo build --locked --r
 | `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 474–579 | 场景 06 |
 | `crates/orbit-cli/tests/e2e_scoped_mesh.rs` | `be223b8c918fd5f2b054a53c36485925cdd5caaa` | 1870–1932 | 三主机就绪 |
 | `crates/orbit-cli/tests/e2e_stress_cross_env.rs` | `5da326b0583bd31e544bae86f3e2ccf33ce05617` | 1–205 | 压测二进制、进程与参数准备 |
+
+## 同步上游 Windows 支持 · Daemon 侧会话
+
+`70903798..175422c7` 共 264 个文件，增 31,107 行、删 4,041 行。完整待审文件清单由 `git diff --name-status 70903798 175422c7` 重建，本表仅计已逐行核对的变更。上游按账号和可执行文件区分 Codex 服务，按账号及环境区分热进程，切换账号或故障转移时使缓存失效。将唯一冲突处的目标解析归入 context，进程池、账号监听、Windows 临时文件路径处理和上游新增测试归入 worker_pool。保留已拆出的历史、流事件和在途请求清理。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `eec4a433bb6f1a91ce1229dc1d7c88b17f5b76a2` · 197、227、267–268、271、273–277、279、281、432、442、448–449、490、675、1498 | `92b6d9c8cb173b8f204ee2f98cca08de4ec5f0c7` · 68–81、86–90、101–103、219–221、251、256、260–339、372–374、377–379、381–390、392–396、525–551、560–561、571、574、576–579、583、593、599–604、645–646、678–680、744–745、836–841、915、1665、1679–1680、1737–1775 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` · — | `cdab46ad78a45d84dbfd158ca7cafafa80338f15` · 76–78 |
+| `crates/orbit-providers/src/side_question.rs` | `0b4cff0a46ba53b0e1963012a55e66987109f0d4` · 495–497 | `fb0231ee42c370d0c6c7defa82360cf325aeed4c` · 495–497 |
+| `crates/orbit-providers/src/side_session.rs` | `a45ff4f6f602e1623c04407bea74db65491be992` · 327 | `3091c5820a43ee98a751f00ae6c5a5989d4ff18b` · 22、181–184、332–335、409 |
+| `crates/orbit-providers/src/side_session/acp.rs` | `6154a59ee3e57187f823ed7d8a23441c3f1c98b9` · — | `97109446a06351a111261ab69fa3c66a2bdebf8d` · 92 |
+| `crates/orbit-providers/src/side_session/claude.rs` | `0c0bfa79cc1d57300d358385d1005d62a0442fbb` · — | `005a146bca4a7c20d9b16f24a7484dbb73fbfa97` · 190 |
+| `crates/orbit-providers/src/side_session/codex.rs` | `5b225d59a49942a851c1db3016c48a56d1f96a55` · 141–142 | `b9c533e76ba7400678d387a9853cfa8c7fd96a5a` · 141–151、153–155 |
+| `crates/orbit-providers/src/side_session/pi.rs` | `5b837b6cae58448218cf41df9ced213162a4294b` · — | `e67aebcf17496ad94b2efd25bb49f3118261a900` · 56 |
+| `crates/orbit-providers/src/side_session/process.rs` | `33d1af8853f1522b170b8245c09e33e2c6c07cd1` · 180、183、189、201–202 | `1dde82df51a0db9351f87412805b6bca51ceadd5` · 3、177、181–182、184、187、193、202–204、208–209、211–213 |
+| `docs/README.md` | `c55d6aa5718ea1ce2c2df497b5a78f1f2228b977` · 61–62 | `144e98e41f0526f33b9815e9aeeced909dbfff36` · 61–62 |
+
+合并后对照原分支的改动行。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `963766d55e1662fa62b0b554899ae49002a6b945` · 123、184 | `cc29a36649774a3a8c57d5133c3976e2dfc3d8bf` · 38–51、56–60、71–73、145–147、208、213、559–560 |
+| `crates/orbit-daemon/src/side_session/context.rs` | `110454e16d46763f2aab9e4f81c08e2e24fcbcb1` · 11 | `3d79c7b4a2b18de707ca54576da161436fd54847` · 3、12、122–148、157–158 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `5fb55116e4e064b8b7e7668e49aa6512c5304b3a` · 1、19、118–119、122、124–128、130、132、164、174、180–181、222、396、577 | `ad866f5d3e50404dc720f1ebf47b066a24010ba3` · 1、19–22、86–165、201–203、206–208、210–219、221–225、252、255、257–260、264、274、280–285、326–327、359–361、416–417、506–511、585、693、754–792 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `598620129b8960e1d2127b936112191c8e97da28` · — | `85c994af6486b8e6b634398f9f2bd93821880e9c` · 76–78 |
+
+格式、文档索引、版本、Windows 和移动端守卫通过。合并后运行 `cargo test -p orbit-daemon --lib side_session -- --test-threads=4`，5 项通过，释放管理器用例失败。新增监听任务等待广播时持有管理器，管理器又间接拥有发送端。下一提交独立修复，随后复验整套工作区。

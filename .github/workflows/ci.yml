@@ -5,9 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# Pull requests cancel superseded runs on the same branch. Pushes to `main` get one group per
+# commit and never cancel in-flight runs, so a `chore(release):` bump pushed right after a
+# feature merge can never cancel that feature commit's Windows / macOS CI.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ jobs:
       desktop: ${{ steps.classify.outputs.desktop }}
       tauri_rust: ${{ steps.classify.outputs.tauri_rust }}
       windows_rust: ${{ steps.classify.outputs.windows_rust }}
+      windows_frontend: ${{ steps.classify.outputs.windows_frontend }}
       ios: ${{ steps.classify.outputs.ios }}
       android: ${{ steps.classify.outputs.android }}
       bindings_sync: ${{ steps.classify.outputs.bindings_sync }}
@@ -65,10 +69,12 @@ jobs:
         run: |
           bash -n deploy/install.sh deploy/install-desktop-linux.sh scripts/verify-release-artifacts.sh
           sh -n deploy/install.sh deploy/install-desktop-linux.sh
+          bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1
           bash -n scripts/check-docs-index.sh
           bash scripts/check-docs-index.sh
           node scripts/check-version-sync.mjs
           node scripts/check-desktop-guards.mjs
+          node scripts/check-windows-guards.mjs
           node scripts/check-mobile-guards.mjs
           bash scripts/check-ohos-dts-sync.sh --print-count
           node scripts/check-harmony-dto-contract.mjs
@@ -255,22 +261,47 @@ jobs:
   windows-rust-and-desktop-check:
     name: Windows Rust Check, Tests & Tauri Desktop Build
     needs: detect-changes
-    if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
+      - name: Skip Windows check when no Windows-relevant files changed
+        if: (needs.detect-changes.outputs.windows_rust != 'true' && needs.detect-changes.outputs.windows_frontend != 'true') || needs.detect-changes.outputs.release_bump_push == 'true'
+        shell: pwsh
+        run: Write-Output "Skipped Windows Rust & Desktop tests (windows_rust=${{ needs.detect-changes.outputs.windows_rust }}, windows_frontend=${{ needs.detect-changes.outputs.windows_frontend }}, release_bump_push=${{ needs.detect-changes.outputs.release_bump_push }})." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
       - name: Exclude build paths from Windows Defender real-time scanning
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+      - name: Windows release smoke self-test (powershell.exe)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-release-smoke.ps1 -SelfTest
+      - name: Windows release smoke self-test (pwsh)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        run: pwsh -NoProfile -NonInteractive -File scripts/windows-release-smoke.ps1 -SelfTest
+      - uses: actions/setup-node@v4
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+        with:
+          node-version: "22"
+      - name: Restore npm cache (Windows, read-only)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-Windows-${{ hashFiles('apps/desktop/package-lock.json') }}
+          restore-keys: |
+            npm-Windows-
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           components: clippy
       - name: Configure lld-link on Windows if preinstalled
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: pwsh
         run: |
           $llvmBin = "C:\Program Files\LLVM\bin"
@@ -280,27 +311,67 @@ jobs:
             Write-Host "Enabled lld-link from $llvmBin"
           }
       - uses: Swatinem/rust-cache@v2
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           shared-key: "orbit-rust-windows-desktop"
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Cargo clippy & cross-platform tests on Windows
+      - name: Cargo clippy (--workspace --all-targets) & cross-platform tests on Windows
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          cargo clippy --workspace --lib --bins -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --lib --bins -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
           cargo test -p orbit-cli --test e2e_pitfall_regressions
-      - name: Check Tauri Windows crate
+      - name: Clippy (--all-targets) & unit tests for Tauri Windows crate (updater, notifications, window state)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
         run: |
           mkdir -p apps/desktop/dist
-          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Desktop frontend unit tests on native Windows Node (paths, shortcuts, xterm)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+        shell: bash
+        working-directory: apps/desktop
+        run: |
+          npm ci --prefer-offline
+          npm test
+      - name: Windows release-profile Tauri compilation & unsigned NSIS/MSI packaging validation
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/dist
+          if [ ! -f apps/desktop/dist/index.html ]; then
+            printf '<!doctype html><title>Orbit CI</title>\n' > apps/desktop/dist/index.html
+          fi
+          # 1. Blocking Windows release-profile check (catches `not(debug_assertions)` release-only bugs before merge).
+          cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --release
+          # 2. Validate real Tauri v2 NSIS (hooks.nsh macro expansion via makensis) and WiX MSI bundling unsigned.
+          cargo build -p orbit-cli --bin orbit
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --bin orbit-desktop
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/debug/orbit.exe apps/desktop/src-tauri/binaries/orbit-x86_64-pc-windows-msvc.exe
+          (
+            cd apps/desktop
+            npx tauri bundle --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/orbit"]}}'
+          )
+          NSIS_FILE="$(find apps/desktop/src-tauri/target/debug/bundle/nsis -maxdepth 2 -type f -name '*.exe' | head -n 1)"
+          MSI_FILE="$(find apps/desktop/src-tauri/target/debug/bundle/msi -maxdepth 2 -type f -name '*.msi' | head -n 1)"
+          if [ -z "$NSIS_FILE" ] || [ -z "$MSI_FILE" ]; then
+            echo "::error::Failed to locate unsigned Windows NSIS/MSI bundles in PR CI"
+            exit 1
+          fi
+          bash scripts/verify-release-artifacts.sh windows-installer "$NSIS_FILE" "$MSI_FILE"
 
   ios-device-release-guard:
     name: Native iOS Device Release Build & Mach-O Guard

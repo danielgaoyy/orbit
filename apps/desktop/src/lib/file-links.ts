@@ -1,3 +1,4 @@
+import { hostPathKey, normalizeHostPath, slashPath, isAbsoluteHostPath } from "./host-path.ts";
 /**
  * File-link parsing, normalization, and side-panel navigation helpers for Orbit Desktop.
  */
@@ -30,6 +31,7 @@ export interface OrbitLinkOpener {
   openFile: (
     rawPath: string,
     opts?: {
+      focusColumn?: number | null;
       focusLine?: number | null;
       focusEndLine?: number | null;
       hostId?: string;
@@ -238,7 +240,7 @@ const DISALLOWED_SCHEMES = new Set([
 const EDITOR_FILE_SCHEMES = new Set(["vscode:", "vscode-insiders:", "zed:", "cursor:"]);
 
 export function parseOrbitLinkTarget(rawHref: string): OrbitLinkTarget | null {
-  const trimmed = rawHref.trim();
+  const trimmed = rawHref.trim().replace(/^\\\\\?\\UNC\\/i, "//").replace(/^\\\\\?\\/, "");
   if (!trimmed) return null;
 
   if (trimmed.startsWith("#")) {
@@ -277,7 +279,7 @@ export function parseOrbitLinkTarget(rawHref: string): OrbitLinkTarget | null {
         let pathname = safeDecodeURIComponent(parsed.pathname);
         // Handle `file://relative/path` where URL put first segment in hostname
         if (parsed.hostname && parsed.hostname.toLowerCase() !== "localhost") {
-          pathname = `${parsed.hostname}${pathname}`;
+          pathname = `//${parsed.hostname}${pathname}`;
         }
         // Normalize Windows `file:///C:/...` -> `C:/...`
         if (/^\/[a-zA-Z]:[\\/]/.test(pathname)) {
@@ -373,49 +375,23 @@ export function resolvePathAgainstBase(
   linkPath: string,
   baseFilePath?: string,
 ): { direct: string; fallback: string } {
-  const clean = linkPath.trim().replace(/\\/g, "/");
-  if (
-    !baseFilePath ||
-    clean.startsWith("/") ||
-    clean.startsWith("~/") ||
-    /^[a-zA-Z]:\//.test(clean)
-  ) {
+  const path = slashPath(linkPath.trim());
+  const clean = isAbsoluteHostPath(path) ? normalizeHostPath(path) : path;
+  const base = slashPath(baseFilePath?.trim() ?? "");
+  const slash = base.lastIndexOf("/");
+  if (slash < 0 || isAbsoluteHostPath(clean) || clean.startsWith("~/")) {
     return { direct: clean, fallback: clean };
   }
-
-  const normalizedBase = baseFilePath.trim().replace(/\\/g, "/");
-  const lastSlash = normalizedBase.lastIndexOf("/");
-  if (lastSlash < 0) {
-    return { direct: clean, fallback: clean };
-  }
-
-  const baseDir = normalizedBase.slice(0, lastSlash);
-  const parts = [...baseDir.split("/").filter(Boolean), ...clean.split("/")];
-  const resolved: string[] = [];
-  for (const seg of parts) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") {
-      if (resolved.length > 0 && resolved[resolved.length - 1] !== "..") {
-        resolved.pop();
-      } else if (!normalizedBase.startsWith("/")) {
-        resolved.push("..");
-      }
-    } else {
-      resolved.push(seg);
-    }
-  }
-  const joined = (normalizedBase.startsWith("/") ? "/" : "") + resolved.join("/");
-  return {
-    direct: joined || clean,
-    fallback: clean,
-  };
+  const direct = normalizeHostPath(base.slice(0, slash + 1) + clean);
+  return { direct: direct || clean, fallback: clean };
 }
 
 /**
  * Strips leading `cwd/` or `./` prefixes to produce a clean workspace-relative path when possible.
  */
 export function normalizeWorkspacePathCandidate(rawPath: string, cwd?: string): string {
-  const clean = rawPath.trim().replace(/\\/g, "/");
+  const path = slashPath(rawPath.trim());
+  const clean = isAbsoluteHostPath(path) ? normalizeHostPath(path) : path;
   if (!clean) return clean;
 
   if (clean.startsWith("./")) {
@@ -423,8 +399,8 @@ export function normalizeWorkspacePathCandidate(rawPath: string, cwd?: string): 
   }
 
   if (cwd && cwd !== "~") {
-    const cleanCwd = cwd.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-    if (cleanCwd && clean.startsWith(`${cleanCwd}/`)) {
+    const cleanCwd = slashPath(cwd.trim()).replace(/\/+$/, "");
+    if (cleanCwd && hostPathKey(clean, cwd).startsWith(hostPathKey(cleanCwd + "/", cwd))) {
       return clean.slice(cleanCwd.length + 1);
     }
   }
@@ -504,6 +480,7 @@ export function openOrbitLink(rawHref: string, opts?: OpenOrbitLinkOptions): boo
 
   registeredOpener.openFile(pathToOpen, {
     focusLine: target.startLine,
+    ...(target.column != null ? { focusColumn: target.column } : {}),
     focusEndLine: target.endLine,
     hostId: opts?.hostId,
     cwd: opts?.cwd,
@@ -559,7 +536,7 @@ function normalizeAbsoluteHostPath(raw: string): {
 } | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.startsWith("~")) return null;
-  const slash = trimmed.replace(/\\/g, "/");
+  const slash = slashPath(trimmed);
   const isWinDrive = /^[a-zA-Z]:[\\/]/.test(slash);
   const isUnc = slash.startsWith("//") && slash.length > 2;
   const isPosix = slash.startsWith("/") && !isUnc;

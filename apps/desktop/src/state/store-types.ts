@@ -344,6 +344,7 @@ export interface SidePanelTab {
   parentHostId?: string;
   agentId?: string | null;
   cwd?: string;
+  focusColumn?: number | null;
   focusLine?: number | null;
   focusEndLine?: number | null;
   focusNonce?: number;

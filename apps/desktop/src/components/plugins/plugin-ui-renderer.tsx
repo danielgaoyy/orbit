@@ -237,7 +237,7 @@ export function PluginUiRenderer({
           return (
             <div
               key={key}
-              className="border-border-subtle overflow-x-auto rounded-[8px] border"
+              className="orbit-native-scroll border-border-subtle overflow-x-auto rounded-[8px] border"
             >
               <table className="w-full border-collapse text-left text-[12px]">
                 <thead>
@@ -455,7 +455,7 @@ export function PluginSlotCard({
       ) : null}
 
       {lastOpOutput && (
-        <pre className="border-border-subtle bg-surface-recessed text-ink-secondary max-h-36 overflow-auto rounded-[8px] border p-2 font-mono text-[11px]">
+        <pre className="orbit-native-scroll border-border-subtle bg-surface-recessed text-ink-secondary max-h-36 overflow-auto rounded-[8px] border p-2 font-mono text-[11px]">
           {lastOpOutput}
         </pre>
       )}

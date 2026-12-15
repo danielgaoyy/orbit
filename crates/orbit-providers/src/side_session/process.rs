@@ -1,5 +1,6 @@
 //! Shared child process setup, pipe handling and teardown for warm side workers.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -173,20 +174,23 @@ pub(super) fn build_wrapped_side_command(
     executable: &Path,
     args: &[String],
     cwd: &Path,
+    extra_env: &HashMap<String, String>,
     side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
     forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
 ) -> Result<(Command, Option<orbit_shim::sandbox::SideSandboxGuard>), String> {
+    let launch = crate::resolve_executable_for_launch(executable);
+    let final_args = launch.build_checked_args(args)?;
     if let Some(spec) = side_sandbox {
-        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let os_args: Vec<std::ffi::OsString> = final_args.iter().map(Into::into).collect();
         let plan = match forced_tier {
             Some(tier) => orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
-                executable.as_os_str(),
+                launch.program.as_os_str(),
                 os_args,
                 spec,
                 tier,
             ),
             None => orbit_shim::sandbox::SideSandboxCommand::prepare(
-                executable.as_os_str(),
+                launch.program.as_os_str(),
                 os_args,
                 spec,
             ),
@@ -195,12 +199,18 @@ pub(super) fn build_wrapped_side_command(
         let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
         cmd.args(&plan.args);
         configure_side_command_stdio(&mut cmd, cwd);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
         plan.apply_env(&mut cmd);
         Ok((cmd, Some(plan.into_guard())))
     } else {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(args);
+        let mut cmd = crate::headless_tokio_command(&launch.program);
+        cmd.args(&final_args);
         configure_side_command_stdio(&mut cmd, cwd);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
         Ok((cmd, None))
     }
 }

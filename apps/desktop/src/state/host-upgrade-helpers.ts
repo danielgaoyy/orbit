@@ -27,12 +27,15 @@ export function formatWireAndSshFallbackError(wireErr: unknown, sshErr: unknown)
 }
 
 export interface HostReconnectPollSnapshot {
+  revision?: number;
+  connectionState?: string;
   online: boolean;
   version: string | null;
 }
 
 export interface PollHostReconnectedVersionDeps {
   fromVersion: string | null;
+  fromRevision?: number;
   targetVersion: string | null;
   compareSemver: (a: string, b: string) => number;
   triggerReconnect: () => Promise<void>;
@@ -41,34 +44,69 @@ export interface PollHostReconnectedVersionDeps {
   maxAttempts?: number;
 }
 
+export function singleFlightByHost<T>() {
+  const pending = new Map<string, { hostId: string; requestedTarget: string | null; promise: Promise<T> }>();
+  return {
+    pending,
+    run(host: string, task: () => Promise<T>, requestedTarget: string | null = null) {
+      const existing = pending.get(host);
+      if (existing) return existing.promise;
+      const result = Promise.resolve().then(task).finally(() => pending.delete(host));
+      pending.set(host, { hostId: host, requestedTarget, promise: result });
+      return result;
+    },
+  };
+}
+
+export function installerStarted(done: boolean, progress: number) {
+  return done || progress >= 0.95;
+}
+
+function validSemver(value: string) {
+  const match = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(value);
+  return !!match && !match[1]?.split(".").some(id => /^0\d+$/.test(id));
+}
+
+export function verifiedHostVersion(
+  snapshot: HostReconnectPollSnapshot,
+  target: string | null,
+  compare: (a: string, b: string) => number,
+): snapshot is { online: true; version: string } {
+  return snapshot.online && !!snapshot.version &&
+    validSemver(snapshot.version) &&
+    (target === null || (validSemver(target) && compare(snapshot.version, target) >= 0));
+}
+
 export async function pollHostReconnectedVersion(
   deps: PollHostReconnectedVersionDeps,
 ): Promise<HostReconnectPollSnapshot> {
   const maxAttempts = deps.maxAttempts ?? RECONNECT_TOTAL_ATTEMPTS;
-  try {
-    await deps.triggerReconnect();
-  } catch {
-    // best-effort initial reconnect nudge
-  }
-
-  let latestVersion = deps.fromVersion;
+  await deps.triggerReconnect();
+  let cooldownMs = 10_000;
+  let baseline = deps.fromRevision;
+  let latestVersion: string | null = null;
   let lastOnline = false;
+  let fresh = false;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const snap = await deps.readHostSnapshot();
       lastOnline = snap.online;
-      if (snap.version) {
-        latestVersion = snap.version;
-      }
-      if (
-        snap.online &&
-        snap.version &&
-        (!deps.targetVersion || deps.compareSemver(snap.version, deps.targetVersion) >= 0)
-      ) {
+      latestVersion = snap.version;
+      // Transport online can precede Welcome. Never reuse an offline
+      // revision, even if it already carries the requested version.
+      if (!snap.online && snap.revision != null) baseline = Math.max(baseline ?? 0, snap.revision);
+      const advanced = baseline != null && snap.revision != null && snap.revision > baseline;
+      const newer = snap.version && validSemver(snap.version) &&
+        (!deps.fromVersion || deps.compareSemver(snap.version, deps.fromVersion) > 0);
+      fresh = snap.online && Boolean(newer || (advanced && deps.targetVersion !== null));
+      if (fresh && verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
         return { online: true, version: snap.version };
       }
-      if (!snap.online && attempt > 0 && attempt % 3 === 0) {
+      // connectHost cancels any in-flight handshake. Only retry explicit failures.
+      if (!snap.online && cooldownMs <= 0 &&
+          ["disconnected", "offline", "error"].includes(snap.connectionState ?? "")) {
+        cooldownMs = 10_000;
         try {
           await deps.triggerReconnect();
         } catch {
@@ -76,13 +114,20 @@ export async function pollHostReconnectedVersion(
         }
       }
     } catch {
-      // ignore transient poll failure while daemon restarts
+      lastOnline = false;
+      latestVersion = null;
     }
 
     if (attempt + 1 < maxAttempts) {
-      await deps.sleep(reconnectPollDelayMs(attempt));
+      const delay = reconnectPollDelayMs(attempt);
+      await deps.sleep(delay);
+      cooldownMs -= delay;
     }
   }
 
+  if (!fresh &&
+      verifiedHostVersion({ online: lastOnline, version: latestVersion }, deps.targetVersion, deps.compareSemver)) {
+    return { online: false, version: latestVersion };
+  }
   return { online: lastOnline, version: latestVersion };
 }

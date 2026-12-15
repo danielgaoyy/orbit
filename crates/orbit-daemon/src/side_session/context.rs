@@ -1,5 +1,6 @@
 //! Resolve worker configuration and synchronize parent context for a side turn.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use orbit_protocol::{
     canonical_side_question_scope_key_with_thread,
 };
 
-use super::{ResolvedSideTarget, SideSessionManager};
+use super::{ResolvedSideTarget, SideSessionManager, normalize_account_slot_id};
 use crate::side_context::{
     build_daemon_side_context_from_store, build_live_progress_snapshot, capture_workspace_git_brief,
 };
@@ -118,6 +119,33 @@ impl SideSessionManager {
             thread_key,
         );
 
+        // Resolve active account slot ID + isolated env overrides from parent agent or provider
+        // default so `/btw` side sessions inherit the exact account slot cleanly.
+        let (account_slot_id, account_env) =
+            if let Some(mgr) = self.orchestrator.account_slots().await {
+                let inherited = if same_provider_as_parent {
+                    parent
+                        .as_ref()
+                        .and_then(|p| p.account_slot_id())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                };
+                let raw_slot = match inherited {
+                    Some(s) => Some(s),
+                    None => mgr.default_slot_for(effective_provider).await,
+                };
+                let norm_slot = normalize_account_slot_id(raw_slot.as_deref());
+                let slot_env = if let Some(ref sid) = norm_slot {
+                    mgr.slot_env_for(effective_provider, sid).await
+                } else {
+                    HashMap::new()
+                };
+                (norm_slot, slot_env)
+            } else {
+                (None, HashMap::new())
+            };
+
         ResolvedSideTarget {
             scope_key,
             parent,
@@ -126,6 +154,8 @@ impl SideSessionManager {
             extra_dirs,
             provider: effective_provider,
             acp_agent_id: effective_acp,
+            account_slot_id,
+            account_env,
             model: effective_model,
             effort: effective_effort,
             fast_mode: effective_fast_mode,

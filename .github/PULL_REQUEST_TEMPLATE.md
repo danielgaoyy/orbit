@@ -34,5 +34,5 @@
 ### Platform / Contract Checks (only if modifying those areas)
 - [ ] Tauri Rust: `cargo fmt / clippy / test --manifest-path apps/desktop/src-tauri/Cargo.toml`
 - [ ] FFI / Bindings: `bash scripts/sync-bindings.sh --check` and `bash scripts/check-ohos-dts-sync.sh`
-- [ ] Guardrails / Version Sync: `node scripts/check-version-sync.mjs && node scripts/check-desktop-guards.mjs && node scripts/check-mobile-guards.mjs`
-- [ ] Installer scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh`
+- [ ] Guardrails / Version Sync: `node scripts/check-version-sync.mjs && node scripts/check-desktop-guards.mjs && node scripts/check-windows-guards.mjs && node scripts/check-mobile-guards.mjs`
+- [ ] Installer scripts: `bash -n deploy/install.sh deploy/install-desktop-linux.sh && sh -n deploy/install.sh deploy/install-desktop-linux.sh && bash scripts/verify-release-artifacts.sh install-ps1 deploy/install.ps1 scripts/windows-sign.ps1 scripts/windows-release-smoke.ps1`

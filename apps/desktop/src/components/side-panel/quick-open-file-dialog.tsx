@@ -1,3 +1,4 @@
+import { splitDisplayPath } from "@/lib/utils";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { resolveSemanticFileIcon } from "@/components/composer/mention-menu";
@@ -15,7 +16,7 @@ import { cn } from "@/lib/utils";
 const EMPTY_FILES: readonly string[] = [];
 
 function parseQueryAndLine(raw: string): { pathQuery: string; line: number | null } {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/\\/g, "/");
   const match = trimmed.match(/^(.*?):(\d+)(?::\d+)?$/);
   if (match && match[1]) {
     const line = Number.parseInt(match[2], 10);
@@ -25,7 +26,7 @@ function parseQueryAndLine(raw: string): { pathQuery: string; line: number | nul
 }
 
 function scorePathMatch(path: string, query: string): number {
-  const lower = path.toLowerCase();
+  const lower = path.toLowerCase().replace(/\\/g, "/");
   const base = lower.split("/").pop() ?? lower;
   if (base === query) return 1000;
   if (base.startsWith(query)) return 800 - base.length;
@@ -161,6 +162,7 @@ function QuickOpenFileInner() {
               openSelected(matches[safeIdx]);
             }
           }}
+          data-quick-open-search=""
           placeholder="Open file in Side Panel… (supports path:line)"
           className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-[13px] outline-none"
         />
@@ -182,9 +184,7 @@ function QuickOpenFileInner() {
         ) : (
           matches.map((filePath, idx) => {
             const Icon = resolveSemanticFileIcon(filePath);
-            const parts = filePath.split("/");
-            const name = parts.pop() || filePath;
-            const dir = parts.join("/");
+            const { name, dir } = splitDisplayPath(filePath);
             const active = idx === safeIdx;
             const gitStatus = gitStatusMap.get(filePath);
             return (

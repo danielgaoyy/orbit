@@ -964,6 +964,7 @@ fn transcript_monitor_handles_checkpoint_compaction_in_progress_thinking_and_und
     // Second poll must NOT double-trigger the same undelivered file
     assert!(monitor.poll_undelivered_cancellations(&tracker).is_empty());
 
+    super::transcript::pin_test_log(&log_file).expect("pin log");
     let heal = PendingSelfHeal {
         task_id: cancels[0].task_id.clone(),
         reason: cancels[0].reason.clone(),
@@ -17025,4 +17026,108 @@ cat "$HOME/usage"
     assert!(!home.join("usage_called").exists());
 
     std::fs::remove_dir_all(home).expect("cleanup");
+}
+
+#[test]
+fn decode_file_uri_and_bg_task_log_parsing_handle_windows_drive_unc_percent_and_quotes() {
+    // 1. RFC 8089 Windows drive URIs with percent-encoding and UTF-8
+    assert_eq!(
+        decode_file_uri_to_path("file:///C:/Users/Alice%20Smith/log.txt").as_deref(),
+        Some(r"C:\Users\Alice Smith\log.txt")
+    );
+    assert_eq!(
+        decode_file_uri_to_path("file:///C%3A/Users/%E5%BC%A0%E4%B8%89/task.log").as_deref(),
+        Some(r"C:\Users\张三\task.log")
+    );
+    assert_eq!(
+        decode_file_uri_to_path("file://localhost/C:/Users/Alice/log.txt").as_deref(),
+        Some(r"C:\Users\Alice\log.txt")
+    );
+    assert_eq!(
+        decode_file_uri_to_path(r"file://C:\Users\Alice\log.txt").as_deref(),
+        Some(r"C:\Users\Alice\log.txt")
+    );
+
+    // 2. RFC 8089 UNC network shares (2-slash and 4-slash forms)
+    assert_eq!(
+        decode_file_uri_to_path("file://server/share/dir/log.txt").as_deref(),
+        Some(r"\\server\share\dir\log.txt")
+    );
+    assert_eq!(
+        decode_file_uri_to_path("file:////server/share/dir%201/log.txt").as_deref(),
+        Some(r"\\server\share\dir 1\log.txt")
+    );
+
+    // 3. POSIX URIs remain intact
+    assert_eq!(
+        decode_file_uri_to_path("file:///tmp/task-1290.log").as_deref(),
+        Some("/tmp/task-1290.log")
+    );
+    assert_eq!(
+        decode_file_uri_to_path("file://localhost/tmp/my%20task.log").as_deref(),
+        Some("/tmp/my task.log")
+    );
+
+    // 4. `extract_log_path_from_text` handles percent-encoded, unencoded spaces, quoted, and UNC
+    assert_eq!(
+        extract_log_path_from_text(
+            "Task logs are available at: file:///C:/Users/Alice%20Smith/log.txt\n"
+        )
+        .as_deref(),
+        Some(r"C:\Users\Alice Smith\log.txt")
+    );
+    assert_eq!(
+        extract_log_path_from_text(
+            "Task logs are available at: file:///C:/Users/Alice Smith/log.txt\n"
+        )
+        .as_deref(),
+        Some(r"C:\Users\Alice Smith\log.txt")
+    );
+    assert_eq!(
+        extract_log_path_from_text(
+            "Task logs are available at: \"file:///C:/Users/Alice Smith/log.txt\"\n"
+        )
+        .as_deref(),
+        Some(r"C:\Users\Alice Smith\log.txt")
+    );
+    assert_eq!(
+        extract_log_path_from_text("Log: file://fileserver/builds/task%209/out.log.\n").as_deref(),
+        Some(r"\\fileserver\builds\task 9\out.log")
+    );
+
+    // 5. `parse_bg_task_started` decodes Windows drive `file://` URIs cleanly
+    let win_start = "Created At: 2026-12-15T10:00:00Z\r\n\
+Tool is running as a background task with task id: sess_win/task-77\r\n\
+Task Description: Run Windows build\r\n\
+Task logs are available at: file:///C:/Users/Alice%20Smith/task-77.log\r\n";
+    let (tid, desc, log) =
+        parse_bg_task_started(win_start, "sess_win").expect("parse windows bg task");
+    assert_eq!(tid, "sess_win/task-77");
+    assert_eq!(desc.as_deref(), Some("Run Windows build"));
+    assert_eq!(log.as_deref(), Some(r"C:\Users\Alice Smith\task-77.log"));
+
+    // 6. `read_log_tail` decodes raw `file://` URIs with percent-encoded spaces before reading
+    let tmp = std::env::temp_dir().join(format!(
+        "orbit agy uri {}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let log_file = tmp.join("bg task.log");
+    std::fs::write(&log_file, "step 1 ok\nstep 2 done\n").expect("write log");
+    let log_str = log_file
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let encoded_uri = if log_str.starts_with('/') {
+        format!("file://{log_str}")
+    } else {
+        format!("file:///{log_str}")
+    };
+    assert!(encoded_uri.starts_with("file://"));
+    assert!(encoded_uri.contains("%20"));
+    super::transcript::pin_test_log(&log_file).expect("pin log");
+    let tail = read_log_tail(Path::new(&encoded_uri), 200).expect("read log tail via file:// URI");
+    assert_eq!(tail, "step 1 ok\nstep 2 done");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -1,3 +1,4 @@
+import { isAbsoluteHostPath } from "../../lib/host-path.ts";
 import {
   t,
 } from "@/lib/i18n";
@@ -898,6 +899,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     openFileInSidePanel(
       rawPath: string,
       opts?: {
+        focusColumn?: number | null;
         focusLine?: number | null;
         focusEndLine?: number | null;
         hostId?: string;
@@ -918,7 +920,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
 
       const cachedFiles = snap.workspaceFilesCache[`${hostId}::${cwd}`];
       const resolvedFromCache =
-        !normalizedCandidate.startsWith("/") && !normalizedCandidate.startsWith("~/")
+        !isAbsoluteHostPath(normalizedCandidate) && !normalizedCandidate.startsWith("~/")
           ? resolveUniqueWorkspaceFileSuffix(normalizedCandidate, cachedFiles)
           : null;
       const cleanPath = resolvedFromCache ?? normalizedCandidate;
@@ -938,8 +940,10 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             kind: "file",
             title,
             filePath: cleanPath,
+            agentId: hostId === s.selectedHostId ? undefined : null,
             hostId,
             cwd,
+            focusColumn: opts?.focusColumn ?? null,
             focusLine: focusRange.startLine,
             focusEndLine: focusRange.endLine,
             focusNonce,
@@ -951,6 +955,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
               hasExplicitFocus
                 ? {
                     ...existing,
+                    focusColumn: opts?.focusColumn ?? null,
                     focusLine: focusRange.startLine,
                     focusEndLine: focusRange.endLine,
                     ...(focusNonce !== undefined ? { focusNonce } : {}),
@@ -980,6 +985,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
                   t.id === nextTabId
                     ? {
                         ...t,
+                        focusColumn: opts?.focusColumn ?? null,
                         focusLine: focusRange.startLine ?? t.focusLine ?? null,
                         focusEndLine: focusRange.endLine ?? t.focusEndLine ?? null,
                         ...(focusNonce !== undefined ? { focusNonce } : {}),
@@ -1137,7 +1143,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
       const intent = opts?.intent ?? "hover";
       const cachedFiles = getState().workspaceFilesCache[`${hostId}::${cwd}`];
       const resolvedFromCache =
-        !normalizedCandidate.startsWith("/") && !normalizedCandidate.startsWith("~/")
+        !isAbsoluteHostPath(normalizedCandidate) && !normalizedCandidate.startsWith("~/")
           ? resolveUniqueWorkspaceFileSuffix(normalizedCandidate, cachedFiles)
           : null;
       const cleanPath = resolvedFromCache ?? normalizedCandidate;

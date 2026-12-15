@@ -1,3 +1,4 @@
+import { useActionShortcutDisplay } from "@/lib/keybindings";
 import { memo } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import {
@@ -39,6 +40,7 @@ export const ComposerModePicker = memo(function ComposerModePicker({
   disabledTitle?: string;
 }) {
   const { t } = useI18n();
+  const cycleMode = useActionShortcutDisplay("cycle_mode");
   const activeMode = normalizePermissionMode(mode);
   const activeModeLabel = modeLabel(activeMode, t);
   const customModeName = typeof activeMode === "object" ? activeMode.custom : null;
@@ -67,7 +69,7 @@ export const ComposerModePicker = memo(function ComposerModePicker({
 
   return (
     <DropdownMenu>
-      <SimpleTooltip label={activeModeLabel} shortcut="⇧Tab" side="top">
+      <SimpleTooltip label={activeModeLabel} shortcut={cycleMode} side="top">
         <DropdownMenuTrigger asChild>
           <button
             type="button"

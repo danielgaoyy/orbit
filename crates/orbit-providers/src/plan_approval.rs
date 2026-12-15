@@ -1,9 +1,12 @@
 //! Shared provider-side helpers for Plan Mode approval detection, safe plan-file I/O,
 //! and provider-specific control-response formatting.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::strip_windows_verbatim_prefix;
 
 use orbit_protocol::{
     PlanApprovalAction, PlanApprovalPayload, SessionMode, build_plan_resolution_message,
@@ -64,10 +67,46 @@ fn unix_o_nofollow_flag() -> Option<i32> {
 }
 
 fn resolve_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    }
+}
+
+/// Derive account-slot plan directories from a session's `extra_env` (`CLAUDE_CONFIG_DIR` and
+/// `ORBIT_AGY_GEMINI_DIR`) so isolated multi-account slots can read/edit their own plan files
+/// without relaxing containment for `$ORBIT_HOME`.
+pub fn extra_plan_roots_from_session_env(extra_env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(claude_cfg) = extra_env
+        .get("CLAUDE_CONFIG_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        roots.push(strip_windows_verbatim_prefix(Path::new(claude_cfg)).join("plans"));
+    }
+    if let Some(gemini_dir) = extra_env
+        .get("ORBIT_AGY_GEMINI_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = strip_windows_verbatim_prefix(Path::new(gemini_dir));
+        roots.push(clean.join("antigravity-cli").join("brain"));
+        roots.push(clean.join("antigravity").join("brain"));
+    }
+    roots
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -96,36 +135,124 @@ struct AllowedRoot {
     canonical: PathBuf,
 }
 
-/// Strictly permit plan file reads/writes ONLY inside the agent workspace root and
-/// dedicated provider plan directories (`~/.claude/plans`, `~/.gemini/antigravity/brain`,
-/// `~/.gemini/antigravity-cli/brain`). Never allow `$ORBIT_HOME` or `~/.orbit`.
-fn allowed_plan_roots(workspace_cwd: &Path) -> Vec<AllowedRoot> {
-    let mut roots = Vec::new();
+fn normalize_root_key(path: &Path) -> String {
+    let clean = strip_windows_verbatim_prefix(path);
+    let raw = clean.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+fn allowed_plan_root_entries(
+    workspace_cwd: &Path,
+    home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Vec<AllowedRoot> {
+    let mut roots: Vec<AllowedRoot> = Vec::new();
     let mut push_root = |raw: PathBuf| {
-        if let Ok(canonical) = std::fs::canonicalize(&raw)
-            && !roots.iter().any(|r: &AllowedRoot| r.canonical == canonical)
-        {
-            roots.push(AllowedRoot { raw, canonical });
+        let clean_raw = strip_windows_verbatim_prefix(&raw);
+        if has_parent_dir_traversal(&clean_raw) {
+            return;
+        }
+        if let Ok(canon_raw) = std::fs::canonicalize(&clean_raw) {
+            let canonical = strip_windows_verbatim_prefix(&canon_raw);
+            if !canonical.is_dir() {
+                return;
+            }
+            let key = normalize_root_key(&canonical);
+            if !roots
+                .iter()
+                .any(|r: &AllowedRoot| normalize_root_key(&r.canonical) == key)
+            {
+                roots.push(AllowedRoot {
+                    raw: clean_raw,
+                    canonical,
+                });
+            }
         }
     };
 
-    if workspace_cwd.is_absolute() {
-        push_root(workspace_cwd.to_path_buf());
-    } else if let Ok(abs) = std::env::current_dir().map(|cwd| cwd.join(workspace_cwd)) {
+    let clean_ws = strip_windows_verbatim_prefix(workspace_cwd);
+    if clean_ws.is_absolute() {
+        push_root(clean_ws);
+    } else if let Ok(abs) = std::env::current_dir().map(|cwd| cwd.join(&clean_ws)) {
         push_root(abs);
     }
 
-    if let Some(home) = resolve_home_dir() {
+    if let Some(home_dir) = home {
+        let clean_home = strip_windows_verbatim_prefix(home_dir);
         for rel in [
             ".claude/plans",
             ".gemini/antigravity/brain",
             ".gemini/antigravity-cli/brain",
         ] {
-            push_root(home.join(rel));
+            push_root(clean_home.join(rel));
+        }
+    }
+
+    for extra in extra_roots {
+        if !extra.as_os_str().is_empty() {
+            push_root(extra.clone());
         }
     }
 
     roots
+}
+
+/// Strictly permit plan file reads/writes ONLY inside the agent workspace root, dedicated
+/// provider plan directories (`~/.claude/plans`, `~/.gemini/antigravity/brain`,
+/// `~/.gemini/antigravity-cli/brain`), and explicitly supplied account-slot `extra_roots`.
+/// Strips Windows `\\?\` verbatim prefixes so canonical and non-canonical Windows paths match
+/// cleanly without bypassing containment.
+pub fn allowed_plan_roots_with_extra(
+    workspace_cwd: &Path,
+    home: Option<&Path>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    allowed_plan_root_entries(workspace_cwd, home, extra_roots)
+        .into_iter()
+        .map(|r| r.canonical)
+        .collect()
+}
+
+/// Strictly permit plan file reads/writes ONLY inside the agent workspace root and
+/// dedicated provider plan directories (`~/.claude/plans`, `~/.gemini/antigravity/brain`,
+/// `~/.gemini/antigravity-cli/brain`). Never allow `$ORBIT_HOME` or `~/.orbit`.
+#[cfg(test)]
+fn allowed_plan_roots(workspace_cwd: &Path) -> Vec<AllowedRoot> {
+    let home = resolve_home_dir();
+    allowed_plan_root_entries(workspace_cwd, home.as_deref(), &[])
+}
+
+fn strip_prefix_clean(root_prefix: &Path, candidate: &Path) -> Option<PathBuf> {
+    let clean_root = strip_windows_verbatim_prefix(root_prefix);
+    let clean_cand = strip_windows_verbatim_prefix(candidate);
+    if let Ok(rel) = clean_cand.strip_prefix(&clean_root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let root_str = clean_root.to_string_lossy();
+        let cand_str = clean_cand.to_string_lossy();
+        let root_norm = root_str
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let cand_norm = cand_str.replace('/', "\\");
+        let cand_lower = cand_norm.to_ascii_lowercase();
+        if let Some(rest) = cand_lower.strip_prefix(&root_norm)
+            && (rest.starts_with('\\') || rest.is_empty())
+        {
+            let tail = cand_norm[root_norm.len()..].trim_start_matches('\\');
+            return Some(PathBuf::from(tail));
+        }
+    }
+    None
 }
 
 /// Verify that every path component under `root_prefix` is a normal entry (no symlinks,
@@ -134,8 +261,9 @@ fn verify_no_symlink_components_under_root(
     root_prefix: &Path,
     candidate: &Path,
 ) -> Option<PathBuf> {
-    let rel = candidate.strip_prefix(root_prefix).ok()?;
-    let mut current = root_prefix.to_path_buf();
+    let clean_root = strip_windows_verbatim_prefix(root_prefix);
+    let rel = strip_prefix_clean(&clean_root, candidate)?;
+    let mut current = clean_root;
     let mut saw_normal = false;
     for comp in rel.components() {
         match comp {
@@ -159,33 +287,41 @@ fn verify_no_symlink_components_under_root(
 /// - enforces `.md`/`.markdown`/`.txt` extension
 /// - verifies path sits inside an allowed root with zero symlink components inside the root
 /// - verifies target is an existing non-symlink regular file
-fn resolve_checked_plan_path(raw_path: &str, workspace_cwd: &Path) -> Option<PathBuf> {
+fn resolve_checked_plan_path_with_extra_roots(
+    raw_path: &str,
+    workspace_cwd: &Path,
+    extra_plan_roots: &[PathBuf],
+) -> Option<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let expanded = expand_tilde(trimmed);
+    let expanded = strip_windows_verbatim_prefix(&expand_tilde(trimmed));
     if has_parent_dir_traversal(&expanded) {
         return None;
     }
+    let clean_ws = strip_windows_verbatim_prefix(workspace_cwd);
     let candidate = if expanded.is_absolute() {
         expanded
     } else {
-        workspace_cwd.join(expanded)
+        clean_ws.join(expanded)
     };
     if !has_allowed_plan_extension(&candidate) {
         return None;
     }
 
-    let roots = allowed_plan_roots(workspace_cwd);
+    let home = resolve_home_dir();
+    let roots = allowed_plan_root_entries(&clean_ws, home.as_deref(), extra_plan_roots);
     for root in &roots {
         let verified = verify_no_symlink_components_under_root(&root.canonical, &candidate)
             .or_else(|| verify_no_symlink_components_under_root(&root.raw, &candidate));
         let Some(verified_path) = verified else {
             continue;
         };
-        let canonical = std::fs::canonicalize(&verified_path).ok()?;
-        if !canonical.starts_with(&root.canonical) || !has_allowed_plan_extension(&canonical) {
+        let canonical = strip_windows_verbatim_prefix(&std::fs::canonicalize(&verified_path).ok()?);
+        if strip_prefix_clean(&root.canonical, &canonical).is_none()
+            || !has_allowed_plan_extension(&canonical)
+        {
             continue;
         }
         // Also verify canonical components under canonical root have no symlinks.
@@ -239,12 +375,18 @@ fn open_verified_plan_file_for_read(canonical: &Path) -> Option<std::fs::File> {
 }
 
 /// Safely read a `.md`/`.markdown`/`.txt` plan file from the agent workspace,
-/// `~/.claude/plans`, `~/.gemini/antigravity/brain`, or `~/.gemini/antigravity-cli/brain`.
+/// `~/.claude/plans`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`,
+/// or explicitly authorized `extra_plan_roots` (e.g. isolated account-slot plan directories).
 ///
 /// Hardened against symlink traversal/swap (`O_NOFOLLOW` + `(dev, ino)` identity checks)
 /// and bounded to `MAX_PLAN_FILE_BYTES`.
-pub fn read_plan_file_safe(raw_path: &str, workspace_cwd: &Path) -> Option<String> {
-    let canonical = resolve_checked_plan_path(raw_path, workspace_cwd)?;
+pub fn read_plan_file_safe_with_extra_roots(
+    raw_path: &str,
+    workspace_cwd: &Path,
+    extra_plan_roots: &[PathBuf],
+) -> Option<String> {
+    let canonical =
+        resolve_checked_plan_path_with_extra_roots(raw_path, workspace_cwd, extra_plan_roots)?;
     let file = open_verified_plan_file_for_read(&canonical)?;
 
     let mut buf = Vec::new();
@@ -263,20 +405,33 @@ pub fn read_plan_file_safe(raw_path: &str, workspace_cwd: &Path) -> Option<Strin
     }
 }
 
+/// Safely read a `.md`/`.markdown`/`.txt` plan file from the agent workspace,
+/// `~/.claude/plans`, `~/.gemini/antigravity/brain`, or `~/.gemini/antigravity-cli/brain`.
+///
+/// Hardened against symlink traversal/swap (`O_NOFOLLOW` + `(dev, ino)` identity checks)
+/// and bounded to `MAX_PLAN_FILE_BYTES`.
+pub fn read_plan_file_safe(raw_path: &str, workspace_cwd: &Path) -> Option<String> {
+    read_plan_file_safe_with_extra_roots(raw_path, workspace_cwd, &[])
+}
+
 /// Safely persist user edits back into an existing verified Markdown plan file via atomic
-/// `create_new(true)` + `O_NOFOLLOW` temp file + `rename` inside a verified non-symlink parent.
+/// `create_new(true)` + `O_NOFOLLOW` temp file + `rename` inside a verified non-symlink parent,
+/// additionally permitting verified `extra_plan_roots` (e.g. isolated account-slot plan dirs).
 ///
 /// Returns `Ok(true)` if the file was updated, `Ok(false)` if the path was outside allowed
 /// plan roots or not an existing verified `.md`/`.markdown`/`.txt` file.
-pub fn write_edited_plan_file_safe(
+pub fn write_edited_plan_file_safe_with_extra_roots(
     raw_path: &str,
     workspace_cwd: &Path,
     edited_markdown: &str,
+    extra_plan_roots: &[PathBuf],
 ) -> Result<bool, String> {
     if edited_markdown.len() > MAX_EDITED_PLAN_BYTES {
         return Err("edited plan exceeds maximum supported size".to_string());
     }
-    let Some(canonical) = resolve_checked_plan_path(raw_path, workspace_cwd) else {
+    let Some(canonical) =
+        resolve_checked_plan_path_with_extra_roots(raw_path, workspace_cwd, extra_plan_roots)
+    else {
         return Ok(false);
     };
     let parent = canonical
@@ -378,30 +533,48 @@ pub fn write_edited_plan_file_safe(
     Ok(true)
 }
 
+/// Safely persist user edits back into an existing verified Markdown plan file via atomic
+/// `create_new(true)` + `O_NOFOLLOW` temp file + `rename` inside a verified non-symlink parent.
+///
+/// Returns `Ok(true)` if the file was updated, `Ok(false)` if the path was outside allowed
+/// plan roots or not an existing verified `.md`/`.markdown`/`.txt` file.
+pub fn write_edited_plan_file_safe(
+    raw_path: &str,
+    workspace_cwd: &Path,
+    edited_markdown: &str,
+) -> Result<bool, String> {
+    write_edited_plan_file_safe_with_extra_roots(raw_path, workspace_cwd, edited_markdown, &[])
+}
+
 /// Populate missing `plan_markdown` and `plan_title` fields on a [`PlanApprovalPayload`]
-/// from verified disk files or recent turn context.
+/// from verified disk files or recent turn context, additionally authorizing verified
+/// `extra_plan_roots` (such as isolated account-slot plan directories).
 ///
 /// Strict write-back invariants:
 /// - NEVER attaches a historical `fallback_plan_file` to an inline plan whose `plan_markdown`
 ///   is already populated.
 /// - Sets `plan_file_backed = true` ONLY when `plan_markdown` was actually loaded from (or
 ///   verified identical to) that exact verified `plan_file_path` on disk.
-pub fn enrich_plan_payload(
+pub fn enrich_plan_payload_with_extra_roots(
     payload: &mut PlanApprovalPayload,
     workspace_cwd: &Path,
     fallback_plan_file: Option<&str>,
     fallback_assistant_text: Option<&str>,
+    extra_plan_roots: &[PathBuf],
 ) {
     if payload.plan_markdown.trim().is_empty() {
         if let Some(ref fp) = payload.plan_file_path {
-            if let Some(disk_md) = read_plan_file_safe(fp, workspace_cwd) {
+            if let Some(disk_md) =
+                read_plan_file_safe_with_extra_roots(fp, workspace_cwd, extra_plan_roots)
+            {
                 payload.plan_markdown = disk_md;
                 payload.plan_file_backed = true;
             } else {
                 payload.plan_file_backed = false;
             }
         } else if let Some(fp) = fallback_plan_file.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(disk_md) = read_plan_file_safe(fp, workspace_cwd)
+            && let Some(disk_md) =
+                read_plan_file_safe_with_extra_roots(fp, workspace_cwd, extra_plan_roots)
         {
             payload.plan_file_path = Some(fp.to_string());
             payload.plan_markdown = disk_md;
@@ -430,7 +603,8 @@ pub fn enrich_plan_payload(
         // If the tool explicitly declared `plan_file_path`, only enable disk write-back when
         // that exact verified disk file currently holds the exact same plan content.
         if let Some(ref fp) = payload.plan_file_path
-            && let Some(disk_md) = read_plan_file_safe(fp, workspace_cwd)
+            && let Some(disk_md) =
+                read_plan_file_safe_with_extra_roots(fp, workspace_cwd, extra_plan_roots)
             && !is_plan_edited(&disk_md, Some(&payload.plan_markdown))
         {
             payload.plan_file_backed = true;
@@ -442,16 +616,38 @@ pub fn enrich_plan_payload(
     }
 }
 
-/// Extract a [`PlanApprovalPayload`] from an explicit ACP `session/request_permission`
-/// plan-review `toolCall` object (`ExitPlanMode` / `notify_user` / explicit `kind: "plan"`).
+/// Populate missing `plan_markdown` and `plan_title` fields on a [`PlanApprovalPayload`]
+/// from verified disk files or recent turn context.
 ///
-/// Ordinary ACP file-edit/read/shell tools are NEVER promoted even if their path looks like
-/// a plan file.
-pub fn extract_plan_approval_from_acp_tool_call(
+/// Strict write-back invariants:
+/// - NEVER attaches a historical `fallback_plan_file` to an inline plan whose `plan_markdown`
+///   is already populated.
+/// - Sets `plan_file_backed = true` ONLY when `plan_markdown` was actually loaded from (or
+///   verified identical to) that exact verified `plan_file_path` on disk.
+pub fn enrich_plan_payload(
+    payload: &mut PlanApprovalPayload,
+    workspace_cwd: &Path,
+    fallback_plan_file: Option<&str>,
+    fallback_assistant_text: Option<&str>,
+) {
+    enrich_plan_payload_with_extra_roots(
+        payload,
+        workspace_cwd,
+        fallback_plan_file,
+        fallback_assistant_text,
+        &[],
+    );
+}
+
+/// Extract a [`PlanApprovalPayload`] from an explicit ACP `session/request_permission`
+/// plan-review `toolCall` object (`ExitPlanMode` / `notify_user` / explicit `kind: "plan"`),
+/// authorizing verified `extra_plan_roots` (such as isolated account-slot plan directories).
+pub fn extract_plan_approval_from_acp_tool_call_with_extra_roots(
     tool_call: &Value,
     mode: &SessionMode,
     workspace_cwd: &Path,
     source: &str,
+    extra_plan_roots: &[PathBuf],
 ) -> Option<PlanApprovalPayload> {
     let in_plan_mode = matches!(mode, SessionMode::Plan);
     let kind_str = tool_call.get("kind").and_then(Value::as_str).unwrap_or("");
@@ -536,10 +732,36 @@ pub fn extract_plan_approval_from_acp_tool_call(
         } else {
             None
         };
-        enrich_plan_payload(p, workspace_cwd, fallback_file, None);
+        enrich_plan_payload_with_extra_roots(
+            p,
+            workspace_cwd,
+            fallback_file,
+            None,
+            extra_plan_roots,
+        );
     }
 
     payload
+}
+
+/// Extract a [`PlanApprovalPayload`] from an explicit ACP `session/request_permission`
+/// plan-review `toolCall` object (`ExitPlanMode` / `notify_user` / explicit `kind: "plan"`).
+///
+/// Ordinary ACP file-edit/read/shell tools are NEVER promoted even if their path looks like
+/// a plan file.
+pub fn extract_plan_approval_from_acp_tool_call(
+    tool_call: &Value,
+    mode: &SessionMode,
+    workspace_cwd: &Path,
+    source: &str,
+) -> Option<PlanApprovalPayload> {
+    extract_plan_approval_from_acp_tool_call_with_extra_roots(
+        tool_call,
+        mode,
+        workspace_cwd,
+        source,
+        &[],
+    )
 }
 
 /// Build the Claude Code `control_response` frame for a [`PlanApprovalAction`].
@@ -898,5 +1120,144 @@ mod tests {
         assert!(!inline.plan_file_backed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_slot_extra_plan_roots_allow_isolated_slot_plans_without_bypassing_containment() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_slot_plan_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let ws = root.join("workspace");
+        let fake_home = root.join("home");
+        let orbit_home = root.join("orbit_home");
+        let claude_slot = orbit_home
+            .join("account_slots")
+            .join("claude_code")
+            .join("slot_1")
+            .join(".claude");
+        let claude_slot_plans = claude_slot.join("plans");
+        let agy_slot_gemini = orbit_home
+            .join("account_slots")
+            .join("antigravity")
+            .join("slot_2")
+            .join(".gemini");
+        let agy_slot_brain = agy_slot_gemini.join("antigravity-cli").join("brain");
+
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+        std::fs::create_dir_all(&fake_home).expect("mkdir home");
+        std::fs::create_dir_all(&claude_slot_plans).expect("mkdir claude slot plans");
+        std::fs::create_dir_all(&agy_slot_brain).expect("mkdir agy slot brain");
+
+        let slot_plan = claude_slot_plans.join("migration_plan.md");
+        std::fs::write(&slot_plan, "# Slot Plan\n\n- Step 1\n").expect("write slot plan");
+        let slot_creds = claude_slot_plans.join("creds.json");
+        std::fs::write(&slot_creds, r#"{"secret":"nope"}"#).expect("write creds");
+        let outside_orbit_md = orbit_home.join("pairing_notes.md");
+        std::fs::write(&outside_orbit_md, "# Orbit Secret\n").expect("write orbit secret");
+        let agy_plan = agy_slot_brain.join("implementation_plan.md");
+        std::fs::write(&agy_plan, "# Agy Slot Plan\n\n- Build\n").expect("write agy plan");
+
+        let slot_plan_str = slot_plan.to_string_lossy().to_string();
+        let outside_str = outside_orbit_md.to_string_lossy().to_string();
+
+        // 1. Without extra_plan_roots, isolated account slot plan dir is NOT readable
+        assert!(read_plan_file_safe(&slot_plan_str, &ws).is_none());
+
+        // 2. Derive extra_plan_roots from session extra_env
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            claude_slot.to_string_lossy().to_string(),
+        );
+        extra_env.insert(
+            "ORBIT_AGY_GEMINI_DIR".to_string(),
+            agy_slot_gemini.to_string_lossy().to_string(),
+        );
+        let extra_roots = extra_plan_roots_from_session_env(&extra_env);
+        let allowed = allowed_plan_roots_with_extra(&ws, Some(&fake_home), &extra_roots);
+        assert!(allowed.iter().any(|p| p.ends_with("plans")));
+        assert!(allowed.iter().any(|p| p.ends_with("brain")));
+        for p in &allowed {
+            assert!(
+                !p.to_string_lossy().starts_with(r"\\?\"),
+                "verbatim prefix must be stripped from allowed root: {}",
+                p.display()
+            );
+        }
+
+        // 3. `enrich_plan_payload_with_extra_roots` loads slot plan and enables write-back
+        let mut payload = PlanApprovalPayload {
+            plan_markdown: String::new(),
+            plan_title: None,
+            plan_file_path: Some(slot_plan_str.clone()),
+            summary: None,
+            plan_file_backed: false,
+            allowed_prompts: Vec::new(),
+            source: Some("exit_plan_mode".into()),
+        };
+        enrich_plan_payload_with_extra_roots(&mut payload, &ws, None, None, &extra_roots);
+        assert_eq!(payload.plan_markdown, "# Slot Plan\n\n- Step 1");
+        assert_eq!(payload.plan_title.as_deref(), Some("Slot Plan"));
+        assert!(payload.plan_file_backed);
+
+        // 4. Write-back succeeds for verified slot plan file
+        assert_eq!(
+            write_edited_plan_file_safe_with_extra_roots(
+                &slot_plan_str,
+                &ws,
+                "# Slot Plan Updated\n",
+                &extra_roots,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            read_plan_file_safe_with_extra_roots(&slot_plan_str, &ws, &extra_roots).as_deref(),
+            Some("# Slot Plan Updated")
+        );
+
+        // 5. Antigravity slot brain plan also works via ACP helper
+        let agy_tool_call = json!({
+            "kind": "plan",
+            "title": "Review Plan",
+            "locations": [{ "path": agy_plan.to_string_lossy() }]
+        });
+        let extracted = extract_plan_approval_from_acp_tool_call_with_extra_roots(
+            &agy_tool_call,
+            &SessionMode::Plan,
+            &ws,
+            "antigravity_plan",
+            &extra_roots,
+        )
+        .expect("extract agy slot plan");
+        assert_eq!(extracted.plan_markdown, "# Agy Slot Plan\n\n- Build");
+        assert!(extracted.plan_file_backed);
+
+        // 6. Containment invariants remain intact: sibling `$ORBIT_HOME` markdown, non-markdown
+        //    files inside slot plan dir, and `..` traversal are STILL strictly rejected!
+        assert!(read_plan_file_safe_with_extra_roots(&outside_str, &ws, &extra_roots).is_none());
+        assert_eq!(
+            write_edited_plan_file_safe_with_extra_roots(
+                &outside_str,
+                &ws,
+                "# Hacked",
+                &extra_roots,
+            ),
+            Ok(false)
+        );
+        assert!(
+            read_plan_file_safe_with_extra_roots(&slot_creds.to_string_lossy(), &ws, &extra_roots,)
+                .is_none()
+        );
+        assert!(
+            read_plan_file_safe_with_extra_roots(
+                &format!("{}/../pairing_notes.md", claude_slot_plans.display()),
+                &ws,
+                &extra_roots,
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

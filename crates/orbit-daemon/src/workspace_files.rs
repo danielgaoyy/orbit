@@ -533,7 +533,7 @@ fn write_workspace_file_sync(
         .map_err(|e| format!("Failed flushing file to disk: {e}"))?;
     drop(tmp_file);
 
-    fs::rename(&tmp_path, &target)
+    crate::platform::atomic_replace_file(&tmp_path, &target)
         .map_err(|e| format!("Failed replacing target file atomically: {e}"))?;
     guard.disarm();
 
@@ -787,7 +787,7 @@ fn rename_workspace_entry_sync(
                 return Err(format!("Destination `{new_rel}` already exists"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                fs::rename(&old_target, &new_target)
+                crate::platform::atomic_replace_file(&old_target, &new_target)
                     .map_err(|re| format!("Failed renaming `{old_rel}` to `{new_rel}`: {re}"))?;
             }
             Err(e) => {
@@ -795,7 +795,7 @@ fn rename_workspace_entry_sync(
             }
         }
     } else {
-        fs::rename(&old_target, &new_target)
+        crate::platform::atomic_replace_file(&old_target, &new_target)
             .map_err(|e| format!("Failed renaming `{old_rel}` to `{new_rel}`: {e}"))?;
     }
 
@@ -1056,8 +1056,10 @@ mod tests {
             fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).expect("chmod 444");
         }
         #[cfg(not(unix))]
+        let original_permissions = fs::metadata(&ro_file).expect("ro meta").permissions();
+        #[cfg(not(unix))]
         {
-            let mut perms = fs::metadata(&ro_file).expect("ro meta").permissions();
+            let mut perms = original_permissions.clone();
             perms.set_readonly(true);
             fs::set_permissions(&ro_file, perms).expect("set readonly");
         }
@@ -1080,9 +1082,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            let mut perms = fs::metadata(&ro_file).expect("ro meta").permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(&ro_file, perms).expect("clear readonly");
+            fs::set_permissions(&ro_file, original_permissions).expect("restore permissions");
         }
 
         // 2. SUID/SGID bits must be stripped on atomic replace; 0o600 must be preserved

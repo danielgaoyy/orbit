@@ -21,3 +21,6 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+orbit-shim.workspace = true

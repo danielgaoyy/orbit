@@ -1,0 +1,14 @@
+yes orbit daemon
+yes orbit --home C:\x --json --via-relay --server ws://localhost daemon --listen 127.0.0.1:6868
+yes orbit --home=C:\x --server=ws://localhost daemon --relay=wss://example.org --serve-web=C:\web
+yes orbit service-run --json daemon
+no orbit --log-level debug --via-relay daemon
+no orbit --log-level=info --server=ws://127.0.0.1:6868 daemon --relay=wss://relay.example
+no orbit --json -v daemon
+no orbit --verbose daemon
+no orbit daemon --home C:\x status
+no orbit daemon --json up
+no orbit service-run daemon --listen localhost
+no orbit service-run relay
+no orbit daemon --server
+no orbit DAEMON

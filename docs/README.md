@@ -58,8 +58,8 @@ CI enforces documentation hygiene via [`scripts/check-docs-index.sh`](../scripts
 | Path | Scope | Source of Truth |
 | --- | --- | --- |
 | [`docs/engineering/release-workflow.md`](engineering/release-workflow.md) | `.github/**`, release version files | PR-first workflow, branch protection, 16-file version bump checklist, tagging, and yank recovery |
-| [`docs/engineering/release-signing.md`](engineering/release-signing.md) | `.github/workflows/{release,testflight}.yml` | Optional CI signing & notarization setup for macOS Developer ID, iOS TestFlight, and HarmonyOS HAP |
-| [`docs/engineering/testing-and-ci.md`](engineering/testing-and-ci.md) | `.github/workflows/**`, `crates/orbit-cli/tests/**`, `apps/desktop/scripts/smoke-*.mjs` | CI/Release parallel matrix, E2E pitfall regressions, Chrome CDP smoke suite, and mobile test gates |
+| [`docs/engineering/release-signing.md`](engineering/release-signing.md) | `.github/workflows/{release,testflight}.yml`, `scripts/windows-sign.ps1` | Optional CI signing & notarization setup for macOS Developer ID, Windows Authenticode / Azure Trusted Signing, iOS TestFlight, and HarmonyOS HAP |
+| [`docs/engineering/testing-and-ci.md`](engineering/testing-and-ci.md) | `.github/workflows/**`, `crates/orbit-cli/tests/**`, `scripts/windows-release-smoke.ps1`, `apps/desktop/scripts/smoke-*.mjs` | CI/Release parallel matrix, Windows CI & release smoke gates, E2E pitfall regressions, Chrome CDP smoke suite, and mobile test gates |
 | [`docs/engineering/refactor/HANDOFF.zh-CN.md`](engineering/refactor/HANDOFF.zh-CN.md) | `refactor/orbit-slimdown` | Temporary branch handoff and verification status |
 | [`docs/engineering/refactor/PLAN.zh-CN.md`](engineering/refactor/PLAN.zh-CN.md) | `refactor/orbit-slimdown` | Refactor scope, sequence, and acceptance criteria |
 | [`docs/engineering/refactor/PROGRESS.zh-CN.md`](engineering/refactor/PROGRESS.zh-CN.md) | `refactor/orbit-slimdown` | Review ledger, [coverage calculator](engineering/refactor/coverage.py), per-batch tests and [Linux samples](engineering/refactor/evidence/) |

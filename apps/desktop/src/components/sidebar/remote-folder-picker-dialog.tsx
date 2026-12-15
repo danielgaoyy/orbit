@@ -201,7 +201,7 @@ function RemoteFolderPickerModal({ hostId }: { hostId: string }) {
 
           <div className="bg-border-subtle mx-1 h-3.5 w-px shrink-0" />
 
-          <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto text-[12px]">
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 orbit-native-scroll overflow-x-auto text-[12px]">
             {breadcrumbs.map((crumb, idx) => {
               const isLast = idx === breadcrumbs.length - 1;
               return (

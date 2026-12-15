@@ -711,6 +711,7 @@ export const TopBar = memo(function TopBar() {
       ),
   );
 
+  const findShortcut = useActionShortcutDisplay("find");
   const overviewShortcut = useActionShortcutDisplay("toggle_overview_hud");
   const directoryShortcut = useActionShortcutDisplay("open_workspace_directory");
   const isMac = isMacDesktop();
@@ -988,7 +989,7 @@ export const TopBar = memo(function TopBar() {
         ) : (
           <span
             data-slot="topbar-title"
-            data-tauri-drag-region
+            data-tauri-drag-region={hasActiveSession && !isPersonalAgentSession ? undefined : true}
             title={
               hasActiveSession && !isPersonalAgentSession
                 ? `${headerTitle}\n${t("nav.doubleClickToRenameSession")}`
@@ -1003,7 +1004,7 @@ export const TopBar = memo(function TopBar() {
               hasActiveSession && !isPersonalAgentSession && "cursor-text",
             )}
           >
-            <span data-tauri-drag-region className="min-w-0 truncate">
+            <span data-tauri-drag-region={hasActiveSession && !isPersonalAgentSession ? undefined : true} className="min-w-0 truncate">
               {headerTitle}
             </span>
           </span>
@@ -1074,7 +1075,7 @@ export const TopBar = memo(function TopBar() {
                       <Search className="text-ink-muted size-[13.5px] stroke-[1.75]" />
                       <span>{t("stage.findInConversation")}</span>
                     </span>
-                    <DropdownMenuShortcut>{isMac ? "⌘F" : "Ctrl+F"}</DropdownMenuShortcut>
+                    <DropdownMenuShortcut>{findShortcut}</DropdownMenuShortcut>
                   </DropdownMenuItem>
                 </DropdownMenuGroup>
                 <DropdownMenuSeparator />

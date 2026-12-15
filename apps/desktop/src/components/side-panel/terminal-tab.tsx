@@ -18,7 +18,7 @@ import {
 import { ResizeSash } from "@/components/ui/resize-sash";
 import { useInlineSortable } from "@/lib/drag/use-inline-sortable";
 import { modSymbol } from "@/lib/keybindings";
-import { type TerminalSummary, orbitIpc } from "@/lib/orbit-ipc";
+import type { TerminalSummary } from "@/lib/orbit-ipc";
 import { useI18n } from "@/lib/i18n";
 import { adjustSplitPaneRatios } from "@/lib/xterm-osc133";
 import {
@@ -317,15 +317,9 @@ export const TerminalTab = memo(function TerminalTab({
               tooltip={t("terminal.detachToWindow")}
               aria-label={t("terminal.detachToWindow")}
               onClick={() => {
-                const target = activeHostTab;
-                if (!target.terminalId) return;
-                const tid = target.terminalId;
-                void orbitIpc
-                  .openDetachedTerminalWindow(target.hostId, tid, target.title, target.cwd)
-                  .then((label) => {
-                    if (label) void orbitActions.closeTerminalTab(target.key, false, tid);
-                  })
-                  .catch((err) => orbitActions.showToast(String(err)));
+                if (activeHostTab.terminalId) {
+                  void orbitActions.detachTerminalTab(activeHostTab.key, activeHostTab.terminalId);
+                }
               }}
             >
               <PictureInPicture2 className="size-[13.5px]" />
@@ -390,12 +384,13 @@ export const TerminalTab = memo(function TerminalTab({
                   )}
                 >
                   <LazyXtermPane
+                    cwd={tab.cwd}
                     hostId={tab.hostId}
                     terminalId={tab.terminalId}
                     slot={tab.slot}
                     active={isPaneVisible}
                     focused={isFocusedPane}
-                    visible={visible && hostTabs.length > 0}
+                    visible={visible && isPaneVisible}
                     paneTitle={`${tab.title} · ${shortDir(tab.cwd)}`}
                     isSplit={isInActiveSplit}
                     onPaneFocus={() => {
@@ -404,17 +399,12 @@ export const TerminalTab = memo(function TerminalTab({
                       }
                     }}
                     onRequestSplit={handleRequestSplit}
-                    onRequestClosePane={
-                      isInActiveSplit
-                        ? () =>
-                            setPendingCloseTab({
-                              key: tab.key,
-                              terminalId: tab.terminalId,
-                              title: tab.title,
-                              cwd: tab.cwd,
-                            })
-                        : undefined
-                    }
+                    onRequestClosePane={() => setPendingCloseTab({
+                      key: tab.key,
+                      terminalId: tab.terminalId,
+                      title: tab.title,
+                      cwd: tab.cwd,
+                    })}
                   />
                 </div>
               );

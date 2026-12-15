@@ -25,6 +25,7 @@ use orbit_providers::{detect_pi_wrapper_override, find_provider_executable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::task_router::RoutingSlotAvailability;
@@ -46,15 +47,86 @@ pub fn principal_hash_for_identity(raw: &str) -> String {
     hex
 }
 
+/// Non-credential Antigravity subdirectories & config files shared from the user's primary
+/// `~/.gemini` directory into isolated OAuth slots (credentials/tokens are NEVER shared).
+const ANTIGRAVITY_SHARED_DIRS: &[&str] = &[
+    "antigravity-cli/skills",
+    "antigravity-cli/builtin",
+    "antigravity-cli/mcp",
+    "antigravity-cli/bin",
+];
+const ANTIGRAVITY_SHARED_CONFIG_ENTRIES: &[&str] = &["config", "antigravity-cli/settings.json"];
+
+fn share_antigravity_non_credential_entries(src_gemini: &Path, dst_gemini: &Path) {
+    if crate::platform::workspace_cwds_equivalent(
+        &src_gemini.to_string_lossy(),
+        &dst_gemini.to_string_lossy(),
+    ) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        for rel in ANTIGRAVITY_SHARED_CONFIG_ENTRIES
+            .iter()
+            .chain(ANTIGRAVITY_SHARED_DIRS.iter())
+        {
+            let src = src_gemini.join(rel);
+            let dst = dst_gemini.join(rel);
+            if src.exists() && !dst.exists() && dst.symlink_metadata().is_err() {
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Use NTFS junctions for non-credential directories (zero admin privileges required!).
+        for rel in ANTIGRAVITY_SHARED_DIRS {
+            let src = src_gemini.join(rel);
+            let dst = dst_gemini.join(rel);
+            if src.is_dir() && !dst.exists() && dst.symlink_metadata().is_err() {
+                let _ = crate::fast_copy::create_windows_dir_link(&src, &dst);
+            }
+        }
+        // Safely copy non-credential config files (or junction if `config` is a directory).
+        for rel in ANTIGRAVITY_SHARED_CONFIG_ENTRIES {
+            let src = src_gemini.join(rel);
+            let dst = dst_gemini.join(rel);
+            if !src.exists() || dst.exists() || dst.symlink_metadata().is_ok() {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if crate::platform::metadata_is_link_or_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                let _ = crate::fast_copy::create_windows_dir_link(&src, &dst);
+            } else if meta.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(&src, &dst).is_ok() {
+                    let _ = crate::platform::harden_private_file_logged(&dst);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src_gemini, dst_gemini);
+    }
+}
+
 /// Prepare an isolated Antigravity Personal Google OAuth slot directory.
 ///
 /// Creates/refreshes `<slot_dir>/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable`
 /// (paired with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` at launch) so `agy` (`agy login`,
 /// `agy login --status`, `agy -p /usage`, and `agy acp --gemini-dir <slot_dir>/.gemini`) uses
 /// isolated file token storage (`antigravity-oauth-token-unified` or legacy
-/// `antigravity-oauth-token`) without touching OS Keyring, while symlinking non-auth user
+/// `antigravity-oauth-token`) without touching OS Keyring, while sharing non-auth user
 /// customizations (`config`, `settings.json`, `skills`, `builtin`, `mcp`, `bin`) from the host's
-/// `~/.gemini` directory.
+/// `~/.gemini` directory (symlinks on Unix; NTFS junctions + safe config copies on Windows).
 pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()> {
     ensure_private_dir(slot_dir)?;
     let gemini_dir = slot_dir.join(".gemini");
@@ -66,32 +138,9 @@ pub fn prepare_antigravity_oauth_slot_dir(slot_dir: &Path) -> std::io::Result<()
 
     orbit_providers::antigravity::refresh_antigravity_slot_isolation_markers(slot_dir);
 
-    #[cfg(unix)]
-    if let Some(real_home) = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(real_home) = crate::platform::resolve_user_home_dir() {
         let src_gemini = real_home.join(".gemini");
-        if src_gemini != gemini_dir {
-            let links: &[(&str, &str)] = &[
-                ("config", "config"),
-                (
-                    "antigravity-cli/settings.json",
-                    "antigravity-cli/settings.json",
-                ),
-                ("antigravity-cli/skills", "antigravity-cli/skills"),
-                ("antigravity-cli/builtin", "antigravity-cli/builtin"),
-                ("antigravity-cli/mcp", "antigravity-cli/mcp"),
-                ("antigravity-cli/bin", "antigravity-cli/bin"),
-            ];
-            for (src_rel, dst_rel) in links {
-                let src = src_gemini.join(src_rel);
-                let dst = gemini_dir.join(dst_rel);
-                if src.exists() && !dst.exists() && dst.symlink_metadata().is_err() {
-                    let _ = std::os::unix::fs::symlink(&src, &dst);
-                }
-            }
-        }
+        share_antigravity_non_credential_entries(&src_gemini, &gemini_dir);
     }
 
     Ok(())
@@ -157,9 +206,9 @@ pub struct AccountSlotsManager {
 }
 
 impl AccountSlotsManager {
-    pub fn open(home_dir: &Path) -> Arc<Self> {
-        let loaded = load_accounts_file(home_dir).unwrap_or_default();
-        Arc::new(Self {
+    pub fn open(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        let loaded = load_accounts_file(home_dir)?;
+        Ok(Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
@@ -171,12 +220,12 @@ impl AccountSlotsManager {
             last_known_quotas: Arc::new(RwLock::new(Vec::new())),
             #[cfg(test)]
             agy_exe_override: None,
-        })
+        }))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_with_agy_override(home_dir: &Path, agy_exe: PathBuf) -> Arc<Self> {
-        let loaded = load_accounts_file(home_dir).unwrap_or_default();
+        let loaded = load_accounts_file(home_dir).expect("test accounts");
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
@@ -1800,49 +1849,47 @@ fn min_remaining_percent(q: &ProviderQuotaSnapshot) -> Option<f32> {
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    crate::platform::reject_link_or_reparse_point(dir)?;
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
+    #[cfg(windows)]
+    crate::platform::harden_private_dir(dir)?;
     Ok(())
 }
 
-fn load_accounts_file(home_dir: &Path) -> Option<PersistedAccountsFile> {
-    let raw = std::fs::read_to_string(home_dir.join(ACCOUNTS_CONFIG_FILE)).ok()?;
-    serde_json::from_str::<PersistedAccountsFile>(&raw).ok()
+fn load_accounts_file(home_dir: &Path) -> anyhow::Result<PersistedAccountsFile> {
+    let path = home_dir.join(ACCOUNTS_CONFIG_FILE);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        result => anyhow::ensure!(result?.is_file(), "expected regular accounts file"),
+    }
+    crate::platform::harden_private_file(&path)?;
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+#[test]
+fn corrupt_store_blocks_mutations() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    AccountSlotsManager::open(dir.path())?;
+    let path = dir.path().join(ACCOUNTS_CONFIG_FILE);
+    std::fs::write(&path, b"{")?;
+    assert!(AccountSlotsManager::open(dir.path()).is_err());
+    assert_eq!(std::fs::read(&path)?, b"{");
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(path)?;
+    assert!(AccountSlotsManager::open(dir.path()).is_err());
+    Ok(())
 }
 
 fn save_accounts_file_atomic(home_dir: &Path, data: &PersistedAccountsFile) -> std::io::Result<()> {
-    std::fs::create_dir_all(home_dir)?;
+    ensure_private_dir(home_dir)?;
     let payload = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
     let target = home_dir.join(ACCOUNTS_CONFIG_FILE);
-    let tmp = home_dir.join(format!(".accounts.json.tmp.{}", Uuid::new_v4().simple()));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, payload.as_bytes())?;
-    }
-
-    if let Err(err) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    crate::platform::write_private_file_atomic(&target, payload.as_bytes())
 }
 
 #[cfg(test)]
@@ -1853,7 +1900,7 @@ mod tests {
     #[tokio::test]
     async fn monotonic_slot_ids_never_reuse_deleted_slot_and_enforce_three_slot_cap() {
         let dir = std::env::temp_dir().join(format!("orbit_acc_slots_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
 
         let (s1, _, _) = mgr
             .create_slot(ProviderKind::Codex, "A".into(), None)
@@ -1975,7 +2022,7 @@ mod tests {
     async fn failover_coordinator_handles_s1_through_s5_cleanly() {
         let dir =
             std::env::temp_dir().join(format!("orbit_failover_fsm_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         mgr.create_slot(ProviderKind::Codex, "Main".into(), None)
             .await
             .expect("s1");
@@ -2209,7 +2256,7 @@ mod tests {
     async fn quota_signal_emits_all_exhausted_without_extra_slots_and_detects_external_relogin() {
         let dir =
             std::env::temp_dir().join(format!("orbit_relogin_fsm_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
 
         let exhausted = QuotaSignal {
             kind: QuotaSignalKind::EntitlementExhausted,
@@ -2277,7 +2324,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot, _, _) = mgr
             .create_slot(ProviderKind::Codex, "Work".into(), None)
             .await
@@ -2318,7 +2365,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot, _, _) = mgr
             .create_slot(ProviderKind::Antigravity, "Spare".into(), None)
             .await
@@ -2393,7 +2440,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot1, _, _) = mgr
             .create_slot(ProviderKind::Codex, "Primary".into(), None)
             .await
@@ -2447,5 +2494,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_antigravity_non_credential_entries_shares_skills_without_tokens() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let src_gemini = root.path().join("src/.gemini");
+        let dst_gemini = root.path().join("slot/.gemini");
+        std::fs::create_dir_all(src_gemini.join("antigravity-cli/skills/my-skill"))
+            .expect("mkdir skills");
+        std::fs::write(
+            src_gemini.join("antigravity-cli/skills/my-skill/SKILL.md"),
+            "# skill",
+        )
+        .expect("write skill");
+        std::fs::write(
+            src_gemini.join("antigravity-cli/settings.json"),
+            r#"{"theme":"dark"}"#,
+        )
+        .expect("write settings");
+        // Credential file must NEVER be shared into the isolated slot.
+        std::fs::write(
+            src_gemini.join("antigravity-cli/antigravity-oauth-token-unified"),
+            "SECRET_TOKEN",
+        )
+        .expect("write token");
+        std::fs::create_dir_all(dst_gemini.join("antigravity-cli")).expect("mkdir dst");
+
+        share_antigravity_non_credential_entries(&src_gemini, &dst_gemini);
+
+        assert!(
+            dst_gemini
+                .join("antigravity-cli/skills/my-skill/SKILL.md")
+                .is_file(),
+            "non-credential skills must be shared"
+        );
+        assert!(
+            dst_gemini.join("antigravity-cli/settings.json").is_file(),
+            "settings.json must be shared"
+        );
+        assert!(
+            !dst_gemini
+                .join("antigravity-cli/antigravity-oauth-token-unified")
+                .exists(),
+            "oauth token file must NEVER be shared into isolated slot"
+        );
     }
 }

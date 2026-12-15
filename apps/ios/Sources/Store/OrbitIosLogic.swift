@@ -317,6 +317,320 @@ public enum OrbitPathLogic {
     }
 }
 
+// MARK: - Directory Browser Path & Breadcrumb Logic (Shared by DirectoryBrowserSheet & Tests)
+
+public struct DirectoryBreadcrumbSegment: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let targetPath: String
+    public let isEllipsis: Bool
+
+    public init(id: String, label: String, targetPath: String, isEllipsis: Bool = false) {
+        self.id = id
+        self.label = label
+        self.targetPath = targetPath
+        self.isEllipsis = isEllipsis
+    }
+}
+
+public enum OrbitDirectoryPathLogic {
+    public static func stripWindowsVerbatimPrefix(_ path: String) -> String {
+        let uncPrefix = "\\\\?\\unc\\"
+        if path.count >= uncPrefix.count,
+           path.prefix(uncPrefix.count).lowercased() == uncPrefix {
+            return "\\\\" + String(path.dropFirst(uncPrefix.count))
+        }
+        if path.hasPrefix("\\\\?\\") {
+            return String(path.dropFirst(4))
+        }
+        return path
+    }
+
+    public static func isWindowsDrivePath(_ path: String) -> Bool {
+        let clean = stripWindowsVerbatimPrefix(path)
+        let chars = Array(clean)
+        guard chars.count >= 2, chars[0].isLetter, chars[1] == ":" else { return false }
+        return chars.count == 2 || chars[2] == "\\" || chars[2] == "/"
+    }
+
+    public static func isUncPath(_ path: String) -> Bool {
+        let clean = stripWindowsVerbatimPrefix(path)
+        return clean.hasPrefix("\\\\") || clean.hasPrefix("//")
+    }
+
+    /// Returns `true` when `path` uses Windows path semantics (verbatim `\\?\`, drive root `C:...`, or UNC).
+    /// POSIX paths starting with a single `/` (even when filenames contain `\`) always return `false`.
+    public static func isWindowsPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("\\\\?\\") {
+            return true
+        }
+        return isWindowsDrivePath(trimmed) || isUncPath(trimmed)
+    }
+
+    /// Filters Orbit managed worktree paths for both Windows (`\worktrees\`, case-insensitive)
+    /// and POSIX (`/worktrees/`, slash-only & case-sensitive so POSIX filenames containing `\` stay intact).
+    public static func isWorktreePath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if isWindowsPath(trimmed) || (!trimmed.hasPrefix("/") && trimmed.contains("\\")) {
+            return OrbitPathLogic.normalizePath(trimmed).lowercased().contains("/worktrees/")
+        }
+        // POSIX: split strictly on `/` and match exact `worktrees` parent directory component.
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return false }
+        return parts.dropLast().contains("worktrees")
+    }
+
+    public static func resolveCurrentPath(listingPath: String?, fallbackCwd: String) -> String {
+        let raw = listingPath ?? fallbackCwd
+        let trimmed = stripWindowsVerbatimPrefix(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        return trimmed.isEmpty ? "~" : trimmed
+    }
+
+    public static func resolveFolderName(for path: String) -> String {
+        let rawTrimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = stripWindowsVerbatimPrefix(rawTrimmed)
+        if clean.isEmpty { return "~" }
+        if clean == "~" || clean == "/" || clean == "\\" {
+            return clean
+        }
+        let chars = Array(clean)
+        if chars.count == 2, chars[0].isLetter, chars[1] == ":" {
+            return "\(clean)\\"
+        }
+        if chars.count == 3, chars[0].isLetter, chars[1] == ":", (chars[2] == "\\" || chars[2] == "/") {
+            return clean
+        }
+        if isUncPath(clean) {
+            let parts = String(clean.dropFirst(2))
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            if parts.count == 2 {
+                let sep = clean.hasPrefix("\\\\") ? "\\" : "/"
+                return "\(sep)\(sep)\(parts[0])\(sep)\(parts[1])"
+            }
+            if let last = parts.last, !last.isEmpty {
+                return last
+            }
+            return clean
+        }
+        if isWindowsDrivePath(clean) {
+            let rest = chars.count > 2 ? String(chars.dropFirst(2)) : ""
+            let parts = rest
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            return parts.last ?? clean
+        }
+        // POSIX path: split strictly on `/` so literal backslashes in filenames are preserved.
+        let parts = clean.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        return parts.last ?? clean
+    }
+
+    public static func computeBreadcrumbSegments(for path: String) -> [DirectoryBreadcrumbSegment] {
+        let rawTrimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = stripWindowsVerbatimPrefix(rawTrimmed)
+        if trimmed.isEmpty || trimmed == "~" {
+            return [DirectoryBreadcrumbSegment(id: "root_~", label: "~", targetPath: "~")]
+        }
+        if trimmed == "/" || trimmed == "\\" {
+            return [DirectoryBreadcrumbSegment(id: "root_/", label: "/", targetPath: "/")]
+        }
+
+        var segments: [DirectoryBreadcrumbSegment] = []
+
+        if isWindowsDrivePath(trimmed) {
+            let chars = Array(trimmed)
+            let drivePrefix = String(chars[0...1])
+            let sep = trimmed.count == 2 || trimmed.contains("\\") ? "\\" : "/"
+            let driveRoot = "\(drivePrefix)\(sep)"
+            segments.append(DirectoryBreadcrumbSegment(
+                id: "drive_\(driveRoot)",
+                label: driveRoot,
+                targetPath: driveRoot
+            ))
+            let rest = chars.count > 2 ? String(chars.dropFirst(2)) : ""
+            let parts = rest
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            var running = drivePrefix
+            for (idx, part) in parts.enumerated() {
+                running += "\(sep)\(part)"
+                segments.append(DirectoryBreadcrumbSegment(
+                    id: "seg_\(idx)_\(running)",
+                    label: part,
+                    targetPath: running
+                ))
+            }
+        } else if isUncPath(trimmed) {
+            let sep = trimmed.hasPrefix("\\\\") ? "\\" : "/"
+            let parts = String(trimmed.dropFirst(2))
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                let shareRoot = "\(sep)\(sep)\(parts[0])\(sep)\(parts[1])"
+                segments.append(DirectoryBreadcrumbSegment(
+                    id: "unc_\(shareRoot)",
+                    label: shareRoot,
+                    targetPath: shareRoot
+                ))
+                var running = shareRoot
+                for (idx, part) in parts.dropFirst(2).enumerated() {
+                    running += "\(sep)\(part)"
+                    segments.append(DirectoryBreadcrumbSegment(
+                        id: "seg_\(idx)_\(running)",
+                        label: part,
+                        targetPath: running
+                    ))
+                }
+            } else if let host = parts.first {
+                let hostRoot = "\(sep)\(sep)\(host)"
+                segments.append(DirectoryBreadcrumbSegment(
+                    id: "unc_\(hostRoot)",
+                    label: hostRoot,
+                    targetPath: hostRoot
+                ))
+            } else {
+                segments.append(DirectoryBreadcrumbSegment(id: "root_/", label: "/", targetPath: "/"))
+            }
+        } else if trimmed.hasPrefix("/") {
+            // POSIX absolute path: split strictly on `/` (backslashes are legal filename characters on POSIX).
+            let parts = trimmed
+                .split(separator: "/")
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            // Auto-collapse /Users/<name> or /home/<name> into clean ~ root (H-40)
+            if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
+                let homePath = "/\(parts[0])/\(parts[1])"
+                segments.append(DirectoryBreadcrumbSegment(id: "home_\(homePath)", label: "~", targetPath: homePath))
+                var running = homePath
+                for (idx, part) in parts.dropFirst(2).enumerated() {
+                    running += "/\(part)"
+                    segments.append(DirectoryBreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running))
+                }
+            } else {
+                segments.append(DirectoryBreadcrumbSegment(id: "root_/", label: "/", targetPath: "/"))
+                var running = ""
+                for (idx, part) in parts.enumerated() {
+                    running += "/\(part)"
+                    segments.append(DirectoryBreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running))
+                }
+            }
+        } else {
+            let isWindowsRelative = trimmed.hasPrefix("~\\")
+                || (trimmed.contains("\\") && !trimmed.contains("/") && !trimmed.hasPrefix("~/"))
+            let sep = isWindowsRelative ? "\\" : "/"
+            let parts: [String] = isWindowsRelative
+                ? trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init).filter { !$0.isEmpty }
+                : trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+            var running = ""
+            for (idx, part) in parts.enumerated() {
+                running = idx == 0 ? part : "\(running)\(sep)\(part)"
+                segments.append(DirectoryBreadcrumbSegment(id: "rel_\(idx)_\(running)", label: part, targetPath: running))
+            }
+        }
+
+        if segments.count > 4 {
+            return [
+                segments[0],
+                DirectoryBreadcrumbSegment(id: "ellipsis", label: "…", targetPath: "", isEllipsis: true),
+                segments[segments.count - 2],
+                segments[segments.count - 1],
+            ]
+        }
+        return segments
+    }
+
+    private static func normalizePosixPath(_ raw: String) -> String {
+        var s = raw
+        while s.contains("//") {
+            s = s.replacingOccurrences(of: "//", with: "/")
+        }
+        if s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        return s
+    }
+
+    private static func isPosixHomeRoot(_ path: String) -> Bool {
+        let norm = normalizePosixPath(path)
+        if norm == "~" || norm == "/root" {
+            return true
+        }
+        guard norm.hasPrefix("/") else { return false }
+        let parts = norm.split(separator: "/").map(String.init)
+        return parts.count == 2 && (parts[0] == "Users" || parts[0] == "home")
+    }
+
+    /// Validates whether the remote daemon's canonicalized `resolved` directory satisfies
+    /// the user's `requested` path (case-insensitive for Windows paths; strictly slash-only
+    /// and case-sensitive for POSIX paths).
+    public static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
+        let rawReq = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawResp = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normReq = stripWindowsVerbatimPrefix(rawReq)
+        let normResp = stripWindowsVerbatimPrefix(rawResp)
+        guard !normResp.isEmpty else { return false }
+        if normReq.isEmpty || normReq == "~" || normReq == "~/" || normReq == "~\\" {
+            return true
+        }
+
+        let windowsContext = isWindowsPath(rawReq) || isWindowsPath(rawResp) || rawReq.hasPrefix("~\\")
+        if windowsContext {
+            let canonReq = OrbitPathLogic.normalizePath(normReq)
+            let canonResp = OrbitPathLogic.normalizePath(normResp)
+            if !canonReq.isEmpty && canonReq.lowercased() == canonResp.lowercased() {
+                return true
+            }
+            if canonReq.hasPrefix("~/") {
+                let suffix = String(canonReq.dropFirst(1))
+                if canonResp.lowercased().hasSuffix(suffix.lowercased()) {
+                    return true
+                }
+            }
+            let respCompact = OrbitPathLogic.compactPath(canonResp)
+            return respCompact != "~"
+        }
+
+        // POSIX host semantics: slash-only, case-sensitive.
+        let posixReq = normalizePosixPath(normReq)
+        let posixResp = normalizePosixPath(normResp)
+        if posixReq == posixResp {
+            return true
+        }
+        if posixReq.hasPrefix("~/") {
+            let suffix = String(posixReq.dropFirst(1))
+            if posixResp.hasSuffix(suffix) {
+                return true
+            }
+            // Differing only by case on a POSIX host must NOT satisfy a tilde request.
+            if posixResp.lowercased().hasSuffix(suffix.lowercased()) {
+                return false
+            }
+            return !isPosixHomeRoot(posixResp)
+        }
+        if posixReq.hasPrefix("/") {
+            let standardizedReq = (posixReq as NSString).standardizingPath
+            if standardizedReq == posixResp {
+                return true
+            }
+            if standardizedReq.lowercased() == posixResp.lowercased() {
+                return false
+            }
+        }
+        // `orbit-daemon` canonicalizes existing directories (resolving symlinks such as
+        // `/tmp` -> `/private/tmp` or symlinked workspaces) and only falls back to the
+        // remote home directory when the requested directory does not exist.
+        return !isPosixHomeRoot(posixResp)
+    }
+}
+
 // MARK: - Markdown Links & Table Guard Logic
 
 public enum OrbitMarkdownLinkLogic {

@@ -1,4 +1,9 @@
+import { normalizeCommandLines, safeSingleCommand } from "@/lib/markdown-helpers";
+import { canOfferDestination, isHomeRelative, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
+import { pasteForReview, queueTerminalWrite } from "../../lib/terminal-paste.ts";
+import { checkTerminalStreamReady } from "../../lib/xterm-subscription.ts";
 import {
+  isTauriRuntime,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { t as translateGlobal } from "@/lib/i18n";
@@ -10,6 +15,7 @@ import {
 } from "../store-helpers";
 import type { OrbitStoreContext } from "../store-runtime";
 import type {
+  OrbitUiState,
   SidePanelOpenSource,
   TerminalSplitDirection,
   TerminalSplitGroup,
@@ -27,6 +33,10 @@ interface PendingTerminalSplit {
 }
 
 interface PendingTerminalCommand {
+  epoch: number;
+  expectedCwd: string;
+  known: Set<string>;
+  resolve: (success: boolean) => void;
   hostId: string;
   payload: string;
   execute: boolean;
@@ -61,6 +71,76 @@ function pruneSplitsForClosedTab(
   return next;
 }
 
+export function terminalOwnerChanged(prev: OrbitUiState, next: OrbitUiState) {
+  if (prev.selectedHostId !== next.selectedHostId || prev.activeTerminalTabKey !== next.activeTerminalTabKey ||
+      prev.activeSidePanelTabId !== next.activeSidePanelTabId || prev.sidePanelOpen !== next.sidePanelOpen) return true;
+  if (prev.terminalTabs === next.terminalTabs) return false;
+  const active = (s: OrbitUiState) => s.terminalTabs.find(tab => tab.key === s.activeTerminalTabKey);
+  const before = active(prev);
+  const after = active(next);
+  return before?.terminalId !== after?.terminalId || before?.hostId !== after?.hostId || before?.slot !== after?.slot;
+}
+
+export interface TerminalAttachOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+export async function handleIncomingReattachTerminalEvent(
+  payload: {
+    request_id?: string | null;
+    host_id?: string | null;
+    terminal_id?: string | null;
+    title?: string | null;
+    cwd?: string | null;
+    slot?: number | null;
+  },
+  options: {
+    isActive: () => boolean;
+    reattach: (
+      hostId: string,
+      terminalId: string,
+      cwd: string,
+      title: string,
+      slot?: number | null,
+    ) => Promise<TerminalAttachOutcome>;
+    ack: (requestId: string, ok: boolean, error?: string | null) => Promise<void> | void;
+  },
+): Promise<TerminalAttachOutcome> {
+  const requestId = payload.request_id?.trim() ?? "";
+  let outcome: TerminalAttachOutcome = { ok: false, error: "Main window rejected terminal reattachment" };
+  try {
+    if (!options.isActive()) {
+      outcome = { ok: false, error: "Main window listener is no longer active" };
+    } else if (!payload.host_id || !payload.terminal_id) {
+      outcome = { ok: false, error: "Missing host or terminal identifier" };
+    } else {
+      outcome = await options.reattach(
+        payload.host_id,
+        payload.terminal_id,
+        payload.cwd ?? "",
+        payload.title ?? "",
+        payload.slot,
+      );
+    }
+  } catch (error) {
+    outcome = { ok: false, error: String(error) };
+  } finally {
+    if (requestId) {
+      try {
+        await options.ack(
+          requestId,
+          outcome.ok,
+          outcome.ok ? null : (outcome.error ?? "Main window rejected terminal reattachment"),
+        );
+      } catch {
+        // Best-effort acknowledgement delivery.
+      }
+    }
+  }
+  return outcome;
+}
+
 export function createTerminalSlice(ctx: OrbitStoreContext) {
   const {
     detachedTerminalIds,
@@ -71,9 +151,59 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
   } = ctx;
 
   let pendingSplit: PendingTerminalSplit | null = null;
-  let pendingCommand: PendingTerminalCommand | null = null;
+  async function deliverCommand(host: string, id: string, cwd: string, text: string, execute: boolean, epoch: number) {
+    const matchingTab = () => {
+      const snap = getState();
+      return snap.terminalTabs.find(tab =>
+        tab.key === snap.activeTerminalTabKey && matchesDestination(tab, host, id, cwd));
+    };
+    const valid = () => {
+      const snap = getState();
+      return !ctx.isDisposed() && epoch === ctx.getInputScopeEpoch() && snap.selectedHostId === host && Boolean(matchingTab()) &&
+        !!snap.hostDetails[host]?.terminals.some(term => term.terminal_id === id &&
+          matchesDestination({ hostId: host, terminalId: id, cwd: term.cwd }, host, id, cwd));
+    };
+    const ensureStreamReady = () => {
+      const check = checkTerminalStreamReady(host, id, matchingTab()?.slot);
+      if (!check.ok) {
+        if (valid()) {
+          notifyToast(translateGlobal("terminal.streamUnavailable", { error: check.error }));
+        }
+        return false;
+      }
+      return true;
+    };
+    if (!valid() || !ensureStreamReady()) return false;
+    try {
+      if (execute) {
+        const accepted = await queueTerminalWrite(host, id, async () => {
+          if (!valid() || !safeSingleCommand(text) || !ensureStreamReady()) return false;
+          await orbitIpc.writeTerminalInput(host, id, text + "\r");
+          return true;
+        });
+        if (!accepted) return false;
+      } else if (!await pasteForReview(host, id, text, () => valid() && checkTerminalStreamReady(host, id, matchingTab()?.slot).ok)) {
+        if (valid()) {
+          const check = checkTerminalStreamReady(host, id, matchingTab()?.slot);
+          notifyToast(
+            check.ok
+              ? translateGlobal("terminal.pasteUnavailable")
+              : translateGlobal("terminal.streamUnavailable", { error: check.error }),
+          );
+        }
+        return false;
+      }
+      if (valid()) notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));
+      return true;
+    } catch (error) {
+      if (valid()) notifyToast(translateGlobal("terminal.deliveryFailed", { error: String(error) }));
+      return false;
+    }
+  }
 
-  return {
+  const pendingCommands = new Map<string, PendingTerminalCommand>();
+
+  const slice = {
 
 
     openTerminalTab(opts?: {
@@ -174,43 +304,57 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
     },
 
 
-    runCommandInTerminal(
+    async runCommandInTerminal(
       command: string,
       opts?: { execute?: boolean; hostId?: string; cwd?: string },
-    ): void {
-      const cleaned = command.replace(/\r\n/g, "\n").trim();
-      if (!cleaned) return;
+    ): Promise<boolean> {
+      const payload = normalizeCommandLines(command).trim();
       const snap = getState();
       const hostId = opts?.hostId ?? snap.selectedHostId;
-      if (!hostId) return;
+      if (!payload || !hostId || hostId !== snap.selectedHostId) return false;
       const execute = opts?.execute ?? true;
-      // Single-line safe commands execute cleanly; multi-line or destructive snippets
-      // use bracketed paste without trailing Enter so the user can review before running.
-      const payload = execute ? `${cleaned}\r` : `\x1b[200~${cleaned}\x1b[201~`;
-
-      const hostTabs = snap.terminalTabs.filter((t) => t.hostId === hostId);
-      const activeTab =
-        hostTabs.find((t) => t.key === snap.activeTerminalTabKey) ?? hostTabs[0] ?? null;
-
+      const epoch = ctx.getInputScopeEpoch();
+      if (execute && !safeSingleCommand(command)) return false;
+      const cwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
+      const terminalEpoch = ctx.getTerminalInputEpoch();
+      const key = snap.activeTerminalTabKey;
+      const terminalId = snap.terminalTabs.find(tab => tab.key === key)?.terminalId;
+      const home = isHomeRelative(cwd) ? await orbitIpc.resolveHostHomeDir(hostId).catch(() => null) : null;
+      const current = getState();
+      if (ctx.isDisposed() || ctx.getInputScopeEpoch() !== epoch || current.selectedHostId !== hostId) return false;
+      const active = current.terminalTabs.find(tab => tab.key === current.activeTerminalTabKey);
+      if (ctx.getTerminalInputEpoch() !== terminalEpoch || current.activeTerminalTabKey !== key ||
+          active?.terminalId !== terminalId) return false;
+      const expectedCwd = resolveTerminalCwd(cwd, home);
+      if (!expectedCwd) {
+        notifyToast(translateGlobal("terminal.pasteUnavailable"));
+        return false;
+      }
       ctx.actions.openTerminalTab({ spawnIfEmpty: false });
-
-      if (activeTab?.terminalId) {
-        setState((s) => ({ ...s, activeTerminalTabKey: activeTab.key }));
-        void orbitIpc.writeTerminalInput(hostId, activeTab.terminalId, payload);
-        notifyToast(
-          translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"),
-        );
-        return;
+      if (active?.terminalId && matchesDestination(active, hostId, active.terminalId, expectedCwd)) {
+        return deliverCommand(hostId, active.terminalId, expectedCwd, payload, execute, epoch);
       }
 
-      pendingCommand = {
-        hostId,
-        payload,
-        execute,
-        requestedAtMs: Date.now(),
-      };
-      const targetCwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
-      void orbitIpc.startTerminal(hostId, targetCwd, 110, 28);
+      const requestId = crypto.randomUUID();
+      const known = new Set(current.hostDetails[hostId]?.terminals.map(t => t.terminal_id));
+      return new Promise<boolean>(resolve => {
+        const timer = window.setTimeout(() => {
+          if (pendingCommands.delete(requestId)) {
+            resolve(false);
+            if (ctx.getInputScopeEpoch() === epoch) notifyToast(translateGlobal("terminal.pasteUnavailable"));
+          }
+        }, PENDING_CMD_TTL_MS);
+        pendingCommands.set(requestId, {
+          epoch, hostId, expectedCwd, known, payload, execute, requestedAtMs: Date.now(),
+          resolve: ok => { window.clearTimeout(timer); resolve(ok); },
+        });
+        void orbitIpc.startTerminal(hostId, expectedCwd, 110, 28).catch(error => {
+          if (!pendingCommands.delete(requestId)) return;
+          window.clearTimeout(timer);
+          resolve(false);
+          if (ctx.getInputScopeEpoch() === epoch) notifyToast(String(error));
+        });
+      });
     },
 
 
@@ -265,24 +409,78 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         });
       }
 
-      if (
-        pendingCommand &&
-        pendingCommand.hostId === hostId &&
-        now - pendingCommand.requestedAtMs <= PENDING_CMD_TTL_MS &&
-        terminalId
-      ) {
-        const cmd = pendingCommand;
-        pendingCommand = null;
-        // Brief delay lets the interactive shell finish initial prompt setup on first spawn
+      const snap = getState();
+      const tab = snap.terminalTabs.find(t => t.key === tabKey && t.terminalId === terminalId);
+      if (!tab || !terminalId || tab.hostId !== hostId) return;
+      for (const [requestId, cmd] of pendingCommands) {
+        if (ctx.getInputScopeEpoch() !== cmd.epoch || snap.selectedHostId !== cmd.hostId || now - cmd.requestedAtMs > PENDING_CMD_TTL_MS) {
+          pendingCommands.delete(requestId);
+          cmd.resolve(false);
+          continue;
+        }
+        if (snap.activeTerminalTabKey !== tabKey || !canOfferDestination(cmd, tab)) continue;
+        // start_terminal returns void. A HostChanged event cannot prove spawn
+        // identity, so only explicit user selection may bind this request.
+        pendingCommands.delete(requestId);
+        const label = translateGlobal("terminal.confirmDestination", {
+          host: hostId, id: terminalId, cwd: cmd.expectedCwd,
+        });
+        if (!window.confirm(label + "\n\n" + cmd.payload)) {
+          cmd.resolve(false);
+          return;
+        }
         window.setTimeout(() => {
-          void orbitIpc.writeTerminalInput(hostId, terminalId, cmd.payload);
-          notifyToast(
-            translateGlobal(cmd.execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"),
-          );
+          if (Date.now() - cmd.requestedAtMs > PENDING_CMD_TTL_MS) return cmd.resolve(false);
+          void deliverCommand(hostId, terminalId, cmd.expectedCwd, cmd.payload, cmd.execute, cmd.epoch).then(cmd.resolve);
         }, 280);
+        return;
       }
     },
 
+
+    async detachTerminalTab(key: string, terminalId: string): Promise<void> {
+      const target = getState().terminalTabs.find(tab => tab.key === key && tab.terminalId === terminalId);
+      if (!target || ctx.isDisposed() || target.hostId !== getState().selectedHostId) return;
+      const epoch = ctx.getInputScopeEpoch();
+      let label: string | null;
+      try {
+        label = await orbitIpc.openDetachedTerminalWindow(target.hostId, terminalId, target.title, target.cwd);
+      } catch (error) {
+        if (!ctx.isDisposed() && epoch === ctx.getInputScopeEpoch()) {
+          notifyToast(translateGlobal("terminal.detachFailed", { error: String(error) }));
+        }
+        return;
+      }
+      if (label && !ctx.isDisposed()) await slice.closeTerminalTab(key, false, terminalId);
+    },
+
+    async requestTerminalReattach(hostId: string, terminalId: string, title: string, cwd?: string): Promise<string | null> {
+      try {
+        await orbitIpc.reattachDetachedTerminal(hostId, terminalId, title, cwd);
+        return null;
+      } catch (error) {
+        return translateGlobal("terminal.reattachFailed", { error: String(error) });
+      }
+    },
+
+    async reattachTerminalFromDetachedWindow(
+      hostId: string, terminalId: string, cwd: string, title: string, slot?: number | null,
+    ): Promise<TerminalAttachOutcome> {
+      if (ctx.isDisposed()) return { ok: false, error: "Main window is unavailable" };
+      if (!getState().fleet.hosts.some(host => host.host_id === hostId)) {
+        return { ok: false, error: "Host is unavailable in the main window" };
+      }
+      if (getState().selectedHostId !== hostId) ctx.actions.selectHost(hostId);
+      const snap = getState();
+      if (ctx.isDisposed() || snap.selectedHostId !== hostId) {
+        return { ok: false, error: "Main window host selection changed" };
+      }
+      const meta = snap.hostDetails[hostId]?.terminals.find(term => term.terminal_id === terminalId);
+      ctx.actions.closeSettings();
+      return slice.attachExistingTerminal(
+        hostId, terminalId, cwd || meta?.cwd || snap.selectedWorkspaceCwd || "~", title || meta?.title || "shell", slot,
+      );
+    },
 
     async attachExistingTerminal(
       hostId: string,
@@ -291,25 +489,56 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       title: string,
       preferredSlot?: number | null,
       source: SidePanelOpenSource = "user",
-    ): Promise<void> {
-      detachedTerminalIds.delete(`${hostId}::${terminalId}`);
+    ): Promise<TerminalAttachOutcome> {
+      if (ctx.isDisposed() || getState().selectedHostId !== hostId) {
+        return { ok: false, error: "Main window host selection changed" };
+      }
+      const detachedKey = `${hostId}::${terminalId}`;
       const existing = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
       );
       if (existing) {
+        detachedTerminalIds.delete(detachedKey);
         setState((s) => ({ ...s, activeTerminalTabKey: existing.key }));
         ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-        return;
+        return { ok: true };
       }
 
-      // Query Rust core for the authoritative slot bound to `terminalId` (reusing its existing slot
-      // or allocating a free slot across BOTH main-window tabs and open floating detached windows!)
-      // so reattaching one terminal can never steal a slot from another open detached window.
-      const coreSlot =
-        preferredSlot && preferredSlot >= 1
+      // Only native allocation knows about pending creations and detached windows.
+      const native = isTauriRuntime();
+      const epoch = ctx.getInputScopeEpoch();
+      const terminalEpoch = ctx.getTerminalInputEpoch();
+      const activeKey = getState().activeTerminalTabKey;
+      const stillOwned = () => {
+        const snap = getState();
+        return !ctx.isDisposed() && snap.selectedHostId === hostId &&
+          epoch === ctx.getInputScopeEpoch() && terminalEpoch === ctx.getTerminalInputEpoch() &&
+          activeKey === snap.activeTerminalTabKey &&
+          (!snap.fleetHydrated || snap.fleet.hosts.some(host => host.host_id === hostId));
+      };
+      let coreSlot: number | null;
+      if (native) {
+        try {
+          coreSlot = await orbitIpc.ensureTerminalSlot(hostId, terminalId);
+          if (!coreSlot || !Number.isInteger(coreSlot) || coreSlot < 1 || coreSlot > 255) {
+            throw new Error("Invalid terminal slot");
+          }
+        } catch (error) {
+          if (stillOwned()) {
+            notifyToast(translateGlobal("terminal.attachFailed", { error: String(error) }));
+          }
+          return { ok: false, error: String(error) };
+        }
+      } else {
+        coreSlot = preferredSlot && preferredSlot >= 1
           ? preferredSlot
           : await orbitIpc.ensureTerminalSlot(hostId, terminalId).catch(() => null);
+      }
 
+      if (!stillOwned()) {
+        return { ok: false, error: "Main window host or terminal ownership changed before attachment completed" };
+      }
+      detachedTerminalIds.delete(detachedKey);
       // Re-check after async IPC in case a concurrent HostChanged event already inserted this tab
       const existingAfterResolve = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
@@ -317,7 +546,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       if (existingAfterResolve) {
         setState((s) => ({ ...s, activeTerminalTabKey: existingAfterResolve.key }));
         ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-        return;
+        return { ok: true };
       }
 
       let slot: number;
@@ -348,9 +577,10 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         };
       });
       ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-      if (shouldDispatchLegacyAttach) {
+      if (!native && shouldDispatchLegacyAttach) {
         void orbitIpc.attachTerminal(hostId, terminalId, slot);
       }
+      return { ok: true };
     },
 
 
@@ -483,4 +713,5 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       }
     },
   };
+  return slice;
 }

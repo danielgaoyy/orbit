@@ -1,3 +1,4 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -1658,7 +1659,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
             <span className="w-3.5 shrink-0 opacity-60 select-none">
               {line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " "}
             </span>
-            <span className={cn("min-w-0 flex-1", !wrapLines && "overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
+            <span className={cn("min-w-0 flex-1", !wrapLines && "orbit-native-scroll overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
               {renderTokensWithInlineSpans(line.content, line.tokens, line.inline_changes, line.kind, isDark)}
             </span>
             {renderPatrolPill(topPatrol, patrolAnchorKey, linePatrol)}
@@ -1724,7 +1725,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
               <span className="w-3 shrink-0 opacity-60 select-none">
                 {isOld ? (cell?.kind === "removed" ? "-" : " ") : cell?.kind === "added" ? "+" : " "}
               </span>
-              <span className={cn("min-w-0 flex-1", !wrapLines && "overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
+              <span className={cn("min-w-0 flex-1", !wrapLines && "orbit-native-scroll overflow-x-auto [scrollbar-width:none]", codeWrapClass)}>
                 {cell ? renderTokensWithInlineSpans(cell.content, cell.tokens, cell.inline_changes, cell.kind, isDark) : ""}
               </span>
               {!isOld && renderPatrolPill(topPatrol, patrolAnchorKey, linePatrol, "ml-1.5")}
@@ -1995,7 +1996,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
             <IconButton
               size="xs"
               tooltip={t("stage.findPrevious")}
-              shortcut="⇧↵"
+              shortcut={formatShortcut("Shift+Enter")}
               disabled={!canStepFind}
               onClick={() => stepDiffFind(-1)}
             >
@@ -2004,7 +2005,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
             <IconButton
               size="xs"
               tooltip={t("stage.findNext")}
-              shortcut="↵"
+              shortcut={formatShortcut("Enter")}
               disabled={!canStepFind}
               onClick={() => stepDiffFind(1)}
             >
@@ -2022,7 +2023,7 @@ export const DiffFilesViewer = memo(function DiffFilesViewer({
         </div>
       )}
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto p-3">
+      <div ref={scrollRef} className="min-h-0 flex-1 orbit-native-scroll orbit-stable-scroll overflow-auto p-3">
         <div
           style={{
             height: `${virtualizer.getTotalSize()}px`,

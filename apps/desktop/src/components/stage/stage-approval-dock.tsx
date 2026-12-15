@@ -1,3 +1,5 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
@@ -33,7 +35,7 @@ import {
   isFocusInsideSidePanel,
   shouldSubmitQuestionDockOnModEnter,
 } from "@/lib/file-viewer-shortcuts";
-import { isConfirmDialogOpen, modSymbol } from "@/lib/keybindings";
+import { isConfirmDialogOpen, modSymbol, useActionShortcutDisplay } from "@/lib/keybindings";
 import {
   isAlwaysDecision,
   isDenyDecision,
@@ -585,7 +587,9 @@ function PermissionApprovalCard({
   registerGlobalShortcuts?: boolean;
 }) {
   const { t } = useI18n();
-  const mod = modSymbol();
+  const allowShortcut = useActionShortcutDisplay("approve_allow");
+  const alwaysShortcut = useActionShortcutDisplay("approve_always");
+  const denyShortcut = useActionShortcutDisplay("approve_deny");
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -667,7 +671,7 @@ function PermissionApprovalCard({
 
   const handleCopyPreview = () => {
     if (!target.copyText) return;
-    void navigator.clipboard.writeText(target.copyText).then(() => {
+    void copyTextToClipboard(target.copyText, () => {
       setCopied(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -975,7 +979,7 @@ function PermissionApprovalCard({
               {isThisSubmitting && <OrbitSpinner size={12} className="shrink-0" />}
               <span>{isThisSubmitting ? t("approval.submittingDecision") : label}</span>
               {isPrimaryAllow && !isThisSubmitting && registerGlobalShortcuts && (
-                <ShortcutKbd keys={`${mod}Y`} size="xs" variant="inverted" className="ml-0.5" />
+                <ShortcutKbd keys={allowShortcut} size="xs" variant="inverted" className="ml-0.5" />
               )}
             </button>
           );
@@ -987,9 +991,9 @@ function PermissionApprovalCard({
               : null;
           const tooltipShortcut = registerGlobalShortcuts
             ? isMatchedAlways
-              ? `${mod}⇧Y`
+              ? alwaysShortcut
               : isMatchedDeny
-                ? `${mod}⌫`
+                ? denyShortcut
                 : undefined
             : undefined;
           return tooltipLabel ? (
@@ -1036,7 +1040,7 @@ function StickyQuestionDockCard({
   registerGlobalShortcuts?: boolean;
 }) {
   const { t } = useI18n();
-  const mod = modSymbol();
+
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   submittingRef.current = submitting;
@@ -1421,7 +1425,7 @@ function StickyQuestionDockCard({
         <span className="text-ink-muted inline-flex items-center gap-1.5 text-[11px]">
           {canSubmit ? (
             <>
-              <ShortcutKbd keys={`${mod}↵`} size="xs" variant="subtle" />
+              <ShortcutKbd keys={formatShortcut("Mod+Enter")} size="xs" variant="subtle" />
               <span>{t("common.submit")}</span>
             </>
           ) : registerGlobalShortcuts && singleOptionCount === 1 ? (

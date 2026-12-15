@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(unix))]
 use std::time::Duration;
 
+use crate::{atomic_replace_file, reject_if_symlink};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
@@ -109,6 +110,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[allow(dead_code)]
 pub(crate) fn read_tcp_endpoint(socket_path: &Path) -> std::io::Result<ShimTcpEndpoint> {
+    reject_if_symlink(socket_path)?;
     let raw = std::fs::read_to_string(socket_path)?;
     serde_json::from_str::<ShimTcpEndpoint>(raw.trim()).map_err(|_| {
         std::io::Error::new(
@@ -131,8 +133,13 @@ pub(crate) fn write_tcp_endpoint_atomic(
     })?;
     let seq = ENDPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = socket_path.with_extension(format!("sock.tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp, &json)?;
-    if let Err(err) = std::fs::rename(&tmp, socket_path) {
+    use std::io::Write;
+    reject_if_symlink(socket_path)?;
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result =
+        crate::private::harden_new_file(&tmp).and_then(|()| file.write_all(json.as_bytes()));
+    drop(file);
+    if let Err(err) = result.and_then(|()| atomic_replace_file(&tmp, socket_path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -342,7 +349,6 @@ pub(crate) fn prepare_socket_path(socket_path: &Path) -> Result<(), std::io::Err
     if let Some(parent) = socket_path.parent() {
         ensure_shim_parent_dir(parent)?;
     }
-    #[cfg(unix)]
     reject_if_symlink(socket_path)?;
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
@@ -423,19 +429,6 @@ pub(crate) fn current_unix_uid() -> std::io::Result<u32> {
     Ok(uid)
 }
 
-#[cfg(unix)]
-pub(crate) fn reject_if_symlink(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("refusing to use symlink path: {}", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
 /// Create (with mode `0700` on Unix) and verify a private directory: real directory (never a symlink),
 /// owned by the current UID, and strictly mode `0700`.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -512,7 +505,9 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir)
+        reject_if_symlink(dir)?;
+        std::fs::create_dir_all(dir)?;
+        crate::harden_private_dir(dir)
     }
 }
 
@@ -554,7 +549,7 @@ pub fn resolve_private_shim_socket_path(
     #[cfg(not(unix))]
     {
         let _ = home_tag;
-        std::fs::create_dir_all(&shims_dir)?;
+        ensure_private_dir(&shims_dir)?;
         Ok(primary)
     }
 }
@@ -581,6 +576,10 @@ pub(crate) fn ensure_shim_parent_dir(parent: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(parent)
+        reject_if_symlink(parent)?;
+        if parent.file_name().is_some_and(|n| n == "shims") || !parent.exists() {
+            return ensure_private_dir(parent);
+        }
+        Ok(())
     }
 }

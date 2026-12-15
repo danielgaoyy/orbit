@@ -674,6 +674,11 @@ fn validate_symlink_strict_sync(canon_root: &Path, abs_link: &Path) -> bool {
         return false;
     };
     if link_target.is_absolute() {
+        #[cfg(windows)]
+        if !junction::exists(abs_link).unwrap_or(false) || !abs_link.is_dir() {
+            return false;
+        }
+        #[cfg(not(windows))]
         return false;
     }
     let Ok(resolved) = resolve_symlink_target_safe(abs_link, canon_root) else {
@@ -697,7 +702,9 @@ fn validate_tracked_symlinks_sync(canon_root: &Path, symlink_paths: Vec<String>)
             unsafe_paths.push(rel);
             continue;
         };
-        if !meta.file_type().is_symlink() || !validate_symlink_strict_sync(canon_root, &abs) {
+        if !crate::platform::metadata_is_link_or_reparse_point(&meta)
+            || !validate_symlink_strict_sync(canon_root, &abs)
+        {
             unsafe_paths.push(rel);
         }
     }
@@ -746,7 +753,7 @@ fn inspect_untracked_files_sync(
                 if let Component::Normal(seg) = comp {
                     cur.push(seg);
                     if let Ok(meta) = std::fs::symlink_metadata(&cur)
-                        && meta.file_type().is_symlink()
+                        && crate::platform::metadata_is_link_or_reparse_point(&meta)
                         && !validate_symlink_strict_sync(canon_root, &cur)
                     {
                         ancestor_escaped = true;
@@ -764,7 +771,7 @@ fn inspect_untracked_files_sync(
             continue;
         };
         let ft = sym_meta.file_type();
-        if ft.is_symlink() {
+        if crate::platform::metadata_is_link_or_reparse_point(&sym_meta) {
             if validate_symlink_strict_sync(canon_root, &abs) {
                 valid.push(ValidatedUntracked {
                     rel_path: rel,
@@ -1163,7 +1170,8 @@ async fn detect_conflicts_non_mutating(
                         if let Component::Normal(seg) = comp {
                             cur.push(seg);
                             if let Ok(meta) = std::fs::symlink_metadata(&cur)
-                                && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+                                && (crate::platform::metadata_is_link_or_reparse_point(&meta)
+                                    || !meta.file_type().is_dir())
                             {
                                 parent_conflict = true;
                                 break;
@@ -1434,7 +1442,7 @@ fn validate_target_untracked_destinations_sync(
                 if let Component::Normal(seg) = comp {
                     cur.push(seg);
                     if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                        if meta.file_type().is_symlink() {
+                        if crate::platform::metadata_is_link_or_reparse_point(&meta) {
                             anyhow::bail!(
                                 "handoff_conflict: target parent `{}` is a symlink",
                                 cur.display()
@@ -1544,7 +1552,48 @@ fn copy_untracked_files_atomically_sync(
                     }
                     copied += 1;
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    let resolved =
+                        crate::fast_copy::resolve_symlink_target_safe(&src_abs, canon_source_root)?;
+                    if resolved.is_dir() {
+                        // Remap the target into `canon_target_root` when the symlink pointed
+                        // inside `canon_source_root` so the handoff copy stays self-contained;
+                        // never silently drop directory symlinks / NTFS junctions.
+                        let target_dir = resolved
+                            .strip_prefix(canon_source_root)
+                            .map(|rel| canon_target_root.join(rel))?;
+                        if target_dir.exists() {
+                            let target = crate::platform::canonicalize_clean(&target_dir)?;
+                            let rel = target.strip_prefix(canon_target_root)?;
+                            anyhow::ensure!(
+                                !path_contains_git_dir_component(rel),
+                                "unsafe junction destination"
+                            );
+                        }
+                        let linked = target_dir.is_dir()
+                            && crate::fast_copy::create_windows_dir_link(&target_dir, &dst_abs)
+                                .is_ok();
+                        if !linked {
+                            crate::fast_copy::materialize_directory(
+                                &resolved,
+                                &dst_abs,
+                                canon_source_root,
+                            )?;
+                        }
+                        if !existed_before {
+                            newly_written.push(dst_abs);
+                        }
+                        copied += 1;
+                    } else if src_abs.is_file() {
+                        copy_file_atomic_via_temp(canon_source_root, &src_abs, &dst_abs)?;
+                        if !existed_before {
+                            newly_written.push(dst_abs);
+                        }
+                        copied += 1;
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
                 {
                     if src_abs.is_file() {
                         copy_file_atomic_via_temp(canon_source_root, &src_abs, &dst_abs)?;
@@ -1575,14 +1624,24 @@ fn copy_untracked_files_atomically_sync(
 
     if let Err(err) = copy_result {
         for written in newly_written.into_iter().rev() {
-            let _ = std::fs::remove_file(&written);
+            remove_handoff_entry(&written, true)
+                .with_context(|| format!("rollback failed after {err}"))?;
             let mut cur_parent = written.parent();
             while let Some(parent) = cur_parent {
                 if parent == canon_target_root || !parent.starts_with(canon_target_root) {
                     break;
                 }
-                if std::fs::remove_dir(parent).is_err() {
-                    break;
+                match std::fs::remove_dir(parent) {
+                    Ok(()) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
                 cur_parent = parent.parent();
             }
@@ -1615,7 +1674,7 @@ fn copy_file_atomic_via_temp(
     }
 
     if let Ok(dst_meta) = std::fs::symlink_metadata(dst_abs)
-        && dst_meta.file_type().is_symlink()
+        && crate::platform::metadata_is_link_or_reparse_point(&dst_meta)
     {
         let _ = std::fs::remove_file(dst_abs);
     }
@@ -1760,28 +1819,32 @@ async fn reset_source_uncommitted_changes(
                 continue;
             }
             let abs = canon_root.join(&rel);
-            let Ok(meta) = std::fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                continue;
-            }
-            let _ = std::fs::remove_file(&abs);
+            remove_handoff_entry(&abs, false)?;
             // Prune now-empty parent directories strictly inside repo root
             let mut cur_parent = abs.parent();
             while let Some(parent) = cur_parent {
                 if parent == canon_root || !parent.starts_with(&canon_root) {
                     break;
                 }
-                if std::fs::remove_dir(parent).is_err() {
-                    break;
+                match std::fs::remove_dir(parent) {
+                    Ok(()) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
                 cur_parent = parent.parent();
             }
         }
+        Ok::<_, std::io::Error>(())
     })
     .await
-    .context("cleanup task failed")?;
+    .context("cleanup task failed")??;
 
     Ok(())
 }
@@ -2289,6 +2352,43 @@ pub async fn execute_worktree_handoff_paths(
         conflict_files,
         summary,
     })
+}
+
+fn remove_handoff_entry(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if crate::platform::metadata_is_link_or_reparse_point(&meta) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x10 != 0 {
+                return std::fs::remove_dir(path);
+            }
+        }
+        return std::fs::remove_file(path);
+    }
+    if meta.is_dir() {
+        if recursive {
+            crate::platform::remove_dir_all_robust(path)?;
+        }
+        return Ok(());
+    }
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_reset_preserves_target() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("target");
+    std::fs::create_dir(&target)?;
+    let link = root.path().join("link");
+    junction::create(&target, &link)?;
+    remove_handoff_entry(&link, false)?;
+    assert!(target.is_dir() && link.symlink_metadata().is_err());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3136,4 +3236,34 @@ mod tests {
         assert_eq!(parsed_stats.get("new name.txt"), Some(&(5, 2)));
         assert_eq!(parsed_stats.get("bin.dat"), Some(&(0, 0)));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn remap_internal_junction_and_reject_external() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(src.join("real"))?;
+    std::fs::create_dir_all(dst.join("real"))?;
+    let src = crate::platform::canonicalize_clean(&src)?;
+    let dst = crate::platform::canonicalize_clean(&dst)?;
+    junction::create(src.join("real"), src.join("link"))?;
+    junction::create(dst.join("real"), src.join("outside"))?;
+    assert!(validate_symlink_strict_sync(&src, &src.join("link")));
+    assert!(!validate_symlink_strict_sync(&src, &src.join("outside")));
+    copy_untracked_files_atomically_sync(
+        &src,
+        &dst,
+        &[ValidatedUntracked {
+            rel_path: "link".into(),
+            is_symlink: true,
+            insertions: 0,
+        }],
+    )?;
+    assert_eq!(
+        crate::platform::canonicalize_clean(&dst.join("link"))?,
+        dst.join("real")
+    );
+    Ok(())
 }

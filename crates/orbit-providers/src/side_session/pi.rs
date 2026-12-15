@@ -53,6 +53,7 @@ pub(super) async fn spawn_pi_warm_side_session(
         &cfg.executable,
         &pi_args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         Some(effective_tier),
     )?;

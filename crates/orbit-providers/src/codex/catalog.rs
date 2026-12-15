@@ -432,9 +432,9 @@ pub async fn probe_codex_models(executable: Option<&Path>) -> ProviderModelCatal
     let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
         let startup_mutex = codex_startup_mutex_for(&resolve_default_codex_home());
         let _startup_guard = startup_mutex.lock().await;
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.arg("app-server")
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["app-server".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

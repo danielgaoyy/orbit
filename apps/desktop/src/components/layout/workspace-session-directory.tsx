@@ -849,7 +849,7 @@ export const WorkspaceSessionDirectoryContent = memo(function WorkspaceSessionDi
               <div className="text-ink-tertiary px-0.5 text-[11px] font-medium">
                 {t("peerStrip.moveThreadTo")}
               </div>
-              <div className="flex max-h-32 flex-col gap-0.5 overflow-y-auto">
+              <div className="flex max-h-32 flex-col gap-0.5 orbit-native-scroll overflow-y-auto">
                 {otherWorkspaces.map((ws) => (
                   <button
                     key={ws.workspace_id}

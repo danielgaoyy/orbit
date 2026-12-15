@@ -699,8 +699,19 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
             _ => {}
         }
     }
-    let _ = client.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    #[cfg(not(windows))]
+    {
+        let _ = client.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    }
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
+            Ok(Ok(Ok(())))
+        ),
+        "ConPTY failed to exit after cmd.exe completed"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
@@ -4366,4 +4377,374 @@ sys.stdout.flush()
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
+    use crate::sandbox::trusted_session_value;
+    assert!(trusted_session_value(
+        "ORBIT_SERVER",
+        "ws://127.0.0.1:6868/ws"
+    ));
+    assert!(!trusted_session_value(
+        "orbit_server",
+        "ws://user:password@127.0.0.1:6868/ws"
+    ));
+    assert!(!trusted_session_value(
+        "ORBIT_RELAY_URL",
+        "wss://example.com?token=x"
+    ));
+    for key in [
+        "anthropic_api_key",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "VERTEX_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_ORG_ID",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "ORBIT_MCP_TOKEN",
+        "ORBIT_SHIM_SESSION_ID",
+    ] {
+        assert!(crate::sandbox::allowed_session_env(key), "{key}");
+    }
+    for key in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ORBIT_MCP_TOKEN",
+        "VERTEX_API_KEY",
+    ] {
+        assert!(crate::sandbox::sensitive_env(key));
+    }
+    assert!(!crate::sandbox::sensitive_env(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+    ));
+    for key in [
+        "orbit_pairing_secret",
+        "ORBIT_HOST_KEYPAIR",
+        "ORBIT_FLEET_TOKEN",
+    ] {
+        assert!(!crate::sandbox::allowed_session_env(key));
+    }
+    for key in [
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "ORBIT_RELAY_URL",
+        "ORBIT_SERVER",
+        "SSH_AUTH_SOCK",
+        "ORBIT_PAIRING_SECRET",
+    ] {
+        assert!(crate::sandbox::sensitive_env(key), "{key}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_scratch_lifetime_and_utf8_defaults() -> std::io::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let plan = crate::sandbox::SandboxCommand::prepare(
+        "cmd.exe".as_ref(),
+        vec![],
+        cwd.path(),
+        Some(&orbit_protocol::SandboxPolicy::default()),
+        None,
+    )?;
+    let scratch = plan
+        .env
+        .iter()
+        .find(|(k, _)| k == "TEMP")
+        .map(|(_, v)| PathBuf::from(v))
+        .ok_or_else(|| std::io::Error::other("missing TEMP"))?;
+    assert!(scratch.is_dir());
+    assert!(!scratch.starts_with(cwd.path()));
+    assert!(!cwd.path().join(".orbit-scratch").exists());
+    assert!(!crate::probe_sandbox_support().kernel_enforced);
+    drop(plan);
+    assert!(!scratch.exists());
+    assert!(
+        crate::pty::build_pty_env_pairs("cmd", &Default::default())
+            .contains(&("PYTHONUTF8".into(), "1".into()))
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dropping_session_job_terminates_child_and_descendant()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let spec = ShimSpawnSpec {
+        program: "cmd.exe".into(),
+        args: vec![],
+        shim_id: "job".into(),
+        mode: ShimMode::Stdio,
+        cwd: std::env::temp_dir(),
+        env: HashMap::new(),
+        sandbox: Some(Default::default()),
+        egress_proxy_url: None,
+        cleanup_paths: vec![],
+    };
+    let job = SessionJob::new(&spec)?;
+    let mut child = tokio::process::Command::new(&spec.program)
+        .args(["/d", "/q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .spawn()?;
+    job.assign(child.raw_handle())?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut stdout = child.stdout.take().ok_or("missing stdout")?;
+    // Wait for the grandchild's first reply. Its inherited writer keeps the
+    // pipe alive if teardown kills only cmd.exe.
+    stdin.write_all(b"ping.exe -n 30 127.0.0.1\r\n").await?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !buf.windows(9).any(|v| v == b"127.0.0.1") {
+            if stdout.read_buf(&mut buf).await? == 0 {
+                return Err(std::io::Error::other("early EOF"));
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    drop(job);
+    tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+    tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut buf)).await??;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn private_paths_reject_junction_ancestors() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    ensure_private_dir(&real)?;
+    ensure_private_dir(&real)?;
+    let link = dir.path().join("link");
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", "link", "real"])
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(ensure_private_dir(&link).is_err());
+    assert!(reject_if_symlink(&link.join("file")).is_err());
+    Ok(())
+}
+
+#[test]
+fn pid_sidecar_is_replaceable_and_legacy_records_are_readable() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("test.sock");
+    std::fs::write(pid_file_path(&socket), br#"{"shim_pid":42}"#)?;
+    assert_eq!(read_pid_file(&socket).map(|r| r.shim_pid), Some(42));
+    write_pid_file(&socket, std::process::id(), None, None, None);
+    let record = read_pid_file(&socket).ok_or_else(|| std::io::Error::other("missing pid"))?;
+    assert_eq!(record.shim_pid, std::process::id());
+    #[cfg(windows)]
+    assert!(std::fs::read_to_string(pid_file_path(&socket))?.contains("shim_start_time"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn credentials_scrubbed_in_every_sandbox_mode() -> std::io::Result<()> {
+    use orbit_protocol::{SandboxMode, SandboxPolicy};
+    for mode in [
+        SandboxMode::Off,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::StrictReadOnly,
+    ] {
+        let policy = SandboxPolicy {
+            mode,
+            ..Default::default()
+        };
+        let plan = crate::sandbox::SandboxCommand::prepare(
+            "orbit.exe".as_ref(),
+            vec![],
+            &std::env::current_dir()?,
+            Some(&policy),
+            None,
+        )?;
+        let mut cmd = tokio::process::Command::new("orbit.exe");
+        let keys = [
+            "ORBIT_SYNC_PASSPHRASE",
+            "ORBIT_DEVICE_LINK_URI",
+            "ORBIT_SERVER",
+            "ORBIT_RELAY_URL",
+            "ORBIT_PAIRING_SECRET",
+            "ORBIT_MCP_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ];
+        for key in keys {
+            cmd.env(key, "host");
+        }
+        plan.apply_env(&mut cmd);
+        cmd.env("ORBIT_SERVER", "ws://127.0.0.1:6868/ws")
+            .env("OPENAI_API_KEY", "slot");
+        for key in keys {
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+                .and_then(|v| v.to_str());
+            assert_eq!(
+                value,
+                match key {
+                    "ORBIT_SERVER" => Some("ws://127.0.0.1:6868/ws"),
+                    "OPENAI_API_KEY" => Some("slot"),
+                    _ => None,
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_protocol::SandboxMode;
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
+    const KEYS: &[&str] = &[
+        "ORBIT_SYNC_PASSPHRASE",
+        "ORBIT_DEVICE_LINK_URI",
+        "ORBIT_PAIRING_SECRET",
+        "ORBIT_MCP_TOKEN",
+        "ORBIT_RELAY_URL",
+        "ORBIT_SERVER",
+        "ORBIT_UNKNOWN",
+        #[cfg(windows)]
+        "AWS_PROFILE",
+        #[cfg(windows)]
+        "GOOGLE_CLOUD_LOCATION",
+    ];
+    let exe = std::env::current_exe()?;
+    let args = [
+        "--exact",
+        "tests::session_children_exclude_inherited_credentials",
+    ];
+    match std::env::var("TEST_ENV_STAGE").as_deref() {
+        Ok("child") => {
+            for key in KEYS {
+                assert!(std::env::var_os(key).is_none(), "{key}");
+            }
+            assert_eq!(std::env::var("ORBIT_AGENT_ID").as_deref(), Ok("injected"));
+            return Ok(());
+        }
+        Ok("parent") => (),
+        _ => {
+            let mut cmd = std::process::Command::new(exe);
+            for key in KEYS {
+                cmd.env(key, "canary");
+            }
+            assert!(
+                cmd.args(args)
+                    .env("TEST_ENV_STAGE", "parent")
+                    .status()?
+                    .success()
+            );
+            return Ok(());
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    for mode in [
+        SandboxMode::Off,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::StrictReadOnly,
+    ] {
+        let policy = orbit_protocol::SandboxPolicy {
+            mode,
+            ..Default::default()
+        };
+        let mut cmd = tokio::process::Command::new(&exe);
+        #[cfg(windows)]
+        let plan = crate::sandbox::SandboxCommand::prepare_scoped(
+            exe.as_os_str(),
+            vec![],
+            dir.path(),
+            Some(&policy),
+            None,
+            (None, None),
+            Some(dir.path()),
+        )?;
+        #[cfg(windows)]
+        plan.apply_env(&mut cmd);
+        #[cfg(not(windows))]
+        let _ = (&dir, &policy);
+        crate::sandbox::scrub_session_env(&mut cmd);
+        cmd.args(args)
+            .env("TEST_ENV_STAGE", "child")
+            .env("ORBIT_AGENT_ID", "injected");
+        assert!(cmd.as_std_mut().status()?.success());
+
+        let pair = NativePtySystem::default().openpty(Default::default())?;
+        let mut cmd = CommandBuilder::new(&exe);
+        cmd.args(args);
+        cmd.cwd(dir.path());
+        crate::pty::scrub_pty_env(&mut cmd);
+        #[cfg(windows)]
+        for (key, value) in &plan.env {
+            cmd.env(key, value);
+        }
+        cmd.env("TEST_ENV_STAGE", "child");
+        cmd.env("ORBIT_AGENT_ID", "injected");
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let drain = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut seen = String::new();
+            let mut answered_dsr = false;
+            while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n]);
+                if !answered_dsr {
+                    seen.push_str(&chunk);
+                    if seen.contains("\x1b[6n") {
+                        // Windows ConPTY waits for a CPR reply to its initial DSR query.
+                        let _ = std::io::Write::write_all(&mut writer, b"\x1b[1;1R");
+                        let _ = std::io::Write::flush(&mut writer);
+                        answered_dsr = true;
+                    }
+                }
+            }
+            seen
+        });
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                drop(pair.master);
+                let captured = drain.join().unwrap_or_default();
+                panic!("PTY child timed out in mode {mode:?}; captured output: {captured:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(pair.master);
+        let captured = drain.join().unwrap_or_default();
+        assert!(
+            status.success(),
+            "PTY child failed in mode {mode:?} (exit {:?}); output: {captured:?}",
+            status.exit_code()
+        );
+    }
+    Ok(())
 }

@@ -165,6 +165,8 @@ fn is_usable_lan_ipv4(ip: &str) -> bool {
         && !is_tun_fake_ip
 }
 
+/// Legacy `ip -4 -o addr show` parser (kept for diagnostics / regression tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_linux_ip_addr_ipv4s(text: &str) -> Vec<String> {
     let mut ips = Vec::new();
     for line in text.lines() {
@@ -186,6 +188,8 @@ pub(crate) fn parse_linux_ip_addr_ipv4s(text: &str) -> Vec<String> {
     ips
 }
 
+/// Legacy macOS `ifconfig` parser (kept for diagnostics / regression tests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_macos_ifconfig_ipv4s(text: &str) -> Vec<String> {
     let mut ips = Vec::new();
     let mut current_iface: Option<&str> = None;
@@ -208,6 +212,48 @@ pub(crate) fn parse_macos_ifconfig_ipv4s(text: &str) -> Vec<String> {
     ips
 }
 
+/// Pure filter turning `(interface name, IPv4)` pairs into usable, de-duplicated LAN /
+/// Tailscale (`100.x`) addresses, skipping loopback, link-local, container / VM bridges and
+/// proxy TUN interfaces (shared by every OS via `if-addrs`).
+pub(crate) fn collect_lan_ipv4s_from_interfaces<'a>(
+    ifaces: impl IntoIterator<Item = (&'a str, std::net::Ipv4Addr)>,
+) -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    for (name, addr) in ifaces {
+        if is_ignored_lan_iface(name) {
+            continue;
+        }
+        let ip = addr.to_string();
+        if is_usable_lan_ipv4(&ip) && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+/// Enumerate operational IPv4 interfaces in-process (`getifaddrs` / `GetAdaptersAddresses`)
+/// with zero subprocesses, so Windows never flashes consoles and catches Tailscale / Wi-Fi /
+/// secondary NICs that `ip` / `ifconfig` subprocess parsing missed.
+fn enumerate_interface_lan_ipv4s() -> Vec<String> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let pairs: Vec<(String, std::net::Ipv4Addr)> = ifaces
+        .into_iter()
+        .filter(|iface| {
+            !matches!(
+                iface.oper_status,
+                if_addrs::IfOperStatus::Down | if_addrs::IfOperStatus::NotPresent
+            )
+        })
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(v4) => Some((iface.name, v4)),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect();
+    collect_lan_ipv4s_from_interfaces(pairs.iter().map(|(n, ip)| (n.as_str(), *ip)))
+}
+
 /// Auto-discover non-loopback LAN / Tailscale IPv4 WebSocket endpoints on the current host.
 pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
     let mut ips = Vec::new();
@@ -223,26 +269,10 @@ pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
         }
     }
 
-    // 2. Also scan `ip -4 -o addr show` (Linux) or `ifconfig` (macOS) for Tailscale (`100.x`) / secondary LANs
-    if let Ok(out) = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show"])
-        .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for ip in parse_linux_ip_addr_ipv4s(&text) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
-        }
-    } else if let Ok(out) = std::process::Command::new("ifconfig").output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for ip in parse_macos_ifconfig_ipv4s(&text) {
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
+    // 2. Enumerate all interfaces in-process for Tailscale (`100.x`) / secondary LANs.
+    for ip in enumerate_interface_lan_ipv4s() {
+        if !ips.contains(&ip) {
+            ips.push(ip);
         }
     }
 
@@ -349,6 +379,10 @@ pub struct DaemonRuntime {
     quota_refresh_lock: AsyncMutex<()>,
     cli_harness_update_lock: AsyncMutex<()>,
     pub(crate) upgrade_lock: AsyncMutex<()>,
+    /// Internal graceful-shutdown trigger fired by the authenticated loopback
+    /// `POST /internal/shutdown` RPC (Windows has no `SIGTERM`; `schtasks /End` and
+    /// `taskkill /F` would otherwise skip cursor flushing and resource cleanup).
+    pub(crate) graceful_shutdown: crate::server::GracefulShutdownTrigger,
 }
 
 fn open_signed_store(
@@ -482,6 +516,7 @@ impl DaemonRuntime {
     /// and tests). Call [`DaemonRuntime::activate_server`] after binding the TCP listener to start
     /// shim recovery, connected hosts, finish subscriptions, scheduler, and idle cleanup.
     pub async fn bootstrap(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
         ensure_private_dir(home_dir)?;
         ensure_private_dir(&home_dir.join("shims"))?;
         ensure_private_dir(&home_dir.join("runtime"))?;
@@ -489,16 +524,15 @@ impl DaemonRuntime {
 
         let keypair_path = home_dir.join("host-keypair.json");
         let keypair = if keypair_path.exists() {
+            crate::platform::harden_private_file(&keypair_path)?;
             let raw = std::fs::read_to_string(&keypair_path)?;
-            #[cfg(unix)]
-            crate::server::auth::enforce_unix_permissions(&keypair_path, 0o600)?;
             serde_json::from_str::<HostIdentityKeypair>(&raw)?
         } else {
             let generated = HostIdentityKeypair::generate()?;
             let raw = serde_json::to_string_pretty(&generated)?;
-            std::fs::write(&keypair_path, raw)?;
-            #[cfg(unix)]
-            crate::server::auth::enforce_unix_permissions(&keypair_path, 0o600)?;
+            // Temp file + 0600 / protected DACL + atomic rename (no readable window, no
+            // writing through a pre-planted symlink / junction).
+            crate::platform::write_private_file_atomic(&keypair_path, raw.as_bytes())?;
             generated
         };
 
@@ -689,7 +723,7 @@ impl DaemonRuntime {
             orchestrator.clone(),
             connected_hosts.clone(),
         );
-        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
+        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir)?;
         let account_login = crate::account_login::AccountLoginManager::new(home_dir);
         let task_router = crate::task_router::TaskRouterManager::open(home_dir);
         orchestrator
@@ -828,6 +862,7 @@ impl DaemonRuntime {
             quota_refresh_lock: AsyncMutex::new(()),
             cli_harness_update_lock: AsyncMutex::new(()),
             upgrade_lock: AsyncMutex::new(()),
+            graceful_shutdown: crate::server::GracefulShutdownTrigger::default(),
         }))
     }
 

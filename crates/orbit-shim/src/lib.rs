@@ -11,6 +11,7 @@ pub mod sandbox;
 mod client;
 mod frame;
 mod ledger;
+mod private;
 mod pty;
 mod stdio;
 mod transport;
@@ -42,7 +43,13 @@ pub use ledger::{
     read_control_response_ledger_file_strict_with_validator, read_verified_exit_ledger,
     remove_exit_ledger,
 };
-pub use process::{pid_file_path, set_test_parent_pid_watchdog};
+pub use private::{
+    atomic_replace_file, harden_private_dir, harden_private_file, reject_if_symlink,
+    strip_windows_verbatim_prefix,
+};
+pub use process::{is_pid_alive, pid_file_path, set_test_parent_pid_watchdog};
+#[cfg(windows)]
+pub use process::{windows_pid_confirmed_absent, windows_process_start};
 pub use sandbox::{SandboxProbeStatus, probe_sandbox_support};
 #[cfg(unix)]
 pub use transport::{MAX_UNIX_SOCKET_PATH_BYTES, validate_unix_socket_path_len};
@@ -75,14 +82,14 @@ pub async fn run_shim_with_bridge(
     }
     let mut early_cleanup = EarlyCleanupGuard(spec.cleanup_paths.clone());
     validate_spawn_spec(&spec)?;
-    let plan = sandbox::SandboxCommand::prepare_with_bridge(
+    let plan = sandbox::SandboxCommand::prepare_scoped(
         spec.program.as_ref(),
         spec.args.iter().map(Into::into).collect(),
         &spec.cwd,
         spec.sandbox.as_ref(),
         spec.egress_proxy_url.as_deref(),
-        bridge_socket,
-        bridge_exe,
+        (bridge_socket, bridge_exe),
+        spec.env.get("ORBIT_HOME").map(Path::new),
     )?;
     spec.program = plan
         .program
@@ -97,12 +104,17 @@ pub async fn run_shim_with_bridge(
         })
         .collect::<Result<_, _>>()?;
     #[cfg(windows)]
+    spec.env
+        .retain(|key, value| sandbox::trusted_session_value(key, value));
+    #[cfg(windows)]
     if spec
         .sandbox
         .as_ref()
         .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off)
     {
-        spec.env.retain(|k, _| !sandbox::sensitive_env(k));
+        // Explicit Orbit session variables come from the daemon. Keep filtering
+        // unrelated inherited secrets in the stdio and PTY command builders.
+        spec.env.retain(|key, _| sandbox::allowed_session_env(key));
     }
     spec.env.extend(plan.env);
     if let Some(path) = plan.profile {

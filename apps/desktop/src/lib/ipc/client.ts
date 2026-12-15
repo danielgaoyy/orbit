@@ -128,7 +128,57 @@ const runIdeMigration = async (
   return Array.isArray(res) ? (res as T.ExternalIdeMigrationItem[]) : [];
 };
 
+export interface InstallCliResult {
+  status?: "installed_and_added_to_path" | "already_on_path" | "installed_manual_path_required";
+  installed_path: string;
+  bin_dir: string;
+  already_on_path?: boolean;
+  added_to_path?: boolean;
+  restart_shell_required?: boolean;
+  message?: string;
+}
+
+export interface DesktopShellPrefs {
+  close_to_tray: boolean;
+  launch_at_login: boolean;
+  cli_on_path: boolean;
+  platform: string;
+}
+
+export interface LastUpdateStatus {
+  state: string;
+  from_version: string;
+  target_version: string;
+  package_kind: string;
+  message?: string | null;
+  updated_at_ms: number;
+}
+
+const mockShell: DesktopShellPrefs = {
+  close_to_tray: false, launch_at_login: false, cli_on_path: false, platform: "",
+};
+let mockFullscreen = false;
+
 export const orbitIpc = {
+  revealMainWindow: (): Promise<void> => invokeTauriOrFallback("reveal_main_window", () => undefined),
+  installCliToPath: (): Promise<InstallCliResult | string> => invokeTauriOrFallback<InstallCliResult | string>("install_cli_to_path", () => {
+    mockShell.cli_on_path = true;
+    return { status: "already_on_path", installed_path: "~/.local/bin/orbit", bin_dir: "~/.local/bin" };
+  }),
+  getDesktopShellPrefs: (): Promise<DesktopShellPrefs> =>
+    invokeTauriOrFallback("get_desktop_shell_prefs", () => ({ ...mockShell })),
+  setDesktopShellPrefs: (args: { closeToTray?: boolean; launchAtLogin?: boolean }): Promise<DesktopShellPrefs> =>
+    invokeTauriOrFallback("set_desktop_shell_prefs", () => {
+      mockShell.close_to_tray = args.closeToTray ?? mockShell.close_to_tray;
+      mockShell.launch_at_login = args.launchAtLogin ?? mockShell.launch_at_login;
+      return { ...mockShell };
+    }, args),
+  getLastUpdateStatus: (): Promise<LastUpdateStatus | null> =>
+    invokeTauriOrFallback("get_last_update_status", () => null),
+  toggleWindowFullscreen: (): Promise<boolean> =>
+    invokeTauriOrFallback("toggle_window_fullscreen", () => (mockFullscreen = !mockFullscreen)),
+  openSystemMicrophoneSettings: (): Promise<void> =>
+    invokeTauriOrFallback("open_system_microphone_settings", () => undefined),
   async subscribe(onNotification: (ev: T.CoreNotification) => void): Promise<void> {
     await transport()?.subscribe(onNotification);
   },
@@ -248,6 +298,8 @@ export const orbitIpc = {
   reorderPinnedAgents: (orderedKeys: string[]): Promise<string[]> => invokeTry("reorder_pinned_agents", () => orderedKeys, { orderedKeys }),
   inspectGitRepos: (hostId: string, path: string, extraDirs?: string[]): Promise<T.GitReposInspectionView> =>
     invokeOrFallback("inspect_git_repos", () => ({ path, is_git_repo: false, git_branch: null, nested_git_repos: [] }), { hostId, path, extraDirs: extraDirs ?? [] }),
+  resolveHostHomeDir: (hostId: string): Promise<string | null> =>
+    invokeNullable<string>("resolve_host_home_dir", { hostId }),
   listDirectory: (hostId: string, path: string | null): Promise<void> => invokeVoid("list_directory", { hostId, path }),
   removeHost: hostVoid("remove_host"),
   updateHostRelay: (hostId: string, relayUrl: string | null): Promise<void> => invokeVoid("update_host_relay", { hostId, relayUrl }),
@@ -561,9 +613,12 @@ export const orbitIpc = {
   unsubscribeTerminalBinary: async (subscriptionId: string): Promise<void> => {
     if (transport() && subscriptionId) await invoke<void>("unsubscribe_terminal_binary", { subscriptionId });
   },
-  ensureTerminalSlot: (hostId: string, terminalId: string): Promise<number | null> => invokeNullable("ensure_terminal_slot", { hostId, terminalId }),
-  writeTerminalInput: (hostId: string, terminalId: string, data: string): Promise<void> => invokeVoid("write_terminal_input", { hostId, terminalId, data }),
-  sendTerminalInputSlot: (hostId: string, slot: number, data: string): Promise<void> => invokeVoid("send_terminal_input_slot", { hostId, slot, data }),
+  ensureTerminalSlot: (hostId: string, terminalId: string): Promise<number | null> =>
+    isTauriRuntime()
+      ? invokeRequired<number>("ensure_terminal_slot", { hostId, terminalId })
+      : invokeNullable("ensure_terminal_slot", { hostId, terminalId }),
+  writeTerminalInput: (hostId: string, terminalId: string, data: string): Promise<void> => invokeRequired<void>("write_terminal_input", { hostId, terminalId, data }),
+  sendTerminalInputSlot: (hostId: string, slot: number, data: string): Promise<void> => invokeRequired<void>("send_terminal_input_slot", { hostId, slot, data }),
   resizeTerminal: (hostId: string, cols: number, rows: number, terminalId?: string | null): Promise<void> =>
     invokeVoid("resize_terminal", { hostId, cols, rows, terminalId: terminalId ?? null }),
   resizeTerminalSlot: (hostId: string, slot: number, cols: number, rows: number): Promise<void> =>
@@ -572,6 +627,8 @@ export const orbitIpc = {
     invokeNullable("open_detached_terminal_window", { hostId, terminalId, title, cwd: cwd ?? null }),
   reattachDetachedTerminal: (hostId: string, terminalId: string, title: string, cwd?: string): Promise<void> =>
     invokeVoid("reattach_detached_terminal", { hostId, terminalId, title, cwd: cwd ?? null }),
+  ackTerminalReattach: (requestId: string, ok: boolean, error?: string | null): Promise<void> =>
+    invokeTauriVoid("ack_terminal_reattach", { requestId, ok, error: error ?? null }),
   onReattachTerminal: (handler: (payload: T.ReattachTerminalEvent) => void): Promise<() => void> => listenTauri("orbit://reattach-terminal", handler),
   listSshHosts: (): Promise<T.SshHostItem[]> => invokeArray("list_ssh_hosts"),
   listExternalEditors: (): Promise<T.ExternalEditorInfo[]> =>

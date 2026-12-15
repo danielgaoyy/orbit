@@ -1901,11 +1901,14 @@ impl AgyActorState {
                 .active_turn_id
                 .clone()
                 .or_else(|| self.autonomous_turn_id.clone());
+            let extra_plan_roots =
+                crate::plan_approval::extra_plan_roots_from_session_env(&self.cfg.extra_env);
             handle_acp_permission_request(
                 &val,
                 &self.mode,
                 &self.cfg.cwd,
                 self.cfg.attachments_dir.as_deref(),
+                &extra_plan_roots,
                 &effective_tid,
                 self.core.pending_frame_boundary,
                 &self.shim,

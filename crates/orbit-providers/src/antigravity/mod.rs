@@ -7,6 +7,7 @@ mod subagents;
 #[cfg(test)]
 mod tests;
 mod transcript;
+pub use transcript::install_log_opener;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -47,16 +48,15 @@ use actor::run_agy_actor;
 use actor::run_agy_actor_with_readiness;
 use maintenance::*;
 #[cfg(test)]
-use probes::{
-    acquire_agy_probe_file_lock, probe_antigravity_models_with_config,
-    probe_antigravity_quota_with_config, resolve_agy_wire_model_id,
-};
+use probes::{acquire_agy_probe_file_lock, resolve_agy_wire_model_id};
 use probes::{
     agy_model_lacks_effort, build_agy_model_config_requests, normalize_agy_base_model_id,
     parse_agy_config_option_value, resolve_agy_data_dir_with_extra_env,
     resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix, sync_agy_config_options,
     truncate_preview,
 };
+#[cfg(all(test, unix))]
+use probes::{probe_antigravity_models_with_config, probe_antigravity_quota_with_config};
 use subagents::*;
 use transcript::*;
 
@@ -117,13 +117,16 @@ pub async fn spawn_antigravity_session(
         let mut env = build_agy_launch_env(&cfg);
         env.remove("ORBIT_AGY_GEMINI_DIR");
 
+        let launch = crate::resolve_executable_for_launch(&cfg.executable);
+        let final_args = launch.build_checked_args(&args)?;
+
         let spec = ShimSpawnSpec {
             sandbox: cfg.sandbox.clone(),
             egress_proxy_url: None,
             shim_id: format!("agy_{}", cfg.agent_id),
             mode: ShimMode::Stdio,
-            program: cfg.executable.to_string_lossy().to_string(),
-            args,
+            program: launch.program.to_string_lossy().to_string(),
+            args: final_args,
             cwd: cfg.cwd.clone(),
             env,
             cleanup_paths: Vec::new(),
@@ -1841,6 +1844,7 @@ async fn handle_acp_permission_request(
     mode: &SessionMode,
     workspace_cwd: &Path,
     attachments_dir: Option<&Path>,
+    extra_plan_roots: &[std::path::PathBuf],
     active_turn_id: &Option<String>,
     frame_seq: Option<u64>,
     shim: &orbit_shim::ShimClient,
@@ -1901,12 +1905,14 @@ async fn handle_acp_permission_request(
         return;
     }
 
-    let plan_approval = crate::plan_approval::extract_plan_approval_from_acp_tool_call(
-        tool_call,
-        mode,
-        workspace_cwd,
-        "antigravity_plan",
-    );
+    let plan_approval =
+        crate::plan_approval::extract_plan_approval_from_acp_tool_call_with_extra_roots(
+            tool_call,
+            mode,
+            workspace_cwd,
+            "antigravity_plan",
+            extra_plan_roots,
+        );
 
     // Auto-approve logic for staged attachment reads, `FullAccess`, or native file edits in `AcceptEdits`.
     // Plan approval gates always require explicit human review.

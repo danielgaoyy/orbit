@@ -427,9 +427,9 @@ pub async fn probe_pi_models(executable: Option<&Path>) -> ProviderModelCatalog 
     let Some(exe) = executable else {
         return fallback_pi_models();
     };
-    let mut cmd = crate::headless_tokio_command(exe);
-    cmd.arg("--list-models")
-        .stdin(std::process::Stdio::null())
+    let launch = crate::resolve_executable_for_launch(exe);
+    let mut cmd = launch.to_tokio_command(&["--list-models".to_string()]);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -461,11 +461,11 @@ pub fn pi_thinking_level(effort: ReasoningEffort) -> &'static str {
     }
 }
 
-fn build_pi_spawn_spec(
+fn try_build_pi_spawn_spec(
     cfg: &SessionLaunchConfig,
     include_resume: bool,
     mcp_config_path: Option<&Path>,
-) -> ShimSpawnSpec {
+) -> Result<ShimSpawnSpec, String> {
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
 
     if include_resume
@@ -526,17 +526,29 @@ fn build_pi_spawn_spec(
         cleanup_paths.push(path.to_path_buf());
     }
 
-    ShimSpawnSpec {
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let final_args = launch.build_checked_args(&args)?;
+
+    Ok(ShimSpawnSpec {
         sandbox: cfg.sandbox.clone(),
         egress_proxy_url: None,
         shim_id: format!("pi_{}", cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths,
-    }
+    })
+}
+
+#[cfg(test)]
+fn build_pi_spawn_spec(
+    cfg: &SessionLaunchConfig,
+    include_resume: bool,
+    mcp_config_path: Option<&Path>,
+) -> ShimSpawnSpec {
+    try_build_pi_spawn_spec(cfg, include_resume, mcp_config_path).expect("valid pi spawn spec")
 }
 
 pub async fn spawn_pi_session(cfg: SessionLaunchConfig) -> Result<ProviderSessionHandle, String> {
@@ -558,7 +570,7 @@ pub async fn spawn_pi_session(cfg: SessionLaunchConfig) -> Result<ProviderSessio
             )?),
             None => None,
         };
-        let spec = build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()));
+        let spec = try_build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()))?;
         let fresh = spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
             .await
             .map_err(|e| format!("failed to spawn pi shim: {e}"))?;
@@ -1658,11 +1670,24 @@ async fn run_pi_actor_with_readiness(
                     }
                     None => None,
                 };
-                let fresh_spec = build_pi_spawn_spec(
+                let fresh_spec = match try_build_pi_spawn_spec(
                     &cfg,
                     false,
                     fresh_mcp_guard.as_ref().and_then(|g| g.path()),
-                );
+                ) {
+                    Ok(spec) => spec,
+                    Err(e) => {
+                        let _ = evt_tx
+                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
+                                message: format!(
+                                    "Pi startup failed: {first_err} (fresh launch spec failed: {e})"
+                                ),
+                                recoverable: false,
+                            }))
+                            .await;
+                        return;
+                    }
+                };
                 match spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &fresh_spec).await {
                     Ok(mut fresh_shim) => {
                         if let Some(ref mut guard) = fresh_mcp_guard {
@@ -4926,5 +4951,83 @@ openai     gpt-5-mini                128K     16K      no        yes
         assert!(!cat.models[1].thinking_options.is_empty());
         assert_eq!(cat.models[2].id, "openai/gpt-5-mini");
         assert!(cat.models[2].thinking_options.is_empty());
+    }
+
+    #[test]
+    fn try_build_pi_spawn_spec_unwraps_node_cmd_for_multiline_prompt_and_rejects_raw_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_pi_win_launch_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(dir.join("node_modules/@mariozechner/pi-coding-agent/dist"))
+            .expect("mkdir");
+        let node_exe = dir.join("node.exe");
+        let cli_js = dir.join("node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+        let pi_cmd = dir.join("pi.cmd");
+        let raw_batch = dir.join("pi-raw.cmd");
+        std::fs::write(&node_exe, "MZ").expect("write node.exe");
+        std::fs::write(&cli_js, "console.log('pi');").expect("write cli.js");
+        std::fs::write(
+            &pi_cmd,
+            "@ECHO off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\@mariozechner\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
+        )
+        .expect("write pi.cmd");
+        std::fs::write(&raw_batch, "@echo off\r\necho custom %*\r\n").expect("write pi-raw.cmd");
+
+        let mut cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_pi_win".into(),
+            provider: ProviderKind::Pi,
+            executable: pi_cmd,
+            orbit_exe: PathBuf::from("orbit"),
+            shim_socket: dir.join("pi.sock"),
+            runtime_dir: dir.clone(),
+            cwd: dir.clone(),
+            extra_dirs: Vec::new(),
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: Some("Line 1\nLine 2\r\nLine 3".into()),
+            extra_env: HashMap::new(),
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: Vec::new(),
+            persisted_deferred_prompts: Vec::new(),
+            persisted_settled_turn_ids: HashSet::new(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: Vec::new(),
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+
+        // 1. Standard npm `.cmd` shim unwraps to `node.exe` and accepts multiline system prompt
+        let spec = try_build_pi_spawn_spec(&cfg, false, None).expect("unwrapped node spec");
+        assert_eq!(spec.program, node_exe.to_string_lossy());
+        assert_eq!(
+            spec.args.first().map(String::as_str),
+            Some(cli_js.to_string_lossy().as_ref())
+        );
+        assert!(spec.args.iter().any(|a| a == "Line 1\nLine 2\r\nLine 3"));
+
+        // 2. Non-Node raw `.cmd` returns an actionable error on multiline system prompt
+        cfg.executable = raw_batch;
+        let err = try_build_pi_spawn_spec(&cfg, false, None)
+            .expect_err("raw batch wrapper must reject multiline system prompt");
+        assert!(err.contains("cmd.exe"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

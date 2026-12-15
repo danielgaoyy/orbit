@@ -541,6 +541,9 @@ async fn spawn_claude_shim_and_init(
     }
     crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
 
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let final_args = launch.build_checked_args(&args)?;
+
     let cleanup_paths = mcp_path_opt
         .map(|p| vec![p.to_path_buf()])
         .unwrap_or_default();
@@ -549,8 +552,8 @@ async fn spawn_claude_shim_and_init(
         egress_proxy_url: None,
         shim_id: format!("claude_{}", cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths,
@@ -2269,12 +2272,15 @@ impl ClaudeActorState {
                     .active_turn_id
                     .clone()
                     .or_else(|| self.autonomous_wakeup_turn_id.clone());
-                handle_claude_control_request(
+                let extra_plan_roots =
+                    crate::plan_approval::extra_plan_roots_from_session_env(&self.cfg.extra_env);
+                handle_claude_control_request_with_extra_roots(
                     &val,
                     &self.current_mode,
                     &self.cfg.cwd,
                     self.last_plan_file_path.as_deref(),
                     self.last_assistant_text.as_deref(),
+                    &extra_plan_roots,
                     &effective_tid,
                     self.core.pending_frame_boundary,
                     &self.shim,
@@ -4590,6 +4596,7 @@ fn claude_mode_flag(mode: &SessionMode) -> &'static str {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_control_request(
     val: &Value,
@@ -4597,6 +4604,40 @@ async fn handle_claude_control_request(
     workspace_cwd: &Path,
     last_plan_file_path: Option<&str>,
     last_assistant_text: Option<&str>,
+    active_turn_id: &Option<String>,
+    frame_seq: Option<u64>,
+    shim: &orbit_shim::ShimClient,
+    pending_perms: &mut HashMap<String, PendingClaudePerm>,
+    pending_perm_order: &mut VecDeque<String>,
+    resolved_perms: &crate::driver::ResolvedPermissionTracker,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+) {
+    handle_claude_control_request_with_extra_roots(
+        val,
+        current_mode,
+        workspace_cwd,
+        last_plan_file_path,
+        last_assistant_text,
+        &[],
+        active_turn_id,
+        frame_seq,
+        shim,
+        pending_perms,
+        pending_perm_order,
+        resolved_perms,
+        evt_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_claude_control_request_with_extra_roots(
+    val: &Value,
+    current_mode: &SessionMode,
+    workspace_cwd: &Path,
+    last_plan_file_path: Option<&str>,
+    last_assistant_text: Option<&str>,
+    extra_plan_roots: &[PathBuf],
     active_turn_id: &Option<String>,
     frame_seq: Option<u64>,
     shim: &orbit_shim::ShimClient,
@@ -4729,11 +4770,12 @@ async fn handle_claude_control_request(
         Some("exit_plan_mode"),
     );
     if let Some(ref mut plan) = plan_approval {
-        crate::plan_approval::enrich_plan_payload(
+        crate::plan_approval::enrich_plan_payload_with_extra_roots(
             plan,
             workspace_cwd,
             last_plan_file_path,
             last_assistant_text,
+            extra_plan_roots,
         );
     }
 
@@ -5002,9 +5044,9 @@ pub async fn detect_claude_account_identity(
     }
 
     if let Some(exe) = executable {
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.args(["auth", "status"])
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["auth".to_string(), "status".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -6024,8 +6066,8 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args([
+        let launch = crate::resolve_executable_for_launch(executable);
+        let probe_args: Vec<String> = [
             "--output-format",
             "stream-json",
             "--verbose",
@@ -6034,12 +6076,16 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
             "--permission-prompt-tool",
             "stdio",
             "--no-session-persistence",
-        ])
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut cmd = launch.to_tokio_command(&probe_args);
+        cmd.env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
         crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
         let mut child = cmd.spawn().ok()?;
 
@@ -6090,9 +6136,9 @@ pub async fn probe_claude_models(executable: Option<&Path>) -> ProviderModelCata
         return live;
     }
     let ver = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.arg("--version")
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["--version".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

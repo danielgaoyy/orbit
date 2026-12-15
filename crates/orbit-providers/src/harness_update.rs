@@ -26,7 +26,7 @@ use crate::acp_registry::list_acp_agents;
 use crate::readiness::provider_hints;
 use crate::{
     default_executable_search_dirs, find_executable, find_provider_executable,
-    find_provider_executable_in, headless_tokio_command,
+    find_provider_executable_in,
 };
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -467,9 +467,9 @@ async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap:
 
 /// Run `<executable> --version` non-interactively with a strict timeout and bounded output capture.
 pub async fn probe_cli_version(executable: &Path) -> Option<String> {
-    let mut cmd = headless_tokio_command(executable);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
+    let launch = crate::resolve_executable_for_launch(executable);
+    let mut cmd = launch.to_tokio_command(&["--version".to_string()]);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -823,9 +823,9 @@ async fn execute_update_plan(
     plan: &ResolvedUpdatePlan,
 ) -> CliHarnessUpdateItemResult {
     let started = Instant::now();
-    let mut cmd = headless_tokio_command(&plan.program);
-    cmd.args(&plan.args)
-        .stdin(Stdio::null())
+    let launch = crate::resolve_executable_for_launch(&plan.program);
+    let mut cmd = launch.to_tokio_command(&plan.args);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

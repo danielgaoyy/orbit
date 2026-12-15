@@ -321,33 +321,44 @@ pub async fn probe_acp_provider_models(
     }
 }
 
-fn build_acp_spawn_spec(
+fn try_build_acp_spawn_spec(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,
-) -> ShimSpawnSpec {
+) -> Result<ShimSpawnSpec, String> {
     let args = override_args.unwrap_or_else(|| acp_spawn_args(cfg.provider, &cfg.executable));
     let mut env = cfg.extra_env.clone();
     env.insert("NO_COLOR".into(), "1".into());
     crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
 
-    ShimSpawnSpec {
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let final_args = launch.build_checked_args(&args)?;
+
+    Ok(ShimSpawnSpec {
         sandbox: cfg.sandbox.clone(),
         egress_proxy_url: None,
         shim_id: format!("{}_{}", cfg.provider.slug(), cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths: Vec::new(),
-    }
+    })
+}
+
+#[cfg(test)]
+fn build_acp_spawn_spec(
+    cfg: &SessionLaunchConfig,
+    override_args: Option<Vec<String>>,
+) -> ShimSpawnSpec {
+    try_build_acp_spawn_spec(cfg, override_args).expect("valid acp spawn spec")
 }
 
 pub(crate) async fn spawn_fresh_builtin_acp_shim(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,
 ) -> Result<ShimClient, String> {
-    let spec = build_acp_spawn_spec(cfg, override_args);
+    let spec = try_build_acp_spawn_spec(cfg, override_args)?;
     spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
         .await
         .map_err(|e| format!("failed to spawn {} shim: {e}", cfg.provider.display_name()))

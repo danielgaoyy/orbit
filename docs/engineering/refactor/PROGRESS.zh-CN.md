@@ -1901,3 +1901,16 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 | `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 1602–1620、1711–1737、3520–3550 | 选择主机和会话时切换侧栏的调用位置 |
 
 侧栏与提问测试首次运行同时遇到 Vite 文件监听资源不足。重跑 64/65，旧逻辑下目标标签为 null。修改后 65/65，快照上限仍为 100。跨主机临时 ID 映射另查，整套验证随模块执行。
+
+## 接手批次九十四 · 跨主机子会话的临时 ID
+
+两台主机可以使用相同的临时 ID。子会话所在主机确认 ID 时，原逻辑同时修改父会话 ID，恢复时标签被归属校验丢弃。分开判断父会话主机与目标主机，保留旧数据缺少主机字段时的处理。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `346adb6ad20a1e2ce58c71d37f55ef626a640d15` | 145–166、352–390、790–967 | 恢复校验、临时 ID 替换与缓存键、活动项、未读项联动 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `bfff25cbe318f6318b07d3a5189c927a4697fd5a` | 810–843、945–969 | 按归属分别更新父子与同伴字段 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `523cf12191ae192f420d931fa0ae5b40acbadbd7` | 1955–2036、2395–2432 | 核对子会话和同伴标签构造时的主机及 ID 来源 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `1888c686bdf5e83e79f2311b353ff8ca7c3dacc7` | 2347–2374 | 同 ID 两地确认，切回父会话并复核已关闭标签 |
+
+旧版 65/66，远端确认后切回父会话的活动标签为 null。修改后 66/66，Desktop TypeScript 和 git diff --check 通过。无协议或持久化格式调整，实际多机窗口交互仍待对照。

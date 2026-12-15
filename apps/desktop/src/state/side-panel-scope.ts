@@ -808,12 +808,14 @@ export function remapOptimisticSidePanelScopes(
   };
 
   const remapTab = (tab: SidePanelTab): SidePanelTab => {
-    const tabHost = tab.parentHostId ?? tab.hostId;
-    if (tabHost && tabHost !== hostId && tab.hostId !== hostId) return tab;
-    const nextAgentId = resolveId(tab.agentId);
-    const nextParentId = resolveId(tab.parentAgentId);
-    const nextChildId = tab.hostId === hostId ? resolveId(tab.childAgentId) : tab.childAgentId;
-    const nextPeerId = tab.hostId === hostId ? resolveId(tab.peerAgentId) : tab.peerAgentId;
+    const ownerHost = tab.parentHostId ?? tab.hostId;
+    const remapOwner = !ownerHost || ownerHost === hostId;
+    const remapTarget = tab.hostId === hostId;
+    if (!remapOwner && !remapTarget) return tab;
+    const nextAgentId = remapOwner ? resolveId(tab.agentId) : tab.agentId;
+    const nextParentId = remapOwner ? resolveId(tab.parentAgentId) : tab.parentAgentId;
+    const nextChildId = remapTarget ? resolveId(tab.childAgentId) : tab.childAgentId;
+    const nextPeerId = remapTarget ? resolveId(tab.peerAgentId) : tab.peerAgentId;
     if (
       nextAgentId === tab.agentId &&
       nextParentId === tab.parentAgentId &&

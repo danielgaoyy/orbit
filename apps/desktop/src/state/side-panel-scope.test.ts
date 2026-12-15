@@ -2343,3 +2343,32 @@ it("restores the oldest side question tab when leaving an uncached session at ca
   assert.equal(saved["host-a::agent-a"].tabs[0].title, "Question 0");
   assert.equal(saved["host-a::ag-0"], undefined);
 });
+
+it("remaps cross-host subagent IDs only on the host that confirmed the ID", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-b:opt_1", kind: "subagent", title: "Worker",
+    hostId: "host-b", parentHostId: "host-a", agentId: "opt_1",
+    parentAgentId: "opt_1", childAgentId: "opt_1",
+  };
+  const parent = "host-a::opt_1";
+  const live = makeBaseState({
+    selectedAgentId: "opt_1", sidePanelScopeKey: parent, sidePanelOpen: true,
+    sidePanelTabs: [child], activeSidePanelTabId: child.id,
+    sidePanelClosedTabs: [{ ...child, id: "tab:subagent:call:previous" }],
+  });
+  const cached = switchSidePanelScope(live, "host-b::agent-c");
+  const mapped = remapOptimisticSidePanelScopes(cached, "host-b", { opt_1: "remote" });
+  const restored = switchSidePanelScope(mapped, parent);
+  assert.equal(restored.activeSidePanelTabId, "tab:subagent:agent:host-b:remote");
+  for (const tab of [restored.sidePanelTabs[0], restored.sidePanelClosedTabs[0]]) {
+    assert.equal(sidePanelTabScopeKey(tab), parent);
+    assert.equal(tab.parentAgentId, "opt_1");
+    assert.equal(tab.childAgentId, "remote");
+  }
+
+  const local = remapOptimisticSidePanelScopes(live, "host-a", { opt_1: "local" });
+  assert.equal(local.sidePanelScopeKey, "host-a::local");
+  assert.equal(sidePanelTabScopeKey(local.sidePanelTabs[0]), "host-a::local");
+  assert.equal(local.sidePanelTabs[0].childAgentId, "opt_1");
+  assert.equal(local.activeSidePanelTabId, child.id);
+});

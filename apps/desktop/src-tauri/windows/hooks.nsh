@@ -19,8 +19,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro _ORBIT_SWEEP_OLD_SIDECARS preinstall_${__LINE__}
-
+  ; Never sweep orbit.exe.old.* or protected updater backups before installation succeeds.
   IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_preinstall_done
     Push $0
     Push $1
@@ -33,8 +32,9 @@
       ClearErrors
       Rename "$INSTDIR\orbit.exe" "$INSTDIR\orbit.exe.old.$1.$0.bak"
       IfErrors 0 _orbit_preinstall_renamed
-        DetailPrint "Orbit: could not retire $INSTDIR\orbit.exe aside before install; continuing with direct overwrite."
-        ClearErrors
+        Pop $1
+        Pop $0
+        Abort "Orbit Setup could not safely retire $INSTDIR\orbit.exe while upgrading. Close any conflicting tool locking orbit.exe and retry."
     _orbit_preinstall_renamed:
     Pop $1
     Pop $0

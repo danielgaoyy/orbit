@@ -94,7 +94,40 @@ if (tauriConfRaw) {
           }
         }
 
-        // 1b. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall and must NEVER use installer-only GetParameters/GetOptions.
+        // 1b. NSIS_HOOK_PREINSTALL must NEVER sweep sidecars before install succeeds, must abort on double rename failure,
+        // and hooks.nsh must NEVER match or delete protected `orbit.exe.txbackup.*` updater rollback copies (R1-R2 #4).
+        const preInstall = macroDefs.get("NSIS_HOOK_PREINSTALL");
+        if (preInstall) {
+          const activeLines = preInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
+          for (const entry of activeLines) {
+            if (/_ORBIT_SWEEP_OLD_SIDECARS/i.test(entry.trimmed) || /\bDelete\b.*orbit\.exe\.(?:old|txbackup)/i.test(entry.trimmed)) {
+              errors.push(
+                `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREINSTALL must not sweep retired sidecars before installation succeeds`,
+              );
+            }
+            if (/continuing with direct overwrite/i.test(entry.trimmed)) {
+              errors.push(
+                `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREINSTALL must Abort on double rename failure instead of continuing with direct overwrite`,
+              );
+            }
+          }
+          if (!activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREINSTALL must call Abort when both orbit.exe retirement renames fail`,
+            );
+          }
+        }
+        for (let i = 0; i < hookLines.length; i += 1) {
+          const trimmed = hookLines[i].trim();
+          if (!trimmed || trimmed.startsWith(";")) continue;
+          if (/txbackup/i.test(trimmed)) {
+            errors.push(
+              `${hooksRel}:${i + 1}: hooks.nsh must never match or delete protected orbit.exe.txbackup.* updater backups`,
+            );
+          }
+        }
+
+        // 1c. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall and must NEVER use installer-only GetParameters/GetOptions.
         const preUninstall = macroDefs.get("NSIS_HOOK_PREUNINSTALL");
         if (preUninstall) {
           const activeLines = preUninstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
@@ -222,6 +255,16 @@ if (ciYml) {
       ".github/workflows/ci.yml must not set unconditional `cancel-in-progress: true` (breaks main-branch Windows CI runs during release bumps)",
     );
   }
+  if (!ciYml.includes("cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --release")) {
+    errors.push(
+      ".github/workflows/ci.yml must validate Windows release-profile Tauri compilation (`cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --release`)",
+    );
+  }
+  if (!ciYml.includes("tauri bundle") || !ciYml.includes("nsis,msi")) {
+    errors.push(
+      ".github/workflows/ci.yml must validate unsigned Windows NSIS & MSI packaging in PR CI",
+    );
+  }
 }
 
 const releaseYml = readText(".github/workflows/release.yml");
@@ -283,6 +326,11 @@ if (winSmokePs1) {
   if (/(?<!@)\(\s*Get-(?:UninstallEntries|OrbitShortcuts)\s*\)\.Count/.test(smokeCode)) {
     errors.push(
       "scripts/windows-release-smoke.ps1 must wrap @(Get-UninstallEntries).Count / @(Get-OrbitShortcuts).Count for Set-StrictMode safety",
+    );
+  }
+  if (!smokeCode.includes("Get-ProcessCreationUnixSeconds") || !smokeCode.includes("Assert-RegisteredSupervisor")) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must verify daemon CreationDate against daemon.pid StartTime and validate registered supervisor XML",
     );
   }
 }

@@ -1665,3 +1665,17 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 42–60、2158–2188 | Provider 与富文本片段 |
 
 修改前重新打开看到 cleared，另一用例丢失 current answer。修改后侧提问 6 项通过，保留旧 daemon 忽略线程键的兼容处理。独立预热的回包顺序仍需验证。
+
+## 接手批次八十一 · 侧栏模型选择跟随标签所在主机
+
+模型设置只传递标签作用域，旧预热解析器却取主窗口当前主机和目录。改为复用面板作用域解析，先处理调用方明确指定的目标，再从对应标签和会话补全。提交、预热、恢复和重置使用同一解析器。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `88e6172ec46009734b5b6b38fa0ea2c54a225b5b` | 25–99、774–859、1033–1053 | 作用域与独立提交解析 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `ac1e09dfddf2ee3766215b58d470a407fe4dfbd4` | 35–94、773–838、1013–1027 | 统一目标与草稿路径 |
+| `apps/desktop/src/state/side-question.test.ts` | `820d6b792d8e4bde33f18dc1d0efea9f253e0e8f` | 192–205 | 标签 h1 与选中 h2 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 303–416、515–577、1234–1282 | 草稿切换、根会话、标签绑定 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 1014–1117 | 模型选择与继承 |
+
+修改前测到发往 h2 的预热。修改后 7 项通过，确认实际 IPC 发往 h1/a1、线程 t1 并保留目录末尾空格。后续核对不同模型的异步返回顺序。

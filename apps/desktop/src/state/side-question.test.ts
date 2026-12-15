@@ -188,3 +188,18 @@ it("loads prior history without losing a turn completed after the read started",
   assert.deepEqual(store.getState().sideQuestionsByScope[scope].map((e) => e.answer), ["saved", "current answer"]);
   assert.equal(store.getState().sideQuestionMetaByScope[scope].syncedParentSeq, 32);
 });
+
+it("targets the side tab's host, parent and directory when changing its model", async (t) => {
+  const store = setup();
+  store.setState((s) => ({
+    ...s, selectedHostId: "h2", selectedAgentId: "a2", selectedWorkspaceCwd: "/other",
+  }));
+  const warm = t.mock.method(orbitIpc, "warmSideSession");
+  store.setSideQuestionModelOverride({ provider: "pi", model: "model-a" }, scope);
+  const [request] = warm.mock.calls[0].arguments;
+  assert.equal(request.hostId, "h1");
+  assert.equal(request.agentId, "a1");
+  assert.equal(request.cwd, "/repo ");
+  assert.equal(request.threadKey, "t1");
+  assert.equal(request.model, "model-a");
+});

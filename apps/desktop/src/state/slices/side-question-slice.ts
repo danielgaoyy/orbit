@@ -14,6 +14,7 @@ import {
   collectSideQuestionsForBaseScope,
   createSideQuestionThreadKey,
   formatSideQuestionTabTitle,
+  parseSidePanelScopeKey,
   parseSideQuestionStateScopeKey,
   sideQuestionStateScopeKey,
   sideQuestionTabId,
@@ -45,44 +46,42 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     },
   ) {
     const snap = getState();
-    const hostId = targetOverride?.hostId ?? snap.selectedHostId;
-    const isDraft =
-      targetOverride?.isDraftNewSession !== undefined
-        ? targetOverride.isDraftNewSession
-        : targetOverride?.agentId !== undefined
-          ? !targetOverride.agentId
-          : snap.isDraftNewSession || !snap.selectedAgentId;
-    const agentId =
-      targetOverride?.agentId !== undefined
-        ? targetOverride.agentId
-        : isDraft
-          ? null
-          : snap.selectedAgentId;
+    const parsedOverride = scopeOverride ? parseSideQuestionStateScopeKey(scopeOverride) : null;
+    const owner = parseSidePanelScopeKey(parsedOverride?.baseScope);
+    const hostId = targetOverride?.hostId ?? owner?.hostId ?? snap.selectedHostId;
+    const selectedAgent = !snap.isDraftNewSession && hostId === snap.selectedHostId
+      ? snap.selectedAgentId
+      : null;
+    const scopedAgent = owner ? owner.agentId : selectedAgent;
+    const agentId = targetOverride?.isDraftNewSession
+      ? null
+      : targetOverride?.agentId !== undefined ? targetOverride.agentId : scopedAgent;
+    const isDraft = !agentId;
     const detail = hostId ? snap.hostDetails[hostId] : undefined;
     const currentAgent =
-      hostId && !isDraft && agentId
+      hostId && agentId
         ? detail?.agents.find((a) => a.agent_id === agentId) ??
           snap.stages[`${hostId}::${agentId}`]?.agent ??
           null
         : null;
-    const cwd =
-      currentAgent?.cwd ||
-      targetOverride?.cwd ||
-      snap.selectedWorkspaceCwd ||
-      "~";
-    const parsedOverride = scopeOverride ? parseSideQuestionStateScopeKey(scopeOverride) : null;
-    const baseScope =
-      parsedOverride?.baseScope ??
-      (hostId
-        ? isDraft || !agentId
-          ? `draft::${hostId}`
-          : `${hostId}::${agentId}`
-        : sideQuestionScopeKey(snap));
+    const baseScope = parsedOverride?.baseScope ?? sideQuestionScopeKey({
+      selectedHostId: hostId,
+      selectedAgentId: agentId,
+      isDraftNewSession: isDraft,
+    });
     const threadKey =
       targetOverride?.threadKey !== undefined
         ? (targetOverride.threadKey?.trim() || null)
         : (parsedOverride?.threadKey ?? null);
     const scope = sideQuestionStateScopeKey(baseScope, threadKey);
+    const cwd =
+      currentAgent?.cwd ||
+      targetOverride?.cwd ||
+      snap.sidePanelTabs.find((tab) =>
+        tab.kind === "side_question" && sideQuestionTabStateKey(tab) === scope
+      )?.cwd ||
+      (baseScope === sideQuestionScopeKey(snap) && snap.selectedWorkspaceCwd) ||
+      "~";
     const hostCard = hostId
       ? snap.fleet.hosts.find((h) => h.host_id === hostId) ?? detail?.host ?? null
       : null;
@@ -771,30 +770,24 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         forceFreshFork?: boolean;
       },
     ): Promise<void> {
-      const hostId = targetOverride?.hostId ?? getState().selectedHostId;
+      const resolved = resolveSideTarget(targetOverride?.scopeKey, targetOverride && {
+        hostId: targetOverride.hostId,
+        agentId: targetOverride.agentId,
+        isDraftNewSession: targetOverride.isDraftNewSession,
+        cwd: targetOverride.workspaceCwd,
+        threadKey: targetOverride.threadKey,
+      });
+      const {
+        snap, hostId, agentId: targetAgentId, isDraft, scope, threadKey, cwd, detail, currentAgent,
+      } = resolved;
       if (!hostId) {
         notifyToast(t("sideQuestion.connectHostFirst"));
         return;
       }
 
-      const isDraft = targetOverride ? targetOverride.isDraftNewSession : getState().isDraftNewSession;
-      const targetAgentId = targetOverride ? targetOverride.agentId : getState().selectedAgentId;
-      const baseScope =
-        targetOverride?.scopeKey
-          ? parseSideQuestionStateScopeKey(targetOverride.scopeKey).baseScope
-          : isDraft || !targetAgentId
-            ? `draft::${hostId}`
-            : `${hostId}::${targetAgentId}`;
-      const threadKey =
-        targetOverride?.threadKey !== undefined
-          ? (targetOverride.threadKey?.trim() || null)
-          : targetOverride?.scopeKey
-            ? parseSideQuestionStateScopeKey(targetOverride.scopeKey).threadKey
-            : null;
-      const scope = targetOverride?.scopeKey ?? sideQuestionStateScopeKey(baseScope, threadKey);
-      const pendingQuotes = getState().sideQuestionQuotesByScope[scope] ?? [];
-      const pendingAttachments = getState().sideQuestionAttachmentsByScope[scope] ?? [];
-      const rawDraftText = (rawQuestion ?? getState().sideQuestionDrafts[scope] ?? "").trim();
+      const pendingQuotes = snap.sideQuestionQuotesByScope[scope] ?? [];
+      const pendingAttachments = snap.sideQuestionAttachmentsByScope[scope] ?? [];
+      const rawDraftText = (rawQuestion ?? snap.sideQuestionDrafts[scope] ?? "").trim();
       const question =
         rawDraftText ||
         (pendingQuotes.length > 0
@@ -804,32 +797,22 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             : "");
       if (!question) return;
 
-      const isFirstTurnInThread = (getState().sideQuestionsByScope[scope]?.length ?? 0) === 0;
+      const isFirstTurnInThread = (snap.sideQuestionsByScope[scope]?.length ?? 0) === 0;
       const forceFreshFork =
         targetOverride?.forceFreshFork ?? Boolean(threadKey && isFirstTurnInThread);
 
-      const detail = getState().hostDetails[hostId];
-      const hostCard =
-        getState().fleet.hosts.find((h) => h.host_id === hostId) ?? detail?.host ?? null;
-      const supportsRichSide = Boolean(hostCard?.supports_rich_side_sessions);
-      const currentAgent =
-        !isDraft && targetAgentId
-          ? detail?.agents.find((a) => a.agent_id === targetAgentId) ??
-            getState().stages[`${hostId}::${targetAgentId}`]?.agent ??
-            null
-          : null;
-
-      const modelOverride = getState().sideQuestionModelOverrideByScope[scope] ?? null;
+      const supportsRichSide = Boolean(resolved.hostCard?.supports_rich_side_sessions);
+      const modelOverride = snap.sideQuestionModelOverrideByScope[scope] ?? null;
       const provider =
         modelOverride?.provider ??
         currentAgent?.provider ??
         targetOverride?.draftProvider ??
-        getState().draftProvider;
-      const draftModels = targetOverride?.draftModels ?? getState().draftModels;
+        snap.draftProvider;
+      const draftModels = targetOverride?.draftModels ?? snap.draftModels;
       const draftAcpAgentId =
         targetOverride?.draftAcpAgentId !== undefined
           ? targetOverride.draftAcpAgentId
-          : getState().draftAcpAgentId;
+          : snap.draftAcpAgentId;
       const acpAgentId = modelOverride
         ? (modelOverride.acpAgentId ?? null)
         : (currentAgent?.acp_agent_id ?? draftAcpAgentId ?? null);
@@ -838,12 +821,10 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         : (currentAgent?.model ?? draftModels[provider] ?? null);
       const effort = modelOverride
         ? (modelOverride.effort ?? null)
-        : (currentAgent?.effort ?? getState().draftEffort ?? null);
+        : (currentAgent?.effort ?? snap.draftEffort ?? null);
       const fastMode = modelOverride
         ? (modelOverride.fastMode ?? null)
-        : (currentAgent?.fast_mode ?? getState().draftFastMode ?? null);
-      const cwd =
-        currentAgent?.cwd || targetOverride?.workspaceCwd || getState().selectedWorkspaceCwd || "~";
+        : (currentAgent?.fast_mode ?? snap.draftFastMode ?? null);
       const providerLabel =
         !modelOverride && currentAgent?.provider_label
           ? currentAgent.provider_label
@@ -855,7 +836,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       // only compute client-side summary for legacy daemons without `supports_rich_side_sessions`.
       let contextSummary = "";
       if (!supportsRichSide) {
-        const gitReview = getState().gitReviews[`${hostId}::${cwd}`] ?? null;
+        const gitReview = snap.gitReviews[`${hostId}::${cwd}`] ?? null;
         const branchName =
           gitReview?.status?.branch ??
           detail?.workspaces.find((w) => w.cwd === cwd)?.git_branch ??
@@ -1035,7 +1016,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         const reqId = await orbitIpc.askSideQuestion(
           {
             hostId,
-            agentId: isDraft ? null : targetAgentId,
+            agentId: targetAgentId,
             cwd,
             threadKey,
             provider,

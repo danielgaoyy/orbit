@@ -2142,3 +2142,17 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 1704–1743 | PeerBridgeOpened 发送和 SSH 守卫保活 |
 
 定向 23 项通过。对端选择、超时参数与认证过程保持原样。后续核对两份 Hello 和直连解码逻辑，真实公网和 SSH 链路尚未作对照。
+
+## 接手批次一百零九 · 统一对端握手和直连收帧
+
+直连和中继复用同一份 Hello 构造逻辑，网格空值和首尾空格规则一致。直连在等待 Welcome 和在线收帧时均只接受文本 JSON 或带直连标识的 Zstd，并复用服务端标识。保留在线 Close 退出分支和中继独立的封装。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `959a00078fe69c79594c290b06f86066e8ee663e` | 23、337–380、399–425、484–503 | 原两处握手及直连解码 |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `1bea46b119fb4316465d3d2111516edbcf89d36d` | 21–25、315–338、368–391、404–434、484–493、556–608 | 共用构造与两个接收点，验证两种格式和不支持的输入 |
+| `crates/orbit-daemon/src/server/mod.rs` | `13325f288602c35480487c5580bfea71412b6c90` | 55–68、1082–1107 | 服务端直连帧头 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 109–149 | 直连和中继分开编码 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 3997–4067 | JSON、Zstd 和中继编解码契约 |
+
+连接模块 25 项通过，新增 2 项检查缺省、空白、具名网格的两种编码往返及直连解码范围。跨主机与中继端到端复验待汇总。

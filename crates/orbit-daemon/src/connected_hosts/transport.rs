@@ -20,7 +20,7 @@ use tokio_tungstenite::{
     },
 };
 
-const DIRECT_BIN_ZSTD_WIRE: u8 = 0x00;
+use crate::server::DIRECT_BIN_ZSTD_WIRE;
 
 pub(crate) struct SshForwardGuard {
     _child: tokio::process::Child,
@@ -312,6 +312,30 @@ pub(super) async fn connect_to_peer_daemon(
     Err(last_err)
 }
 
+fn peer_hello(self_host_id: &str, mesh_id: Option<&str>) -> WireMessage {
+    WireMessage::Hello {
+        client_id: format!("daemon-mesh-{self_host_id}"),
+        client_name: format!("Orbit Daemon Mesh ({self_host_id})"),
+        protocol_version: PROTOCOL_VERSION,
+        supports_zstd: true,
+        mesh_id: mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        mesh_hosts: None,
+    }
+}
+
+fn decode_direct_message(msg: TungMsg) -> Option<WireMessage> {
+    match msg {
+        TungMsg::Text(text) => WireMessage::from_json_str(&text).ok(),
+        TungMsg::Binary(frame) => {
+            WireMessage::decode_zstd(frame.strip_prefix(&[DIRECT_BIN_ZSTD_WIRE])?).ok()
+        }
+        _ => None,
+    }
+}
+
 async fn connect_direct_peer(
     ws_url: &str,
     pairing_secret: &str,
@@ -344,17 +368,7 @@ async fn connect_direct_peer(
     .await??;
     let (mut sink, mut stream) = ws.split();
 
-    let hello = WireMessage::Hello {
-        client_id: format!("daemon-mesh-{self_host_id}"),
-        client_name: format!("Orbit Daemon Mesh ({self_host_id})"),
-        protocol_version: PROTOCOL_VERSION,
-        supports_zstd: true,
-        mesh_id: mesh_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        mesh_hosts: None,
-    };
+    let hello = peer_hello(self_host_id, mesh_id);
     tokio::time::timeout(
         Duration::from_secs(5),
         sink.send(TungMsg::Text(hello.to_json_string()?.into())),
@@ -363,14 +377,7 @@ async fn connect_direct_peer(
 
     let host_info = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = stream.next().await {
-            let decoded = match msg {
-                TungMsg::Text(t) => WireMessage::from_json_str(&t).ok(),
-                TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
-                    WireMessage::decode_zstd(&b[1..]).ok()
-                }
-                _ => None,
-            };
-            if let Some(WireMessage::Welcome { host }) = decoded {
+            if let Some(WireMessage::Welcome { host }) = decode_direct_message(msg) {
                 return Some(host);
             }
         }
@@ -402,16 +409,9 @@ async fn connect_direct_peer(
                 _ = in_tx.closed() => break,
                 item = stream.next() => {
                     match item {
+                        Some(Ok(TungMsg::Close(_))) => break,
                         Some(Ok(msg)) => {
-                            let decoded = match msg {
-                                TungMsg::Text(t) => WireMessage::from_json_str(&t).ok(),
-                                TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
-                                    WireMessage::decode_zstd(&b[1..]).ok()
-                                }
-                                TungMsg::Close(_) => break,
-                                _ => None,
-                            };
-                            if let Some(wire) = decoded
+                            if let Some(wire) = decode_direct_message(msg)
                                 && in_tx.send(wire).await.is_err()
                             {
                                 break;
@@ -484,17 +484,7 @@ async fn connect_relay_peer(
     let chan = Arc::new(Mutex::new(hs.finalize(&msg2)?));
 
     // Send Hello inside E2EE channel
-    let hello = WireMessage::Hello {
-        client_id: format!("daemon-mesh-{self_host_id}"),
-        client_name: format!("Orbit Daemon Mesh ({self_host_id})"),
-        protocol_version: PROTOCOL_VERSION,
-        supports_zstd: true,
-        mesh_id: mesh_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        mesh_hosts: None,
-    };
+    let hello = peer_hello(self_host_id, mesh_id);
     let plain = hello.encode_e2ee(true)?;
     let ct = chan.lock().await.seal_record(&plain)?;
     tokio::time::timeout(
@@ -561,4 +551,58 @@ async fn connect_relay_peer(
     });
 
     Ok((*host_info, out_tx, in_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_hello_uses_the_same_identity_and_optional_mesh_on_both_transports() {
+        for (mesh, expected) in [(None, None), (Some(" "), None), (Some(" m "), Some("m"))] {
+            let hello = peer_hello("local", mesh);
+            let direct = WireMessage::from_json_str(&hello.to_json_string().expect("text"));
+            let relay = WireMessage::decode_e2ee(&hello.encode_e2ee(true).expect("compressed"));
+            for message in [direct.expect("direct"), relay.expect("relay")] {
+                assert!(matches!(
+                    message,
+                    WireMessage::Hello {
+                        client_id,
+                        client_name,
+                        protocol_version: PROTOCOL_VERSION,
+                        supports_zstd: true,
+                        mesh_id,
+                        mesh_hosts: None,
+                    } if client_id == "daemon-mesh-local"
+                        && client_name == "Orbit Daemon Mesh (local)"
+                        && mesh_id.as_deref() == expected
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_frames_accept_text_and_tagged_zstd_only() {
+        let wire = WireMessage::Pong { ts_ms: 17 };
+        let mut frame = vec![0x00];
+        frame.extend(wire.encode_zstd(3).expect("compress"));
+        for message in [
+            TungMsg::Text(wire.to_json_string().expect("text").into()),
+            TungMsg::Binary(frame.clone().into()),
+        ] {
+            assert!(matches!(
+                decode_direct_message(message),
+                Some(WireMessage::Pong { ts_ms: 17 })
+            ));
+        }
+        frame[0] = 0x01;
+        for message in [
+            TungMsg::Binary(frame.into()),
+            TungMsg::Binary(Vec::new().into()),
+            TungMsg::Text("invalid".into()),
+            TungMsg::Close(None),
+        ] {
+            assert!(decode_direct_message(message).is_none());
+        }
+    }
 }

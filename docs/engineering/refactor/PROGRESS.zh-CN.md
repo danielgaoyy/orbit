@@ -1986,3 +1986,28 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 WASM 都为 12,955,321 字节，SHA-256 `99975116ff713afac88ddeb5174f742acb3f883d4f8546249d2671d98398f3a7`。两个主题的空提问面板截图各 0 像素差。展开历史后浅色差 1,842 像素、深色差 1,832 像素，检查差异区域为结束后工具状态图标和文字高亮，深色另有少量标题边缘差异。4 条记录中仅流式记录的工具仍显示进行中。
 
 Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控制台错误）、Web 构建与在线离线配对界面（102 个缓存资源）、真实 Desktop demo 与 docs 21 页构建通过。文档索引、16 文件版本、Desktop / Windows / Mobile guard、Tauri fmt 通过。Vite 仍报告大分块，wasm-bindgen 提示缺少 target_features。Linux 缺少 GTK3 和 WebKitGTK，原生 Tauri Clippy 和测试由 CI 验证。模拟 IPC 不涵盖实机多机交互和能耗。
+
+## 接手批次九十八 · 跨主机 RPC 的等待项随调用释放
+
+本地对端上线超时的排查中，另用在线主机和容量 1 的发送通道复现两个请求登记问题。旧版发出后丢弃调用会残留等待项，同一连接同时使用相同请求 ID 时还会替换原来的接收者。改为在注册时取得等待项，调用结束或取消时同步清理。取出发送端后再交付回复，旧调用析构时保留同 ID 的新等待项。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 1–1705、1876–1896、2197–2199 | 注册、同步、状态广播、连接与请求生命周期，直连和中继收发及测试入口。与原始基线同 blob |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `0a7c197ded5df5cbcf8c64d55d36fcc175e221c2` | 19–40、70–75、858–874、893–907、926–932、994–1000、1035–1040、1871–1879 | 接入登记表，保留其余链路中的异步锁 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `c585d71551b59d9d2f4457eb37b1b1bec32ff090` | 1–68 | 每个连接单独登记，锁内仅修改映射，回复和批量释放在锁外 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `e99eab11f05611478a0f5c194f21a4cef99e1c2e` | 1–96 | 取消、并发重复 ID、旧请求结束后 ID 复用 |
+| `crates/orbit-daemon/src/tools/mod.rs` | `b59ac1a7edd3472565771977613a49f548cedb0e` | 920–1008 | 跨主机调用者 |
+| `crates/orbit-daemon/src/side_session.rs` | `3012a80ca20149ae6d255c7b6b072a4837e0df0e` | 135–185 | 对照取消时的同步清理 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 163–238 | 客户端请求与清理路径 |
+| `crates/orbit-client-core/src/app_core/rpc_mux.rs` | `934f56f50b473369471248c830bd9b682d4e5009` | 42–133 | 客户端请求复用与等待 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 548–560、682–706 | 测试消息类型 |
+| `crates/orbit-cli/tests/common/daemon.rs` | `bc12ba4595de2bed37b1e7ebbd6c2aa3015e1e1a` | 1–120、185–226、281–348 | 嵌入式守护进程、建链与等待上线 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 1996–2024、2411–2433、2534–2591 | 场景 15、16 建链位置 |
+| `crates/orbit-daemon/src/server/mod.rs` | `13325f288602c35480487c5580bfea71412b6c90` | 635–739 | 启动顺序 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 866–911 | 运行时初始化 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `1859a5a9c528a824ca94e800d4a38b70ce938206` | 261–328 | 对端握手路径 |
+
+`cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 通过 14 项（含 3 个新用例），`git diff --check` 通过。队列满时发送阶段可超时滞留，已单独复现，下一批处理。
+
+此前 `c4751b99` 的四线程 Rust 整仓三次依次为 1,965/1/10、1,965/1/10、1,966/0/10（通过、失败、忽略）。前两次分别为场景 16 和 15 等待对端上线 10 秒超时，独立复验 3/3、1/1，编排整组 20/20。上线失败发生在 RPC 之前，根因仍未确认。

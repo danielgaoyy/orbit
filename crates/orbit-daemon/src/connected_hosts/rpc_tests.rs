@@ -1,0 +1,96 @@
+use super::*;
+
+async fn online_peer() -> (
+    tempfile::TempDir,
+    Arc<ConnectedHostsManager>,
+    mpsc::Receiver<WireMessage>,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(OrbitStore::open(dir.path().join("orbit.sqlite")).expect("open"));
+    let manager = ConnectedHostsManager::new("local".into(), store);
+    let (tx, rx) = mpsc::channel(1);
+    manager.links.write().await.insert(
+        "registration".into(),
+        LiveHostLink {
+            mesh_id: "mesh".into(),
+            host_id: Some("peer".into()),
+            status: ConnectedHostStatus::Online,
+            last_error: None,
+            remote_info: None,
+            tx: Some(tx),
+            pending_rpcs: Default::default(),
+            abort_handle: None,
+        },
+    );
+    (dir, manager, rx)
+}
+
+async fn list_models(
+    manager: &ConnectedHostsManager,
+    request_id: Uuid,
+    timeout: Duration,
+) -> anyhow::Result<WireMessage> {
+    manager
+        .send_rpc_in_mesh(
+            "mesh",
+            "peer",
+            request_id,
+            WireMessage::ListModels { request_id },
+            timeout,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn dropping_a_sent_rpc_unregisters_its_waiter_immediately() {
+    let (_dir, manager, mut rx) = online_peer().await;
+    let id = Uuid::new_v4();
+    let mut rpc = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    assert!(futures_util::poll!(&mut rpc).is_pending());
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::ListModels { request_id }) if request_id == id)
+    );
+    let pending = Arc::clone(&manager.links.read().await["registration"].pending_rpcs);
+    assert_eq!(pending.len(), 1);
+    drop(rpc);
+    assert_eq!(pending.len(), 0);
+}
+
+#[tokio::test]
+async fn a_duplicate_request_cannot_replace_the_original_waiter() {
+    let (_dir, manager, mut rx) = online_peer().await;
+    let id = Uuid::new_v4();
+    let mut first = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(rx.try_recv().is_ok());
+    let mut duplicate = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    assert!(matches!(
+        futures_util::poll!(&mut duplicate),
+        std::task::Poll::Ready(Err(_))
+    ));
+    assert!(rx.try_recv().is_err());
+    let pending = Arc::clone(&manager.links.read().await["registration"].pending_rpcs);
+    let waiter = pending.take(id).expect("first waiter");
+    waiter.send(WireMessage::Pong { ts_ms: 12 }).expect("reply");
+    assert!(matches!(first.await, Ok(WireMessage::Pong { ts_ms: 12 })));
+}
+
+#[tokio::test]
+async fn finishing_an_old_rpc_keeps_a_new_waiter_with_the_same_id() {
+    let pending = PendingRpcs::default();
+    let id = Uuid::new_v4();
+    let old = pending.register(id).expect("first registration");
+    let sender = pending.take(id).expect("first waiter");
+    let mut next = pending.register(id).expect("reuse after reply");
+    drop(old);
+    assert!(sender.send(WireMessage::Pong { ts_ms: 1 }).is_err());
+    pending
+        .take(id)
+        .expect("new waiter")
+        .send(WireMessage::Pong { ts_ms: 2 })
+        .expect("second reply");
+    assert!(matches!(
+        next.reply.try_recv(),
+        Ok(WireMessage::Pong { ts_ms: 2 })
+    ));
+}

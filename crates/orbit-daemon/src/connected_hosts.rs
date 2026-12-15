@@ -19,7 +19,7 @@ use orbit_protocol::{
 };
 use orbit_relay_transport::{RelayConnector, RelayWsStream};
 use orbit_store::{DEFAULT_MESH_ID, OrbitStore, StoredConnectedHost};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -32,6 +32,10 @@ use tokio_tungstenite::{
 };
 use tracing::{info, warn};
 use uuid::Uuid;
+
+mod rpc;
+
+use rpc::PendingRpcs;
 
 const DIRECT_BIN_ZSTD_WIRE: u8 = 0x00;
 
@@ -66,7 +70,7 @@ struct LiveHostLink {
     last_error: Option<String>,
     remote_info: Option<HostInfo>,
     tx: Option<mpsc::Sender<WireMessage>>,
-    pending_rpcs: Arc<Mutex<HashMap<Uuid, oneshot::Sender<WireMessage>>>>,
+    pending_rpcs: Arc<PendingRpcs>,
     abort_handle: Option<AbortHandle>,
 }
 
@@ -854,23 +858,17 @@ impl ConnectedHostsManager {
             anyhow::bail!("RPC to connected host `{target_host_id}` timed out before send");
         }
 
-        let (resp_tx, resp_rx) = oneshot::channel();
-        pending_rpcs.lock().await.insert(request_id, resp_tx);
+        let mut rpc = pending_rpcs.register(request_id)?;
         if tx.send(msg).await.is_err() {
-            pending_rpcs.lock().await.remove(&request_id);
             anyhow::bail!("failed to send RPC to host `{target_host_id}`: link closed");
         }
 
-        match tokio::time::timeout(remaining_timeout, resp_rx).await {
+        match tokio::time::timeout(remaining_timeout, &mut rpc.reply).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => {
-                pending_rpcs.lock().await.remove(&request_id);
                 anyhow::bail!("connected host `{target_host_id}` disconnected before replying");
             }
-            Err(_) => {
-                pending_rpcs.lock().await.remove(&request_id);
-                anyhow::bail!("RPC to connected host `{target_host_id}` timed out");
-            }
+            Err(_) => anyhow::bail!("RPC to connected host `{target_host_id}` timed out"),
         }
     }
 
@@ -895,14 +893,14 @@ impl ConnectedHostsManager {
                     last_error: None,
                     remote_info: None,
                     tx: None,
-                    pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
+                    pending_rpcs: Arc::new(PendingRpcs::default()),
                     abort_handle: None,
                 },
             );
             return;
         }
 
-        let pending_rpcs = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpcs = Arc::new(PendingRpcs::default());
         let this = Arc::clone(self);
         let row_bg = row.clone();
         let pending_bg = Arc::clone(&pending_rpcs);
@@ -928,7 +926,7 @@ impl ConnectedHostsManager {
     async fn run_host_connection_loop(
         self: Arc<Self>,
         mut row: StoredConnectedHost,
-        pending_rpcs: Arc<Mutex<HashMap<Uuid, oneshot::Sender<WireMessage>>>>,
+        pending_rpcs: Arc<PendingRpcs>,
     ) {
         let mut backoff_secs = 1u64;
         loop {
@@ -996,7 +994,7 @@ impl ConnectedHostsManager {
                                 let Some(msg) = maybe_msg else { break; };
                                 last_inbound = tokio::time::Instant::now();
                                 if let Some(req_id) = extract_response_request_id(&msg)
-                                    && let Some(waiter) = pending_rpcs.lock().await.remove(&req_id)
+                                    && let Some(waiter) = pending_rpcs.take(req_id)
                                 {
                                     let _ = waiter.send(msg);
                                     continue;
@@ -1037,7 +1035,7 @@ impl ConnectedHostsManager {
                     }
 
                     // Drain failed RPC waiters on disconnect
-                    pending_rpcs.lock().await.clear();
+                    pending_rpcs.clear();
                     let _ = self
                         .remote_events_tx
                         .send(RemoteHostEvent::HostDisconnected {
@@ -1872,6 +1870,9 @@ async fn upgrade_single_saved_peer(
         ),
     }
 }
+
+#[cfg(test)]
+mod rpc_tests;
 
 #[cfg(test)]
 mod tests {

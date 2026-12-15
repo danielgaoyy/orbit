@@ -101,6 +101,7 @@ export const MediaPreviewModal = memo(function MediaPreviewModal() {
     return [
       {
         url,
+        previewUrl: target.previewUrl ?? null,
         label: displayName,
         path: target.path,
         hostId: target.hostId ?? undefined,

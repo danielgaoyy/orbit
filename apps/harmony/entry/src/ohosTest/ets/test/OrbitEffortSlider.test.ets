@@ -15,6 +15,7 @@ import {
   isHighIntensityEffortTier,
   isPeakHapticEffortStop,
   normalizeEffortSliderSlug,
+  resolveEffortCaptionBounds,
   resolveEffortFillWidthVp,
   resolveEffortThumbCenterXVp,
   resolveEffortVisualTier,
@@ -146,6 +147,20 @@ export default function orbitEffortSliderTest(): void {
       expect(isEffortStopCoveredByThumb(0, 6, 0, widthVp)).assertTrue();
       expect(isEffortStopCoveredByThumb(5, 6, 0, widthVp)).assertFalse();
       expect(isEffortStopCoveredByThumb(3, 6, 0.6, widthVp)).assertTrue();
+
+      // Non-overlapping 6-stop caption geometry across both narrow (204vp) and default (236vp) popovers
+      const widths: number[] = [204, 236];
+      for (let wi = 0; wi < widths.length; wi++) {
+        const w = widths[wi];
+        let prevRight = 0;
+        for (let i = 0; i < 6; i++) {
+          const bounds = resolveEffortCaptionBounds(i, 6, w, ORBIT_EFFORT_TRACK_INSET_VP);
+          expect(bounds.widthVp > 0).assertTrue();
+          expect(Math.abs(bounds.translateXVp - prevRight) < 0.001).assertTrue();
+          prevRight = bounds.translateXVp + bounds.widthVp;
+        }
+        expect(Math.abs(prevRight - w) < 0.001).assertTrue();
+      }
     });
 
     it('dispatches tick and sharp slider haptics cleanly', 0, () => {

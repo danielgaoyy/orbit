@@ -3,6 +3,53 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Compact static reactive-orchestration directive injected into Antigravity (`agy`) sessions
+/// with Orbit MCP enabled. Antigravity exposes external MCP tools lazily and writes server
+/// `instructions` to disk (`instructions.md`) rather than injecting them into context, so this
+/// static append ensures the model receives the same reactive no-polling contract as native
+/// Antigravity subagents without affecting Claude `/btw` prompt-cache parity, Codex
+/// `developer_instructions`, or generic ACP first-turn prompts.
+pub(crate) const ORBIT_MCP_REACTIVE_WAKEUP_PROMPT: &str = "\
+<orbit_mcp_orchestration>\n\
+Orbit MCP tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`) run subagents and peers asynchronously with durable finish notifications (`notify_on_finish: true` by default).\n\
+- NEVER poll `orbit_agent(action=\"status\")`, `orbit_agent(action=\"activity\")`, `orbit_agent(action=\"list\")`, or `workspace_peers` in a loop while waiting.\n\
+- After launching subagent(s), continue independent work or simply end your turn (call no more tools). Orbit will automatically wake this session with an `<orbit-system>` notification containing each child's result (or any permission request) as soon as it finishes.\n\
+- Finish notifications queue while your turn is active and deliver once your turn ends, so staying in a polling loop delays delivery.\n\
+- Only pass `wait=true` or call `orbit_agent(action=\"wait\")` when you explicitly need a blocking barrier inside the current turn.\n\
+</orbit_mcp_orchestration>";
+
+pub(crate) fn resolve_effective_system_prompt_append(
+    provider: ProviderKind,
+    mcp_enabled: bool,
+    is_personal_router: bool,
+    router_prompt: Option<String>,
+    profile_prompt: Option<String>,
+) -> Option<String> {
+    let base_prompt = if is_personal_router
+        && let Some(rp) = router_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        Some(rp.to_string())
+    } else if mcp_enabled && provider == ProviderKind::Antigravity {
+        Some(ORBIT_MCP_REACTIVE_WAKEUP_PROMPT.to_string())
+    } else {
+        None
+    };
+    match base_prompt {
+        Some(base) => match profile_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(prof) => Some(format!("{base}\n\n{prof}")),
+            None => Some(base),
+        },
+        None => profile_prompt,
+    }
+}
+
 pub(super) fn pending_attribution_journal_prefix(
     agent_id: &str,
     shim_generation_id: &str,
@@ -688,18 +735,20 @@ impl AgentOrchestrator {
             ),
         )
         .await?;
-        let mut effective_system_prompt = profile.and_then(|p| p.system_prompt_append);
-        if summary.is_personal_router()
+        let router_prompt = if summary.is_personal_router()
             && let Some(router) = self.personal_router().await
         {
-            let router_prompt = router.router_system_prompt_for_launch().await;
-            effective_system_prompt = Some(match effective_system_prompt {
-                Some(existing) if !existing.trim().is_empty() => {
-                    format!("{router_prompt}\n\n{}", existing.trim())
-                }
-                _ => router_prompt,
-            });
-        }
+            Some(router.router_system_prompt_for_launch().await)
+        } else {
+            None
+        };
+        let effective_system_prompt = resolve_effective_system_prompt_append(
+            summary.provider,
+            mcp_spec.is_some(),
+            summary.is_personal_router(),
+            router_prompt,
+            profile.and_then(|p| p.system_prompt_append),
+        );
         let persisted_active_turn_id_for_hydrate = persisted_active_turn_id.clone();
         let handle = Box::pin(spawn_provider_session(SessionLaunchConfig {
             sandbox: boundary.policy.clone(),

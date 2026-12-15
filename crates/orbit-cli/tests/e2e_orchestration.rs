@@ -14,9 +14,9 @@ use chrono::Utc;
 use common::{
     add_peer_and_wait_online, assert_wait, assert_wait_sync, connect_direct_daemon,
     create_agent_rpc_result, create_workspace_rpc_result, default_create_agent_request,
-    default_create_workspace_request, ensure_mock_claude_installed, exec_create_agent_tool,
-    exec_tool_ok, init_git_repo, member_spec_direct, new_temp_dir, start_relay_with_daemon,
-    wait_until_sync,
+    default_create_workspace_request, ensure_mock_antigravity_installed,
+    ensure_mock_claude_installed, exec_create_agent_tool, exec_tool_ok, init_git_repo,
+    member_spec_direct, new_temp_dir, start_relay_with_daemon, wait_until_sync,
 };
 use orbit_client_core::HostSessionHandle;
 use orbit_daemon::spawn_embedded_daemon;
@@ -2914,6 +2914,232 @@ async fn scenario_17_resume_errored_subagent_no_stale_error_echo_and_wait_barrie
     }
 
     drop(client_a);
+}
+
+// ============================================================================
+// Scenario 18: Antigravity Parent Reactive Subagent Wakeup & Anti-Polling Guard
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_18_antigravity_reactive_subagent_wakeup_and_anti_polling() {
+    ensure_mock_antigravity_installed();
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("s18");
+    let repo = new_temp_dir("s18_repo");
+    init_git_repo(&repo);
+
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("daemon");
+    let client = connect_direct_daemon(addr, &rt).await;
+
+    // 1. Launch an Antigravity parent session with a held turn (`WAIT_FILE`) so we verify BOTH:
+    //    (a) static reactive `<orbit_mcp_orchestration>` injection via `_meta.antigravity.systemPrompt.append`, AND
+    //    (b) real queue-and-resume delivery: a child finishing while the parent's turn is active queues
+    //        cleanly and wakes Antigravity via ACP `session/prompt` once the parent ends its turn!
+    let release_file = home.join("release_agy_parent_turn");
+    let mut parent_req = default_create_agent_request(
+        repo.to_string_lossy().as_ref(),
+        ProviderKind::Antigravity,
+        format!(
+            "WAIT_FILE={} ECHO=AGY_HELD_TURN",
+            release_file.to_string_lossy()
+        ),
+    );
+    parent_req.mode = SessionMode::FullAccess;
+    let parent = create_agent_rpc_result(&client, parent_req, Duration::from_secs(20))
+        .await
+        .expect("create antigravity parent");
+
+    let trace_path = repo.join(".mock_acp_trace.jsonl");
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            std::fs::read_to_string(&trace_path)
+                .map(|raw| raw.contains("\"session/new\"") && raw.contains("\"session/prompt\""))
+                .unwrap_or(false)
+                && rt
+                    .store
+                    .get_agent(&parent.agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| matches!(a.status, AgentStatus::Running { .. }))
+        },
+        "antigravity parent must open session and hold active turn",
+    )
+    .await;
+
+    let trace_raw = std::fs::read_to_string(&trace_path).expect("read mock acp trace");
+    let session_new_meta = trace_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v.get("method").and_then(Value::as_str) == Some("session/new"))
+        .and_then(|v| v.get("meta").cloned())
+        .expect("session/new trace must carry _meta");
+    let appended = session_new_meta
+        .pointer("/antigravity/systemPrompt/append")
+        .and_then(Value::as_str)
+        .expect("antigravity systemPrompt.append must be present");
+    assert!(
+        appended.contains("<orbit_mcp_orchestration>") && appended.contains("NEVER poll"),
+        "unexpected Antigravity systemPrompt.append: {appended}"
+    );
+
+    // 2. While Antigravity's turn is active, dispatch an async child worker (`notify_on_finish=true`)
+    //    and confirm non-polling `next_step` guidance is returned immediately.
+    let spawn = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": repo.to_string_lossy(),
+            "title": "S18 Child Worker",
+            "initial_prompt": "[MOCK:DELAY_ECHO] DELAY_MS=1800 TEXT=NOTIFY_TAG=S18_CHILD_DONE"
+        }),
+    )
+    .await;
+    assert!(!spawn.is_error, "create_agent failed: {}", spawn.text);
+    assert_eq!(spawn.structured["notify_on_finish"], json!(true));
+    assert!(
+        spawn.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll") && s.contains("end your turn")),
+        "expected reactive next_step on create_agent: {}",
+        spawn.text
+    );
+    let child_id = spawn.structured["agent_id"]
+        .as_str()
+        .expect("child agent_id")
+        .to_string();
+
+    // 3. Repeated active status/activity/list checks while the child runs escalate to `polling_detected: true`.
+    let poll1 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": child_id }),
+    )
+    .await;
+    assert!(!poll1.is_error);
+    assert_eq!(poll1.structured["notify_on_finish"], json!(true));
+    assert!(poll1.structured.get("polling_detected").is_none());
+
+    let poll2 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "orbit_agent",
+        json!({ "action": "activity", "agent_id": child_id }),
+    )
+    .await;
+    assert!(!poll2.is_error);
+    assert_eq!(poll2.structured["polling_detected"], json!(true));
+    assert_eq!(poll2.structured["poll_count"], json!(2));
+    assert!(
+        poll2.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("STOP POLLING"))
+    );
+
+    let poll3 = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "orbit_agent",
+        json!({ "action": "list", "workspace_id": parent.workspace_id }),
+    )
+    .await;
+    assert!(!poll3.is_error);
+    assert_eq!(poll3.structured["notify_on_finish"], json!(true));
+    assert_eq!(poll3.structured["polling_detected"], json!(true));
+    assert_eq!(poll3.structured["poll_count"], json!(3));
+
+    // 4. Wait until the child completes and queues its finish notification while the Antigravity
+    //    parent's turn is STILL held active, proving notifications queue non-destructively until turn end.
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let child_idle = rt
+                .store
+                .get_agent(&child_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle));
+            let has_finish_msg = rt
+                .store
+                .fetch_timeline_since(&parent.agent_id, 0, 500)
+                .map(|(evs, _)| {
+                    evs.iter().any(|ev| {
+                        matches!(
+                            &ev.payload,
+                            TimelinePayload::AgentMessage {
+                                kind: AgentMessageKind::FinishNotification,
+                                source_agent_id: Some(src),
+                                text,
+                                ..
+                            } if src == &child_id && text.contains("S18_CHILD_DONE")
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            child_idle && has_finish_msg
+        },
+        "child must complete and enqueue finish notification during held parent turn",
+    )
+    .await;
+
+    // 5. Release the held Antigravity parent turn: Orbit must automatically drain the queued finish
+    //    notification into Antigravity via ACP `session/prompt`, and Antigravity must process & reply.
+    std::fs::write(&release_file, "release\n").expect("release held parent turn");
+
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let trace_has_wakeup = std::fs::read_to_string(&trace_path)
+                .map(|raw| {
+                    raw.lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .any(|v| {
+                            v.get("method").and_then(Value::as_str) == Some("session/prompt")
+                                && v.get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|t| t.contains("S18_CHILD_DONE"))
+                        })
+                })
+                .unwrap_or(false);
+            let parent_replied_wakeup = rt
+                .store
+                .last_assistant_message_text(&parent.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|t| t.contains("REPLY=S18_CHILD_DONE"));
+            let parent_settled = rt
+                .store
+                .get_agent(&parent.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle));
+            let no_subs = !rt
+                .store
+                .has_finish_subscriptions_for_caller(&parent.agent_id)
+                .unwrap_or(true);
+            trace_has_wakeup && parent_replied_wakeup && parent_settled && no_subs
+        },
+        "antigravity parent must receive queued finish wakeup over ACP and reply once turn ends",
+    )
+    .await;
+
+    // 6. After child settlement, inspecting status emits zero polling warnings.
+    let settled = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": child_id }),
+    )
+    .await;
+    assert!(!settled.is_error);
+    assert!(settled.structured.get("polling_detected").is_none());
+    assert!(settled.structured.get("next_step").is_none());
+
+    drop(client);
 }
 
 #[path = "plugins/lifecycle.rs"]

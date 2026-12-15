@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Download,
@@ -15,12 +15,15 @@ import {
 } from "lucide-react";
 import { SimpleTooltip } from "@/components/ui/overlays";
 import { downloadMediaFile } from "@/lib/download-media";
+import { useI18n } from "@/lib/i18n";
 import {
   base64ToBlobUrl,
   basenameOfPath,
+  buildMediaVariantUrl,
   defaultMimeForMedia,
   formatMediaDuration,
   formatTimestampCitation,
+  isLoopbackMediaUrl,
 } from "@/lib/media-utils";
 import { orbitIpc } from "@/lib/orbit-ipc";
 import { isLocalHostCard } from "@/lib/projects";
@@ -65,6 +68,7 @@ export const MediaPlayer = memo(function MediaPlayer({
   onOpenInSidePanel,
   className,
 }: MediaPlayerProps) {
+  const { t } = useI18n();
   const isLocalHost = useOrbitSelector((s) => {
     const host = hostId ? s.hostDetails[hostId]?.host : null;
     return host ? isLocalHostCard(host) : false;
@@ -72,7 +76,9 @@ export const MediaPlayer = memo(function MediaPlayer({
 
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const justCitedTimerRef = useRef<number | null>(null);
+  const pendingResumeRef = useRef<{ time: number; resume: boolean } | null>(null);
   const [ownedBlobUrl, setOwnedBlobUrl] = useState<string | null>(null);
+  const [streamQuality, setStreamQuality] = useState<"fast" | "original">("fast");
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -94,6 +100,8 @@ export const MediaPlayer = memo(function MediaPlayer({
     setMediaError(null);
     setScrubbing(false);
     setVolumeScrubbing(false);
+    setStreamQuality("fast");
+    pendingResumeRef.current = null;
 
     if (sourceUrl || !base64Content || truncated) {
       setOwnedBlobUrl(null);
@@ -118,6 +126,33 @@ export const MediaPlayer = memo(function MediaPlayer({
   }, [sourceUrl, base64Content, effectiveMime, truncated]);
 
   const activeUrl = sourceUrl || ownedBlobUrl;
+  const supportsFastStream = Boolean(
+    kind === "video" && !isLocalHost && sourceUrl && isLoopbackMediaUrl(sourceUrl),
+  );
+  const playbackUrl = useMemo(() => {
+    if (!activeUrl) return null;
+    if (supportsFastStream && streamQuality === "fast") {
+      return buildMediaVariantUrl(activeUrl, { kind: "video-stream-preview" }) ?? activeUrl;
+    }
+    return activeUrl;
+  }, [activeUrl, supportsFastStream, streamQuality]);
+
+  const switchStreamQuality = useCallback(
+    (next: "fast" | "original") => {
+      if (next === streamQuality) return;
+      const el = mediaRef.current;
+      if (el) {
+        pendingResumeRef.current = {
+          time: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+          resume: !el.paused && !el.ended,
+        };
+      }
+      setMediaError(null);
+      setStreamQuality(next);
+    },
+    [streamQuality],
+  );
+
   const playbackRate = PLAYBACK_RATES[rateIdx];
   const canOpenExternally = Boolean(isLocalHost && hostId && path);
 
@@ -125,14 +160,14 @@ export const MediaPlayer = memo(function MediaPlayer({
     const el = mediaRef.current;
     if (!el) return;
     el.playbackRate = playbackRate;
-  }, [playbackRate, activeUrl]);
+  }, [playbackRate, playbackUrl]);
 
   useEffect(() => {
     const el = mediaRef.current;
     if (!el) return;
     el.volume = volume;
     el.muted = muted;
-  }, [volume, muted, activeUrl]);
+  }, [volume, muted, playbackUrl]);
 
   const togglePlay = useCallback(() => {
     const el = mediaRef.current;
@@ -267,6 +302,42 @@ export const MediaPlayer = memo(function MediaPlayer({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {supportsFastStream && (
+            <div
+              role="group"
+              aria-label={t("media.streamFastTooltip")}
+              className="border-border bg-muted/60 mr-1 inline-flex items-center rounded-md border p-0.5 text-[10.5px] font-medium"
+            >
+              <SimpleTooltip label={t("media.streamFastTooltip")}>
+                <button
+                  type="button"
+                  onClick={() => switchStreamQuality("fast")}
+                  className={cn(
+                    "cursor-pointer rounded-[4px] px-1.5 py-0.5 leading-none transition-colors",
+                    streamQuality === "fast"
+                      ? "bg-elevated text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {t("media.streamFast")}
+                </button>
+              </SimpleTooltip>
+              <SimpleTooltip label={t("media.streamOriginalTooltip")}>
+                <button
+                  type="button"
+                  onClick={() => switchStreamQuality("original")}
+                  className={cn(
+                    "cursor-pointer rounded-[4px] px-1.5 py-0.5 leading-none transition-colors",
+                    streamQuality === "original"
+                      ? "bg-elevated text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {t("media.streamOriginal")}
+                </button>
+              </SimpleTooltip>
+            </div>
+          )}
           {onOpenInSidePanel && (
             <SimpleTooltip label="Open in Side Panel">
               <button
@@ -341,7 +412,7 @@ export const MediaPlayer = memo(function MediaPlayer({
                 ref={(el) => {
                   mediaRef.current = el;
                 }}
-                src={activeUrl}
+                src={playbackUrl ?? activeUrl}
                 playsInline
                 preload="metadata"
                 onClick={togglePlay}
@@ -349,10 +420,27 @@ export const MediaPlayer = memo(function MediaPlayer({
                 onPause={() => setPlaying(false)}
                 onEnded={() => setPlaying(false)}
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-                onError={() =>
-                  setMediaError("Unable to decode video stream in this WebView.")
-                }
+                onLoadedMetadata={(e) => {
+                  const el = e.currentTarget;
+                  setDuration(el.duration || 0);
+                  const pending = pendingResumeRef.current;
+                  if (pending) {
+                    pendingResumeRef.current = null;
+                    if (pending.time > 0 && Number.isFinite(el.duration) && el.duration > 0) {
+                      el.currentTime = Math.min(pending.time, el.duration);
+                    }
+                    if (pending.resume) {
+                      void el.play().catch(() => {});
+                    }
+                  }
+                }}
+                onError={() => {
+                  if (supportsFastStream && streamQuality === "fast") {
+                    switchStreamQuality("original");
+                    return;
+                  }
+                  setMediaError("Unable to decode video stream in this WebView.");
+                }}
                 className="max-h-[62vh] w-full cursor-pointer object-contain"
               />
             </div>

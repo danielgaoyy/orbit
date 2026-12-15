@@ -54,9 +54,10 @@ use self::relay::{
     DIRECT_E2EE_HANDSHAKE_SEM, axum_msg_to_tung, serve_e2ee_ws_transport, tung_msg_to_axum,
 };
 use self::session::{
-    SessionExitReason, SessionFrame, encode_wire_frame_direct,
-    extract_request_id_from_malformed_json, format_concise_wire_decode_error,
-    run_supervised_client_session,
+    MediaOutboundFrame, MediaStreamRegistry, SessionExitReason, SessionFrame, SessionMediaChannels,
+    encode_wire_frame_direct, extract_request_id_from_malformed_json,
+    extract_request_id_from_malformed_zstd, format_concise_wire_decode_error,
+    run_supervised_client_session_with_media,
 };
 
 pub(crate) const DIRECT_BIN_ZSTD_WIRE: u8 = 0x00;
@@ -807,18 +808,62 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
     let (mut sink, mut stream) = socket.split();
     let (in_tx, in_rx) = mpsc::channel::<SessionFrame>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(256);
+    let (media_fast_tx, mut media_fast_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let (media_bulk_tx, mut media_bulk_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let media_streams = Arc::new(MediaStreamRegistry::default());
+    let media_channels = SessionMediaChannels {
+        fast_tx: media_fast_tx,
+        bulk_tx: media_bulk_tx,
+        streams: Arc::clone(&media_streams),
+    };
 
+    let writer_streams = Arc::clone(&media_streams);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let ws_msg = match frame {
-                SessionFrame::Wire { msg, zstd } => match encode_wire_frame_direct(msg, zstd).await
-                {
-                    Some(encoded) => encoded,
-                    None => continue,
-                },
-                SessionFrame::Terminal(t) => AxumWsMsg::Binary(t.encode().into()),
-                SessionFrame::Media(m) => {
-                    let enc = m.encode();
+        let mut fast_closed = false;
+        let mut bulk_closed = false;
+        loop {
+            let ws_msg = tokio::select! {
+                biased;
+                maybe_ctrl = out_rx.recv() => {
+                    let Some(frame) = maybe_ctrl else { break; };
+                    match frame {
+                        SessionFrame::Wire { msg, zstd } => match encode_wire_frame_direct(msg, zstd).await {
+                            Some(encoded) => encoded,
+                            None => continue,
+                        },
+                        SessionFrame::Terminal(t) => AxumWsMsg::Binary(t.encode().into()),
+                        SessionFrame::Media(m) => {
+                            let enc = m.encode();
+                            let mut buf = Vec::with_capacity(1 + enc.len());
+                            buf.push(DIRECT_BIN_MEDIA);
+                            buf.extend_from_slice(&enc);
+                            AxumWsMsg::Binary(buf.into())
+                        }
+                    }
+                }
+                maybe_fast = media_fast_rx.recv(), if !fast_closed => {
+                    let Some(m) = maybe_fast else {
+                        fast_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    let enc = m.frame.encode();
+                    let mut buf = Vec::with_capacity(1 + enc.len());
+                    buf.push(DIRECT_BIN_MEDIA);
+                    buf.extend_from_slice(&enc);
+                    AxumWsMsg::Binary(buf.into())
+                }
+                maybe_bulk = media_bulk_rx.recv(), if !bulk_closed => {
+                    let Some(m) = maybe_bulk else {
+                        bulk_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    let enc = m.frame.encode();
                     let mut buf = Vec::with_capacity(1 + enc.len());
                     buf.push(DIRECT_BIN_MEDIA);
                     buf.extend_from_slice(&enc);
@@ -887,15 +932,17 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
                             }
                             Err(err) => {
                                 let summary = format_concise_wire_decode_error(&err);
+                                let request_id = extract_request_id_from_malformed_zstd(&bin[1..]);
                                 tracing::warn!(
                                     error = %summary,
+                                    request_id = ?request_id,
                                     bytes = bin.len(),
                                     "failed to decode direct zstd wire message"
                                 );
                                 let _ = err_out_tx
                                     .send(SessionFrame::Wire {
                                         msg: WireMessage::RpcError {
-                                            request_id: None,
+                                            request_id,
                                             code: "invalid_wire_message".to_string(),
                                             message: format!(
                                                 "Failed to decode compressed wire message: {summary}"
@@ -918,7 +965,15 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
         }
     });
 
-    let exit_reason = run_supervised_client_session(runtime, in_rx, out_tx, auth, None).await;
+    let exit_reason = run_supervised_client_session_with_media(
+        runtime,
+        in_rx,
+        out_tx,
+        Some(media_channels),
+        auth,
+        None,
+    )
+    .await;
     reader_task.abort();
     match exit_reason {
         SessionExitReason::Revoked => {

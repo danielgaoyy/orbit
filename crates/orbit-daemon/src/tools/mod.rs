@@ -20,9 +20,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageKind, AgentProfile, AgentSummary, McpToolPack, McpToolPolicy,
-    MeshScope, ProviderKind, ReasoningEffort, SessionMode, TaskRouteDecision, TimelinePayload,
-    ToolCallDetail, WireMessage, WorktreeCreateMode,
+    ActiveTurnBehavior, AgentMessageKind, AgentProfile, AgentStatus, AgentSummary, McpToolPack,
+    McpToolPolicy, MeshScope, ProviderKind, ReasoningEffort, SessionMode, TaskRouteDecision,
+    TimelinePayload, ToolCallDetail, WireMessage, WorktreeCreateMode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -130,6 +130,7 @@ pub(super) struct ToolCtx<'a> {
     pub(super) scope: Option<&'a MeshScope>,
     pub(super) mesh: Option<&'a str>,
     pub(super) host: Option<&'a str>,
+    pub(super) is_side_read_only: bool,
 }
 
 impl<'a> ToolCtx<'a> {
@@ -380,7 +381,31 @@ impl<'a> ToolCtx<'a> {
                 obj.insert("notify_on_finish".into(), Value::Bool(true));
             }
         }
+        let timed_out = barrier["timed_out"].as_bool() == Some(true);
+        let pending_count = barrier["pending_count"].as_u64().unwrap_or(0);
+        let broken_on_perm = barrier["broken_on_permission"].as_bool() == Some(true);
+        let barrier_next_step = barrier
+            .get("next_step")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         merge_inline_wait_fields(result, barrier, update_status);
+        if broken_on_perm {
+            attach_next_step(result, PERMISSION_NEXT_STEP);
+        } else if timed_out && pending_count > 0 {
+            if let Some(step) = barrier_next_step {
+                attach_next_step(result, &step);
+            } else if *notify_on_finish && self.caller_id.is_some() {
+                attach_next_step(result, INLINE_WAIT_TIMEOUT_ASYNC_NEXT_STEP);
+            } else {
+                let wait_call = format_wait_call(&[child_agent_id], self.host, self.mesh);
+                attach_next_step(
+                    result,
+                    &format!(
+                        "Inline wait timed out while the agent is still running without async finish notification. Do NOT poll status in a tight loop — call `{wait_call}` once to continue waiting."
+                    ),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -672,9 +697,24 @@ pub async fn execute_tool_with_context(
     args: Value,
     hook_origin: &crate::hooks::HookOriginContext,
 ) -> ToolExecResult {
+    execute_tool_with_scope_and_context(runtime, caller_agent_id, false, name, args, hook_origin)
+        .await
+}
+
+/// Execute any Orbit orchestration tool with verified caller scope (`is_side_read_only` for `/btw`)
+/// and hook-origin provenance.
+pub async fn execute_tool_with_scope_and_context(
+    runtime: &Arc<DaemonRuntime>,
+    caller_agent_id: Option<&str>,
+    is_side_read_only: bool,
+    name: &str,
+    args: Value,
+    hook_origin: &crate::hooks::HookOriginContext,
+) -> ToolExecResult {
     Box::pin(execute_tool_with_context_inner(
         runtime,
         caller_agent_id,
+        is_side_read_only,
         name,
         args,
         hook_origin,
@@ -685,6 +725,7 @@ pub async fn execute_tool_with_context(
 async fn execute_tool_with_context_inner(
     runtime: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
+    is_side_read_only: bool,
     name: &str,
     args: Value,
     hook_origin: &crate::hooks::HookOriginContext,
@@ -728,9 +769,10 @@ async fn execute_tool_with_context_inner(
             Ok(v) => v,
             Err(e) => return ToolExecResult::err(e.to_string()),
         };
-        return Box::pin(execute_tool_with_context(
+        return Box::pin(execute_tool_with_scope_and_context(
             runtime,
             caller_agent_id,
+            is_side_read_only,
             &target_tool,
             target_args,
             hook_origin,
@@ -828,6 +870,7 @@ async fn execute_tool_with_context_inner(
     let exec_result = match Box::pin(execute_tool_inner(
         runtime,
         caller_agent_id,
+        is_side_read_only,
         &resolved,
         &effective_args,
     ))
@@ -1182,6 +1225,245 @@ fn resolve_wait_notify(args: &Value, caller_agent_id: Option<&str>) -> (bool, Op
     let explicit = opt_bool(args, "notify_on_finish");
     let notify = explicit.unwrap_or(!wait && caller_agent_id.is_some());
     (wait, explicit, notify)
+}
+
+pub(super) const PERMISSION_NEXT_STEP: &str = "Agent is awaiting tool permission. Inspect `pending_permissions` and call `orbit_control(action=\"respond_permission\", ...)` if safe and aligned with scope, or escalate to the user.";
+
+pub(super) const INLINE_WAIT_TIMEOUT_ASYNC_NEXT_STEP: &str = "Inline wait timed out while the agent is still running; async finish notification is active (`notify_on_finish=true`). Do NOT poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you with the result when it finishes.";
+
+pub(super) fn attach_next_step(result: &mut Value, next_step: &str) {
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("next_step".into(), Value::String(next_step.to_string()));
+    }
+}
+
+pub(super) fn format_wait_call(
+    agent_ids: &[&str],
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+) -> String {
+    let ids_json = serde_json::to_string(agent_ids).unwrap_or_else(|_| "[]".to_string());
+    let mut params = vec!["action=\"wait\"".to_string()];
+    if let Some(host) = target_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let host_json = serde_json::to_string(host).unwrap_or_else(|_| format!("\"{host}\""));
+        params.push(format!("host_id={host_json}"));
+        if let Some(mesh) = target_mesh.map(str::trim).filter(|s| !s.is_empty()) {
+            let mesh_json = serde_json::to_string(mesh).unwrap_or_else(|_| format!("\"{mesh}\""));
+            params.push(format!("mesh_id={mesh_json}"));
+        }
+    }
+    params.push(format!("agent_ids={ids_json}"));
+    format!("orbit_agent({})", params.join(", "))
+}
+
+pub(super) fn async_dispatch_next_step(
+    notify_on_finish: bool,
+    has_caller: bool,
+    agent_id: &str,
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+) -> String {
+    if notify_on_finish && has_caller {
+        "Async finish notification is active (`notify_on_finish=true`). Do NOT poll `orbit_agent(status/activity)` in a loop — continue independent work or end your turn now (call no more tools), and Orbit will automatically wake you with the result (or any permission request) when this agent finishes.".to_string()
+    } else if !has_caller {
+        let wait_call = format_wait_call(&[agent_id], target_host, target_mesh);
+        format!(
+            "Standalone MCP caller has no async push wakeup (`notify_on_finish=false`). Do NOT poll status in a tight loop — call `{wait_call}` once to wait for completion."
+        )
+    } else {
+        let wait_call = format_wait_call(&[agent_id], target_host, target_mesh);
+        format!(
+            "Async finish notification is disabled (`notify_on_finish=false`). Avoid polling status in a loop — await completion with a single `{wait_call}` call."
+        )
+    }
+}
+
+pub(super) fn attach_async_dispatch_next_step(
+    result: &mut Value,
+    notify_on_finish: bool,
+    has_caller: bool,
+    agent_id: &str,
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+) {
+    let hint = async_dispatch_next_step(
+        notify_on_finish,
+        has_caller,
+        agent_id,
+        target_host,
+        target_mesh,
+    );
+    attach_next_step(result, &hint);
+}
+
+pub(super) const ASYNC_MULTI_DISPATCH_NEXT_STEP: &str = "Async finish notification is active (`notify_on_finish=true`) for the messaged peer(s). Do NOT poll `workspace_peers` or `orbit_agent(status/activity)` in a loop — continue independent work or end your turn now, and Orbit will automatically wake you when they finish.";
+
+pub(super) fn is_agent_active_status(status: &AgentStatus, has_pending_async_work: bool) -> bool {
+    matches!(
+        status,
+        AgentStatus::Initializing
+            | AgentStatus::Running { .. }
+            | AgentStatus::AutonomousWakeup { .. }
+            | AgentStatus::Waiting { .. }
+    ) || (matches!(status, AgentStatus::Idle) && has_pending_async_work)
+}
+
+fn attach_active_poll_fields(
+    result: &mut Value,
+    agent_id: &str,
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+    has_sub: bool,
+    poll_count: u32,
+) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    obj.insert("notify_on_finish".into(), Value::Bool(has_sub));
+    if poll_count >= 2 {
+        obj.insert("polling_detected".into(), Value::Bool(true));
+        obj.insert("poll_count".into(), json!(poll_count));
+    }
+    let wait_call = format_wait_call(&[agent_id], target_host, target_mesh);
+    let next_step = match (has_sub, poll_count >= 2) {
+        (true, false) => "Agent is still running and you already have an active finish notification subscription (`notify_on_finish=true`). Do NOT poll `orbit_agent(status/activity)` again — continue independent work or end your turn now (call no more tools), and Orbit will automatically wake you with the result as soon as it finishes. (Finish notifications queue while your turn is active and deliver once your turn ends.)".to_string(),
+        (true, true) => format!(
+            "STOP POLLING: Repeated active inspection (#{poll_count}) while agent `{agent_id}` is still running with an active finish notification subscription. Because Orbit queues finish notifications until your current turn ends, continuing to poll delays delivery. End your turn now (call no more tools) to receive the automatic wakeup, or call `{wait_call}` once if you must block."
+        ),
+        (false, false) => format!(
+            "Agent is still running without an active finish notification subscription. Do NOT poll `orbit_agent(status/activity)` in a loop — call `{wait_call}` once to wait for completion."
+        ),
+        (false, true) => format!(
+            "STOP POLLING: Repeated active inspection (#{poll_count}) while agent `{agent_id}` is still running. Call `{wait_call}` once instead of polling in a loop."
+        ),
+    };
+    obj.insert("next_step".into(), Value::String(next_step));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn attach_active_inspection_guidance(
+    rt: &Arc<DaemonRuntime>,
+    caller_id: Option<&str>,
+    is_side_read_only: bool,
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+    agent_id: &str,
+    status: &AgentStatus,
+    archived: bool,
+    has_pending_async_work: bool,
+    result: &mut Value,
+) {
+    if is_side_read_only || (target_host.is_none() && caller_id == Some(agent_id)) {
+        return;
+    }
+    if archived {
+        rt.finish_subs
+            .clear_status_poll(caller_id, agent_id, target_host)
+            .await;
+        return;
+    }
+    if matches!(status, AgentStatus::AwaitingPermission { .. }) {
+        rt.finish_subs
+            .clear_status_poll(caller_id, agent_id, target_host)
+            .await;
+        attach_next_step(result, PERMISSION_NEXT_STEP);
+        return;
+    }
+    if is_agent_active_status(status, has_pending_async_work) {
+        let has_sub = match caller_id {
+            Some(cid) => {
+                rt.finish_subs
+                    .has_active_watch(cid, agent_id, target_host)
+                    .await
+            }
+            None => false,
+        };
+        let poll_count = rt
+            .finish_subs
+            .record_active_status_poll(caller_id, agent_id, target_host)
+            .await;
+        attach_active_poll_fields(
+            result,
+            agent_id,
+            target_host,
+            target_mesh,
+            has_sub,
+            poll_count,
+        );
+    } else {
+        rt.finish_subs
+            .clear_status_poll(caller_id, agent_id, target_host)
+            .await;
+    }
+}
+
+pub(super) async fn attach_roster_inspection_guidance(
+    rt: &Arc<DaemonRuntime>,
+    caller_id: Option<&str>,
+    is_side_read_only: bool,
+    target_host: Option<&str>,
+    target_mesh: Option<&str>,
+    agents: &[AgentSummary],
+    result: &mut Value,
+) {
+    if is_side_read_only {
+        return;
+    }
+    let Some(cid) = caller_id else {
+        return;
+    };
+    let mut watched_ids: Vec<String> = Vec::new();
+    let mut max_poll_count = 0u32;
+    for ag in agents {
+        if target_host.is_none() && ag.agent_id == cid {
+            continue;
+        }
+        let has_pending_async = if target_host.is_some() {
+            ag.has_pending_async_work
+        } else {
+            rt.orchestrator.cached_has_pending_async_work(ag)
+        };
+        if ag.archived_at.is_none()
+            && is_agent_active_status(&ag.status, has_pending_async)
+            && rt
+                .finish_subs
+                .has_active_watch(cid, &ag.agent_id, target_host)
+                .await
+        {
+            let count = rt
+                .finish_subs
+                .record_active_status_poll(Some(cid), &ag.agent_id, target_host)
+                .await;
+            max_poll_count = max_poll_count.max(count);
+            watched_ids.push(ag.agent_id.clone());
+        }
+    }
+    if watched_ids.is_empty() {
+        return;
+    }
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    obj.insert("notify_on_finish".into(), Value::Bool(true));
+    if max_poll_count >= 2 {
+        obj.insert("polling_detected".into(), Value::Bool(true));
+        obj.insert("poll_count".into(), json!(max_poll_count));
+        let id_refs: Vec<&str> = watched_ids.iter().map(String::as_str).collect();
+        let wait_call = format_wait_call(&id_refs, target_host, target_mesh);
+        obj.insert(
+            "next_step".into(),
+            Value::String(format!(
+                "STOP POLLING: Repeated active inspection (#{max_poll_count}) while watched agent(s) are still running with active finish notification subscriptions. Because Orbit queues finish notifications until your current turn ends, continuing to poll delays delivery. End your turn now (call no more tools) to receive the automatic wakeup, or call `{wait_call}` once if you must block."
+            )),
+        );
+    } else {
+        obj.insert(
+            "next_step".into(),
+            Value::String(
+                "Active finish notification subscription(s) are already watching your running agent(s) (`notify_on_finish=true`). Do NOT poll `orbit_agent(list/status/activity)` or `workspace_peers` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you when they finish.".to_string(),
+            ),
+        );
+    }
 }
 
 fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<String>)> {

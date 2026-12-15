@@ -10,10 +10,10 @@ use uuid::Uuid;
 use super::MediaServerState;
 
 const MAX_CACHEABLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const DISK_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-const CHUNK_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-const META_CACHE_TTL: Duration = Duration::from_secs(15);
-const META_CACHE_MAX_ENTRIES: usize = 512;
+const DISK_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const CHUNK_CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+const META_CACHE_TTL: Duration = Duration::from_secs(30);
+const META_CACHE_MAX_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct DiskCacheMeta {
@@ -208,6 +208,74 @@ impl MediaServerState {
         ))
     }
 
+    fn chunk_disk_path(&self, key: &ChunkCacheKey) -> Option<PathBuf> {
+        let dir = self.cache_dir.as_ref()?;
+        let etag_hash = short_sha256_hex(&key.etag);
+        Some(dir.join("chunks").join(format!(
+            "{}_{}_{}.chk",
+            key.cache_key, etag_hash, key.chunk_idx
+        )))
+    }
+
+    pub(super) async fn read_disk_chunk(&self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
+        let path = self.chunk_disk_path(key)?;
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(Arc::new(bytes))
+    }
+
+    pub(super) fn persist_chunk_to_disk_async(
+        self: &Arc<Self>,
+        key: ChunkCacheKey,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        if self.cache_dir.is_none() || bytes.is_empty() {
+            return;
+        }
+        let server = Arc::clone(self);
+        tokio::task::spawn_blocking(move || server.write_disk_chunk_sync(&key, &bytes));
+    }
+
+    fn write_disk_chunk_sync(&self, key: &ChunkCacheKey, bytes: &[u8]) {
+        let Some(base_dir) = self.cache_dir.as_ref() else {
+            return;
+        };
+        let chunks_dir = base_dir.join("chunks");
+        if std::fs::create_dir_all(&chunks_dir).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&chunks_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let Some(final_path) = self.chunk_disk_path(key) else {
+            return;
+        };
+        if final_path.exists() {
+            return;
+        }
+        let suffix = Uuid::new_v4().simple().to_string();
+        let tmp_path = chunks_dir.join(format!(".{}.{}.chk.tmp", key.cache_key, suffix));
+        if std::fs::write(&tmp_path, bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return;
+        }
+        evict_disk_cache_if_needed(base_dir);
+    }
+
     pub(super) async fn read_disk_cache_meta(
         &self,
         cache_key: &str,
@@ -283,12 +351,25 @@ impl MediaServerState {
 }
 
 pub(super) fn compute_cache_key(host_id: &str, cwd: &str, path: &str) -> String {
+    compute_variant_cache_key(host_id, cwd, path, "")
+}
+
+pub(super) fn compute_variant_cache_key(
+    host_id: &str,
+    cwd: &str,
+    path: &str,
+    variant_tag: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(host_id.as_bytes());
     hasher.update([0u8]);
     hasher.update(cwd.as_bytes());
     hasher.update([0u8]);
     hasher.update(path.as_bytes());
+    if !variant_tag.is_empty() {
+        hasher.update([0u8]);
+        hasher.update(variant_tag.as_bytes());
+    }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -298,35 +379,61 @@ pub(super) fn compute_cache_key(host_id: &str, cwd: &str, path: &str) -> String 
     hex
 }
 
+fn short_sha256_hex(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 fn evict_disk_cache_if_needed(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut files: Vec<(PathBuf, u64, SystemTime, bool)> = Vec::new();
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
-            continue;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((path, len, modified, true));
+            }
         }
-        if let Ok(meta) = entry.metadata() {
-            let len = meta.len();
-            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-            total = total.saturating_add(len);
-            files.push((path, len, modified));
+    }
+    let chunks_dir = dir.join("chunks");
+    if let Ok(entries) = std::fs::read_dir(&chunks_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("chk") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                total = total.saturating_add(len);
+                files.push((path, len, modified, false));
+            }
         }
     }
     if total <= DISK_CACHE_BUDGET_BYTES {
         return;
     }
-    files.sort_by_key(|(_, _, modified)| *modified);
-    for (bin_path, len, _) in files {
+    files.sort_by_key(|(_, _, modified, _)| *modified);
+    for (file_path, len, _, has_meta) in files {
         if total <= (DISK_CACHE_BUDGET_BYTES * 3) / 4 {
             break;
         }
-        let _ = std::fs::remove_file(&bin_path);
-        let meta_path = bin_path.with_extension("meta");
-        let _ = std::fs::remove_file(meta_path);
+        let _ = std::fs::remove_file(&file_path);
+        if has_meta {
+            let meta_path = file_path.with_extension("meta");
+            let _ = std::fs::remove_file(meta_path);
+        }
         total = total.saturating_sub(len);
     }
 }

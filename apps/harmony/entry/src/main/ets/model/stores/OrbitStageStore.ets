@@ -1489,7 +1489,12 @@ export class OrbitStageSession {
 }
 
 export interface OrbitStageDeltaAppliedCallback {
-  onDeltaApplied(session: OrbitStageSession, delta: AgentStageDeltaDto): void;
+  onDeltaApplied(
+    session: OrbitStageSession,
+    delta: AgentStageDeltaDto,
+    startedConfigWriteSeq?: number
+  ): void;
+  getAgentConfigWriteSeq?(hostId: string, agentId: string): number;
 }
 
 /**
@@ -1961,7 +1966,8 @@ export class OrbitStageStore {
   public applyDelta(
     session: OrbitStageSession,
     delta: AgentStageDeltaDto,
-    generation: number
+    generation: number,
+    startedConfigWriteSeq: number = -1
   ): boolean {
     // Step 1: Reject stale responses after session switch / reload.
     if (generation !== session.generation) {
@@ -2201,7 +2207,7 @@ export class OrbitStageStore {
         this.syncActiveSessionMirrors(session);
       }
       if (this.appliedCallback !== null) {
-        this.appliedCallback.onDeltaApplied(session, delta);
+        this.appliedCallback.onDeltaApplied(session, delta, startedConfigWriteSeq);
       }
       return true;
     } finally {
@@ -2306,7 +2312,8 @@ export class OrbitStageStore {
     session: OrbitStageSession,
     delta: AgentStagePrependDeltaDto,
     generation: number,
-    sessionDiffsOmitted: boolean = false
+    sessionDiffsOmitted: boolean = false,
+    startedConfigWriteSeq: number = -1
   ): boolean {
     if (generation !== session.generation) {
       return false;
@@ -2613,7 +2620,7 @@ export class OrbitStageStore {
           oldest_loaded_seq: delta.oldest_loaded_seq,
           active_turn_key: delta.active_turn_key
         };
-        this.appliedCallback.onDeltaApplied(session, compatDelta);
+        this.appliedCallback.onDeltaApplied(session, compatDelta, startedConfigWriteSeq);
       }
       return true;
     } finally {
@@ -2920,6 +2927,10 @@ export class OrbitStageStore {
       session.turns.length > 0 &&
       this.bridge.agentStagePrependDeltaJsonAsync !== undefined;
     const omitSessionDiffs = session.loadingRemoteOlder;
+    const startedConfigWriteSeq =
+      this.appliedCallback !== null && this.appliedCallback.getAgentConfigWriteSeq !== undefined
+        ? this.appliedCallback.getAgentConfigWriteSeq(session.hostId, session.agentId)
+        : -1;
     const runPromise = (async (): Promise<boolean> => {
       try {
         if (this.bridge === null) {
@@ -2950,7 +2961,13 @@ export class OrbitStageStore {
             if (prependDelta.aux_unchanged === true) {
               OrbitPerfProbe.recordBytes('stage.delta.aux_unchanged', prependRaw.length);
             }
-            return this.applyPrependDelta(session, prependDelta, reqGeneration, omitSessionDiffs);
+            return this.applyPrependDelta(
+              session,
+              prependDelta,
+              reqGeneration,
+              omitSessionDiffs,
+              startedConfigWriteSeq
+            );
           }
         }
         const rawJson = await this.bridge.agentStageDeltaByRequestJsonAsync(JSON.stringify(req));
@@ -2961,7 +2978,7 @@ export class OrbitStageStore {
         if (delta.aux_unchanged === true) {
           OrbitPerfProbe.recordBytes('stage.delta.aux_unchanged', rawJson.length);
         }
-        return this.applyDelta(session, delta, reqGeneration);
+        return this.applyDelta(session, delta, reqGeneration, startedConfigWriteSeq);
       } catch (err) {
         orbitLogWarn('OrbitStageStore', 'agentStageDeltaByRequestJsonAsync failed', err as Object);
         return false;

@@ -24,9 +24,10 @@ use tracing::{info, warn};
 use crate::DaemonRuntime;
 use crate::server::auth::{MAX_ACTIVE_MESH_TOKENS, SessionAuth, wait_for_session_revocation};
 use crate::server::session::{
-    SessionExitReason, SessionFrame, encode_wire_frame_e2ee,
-    extract_request_id_from_malformed_json, format_concise_wire_decode_error,
-    run_supervised_client_session,
+    MediaOutboundFrame, MediaStreamRegistry, SessionExitReason, SessionFrame, SessionMediaChannels,
+    encode_wire_frame_e2ee, extract_request_id_from_malformed_json,
+    extract_request_id_from_malformed_zstd, format_concise_wire_decode_error,
+    run_supervised_client_session_with_media,
 };
 
 const RELAY_CONTROL_POP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -729,34 +730,78 @@ where
     };
     drop(handshake_permit);
 
-    let shared_chan = Arc::new(tokio::sync::Mutex::new(chan));
+    let (mut chan_writer, mut chan_reader) = chan.split();
     let (in_tx, in_rx) = mpsc::channel::<SessionFrame>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(256);
+    let (media_fast_tx, mut media_fast_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let (media_bulk_tx, mut media_bulk_rx) = mpsc::channel::<MediaOutboundFrame>(64);
+    let media_streams = Arc::new(MediaStreamRegistry::default());
+    let media_channels = SessionMediaChannels {
+        fast_tx: media_fast_tx,
+        bulk_tx: media_bulk_tx,
+        streams: Arc::clone(&media_streams),
+    };
 
-    let chan_writer = shared_chan.clone();
+    let writer_streams = Arc::clone(&media_streams);
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let plain = match frame {
-                SessionFrame::Wire { msg, zstd } => match encode_wire_frame_e2ee(msg, zstd).await {
-                    Some(frame) => frame,
-                    None => continue,
-                },
-                SessionFrame::Terminal(t) => {
-                    let enc = t.encode();
+        let mut fast_closed = false;
+        let mut bulk_closed = false;
+        loop {
+            let plain = tokio::select! {
+                biased;
+                maybe_ctrl = out_rx.recv() => {
+                    let Some(frame) = maybe_ctrl else { break; };
+                    match frame {
+                        SessionFrame::Wire { msg, zstd } => match encode_wire_frame_e2ee(msg, zstd).await {
+                            Some(frame) => frame,
+                            None => continue,
+                        },
+                        SessionFrame::Terminal(t) => {
+                            let enc = t.encode();
+                            let mut p = Vec::with_capacity(1 + enc.len());
+                            p.push(E2EE_FRAME_TERMINAL);
+                            p.extend_from_slice(&enc);
+                            p
+                        }
+                        SessionFrame::Media(m) => {
+                            let enc = m.encode();
+                            let mut p = Vec::with_capacity(1 + enc.len());
+                            p.push(E2EE_FRAME_MEDIA);
+                            p.extend_from_slice(&enc);
+                            p
+                        }
+                    }
+                }
+                maybe_fast = media_fast_rx.recv(), if !fast_closed => {
+                    let Some(m) = maybe_fast else {
+                        fast_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    let enc = m.frame.encode();
                     let mut p = Vec::with_capacity(1 + enc.len());
-                    p.push(E2EE_FRAME_TERMINAL);
+                    p.push(E2EE_FRAME_MEDIA);
                     p.extend_from_slice(&enc);
                     p
                 }
-                SessionFrame::Media(m) => {
-                    let enc = m.encode();
+                maybe_bulk = media_bulk_rx.recv(), if !bulk_closed => {
+                    let Some(m) = maybe_bulk else {
+                        bulk_closed = true;
+                        continue;
+                    };
+                    if writer_streams.is_cancelled(m.stream_id) {
+                        continue;
+                    }
+                    let enc = m.frame.encode();
                     let mut p = Vec::with_capacity(1 + enc.len());
                     p.push(E2EE_FRAME_MEDIA);
                     p.extend_from_slice(&enc);
                     p
                 }
             };
-            let Ok(ct) = chan_writer.lock().await.seal_record(&plain) else {
+            let Ok(ct) = chan_writer.seal_record(&plain) else {
                 break;
             };
             if sink.send(TungMsg::Binary(ct.into())).await.is_err() {
@@ -766,13 +811,12 @@ where
         let _ = tokio::time::timeout(Duration::from_millis(250), sink.close()).await;
     });
 
-    let chan_reader = shared_chan;
     let err_out_tx = out_tx.clone();
     let reader_task = tokio::spawn(async move {
         while let Some(Ok(m)) = stream.next().await {
             match m {
                 TungMsg::Binary(ct) => {
-                    let Ok(plain) = chan_reader.lock().await.open_record(&ct) else {
+                    let Ok(plain) = chan_reader.open_record(&ct) else {
                         break;
                     };
                     if plain.is_empty() {
@@ -801,7 +845,7 @@ where
                                             .ok()
                                             .and_then(extract_request_id_from_malformed_json)
                                     } else {
-                                        None
+                                        extract_request_id_from_malformed_zstd(&plain[1..])
                                     };
                                     tracing::warn!(
                                         error = %summary,
@@ -840,9 +884,15 @@ where
         }
     });
 
-    let exit_reason =
-        run_supervised_client_session(runtime, in_rx, out_tx, session_auth, Some(initial_wire))
-            .await;
+    let exit_reason = run_supervised_client_session_with_media(
+        runtime,
+        in_rx,
+        out_tx,
+        Some(media_channels),
+        session_auth,
+        Some(initial_wire),
+    )
+    .await;
     reader_task.abort();
     match exit_reason {
         SessionExitReason::Revoked => {

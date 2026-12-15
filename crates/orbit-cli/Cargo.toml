@@ -44,3 +44,4 @@ sha2.workspace = true
 tempfile = "3"
 russh.workspace = true
 orbit-store.workspace = true
+image.workspace = true

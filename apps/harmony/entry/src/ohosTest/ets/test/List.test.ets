@@ -7,6 +7,7 @@ import orbitPr5Test from './OrbitPr5.test';
 import orbitPr6Test from './OrbitPr6.test';
 import orbitConversationAuditTest from './OrbitConversationAudit.test';
 import orbitEffortSliderTest from './OrbitEffortSlider.test';
+import modelPickerLogicTest from './ModelPickerLogic.test';
 
 export default function testsuite(): void {
   orbitSmokeTest();
@@ -18,4 +19,5 @@ export default function testsuite(): void {
   orbitPr6Test();
   orbitConversationAuditTest();
   orbitEffortSliderTest();
+  modelPickerLogicTest();
 }

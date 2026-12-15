@@ -203,12 +203,15 @@ export interface MediaPreviewTarget {
   hostId?: string | null;
   cwd?: string | null;
   localUrl?: string | null;
+  /** Optional already-cached fast preview URL shown immediately while full `localUrl` upgrades. */
+  previewUrl?: string | null;
   mimeType?: string | null;
   sizeBytes?: number | null;
   pdfPageCount?: number | null;
   /** Optional sibling images for gallery navigation when `kind === "image"`. */
   gallery?: Array<{
     url: string;
+    previewUrl?: string | null;
     label: string;
     path?: string | null;
     hostId?: string;

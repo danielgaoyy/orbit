@@ -41,7 +41,12 @@ import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { MediaPlayer } from "@/components/viewers/media-player";
 import { PdfViewer } from "@/components/viewers/pdf-viewer";
 import { downloadMediaFile } from "@/lib/download-media";
-import { detectAttachmentModality } from "@/lib/media-utils";
+import {
+  buildMediaVariantUrl,
+  detectAttachmentModality,
+  isLoopbackMediaUrl,
+} from "@/lib/media-utils";
+import { isLocalHostCard } from "@/lib/projects";
 import { formatLineRangeLabel, normalizeLineRange } from "@/lib/file-links";
 import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import {
@@ -159,9 +164,51 @@ export const FileViewerTab = memo(function FileViewerTab({
   }, [hostId, cwd, path, isTaskLogPath]);
 
   const inferredMediaKind = useMemo(() => detectAttachmentModality(path), [path]);
+  const isLocalHost = useOrbitSelector((s) => {
+    const host = hostId ? s.hostDetails[hostId]?.host : null;
+    return host ? isLocalHostCard(host) : false;
+  });
   const [directMediaUrl, setDirectMediaUrl] = useState<string | null>(null);
   const [directMediaMime, setDirectMediaMime] = useState<string | null>(null);
   const [directMediaProbeDone, setDirectMediaProbeDone] = useState(false);
+  const [fullImageLoadedUrl, setFullImageLoadedUrl] = useState<string | null>(null);
+
+  const sidePanelImagePreviewUrl = useMemo(() => {
+    if (
+      inferredMediaKind !== "image" ||
+      isLocalHost ||
+      !directMediaUrl ||
+      !isLoopbackMediaUrl(directMediaUrl)
+    ) {
+      return null;
+    }
+    return buildMediaVariantUrl(directMediaUrl, {
+      kind: "image-preview",
+      maxEdge: 1600,
+      quality: 84,
+    });
+  }, [inferredMediaKind, isLocalHost, directMediaUrl]);
+
+  useEffect(() => {
+    if (!sidePanelImagePreviewUrl || !directMediaUrl || fullImageLoadedUrl === directMediaUrl) {
+      return;
+    }
+    let cancelled = false;
+    const preloader = new Image();
+    preloader.decoding = "async";
+    preloader.onload = () => {
+      if (!cancelled) setFullImageLoadedUrl(directMediaUrl);
+    };
+    preloader.src = directMediaUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [sidePanelImagePreviewUrl, directMediaUrl, fullImageLoadedUrl]);
+
+  const displayedSidePanelImageUrl =
+    sidePanelImagePreviewUrl && fullImageLoadedUrl !== directMediaUrl
+      ? sidePanelImagePreviewUrl
+      : directMediaUrl;
 
   useEffect(() => {
     if (!inferredMediaKind || !hostId || !path) {
@@ -1160,14 +1207,20 @@ export const FileViewerTab = memo(function FileViewerTab({
                 cwd,
                 mimeType: directMediaMime ?? data?.mime_type ?? null,
                 localUrl: directMediaUrl,
+                previewUrl: sidePanelImagePreviewUrl,
               })
             }
             className="cursor-zoom-in overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10"
             aria-label={`Preview image ${relPath}`}
           >
             <img
-              src={directMediaUrl}
+              src={displayedSidePanelImageUrl ?? directMediaUrl}
               alt={relPath}
+              onError={() => {
+                if (sidePanelImagePreviewUrl && fullImageLoadedUrl !== directMediaUrl) {
+                  setFullImageLoadedUrl(directMediaUrl);
+                }
+              }}
               className="block max-h-[75vh] max-w-full object-contain"
             />
           </button>

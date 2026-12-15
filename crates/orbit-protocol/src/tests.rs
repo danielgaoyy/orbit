@@ -3967,6 +3967,7 @@ fn media_binary_frame_and_read_media_range_wire_roundtrip() {
         offset_bytes: 65_536,
         max_bytes: 524_288,
         expected_etag: Some("etag-42".into()),
+        stream_id: 7,
     };
     let z = msg.encode_zstd(3).expect("encode ReadMediaRange");
     match WireMessage::decode_zstd(&z).expect("decode ReadMediaRange") {
@@ -3977,6 +3978,7 @@ fn media_binary_frame_and_read_media_range_wire_roundtrip() {
             offset_bytes,
             max_bytes,
             expected_etag,
+            stream_id,
         } => {
             assert_eq!(request_id, req_id);
             assert_eq!(cwd, "/repo");
@@ -3984,15 +3986,53 @@ fn media_binary_frame_and_read_media_range_wire_roundtrip() {
             assert_eq!(offset_bytes, 65_536);
             assert_eq!(max_bytes, 524_288);
             assert_eq!(expected_etag.as_deref(), Some("etag-42"));
+            assert_eq!(stream_id, 7);
         }
         other => panic!("unexpected variant: {other:?}"),
     }
+
+    let preview_req = WireMessage::ReadMediaPreview(Box::new(ReadMediaPreviewRequest {
+        request_id: req_id,
+        cwd: "/repo".into(),
+        path: "shots/overview_blind.png".into(),
+        kind: MediaPreviewKind::ImageThumbnail {
+            max_edge: 1280,
+            quality: 82,
+        },
+        offset_bytes: 0,
+        max_bytes: FAST_MEDIA_STREAM_CHUNK_BYTES,
+        expected_etag: None,
+        stream_id: 9,
+    }));
+    let preview_z = preview_req.encode_zstd(3).expect("encode ReadMediaPreview");
+    match WireMessage::decode_zstd(&preview_z).expect("decode ReadMediaPreview") {
+        WireMessage::ReadMediaPreview(inner) => {
+            assert_eq!(inner.request_id, req_id);
+            assert_eq!(inner.path, "shots/overview_blind.png");
+            assert_eq!(
+                inner.kind,
+                MediaPreviewKind::ImageThumbnail {
+                    max_edge: 1280,
+                    quality: 82
+                }
+            );
+            assert_eq!(inner.stream_id, 9);
+        }
+        other => panic!("unexpected preview variant: {other:?}"),
+    }
+
+    let cancel = WireMessage::CancelMediaStream { stream_id: 9 };
+    let cancel_json = cancel.to_json_string().expect("encode CancelMediaStream");
+    assert!(matches!(
+        WireMessage::from_json_str(&cancel_json).expect("decode CancelMediaStream"),
+        WireMessage::CancelMediaStream { stream_id: 9 }
+    ));
 
     let frame = MediaBinaryFrame {
         request_id: req_id,
         total_size_bytes: 1_048_576,
         offset_bytes: 65_536,
-        flags: MEDIA_FRAME_FLAG_EOF,
+        flags: MEDIA_FRAME_FLAG_EOF | MEDIA_FRAME_FLAG_PASSTHROUGH_ORIGINAL,
         mime_type: "video/mp4".into(),
         etag: "etag-42".into(),
         data: vec![0x00, 0x01, 0x02, 0x03, 0xFE, 0xFF],
@@ -4002,6 +4042,7 @@ fn media_binary_frame_and_read_media_range_wire_roundtrip() {
     assert_eq!(decoded, frame);
     assert!(decoded.is_eof());
     assert!(!decoded.is_etag_mismatch());
+    assert!(decoded.is_passthrough_original());
 }
 
 #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
@@ -4014,6 +4055,7 @@ fn zstd_reusable_codec_preserves_interop_levels_e2ee_and_anti_bomb_limits() {
         offset_bytes: 65_536,
         max_bytes: 524_288,
         expected_etag: Some("etag-zstd-reusable-codec".into()),
+        stream_id: 0,
     };
 
     // 1. Multi-level encode + standard zstd::decode_all interoperability + decode_zstd interop

@@ -16,12 +16,28 @@ final class OrbitPromptImageCache {
 
     enum Resolution: String, Sendable {
         case thumbnail
+        case preview
         case full
     }
 
     private nonisolated static let thumbnailMaxPixelSize: Int = 56 * 3
+    private nonisolated static let previewMaxPixelSize: Int = 1280
     private nonisolated static let fullMaxPixelSize: Int = 2560
     private nonisolated static let maxBase64ByteCount: Int = 40 * 1024 * 1024
+
+    nonisolated static func loopbackMediaVariantUrl(_ url: URL, queryItems: [URLQueryItem]) -> URL {
+        guard url.scheme?.lowercased() == "http",
+              url.host == "127.0.0.1",
+              url.path.hasPrefix("/m/"),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        let replacedNames = Set(queryItems.map(\.name))
+        var merged = (components.queryItems ?? []).filter { !replacedNames.contains($0.name) }
+        merged.append(contentsOf: queryItems)
+        components.queryItems = merged
+        return components.url ?? url
+    }
 
     private let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -161,9 +177,32 @@ final class OrbitPromptImageCache {
 
             // Ultra-fast zero-Base64 loopback HTTP Range URL (backed by Rust disk cache -> zero double-fetch).
             if let directUrl = resolvedDirectUrl {
+                let requestUrl: URL
+                switch resolution {
+                case .thumbnail:
+                    requestUrl = Self.loopbackMediaVariantUrl(
+                        directUrl,
+                        queryItems: [
+                            URLQueryItem(name: "preview", value: "1"),
+                            URLQueryItem(name: "w", value: "320"),
+                            URLQueryItem(name: "q", value: "78")
+                        ]
+                    )
+                case .preview:
+                    requestUrl = Self.loopbackMediaVariantUrl(
+                        directUrl,
+                        queryItems: [
+                            URLQueryItem(name: "preview", value: "1"),
+                            URLQueryItem(name: "w", value: "1280"),
+                            URLQueryItem(name: "q", value: "82")
+                        ]
+                    )
+                case .full:
+                    requestUrl = directUrl
+                }
                 let httpDecoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                    var req = URLRequest(url: directUrl)
-                    req.timeoutInterval = 20
+                    var req = URLRequest(url: requestUrl)
+                    req.timeoutInterval = 25
                     guard let (data, resp) = try? await URLSession.shared.data(for: req),
                           let http = resp as? HTTPURLResponse,
                           (200..<300).contains(http.statusCode),
@@ -236,7 +275,15 @@ final class OrbitPromptImageCache {
         let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         let maxSourceDimension = max(pixelWidth, pixelHeight)
 
-        let cap = (resolution == .thumbnail) ? thumbnailMaxPixelSize : fullMaxPixelSize
+        let cap: Int
+        switch resolution {
+        case .thumbnail:
+            cap = thumbnailMaxPixelSize
+        case .preview:
+            cap = previewMaxPixelSize
+        case .full:
+            cap = fullMaxPixelSize
+        }
         let targetMaxDimension = maxSourceDimension > 0 ? min(maxSourceDimension, cap) : cap
 
         let thumbnailOptions: [CFString: Any] = [
@@ -1337,7 +1384,8 @@ struct OrbitInlineMediaBlockView: View {
                 }
                 .buttonStyle(.plain)
                 .task(id: "\(hostId)::\(cwd)::\(url)") {
-                    if let cached = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, cwd: cwd, path: url, resolution: .full) {
+                    if let cached = OrbitPromptImageCache.shared.cachedImage(hostId: hostId, cwd: cwd, path: url, resolution: .preview)
+                        ?? OrbitPromptImageCache.shared.cachedImage(hostId: hostId, cwd: cwd, path: url, resolution: .full) {
                         loadedImage = cached
                         didFailImage = false
                         return
@@ -1346,7 +1394,7 @@ struct OrbitInlineMediaBlockView: View {
                         hostId: hostId,
                         cwd: cwd,
                         path: url,
-                        resolution: .full,
+                        resolution: .preview,
                         reader: { h, c, p in
                             await OrbitPromptImageCache.shared.fallbackReadWorkspaceFile(hostId: h, cwd: c, path: p)
                         }
@@ -1440,9 +1488,15 @@ struct OrbitInlineMediaBlockView: View {
 
     private func openNativeMedia(_ kind: OrbitNativeMediaKind) {
         OrbitHaptics.trigger(.light)
-        guard let streamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(hostId: hostId, cwd: cwd, path: url) else {
+        guard let rawStreamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(hostId: hostId, cwd: cwd, path: url) else {
             return
         }
+        let streamUrl = kind == .video
+            ? OrbitPromptImageCache.loopbackMediaVariantUrl(
+                rawStreamUrl,
+                queryItems: [URLQueryItem(name: "stream", value: "preview")]
+            )
+            : rawStreamUrl
         presentedMediaPlayer = OrbitNativeMediaPresentation(
             kind: kind,
             hostId: hostId,

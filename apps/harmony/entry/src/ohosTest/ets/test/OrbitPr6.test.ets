@@ -172,6 +172,11 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
   public testPushError: string = '';
   public switchAgentProviderCalls: string[] = [];
   public setAgentConfigCalls: string[] = [];
+  public setAgentFastModeCalls: string[] = [];
+  public fallbackCatalogByProvider: Map<string, string> = new Map<string, string>();
+  public fallbackCatalogCalls: number = 0;
+  public deferredHostDetailResolvers: Array<(json: string) => void> = [];
+  public deferHostDetailAsync: boolean = false;
   public hostDetailByHost: Map<string, string> = new Map<string, string>();
 
   public connectAllCalls: number = 0;
@@ -195,6 +200,11 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
 
   public override subscribeEvents(_callback: (err: Error | null, payloadJson: string) => void): void {}
   public override fallbackProviderCatalogsJson(): string { return '[]'; }
+  public override fallbackProviderCatalogJson(provider: string): string {
+    this.fallbackCatalogCalls += 1;
+    return this.fallbackCatalogByProvider.get(provider) ?? 'null';
+  }
+  public override markAgentSeen(_hostId: string, _agentId: string, _seq: number): void {}
   public override slashCommandsJson(_platform?: string | null, _query?: string | null): string { return '[]'; }
   public override cloudSyncStatusJson(): string {
     return '{"enabled":false,"configured":false,"state":"signed_out","device_id":"","last_sync_at":null,"last_error":null}';
@@ -207,6 +217,11 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
     return this.hostDetailByHost.get(hostId) ?? 'null';
   }
   public override async hostDetailJsonAsync(hostId: string): Promise<string> {
+    if (this.deferHostDetailAsync) {
+      return await new Promise<string>((resolve: (value: string) => void): void => {
+        this.deferredHostDetailResolvers.push(resolve);
+      });
+    }
     return this.hostDetailByHost.get(hostId) ?? 'null';
   }
   public override switchAgentProvider(
@@ -225,9 +240,14 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
     hostId: string,
     agentId: string,
     model: string | null,
-    effort: string | null
+    effort: string | null,
+    fastMode?: boolean | null
   ): void {
-    this.setAgentConfigCalls.push(`${hostId}|${agentId}|${model ?? ''}|${effort ?? ''}`);
+    const fastSuffix = fastMode !== undefined && fastMode !== null ? `|fast=${fastMode ? 1 : 0}` : '';
+    this.setAgentConfigCalls.push(`${hostId}|${agentId}|${model ?? ''}|${effort ?? ''}${fastSuffix}`);
+  }
+  public override setAgentFastMode(hostId: string, agentId: string, fastMode: boolean): void {
+    this.setAgentFastModeCalls.push(`${hostId}|${agentId}|${fastMode ? 1 : 0}`);
   }
   public override connectAllHosts(): void { this.connectAllCalls += 1; }
   public override connectHost(hostId: string): void { this.connectHostCalls.push(hostId); }
@@ -2829,6 +2849,167 @@ export default function orbitPr6Test(): void {
       expect(cleared.model).assertEqual('gpt-5.4');
       expect(cleared.effort).assertEqual('xhigh');
       expect(cleared.fastMode).assertTrue();
+    });
+
+    it('atomically clears fast mode, preserves in-flight model writes across reloads, guards personal agent, and scopes /btw ACP & fast_mode', 0, async () => {
+      const h1Detail = '{"host":{"host_id":"h1","display_name":"Host 1","status":"connected","available_providers":["claude_code","codex","acp"]},"agents":[{"agent_id":"ag1","workspace_id":"ws1","cwd":"/repo","title":"Main","provider":"claude_code","provider_label":"Claude Code","model":"claude-opus-5-5","effort":"high","fast_mode":true,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_a","workspace_id":"ws1","cwd":"/repo","title":"ACP A","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-alpha","model":"alpha-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_b","workspace_id":"ws1","cwd":"/repo","title":"ACP B","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-beta","model":"beta-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_empty","workspace_id":"ws1","cwd":"/repo","title":"ACP Empty","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-empty","model":null,"effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"}],"provider_catalogs":[{"provider":"claude_code","models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5","description":"","is_default":true,"default_effort":"high","supports_fast_mode":true,"thinking_options":[{"effort":"low","label":"Low","is_default":false},{"effort":"high","label":"High","is_default":true}]},{"id":"claude-sonnet-5-5","label":"Claude Sonnet 5.5","description":"","is_default":false,"default_effort":"medium","supports_fast_mode":false,"thinking_options":[{"effort":"medium","label":"Medium","is_default":true},{"effort":"high","label":"High","is_default":false}]}],"configured_default_model":"claude-opus-5-5","configured_default_effort":"high"}],"acp_agents":[{"spec":{"id":"acp-alpha","name":"Alpha","command":"alpha","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"alpha-1","label":"Alpha One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-beta","name":"Beta","command":"beta","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"beta-1","label":"Beta One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-empty","name":"Empty","command":"empty","args":[],"env":{},"built_in":true},"installed":true,"available_models":[]}],"quotas":[],"discovered_projects":[],"workspaces":[]}';
+      const staleReloadWithMeta = h1Detail.replace('"title":"Main"', '"title":"Main Updated"');
+      const fleet = '{"revision":1,"hosts":[{"host_id":"h1","display_name":"Host 1","status":"connected"}],"projects":[],"total_pending_approvals":0}';
+
+      const bridge = new FakePr6CoreBridge();
+      bridge.fleetJson = fleet;
+      bridge.hostDetailByHost.set('h1', h1Detail);
+      bridge.fallbackCatalogByProvider.set(
+        'codex',
+        '{"provider":"codex","configured_default_model":"gpt-6.2-sol","configured_default_effort":"high","models":[{"id":"gpt-6.2-sol","label":"GPT-6.2 Sol","description":"","is_default":true,"default_effort":"high","thinking_options":[{"effort":"high","label":"High","is_default":true}]}]}'
+      );
+
+      const store = new OrbitHarmonyStore();
+      store.bindPreferencesBackendForTest(new InMemoryPr6PrefsBackend());
+      store.initializeWithTestBridge(bridge);
+      store.selectHost('h1');
+      await store.reloadHostAndApplyAsync('h1', false);
+
+      store.isNewSessionDraft = false;
+      store.selectedAgentId = 'ag1';
+      store.composerProvider = 'claude_code';
+      store.composerModel = 'claude-opus-5-5';
+      store.composerEffort = 'high';
+      store.composerFastMode = true;
+      store.currentAgent = store.currentHostDetail !== null && store.currentHostDetail.agents.length > 0
+        ? store.currentHostDetail.agents[0]
+        : null;
+
+      // 1. Start deterministic in-flight async host reload carrying stale model `claude-opus-5-5` + new title
+      bridge.deferHostDetailAsync = true;
+      const staleReloadPromise = store.reloadHostAndApplyAsync('h1', false);
+      expect(bridge.deferredHostDetailResolvers.length).assertEqual(1);
+
+      // 2. Switch to non-Fast-Mode model -> clears composerFastMode atomically via setAgentConfig (0 separate setAgentFastMode RPCs)
+      store.applyProviderModelEffort('claude_code', 'claude-sonnet-5-5', 'high');
+      expect(store.composerModel).assertEqual('claude-sonnet-5-5');
+      expect(store.composerEffort).assertEqual('high');
+      expect(store.composerFastMode).assertFalse();
+      expect(bridge.setAgentConfigCalls.length).assertEqual(1);
+      expect(bridge.setAgentConfigCalls[0]).assertEqual('h1|ag1|claude-sonnet-5-5|high|fast=0');
+      expect(bridge.setAgentFastModeCalls.length).assertEqual(0);
+
+      // 3. Stale reload resolves -> applies unrelated title update while preserving newer model/effort/fastMode on BOTH composer and currentAgent
+      const resolveReload1 = bridge.deferredHostDetailResolvers.shift();
+      expect(resolveReload1 !== undefined).assertTrue();
+      if (resolveReload1 !== undefined) {
+        resolveReload1(staleReloadWithMeta);
+      }
+      await staleReloadPromise;
+      expect(store.currentAgent !== null ? store.currentAgent.title : '').assertEqual('Main Updated');
+      expect(store.composerModel).assertEqual('claude-sonnet-5-5');
+      expect(store.composerEffort).assertEqual('high');
+      expect(store.composerFastMode).assertFalse();
+      expect(store.currentAgent !== null ? store.currentAgent.model : '').assertEqual('claude-sonnet-5-5');
+      expect(store.currentAgent !== null ? store.currentAgent.fast_mode : true).assertFalse();
+
+      // 4. Missing previous currentAgent card still preserves in-flight model write
+      store.currentAgent = null;
+      const staleReloadNoPrev = store.reloadHostAndApplyAsync('h1', false);
+      store.applyProviderModelEffort('claude_code', 'claude-sonnet-5-5', 'medium');
+      const resolveReload2 = bridge.deferredHostDetailResolvers.shift();
+      expect(resolveReload2 !== undefined).assertTrue();
+      if (resolveReload2 !== undefined) {
+        resolveReload2(staleReloadWithMeta);
+      }
+      await staleReloadNoPrev;
+      expect(store.composerModel).assertEqual('claude-sonnet-5-5');
+      expect(store.composerEffort).assertEqual('medium');
+      expect(store.composerFastMode).assertFalse();
+      bridge.deferHostDetailAsync = false;
+
+      // 5. Personal Agent blocks BOTH toggleFastMode() and `/fast` slash command, while still allowing disabling an already-on flag
+      store.composerModel = 'claude-opus-5-5';
+      store.composerFastMode = false;
+      const personalLabels: Record<string, string> = {};
+      personalLabels['orbit.role'] = 'personal_router';
+      store.currentAgent = {
+        agent_id: 'ag1',
+        workspace_id: 'ws1',
+        cwd: '/repo',
+        title: 'Personal',
+        provider: 'claude_code',
+        provider_label: 'Claude Code',
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        fast_mode: false,
+        mode: 'accept_edits',
+        status: { state: 'idle' },
+        status_label: 'Idle',
+        is_running: false,
+        is_awaiting_permission: false,
+        parent_agent_id: null,
+        labels: personalLabels,
+        latest_seq: 1,
+        updated_at_rfc3339: '2026-01-01T00:00:00Z'
+      };
+      store.toggleFastMode();
+      expect(store.composerFastMode).assertFalse();
+      store.executeSlashCommand({
+        id: 'fast',
+        command: '/fast',
+        label: 'Fast',
+        description: 'Toggle fast mode',
+        shortcut_key: null,
+        icon_key: 'bolt',
+        keywords: [],
+        desktop_only: false
+      });
+      expect(store.composerFastMode).assertFalse();
+      expect(bridge.setAgentFastModeCalls.length).assertEqual(0);
+      // Disabling an already-enabled flag on Personal Agent remains allowed
+      store.composerFastMode = true;
+      store.toggleFastMode();
+      expect(store.composerFastMode).assertFalse();
+      expect(bridge.setAgentFastModeCalls.length).assertEqual(1);
+
+      // 6. Memory-only UI snapshot accessors make 0 synchronous fallback FFI calls on cold cache miss
+      bridge.fallbackCatalogCalls = 0;
+      const memOnlyCodex = store.modelsForHostProvider('h1', 'codex', null, true);
+      expect(memOnlyCodex.length).assertEqual(0);
+      expect(bridge.fallbackCatalogCalls).assertEqual(0);
+
+      // Non-memory-only host catalog lookup populates fallback cache cleanly
+      const codexFallbackModels = store.modelsForHostProvider('h1', 'codex');
+      expect(codexFallbackModels.length).assertEqual(1);
+      expect(codexFallbackModels[0].id).assertEqual('gpt-6.2-sol');
+
+      // 7. Scoped ACP lookup resolves the target tab's agent (not main conversation's currentAgent) and never falls back to another ACP impl
+      store.currentAgent = store.currentHostDetail !== null ? store.currentHostDetail.agents[1] : null;
+      const acpBModels = store.modelsForHostProvider('h1', 'acp', 'ag_acp_b', true);
+      expect(acpBModels.length).assertEqual(1);
+      expect(acpBModels[0].id).assertEqual('beta-1');
+      const acpEmptyModels = store.modelsForHostProvider('h1', 'acp', 'ag_acp_empty', true);
+      expect(acpEmptyModels.length).assertEqual(0);
+
+      // 8. `/btw` selecting ACP commits real model ID, and switching to non-Fast-Mode model serializes explicit fast_mode=false
+      const btwScope = 'h1::ag_acp_b';
+      store.selectScopedSideQuestionProvider(btwScope, 'h1', 'ag_acp_b', '/repo', 'acp');
+      const btwAcpState = store.getScopedSideQuestionState(btwScope, 'h1', 'ag_acp_b', '/repo');
+      expect(btwAcpState.model).assertEqual('beta-1');
+      expect(btwAcpState.effort).assertEqual('');
+
+      const btwFastScope = 'h1::ag1';
+      store.selectScopedSideQuestionModelEffort(btwFastScope, 'h1', 'ag1', '/repo', 'claude_code', 'claude-opus-5-5', 'high');
+      store.toggleScopedSideQuestionFastMode(btwFastScope, 'h1', 'ag1', '/repo');
+      expect(store.getScopedSideQuestionState(btwFastScope, 'h1', 'ag1', '/repo').fastMode).assertTrue();
+      bridge.warmSideSessionPayloads = [];
+      store.selectScopedSideQuestionModelEffort(btwFastScope, 'h1', 'ag1', '/repo', 'claude_code', 'claude-sonnet-5-5', 'high');
+      expect(store.getScopedSideQuestionState(btwFastScope, 'h1', 'ag1', '/repo').fastMode).assertFalse();
+      expect(bridge.warmSideSessionPayloads.length).assertEqual(1);
+      const warmPayload = JSON.parse(bridge.warmSideSessionPayloads[0]) as Record<string, Object>;
+      expect(warmPayload['fast_mode']).assertEqual(false);
+
+      bridge.sideQuestionReqPayloads = [];
+      store.submitScopedSideQuestion(btwFastScope, 'h1', 'ag1', '/repo', 'Check fast mode', 'user');
+      expect(bridge.sideQuestionReqPayloads.length).assertEqual(1);
+      const askPayload = JSON.parse(bridge.sideQuestionReqPayloads[0]) as Record<string, Object>;
+      expect(askPayload['fast_mode']).assertEqual(false);
     });
   });
 }

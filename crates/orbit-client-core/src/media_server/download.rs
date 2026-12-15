@@ -13,7 +13,9 @@ use crate::contract::ReadWorkspaceFileRequest;
 
 use super::MediaServerState;
 use super::cache::compute_cache_key;
-use super::remote::{ChunkReadError, RemoteMedia, STREAM_CHUNK_BYTES};
+use super::remote::{
+    ChunkReadError, RemoteMedia, RemoteMediaMode, STREAM_CHUNK_BYTES, StreamCancelGuard,
+};
 
 impl MediaServerState {
     /// Stream a local, remote (via pipelined `ReadMediaRange` with `ReadWorkspaceFile` fallback),
@@ -156,10 +158,25 @@ impl MediaServerState {
             return Ok(copied);
         }
 
-        // Remote host: pipelined 1 MiB binary Range streaming (`ReadMediaRange`), falling back
+        // Remote host: pipelined 256 KiB binary Range streaming (`ReadMediaRange`), falling back
         // to `ReadWorkspaceFile` for non-media files or legacy daemons.
         if !self.is_legacy_fallback(host_id) {
-            let remote = RemoteMedia::new(self, core, host_id, cwd, trimmed);
+            let stream_id = self.next_stream_id();
+            let mut cancel_guard = StreamCancelGuard::new(
+                Arc::clone(self),
+                Arc::clone(core),
+                host_id.to_string(),
+                stream_id,
+            );
+            let remote = RemoteMedia::new(
+                self,
+                core,
+                host_id,
+                cwd,
+                trimmed,
+                RemoteMediaMode::Original,
+                stream_id,
+            );
             match remote.probe(0, STREAM_CHUNK_BYTES).await {
                 Ok(first) => {
                     let total_size = first.total_size_bytes;
@@ -203,6 +220,7 @@ impl MediaServerState {
                     file.flush()
                         .await
                         .map_err(|e| format!("failed to flush file: {e}"))?;
+                    cancel_guard.disarm();
                     if total_size > 0
                         && written == total_size
                         && self.can_cache_complete_media(total_size)
@@ -213,12 +231,17 @@ impl MediaServerState {
                     return Ok(written);
                 }
                 Err((code, _)) if code == "invalid_wire_message" => {
+                    cancel_guard.disarm();
                     self.mark_legacy_fallback(host_id);
                 }
                 Err((code, _)) if code == "read_media_failed" => {
+                    cancel_guard.disarm();
                     // Non-media workspace file (e.g. .md/.json/.zip): fall back to ReadWorkspaceFile.
                 }
-                Err((_, msg)) => return Err(msg),
+                Err((_, msg)) => {
+                    cancel_guard.disarm();
+                    return Err(msg);
+                }
             }
         }
 

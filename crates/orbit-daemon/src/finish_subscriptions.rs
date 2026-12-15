@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_protocol::{
@@ -31,12 +31,21 @@ use settlement::{
 };
 
 const FINISH_NOTIFICATION_MSG_LIMIT: usize = 4000;
+const STATUS_POLL_WINDOW: Duration = Duration::from_secs(180);
+const MAX_TRACKED_STATUS_POLLS: usize = 2048;
+const EXTERNAL_STATUS_POLL_CALLER: &str = "__external__";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct WatchKey {
     caller_agent_id: String,
     child_agent_id: String,
     target_host_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StatusPollEntry {
+    count: u32,
+    last_polled_at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +62,7 @@ pub struct FinishSubscriptionManager {
     delivery: Arc<AgentMessageDelivery>,
     connected_hosts: Arc<ConnectedHostsManager>,
     active_watches: Mutex<HashMap<WatchKey, (String, AbortHandle)>>,
+    status_polls: Mutex<HashMap<WatchKey, StatusPollEntry>>,
 }
 
 impl FinishSubscriptionManager {
@@ -70,7 +80,32 @@ impl FinishSubscriptionManager {
             delivery,
             connected_hosts,
             active_watches: Mutex::new(HashMap::new()),
+            status_polls: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn normalize_target_host(&self, target_host_id: Option<&str>) -> Option<String> {
+        target_host_id
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && *h != self.self_host_id)
+            .map(ToOwned::to_owned)
+    }
+
+    fn status_poll_key(
+        &self,
+        caller_agent_id: Option<&str>,
+        target_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) -> WatchKey {
+        let caller = caller_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(EXTERNAL_STATUS_POLL_CALLER);
+        WatchKey {
+            caller_agent_id: caller.to_string(),
+            child_agent_id: target_agent_id.to_string(),
+            target_host_id: self.normalize_target_host(target_host_id),
+        }
     }
 
     /// Restore all persisted finish subscriptions from SQLite after daemon startup & shim recovery.
@@ -84,12 +119,7 @@ impl FinishSubscriptionManager {
         let mut cleaned_callers: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for mut row in rows {
-            let normalized_host = row
-                .target_host_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty() && *h != self.self_host_id)
-                .map(ToOwned::to_owned);
+            let normalized_host = self.normalize_target_host(row.target_host_id.as_deref());
             if normalized_host.is_none() && row.caller_agent_id == row.child_agent_id {
                 let _ = self.store.delete_finish_subscription(&row.id);
                 cleaned_callers.insert(row.caller_agent_id);
@@ -171,9 +201,7 @@ impl FinishSubscriptionManager {
         min_settled_seq: Option<u64>,
         delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
     ) -> anyhow::Result<StoredFinishSubscription> {
-        let normalized_host = target_host_id
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty() && h != &self.self_host_id);
+        let normalized_host = self.normalize_target_host(target_host_id.as_deref());
         if normalized_host.is_none() && caller_agent_id == child_agent_id {
             anyhow::bail!("cannot register finish subscription for self (`{caller_agent_id}`)");
         }
@@ -188,6 +216,12 @@ impl FinishSubscriptionManager {
             min_settled_seq,
         };
         self.store.upsert_finish_subscription(&sub)?;
+        self.clear_status_poll(
+            Some(&sub.caller_agent_id),
+            &sub.child_agent_id,
+            sub.target_host_id.as_deref(),
+        )
+        .await;
         self.spawn_watch(sub.clone(), false, delivery_ack).await;
         self.orchestrator
             .refresh_ancestors_async_work_flag(&sub.caller_agent_id)
@@ -199,6 +233,75 @@ impl FinishSubscriptionManager {
         self.store
             .has_finish_subscriptions_for_caller(caller_agent_id)
             .unwrap_or(false)
+    }
+
+    /// Return `true` if `caller_agent_id` currently has an active finish watch for `(child_agent_id, target_host_id)`.
+    pub async fn has_active_watch(
+        &self,
+        caller_agent_id: &str,
+        child_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) -> bool {
+        let key = WatchKey {
+            caller_agent_id: caller_agent_id.to_string(),
+            child_agent_id: child_agent_id.to_string(),
+            target_host_id: self.normalize_target_host(target_host_id),
+        };
+        self.active_watches.lock().await.contains_key(&key)
+    }
+
+    /// Record an inspection (`status` / `activity` / peer peek) against a still-active target and
+    /// return the consecutive poll count within [`STATUS_POLL_WINDOW`].
+    pub async fn record_active_status_poll(
+        &self,
+        caller_agent_id: Option<&str>,
+        target_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) -> u32 {
+        let key = self.status_poll_key(caller_agent_id, target_agent_id, target_host_id);
+        let now = Instant::now();
+        let mut guard = self.status_polls.lock().await;
+        if let Some(entry) = guard.get_mut(&key) {
+            if now.saturating_duration_since(entry.last_polled_at) <= STATUS_POLL_WINDOW {
+                entry.count = entry.count.saturating_add(1);
+            } else {
+                entry.count = 1;
+            }
+            entry.last_polled_at = now;
+            return entry.count;
+        }
+        if guard.len() >= MAX_TRACKED_STATUS_POLLS {
+            guard.retain(|_, v| {
+                now.saturating_duration_since(v.last_polled_at) <= STATUS_POLL_WINDOW
+            });
+            if guard.len() >= MAX_TRACKED_STATUS_POLLS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_polled_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            StatusPollEntry {
+                count: 1,
+                last_polled_at: now,
+            },
+        );
+        1
+    }
+
+    /// Reset any tracked active-status poll counter for `(caller_agent_id, target_agent_id, target_host_id)`.
+    pub async fn clear_status_poll(
+        &self,
+        caller_agent_id: Option<&str>,
+        target_agent_id: &str,
+        target_host_id: Option<&str>,
+    ) {
+        let key = self.status_poll_key(caller_agent_id, target_agent_id, target_host_id);
+        self.status_polls.lock().await.remove(&key);
     }
 
     /// Cancel any active watches owned by a caller that was archived or deleted.
@@ -216,6 +319,10 @@ impl FinishSubscriptionManager {
             }
         });
         drop(guard);
+        self.status_polls
+            .lock()
+            .await
+            .retain(|k, _| k.caller_agent_id != caller_agent_id);
         self.orchestrator
             .notify_ancestors_async_dependency_settled(caller_agent_id)
             .await;
@@ -247,14 +354,7 @@ impl FinishSubscriptionManager {
         }
         let normalized: Vec<(String, Option<String>)> = pairs
             .iter()
-            .map(|(cid, host)| {
-                let norm_host = host
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty() && *h != self.self_host_id)
-                    .map(ToOwned::to_owned);
-                (cid.clone(), norm_host)
-            })
+            .map(|(cid, host)| (cid.clone(), self.normalize_target_host(host.as_deref())))
             .collect();
         for (child_id, host_opt) in &normalized {
             let _ = self.store.delete_finish_subscription_for_pair(
@@ -277,6 +377,12 @@ impl FinishSubscriptionManager {
             }
         });
         drop(guard);
+        self.status_polls.lock().await.retain(|k, _| {
+            !(k.caller_agent_id == caller_agent_id
+                && normalized
+                    .iter()
+                    .any(|(cid, host)| k.child_agent_id == *cid && k.target_host_id == *host))
+        });
         self.orchestrator
             .notify_ancestors_async_dependency_settled(caller_agent_id)
             .await;
@@ -304,12 +410,20 @@ impl FinishSubscriptionManager {
             } else {
                 this.run_local_watch(sub, is_recovery, delivery_ack).await;
             }
-            let mut active = this.active_watches.lock().await;
-            if active
-                .get(&key_bg)
-                .is_some_and(|(cur_id, _)| cur_id == &sub_id_bg)
-            {
-                active.remove(&key_bg);
+            let removed = {
+                let mut active = this.active_watches.lock().await;
+                if active
+                    .get(&key_bg)
+                    .is_some_and(|(cur_id, _)| cur_id == &sub_id_bg)
+                {
+                    active.remove(&key_bg);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                this.status_polls.lock().await.remove(&key_bg);
             }
         });
         if let Some((_, prev_abort)) = guard.insert(key, (sub_id, handle.abort_handle())) {

@@ -52,6 +52,7 @@ import {
   OrbitProviderBrandIcon,
   localizedShortEffortResource
 } from '../composer/ModelPickerSheet';
+import { resolveLocalModelTriggerSelection } from '../composer/ModelPickerLogic';
 import { resolveComposerOuterBottomPaddingVp } from '../composer/OmniComposer';
 import {
   handleOrbitHorizontalDidScroll,
@@ -777,71 +778,39 @@ export struct OrbitScopedSideQuestionTabView {
 
   @Computed
   get modelTriggerSnapshot(): SideModelTriggerSnapshot {
-    const _hostRev = this.fleetStore.hostDetailRevision;
+    void this.fleetStore.hostDetailRevision;
     const hostId = this.tab.hostId.trim();
     const provider = this.sideState.provider.trim().length > 0
       ? this.sideState.provider.trim()
       : this.store.composerProvider;
     const desiredModel = (this.sideState.model ?? '').trim();
     const desiredEffort = this.sideState.effort.trim();
-    if (_hostRev < 0 && hostId.length < 0) {
-      return {
-        provider: provider,
-        modelId: desiredModel,
-        modelLabel: formatProviderLabel(provider),
-        effortSlug: '',
-        effortLabel: '',
-        effortShortLabel: '',
-        hasEffort: false,
-        pillLabel: formatProviderLabel(provider),
-        supportsFastMode: false
-      };
-    }
-    const resolved = this.store.resolveModelSelectionFromCore(
+    const models = this.store.modelsForHostProvider(hostId, provider, this.tab.agentId, true);
+    const catalog = this.store.catalogForHostProvider(hostId, provider, true);
+    const resolved = resolveLocalModelTriggerSelection(
       provider,
+      models,
+      catalog,
       desiredModel,
       desiredEffort,
-      hostId
+      formatProviderLabel(provider)
     );
-    const resolvedModelId: string =
-      resolved !== null && resolved.selected_model_id !== null && resolved.selected_model_id.trim().length > 0
-        ? resolved.selected_model_id.trim()
-        : desiredModel;
-    let modelLabel: string = resolved !== null && resolved.selected_model_label.trim().length > 0
-      ? resolved.selected_model_label.trim()
-      : resolvedModelId;
-    if (modelLabel.length === 0) {
-      const specs = this.store.modelsForHostProvider(hostId, provider);
-      modelLabel = specs.length > 0 ? specs[0].label : formatProviderLabel(provider);
-    }
-    if (provider === 'claude_code' && modelLabel.startsWith('Claude ')) {
-      modelLabel = modelLabel.substring('Claude '.length).trim();
-    }
-    const effortSlug = resolved !== null ? (resolved.selected_effort ?? '') : desiredEffort;
-    const effortLabel = resolved !== null ? (resolved.selected_effort_label ?? '') : '';
-    const hasEffort = effortSlug.length > 0 || effortLabel.length > 0;
-    const effortShortLabel: ResourceStr = hasEffort
+    const effortShortLabel: ResourceStr = resolved.hasEffort
       ? localizedShortEffortResource(
-          effortSlug.length > 0 ? effortSlug : effortLabel,
-          effortLabel
+          resolved.effortSlug.length > 0 ? resolved.effortSlug : resolved.effortLabel,
+          resolved.effortLabel
         )
       : '';
-    const pillLabel = effortLabel.length > 0 ? `${modelLabel} ${effortLabel}` : modelLabel;
-    const supportsFastMode = this.store.providerModelSupportsFastMode(
-      provider,
-      resolvedModelId,
-      hostId
-    );
     return {
       provider: provider,
-      modelId: resolvedModelId,
-      modelLabel: modelLabel,
-      effortSlug: effortSlug,
-      effortLabel: effortLabel,
+      modelId: resolved.modelId,
+      modelLabel: resolved.modelLabel,
+      effortSlug: resolved.effortSlug,
+      effortLabel: resolved.effortLabel,
       effortShortLabel: effortShortLabel,
-      hasEffort: hasEffort,
-      pillLabel: pillLabel,
-      supportsFastMode: supportsFastMode
+      hasEffort: resolved.hasEffort,
+      pillLabel: resolved.pillLabel,
+      supportsFastMode: resolved.supportsFastMode
     };
   }
 
@@ -1024,6 +993,7 @@ export struct OrbitScopedSideQuestionTabView {
     ModelPickerSheet({
       customMode: true,
       customHostId: this.tab.hostId,
+      customAgentId: this.tab.agentId ?? '',
       customProvider: this.modelTriggerSnapshot.provider,
       customModel: this.modelTriggerSnapshot.modelId,
       customEffort: this.modelTriggerSnapshot.effortSlug,
@@ -1581,45 +1551,21 @@ export struct OrbitScopedSideQuestionTabView {
             })
 
             // Interactive Provider + Model + Thinking Effort Picker Trigger (exact OmniComposer parity)
-            Stack({ alignContent: Alignment.Start }) {
-              Row()
-                .width(124)
-                .constraintSize({ maxWidth: '100%' })
-                .height(OrbitTokens.HIT_COMPACT)
-                .hitTestBehavior(HitTestMode.None)
-                .bindPopup(this.showModelPickerPopup, {
-                  builder: this.buildSideModelPickerSheet(),
-                  placement: Placement.Top,
-                  enableArrow: false,
-                  targetSpace: OrbitTokens.SPACE_SM,
-                  radius: OrbitTokens.HEADER_MENU_RADIUS,
-                  shadow: ShadowStyle.OUTER_DEFAULT_MD,
-                  backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                  mask: true,
-                  autoCancel: true,
-                  focusable: true,
-                  onStateChange: (event): void => {
-                    if (!event.isVisible) {
-                      this.showModelPickerPopup = false;
-                    }
-                  }
-                })
-
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Row() {
+              Button({ type: ButtonType.Normal, stateEffect: false }) {
                 Row({ space: OrbitTokens.SPACE_XS }) {
                   OrbitProviderBrandIcon({ provider: this.modelTriggerSnapshot.provider, iconSize: 14 })
                   Text(this.modelTriggerSnapshot.modelLabel)
                     .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ minWidth: 0 })
                     .flexShrink(1)
                   if (this.modelTriggerSnapshot.hasEffort) {
                     Text(this.modelTriggerSnapshot.effortShortLabel)
                       .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Normal))
                       .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .constraintSize({ minWidth: 22 })
-                      .flexShrink(2)
+                      .flexShrink(0)
                   }
                   SymbolGlyph($r('sys.symbol.chevron_down'))
                     .fontSize(11)
@@ -1629,11 +1575,11 @@ export struct OrbitScopedSideQuestionTabView {
                     .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                     .flexShrink(0)
                 }
-                .constraintSize({ maxWidth: '100%' })
+                .constraintSize({ minWidth: 0, maxWidth: '100%' })
                 .justifyContent(FlexAlign.Start)
                 .alignItems(VerticalAlign.Center)
               }
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
+              .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
               .padding({
                 left: OrbitTokens.SPACE_SM,
                 right: OrbitTokens.SPACE_SM,
@@ -1646,6 +1592,23 @@ export struct OrbitScopedSideQuestionTabView {
               .accessibilityText(
                 $r('app.string.a11y_model_selector', this.modelTriggerSnapshot.pillLabel)
               )
+              .bindPopup(this.showModelPickerPopup, {
+                builder: this.buildSideModelPickerSheet(),
+                placement: Placement.TopLeft,
+                enableArrow: false,
+                targetSpace: OrbitTokens.SPACE_SM,
+                radius: OrbitTokens.HEADER_MENU_RADIUS,
+                shadow: ShadowStyle.OUTER_DEFAULT_MD,
+                backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                mask: true,
+                autoCancel: true,
+                focusable: true,
+                onStateChange: (event): void => {
+                  if (!event.isVisible) {
+                    this.showModelPickerPopup = false;
+                  }
+                }
+              })
               .onClick((): void => {
                 this.store.triggerHapticPreset('selection');
                 if (this.showAttachmentPopover) {
@@ -1658,21 +1621,12 @@ export struct OrbitScopedSideQuestionTabView {
                 }
                 this.runAfterKeyboardDismiss((): void => {
                   this.showModelPickerPopup = true;
-                  const hostId = this.tab.hostId.trim();
-                  if (
-                    hostId.length > 0 &&
-                    this.store.modelsForHostProvider(hostId, this.modelTriggerSnapshot.provider).length === 0
-                  ) {
-                    if (hostId === this.store.selectedHostId.trim()) {
-                      this.store.refreshModelsAndQuotas(false);
-                    } else {
-                      this.store.refreshModelsForHostSilent(hostId, false);
-                    }
-                  }
                 });
               })
             }
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT })
+            .justifyContent(FlexAlign.Start)
+            .alignItems(VerticalAlign.Center)
             .layoutWeight(1)
             .clip(true)
 

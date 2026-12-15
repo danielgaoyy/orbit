@@ -3956,6 +3956,7 @@ fn board_cas_capability_blocks_guarded_writes_on_legacy_daemon_welcome_and_allow
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -7790,6 +7791,7 @@ fn qr_pairing_preserves_friendly_label_across_welcome_hostname_update() {
                 relay_url: None,
                 available_providers: vec![],
                 supports_exact_create_mode: true,
+                supports_media_preview: true,
                 supports_rich_side_sessions: true,
                 supports_safe_queue_flush: true,
                 board_cas_supported: true,
@@ -8928,6 +8930,7 @@ fn welcome_adopts_daemon_relay_and_apply_relay_to_fleet_updates_all_hosts() {
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -9253,6 +9256,7 @@ fn agent_message_delivery_updates_fold_in_place_across_stage_and_stage_delta() {
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -9928,6 +9932,7 @@ fn welcome_merges_shareable_direct_endpoints_and_filters_loopback() {
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -10186,6 +10191,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -10236,6 +10242,7 @@ fn welcome_upgrades_legacy_ssh_relay_to_modern_cloudflare_relay_and_promotes_fle
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -12742,6 +12749,7 @@ fn safe_queue_flush_capability_negotiation_and_reorder_rollback() {
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );
@@ -12921,6 +12929,7 @@ fn r3_01_safe_queue_flush_bound_to_session_gen_and_pre_welcome_window_sends_zero
         composer_draft_sync_supported: false,
         supports_rich_side_sessions: false,
         supports_exact_create_mode: false,
+        supports_media_preview: false,
     };
     core.handle_inbound_wire_for_gen(
         &hid,
@@ -20505,6 +20514,7 @@ fn welcome_reconcile_cleans_tun_and_stale_endpoints_and_respects_loopback_mode()
                 composer_draft_sync_supported: false,
                 supports_rich_side_sessions: false,
                 supports_exact_create_mode: false,
+                supports_media_preview: false,
             }),
         },
     );

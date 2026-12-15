@@ -251,3 +251,42 @@ export function isEffortStopCoveredByThumb(
   const thumbX = resolveEffortThumbCenterXVp(currentFraction, trackWidthVp, insetVp);
   return Math.abs(stopX - thumbX) < thumbWidthVp * 0.56;
 }
+
+export interface OrbitEffortCaptionBounds {
+  translateXVp: number;
+  widthVp: number;
+}
+
+/**
+ * Allocates strictly non-overlapping caption hit cells partitioned at midpoints between adjacent
+ * stop centers so 2–6 stops never overlap at narrow popover widths (e.g. 204vp / 236vp).
+ */
+export function resolveEffortCaptionBounds(
+  stopIndex: number,
+  optionCount: number,
+  trackWidthVp: number,
+  insetVp: number = ORBIT_EFFORT_TRACK_INSET_VP
+): OrbitEffortCaptionBounds {
+  if (!Number.isFinite(trackWidthVp) || trackWidthVp <= 0) {
+    return { translateXVp: 0, widthVp: 0 };
+  }
+  if (optionCount <= 1) {
+    return { translateXVp: 0, widthVp: trackWidthVp };
+  }
+  const idx = Math.max(0, Math.min(optionCount - 1, Math.round(stopIndex)));
+  const centerX = resolveEffortThumbCenterXVp(
+    effortIndexToFraction(idx, optionCount),
+    trackWidthVp,
+    insetVp
+  );
+  const leftX = idx <= 0
+    ? 0
+    : (resolveEffortThumbCenterXVp(effortIndexToFraction(idx - 1, optionCount), trackWidthVp, insetVp) + centerX) * 0.5;
+  const rightX = idx >= optionCount - 1
+    ? trackWidthVp
+    : (centerX + resolveEffortThumbCenterXVp(effortIndexToFraction(idx + 1, optionCount), trackWidthVp, insetVp)) * 0.5;
+  return {
+    translateXVp: leftX,
+    widthVp: Math.max(0, rightX - leftX)
+  };
+}

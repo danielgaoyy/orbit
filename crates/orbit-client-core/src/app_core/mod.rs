@@ -37,8 +37,8 @@ use orbit_protocol::{
     PromptBadge, ProviderAccountSlot, ProviderKind, ProviderModelCatalog,
     ProviderMultiAccountCapability, ProviderQuotaSnapshot, ProviderSubagentDescriptor,
     ProviderSubagentEvent, PushDeviceRecord, PushPreferences, QueuedPromptView, ReasoningEffort,
-    RemoteMessageSearchHit, ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord,
-    ScheduleSpec, ScheduleTarget, SessionMode, SessionTelemetrySnapshot, SkillWriteScope, TaskRole,
+    ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord, ScheduleSpec,
+    ScheduleTarget, SessionMode, SessionTelemetrySnapshot, SkillWriteScope, TaskRole,
     TaskRouteDecision, TaskRoutingPolicy, TerminalBinaryFrame, TerminalSummary, TimelineEvent,
     TimelineOutlinePrompt, TimelinePayload, TimerCondition, ToolCallDetail, ToolCallStatus,
     UpsertPermissionRuleInput, UsageInsightsSnapshot, WireMessage, WorkflowRunRecord,
@@ -132,6 +132,7 @@ mod composer_ops;
 mod fleet_mesh;
 mod git_review;
 mod inbound;
+mod message_search;
 mod notifications;
 mod preview_tunnel;
 mod replica_writer;
@@ -140,6 +141,7 @@ mod state;
 mod terminals;
 #[cfg(test)]
 mod tests;
+mod transcript_export;
 mod transport;
 mod workspace_ops;
 
@@ -147,7 +149,7 @@ pub use notifications::{
     CoreEventSubscriber, CoreNotification, SubscribeOptions, TerminalBinaryReceiver,
 };
 #[cfg(test)]
-pub(crate) use stage_cache::merge_persisted_and_memory_timeline;
+pub(crate) use transcript_export::merge_persisted_and_memory_timeline;
 
 use git_review::*;
 use notifications::*;

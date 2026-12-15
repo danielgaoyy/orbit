@@ -41,6 +41,9 @@ const MAX_FLEET_WORKERS_IN_CONTEXT: usize = 32;
 const MAX_FLEET_WORKSPACES_IN_CONTEXT: usize = 16;
 const MAX_FLEET_PROJECTS_IN_CONTEXT: usize = 24;
 const REMOTE_FLEET_CACHE_TTL: Duration = Duration::from_secs(15);
+const REMOTE_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(5);
+// Leave time for the fleet RPC to return capability fields when the CLI is slow.
+const HERMES_VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Default)]
 struct CachedRemoteFleetSnapshot {
@@ -499,10 +502,9 @@ impl PersonalRouterManager {
             .filter(|a| a.archived_at.is_none());
 
         let user_home = resolve_user_home();
-        let (hermes_bin, hermes_version, hermes_has_memory, hermes_gateway_running, providers) =
+        let (hermes_bin, hermes_has_memory, hermes_gateway_running, providers) =
             tokio::task::spawn_blocking(move || {
                 let hermes_bin = find_hermes_executable(&user_home);
-                let hermes_version = hermes_bin.as_deref().and_then(probe_hermes_version);
                 let hermes_has_memory = detect_hermes_existing_memory(&user_home);
                 let hermes_gateway_running = detect_hermes_gateway_running(&user_home);
                 let mut providers = Vec::new();
@@ -517,15 +519,18 @@ impl PersonalRouterManager {
                 }
                 (
                     hermes_bin,
-                    hermes_version,
                     hermes_has_memory,
                     hermes_gateway_running,
                     providers,
                 )
             })
             .await
-            .unwrap_or_else(|_| (None, None, false, false, Vec::new()));
+            .unwrap_or_else(|_| (None, false, false, Vec::new()));
 
+        let hermes_version = match hermes_bin.as_deref() {
+            Some(bin) => probe_hermes_version(bin).await,
+            None => None,
+        };
         let hermes_installed = hermes_bin.is_some();
         let hermes_acp_ready = hermes_installed;
         let (score, reason) = compute_recommendation_score(
@@ -1748,7 +1753,7 @@ async fn probe_remote_host_capabilities(
             &hid,
             req_id,
             WireMessage::ProbeRouterCapabilities { request_id: req_id },
-            Duration::from_secs(5),
+            REMOTE_CAPABILITIES_TIMEOUT,
         )
         .await
     {
@@ -1882,10 +1887,15 @@ fn normalize_hermes_version_line(raw_line: &str) -> Option<String> {
     }
 }
 
-fn probe_hermes_version(bin: &Path) -> Option<String> {
-    let out = crate::platform::headless_std_command(bin)
+async fn probe_hermes_version(bin: &Path) -> Option<String> {
+    let mut command = crate::platform::headless_tokio_command(bin);
+    command
         .arg("--version")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(HERMES_VERSION_TIMEOUT, command.output())
+        .await
+        .ok()?
         .ok()?;
     if !out.status.success() {
         return None;
@@ -2198,6 +2208,26 @@ mod tests {
             Some("v0.22.2")
         );
         assert_eq!(normalize_hermes_version_line("   "), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hermes_version_probe_keeps_fast_results_and_times_out_slow_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("hermes");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' 'Hermes Agent v1.2.3'\n")
+            .expect("write version script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+            .expect("set executable");
+        assert_eq!(probe_hermes_version(&bin).await.as_deref(), Some("v1.2.3"));
+
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 10\n").expect("write slow version script");
+        let version = tokio::time::timeout(REMOTE_CAPABILITIES_TIMEOUT, probe_hermes_version(&bin))
+            .await
+            .expect("slow version checks must finish before the capability RPC times out");
+        assert_eq!(version, None);
     }
 
     #[test]

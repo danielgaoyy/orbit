@@ -198,3 +198,27 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 | `apps/harmony/AppScope/app.json5` | `3b19bd7b4f423122d7b89b2bce914901e5c2f126` · 5–6 | `726d0a05fe8f0941f2d29f423ef1e6b791f5d8cb` · 5–6 |
 | `apps/ios/Sources/Store/OrbitIosStore.swift` | `77bad1943c9bf90c3d5129052c30ccb27b8ea952` · 10556 | `da981274cacafcd6bc03a79bdea24f4efd50822b` · 10556 |
 | `apps/ios/project.yml` | `3e59bf7bdaa3271e2a7b8999098847e5b9c965da` · 13–14 | `daa25b40db7dd6752e02ae7612b14d0155f7a41e` · 13–14 |
+
+## 里程碑一合入与接手批次六 · 远程路由能力探测
+
+[PR #264](https://github.com/danielgaoyy/orbit/pull/264) 在 `92e9d30b` 上 13 项检查通过。合入 `main` 的 `9e8aef94` 与被测版本共享同一棵树 `182b35c24d21aa9efa8424a327a3496599d5f21c`。v0.15.26 下本地 Desktop 类型、599 项测试、生产构建与七项 Chrome Smoke 通过。WASM 目标检查、临时主目录下的 doctor 通过。各端视觉、实机和性能仍待验收。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/personal_router.rs` | `698fdf995f4a665fca46f76397dc34fd0a54fc4d` | 1–100、475–616、1700–1795、1845–1919、2030–2235 | 本机能力、远程发现、版本解析与测试 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 757–827 | 远程请求、回复与超时 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 644–663 | 远端能力请求处理 |
+| `crates/orbit-daemon/src/platform.rs` | `f4acd2145b4b1b1e32bf43fba58af3b0e945b976` | 1–56 | 无窗口命令构造 |
+| `crates/orbit-daemon/src/side_context.rs` | `2ca782e7da5a4c00605ebef1c0b4c02fb9d080af` | 36–80 | 已有子进程超时处理 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `956dfe7c15bec8838860cc21c69e2712366f82c0` | 1170–1310 | 跨主机发现与路由 |
+| `crates/orbit-cli/tests/common/mocks.rs` | `a2478768aa55c8709d4a067705f2077dddc8f1d6` | 1273–1310 | 测试环境中的可执行文件 |
+| `crates/orbit-providers/src/acp_registry.rs` | `f425acfb829a3b98398be8b922d72387f3eebaf8` | 847–894 | ACP 探测 |
+| `crates/orbit-providers/src/lib.rs` | `4ca0bc7a51e4b33d085a5dffeba172c367e066b6` | 518–722 | Provider 发现入口 |
+| `crates/orbit-providers/src/shell_snapshot.rs` | `8591344604b152cea7d848a1b98a2f0f29c32b13` | 1175–1215 | 登录环境与测试 PATH |
+| `crates/orbit-daemon/src/personal_router.rs` | `0fd776d73b366c06cb435d890b8e2ed3e53fd53f` | 41–49、502–535、1753–1760、1887–1908、2213–2232 | 版本探测限时与快慢两条回归路径 |
+
+场景 11 在 `ORBIT_DISABLE_SHELL_SNAPSHOT=1` 下将 PATH 首项指向只处理 `hermes --version` 的脚本。立即输出版本时通过，先 sleep 6 秒时在 1267 行断言远端在线失败。独立复现了一个足以导致断言失败的条件，不能据此认定历史失败均由此触发。
+
+- 远程 RPC 仍为 5 秒。本机发现仍在阻塞线程做文件检查，版本改用已有 Tokio 无窗口命令，4 秒后取消并终止子进程。超时只缺少版本字符串，保留安装状态及其他能力。其他探测或传输本身若超过余量，RPC 仍会超时。运行时代码净增 10 行，测试新增 20 行。无依赖、协议与存储变更。
+- 同一慢脚本的场景 11 修复后通过。路由单测 6 项、严格 workspace Clippy、格式、文档索引、16 处版本和 diff 检查通过。
+- 首次 workspace 链接时磁盘耗尽，清理本工作树构建产物并隔离主目录，设置 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 TMPDIR=/tmp`，执行 `cargo test -j 3 --workspace --no-fail-fast -- --test-threads=4`。共 1,828 通过、0 失败、10 忽略，含 daemon 651、Core 388、Provider 290，场景 11 和 Pi 自动压缩用例均通过。忽略的压力用例单独跟踪。R24 在该轮通过，另有延迟注入可复现错归，下一批单独处理。

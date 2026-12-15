@@ -75,4 +75,20 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 | `crates/orbit-client-core/src/app_core/tests.rs` | `6c2d75e80707b22bddd8d402396d917b894a589a` | 24441–24550 | 复用摘要夹具，增加两主机同名会话、旧连接与首轮回退用例 |
 
 - 新测试先在原实现通过。Linux，Rust 1.100.1，`TMPDIR=/tmp`、独立 `ORBIT_HOME`，`cargo test -p orbit-client-core -- --test-threads=4` 通过 388，忽略 1。Core 严格 Clippy、workspace 格式和 diff 空白检查通过。
-- 交接版本全量首次在跨主机场景 11、17 退出。清除继承的 Orbit 会话变量后运行 `cargo test --workspace --no-fail-fast -- --test-threads=4`，编排 19、Provider 290（含 Pi）通过。全轮 1,823 通过、2 失败、10 忽略。Daemon R24、R25 观察到 D 的文本落入 A。同一测试二进制只选这两项串行重跑通过，仍需排查并行复现并重跑全量。
+- 交接版本全量首次在跨主机场景 11、17 退出。清除继承的 Orbit 会话变量后运行 `cargo test --workspace --no-fail-fast -- --test-threads=4`，编排 19、Provider 290（含 Pi）通过。全轮 1,823 通过、2 失败、10 忽略。Daemon R24、R25 观察到 D 的文本落入 A。同一测试二进制只选这两项串行重跑 3 轮均通过，daemon 四线程完整重跑也通过 649 项并忽略 1 项。并行失败的触发条件仍待确定。
+
+## 接手批次二 · Stage 全量、增量与前插响应
+
+以 `50193fb3` 为起点。缓存构建、事件投影和提交留在原模块。将读接口及其窗口规则集中到 `stage_cache/views.rs`。沿上一批所列的 Tauri、UniFFI、OHOS 与 WASM 调用点核对坐标。绝对索引的接口只在重置时应用尾窗，带正数上限的相对窗口接口首屏报告 `reset=false`，有旧窗口时保留扩大后的客户端窗口。前插继续按两枚锚点验证边界，头部拼接期间可附带改动过的尾部。共享版本失效判定、变更位置、回合编号和历史标记读取。仍先读 Stage 缓存快照，再读取历史标记。
+
+| 文件 | Blob | 实读、变更映射 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `c46d415432c8f236f5d1fa706cc0c8d532619a1d` | 1411–2227、2398–2411 | 从第一个 Stage 读方法至前插回包，以及 DTO 请求入口。源行已在上一批计入覆盖 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `5bc9ef51d6acf7df8c564f2d7845fef1ce59a8dc` | 356–380、520–656、2153–2178 | 缓存引用、游标与历史标记 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `6c2d75e80707b22bddd8d402396d917b894a589a` | 2172–2467、8672–8945、9113–9881、23977–24388、24891–25152、25213–25421、26751–26806 | 读路径、回退、辅助字段、竞态、边界及复用 |
+| `crates/orbit-client-core/src/app_core/stage_cache/views.rs` | `7bdd8a30f2a798a79c6489749fdffd11f21cf866` | 1–558 | 新模块，源自上表 Stage 读接口。完整复核 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `7218644bbcd1359d966a48b4453c7b907f2c7218` | 1–7、1401–1423、1574–1587 | 接线及原文件两个切点 |
+
+- `stage_cache.rs` 2,726 → 1,896 行，新模块 558 行，两文件合计 2,454，手写运行时代码净减 272 行。测试、依赖和生成物无变化。四个重复的已缓存/未缓存响应构造收敛为两个。扫描历史最小序号仍发生在读锁内，本批未采集耗时、内存、能耗与安装包变化。
+- 临时对照程序使用 6 回合、固定时间 1700000000、空主机/首屏/1 帧更新/70 次同序号更新四阶段。遍历从 0、首版本、当前版本减 1、当前版本及 u64::MAX 开始的版本请求，交叉无、匹配、失配的辅助版号，绝对/相对窗口及前插锚点。两边 2,760 条 JSON，共 19,709,575 字节，用 `cmp` 逐字节一致。SHA-256 均为 `9489763f8f97946753008bc904e962c29234a5536d31c33c3e27c111235f11c1`。本机证据目录 `/tmp/slim-orbit-evidence` 中保留 `probe.rs`、`stage0.json`、`stage1.json`。
+- Core 全套 388 项通过，1 项忽略。Core 严格 Clippy、workspace 格式和 diff 空白检查通过。需要继续复验平台视觉与真机指标。

@@ -30,12 +30,7 @@ impl ConnectedHostsManager {
             abort_handle: None,
         };
         if row.enabled {
-            let connection = LinkTask {
-                manager: Arc::downgrade(self),
-                self_host_id: self.self_host_id.clone(),
-                remote_events_tx: self.remote_events_tx.clone(),
-                pending_rpcs,
-            };
+            let connection = LinkTask::new(self, pending_rpcs);
             let task = tokio::spawn(connection.run(row));
             link.status = ConnectedHostStatus::Connecting;
             link.abort_handle = Some(task.abort_handle());
@@ -55,6 +50,20 @@ struct LinkTask {
 }
 
 impl LinkTask {
+    fn new(manager: &Arc<ConnectedHostsManager>, pending_rpcs: Arc<PendingRpcs>) -> Self {
+        Self {
+            manager: Arc::downgrade(manager),
+            self_host_id: manager.self_host_id.clone(),
+            remote_events_tx: manager.remote_events_tx.clone(),
+            pending_rpcs,
+        }
+    }
+
+    fn owns(&self, link: &LiveHostLink) -> bool {
+        // The registration ID survives restart, but its waiter table does not.
+        Arc::ptr_eq(&self.pending_rpcs, &link.pending_rpcs)
+    }
+
     async fn run(self, mut row: StoredConnectedHost) {
         let mut backoff_secs = 1u64;
         loop {
@@ -90,12 +99,6 @@ impl LinkTask {
                     }
                     if row.host_id.is_none() {
                         row.host_id = Some(host_info.host_id.clone());
-                        let Some(manager) = self.manager.upgrade() else {
-                            return;
-                        };
-                        let _ = manager
-                            .store
-                            .pin_connected_host_id(&row.registration_id, &host_info.host_id);
                     }
 
                     let remote_host_id = host_info.host_id.clone();
@@ -172,17 +175,28 @@ impl LinkTask {
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
-        {
+        let pin = {
             let mut links = manager.links.write().await;
-            if let Some(link) = links.get_mut(registration_id) {
-                link.status = status;
-                link.last_error = last_error;
-                if let Some(ref info) = remote_info {
-                    link.host_id = Some(info.host_id.clone());
-                }
-                link.remote_info = remote_info.clone();
-                link.tx = tx;
+            let Some(link) = links
+                .get_mut(registration_id)
+                .filter(|link| self.owns(link))
+            else {
+                return;
+            };
+            let pin = link.host_id.is_none();
+            link.status = status;
+            link.last_error = last_error;
+            if let Some(ref info) = remote_info {
+                link.host_id = Some(info.host_id.clone());
             }
+            link.remote_info = remote_info.clone();
+            link.tx = tx;
+            pin
+        };
+        if pin && let Some(info) = &remote_info {
+            let _ = manager
+                .store
+                .pin_connected_host_id(registration_id, &info.host_id);
         }
         if let Ok(Some(mut row)) = manager.store.get_connected_host(registration_id) {
             if let Some(ref info) = remote_info {
@@ -196,7 +210,10 @@ impl LinkTask {
                 }
             }
             let links = manager.links.read().await;
-            let summary = build_summary(&row, links.get(registration_id));
+            let Some(link) = links.get(registration_id).filter(|link| self.owns(link)) else {
+                return;
+            };
+            let summary = build_summary(&row, Some(link));
             let _ = manager
                 .status_updates_tx
                 .send((row.mesh_id.clone(), summary));
@@ -270,6 +287,38 @@ async fn run_online_link(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    use super::super::rpc_tests::{online_peer, saved_peer};
+
+    async fn current_task(manager: &Arc<ConnectedHostsManager>) -> LinkTask {
+        let pending = Arc::clone(&manager.links.read().await["registration"].pending_rpcs);
+        LinkTask::new(manager, pending)
+    }
+
+    #[tokio::test]
+    async fn stale_task_cannot_publish_a_state_after_the_peer_was_disabled() {
+        let (_dir, manager, _rx) = online_peer().await;
+        let old = current_task(&manager).await;
+        let mut row = saved_peer();
+        row.enabled = false;
+        manager
+            .store
+            .upsert_connected_host(&row)
+            .expect("save disabled peer");
+        manager.restart_link_task(row).await;
+        let mut notifications = manager.status_updates_tx.subscribe();
+        old.set_link_state(
+            "registration",
+            ConnectedHostStatus::Error,
+            Some("late".into()),
+            None,
+            None,
+        )
+        .await;
+        let links = manager.links.read().await;
+        assert_eq!(links["registration"].status, ConnectedHostStatus::Disabled);
+        assert!(notifications.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn a_full_queue_during_keepalive_does_not_block_replies_or_eof() {

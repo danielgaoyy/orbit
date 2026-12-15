@@ -2106,3 +2106,15 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `7390d54b72a4e13414f7a86e1db6f18f5a11f16a` | 148–205 | 共用主机记录，在第一次连接失败进入退避时检查管理器释放 |
 
 新用例原先在弱引用升级断言失败，修改后 `connected_hosts::` 四线程 21 项通过，`git diff --check` 通过。运行时净增 20 行，测试净增 29 行。管理器释放不等价于进程驻留内存测量。
+
+## 接手批次一百零六 · 拒绝已替换任务的迟到状态
+
+停用后手动交付原连接的迟到错误。旧版只按注册 ID 找到新链接，Disabled 被改成 Error。新任务复用本代独有的 RPC 表作为身份标识，状态更新与广播前各自核实归属，首次确认主机也在第一道检查后执行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `16a8f29f8a74b2f223af193ff038e45b3ab34d4a` | 31–46、57–101、154–204 | 旧任务写回状态和通知的边界 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `9f7256d34fc0e41067ff2a467301a2e03d47b3bf` | 30–67、92–105、168–222、289–323 | 核对登记表身份、状态发布和旧任务单元测试 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `8a451a45f050241f8057429d7ba40f1ee2e63be7` | 3、149 | 供同模块测试复用主机样本 |
+
+新用例修复前实际为 Error，期望 Disabled。修复后 `connected_hosts::` 四线程 22 项通过，`git diff --check` 通过。生产路径净增 17 行，测试净增 32 行。另已复现普通断线等待写锁期间仍能登记 RPC 的问题。

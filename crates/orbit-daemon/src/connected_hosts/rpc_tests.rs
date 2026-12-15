@@ -1,6 +1,6 @@
 use super::*;
 
-async fn online_peer() -> (
+pub(super) async fn online_peer() -> (
     tempfile::TempDir,
     Arc<ConnectedHostsManager>,
     mpsc::Receiver<WireMessage>,
@@ -146,7 +146,7 @@ async fn closing_the_writer_or_timing_out_a_reply_releases_the_waiter() {
     assert_eq!(pending.len(), 0);
 }
 
-fn saved_peer() -> StoredConnectedHost {
+pub(super) fn saved_peer() -> StoredConnectedHost {
     let now = Utc::now();
     StoredConnectedHost {
         registration_id: "registration".into(),

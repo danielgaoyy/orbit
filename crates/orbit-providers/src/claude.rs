@@ -2,7 +2,6 @@
 //! + `~/.claude/.credentials.json` / macOS Keychain OAuth Usage).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use orbit_protocol::{
     ProviderSubagentStatus, QuestionItem, QuotaProbeStatus, QuotaWindow, ReasoningEffort,
     SessionMode, ThinkingOptionSpec, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
-use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
+use orbit_shim::ShimFrame;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -24,15 +23,16 @@ use crate::attachments::build_claude_content_blocks_async;
 use crate::driver::{
     ActorRuntimeCore, ConfirmUncertainStep, ControlCommandReceipt, ControlOpWireKind,
     DeferredOpenSegments, DeferredPromptPriority, DriverCommand, DriverEvent, EofAttributionStep,
-    FrameAttributionStep, FrameUncertainStep, NextShimFrameAction, OrbitMcpLaunchSpec,
-    PendingControlBatch, PlannedControlStep, PromptOrigin, ProviderSessionHandle,
-    QueuedDriverPrompt, ReattachSegmentGuard, SessionLaunchConfig, SessionRpcRegistry,
-    UncertainPreSendResolution, UncertainPromptDispatch, UncertainWakeStep, deferred_priority_for,
-    emit_prompt_delivery, emit_turn_activated, emit_turn_running_dispatched,
-    handle_query_write_status, submit_planned_control_batch, wait_deadline,
+    FrameAttributionStep, FrameUncertainStep, NextShimFrameAction, PendingControlBatch,
+    PlannedControlStep, PromptOrigin, QueuedDriverPrompt, ReattachSegmentGuard,
+    SessionLaunchConfig, SessionRpcRegistry, UncertainPreSendResolution, UncertainPromptDispatch,
+    UncertainWakeStep, deferred_priority_for, emit_prompt_delivery, emit_turn_activated,
+    emit_turn_running_dispatched, handle_query_write_status, submit_planned_control_batch,
+    wait_deadline,
 };
 
 mod background_tasks;
+mod launch;
 mod step_usage;
 mod usage;
 
@@ -40,232 +40,12 @@ use background_tasks::{
     MAX_DECLARED_CLAUDE_TASKS, claude_waiting_summary, hydrate_reattached_claude_bg_tasks,
     prune_completed_declared_tasks,
 };
+use launch::{ClaudeSessionStartMode, spawn_claude_shim_and_init};
+pub use launch::{
+    reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files, spawn_claude_session,
+};
 use step_usage::ClaudeStepUsage;
 use usage::{ClaudeResultUsageTracker, extract_claude_message_prompt_tokens};
-
-const CLAUDE_MCP_FILE_PREFIX: &str = "claude-mcp-";
-const CLAUDE_MCP_FILE_SUFFIX: &str = ".json";
-
-struct ClaudeMcpConfigGuard {
-    path: Option<PathBuf>,
-}
-
-impl ClaudeMcpConfigGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    fn into_path(mut self) -> Option<PathBuf> {
-        self.path.take()
-    }
-}
-
-impl Drop for ClaudeMcpConfigGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn resolve_absolute_runtime_dir(runtime_dir: &Path) -> Result<PathBuf, String> {
-    let abs = if runtime_dir.is_absolute() {
-        runtime_dir.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("failed to resolve current working directory: {e}"))?
-            .join(runtime_dir)
-    };
-    Ok(std::fs::canonicalize(&abs).unwrap_or(abs))
-}
-
-fn sanitize_mcp_agent_id(agent_id: &str) -> String {
-    let cleaned: String = agent_id
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "agent".to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn extract_claude_mcp_config_agent_id(file_name: &str) -> Option<&str> {
-    let stem = file_name
-        .strip_prefix(CLAUDE_MCP_FILE_PREFIX)?
-        .strip_suffix(CLAUDE_MCP_FILE_SUFFIX)?;
-    // Canonical hyphenated UUID is 36 ASCII bytes preceded by '-'.
-    if stem.len() <= 37 {
-        return None;
-    }
-    let sep_idx = stem.len() - 37;
-    if stem.as_bytes().get(sep_idx) != Some(&b'-') {
-        return None;
-    }
-    let uuid_part = &stem[sep_idx + 1..];
-    Uuid::parse_str(uuid_part).ok()?;
-    Some(&stem[..sep_idx])
-}
-
-/// Write a private MCP config JSON file under `<runtime_dir>/claude-mcp-<agent_id>-<uuid>.json`
-/// so the Orbit MCP Bearer token is never exposed on `claude`'s process `argv`.
-///
-/// - On Unix, `<runtime_dir>` is created/verified as a real, current-UID-owned `0700` directory
-///   and the file is opened directly via `create_new(true)` with mode `0600` before writing.
-/// - On Windows (with workspace `unsafe_code = "deny"`), `<runtime_dir>` resides under the current
-///   user's private Orbit profile directory (`%USERPROFILE%\.orbit\runtime`) with exclusive
-///   `create_new(true)` creation.
-/// - Always returns an absolute path so relative `--home` flags work regardless of `claude`'s `cwd`.
-fn write_claude_mcp_config_file(
-    runtime_dir: &Path,
-    agent_id: &str,
-    mcp: &OrbitMcpLaunchSpec,
-) -> Result<ClaudeMcpConfigGuard, String> {
-    orbit_shim::ensure_private_dir(runtime_dir)
-        .map_err(|e| format!("failed to prepare private Orbit runtime dir: {e}"))?;
-    let abs_runtime_dir = resolve_absolute_runtime_dir(runtime_dir)?;
-
-    let mcp_json = json!({
-        "mcpServers": {
-            mcp.server_name.clone(): {
-                "type": "http",
-                "url": mcp.http_url,
-                "headers": {
-                    "Authorization": format!("Bearer {}", mcp.bearer_token)
-                }
-            }
-        }
-    })
-    .to_string();
-
-    let safe_id = sanitize_mcp_agent_id(agent_id);
-    let uuid = Uuid::new_v4();
-    let final_path = abs_runtime_dir.join(format!(
-        "{CLAUDE_MCP_FILE_PREFIX}{safe_id}-{uuid}{CLAUDE_MCP_FILE_SUFFIX}"
-    ));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts
-        .open(&final_path)
-        .map_err(|e| format!("failed to create private claude MCP config file: {e}"))?;
-    // Attach cleanup guard immediately so any subsequent error unlinks the newly created file.
-    let guard = ClaudeMcpConfigGuard::new(final_path);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to enforce 0600 on claude MCP config file: {e}"))?;
-    }
-    file.write_all(mcp_json.as_bytes())
-        .map_err(|e| format!("failed to write private claude MCP config file: {e}"))?;
-    drop(file);
-
-    Ok(guard)
-}
-
-/// Snapshot existing `claude-mcp-<agent_id>-<uuid>.json` files inside `runtime_dir` BEFORE startup
-/// recovery spawns any new agent tasks.
-pub fn snapshot_claude_mcp_config_files(runtime_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(name_str) = name.to_str()
-            && extract_claude_mcp_config_agent_id(name_str).is_some()
-        {
-            out.push(entry.path());
-        }
-    }
-    out
-}
-
-/// Remove ONLY pre-snapshotted `claude-mcp-<agent_id>-<uuid>.json` candidate files whose agent did
-/// not survive daemon restart (never touching fresh files written by newly launching agents).
-pub fn reap_snapshotted_claude_mcp_configs(
-    candidates: &[PathBuf],
-    surviving_agent_ids: &HashSet<String>,
-) -> usize {
-    let surviving_sanitized: HashSet<String> = surviving_agent_ids
-        .iter()
-        .map(|id| sanitize_mcp_agent_id(id))
-        .collect();
-    let mut removed = 0usize;
-    for path in candidates {
-        let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(file_agent_id) = extract_claude_mcp_config_agent_id(name_str)
-            && !surviving_sanitized.contains(file_agent_id)
-            && std::fs::remove_file(path).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-enum ClaudeSessionStartMode<'a> {
-    Fresh(&'a str),
-    Resume(&'a str),
-    ForkFrom(&'a str),
-}
-
-fn apply_claude_settings_json(args: &mut Vec<String>, key: &str, value: Value) {
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--settings"
-            && let Some(raw) = args.get(idx + 1)
-        {
-            if let Some(mut obj) = serde_json::from_str::<Value>(raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-            {
-                obj.insert(key.to_string(), value);
-                args[idx + 1] = Value::Object(obj).to_string();
-                return;
-            }
-            // Do not clobber a file path argument such as `--settings /path/to/settings.json`.
-            idx += 2;
-            continue;
-        }
-        if let Some(raw) = args[idx].strip_prefix("--settings=")
-            && let Some(mut obj) = serde_json::from_str::<Value>(raw)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-        {
-            obj.insert(key.to_string(), value);
-            args[idx] = format!("--settings={}", Value::Object(obj));
-            return;
-        }
-        idx += 1;
-    }
-    let mut obj = serde_json::Map::new();
-    obj.insert(key.to_string(), value);
-    args.push("--settings".to_string());
-    args.push(Value::Object(obj).to_string());
-}
 
 fn extract_claude_control_error(val: &Value) -> Option<String> {
     let candidates = [
@@ -329,111 +109,6 @@ pub fn claude_model_supports_fast_mode(model_id: &str) -> bool {
     false
 }
 
-fn shell_quote_claude_hook_arg(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn build_claude_launch_args(
-    cfg: &SessionLaunchConfig,
-    start_mode: ClaudeSessionStartMode<'_>,
-    mcp_config_path: Option<&Path>,
-) -> Vec<String> {
-    let perm_mode = claude_mode_flag(&cfg.mode);
-
-    let mut args = vec![
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-        "--input-format".to_string(),
-        "stream-json".to_string(),
-        "--permission-prompt-tool".to_string(),
-        "stdio".to_string(),
-        "--include-partial-messages".to_string(),
-        "--permission-mode".to_string(),
-        perm_mode.to_string(),
-        "--allow-dangerously-skip-permissions".to_string(),
-    ];
-
-    match start_mode {
-        ClaudeSessionStartMode::ForkFrom(source_sid) => {
-            args.push(format!("--resume={source_sid}"));
-            args.push("--fork-session".to_string());
-        }
-        ClaudeSessionStartMode::Resume(resume_id) => {
-            args.push(format!("--resume={resume_id}"));
-        }
-        ClaudeSessionStartMode::Fresh(session_id) => {
-            args.push(format!("--session-id={session_id}"));
-        }
-    }
-
-    if let Some(ref m) = cfg.model {
-        args.push("--model".to_string());
-        args.push(m.clone());
-    }
-    for extra in &cfg.extra_dirs {
-        args.push("--add-dir".to_string());
-        args.push(extra.to_string_lossy().to_string());
-    }
-    if let Some(path) = mcp_config_path {
-        args.push("--mcp-config".to_string());
-        args.push(path.to_string_lossy().to_string());
-    }
-    if cfg.mcp_spec.is_some() {
-        args.push("--allowedTools".to_string());
-        args.push(
-            "mcp__orbit__workspace_board,mcp__orbit__workspace_peers,mcp__orbit__list_hosts,mcp__orbit__list_projects,mcp__orbit__inspect_project_context,mcp__orbit__orbit_memory,mcp__orbit__orbit_plugin"
-                .to_string(),
-        );
-    }
-    if let Some(ref sys_append) = cfg.system_prompt_append
-        && !sys_append.trim().is_empty()
-    {
-        args.push("--append-system-prompt".to_string());
-        args.push(sys_append.clone());
-    }
-    if cfg.fast_mode {
-        apply_claude_settings_json(&mut args, "fastMode", Value::Bool(true));
-    }
-    if cfg
-        .extra_env
-        .get("ORBIT_PRE_TOOL_HOOK")
-        .is_some_and(|v| v == "1")
-    {
-        let mut cmd_parts = vec![shell_quote_claude_hook_arg(
-            &cfg.orbit_exe.to_string_lossy(),
-        )];
-        if let Some(home_dir) = cfg.runtime_dir.parent()
-            && !home_dir.as_os_str().is_empty()
-        {
-            cmd_parts.push("--home".to_string());
-            cmd_parts.push(shell_quote_claude_hook_arg(&home_dir.to_string_lossy()));
-        }
-        cmd_parts.push("internal-pre-tool-use".to_string());
-        cmd_parts.push("--agent-id".to_string());
-        cmd_parts.push(shell_quote_claude_hook_arg(&cfg.agent_id));
-        let hook_cmd = cmd_parts.join(" ");
-        apply_claude_settings_json(
-            &mut args,
-            "hooks",
-            json!({
-                "PreToolUse": [
-                    {
-                        "matcher": "*",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": hook_cmd
-                            }
-                        ]
-                    }
-                ]
-            }),
-        );
-    }
-    args
-}
-
 fn build_claude_fast_mode_control_request(request_id: &str, enabled: bool) -> Value {
     json!({
         "request_id": request_id,
@@ -474,246 +149,6 @@ fn build_claude_effort_control_request(request_id: &str, effort: ReasoningEffort
                 "effortLevel": eff_slug
             }
         }
-    })
-}
-
-fn extract_claude_fast_mode_disabled_notice(
-    cfg: &SessionLaunchConfig,
-    init_val: &Value,
-) -> Option<String> {
-    if !cfg.fast_mode {
-        return None;
-    }
-    let state = init_val
-        .pointer("/response/response/fast_mode_state")
-        .and_then(|v| v.as_str())?;
-    if !state.eq_ignore_ascii_case("off") {
-        return None;
-    }
-    let reason = init_val
-        .pointer("/response/response/fast_mode_disabled_reason")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    Some(match reason {
-        Some(r) => format!(
-            "Fast mode is currently disabled by Claude Code ({r}); running at standard speed."
-        ),
-        None => {
-            "Fast mode is currently disabled by Claude Code; running at standard speed.".to_string()
-        }
-    })
-}
-
-async fn spawn_claude_shim_and_init(
-    cfg: &SessionLaunchConfig,
-    start_mode: ClaudeSessionStartMode<'_>,
-) -> Result<(orbit_shim::ShimClient, Option<String>), String> {
-    let mcp_guard = match cfg.mcp_spec {
-        Some(ref mcp) => Some(write_claude_mcp_config_file(
-            &cfg.runtime_dir,
-            &cfg.agent_id,
-            mcp,
-        )?),
-        None => None,
-    };
-    let mcp_path_opt = mcp_guard.as_ref().and_then(ClaudeMcpConfigGuard::path);
-    let args = build_claude_launch_args(cfg, start_mode, mcp_path_opt);
-
-    let mut env = cfg.extra_env.clone();
-    env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-ts".into());
-    env.insert(
-        "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
-        "true".into(),
-    );
-    env.insert("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".into(), "1".into());
-    env.insert("NO_COLOR".into(), "1".into());
-    if let Some(eff) = cfg.effort {
-        match eff {
-            ReasoningEffort::Off => {
-                env.insert("MAX_THINKING_TOKENS".into(), "0".into());
-            }
-            ReasoningEffort::Low => {
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "low".into());
-            }
-            ReasoningEffort::Medium => {
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "medium".into());
-            }
-            ReasoningEffort::High => {
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "high".into());
-            }
-            ReasoningEffort::Xhigh => {
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "xhigh".into());
-            }
-            ReasoningEffort::Max | ReasoningEffort::Ultra => {
-                env.insert("CLAUDE_CODE_EFFORT_LEVEL".into(), "max".into());
-            }
-        }
-    }
-    crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
-
-    let cleanup_paths = mcp_path_opt
-        .map(|p| vec![p.to_path_buf()])
-        .unwrap_or_default();
-    let spec = ShimSpawnSpec {
-        sandbox: cfg.sandbox.clone(),
-        egress_proxy_url: None,
-        shim_id: format!("claude_{}", cfg.agent_id),
-        mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
-        cwd: cfg.cwd.clone(),
-        env,
-        cleanup_paths,
-    };
-
-    let mut fresh = spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
-        .await
-        .map_err(|e| format!("failed to spawn claude shim: {e}"))?;
-
-    // `orbit shim` now owns the live child process and will unlink `spec.cleanup_paths`
-    // immediately after the child actually exits (surviving daemon restarts/reattaches).
-    if let Some(guard) = mcp_guard {
-        let _ = guard.into_path();
-    }
-
-    // Send mandatory `initialize` control_request handshake
-    let init_req = json!({
-        "request_id": "init_1",
-        "type": "control_request",
-        "request": {
-            "subtype": "initialize",
-            "forwardSubagentText": true,
-            "perTaskStopAffordance": true
-        }
-    })
-    .to_string();
-
-    if let Err(e) = fresh.write_stdin_line(init_req).await {
-        let _ = fresh.kill().await;
-        return Err(format!("failed to write claude initialize: {e}"));
-    }
-
-    let init_val = match wait_claude_init_response(&mut fresh, &cfg.shim_seq_tracker).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fresh.kill().await;
-            return Err(e);
-        }
-    };
-    let fast_notice = extract_claude_fast_mode_disabled_notice(cfg, &init_val);
-    Ok((fresh, fast_notice))
-}
-
-pub async fn spawn_claude_session(
-    cfg: SessionLaunchConfig,
-) -> Result<ProviderSessionHandle, String> {
-    let mut preassigned_session_id = cfg
-        .resume_session_id
-        .clone()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    let reattached = crate::driver::try_reattach_surviving_shim(&cfg).await?;
-
-    let mut forked_natively = false;
-    let mut inject_handoff_on_next_prompt = false;
-    let mut fork_fallback_notice: Option<String> = None;
-
-    let (shim, is_reattached, startup_fast_notice) = if let Some(existing) = reattached {
-        (existing, true, None)
-    } else if let Some(ref fork_sid) = cfg.fork_from_session_id {
-        match spawn_claude_shim_and_init(&cfg, ClaudeSessionStartMode::ForkFrom(fork_sid)).await {
-            Ok((fresh, fast_notice)) => {
-                forked_natively = true;
-                // Do not leak a fabricated random session_id before Claude's `system/init`
-                // confirms the newly allocated forked session ID.
-                preassigned_session_id.clear();
-                (fresh, false, fast_notice)
-            }
-            Err(first_err) if cfg.native_fork_only => {
-                return Err(format!(
-                    "Claude native fork failed ({first_err}); deferring fresh session until first prompt"
-                ));
-            }
-            Err(first_err) => {
-                let short_sid: String = fork_sid.chars().take(8).collect();
-                let (fresh, fast_notice) = spawn_claude_shim_and_init(
-                    &cfg,
-                    ClaudeSessionStartMode::Fresh(&preassigned_session_id),
-                )
-                .await
-                .map_err(|e| {
-                    format!("Claude native fork failed ({first_err}); fresh session fallback also failed: {e}")
-                })?;
-                inject_handoff_on_next_prompt = true;
-                fork_fallback_notice = Some(format!(
-                    "Native Claude session fork ({short_sid}…) fell back to a fresh session with conversation context restored."
-                ));
-                (fresh, false, fast_notice)
-            }
-        }
-    } else if let Some(ref resume_id) = cfg.resume_session_id {
-        match spawn_claude_shim_and_init(&cfg, ClaudeSessionStartMode::Resume(resume_id)).await {
-            Ok((fresh, fast_notice)) => (fresh, false, fast_notice),
-            Err(first_err) if cfg.fallback_handoff_context.is_some() => {
-                let short_sid: String = resume_id.chars().take(8).collect();
-                let fresh_id = Uuid::new_v4().to_string();
-                let (fresh, fast_notice) = spawn_claude_shim_and_init(
-                    &cfg,
-                    ClaudeSessionStartMode::Fresh(&fresh_id),
-                )
-                .await
-                .map_err(|e| {
-                    format!("Claude resume failed ({first_err}); fresh session fallback also failed: {e}")
-                })?;
-                preassigned_session_id = fresh_id;
-                inject_handoff_on_next_prompt = true;
-                fork_fallback_notice = Some(format!(
-                    "Previous Claude session ({short_sid}…) could not be resumed; started a fresh session with recent conversation context restored."
-                ));
-                (fresh, false, fast_notice)
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        let (fresh, fast_notice) = spawn_claude_shim_and_init(
-            &cfg,
-            ClaudeSessionStartMode::Fresh(&preassigned_session_id),
-        )
-        .await?;
-        if cfg.fallback_handoff_context.is_some() {
-            inject_handoff_on_next_prompt = true;
-        }
-        (fresh, false, fast_notice)
-    };
-
-    let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCommand>(64);
-    let (evt_tx, evt_rx) = mpsc::channel::<DriverEvent>(256);
-    let evt_tx_handle = evt_tx.downgrade();
-    let shim_instance_id = shim.shim_instance_id().map(ToOwned::to_owned);
-    let exit_ledger_path = shim.exit_ledger_path().map(ToOwned::to_owned);
-
-    tokio::spawn(Box::pin(run_claude_actor(
-        cfg,
-        preassigned_session_id,
-        shim,
-        is_reattached,
-        forked_natively,
-        inject_handoff_on_next_prompt,
-        fork_fallback_notice,
-        startup_fast_notice,
-        cmd_rx,
-        evt_tx,
-    )));
-
-    Ok(ProviderSessionHandle {
-        cmd_tx,
-        evt_tx: evt_tx_handle,
-        evt_rx,
-        ready_rx: None,
-        reattached_existing_shim: is_reattached,
-        shim_instance_id,
-        exit_ledger_path,
     })
 }
 
@@ -3460,53 +2895,6 @@ async fn run_claude_actor(
     }
 }
 
-async fn wait_claude_init_response(
-    shim: &mut orbit_shim::ShimClient,
-    shim_seq_tracker: &std::sync::atomic::AtomicU64,
-) -> Result<Value, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if rem.is_zero() {
-            return Err("Claude Code control_request initialize timed out".into());
-        }
-        match tokio::time::timeout(rem, shim.rx.recv()).await {
-            Ok(Some(frame)) => {
-                if let Some(seq) = frame.seq() {
-                    shim_seq_tracker.fetch_max(seq, Ordering::Relaxed);
-                }
-                match frame {
-                    ShimFrame::StdoutLine { line, .. } => {
-                        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                            continue;
-                        };
-                        if val.get("type").and_then(|v| v.as_str()) == Some("control_response")
-                            && val.pointer("/response/request_id").and_then(|v| v.as_str())
-                                == Some("init_1")
-                        {
-                            if val.pointer("/response/subtype").and_then(|v| v.as_str())
-                                == Some("error")
-                            {
-                                let err_msg = val
-                                    .pointer("/response/error")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Claude Code initialize rejected");
-                                return Err(err_msg.to_string());
-                            }
-                            return Ok(val);
-                        }
-                    }
-                    ShimFrame::Exited { code } => {
-                        return Err(format!("claude exited early during init ({code:?})"));
-                    }
-                    _ => {}
-                }
-            }
-            _ => return Err("claude shim closed during init".into()),
-        }
-    }
-}
-
 fn claude_mode_flag(mode: &SessionMode) -> &'static str {
     match mode {
         SessionMode::Default => "default",
@@ -5046,7 +4434,10 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
-    fn test_claude_cfg(fork_sid: Option<&str>, native_fork_only: bool) -> SessionLaunchConfig {
+    pub(super) fn test_claude_cfg(
+        fork_sid: Option<&str>,
+        native_fork_only: bool,
+    ) -> SessionLaunchConfig {
         SessionLaunchConfig {
             sandbox: None,
             egress_proxy_url: None,
@@ -5089,7 +4480,7 @@ mod tests {
         }
     }
 
-    fn sample_cfg(fast_mode: bool) -> SessionLaunchConfig {
+    pub(super) fn sample_cfg(fast_mode: bool) -> SessionLaunchConfig {
         SessionLaunchConfig {
             sandbox: None,
             egress_proxy_url: None,
@@ -5128,19 +4519,6 @@ mod tests {
             acp_agent_id: None,
             acp_spec: None,
         }
-    }
-
-    #[test]
-    fn build_claude_launch_args_uses_equals_resume_and_fork_session() {
-        let cfg = test_claude_cfg(Some("parent-sess-123"), false);
-        let args = build_claude_launch_args(
-            &cfg,
-            ClaudeSessionStartMode::ForkFrom("parent-sess-123"),
-            None,
-        );
-        assert!(args.iter().any(|a| a == "--resume=parent-sess-123"));
-        assert!(args.iter().any(|a| a == "--fork-session"));
-        assert!(!args.iter().any(|a| a.starts_with("--session-id")));
     }
 
     #[test]
@@ -5247,55 +4625,6 @@ mod tests {
     }
 
     #[test]
-    fn launch_args_include_settings_only_when_fast_mode_enabled() {
-        let off_args = build_claude_launch_args(
-            &sample_cfg(false),
-            ClaudeSessionStartMode::Fresh("sess-1"),
-            None,
-        );
-        assert!(!off_args.iter().any(|a| a.starts_with("--settings")));
-
-        let on_args = build_claude_launch_args(
-            &sample_cfg(true),
-            ClaudeSessionStartMode::Fresh("sess-1"),
-            None,
-        );
-        let idx = on_args
-            .iter()
-            .position(|a| a == "--settings")
-            .expect("--settings flag");
-        let parsed: Value = serde_json::from_str(&on_args[idx + 1]).expect("valid settings json");
-        assert_eq!(parsed, json!({ "fastMode": true }));
-    }
-
-    #[test]
-    fn apply_claude_settings_merges_existing_json_cleanly() {
-        let mut args = vec![
-            "--verbose".to_string(),
-            "--settings".to_string(),
-            r#"{"theme":"dark"}"#.to_string(),
-        ];
-        apply_claude_settings_json(&mut args, "fastMode", Value::Bool(true));
-        let idx = args
-            .iter()
-            .position(|a| a == "--settings")
-            .expect("settings flag");
-        let merged: Value = serde_json::from_str(&args[idx + 1]).expect("merged json");
-        assert_eq!(merged["theme"], json!("dark"));
-        assert_eq!(merged["fastMode"], json!(true));
-        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
-
-        let mut eq_args = vec![r#"--settings={"a":1}"#.to_string()];
-        apply_claude_settings_json(&mut eq_args, "fastMode", Value::Bool(true));
-        let raw = eq_args[0]
-            .strip_prefix("--settings=")
-            .expect("inline settings");
-        let merged_eq: Value = serde_json::from_str(raw).expect("merged eq");
-        assert_eq!(merged_eq["a"], json!(1));
-        assert_eq!(merged_eq["fastMode"], json!(true));
-    }
-
-    #[test]
     fn fast_mode_control_request_and_catalog_flags() {
         let req = build_claude_fast_mode_control_request("ctrl_7", true);
         assert_eq!(req["type"], json!("control_request"));
@@ -5320,28 +4649,6 @@ mod tests {
         assert!(claude_model_supports_fast_mode("claude-opus-4-6"));
         assert!(!claude_model_supports_fast_mode("claude-sonnet-4-6"));
         assert!(!claude_model_supports_fast_mode("sonnet"));
-    }
-
-    #[test]
-    fn apply_claude_settings_preserves_file_path_argument() {
-        let mut args = vec![
-            "--verbose".to_string(),
-            "--settings".to_string(),
-            "/path/to/settings.json".to_string(),
-        ];
-        apply_claude_settings_json(&mut args, "fastMode", Value::Bool(true));
-        assert_eq!(args[1], "--settings");
-        assert_eq!(args[2], "/path/to/settings.json");
-        assert_eq!(args[3], "--settings");
-        let parsed: Value = serde_json::from_str(&args[4]).expect("appended settings json");
-        assert_eq!(parsed, json!({ "fastMode": true }));
-
-        let mut eq_file_args = vec!["--settings=/etc/claude/settings.json".to_string()];
-        apply_claude_settings_json(&mut eq_file_args, "fastMode", Value::Bool(true));
-        assert_eq!(eq_file_args[0], "--settings=/etc/claude/settings.json");
-        assert_eq!(eq_file_args[1], "--settings");
-        let parsed2: Value = serde_json::from_str(&eq_file_args[2]).expect("appended json");
-        assert_eq!(parsed2, json!({ "fastMode": true }));
     }
 
     #[tokio::test]
@@ -5562,282 +4869,6 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
-    }
-
-    #[test]
-    fn claude_mcp_config_writes_0600_file_passes_absolute_path_not_bearer_token_and_cleans_up() {
-        let home_dir = std::env::temp_dir().join(format!(
-            "orbit_claude_mcp_cfg_test_{}",
-            Uuid::new_v4().simple()
-        ));
-        let _ = std::fs::remove_dir_all(&home_dir);
-        let runtime_dir = home_dir.join("runtime");
-
-        let secret_token = "mcp-secret-bearer-token-9a8b7c6d5e4f";
-        let mcp = OrbitMcpLaunchSpec {
-            server_name: "orbit".into(),
-            http_url: "http://127.0.0.1:6868/mcp/agents?caller_agent_id=ag_test_1".into(),
-            bearer_token: secret_token.into(),
-            stdio_command: PathBuf::from("/usr/local/bin/orbit"),
-            stdio_args: vec!["mcp".into()],
-        };
-
-        let guard = write_claude_mcp_config_file(&runtime_dir, "ag_test_1", &mcp)
-            .expect("write private mcp config");
-        let cfg_path = guard.path().expect("guard path").to_path_buf();
-        assert!(cfg_path.is_file(), "mcp config file must exist on disk");
-        assert!(
-            cfg_path.is_absolute(),
-            "mcp config path passed to claude must be absolute: {}",
-            cfg_path.display()
-        );
-        let canonical_runtime = std::fs::canonicalize(&runtime_dir).unwrap_or(runtime_dir.clone());
-        assert_eq!(
-            cfg_path.parent(),
-            Some(canonical_runtime.as_path()),
-            "mcp config must be created inside runtime_dir"
-        );
-        let file_name = cfg_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .expect("utf8 filename");
-        assert!(file_name.starts_with("claude-mcp-ag_test_1-"));
-        assert!(file_name.ends_with(".json"));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let runtime_mode = std::fs::metadata(&runtime_dir)
-                .expect("runtime meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                runtime_mode, 0o700,
-                "runtime dir must be 0700, got {:o}",
-                runtime_mode
-            );
-            let file_mode = std::fs::metadata(&cfg_path)
-                .expect("file meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                file_mode, 0o600,
-                "claude MCP config file must be 0600, got {:o}",
-                file_mode
-            );
-        }
-
-        let raw = std::fs::read_to_string(&cfg_path).expect("read mcp config");
-        let parsed: Value = serde_json::from_str(&raw).expect("valid mcp json");
-        assert_eq!(
-            parsed.pointer("/mcpServers/orbit/headers/Authorization"),
-            Some(&json!(format!("Bearer {secret_token}")))
-        );
-        assert_eq!(
-            parsed.pointer("/mcpServers/orbit/url"),
-            Some(&json!(mcp.http_url))
-        );
-
-        let mut cfg = sample_cfg(false);
-        cfg.mcp_spec = Some(mcp.clone());
-        let args = build_claude_launch_args(
-            &cfg,
-            ClaudeSessionStartMode::Fresh("sess-mcp-1"),
-            guard.path(),
-        );
-        let flag_idx = args
-            .iter()
-            .position(|a| a == "--mcp-config")
-            .expect("--mcp-config flag");
-        assert_eq!(args[flag_idx + 1], cfg_path.to_string_lossy());
-        assert!(
-            !args.iter().any(|a| a.contains(secret_token)),
-            "claude argv must NEVER contain the MCP bearer token: {args:?}"
-        );
-        assert!(
-            !args.iter().any(|a| a.contains("Authorization")),
-            "claude argv must NEVER contain inline Authorization header: {args:?}"
-        );
-
-        drop(guard);
-        assert!(
-            !cfg_path.exists(),
-            "dropping ClaudeMcpConfigGuard must delete the private MCP config file"
-        );
-
-        // Verify relative runtime_dir still resolves to an absolute path for --mcp-config.
-        let rel_dir = PathBuf::from(format!("target/.tmp-rel-rt-{}", Uuid::new_v4().simple()));
-        let rel_guard = write_claude_mcp_config_file(&rel_dir, "ag_rel", &mcp)
-            .expect("write relative runtime_dir mcp config");
-        assert!(
-            rel_guard.path().expect("rel path").is_absolute(),
-            "relative runtime_dir must resolve to an absolute --mcp-config path"
-        );
-        drop(rel_guard);
-        let _ = std::fs::remove_dir_all(&rel_dir);
-        let _ = std::fs::remove_dir_all(&home_dir);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn shim_owns_mcp_config_cleanup_across_reconnect_and_snapshot_reaper_avoids_races() {
-        let short_id: String = Uuid::new_v4()
-            .simple()
-            .to_string()
-            .chars()
-            .take(8)
-            .collect();
-        let home_dir = std::env::temp_dir().join(format!("oc_mc_{short_id}"));
-        let _ = std::fs::remove_dir_all(&home_dir);
-        let shims_dir = home_dir.join("shims");
-        let runtime_dir = home_dir.join("runtime");
-        std::fs::create_dir_all(&shims_dir).expect("mkdir shims");
-        let sock_path = shims_dir.join("e.sock");
-
-        let mcp = OrbitMcpLaunchSpec {
-            server_name: "orbit".into(),
-            http_url: "http://127.0.0.1:6868/mcp/agents?caller_agent_id=ag-exit-1".into(),
-            bearer_token: "exit-cleanup-secret-token".into(),
-            stdio_command: PathBuf::from("/usr/local/bin/orbit"),
-            stdio_args: vec!["mcp".into()],
-        };
-        let live_cfg_path = write_claude_mcp_config_file(&runtime_dir, "ag-exit-1", &mcp)
-            .expect("write mcp config")
-            .into_path()
-            .expect("path");
-        // Sibling generation file for the same agent_id MUST NOT be deleted by this shim.
-        let sibling_gen_path = write_claude_mcp_config_file(&runtime_dir, "ag-exit-1", &mcp)
-            .expect("write sibling gen config")
-            .into_path()
-            .expect("sibling path");
-        assert!(live_cfg_path.exists());
-        assert!(sibling_gen_path.exists());
-
-        // Run a real in-process `orbit_shim::run_shim` hosting `/bin/cat` with `cleanup_paths`.
-        let shim_spec = ShimSpawnSpec {
-            sandbox: None,
-            egress_proxy_url: None,
-            shim_id: "claude_ag-exit-1".into(),
-            mode: ShimMode::Stdio,
-            program: "/bin/cat".into(),
-            args: vec![],
-            cwd: home_dir.clone(),
-            env: HashMap::new(),
-            cleanup_paths: vec![live_cfg_path.clone()],
-        };
-        let sock_bg = sock_path.clone();
-        let shim_task = tokio::spawn(async move {
-            orbit_shim::run_shim(&sock_bg, shim_spec)
-                .await
-                .expect("run shim");
-        });
-        for _ in 0..50 {
-            if sock_path.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // 1. Connect, disconnect (simulating daemon hot-restart), verify file stays intact.
-        {
-            let client1 = orbit_shim::ShimClient::connect(&sock_path)
-                .await
-                .expect("connect 1");
-            drop(client1);
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(
-            live_cfg_path.exists(),
-            "MCP config file must survive daemon disconnect/reattach while shim child is alive"
-        );
-
-        // 2. Reattach via `run_claude_actor` (is_reattached = true), send Shutdown -> shim kills
-        //    child and unlinks ONLY `live_cfg_path` after the child exits!
-        let reattached = orbit_shim::connect_existing_shim_after(&sock_path, Some(0))
-            .await
-            .expect("reattach");
-        let (cmd_tx, cmd_rx) = mpsc::channel(8);
-        let (evt_tx, mut evt_rx) = mpsc::channel(16);
-        let mut cfg = sample_cfg(false);
-        cfg.agent_id = "ag-exit-1".into();
-        cfg.shim_socket = sock_path.clone();
-        cfg.runtime_dir = runtime_dir.clone();
-
-        let actor = tokio::spawn(run_claude_actor(
-            cfg,
-            "sess-exit-1".into(),
-            reattached,
-            true,
-            false,
-            false,
-            None,
-            None,
-            cmd_rx,
-            evt_tx,
-        ));
-        cmd_tx
-            .send(DriverCommand::Shutdown)
-            .await
-            .expect("shutdown");
-        let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), shim_task).await;
-        while evt_rx.try_recv().is_ok() {}
-
-        assert!(
-            !live_cfg_path.exists(),
-            "shim must unlink its exact MCP config file after child exits (even after reattach)"
-        );
-        assert!(
-            sibling_gen_path.exists(),
-            "exit of one shim generation must NEVER delete another generation's MCP config file"
-        );
-        let _ = std::fs::remove_file(&sibling_gen_path);
-
-        // 3. Verify snapshot-based startup reaper:
-        //    - Keeps files for surviving/protected agents (including hyphenated UUID IDs)
-        //    - Reaps pre-snapshotted stale files
-        //    - NEVER deletes fresh files created AFTER the snapshot by newly launching recovery tasks!
-        let keep_path = write_claude_mcp_config_file(
-            &runtime_dir,
-            "550e8400-e29b-41d4-a716-446655440000",
-            &mcp,
-        )
-        .expect("write surviving config")
-        .into_path()
-        .expect("keep path");
-        let stale_path = write_claude_mcp_config_file(&runtime_dir, "ag_dead_99", &mcp)
-            .expect("write stale")
-            .into_path()
-            .expect("stale path");
-
-        let candidates = snapshot_claude_mcp_config_files(&runtime_dir);
-
-        // Simulate a recovery task launching a brand-new session for `ag_dead_99` AFTER snapshot!
-        let fresh_after_snapshot = write_claude_mcp_config_file(&runtime_dir, "ag_dead_99", &mcp)
-            .expect("write fresh post-snapshot config")
-            .into_path()
-            .expect("fresh path");
-
-        let mut surviving = HashSet::new();
-        surviving.insert("550e8400-e29b-41d4-a716-446655440000".to_string());
-        let reaped = reap_snapshotted_claude_mcp_configs(&candidates, &surviving);
-        assert_eq!(reaped, 1);
-        assert!(
-            keep_path.exists(),
-            "surviving agent MCP config must survive"
-        );
-        assert!(
-            !stale_path.exists(),
-            "pre-snapshotted stale MCP config must be reaped"
-        );
-        assert!(
-            fresh_after_snapshot.exists(),
-            "fresh config created after startup snapshot must NEVER be deleted by reaper"
-        );
-
-        let _ = std::fs::remove_dir_all(&home_dir);
     }
 
     #[cfg(unix)]

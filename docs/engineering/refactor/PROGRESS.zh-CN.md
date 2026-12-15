@@ -676,3 +676,18 @@ PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0
 | `crates/orbit-providers/src/claude/background_tasks/tests.rs` | `ed6f4c69b9727c9112f576ae7b7d56b56b195a7b` | 1–345 | 重启后后台命令与子代理完成、分类、缓存上限、等待统计 |
 
 主文件从 8,933 行降至 8,109 行，模块声明、方法签名及相关接线增加 29 行。五个辅助函数的主体逐字节一致，三组事件分支与四个测试对照了迁移前后的缩进及格式。Provider 库 300 项全部通过，含四项迁移测试和 mock shim 后台任务唤醒回归。Provider 严格 Clippy、格式、文档索引、版本和差异检查通过。本批纳入 Claude 驱动功能模块继续验收。
+
+## 接手批次二十六 · Claude 会话启动
+
+在 `claude/launch.rs` 集中构建启动参数、管理会话的 MCP 配置文件、选择新建或恢复或分叉路径，以及启动独立 shim 和完成初始化握手。Actor 继续负责会话运行和失败后的恢复决策。Daemon 在尝试重接之前采集 MCP 配置快照，待恢复完成后只回收无活跃会话持有的配置。四段生产代码对照后仅有两项声明的模块可见性调整。六个测试随配置和启动逻辑迁移，其中一处调用参数由格式化工具重新换行。主文件由 8,109 行降至 7,140 行，模块接线和测试导入共增加 29 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 35–257、321–424、469–707、4533–4578、6227–6238、6343–6363、6365–6390、6419–6439、6882–6996、6998–7156 | 基线配置生命周期、启动参数、会话启动及测试 |
+| `crates/orbit-providers/src/claude.rs` | `a7c0d33af12dcd44889d583c51759c859a678411` | 46–268、332–435、480–718、2042–2149、3463–3508、5049–5144、5249–5269、5271–5296、5325–5345、5567–5681、5683–5841 | 原实现、Actor 的分叉失败处理和迁移前测试 |
+| `crates/orbit-providers/src/claude.rs` | `361509d01b81999cd6e60cdafd54ce3f8f021bc1` | 24–49 | 模块导入与原入口导出 |
+| `crates/orbit-providers/src/claude/launch.rs` | `445c99389ea0da4dac7a53f1467a2cc0ff2e4457` | 1–637 | 配置生成及清理、启动参数、shim 和初始化握手 |
+| `crates/orbit-providers/src/claude/launch/tests.rs` | `7c78e15a728966e21df66ca7cfda9ce2eeae7651` | 1–361 | 启动分支、参数、MCP 文件内容及回收 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 1638–1674 | Daemon 启动时保护重接会话的 MCP 配置 |
+
+Provider 库四线程全套 300 项通过，严格 Clippy 覆盖全部目标。格式、文档索引、版本和差异检查通过。Claude 模型目录、运行期帧处理及跨平台验收留在本功能模块内继续推进。

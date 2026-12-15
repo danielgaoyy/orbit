@@ -10,6 +10,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.30] - 2026-12-16
+
+### Added
+- **Full Windows vs. macOS Desktop, Daemon, Installer & CLI Parity** across all 85 audited parity areas ([#274](https://github.com/danielgaoyy/orbit/pull/274)):
+  - **Seamless Zero-Downtime Windows Updates & Installers**: eliminated `Error opening file for writing: ...\Orbit\orbit.exe` during in-place upgrades by introducing `NSIS_HOOK_PREINSTALL` / `POSTINSTALL` / `PREUNINSTALL` atomic sidecar rename-out with transaction rollback & fail-closed uninstall cleanup, `orbit daemon windows-lifecycle` (`status` / `migrate` / `uninstall-cleanup`) with normalized verbatim/nested/apostrophe SCM & Scheduled Task discovery, native silent/passive NSIS & MSI self-updates (`updater.rs`) that keep detached `orbit shim` sessions alive across daemon restarts, atomic macOS DMG rollback on failed mount/copy, custom `deploy/install.ps1` + user/machine runtime staging, and authentic Windows Authenticode signing (`scripts/windows-sign.ps1`) + live N-1 -> N release smoke (`windows-release-smoke.ps1`).
+  - **Windows Daemon, NTFS ACL, Sandbox & Provider Hardening**: authenticated `POST /api/daemon/shutdown` over Named Pipes & loopback with listener PID/timestamp verification and legacy HTTP 404 compatibility, owner-verified private NTFS ACLs on auth secrets / relay config / account slots / machine runtime, unconditional Windows sandbox credential scrubbing across stdio/PTY/login/cached shell env with mode-specific provider credential restoration and home-scoped sandbox scratch storage, native OAuth URL interception (removing `.cmd` batch wrappers), npm `.cmd` shim unwrapping for multiline prompts across Claude/Codex/Pi/ACP/side-sessions, Windows `/btw` account-slot isolation (`WarmSideLaunchConfig.env`), and Common Controls v6 manifest embedding across all Windows Tauri targets.
+  - **Windows Desktop UX, Shortcuts, xterm & Multi-Host Parity**: eliminated macOS modifier glyphs (`⌘`/`⌥`/`⇧`/`⌃`/`⌫`) on Windows, added `AltGr`/dead-key/IME-safe shortcut guards (`Ctrl+Alt+O`, `Ctrl+Alt+D`, `Ctrl+P`, `F11`), platform-aware reserved shortcut validation and atomic Quick Open swap, native Windows scrollbars, WinRT toast AUMID registration, single-instance deep-link forwarding, native clipboard image paste with ownership generations, acknowledged detached terminal reattachment (`ack_terminal_reattach`) with fail-closed xterm binary stream gating and authoritative host-home resolution (`resolve_host_home_dir`), structured trilingual (`en`/`zh-CN`/`ja`) CLI PATH install feedback, and full Windows CI (`windows-latest` workspace + Tauri + Node + unsigned NSIS/MSI packaging) and documentation parity.
+
+### Fixed
+- Repaired HarmonyOS notification preferences host scoping, gateway preservation, schedule/peer confirmation drafts, Cloud Sync / workflow / monitor requests, voice dictation, and file preview regressions ([#282](https://github.com/danielgaoyy/orbit/pull/282)).
+
+### Changed
+- Modularized the Pi RPC driver with unified prompt queueing ([#283](https://github.com/danielgaoyy/orbit/pull/283)) and organized `/btw` side workers while reducing tool-step memory retention ([#284](https://github.com/danielgaoyy/orbit/pull/284)).
+
+---
+
 ## [0.15.29] - 2026-12-15
 
 ### Added

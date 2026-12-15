@@ -699,8 +699,19 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
             _ => {}
         }
     }
-    let _ = client.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    #[cfg(not(windows))]
+    {
+        let _ = client.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    }
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
+            Ok(Ok(Ok(())))
+        ),
+        "ConPTY failed to exit after cmd.exe completed"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
@@ -4314,4 +4325,148 @@ sys.stdout.flush()
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
+    for key in [
+        "anthropic_api_key",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "VERTEX_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_ORG_ID",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "ORBIT_MCP_TOKEN",
+        "ORBIT_SHIM_SESSION_ID",
+    ] {
+        assert!(!crate::sandbox::sensitive_env(key), "{key}");
+    }
+    for key in [
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_AUTH_SOCK",
+        "ORBIT_PAIRING_SECRET",
+    ] {
+        assert!(crate::sandbox::sensitive_env(key), "{key}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_scratch_lifetime_and_utf8_defaults() -> std::io::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let plan = crate::sandbox::SandboxCommand::prepare(
+        "cmd.exe".as_ref(),
+        vec![],
+        cwd.path(),
+        Some(&orbit_protocol::SandboxPolicy::default()),
+        None,
+    )?;
+    let scratch = plan
+        .env
+        .iter()
+        .find(|(k, _)| k == "TEMP")
+        .map(|(_, v)| PathBuf::from(v))
+        .ok_or_else(|| std::io::Error::other("missing TEMP"))?;
+    assert!(scratch.is_dir());
+    assert!(!scratch.starts_with(cwd.path()));
+    assert!(!cwd.path().join(".orbit-scratch").exists());
+    assert!(!crate::probe_sandbox_support().kernel_enforced);
+    drop(plan);
+    assert!(!scratch.exists());
+    assert!(
+        crate::pty::build_pty_env_pairs("cmd", &Default::default())
+            .contains(&("PYTHONUTF8".into(), "1".into()))
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dropping_session_job_terminates_child_and_descendant()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let spec = ShimSpawnSpec {
+        program: "cmd.exe".into(),
+        args: vec![],
+        shim_id: "job".into(),
+        mode: ShimMode::Stdio,
+        cwd: std::env::temp_dir(),
+        env: HashMap::new(),
+        sandbox: Some(Default::default()),
+        egress_proxy_url: None,
+        cleanup_paths: vec![],
+    };
+    let job = SessionJob::new(&spec)?;
+    let mut child = tokio::process::Command::new(&spec.program)
+        .args(["/d", "/q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(WIN_CREATE_NO_WINDOW)
+        .spawn()?;
+    job.assign(child.raw_handle())?;
+    let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut stdout = child.stdout.take().ok_or("missing stdout")?;
+    // Wait for the grandchild's first reply. Its inherited writer keeps the
+    // pipe alive if teardown kills only cmd.exe.
+    stdin.write_all(b"ping.exe -n 30 127.0.0.1\r\n").await?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !buf.windows(9).any(|v| v == b"127.0.0.1") {
+            if stdout.read_buf(&mut buf).await? == 0 {
+                return Err(std::io::Error::other("early EOF"));
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    drop(job);
+    tokio::time::timeout(Duration::from_secs(3), child.wait()).await??;
+    tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut buf)).await??;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn private_paths_reject_junction_ancestors() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    ensure_private_dir(&real)?;
+    ensure_private_dir(&real)?;
+    let link = dir.path().join("link");
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(dir.path())
+            .args(["/d", "/c", "mklink", "/J", "link", "real"])
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(ensure_private_dir(&link).is_err());
+    assert!(reject_if_symlink(&link.join("file")).is_err());
+    Ok(())
+}
+
+#[test]
+fn pid_sidecar_is_replaceable_and_legacy_records_are_readable() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("test.sock");
+    std::fs::write(pid_file_path(&socket), br#"{"shim_pid":42}"#)?;
+    assert_eq!(read_pid_file(&socket).map(|r| r.shim_pid), Some(42));
+    write_pid_file(&socket, std::process::id(), None, None, None);
+    let record = read_pid_file(&socket).ok_or_else(|| std::io::Error::other("missing pid"))?;
+    assert_eq!(record.shim_pid, std::process::id());
+    #[cfg(windows)]
+    assert!(std::fs::read_to_string(pid_file_path(&socket))?.contains("shim_start_time"));
+    Ok(())
 }

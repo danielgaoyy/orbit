@@ -41,7 +41,11 @@ pub fn probe_sandbox_support() -> SandboxProbeStatus {
         }),
     );
     #[cfg(windows)]
-    let (backend, kernel_enforced, available) = ("environment and workspace scratch", false, true);
+    let (backend, kernel_enforced, available) = (
+        "environment, private temp and shim Job Objects; filesystem and network policy are cooperative",
+        false,
+        true,
+    );
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let (backend, kernel_enforced, available) = ("unsupported", false, false);
     SandboxProbeStatus {
@@ -253,6 +257,8 @@ pub struct SandboxCommand {
     pub env: Vec<(String, String)>,
     pub remove: Vec<OsString>,
     pub profile: Option<tempfile::TempPath>,
+    #[cfg(windows)]
+    scratch: Option<tempfile::TempDir>,
 }
 
 impl SandboxCommand {
@@ -282,6 +288,8 @@ impl SandboxCommand {
             env: Vec::new(),
             remove: Vec::new(),
             profile: None,
+            #[cfg(windows)]
+            scratch: None,
         };
         let Some(policy) = policy.filter(|p| p.mode != SandboxMode::Off) else {
             return Ok(cmd);
@@ -345,16 +353,18 @@ impl SandboxCommand {
         }
         #[cfg(windows)]
         {
-            let _ = port;
-            let scratch = cwd.canonicalize()?.join(".orbit-scratch");
-            fs::create_dir_all(&scratch)?;
-            let scratch = scratch.canonicalize()?;
-            if !scratch.starts_with(cwd.canonicalize()?) {
-                return Err(invalid("scratch escapes workspace"));
-            }
+            let _ = (port, cwd);
+            let base = env::temp_dir().join("orbit-sandbox-scratch");
+            crate::ensure_private_dir(&base)?;
+            let scratch = tempfile::Builder::new().rand_bytes(24).tempdir_in(base)?;
+            let clean = crate::strip_windows_verbatim_prefix(&scratch.path().canonicalize()?);
+            let value = clean
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 sandbox temp path"))?;
             for key in ["TEMP", "TMP"] {
-                cmd.env.push((key.into(), scratch.to_string_lossy().into()));
+                cmd.env.push((key.into(), value.into()));
             }
+            cmd.scratch = Some(scratch);
             cmd.remove.extend(
                 env::vars_os()
                     .map(|(k, _)| k)
@@ -390,11 +400,29 @@ impl SandboxCommand {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn sensitive_env(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    // Non-secret boolean mode flag forcing isolated file token storage for secondary Antigravity slots.
-    if k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
+    // Main sessions need provider credentials and their scoped MCP capability.
+    // Side sessions use the separate provider-specific policy below.
+    if k.starts_with("VERTEX_")
+        || matches!(
+            k.as_str(),
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+                | "ANTHROPIC_API_KEY"
+                | "OPENAI_API_KEY"
+                | "CODEX_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
+                | "CLAUDE_CODE_OAUTH_TOKEN"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "OPENAI_ORG_ID"
+                | "OPENAI_BASE_URL"
+                | "ANTHROPIC_BASE_URL"
+                | "ORBIT_MCP_TOKEN"
+        )
+    {
         return false;
     }
     [

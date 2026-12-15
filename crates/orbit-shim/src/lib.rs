@@ -11,6 +11,7 @@ pub mod sandbox;
 mod client;
 mod frame;
 mod ledger;
+mod private;
 mod pty;
 mod stdio;
 mod transport;
@@ -41,6 +42,10 @@ pub use ledger::{
     prune_control_response_ledger_file_with_validator, read_control_response_ledger_file_strict,
     read_control_response_ledger_file_strict_with_validator, read_verified_exit_ledger,
     remove_exit_ledger,
+};
+pub use private::{
+    atomic_replace_file, harden_private_dir, harden_private_file, reject_if_symlink,
+    strip_windows_verbatim_prefix,
 };
 pub use process::{pid_file_path, set_test_parent_pid_watchdog};
 pub use sandbox::{SandboxProbeStatus, probe_sandbox_support};
@@ -102,7 +107,15 @@ pub async fn run_shim_with_bridge(
         .as_ref()
         .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off)
     {
-        spec.env.retain(|k, _| !sandbox::sensitive_env(k));
+        // Explicit Orbit session variables come from the daemon. Keep filtering
+        // unrelated inherited secrets in the stdio and PTY command builders.
+        spec.env.retain(|k, _| {
+            let key = k.to_ascii_uppercase();
+            !matches!(
+                key.as_str(),
+                "TEMP" | "TMP" | "ORBIT_PAIRING_SECRET" | "ORBIT_RELAY_TOKEN" | "ORBIT_FLEET_TOKEN"
+            ) && (key.starts_with("ORBIT_") || !sandbox::sensitive_env(k))
+        });
     }
     spec.env.extend(plan.env);
     if let Some(path) = plan.profile {

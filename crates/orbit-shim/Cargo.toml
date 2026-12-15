@@ -18,3 +18,7 @@ portable-pty.workspace = true
 rand.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+sysinfo.workspace = true
+win32job.workspace = true

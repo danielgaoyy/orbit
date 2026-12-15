@@ -86,7 +86,7 @@ pub use workspace_sync::{
 };
 
 pub(crate) use migrations::{ColumnCache, ensure_table_column};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use migrations::{harden_sqlite_db_and_sidecars, harden_sqlite_parent_and_precreate};
 pub(crate) use prompt_queue::{load_all_queued_prompts_grouped, load_queued_prompts_for_agent};
 pub(crate) use timeline::{
@@ -294,11 +294,22 @@ impl OrbitStore {
         key: Option<[u8; 32]>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        #[cfg(unix)]
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            #[cfg(windows)]
+            orbit_shim::reject_if_symlink(parent)?;
+            #[cfg(windows)]
+            let new_dir = !parent.try_exists()?;
+            std::fs::create_dir_all(parent)?;
+            #[cfg(windows)]
+            if new_dir {
+                orbit_shim::harden_private_dir(parent)?;
+            }
+        }
+        #[cfg(any(unix, windows))]
         harden_sqlite_parent_and_precreate(path)?;
         let conn = Connection::open(path)?;
         let store = Self::init_connection(conn, key, Some(path.to_path_buf()))?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         harden_sqlite_db_and_sidecars(path)?;
         Ok(store)
     }
@@ -366,4 +377,15 @@ pub(crate) fn parse_ts(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+#[test]
+fn opens_new_nested_database_path() -> Result<(), StoreError> {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let path = root.join("nested/orbit.db");
+    let store = OrbitStore::open(&path)?;
+    assert!(path.is_file());
+    drop(store);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }

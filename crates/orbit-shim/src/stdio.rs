@@ -22,10 +22,12 @@ use crate::ledger::{
 };
 #[cfg(unix)]
 use crate::process::signal_descendants_and_marked_async;
+#[cfg(not(windows))]
+use crate::process::terminate_child_process_group;
 use crate::process::{
     AbortOnDrop, ExitFlushTracker, PreSpawnCleanupGuard, SHIM_SESSION_ENV_KEY, SocketCleanupGuard,
     generate_shim_session_marker, spawn_command_retrying_busy, spawn_optional_parent_watchdog,
-    terminate_child_process_group, unlink_cleanup_paths, write_pid_file,
+    unlink_cleanup_paths, write_pid_file,
 };
 #[cfg(windows)]
 use crate::process::{WIN_CREATE_NEW_PROCESS_GROUP, WIN_CREATE_NO_WINDOW};
@@ -540,10 +542,20 @@ pub(crate) async fn run_stdio_shim(
     }
     #[cfg(windows)]
     {
-        cmd.creation_flags(WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW);
+        cmd.creation_flags(WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_NO_WINDOW)
+            .kill_on_drop(true);
     }
 
+    #[cfg(windows)]
+    let job = crate::process::SessionJob::new(&spec)?;
     let mut child = spawn_command_retrying_busy(&mut cmd).await?;
+    #[cfg(windows)]
+    if let Err(error) = job.assign(child.raw_handle())
+        && child.try_wait()?.is_none()
+    {
+        let _ = child.kill().await;
+        return Err(error.into());
+    }
     pre_spawn_cleanup.disarm();
     let child_pid = child.id();
     #[cfg(unix)]
@@ -654,6 +666,8 @@ pub(crate) async fn run_stdio_shim(
     });
 
     let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
+    #[cfg(windows)]
+    job.watch_process_count(kill_tx.clone());
     spawn_optional_parent_watchdog(&spec, kill_tx.clone());
     let ledger_in = Arc::clone(&ledger_state);
     let output_in = Arc::clone(&output_state);
@@ -742,6 +756,15 @@ pub(crate) async fn run_stdio_shim(
                 }
             }
             _ = kill_rx.recv() => {
+                #[cfg(windows)]
+                let (reaped, code) = {
+                    drop(job);
+                    match tokio::time::timeout(Duration::from_secs(1), child.wait()).await {
+                        Ok(Ok(status)) => (true, status.code()),
+                        _ => (false, None),
+                    }
+                };
+                #[cfg(not(windows))]
                 let (reaped, code) = terminate_child_process_group(&mut child, Some(&session_marker)).await;
                 if reaped {
                     unlink_cleanup_paths(&spec.cleanup_paths);
@@ -759,6 +782,8 @@ pub(crate) async fn run_stdio_shim(
                 break;
             }
             wait_res = child.wait() => {
+                #[cfg(windows)]
+                drop(job);
                 #[cfg(unix)]
                 signal_descendants_and_marked_async(Vec::new(), Some(session_marker.clone()), "-TERM").await;
                 let code = match wait_res {

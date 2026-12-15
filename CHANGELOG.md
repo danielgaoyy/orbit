@@ -10,6 +10,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.27] - 2026-12-15
+
+### Fixed
+- Hardened Hermes & ACP child-process stability and prevented permanent port `6868` drift: ACP/provider spawns now await warm login-shell env on cold daemon start, inherit active OS system proxies (macOS `scutil --proxy`, Windows `reg query`, Linux `gsettings`, preferring HTTP(S) over SOCKS on mixed ports and rejecting embedded credentials) while always merging loopback exclusions (`127.0.0.1,localhost,::1,*.localhost`) into `NO_PROXY`/`no_proxy` so local Orbit MCP never routes through outbound proxies; ACP model probes now use per-agent single-flight locking, longer startup/probe budgets, and graceful `stdin EOF -> PGID SIGTERM -> SIGKILL` teardown (skipping redundant background `hermes` probes while a live router session is initializing/running); and `orbit daemon` briefly retries `AddrInUse` on restart and only persists an isolated fallback port when another Orbit daemon owns the port ([#269](https://github.com/danielgaoyy/orbit/pull/269)).
+- Fixed Composer Footer telemetry accuracy, TPS inflation, ledger turn/step accounting, and multi-pool quota pill scoping: replaced mismatched billable-output/streaming-time TPS division with strictly scope-matched live streaming `(timed_stream_tokens, active_generation_ms)` (hiding `tok/s` when no reliable streaming segment exists), eliminated sliding-window first-sample bias and zero-duration live overlay inflation, prevented duplicate finalized text (`delta == 0`) from prematurely truncating active tool durations, added additive SQLite `usage_ledger` columns (`timed_output_tokens`, `entry_kind`, `turn_id`) for primary-only turn counts and atomic `(agent_id, turn_id)` deduplication (preserving preempted turn attribution) with linearizable `usage_write_rev` cache guards, emitted authoritative provider `inference_steps` and `last_call_prompt_tokens` with live/settled cost parity and Gemini 4 / GPT-6 pricing entries, scoped `ComposerQuotaPill` to the active `(provider, model)` quota pool so unrelated exhausted pools never show false `0%` alerts, and shortened `ContextOccupancyPill` initial session-switch load delay (`1200ms -> 150ms`) ([#269](https://github.com/danielgaoyy/orbit/pull/269)).
+- Hardened daemon finish notifications, shim prompt attribution, UTF-8 Claude model-suffix parsing, bounded Hermes fleet version discovery, and atomic client replica cursor commits ([#264](https://github.com/danielgaoyy/orbit/pull/264), [#265](https://github.com/danielgaoyy/orbit/pull/265), [#266](https://github.com/danielgaoyy/orbit/pull/266), [#267](https://github.com/danielgaoyy/orbit/pull/267)).
+
+### Changed
+- Modularized high-churn daemon, provider, and client-core subsystems (media server, Stage cache & pagination, Git review, finish subscriptions, prompt delivery/recovery, and Claude/Codex usage tracking) to improve maintainability and hot-path performance ([#264](https://github.com/danielgaoyy/orbit/pull/264), [#265](https://github.com/danielgaoyy/orbit/pull/265), [#266](https://github.com/danielgaoyy/orbit/pull/266), [#267](https://github.com/danielgaoyy/orbit/pull/267)).
+
+---
+
 ## [0.15.26] - 2026-12-15
 
 ### Fixed

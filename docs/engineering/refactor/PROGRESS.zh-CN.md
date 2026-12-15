@@ -634,3 +634,18 @@ PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0
 
 - Store 库 122 项通过。Daemon 的 R28–R32 五组定向回归通过，覆盖缺口写入失败后的恢复、同实例摘要校验和旧版流式前缀保护。两个包的严格 Clippy、格式、文档索引、版本和差异检查通过。
 - PR #273 保留为 daemon 恢复模块的草稿。新批次先在本地提交，汇总启动、重接、缺口及未完成轮次恢复的验证后一起更新 PR。
+
+## 接手批次二十三 · SQLite 恢复模块
+
+按事务职责拆出 shim 游标与进程标识、帧缺口与原子重建、回放检查点与未刷盘尾部三个模块。轮次与流式片段的查询保留在原文件。对外导出的类型和方法保留原入口。十段迁移前后的代码逐字节一致。主文件由 3,393 行减至 1,767 行，本次增加 41 行模块声明、导入及边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/shim_recovery.rs` | `a8ff88392bb8af4203f13857b1b143b6ba90e94d` | 1–3393 | 原实现与拆分前完整源块 |
+| `crates/orbit-store/src/shim_recovery.rs` | `8643a0a2b52e54d87fecf96fc498bc627365b6da` | 1–1767 | 导出与保留的轮次及片段恢复实现 |
+| `crates/orbit-store/src/shim_recovery/cursor.rs` | `bc98b84bf1c2a2eec769e9b02180d8393b41bc18` | 1–328 | 代际和进程绑定、连续游标及关联清理 |
+| `crates/orbit-store/src/shim_recovery/frame_gaps.rs` | `744f5a6c7ad4e7159ebd778dcf179a8b6a609a98` | 1–1035 | 缺口证据、持久化和原子重建 |
+| `crates/orbit-store/src/shim_recovery/replay.rs` | `b4540a65c8414611f382a0f1c101ddb113f4feef` | 1–304 | 回放检查点、清理标记、尾部补写 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 3200–3395 | 缺口恢复事务提交后才广播、解除写入边界和清理已确认日志 |
+
+- Store 库 122 项通过。Daemon 的 R14–R34 共 22 组回归通过，涵盖有积压时的退出排空、跨代际重接、发送回执缺失、旧版前缀保留、控制操作和崩溃恢复。格式、文档索引、版本和差异检查通过。

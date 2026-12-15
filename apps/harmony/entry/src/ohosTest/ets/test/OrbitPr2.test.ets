@@ -4068,8 +4068,11 @@ export default function orbitPr2Test(): void {
       expect(manuallyDismissed.visible).assertFalse();
 
       // Sending next message (optimistic anchorSeq = 0, then committed anchorSeq = 20) retires immediately
+      // for both settled and unfinished previous-turn plans (Antigravity per-request lifecycle).
       expect(evaluatePlanShelfState(settledSteps, 0, true, '', false).visible).assertFalse();
       expect(evaluatePlanShelfState(settledSteps, 20, true, '', false).visible).assertFalse();
+      expect(evaluatePlanShelfState(activeSteps, 0, true, '', false).visible).assertFalse();
+      expect(evaluatePlanShelfState(activeSteps, 20, false, '', false).visible).assertFalse();
 
       // Pending decision yields temporarily without losing identity
       expect(evaluatePlanShelfState(settledSteps, 10, false, '', true).visible).assertFalse();

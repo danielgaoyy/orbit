@@ -1296,7 +1296,6 @@ public struct PulsingDotView: View {
     public var size: CGFloat = 6
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isPulsing = false
 
     public init(color: Color, size: CGFloat = 6) {
         self.color = color
@@ -1308,33 +1307,21 @@ public struct PulsingDotView: View {
     }
 
     public var body: some View {
-        Circle()
-            .fill(color)
-            .opacity(shouldAnimate && isPulsing ? 0.38 : 1.0)
-            .animation(
-                shouldAnimate ? .easeInOut(duration: 1.0).repeatForever(autoreverses: true) : nil,
-                value: isPulsing
-            )
-            .frame(width: size, height: size)
-            .task(id: shouldAnimate) {
-                if shouldAnimate {
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    if !isPulsing { isPulsing = true }
-                } else if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
-            .onDisappear {
-                if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
-            .accessibilityHidden(true)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
+            let opacity = shouldAnimate
+                ? OrbitStageDisclosureScrollLogic.pulseOpacity(
+                    at: timeline.date.timeIntervalSinceReferenceDate,
+                    halfPeriod: 1.0,
+                    minOpacity: 0.38,
+                    maxOpacity: 1.0
+                )
+                : 1.0
+            Circle()
+                .fill(color)
+                .opacity(opacity)
+                .frame(width: size, height: size)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -1348,7 +1335,6 @@ public struct OrbitPulsingSymbolView: View {
     public var font: Font = OrbitTypography.iconSmall
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isPulsing = false
 
     public init(
         systemName: String,
@@ -1367,74 +1353,51 @@ public struct OrbitPulsingSymbolView: View {
     }
 
     public var body: some View {
-        Image(systemName: systemName)
-            .font(font)
-            .foregroundStyle(color)
-            .opacity(shouldAnimate && isPulsing ? 0.36 : 1.0)
-            .animation(
-                shouldAnimate ? .easeInOut(duration: 1.0).repeatForever(autoreverses: true) : nil,
-                value: isPulsing
-            )
-            .task(id: shouldAnimate) {
-                if shouldAnimate {
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    if !isPulsing { isPulsing = true }
-                } else if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
-            .onDisappear {
-                if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
-            .accessibilityHidden(true)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
+            let opacity = shouldAnimate
+                ? OrbitStageDisclosureScrollLogic.pulseOpacity(
+                    at: timeline.date.timeIntervalSinceReferenceDate,
+                    halfPeriod: 1.0,
+                    minOpacity: 0.36,
+                    maxOpacity: 1.0
+                )
+                : 1.0
+            Image(systemName: systemName)
+                .font(font)
+                .foregroundStyle(color)
+                .opacity(opacity)
+        }
+        .accessibilityHidden(true)
     }
 }
 
 /// GPU-composited monochrome text shimmer (`orbit-status-pulse`: `0.92 ↔ 0.48`, `1.8s` full cycle),
 /// matching Desktop `@utility shimmer` and pausing automatically when hidden, backgrounded, or
-/// under Reduce Motion.
+/// under Reduce Motion. Uses `TimelineView` instead of `.repeatForever` SwiftUI animation so
+/// `LazyVStack` layout/position updates can never be captured into an infinite bounce.
 public struct OrbitStatusPulseModifier: ViewModifier {
     public let isActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var isPulsing = false
 
     private var shouldAnimate: Bool {
         isActive && scenePhase == .active && !reduceMotion
     }
 
     public func body(content: Content) -> some View {
-        content
-            .opacity(isActive ? (shouldAnimate && isPulsing ? 0.48 : 0.92) : 1.0)
-            .animation(
-                shouldAnimate ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil,
-                value: isPulsing
-            )
-            .task(id: shouldAnimate) {
-                if shouldAnimate {
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    if !isPulsing { isPulsing = true }
-                } else if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
-            .onDisappear {
-                if isPulsing {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) { isPulsing = false }
-                }
-            }
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
+            let opacity: Double = {
+                guard isActive else { return 1.0 }
+                guard shouldAnimate else { return 0.92 }
+                return OrbitStageDisclosureScrollLogic.pulseOpacity(
+                    at: timeline.date.timeIntervalSinceReferenceDate,
+                    halfPeriod: 0.9,
+                    minOpacity: 0.48,
+                    maxOpacity: 0.92
+                )
+            }()
+            content.opacity(opacity)
+        }
     }
 }
 

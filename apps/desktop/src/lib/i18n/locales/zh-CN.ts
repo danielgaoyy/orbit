@@ -490,7 +490,6 @@ export const zhCN: MessageDictionary = {
   "plan.pending": "待处理",
   "plan.running": "进行中",
   "plan.awaitingDecision": "等待确认",
-  "plan.paused": "已暂停",
   "plan.completed": "已完成",
   "plan.skipped": "已跳过",
   "plan.failed": "失败",

@@ -115,7 +115,7 @@ Always compose existing Base UI (`@base-ui/react`) and Orbit primitives before w
 - Reading column stacks `QuotaFailoverStrip` → `DecisionDock` → `ComposerPlanShelf` → `ComposerQueueStrip` → `OmniComposer` at `740px` max width.
 - `OmniComposer` keeps a single stationary circular right action slot (`■` when busy with empty draft, transitioning in-place to `↑` when sendable — never side-by-side Stop + Send).
 - Below `.composer-surface`, `ComposerFooterBar` (`min-h-[24px]`, collapsing to zero when empty) groups click-only persistent Base UI popovers with bar-wide mutual exclusion: `ComposerBranchPill` on the left; customizable `ComposerTelemetryPill` (Session Stats + Token Usage & Cost), read-only `ComposerQuotaPill`, and docked `ContextOccupancyPill` on the right.
-- `ComposerPlanShelf` is the sole desktop plan surface: auto-opens for new unfinished plans, yields to pending decisions, collapses into a dismissible single-line pill on completion (zero auto-dismiss timer), and retires on the next turn.
+- `ComposerPlanShelf` is the sole desktop plan surface (matching Antigravity's per-request `update_steps` checklist): auto-opens for new active plans, yields to pending decisions, collapses into a calm dismissible single-line pill on completion or turn stop (without synthetic `(paused)` labels or auto-dismiss timers), hides cold-opened historical stopped plans, and retires any previous-turn plan on the next turn.
 
 ### 6.4 Overview HUD, TopBar & Sidebar
 - `StageOverviewPanel` and `PersonalAgentBriefingRail` share `StageRailShell` (`304px` docked / narrow popover) and `AgentListItem` (strict 2-line row: 13px truncated title + 11px `[ProviderIcon] Model Effort · Status`).

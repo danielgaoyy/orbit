@@ -706,3 +706,18 @@ Provider 库四线程全套 300 项通过，严格 Clippy 覆盖全部目标。�
 | `crates/orbit-providers/src/lib.rs` | `403a198dd33f82d0e48a03cab56db31f3983a281` | 750–764、775–800、828–841、960–984 | 跨 Provider 模型发现和快速模式能力选择 |
 
 Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。继续在 Claude 驱动模块内审阅会话迁移、账号探测和运行期帧处理。
+
+## 接手批次二十八 · Claude 账号槽位会话迁移
+
+将 Claude 会话记录的 JSONL 迁移集中到 `claude/transfer.rs`。迁移校验记录中的工作目录、移除思考块、重接父记录，并报告是否存在未结束的工具调用。Daemon 据此决定沿用会话还是交接上下文，回退时清理目标槽位的临时会话记录。生产代码逐字节匹配基线和拆分前版本，既有测试只调整模块导入和缩进。主文件由 6,496 行降至 6,200 行，模块边界和导入共增加 14 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 5272–5484、9363–9445 | 基线会话迁移和跨槽位测试 |
+| `crates/orbit-providers/src/claude.rs` | `c914d575622e6dc0f7adfae05e79aa39aaa75c96` | 3566–3778、6232–6314 | 原迁移实现和测试 |
+| `crates/orbit-providers/src/claude.rs` | `7f205ce9f34992885c3ed12a8221318344faf6c5` | 35–52 | 模块接线与公开导出 |
+| `crates/orbit-providers/src/claude/transfer.rs` | `4c0fc95890d5cbbd8ed26dc64e89baaca8b8f66b` | 1–223 | 工作目录校验、记录转换、临时文件写入与改名 |
+| `crates/orbit-providers/src/claude/transfer/tests.rs` | `caff5562511075a56a63a7ce4bb72e8a43c7ef1d` | 1–87 | 目录编码冲突、思考块过滤、父记录和工具循环 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4159–4230 | 槽位迁移决策、回退与存储更新 |
+
+Provider 库四线程全套 301 项通过，含迁移回归。严格 Clippy、格式、文档索引、版本和差异检查通过。

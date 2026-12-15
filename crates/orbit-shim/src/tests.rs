@@ -722,6 +722,281 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
 }
 
 #[test]
+fn initial_conpty_dsr_filter_handles_split_probes_and_preserves_later_tui_queries() {
+    use crate::pty::InitialConPtyDsrFilter;
+
+    // 1. Single-chunk startup DSR is stripped and triggers CPR, while surrounding bytes survive.
+    let mut filter = InitialConPtyDsrFilter::new();
+    let (out, cpr) = filter.feed(b"\x1b[?9001h\x1b[6nPS C:\\> ");
+    assert!(cpr);
+    assert_eq!(out, b"\x1b[?9001hPS C:\\> ");
+    // Subsequent interactive TUI DSR queries are passed through untouched without sending CPR.
+    let (out2, cpr2) = filter.feed(b"tui\x1b[6n");
+    assert!(!cpr2);
+    assert_eq!(out2, b"tui\x1b[6n");
+
+    // 2. DSR split across read boundaries (`\x1b[` + `6n`) is detected and stripped cleanly.
+    let mut split = InitialConPtyDsrFilter::new();
+    let (a, cpr_a) = split.feed(b"pre\x1b[");
+    assert!(!cpr_a);
+    assert_eq!(a, b"pre");
+    let (b, cpr_b) = split.feed(b"6npost\x1b[6n");
+    assert!(cpr_b);
+    assert_eq!(b, b"post\x1b[6n");
+
+    // 3. Non-DSR escape split (`\x1b[` + `2J`) is flushed intact, and partial ESC flushes on EOF.
+    let mut non_dsr = InitialConPtyDsrFilter::new();
+    let (c, cpr_c) = non_dsr.feed(b"\x1b[");
+    assert!(!cpr_c);
+    assert!(c.is_empty());
+    let (d, cpr_d) = non_dsr.feed(b"2Jok\x1b");
+    assert!(!cpr_d);
+    assert_eq!(d, b"\x1b[2Jok");
+    assert_eq!(non_dsr.finish(), b"\x1b");
+
+    // 4. Once startup scan budget expires without DSR, later TUI `\x1b[6n` is never intercepted.
+    let mut budget = InitialConPtyDsrFilter::new();
+    let padding = vec![b'x'; 520];
+    let (p_out, p_cpr) = budget.feed(&padding);
+    assert!(!p_cpr);
+    assert_eq!(p_out.len(), 520);
+    let (late_out, late_cpr) = budget.feed(b"\x1b[6n");
+    assert!(!late_cpr);
+    assert_eq!(late_out, b"\x1b[6n");
+
+    // 5. Detection at offsets 509..=513 is invariant to read boundaries across every split point.
+    for offset in 509..=513 {
+        let expected_intercept = offset <= 512;
+        let mut stream = vec![b'p'; offset];
+        stream.extend_from_slice(b"\x1b[6nTAIL");
+
+        for split_at in 0..=stream.len() {
+            let mut f = InitialConPtyDsrFilter::new();
+            let (out1, cpr1) = f.feed(&stream[..split_at]);
+            let (out2, cpr2) = f.feed(&stream[split_at..]);
+            let tail = f.finish();
+            let mut all_out = Vec::new();
+            all_out.extend_from_slice(&out1);
+            all_out.extend_from_slice(&out2);
+            all_out.extend_from_slice(&tail);
+
+            assert_eq!(
+                cpr1 || cpr2,
+                expected_intercept,
+                "offset={offset} split_at={split_at}"
+            );
+            assert!(!(cpr1 && cpr2), "CPR must trigger at most once");
+            if expected_intercept {
+                let mut expected_out = vec![b'p'; offset];
+                expected_out.extend_from_slice(b"TAIL");
+                assert_eq!(all_out, expected_out, "offset={offset} split_at={split_at}");
+            } else {
+                assert_eq!(all_out, stream, "offset={offset} split_at={split_at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pty_write_queue_delivers_priority_cpr_ahead_of_saturated_early_input() {
+    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
+
+    let queue = PtyWriteQueue::new(2);
+    assert!(queue.try_push_normal(b"early-1".to_vec()).is_ok());
+    assert!(queue.try_push_normal(b"early-2".to_vec()).is_ok());
+    // Normal lane is completely saturated and enforces backpressure.
+    assert_eq!(
+        queue.try_push_normal(b"overflow".to_vec()),
+        Err(Some(b"overflow".to_vec()))
+    );
+
+    // Startup CPR still enqueues non-blockingly and preempts queued normal writes.
+    assert!(queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(
+        queue.recv_next_blocking(),
+        Some(CONPTY_CPR_RESPONSE.to_vec())
+    );
+    assert_eq!(queue.recv_next_blocking(), Some(b"early-1".to_vec()));
+    assert_eq!(queue.recv_next_blocking(), Some(b"early-2".to_vec()));
+
+    queue.close();
+    assert_eq!(queue.recv_next_blocking(), None);
+    assert!(!queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(queue.try_push_normal(b"after-close".to_vec()), Err(None));
+}
+
+#[test]
+fn pty_write_queue_startup_gate_holds_early_writes_for_cpr_and_releases_on_fallback_or_signal() {
+    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
+
+    // 1. Active consumer thread + early normal write before CPR arrives:
+    //    the startup gate prevents the consumer from entering a blocking write on the early
+    //    input, so CPR is delivered strictly FIRST once detected.
+    let gated = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
+    assert!(gated.try_push_normal(b"early-burst".to_vec()).is_ok());
+    let consumer_queue = Arc::clone(&gated);
+    let consumer = std::thread::spawn(move || {
+        let first = consumer_queue.recv_next_blocking();
+        let second = consumer_queue.recv_next_blocking();
+        (first, second)
+    });
+    // Give the consumer thread time to observe the early normal write while gated.
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(gated.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    let (first, second) = consumer.join().expect("consumer thread");
+    assert_eq!(first, Some(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(second, Some(b"early-burst".to_vec()));
+
+    // 2. Bounded fallback timeout releases early writes when no startup probe ever arrives.
+    let timeout_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_millis(60));
+    assert!(timeout_q.try_push_normal(b"after-timeout".to_vec()).is_ok());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        timeout_q.recv_next_blocking(),
+        Some(b"after-timeout".to_vec())
+    );
+    assert!(started.elapsed() >= Duration::from_millis(40));
+
+    // 3. Explicit `release_startup_gate` unblocks immediately without waiting for timeout.
+    let signal_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
+    assert!(signal_q.try_push_normal(b"after-release".to_vec()).is_ok());
+    let q_bg = Arc::clone(&signal_q);
+    let started = std::time::Instant::now();
+    let handle = std::thread::spawn(move || q_bg.recv_next_blocking());
+    std::thread::sleep(Duration::from_millis(25));
+    signal_q.release_startup_gate();
+    assert_eq!(
+        handle.join().expect("signal consumer"),
+        Some(b"after-release".to_vec())
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn pty_write_queue_close_guard_unblocks_consumer_when_unpolled_future_is_cancelled() {
+    use crate::pty::{CloseWriteQueueOnDrop, PtyWriteQueue};
+
+    let queue = PtyWriteQueue::new(4);
+    let consumer_q = Arc::clone(&queue);
+    let consumer = std::thread::spawn(move || consumer_q.recv_next_blocking());
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Construct guard before spawning and drop the future without ever polling it
+    // (simulating Tokio task abort before first poll).
+    let close_guard = CloseWriteQueueOnDrop(Arc::clone(&queue));
+    let unpolled = async move {
+        let _guard = close_guard;
+        std::future::pending::<()>().await;
+    };
+    drop(unpolled);
+
+    assert_eq!(
+        consumer
+            .join()
+            .expect("consumer exits cleanly on unpolled cancel"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn pty_shim_headless_outputs_without_client_cpr() {
+    let _guard = SHIM_TEST_LOCK.lock().await;
+    let tmp = std::env::temp_dir().join(format!("orbit_pty_shim_headless_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let sock_path = tmp.join("pty_headless.sock");
+    let (program, args) = if cfg!(windows) {
+        (
+            "cmd.exe".into(),
+            vec![
+                "/C".into(),
+                "echo ORBIT_SHIM_HEADLESS_OK & ping -n 4 127.0.0.1 >NUL".into(),
+            ],
+        )
+    } else {
+        (
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'ORBIT_SHIM_HEADLESS_OK\\n'; sleep 3".into(),
+            ],
+        )
+    };
+    let spec = ShimSpawnSpec {
+        sandbox: None,
+        egress_proxy_url: None,
+        shim_id: "pty_headless_test".into(),
+        mode: ShimMode::Pty { cols: 80, rows: 24 },
+        program,
+        args,
+        cwd: tmp.clone(),
+        env: HashMap::new(),
+        cleanup_paths: Vec::new(),
+    };
+
+    let sock_bg = sock_path.clone();
+    let shim_task = tokio::spawn(async move { run_shim(&sock_bg, spec).await });
+
+    let mut client = None;
+    for _ in 0..250 {
+        if sock_path.exists()
+            && let Ok(c) = ShimClient::connect(&sock_path).await
+        {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = client.expect("connect to in-process headless pty shim");
+
+    // Deliberately NEVER send `\x1b[1;1R` from the client: `run_pty_shim` must unblock ConPTY
+    // autonomously so headless CLI / MCP terminals work without an attached xterm frontend.
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), client.rx.recv()).await {
+            Ok(Some(ShimFrame::PtyOutput { data_b64 }))
+            | Ok(Some(ShimFrame::PtySnapshot { data_b64 })) => {
+                if let Ok(bytes) = B64.decode(data_b64) {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    if collected.contains("ORBIT_SHIM_HEADLESS_OK") {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(ShimFrame::Exited { .. })) | Ok(None) => break,
+            _ => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = client.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    }
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
+            Ok(Ok(Ok(())))
+        ),
+        "headless ConPTY shim failed to exit after cmd.exe completed"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        collected.contains("ORBIT_SHIM_HEADLESS_OK"),
+        "expected headless PTY output without client CPR, got: {:?}",
+        collected
+    );
+    #[cfg(windows)]
+    assert!(
+        !collected.contains("\x1b[6n"),
+        "startup ConPTY DSR query must be stripped from scrollback/output, got: {:?}",
+        collected
+    );
+}
+
+#[test]
 fn stdin_spec_roundtrip_and_bounds_checks() {
     let mut env = HashMap::new();
     env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-secret-12345".into());

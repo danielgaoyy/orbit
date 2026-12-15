@@ -127,6 +127,22 @@ pub async fn open_browser_popout_window(
         .min_inner_size(420.0, 360.0)
         .on_navigation(|target| matches!(target.scheme(), "http" | "https" | "about"));
 
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.initialization_script(
+            r#"(function(){
+  if (window.__orbitPopoutShortcuts) return;
+  window.__orbitPopoutShortcuts = true;
+  window.addEventListener('keydown', function(e) {
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (e.key || '').toLowerCase() === 'w') {
+      e.preventDefault();
+      window.close();
+    }
+  }, true);
+})();"#,
+        );
+    }
+
     if let Some((x, y)) =
         window_state::next_cascaded_window_position(&app, 1120, 760, "orbit-browser-")
     {

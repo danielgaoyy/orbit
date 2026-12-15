@@ -1283,6 +1283,7 @@ try {{ Remove-Item -Recurse -Force $StagingDir }} catch {{}}
 fn prepare_for_updater_exit(app: &AppHandle) {
     crate::shell_prefs::mark_app_quitting();
     crate::window_state::flush_on_exit(app);
+    #[cfg(target_os = "windows")]
     tauri_plugin_single_instance::destroy(app);
 }
 

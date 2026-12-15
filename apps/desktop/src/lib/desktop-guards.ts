@@ -20,9 +20,12 @@ export function startDesktopShell() {
     }).catch(() => {});
   }
 
+  (window as unknown as { __orbitDesktopGuardsActive?: boolean }).__orbitDesktopGuardsActive = true;
   window.addEventListener("keydown", event => {
     if (isMacDesktop() || isTextInputEvent(event)) return;
     const key = event.key.toLowerCase();
+    const target = event.target;
+    const inXterm = target instanceof Element && Boolean(target.closest(".xterm"));
     if (key === "f11") {
       event.preventDefault();
       if (!event.repeat) void orbitIpc.toggleWindowFullscreen().catch(error => orbitActions.showToast(String(error)));
@@ -30,8 +33,11 @@ export function startDesktopShell() {
     }
     if (key === "f5" || key === "f7" ||
       (event.altKey && !event.ctrlKey && ["arrowleft", "arrowright"].includes(key)) ||
-      (event.ctrlKey && (key === "r" || key === "u" ||
-        (key === "p" && document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="dialog-content"]'))))) {
+      (event.ctrlKey && !event.altKey && !event.metaKey && (
+        key === "u" ||
+        (key === "r" && !inXterm) ||
+        (key === "p" && !inXterm && Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="dialog-content"]')))
+      ))) {
       event.preventDefault();
     }
   }, true);

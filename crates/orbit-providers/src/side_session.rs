@@ -211,6 +211,10 @@ pub struct WarmSideLaunchConfig {
     pub on_cleanup: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Whether this side session belongs to an existing conversation vs a draft new session.
     pub has_parent_agent: bool,
+    /// Extra provider account-slot environment variables (e.g. `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+    /// `PI_CODING_AGENT_DIR`, `HOME`/`USERPROFILE`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`) inherited
+    /// from the parent conversation's active account slot (`W-P1-29`).
+    pub env: HashMap<String, String>,
     /// Deterministic read-only gate evaluated for every tool / permission callback.
     pub read_only_policy: Arc<dyn SideReadOnlyPolicy>,
 }
@@ -901,6 +905,7 @@ fn build_wrapped_side_command(
     executable: &Path,
     args: &[String],
     cwd: &Path,
+    extra_env: &HashMap<String, String>,
     side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
     forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
 ) -> Result<
@@ -933,12 +938,18 @@ fn build_wrapped_side_command(
         let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
         cmd.args(&plan.args);
         configure_side_command_stdio(&mut cmd, cwd);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
         plan.apply_env(&mut cmd);
         Ok((cmd, tier, Some(plan.into_guard())))
     } else {
         let mut cmd = crate::headless_tokio_command(&launch.program);
         cmd.args(&final_args);
         configure_side_command_stdio(&mut cmd, cwd);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
         Ok((cmd, orbit_shim::sandbox::SideSandboxTier::None, None))
     }
 }
@@ -989,6 +1000,7 @@ async fn boot_claude_side_process(
         &cfg.executable,
         &args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;
@@ -1657,6 +1669,14 @@ pub fn build_codex_ephemeral_start_params(
 
 impl SharedCodexSideServer {
     pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
+        Self::spawn_with_env(executable, cwd, &HashMap::new()).await
+    }
+
+    pub async fn spawn_with_env(
+        executable: &Path,
+        cwd: &Path,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<Self, String> {
         let launch = crate::resolve_executable_for_launch(executable);
         let mut cmd =
             launch.to_checked_tokio_command(&["app-server".to_string(), "--stdio".to_string()])?;
@@ -1669,6 +1689,9 @@ impl SharedCodexSideServer {
         configure_isolated_process_group(&mut cmd);
         crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
         strip_orbit_secret_env(&mut cmd, false);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
 
         let mut child = cmd
             .spawn()
@@ -2334,6 +2357,7 @@ async fn spawn_acp_warm_side_session(
         &cfg.executable,
         &spawn_args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;
@@ -3096,6 +3120,7 @@ async fn spawn_pi_warm_side_session(
         &cfg.executable,
         &pi_args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         Some(effective_tier),
     )?;
@@ -3331,6 +3356,7 @@ mod tests {
             side_sandbox_tier: orbit_shim::sandbox::SideSandboxTier::None,
             on_cleanup: None,
             has_parent_agent: true,
+            env: HashMap::new(),
             read_only_policy: Arc::new(DefaultSideReadOnlyPolicy),
         }
     }

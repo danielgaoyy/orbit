@@ -197,16 +197,18 @@ pub fn run() {
     updater::sweep_stale_update_staging_dirs();
     updater::reconcile_update_transaction_on_startup();
 
-    let builder = tauri::Builder::default()
-        // W-P0-07: Single-instance plugin MUST be registered first on Builder.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = tray::focus_main_window_impl(app);
-        }))
-        // W-P3-03: Native launch-at-login autostart management.
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ));
+    let builder = tauri::Builder::default();
+    // W-P0-07: Single-instance plugin MUST be registered first on Builder on Windows
+    // (macOS enforces single-instance via LaunchServices; Linux avoids libdbus-1-dev dependency).
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        let _ = tray::focus_main_window_impl(app);
+    }));
+    // W-P3-03: Native launch-at-login autostart management.
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        None,
+    ));
 
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     let builder = builder.plugin(

@@ -18,7 +18,6 @@ orbit-crypto = { path = "../../../crates/orbit-crypto" }
 orbit-protocol = { path = "../../../crates/orbit-protocol" }
 orbit-providers = { path = "../../../crates/orbit-providers" }
 tauri = { version = "2.12", features = ["tray-icon"] }
-tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 base64 = "0.22"
 png = "0.18"
@@ -39,6 +38,7 @@ gdk = "0.18"
 [target.'cfg(target_os = "windows")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 cpal = "0.15"
+tauri-plugin-single-instance = "2"
 tauri-winrt-notification = "0.8"
 winreg = "0.56"
 

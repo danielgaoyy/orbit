@@ -2985,10 +2985,14 @@ impl AgentOrchestrator {
                 && plan.plan_file_backed
                 && let Some(ref fp) = plan.plan_file_path
             {
-                match orbit_providers::plan_approval::write_edited_plan_file_safe(
+                let extra_plan_roots = self
+                    .extra_plan_roots_for_agent(agent.provider, agent.account_slot_id.as_deref())
+                    .await;
+                match orbit_providers::plan_approval::write_edited_plan_file_safe_with_extra_roots(
                     fp,
                     Path::new(&agent.cwd),
                     edited,
+                    &extra_plan_roots,
                 ) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -3601,10 +3605,17 @@ impl AgentOrchestrator {
         if let (Some(mut plan), Some(ag)) = (plan_approval.take(), agent_opt.as_ref()) {
             let aid_enr = agent_id.to_string();
             let cwd_enr = PathBuf::from(&ag.cwd);
+            let extra_plan_roots = self
+                .extra_plan_roots_for_agent(ag.provider, ag.account_slot_id.as_deref())
+                .await;
             if let Ok(enriched) = self
                 .with_store(move |s| {
-                    crate::plan_approval::enrich_plan_approval_from_store(
-                        s, &aid_enr, &cwd_enr, &mut plan,
+                    crate::plan_approval::enrich_plan_approval_from_store_with_extra_roots(
+                        s,
+                        &aid_enr,
+                        &cwd_enr,
+                        &extra_plan_roots,
+                        &mut plan,
                     );
                     plan
                 })
@@ -4374,6 +4385,28 @@ impl AgentOrchestrator {
                 unarchive: false,
             })
             .await;
+    }
+
+    async fn extra_plan_roots_for_agent(
+        &self,
+        provider: ProviderKind,
+        account_slot_id: Option<&str>,
+    ) -> Vec<PathBuf> {
+        let Some(mgr) = self.account_slots().await else {
+            return Vec::new();
+        };
+        let effective_slot = match account_slot_id {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => mgr.default_slot_for(provider).await,
+        };
+        let Some(sid) = effective_slot
+            .as_deref()
+            .filter(|s| *s != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+        else {
+            return Vec::new();
+        };
+        let slot_env = mgr.slot_env_for(provider, sid).await;
+        orbit_providers::plan_approval::extra_plan_roots_from_session_env(&slot_env)
     }
 }
 

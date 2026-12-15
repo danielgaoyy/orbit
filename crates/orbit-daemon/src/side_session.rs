@@ -596,9 +596,9 @@ impl SideSessionManager {
                 return Ok(Arc::clone(existing));
             }
         }
-        // Integration hookup: once `orbit-providers::side_session::SharedCodexSideServer::spawn_with_env`
-        // accepts `_account_env`, swap `spawn(executable, cwd)` -> `spawn_with_env(executable, cwd, _account_env)`.
-        let fresh = Arc::new(SharedCodexSideServer::spawn(executable, cwd).await?);
+        let fresh = Arc::new(
+            SharedCodexSideServer::spawn_with_env(executable, cwd, _account_env).await?,
+        );
         self.shared_codex
             .write()
             .await
@@ -913,6 +913,7 @@ impl SideSessionManager {
             side_sandbox_tier: sandbox_tier,
             on_cleanup: Some(Arc::clone(&on_cleanup)),
             has_parent_agent: target.parent.is_some(),
+            env: target.account_env.clone(),
             read_only_policy: Arc::new(GuardianSideReadOnlyPolicy {
                 os_sandbox_active,
                 parent_mode,

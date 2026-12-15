@@ -581,6 +581,8 @@ pub fn windows_webview2_hardening_init_script() -> &'static str {
     var lower = key.toLowerCase();
     var ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey;
     var altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
+    var target = e.target;
+    var inXterm = target && target.nodeType === 1 && typeof target.closest === 'function' && !!target.closest('.xterm');
 
     if (
       key === 'F5' ||
@@ -588,7 +590,9 @@ pub fn windows_webview2_hardening_init_script() -> &'static str {
       key === 'BrowserBack' ||
       key === 'BrowserForward' ||
       key === 'BrowserRefresh' ||
-      (ctrlOnly && (lower === 'r' || lower === 'u' || lower === 'p')) ||
+      (ctrlOnly && lower === 'u') ||
+      (ctrlOnly && lower === 'r' && !inXterm) ||
+      (ctrlOnly && lower === 'p' && !inXterm && !window.__orbitDesktopGuardsActive) ||
       (altOnly && (key === 'ArrowLeft' || key === 'ArrowRight'))
     ) {
       e.preventDefault();

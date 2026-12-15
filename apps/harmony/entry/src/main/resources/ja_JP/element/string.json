@@ -833,6 +833,10 @@
       "value": "自律ゴールの目的…"
     },
     {
+      "name": "automations_ph_log_regex",
+      "value": "ログの一致パターン（必須）"
+    },
+    {
       "name": "automations_ph_max",
       "value": "上限"
     },
@@ -3517,8 +3521,16 @@
       "value": "ピア · %s"
     },
     {
+      "name": "peer_message_failed",
+      "value": "メッセージを送信できませんでした"
+    },
+    {
       "name": "peer_message_placeholder",
       "value": "ピアへメッセージを送信…"
+    },
+    {
+      "name": "peer_message_sent",
+      "value": "メッセージを送信しました"
     },
     {
       "name": "peers_empty_notice",
@@ -4423,6 +4435,10 @@
     {
       "name": "settings_remove_host_title",
       "value": "%s を削除しますか？"
+    },
+    {
+      "name": "settings_request_notification_permission",
+      "value": "システム通知を許可"
     },
     {
       "name": "settings_risk_low",

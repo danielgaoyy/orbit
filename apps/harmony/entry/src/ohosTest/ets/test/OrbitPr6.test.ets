@@ -87,6 +87,9 @@ import {
   InstalledPluginDto,
   OrbitScopedActionOutcome,
   ProjectMemoryItemDto,
+  StartDagWorkflowRequestDto,
+  StartMonitorWatchRequestDto,
+  UpdatePushPreferencesRequestDto,
   ProviderQuotaDto,
   QuotaDepletionForecastDto,
   UsageInsightsSnapshotDto,
@@ -170,6 +173,15 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
 
   public testPushCalls: string[] = [];
   public testPushError: string = '';
+  public testPushResult: string = '{"attempted":1,"delivered":1,"detail":"sent"}';
+  public pushWrite: string = '';
+  public pushHost: string = '';
+  public failPushWrite: boolean = false;
+  public workflowRequest: string = '';
+  public monitorRequest: string = '';
+  public scheduleReply: DeferredStringResult = createDeferredString();
+  public peerError: string = '';
+  public manualUnlock: boolean = false;
   public switchAgentProviderCalls: string[] = [];
   public setAgentConfigCalls: string[] = [];
   public setAgentFastModeCalls: string[] = [];
@@ -442,12 +454,61 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
     return this.getSandboxResponseJson;
   }
 
-  public override async testPushNotificationJson(hostId: string, deviceId: string): Promise<string> {
+  public override async listPushDevicesJson(hostId: string): Promise<string> {
+    this.pushHost = hostId;
+    return '{"preferences":{"enabled":true,"notify_permission_required":true,"notify_turn_completed":true,' +
+      '"notify_agent_error":true,"notify_goal_finished":false,"notify_timer_fired":true,' +
+      '"include_message_preview":false,"quiet_hours_enabled":true,"quiet_start_hour":21,"quiet_end_hour":6,' +
+      '"push_gateway_url":"https://example.com/push","has_gateway_auth_token":true}}';
+  }
+
+  public override async updatePushPreferencesJson(hostId: string, reqJson: string): Promise<string> {
+    if (this.failPushWrite || hostId !== this.pushHost) {
+      throw new Error('push update rejected');
+    }
+    this.pushWrite = reqJson;
+    return reqJson;
+  }
+
+  public override async startWorkflowJson(reqJson: string): Promise<string> {
+    this.workflowRequest = reqJson;
+    return '{}';
+  }
+
+  public override async createMonitorJson(reqJson: string): Promise<string> {
+    this.monitorRequest = reqJson;
+    return '{}';
+  }
+
+  public override async createScheduleConfirmedJson(_reqJson: string): Promise<string> {
+    return await this.scheduleReply.promise;
+  }
+
+  public override async sendPromptWithMeta(
+    _hostId: string, _agentId: string, _prompt: string, _displayPrompt?: string | null,
+    _badgesJson?: string | null, _messageId?: string | null
+  ): Promise<void> {
+    if (this.peerError.length > 0) {
+      throw new Error(this.peerError);
+    }
+  }
+
+  public override async cloudSyncEnableManualPassphraseJson(passphrase: string): Promise<string> {
+    this.manualUnlock = passphrase === 'test-only passphrase';
+    return '{"state":"ready","instant_unlock_enabled":false}';
+  }
+
+  public override async cloudSyncSetManualPassphraseModeJson(manual: boolean): Promise<string> {
+    this.manualUnlock = manual;
+    return '{"state":"ready","instant_unlock_enabled":true}';
+  }
+
+  public override async testPushNotificationJson(hostId: string, deviceId: string | null): Promise<string> {
     this.testPushCalls.push(`${hostId}|${deviceId}`);
     if (this.testPushError.length > 0) {
       throw new Error(this.testPushError);
     }
-    return '{}';
+    return this.testPushResult;
   }
 }
 
@@ -479,6 +540,96 @@ function createPr6TestStore(bridge: FakePr6CoreBridge): OrbitHarmonyStore {
 
 export default function orbitPr6Test(): void {
   describe('OrbitPr6SettingsAndPolishSuite', () => {
+    it('saves message previews only after the bound host accepts the complete preferences', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      const initial = await store.loadPushPreferencesScoped('h1');
+      expect(initial.data?.include_message_preview).assertFalse();
+      const saved = await store.updatePushPreferences('h1', 'preview', true);
+      expect(saved.data?.include_message_preview).assertTrue();
+      const req = JSON.parse(bridge.pushWrite) as UpdatePushPreferencesRequestDto;
+      expect(bridge.pushHost).assertEqual('h1');
+      expect(req.preferences.include_message_preview).assertTrue();
+      expect(req.preferences.notify_goal_finished).assertFalse();
+      expect(req.preferences.quiet_hours_enabled).assertTrue();
+      expect(req.preferences.quiet_start_hour).assertEqual(21);
+      expect(req.preferences.quiet_end_hour).assertEqual(6);
+      expect(req.preferences.push_gateway_url).assertEqual('https://example.com/push');
+      expect(req.keep_existing_gateway_token).assertTrue();
+      expect(store.getPushPreferencesForHost('h2').include_message_preview).assertFalse();
+
+      bridge.failPushWrite = true;
+      const failed = await store.updatePushPreferences('h1', 'preview', false);
+      expect(failed.ok).assertFalse();
+      expect(failed.errorDetail).assertContain('push update rejected');
+      expect(store.getPushPreferencesForHost('h1').include_message_preview).assertTrue();
+      const local = await store.updatePushPreferences('', 'timers', false);
+      expect(local.data?.notify_timer_fired).assertFalse();
+      expect(store.getPushPreferencesForHost('h1').notify_timer_fired).assertTrue();
+    });
+
+    it('reports an undelivered test push even when the RPC succeeds', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      bridge.testPushResult = '{"attempted":0,"delivered":0,"detail":"No enabled registered push devices"}';
+      const result = await store.sendTestPushNotificationScoped('h1');
+      expect(result.ok).assertFalse();
+      expect(result.errorDetail).assertContain('No enabled registered push devices');
+    });
+
+    it('uses the passphrase enrollment RPC to turn off instant unlock', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      expect(await store.setCloudSyncUnlockMode('test-only passphrase')).assertTrue();
+      expect(bridge.manualUnlock).assertTrue();
+      expect(store.cloudSyncStatus?.instant_unlock_enabled).assertFalse();
+      expect(await store.setCloudSyncUnlockMode(null)).assertTrue();
+      expect(bridge.manualUnlock).assertFalse();
+      expect(store.cloudSyncStatus?.instant_unlock_enabled).assertTrue();
+    });
+
+    it('submits workflow templates and distinguishes monitor commands from log patterns', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      expect(await store.startScopedDagWorkflow('h1', '/repo', 'check', 'verify')).assertTrue();
+      const workflow = JSON.parse(bridge.workflowRequest) as StartDagWorkflowRequestDto;
+      expect(workflow.steps[0].prompt_template).assertEqual('verify');
+      expect(await store.createScopedMonitorWatch('h1', 'a', 'logs', 'log_file_tail', 'x.log', null)).assertFalse();
+      expect(bridge.monitorRequest).assertEqual('');
+      expect(await store.createScopedMonitorWatch('h1', 'a', 'logs', 'log_file_tail', 'x.log', 'FAIL')).assertTrue();
+      const log = JSON.parse(bridge.monitorRequest) as StartMonitorWatchRequestDto;
+      expect(log.kind.pattern).assertEqual('FAIL');
+      expect(log.parse_command_line).assertFalse();
+      expect(await store.createScopedMonitorWatch('h1', 'a', 'cmd', 'command_stream', 'tail -f x.log', null)).assertTrue();
+      const command = JSON.parse(bridge.monitorRequest) as StartMonitorWatchRequestDto;
+      expect(command.kind.command).assertEqual('tail -f x.log');
+      expect(command.parse_command_line).assertTrue();
+    });
+
+    it('returns schedule and peer failures to the originating view without global toasts', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      store.toastResource = null;
+      store.toastMessage = '';
+      const pending = store.createScopedSchedule('h1', '/repo', 'check', '61 4 * * *', 'verify', false);
+      bridge.scheduleReply.reject(new Error('invalid minute 61'));
+      const failed = await pending;
+      expect(failed.ok).assertFalse();
+      expect(failed.errorDetail).assertContain('invalid minute 61');
+      bridge.scheduleReply = createDeferredString();
+      const retry = store.createScopedSchedule('h1', '/repo', 'check', '0 4 * * *', 'verify', false);
+      bridge.scheduleReply.resolve('{"schedule_id":"s1"}');
+      expect((await retry).ok).assertTrue();
+      bridge.peerError = 'peer offline';
+      const send = await store.steerScopedAgent('h1', 'a', 'hello');
+      expect(send.ok).assertFalse();
+      expect(send.errorDetail).assertContain('peer offline');
+      bridge.peerError = '';
+      expect((await store.steerScopedAgent('h1', 'a', 'hello')).ok).assertTrue();
+      expect(store.toastMessage).assertEqual('');
+      expect(store.toastResource === null).assertTrue();
+    });
+
     it('covers all 11 Tier-2 store RPCs with structured outcomes and zero global toast pollution', 0, async () => {
       const bridge = new FakePr6CoreBridge();
       const store = createPr6TestStore(bridge);
@@ -982,9 +1133,19 @@ export default function orbitPr6Test(): void {
       expect(ctrl.inFlight).assertTrue();
       await ctrl.trigger('poll'); // deduplicated while inFlight=true
       expect(reasons.length).assertEqual(inflightCountBefore + 1);
-      ctrl.update({ scopeKey: 'h2' }); // bumps generation, resets freshness
+      const holdNew = createDeferredString();
+      timer.deferredRun = holdNew;
+      ctrl.update({ scopeKey: 'h2' });
+      expect(reasons.length).assertEqual(inflightCountBefore + 2);
+      expect(reasons[reasons.length - 1]).assertEqual('focus');
       hold.resolve('done');
       await pendingOld;
+      expect(ctrl.inFlight).assertTrue();
+      await ctrl.trigger('poll');
+      expect(reasons.length).assertEqual(inflightCountBefore + 2);
+      holdNew.resolve('done');
+      await holdNew.promise;
+      await Promise.resolve();
       expect(ctrl.inFlight).assertFalse();
       ctrl.markFresh();
       ctrl.dispose();
@@ -2852,7 +3013,7 @@ export default function orbitPr6Test(): void {
     });
 
     it('atomically clears fast mode, preserves in-flight model writes across reloads, guards personal agent, and scopes /btw ACP & fast_mode', 0, async () => {
-      const h1Detail = '{"host":{"host_id":"h1","display_name":"Host 1","status":"connected","available_providers":["claude_code","codex","acp"]},"agents":[{"agent_id":"ag1","workspace_id":"ws1","cwd":"/repo","title":"Main","provider":"claude_code","provider_label":"Claude Code","model":"claude-opus-5-5","effort":"high","fast_mode":true,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_a","workspace_id":"ws1","cwd":"/repo","title":"ACP A","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-alpha","model":"alpha-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_b","workspace_id":"ws1","cwd":"/repo","title":"ACP B","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-beta","model":"beta-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_empty","workspace_id":"ws1","cwd":"/repo","title":"ACP Empty","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-empty","model":null,"effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"}],"provider_catalogs":[{"provider":"claude_code","models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5","description":"","is_default":true,"default_effort":"high","supports_fast_mode":true,"thinking_options":[{"effort":"low","label":"Low","is_default":false},{"effort":"high","label":"High","is_default":true}]},{"id":"claude-sonnet-5-5","label":"Claude Sonnet 5.5","description":"","is_default":false,"default_effort":"medium","supports_fast_mode":false,"thinking_options":[{"effort":"medium","label":"Medium","is_default":true},{"effort":"high","label":"High","is_default":false}]}],"configured_default_model":"claude-opus-5-5","configured_default_effort":"high"}],"acp_agents":[{"spec":{"id":"acp-alpha","name":"Alpha","command":"alpha","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"alpha-1","label":"Alpha One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-beta","name":"Beta","command":"beta","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"beta-1","label":"Beta One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-empty","name":"Empty","command":"empty","args":[],"env":{},"built_in":true},"installed":true,"available_models":[]}],"quotas":[],"discovered_projects":[],"workspaces":[]}';
+      const h1Detail = '{"host":{"host_id":"h1","display_name":"Host 1","status":"connected","available_providers":["claude_code","codex","acp"]},"agents":[{"agent_id":"ag1","workspace_id":"ws1","cwd":"/repo","title":"Main","provider":"claude_code","provider_label":"Claude Code","model":"claude-opus-5-5","effort":"high","fast_mode":true,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_a","workspace_id":"ws1","cwd":"/repo","title":"ACP A","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-alpha","model":"alpha-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_b","workspace_id":"ws1","cwd":"/repo","title":"ACP B","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-beta","model":"beta-1","effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"},{"agent_id":"ag_acp_empty","workspace_id":"ws1","cwd":"/repo","title":"ACP Empty","provider":"acp","provider_label":"ACP","acp_agent_id":"acp-empty","model":null,"effort":null,"fast_mode":false,"mode":"accept_edits","status":{"state":"idle"},"status_label":"Idle","is_running":false,"is_awaiting_permission":false,"parent_agent_id":null,"latest_seq":1,"updated_at_rfc3339":"2026-01-01T00:00:00Z"}],"provider_catalogs":[{"provider":"claude_code","models":[{"id":"claude-opus-5-5","label":"Claude Opus 5.5","description":"","is_default":true,"default_effort":"high","supports_fast_mode":true,"thinking_options":[{"effort":"low","label":"Low","is_default":false},{"effort":"high","label":"High","is_default":true}]},{"id":"claude-sonnet-5-5","label":"Claude Sonnet 5.5","description":"","is_default":false,"default_effort":"medium","supports_fast_mode":false,"thinking_options":[{"effort":"medium","label":"Medium","is_default":true},{"effort":"high","label":"High","is_default":false}]}],"configured_default_model":"claude-opus-5-5","configured_default_effort":"high"}],"models_by_provider":{},"acp_agents":[{"spec":{"id":"acp-alpha","name":"Alpha","command":"alpha","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"alpha-1","label":"Alpha One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-beta","name":"Beta","command":"beta","args":[],"env":{},"built_in":true},"installed":true,"available_models":[{"id":"beta-1","label":"Beta One","description":"","is_default":true,"default_effort":null,"thinking_options":[]}]},{"spec":{"id":"acp-empty","name":"Empty","command":"empty","args":[],"env":{},"built_in":true},"installed":true,"available_models":[]}],"quotas":[],"discovered_projects":[],"workspaces":[]}';
       const staleReloadWithMeta = h1Detail.replace('"title":"Main"', '"title":"Main Updated"');
       const fleet = '{"revision":1,"hosts":[{"host_id":"h1","display_name":"Host 1","status":"connected"}],"projects":[],"total_pending_approvals":0}';
 

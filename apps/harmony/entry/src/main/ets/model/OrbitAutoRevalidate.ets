@@ -179,7 +179,7 @@ class OrbitAutoRevalidateControllerImpl implements OrbitAutoRevalidateController
   private opts: OrbitAutoRevalidateOptions;
   private visibleState: boolean = false;
   private disposedState: boolean = false;
-  private inFlightState: boolean = false;
+  private inFlightGeneration: number | null = null;
   private generation: number = 0;
   private lastCompletedAtMs: number | undefined = undefined;
   private pollTicks: number = 0;
@@ -229,7 +229,7 @@ class OrbitAutoRevalidateControllerImpl implements OrbitAutoRevalidateController
   }
 
   public get inFlight(): boolean {
-    return this.inFlightState;
+    return this.inFlightGeneration === this.generation;
   }
 
   private stopPolling(): void {
@@ -258,7 +258,7 @@ class OrbitAutoRevalidateControllerImpl implements OrbitAutoRevalidateController
   }
 
   public async trigger(reason: OrbitAutoRevalidateReason): Promise<void> {
-    if (!this.canRun() || this.inFlightState) {
+    if (!this.canRun() || this.inFlightGeneration === this.generation) {
       return;
     }
     if (reason === 'focus') {
@@ -269,7 +269,7 @@ class OrbitAutoRevalidateControllerImpl implements OrbitAutoRevalidateController
     }
 
     const runGen = this.generation;
-    this.inFlightState = true;
+    this.inFlightGeneration = runGen;
     try {
       await this.opts.onRevalidate(reason);
       if (!this.disposedState && runGen === this.generation) {
@@ -278,7 +278,9 @@ class OrbitAutoRevalidateControllerImpl implements OrbitAutoRevalidateController
     } catch (err) {
       orbitLogWarn('OrbitAutoRevalidate', `onRevalidate(${reason}) failed`, err as Object);
     } finally {
-      this.inFlightState = false;
+      if (this.inFlightGeneration === runGen) {
+        this.inFlightGeneration = null;
+      }
     }
   }
 

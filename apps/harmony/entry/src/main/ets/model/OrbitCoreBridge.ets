@@ -1056,6 +1056,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public async listPushDevicesJson(hostId: string): Promise<string> {
+    return await this.traceJsonAsync('listPushDevicesJson', async (): Promise<string> => {
+      return await this.core.listPushDevicesJson(hostId);
+    });
+  }
+
   public async updatePushPreferencesJson(hostId: string, reqJson: string): Promise<string> {
     return await this.traceJsonAsync('updatePushPreferencesJson', async (): Promise<string> => {
       return await this.core.updatePushPreferencesJson(hostId, reqJson);
@@ -1550,6 +1556,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public async cloudSyncEnableManualPassphraseJson(passphrase: string): Promise<string> {
+    return await this.traceJsonAsync('cloudSyncEnableManualPassphraseJson', async (): Promise<string> => {
+      return await this.core.cloudSyncEnableManualPassphraseJson(passphrase);
+    });
+  }
+
   public async cloudSyncSetManualPassphraseModeJson(requireManual: boolean): Promise<string> {
     return await this.traceJsonAsync('cloudSyncSetManualPassphraseModeJson', async (): Promise<string> => {
       return await this.core.cloudSyncSetManualPassphraseModeJson(requireManual);
@@ -1572,6 +1584,12 @@ export class OrbitCoreBridge
   }
 
   // Automations (Schedules, Timers, Goals, Monitors, Workflows) & Daemon Upgrade
+
+  public async createScheduleConfirmedJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('createScheduleConfirmedJson', async (): Promise<string> => {
+      return await this.core.createScheduleConfirmedJson(reqJson);
+    });
+  }
 
   public createScheduleJson(reqJson: string): void {
     this.traceVoidSync('createScheduleJson', reqJson.length, (): void => {

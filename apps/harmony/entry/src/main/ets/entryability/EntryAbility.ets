@@ -538,8 +538,11 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     this.requestBackgroundSuspendDelay();
+    const delayId = this.suspendDelayId;
     OrbitHarmonyStore.getInstance().onAppBackgroundAsync().finally((): void => {
-      this.cancelSuspendDelayIfActive();
+      if (this.suspendDelayId === delayId) {
+        this.cancelSuspendDelayIfActive();
+      }
     });
   }
 
@@ -591,7 +594,8 @@ export default class EntryAbility extends UIAbility {
       }
       this.animationReduceHandler = null;
     }
-    OrbitHarmonyStore.getInstance().dispose();
+    // The runtime belongs to the process and is reused when the ability is recreated.
+    OrbitHarmonyStore.getInstance().unbindAbilityContext(this.context);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

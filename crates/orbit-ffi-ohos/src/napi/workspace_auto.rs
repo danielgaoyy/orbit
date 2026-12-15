@@ -97,6 +97,17 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn create_schedule_confirmed_json(
+        &self,
+        env: Env,
+        req_json: String,
+    ) -> Result<PromiseRaw<'_, String>> {
+        run_mobile_deferred(env, &self.facade, move |facade| {
+            facade.create_schedule_confirmed_json(&req_json)
+        })
+    }
+
+    #[napi]
     pub fn update_schedule_json(&self, req_json: String) -> Result<()> {
         self.facade
             .update_schedule_json(&req_json)

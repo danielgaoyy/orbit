@@ -1027,6 +1027,23 @@ export default function orbitPr5Test(): void {
       store.sidePanelStore.dispose();
     });
 
+    it('drops rendered Markdown blocks when appending a file chunk', 0, () => {
+      const first = JSON.parse(
+        '{"host_id":"h1","cwd":"/repo","path":"a.md","resolved_path":"/repo/a.md","language":"markdown",' +
+        '"content_kind":"text","mime_type":"text/markdown","content":"# Title\\n","size_bytes":13,' +
+        '"truncated":true,"etag":"same","next_offset_bytes":8,"highlighted_lines":[],' +
+        '"markdown_blocks":[{"kind":"heading","text":"Title"}]}'
+      ) as WorkspaceFileViewDto;
+      const tail = JSON.parse(
+        '{"host_id":"h1","cwd":"/repo","path":"a.md","content_kind":"text","content":"Tail\\n","size_bytes":13,"truncated":false,' +
+        '"etag":"same","offset_bytes":8,"next_offset_bytes":13}'
+      ) as WorkspaceFileViewDto;
+      const result = mergeWorkspaceFileChunk(first, 8, tail, 'h1', '/repo', 'a.md', 'same');
+      expect(result.ok).assertTrue();
+      expect(result.mergedView.content).assertEqual('# Title\nTail\n');
+      expect(result.mergedView.markdown_blocks.length).assertEqual(0);
+    });
+
     it('chunkedFileMergeRejectsBinaryTailNoProgressAndEtagConflict', 0, () => {
       const chunk0: WorkspaceFileViewDto = {
         host_id: 'h1',

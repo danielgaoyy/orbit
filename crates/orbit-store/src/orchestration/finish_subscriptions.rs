@@ -25,6 +25,9 @@ fn finish_target_host(host: Option<&str>) -> Option<&str> {
     host.map(str::trim).filter(|h| !h.is_empty())
 }
 
+const HAS_CALLER_WATCH: &str =
+    "SELECT 1 FROM finish_subscriptions WHERE caller_agent_id = ?1 LIMIT 1";
+
 const SELECT_FINISH_SUBSCRIPTION: &str =
     "SELECT id, caller_agent_id, child_agent_id, target_host_id,
             require_parent_owner, delivered_perm_ids_json, created_at, min_settled_seq
@@ -230,18 +233,49 @@ impl OrbitStore {
         caller_agent_id: &str,
     ) -> Result<bool, StoreError> {
         let conn = self.read_conn()?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM finish_subscriptions WHERE caller_agent_id = ?1",
-            params![caller_agent_id],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
+        Ok(conn.prepare(HAS_CALLER_WATCH)?.exists([caller_agent_id])?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_watch_exists_stops_at_the_first_child() -> rusqlite::Result<()> {
+        let store = OrbitStore::open_in_memory().expect("store");
+        let conn = store.write_conn().expect("seed subscriptions");
+        let mut insert = conn.prepare(
+            "INSERT INTO finish_subscriptions (id, caller_agent_id, child_agent_id, created_at)
+             VALUES (?1, ?2, ?1, '2026-01-01T00:00:00Z')",
+        )?;
+        insert.execute(("unrelated", "other"))?;
+        let measure = |sql| -> rusqlite::Result<_> {
+            let mut stmt = conn.prepare(sql)?;
+            let found = stmt
+                .query_row(["parent"], |row| row.get::<_, bool>(0))
+                .optional()?
+                .unwrap_or(false);
+            Ok((found, stmt.get_status(rusqlite::StatementStatus::VmStep)))
+        };
+        let mut children = 0;
+        for n in [0, 1, 16, 128, 1024, 4096] {
+            while children < n {
+                insert.execute((children, "parent"))?;
+                children += 1;
+            }
+            let (found, steps) = measure(HAS_CALLER_WATCH)?;
+            let (counted, count_steps) =
+                measure("SELECT COUNT(*) FROM finish_subscriptions WHERE caller_agent_id = ?1")?;
+            assert_eq!(found, n > 0);
+            assert_eq!(found, counted);
+            eprintln!("{n} watches, COUNT {count_steps} steps, LIMIT 1 {steps} steps");
+            if n >= 128 {
+                assert!(steps < count_steps);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn cancel_finish_subscription_matches_the_registered_host_only() {

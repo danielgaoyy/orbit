@@ -2311,3 +2311,17 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 329–341 | 核对读池和写锁委托 |
 
 将两处 SELECT 展开并折叠空白后逐条对照旧 SQL，筛选和排序相同。列表查询各多一次短字符串格式化。Store 125 项全过，全目标 Clippy 严格检查通过。调用方存在性检查仍遍历全部匹配项，下一步对照 SQLite 指令数。
+
+## 接手批次一百二十 · 空闲回收时只查询首个匹配的完成订阅
+
+空闲回收沿代理树逐个判断是否有未完订阅。用 `idx_finsub_pair` 的调用方前缀取一条，交给 `Statement::exists` 判断，避免统计该代理的全部子任务。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `cb4e4856ffd7d135a5475cfceae1e68abb44152f` | 228–240 | COUNT 后取布尔值 |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `65535f154ee0fb722993347ef5a6a2dbfc645630` | 28–30、231–278 | 首行查询和同库新旧指令数对照 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 30–44 | 订阅表和已有索引 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `c676d01f554b601ae7dda8debacf3c9dcd02dc1e` | 220–251 | 查询调用方及错误返回 |
+| `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 105–158 | 家族遍历与回收前条件 |
+
+复算 `cargo test --locked -p orbit-store --lib caller_watch_exists -- --nocapture`。同一内存库保留另一父代理的记录，匹配 0、1、16、128、1024、4096 项时布尔结果相同，SQLite VM 步数依次从 12、14、59、395、3083、12299 降至 10、11、11、11、11。也试过外层 SELECT EXISTS，零命中 15 步、有命中 17 步。Store 126 项及全目标 Clippy 严格检查通过。此处仅衡量 SQL 执行步数，延迟、耗电仍待实测。

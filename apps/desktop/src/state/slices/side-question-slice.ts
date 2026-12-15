@@ -10,6 +10,7 @@ import {
   type SideQuestionStepRecord,
 } from "@/lib/orbit-ipc";
 import {
+  SIDE_PANEL_MAX_SCOPES,
   applyOpenSidePanelTab,
   collectSideQuestionsForBaseScope,
   createSideQuestionThreadKey,
@@ -32,7 +33,7 @@ import type {
 export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
   const cancelByEntryId = new Map<string, () => void>();
-  const sideQuestionWarmThrottleAt = new Map<string, number>();
+  const warmByScope = new Map<string, { key: string; at: number }>();
   const pendingHistory = new Map<string, { cwd: string }>();
 
   function resolveSideTarget(
@@ -445,11 +446,18 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             ? (override.fastMode ?? null)
             : (resolved.currentAgent?.fast_mode ?? resolved.snap.draftFastMode ?? null);
 
-      const throttleKey = `${resolved.scope}::${provider}::${acpAgentId ?? ""}::${model ?? ""}`;
-      const now = Date.now();
-      const prevWarmAt = sideQuestionWarmThrottleAt.get(throttleKey) ?? 0;
-      if (now - prevWarmAt < 4000) return;
-      sideQuestionWarmThrottleAt.set(throttleKey, now);
+      const { scope, cwd } = resolved;
+      const key = JSON.stringify([cwd, provider, acpAgentId, model, effort, fastMode]);
+      const at = Date.now();
+      const last = warmByScope.get(scope);
+      if (last?.key === key && at - last.at < 4000) return;
+      const request = { key, at };
+      warmByScope.delete(scope);
+      warmByScope.set(scope, request);
+      if (warmByScope.size > SIDE_PANEL_MAX_SCOPES) {
+        const oldest = warmByScope.keys().next();
+        if (!oldest.done) warmByScope.delete(oldest.value);
+      }
 
       try {
         const res = await orbitIpc.warmSideSession({
@@ -463,13 +471,14 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           effort,
           fastMode,
         });
+        if (warmByScope.get(scope) !== request) return;
         setState((s) => {
-          const prev = s.sideQuestionMetaByScope[resolved.scope];
+          const prev = s.sideQuestionMetaByScope[scope];
           return {
             ...s,
             sideQuestionMetaByScope: {
               ...s.sideQuestionMetaByScope,
-              [resolved.scope]: {
+              [scope]: {
                 sideThreadId: prev?.sideThreadId ?? null,
                 strategy: res.strategy,
                 syncedParentSeq: res.synced_parent_seq || prev?.syncedParentSeq || 0,
@@ -600,6 +609,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       const scope = resolved.scope;
       pendingHistory.delete(scope);
+      warmByScope.delete(scope);
       cancelStreamingInScope(scope);
       if (resolved.hostId && resolved.hostCard?.supports_rich_side_sessions) {
         await orbitIpc
@@ -655,10 +665,6 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         };
       });
       if (!clearHistory) {
-        // Immediately pre-warm fresh fork snapshot so next turn is instant.
-        for (const k of Array.from(sideQuestionWarmThrottleAt.keys())) {
-          if (k.startsWith(`${scope}::`)) sideQuestionWarmThrottleAt.delete(k);
-        }
         void ctx.actions.warmSideQuestionSession(scope, targetOverride);
         notifyToast(t("sideQuestion.refreshedToast"));
       }
@@ -1035,6 +1041,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             if (!cancelByEntryId.has(entryId)) return;
             switch (ev.kind) {
               case "session_meta": {
+                warmByScope.delete(scope);
                 patchEntry((e) => ({
                   ...e,
                   strategy: ev.strategy,

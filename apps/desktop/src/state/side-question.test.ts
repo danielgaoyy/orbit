@@ -203,3 +203,42 @@ it("targets the side tab's host, parent and directory when changing its model", 
   assert.equal(request.threadKey, "t1");
   assert.equal(request.model, "model-a");
 });
+
+it("prewarms the latest options and ignores slow replies from prior workers", async (t) => {
+  const store = setup();
+  const reply = { warm: true, scope_key: "agent:a1::t1", strategy: "context_snapshot" as const, synced_parent_seq: 10 };
+  let release!: () => void;
+  const gate = new Promise<void>((done) => { release = done; });
+  let calls = 0;
+  t.mock.method(orbitIpc, "warmSideSession", async () => {
+    if (++calls === 1) await gate;
+    return reply;
+  });
+  const a = store.warmSideQuestionSession(scope, { ...target, model: "slow" });
+  await store.warmSideQuestionSession(scope, { ...target, model: "current" });
+  release();
+  await a;
+  assert.equal(store.getState().sideQuestionMetaByScope[scope].model, "current");
+  const opts = { ...target, model: "current", fastMode: true };
+  await store.warmSideQuestionSession(scope, opts);
+  await store.warmSideQuestionSession(scope, opts);
+  assert.equal(calls, 3);
+  await store.warmSideQuestionSession(scope, { ...opts, cwd: "/next" });
+  assert.equal(calls, 4);
+});
+
+it("does not restore old worker metadata after the thread is cleared", async (t) => {
+  const store = setup();
+  let release!: () => void;
+  const gate = new Promise<void>((done) => { release = done; });
+  t.mock.method(orbitIpc, "warmSideSession", async () => {
+    await gate;
+    return { warm: true, scope_key: "agent:a1::t1", strategy: "context_snapshot", synced_parent_seq: 10 };
+  });
+  t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  const pending = store.warmSideQuestionSession(scope, target);
+  await store.resetSideQuestionThread(true, scope, target);
+  release();
+  await pending;
+  assert.equal(store.getState().sideQuestionMetaByScope[scope], undefined);
+});

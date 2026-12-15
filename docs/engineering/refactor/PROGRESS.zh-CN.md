@@ -1679,3 +1679,16 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 1014–1117 | 模型选择与继承 |
 
 修改前测到发往 h2 的预热。修改后 7 项通过，确认实际 IPC 发往 h1/a1、线程 t1 并保留目录末尾空格。后续核对不同模型的异步返回顺序。
+
+## 接手批次八十二 · 侧提问预热只接受当前配置的回复
+
+同一讨论中快速切换模型时，较慢的旧预热会覆盖新模型，清空后也可能恢复旧状态。每个作用域保留最近一次请求，按目录和全部模型参数去重，限制为面板既有的 100 个作用域。收到实际会话信息或重置时撤销旧预热。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `ac1e09dfddf2ee3766215b58d470a407fe4dfbd4` | 35–37、399–484、599–664、1035–1040 | 按模型拼接键节流与无条件回填 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `f019f47f37bfd4d53f3f0f6925dfb431187d0c76` | 12–37、399–493、599–670、1041–1046 | 同一作用域的请求身份与失效点 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 13–16 | 沿用现有面板作用域上限 |
+| `apps/desktop/src/state/side-question.test.ts` | `43f9de274c320fdedebb049445cddc2541bf6fdd` | 207–244 | 旧模型晚到、配置变化、相同配置去重、清空后旧回复 |
+
+先复现旧模型 slow 覆盖 current 和清空后元数据复活，修复后 Desktop TypeScript、侧提问 9 项通过。仍需检查重置回执与新提问交错。

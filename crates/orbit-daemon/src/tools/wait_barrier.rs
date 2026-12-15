@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::DaemonRuntime;
 use crate::connected_hosts::RemoteHostEvent;
-use crate::finish_subscriptions::{
+use crate::finish_subscriptions::settlement::{
     timeline_has_prompt_after, timeline_ready_for_idle_settlement,
     timeline_ready_for_terminal_settlement,
 };
@@ -585,7 +585,7 @@ async fn evaluate_target(
                     };
                 }
             }
-            AgentStatus::Error { message, .. } => {
+            AgentStatus::Error { .. } | AgentStatus::Closed => {
                 let terminal_ready = if state.spec.min_settled_seq.is_none() {
                     true
                 } else if delivery_pending {
@@ -597,36 +597,17 @@ async fn evaluate_target(
                         state.spec.min_settled_seq,
                         state.saw_active,
                         ag.latest_seq,
-                        false,
+                        matches!(ag.status, AgentStatus::Closed),
                     )
                 };
                 if terminal_ready {
                     let raw = ec.backend.last_assistant_text(&aid).await;
-                    state.settled = Some(make("error", Some(message.clone()), raw, Vec::new()));
-                    return EvalBreak {
-                        permission: false,
-                        error: ec.opts.break_on_error,
+                    let (outcome, error) = if let AgentStatus::Error { message, .. } = &ag.status {
+                        ("error", Some(message.clone()))
+                    } else {
+                        ("closed", None)
                     };
-                }
-            }
-            AgentStatus::Closed => {
-                let terminal_ready = if state.spec.min_settled_seq.is_none() {
-                    true
-                } else if delivery_pending {
-                    false
-                } else {
-                    let events = ec.backend.fetch_tail_timeline(&aid).await;
-                    timeline_ready_for_terminal_settlement(
-                        &events,
-                        state.spec.min_settled_seq,
-                        state.saw_active,
-                        ag.latest_seq,
-                        true,
-                    )
-                };
-                if terminal_ready {
-                    let raw = ec.backend.last_assistant_text(&aid).await;
-                    state.settled = Some(make("closed", None, raw, Vec::new()));
+                    state.settled = Some(make(outcome, error, raw, Vec::new()));
                     return EvalBreak {
                         permission: false,
                         error: ec.opts.break_on_error,

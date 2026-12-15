@@ -2184,3 +2184,16 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `scripts/windows-release-smoke.ps1` | `cde20ba40c161b1f6954e4f5f9b1c19b02e414f6` | 781–820、824–825、831–861、928–931、993、1065、1302–1309 | 按 JSON 文本判断输出、冷启动重试及新旧版升级 |
 
 `node scripts/check-windows-guards.mjs` 已通过。Linux 整仓复验中，Windows 原生终端与真实安装升级仍需对应运行器。前一轮后端 #285 的合入点 `a4dafafc` 主线 CI 49637465784 已全部成功，包含 iOS 设备 Release 构建和模拟器启动。
+
+## 接手批次一百一十一 · 连续取消对端请求的等待表占用
+
+复算用 `bash docs/engineering/refactor/evidence/peer-cancellation.sh f8020b33`，以 `87a2cdbc` 的工作区和依赖为共同输入，只替换 `connected_hosts` 代码。两版各复用一个内存通道和临时数据库，按固定 ID 依次调用实际的 `send_rpc_in_mesh`。每次确认请求已经从发送队列取出，再丢弃调用方，不回包也不重连。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `4d55453605fda1f67bf2713a2275a178dd6afac5` | 1–45 | 临时源码副本、相同夹具与四个计数点 |
+| `docs/engineering/refactor/evidence/peer-cancellation-linux-x86_64.csv` | `bee3f72a5cc7010eb87c783959e52b2df5a54a2f` | 1–9 | 两个提交各四行原始数据 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `73437e125c60d3a026077e1998e434f9c362e713` | 1–46 | 共用连接和 ListModels 请求夹具 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 62–79、846–878 | 旧版等待表插入和清除时机 |
+
+Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、128、1024 个等待项，候选均为 0。仅量化存活条目，不据此推算 RSS 或实机能耗。脚本语法、CSV 八条断言和文档检查通过。对照构建与整仓共用构建目录时，首轮整仓 1981 项通过、10 忽略，但四个文档目标找不到 rlib。对照已结束，后续单独复验。

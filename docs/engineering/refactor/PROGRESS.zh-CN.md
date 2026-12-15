@@ -1942,3 +1942,47 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 | `apps/desktop/src/state/side-panel-scope.test.ts` | `71ed13d7e4d6dc5b37abc1b53ebcc7317811fa47` | 2409–2432 | 空标签集合和保留提问标签两种状态 |
 
 旧实现保存了 open 为 true、tabs 为空的快照，测试 67/68。修改后 68/68，TypeScript 通过，用户主动关闭标记保持原值。待验证生产构建与浏览器场景。
+
+## 接手批次九十七 · 侧栏会话与提问的合并验证
+
+`111e24ce` 合入 `e40622fe` 的 v0.15.30，无冲突。逐项核对发布说明及版本变动。与本分支重合的浏览器脚本仅更新三个模拟版本值。下表为合入前后实际读取的增删行。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `1608998bd7936940fef429e5a2136b653b4da4d2` · — | `c7e1686647366596768968e08eb2231db834f72d` · 13–28 |
+| `Cargo.lock` | `109e4a5b684c0af05d17555665fe8852354e8e73` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `30ad1194db0b0607e7bfb666ef183dede8188d5e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `f99c07baacb6517199e3f5e0407a4d90922f913c` · 24 | `7f72656eb4fed4f153028185eee29136e42762a7` · 24 |
+| `apps/android/app/build.gradle.kts` | `5484584de86f913a0c29476746145b40c9238519` · 49–50 | `9febde68028ce9a3119ec1c0670a887dcfd0129c` · 49–50 |
+| `apps/desktop/package-lock.json` | `233fbfe49415ee8e79600e7cffd9cfad92a64e42` · 3、9 | `0ebd20c7a6918068fc3e35fd0ada206f3ace8326` · 3、9 |
+| `apps/desktop/package.json` | `c32d98efb0e28cb9afbb1612771e6ca69c76fb0f` · 4 | `9e51f4dc4620e980b5b1812679f00c439057e884` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `5c7ecb6aaa4cbc05e178f3c30376753375bc3927` · 60、223、225 | `08d9747c00fb9624bf441f19364ea512f6469674` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `cbab5b5d48d8b5fa84f0322241bd72d04e4637ab` · 3890、3922、3943、3979、3991、4012、4029、4047 | `37bbebda9e68bd3aca0e3b832df5e768bfddad81` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `c36cb3dfe1082ec4efa82aa3c03752e188ee89fb` · 3 | `af082595871f4aae1dd94a169e5ef40d96860715` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `394091549e318da331c019ce8b285874ae46dc97` · 4 | `79af7e2f479327abf9294865744723f4ad31fc7b` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `b29602b8186bac32ccef7f77b64823b314cc0911` · 51 | `daf473995fcdf8287d8e4753b1993d9b6b885f4d` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `1192d0bc0e272d1f3d5c71cb02ed98d84512d136` · 840 | `43a6cc52a1611a3803e94e13b41edeedcc804f00` · 840 |
+| `apps/docs/package-lock.json` | `995a86463275320c8da0354e821e95b01561178e` · 3、9 | `876326bd3ff8313e6a36b9efbe4b5b98a1316e1b` · 3、9 |
+| `apps/docs/package.json` | `76ff151d25c4eca7c8d7383444186b1ddb78bc44` · 4 | `a232a5a5afda433007c514be22df7d622f96e380` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `74af7c0c964d5f0c4a6e4827636b5e4ea2f2615e` · 3 | `1d5b2924aa8b16bdbfab35b22bd18292f69c4965` · 3 |
+| `apps/harmony/AppScope/app.json5` | `da901f37732201850d8968118a66914bef8eb5b4` · 5–6 | `8c4ec7a2a752564c5b57c2dca5dd1c85da74f401` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `8156b3c113b15a14531159fac1513e9acdaf74f9` · 10562 | `d2e9c6d528bdce1c2a93b2997ad1dbbf16583bde` · 10562 |
+| `apps/ios/project.yml` | `7b232bd243b9aa1e778d7b35c86f3096dc9a29f0` · 13–14 | `e9ffcf10869dfdeb9943479917a78411ff6436c0` · 13–14 |
+
+回看固定基线的侧栏测试。以 git show 的原始字节核实 `e40622fe` 的前 1,685 行与 `d5fd60e9` 完全相同，合并前两批在 `a133caab` 已读的相同区间。新增的 636 行不计入原始覆盖。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `b658d7fcea703c6439bdaf9b9bc447bcf827e1e4` | 101–113、155–1685 | 回切、缓存、折叠、草稿、未保存文件、跨主机链接及同一父会话下多提问隔离 |
+
+同为 v0.15.30，在独立目录构建 `e40622fe` 和 `111e24ce`。按批次九十二的口径复核。Desktop 运行时 7 文件 +1,276 / −1,397，净减 121 行。3 个测试文件 +614 / −1，冒烟脚本 +57。版本同步以外的依赖、协议、存储格式无变化。批次九十二中的 `370fc452` 为重放提交前的本地引用，性能脚本通过上游 `175422c7` 读取旧版工作区操作。
+
+| 构建输出 | 原始字节 | 逐文件 gzip 9 级合计字节 |
+| --- | ---: | ---: |
+| Desktop 入口和预加载 3 项 | 1,932,813 → 1,931,550 | 577,001 → 576,900 |
+| Desktop 全部 94 个 JS | 4,858,943 → 4,857,668 | 1,492,218 → 1,492,097 |
+| Web 入口和预加载 3 项 | 2,120,634 → 2,119,360 | 639,988 → 639,957 |
+| Web 全部 95 个 JS | 5,051,736 → 5,050,450 | 1,557,614 → 1,557,499 |
+
+WASM 都为 12,955,321 字节，SHA-256 `99975116ff713afac88ddeb5174f742acb3f883d4f8546249d2671d98398f3a7`。两个主题的空提问面板截图各 0 像素差。展开历史后浅色差 1,842 像素、深色差 1,832 像素，检查差异区域为结束后工具状态图标和文字高亮，深色另有少量标题边缘差异。4 条记录中仅流式记录的工具仍显示进行中。
+
+Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控制台错误）、Web 构建与在线离线配对界面（102 个缓存资源）、真实 Desktop demo 与 docs 21 页构建通过。文档索引、16 文件版本、Desktop / Windows / Mobile guard、Tauri fmt 通过。Vite 仍报告大分块，wasm-bindgen 提示缺少 target_features。Linux 缺少 GTK3 和 WebKitGTK，原生 Tauri Clippy 和测试由 CI 验证。模拟 IPC 不涵盖实机多机交互和能耗。

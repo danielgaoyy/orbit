@@ -520,3 +520,26 @@ Smoke 和展示脚本各有一份 Chrome 定位、静态服务、DevTools 连接
 - 首次只做同轮比较，两主题基线与候选均相同。和历史留存 PNG 比对发现展示启动参数漏了 `--hide-scrollbars`。用同一份产物重跑旧脚本复现差异。恢复展示专用选项后连续两轮基线、候选、复拍全部与旧脚本逐字节一致，哈希同前端构建与视觉对照段。模拟回调抛错时错误向上传递，静态服务已关闭。
 - Node 22.22.0、Chrome 159.0.8154.59，Desktop 类型检查、599 项测试、生产构建、7 个场景（零控制台错误）、演示站桌面构建与脚本注入、两端 guard、版本与文档检查通过。Tauri 格式本地通过。本机缺 GTK 和 WebKitGTK 开发包，未本地编译 Tauri。主线 `40c9fc72` 的 macOS Tauri 格式、Clippy、测试通过（CI 49519997338），本批无原生源码修改。
 - 两份脚本原共 4,737 行，拆出共用实现后三份共 4,461 行，减少 276 行。测量脚本增加 3 行。无产品代码、依赖、生成物、视觉资产或 CI 门槛改动。仍需验证 Web 断网重载。
+
+
+## 接手批次十九 · Web PWA 断网启动
+
+PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生命周期抽取提交已重放到该合入点，当前为 `2584f4a8`。Desktop 与 Web 共用 Chrome/CDP 工具后，Web 仍缺少生产资源缓存和断网启动的浏览器检查。本批增加独立命令，并在 nightly WebAssembly 构建后执行它。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/web/scripts/offline-smoke.mjs` | `d2fa6df7481102f1cd166712d2edc1af17478881` | 1–114 | Online 与 Offline 页面快照、缓存 SHA-256、错误和服务清理 |
+| `apps/web/package.json` | `4bde467b5e34a526092220e89d8134022114815f` | 1–19 | Web 本地命令入口 |
+| `.github/workflows/nightly.yml` | `77b31144d30b4ae483d426ab17978150cc6a252c` | 61–81 | WebAssembly 构建与断网检查的顺序 |
+| `.github/workflows/nightly.yml` | `77b31144d30b4ae483d426ab17978150cc6a252c` | 1–19 | 触发条件、并发、权限与构建环境 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 独立 WASM 构建、工具版本和 Web 产物路径 |
+| `apps/web/vite.config.ts` | `e50896318db1f66094e8b30bf154c50b64de79d8` | 1–69 | 生产资源枚举、缓存清单和 Service Worker 内容生成 |
+| `apps/desktop/scripts/chrome.mjs` | `6b990928ad7b292e7a5a6b2a69af424a0b2af7a4` | 334–401 | 临时服务、Chrome、页面和 DevTools 的关闭顺序 |
+| `apps/web/public/sw.js` | `69ef150a561f52e870248abdfcc007ae265daa03` | 1–37 | 安装预缓存、版本清理、根导航和同源 GET 缓存命中 |
+| `apps/web/src/main.tsx` | `c5743c841b396c7f155b93c838d102d8ae1847ab` | 1–117 | WASM 初始化、配对 UI、二维码输入与生产 Service Worker 注册 |
+| `docs/engineering/testing-and-ci.md` | `1565768fa6add7e242afdd69297f8cb5680c6a1c` | 1–117 | 离线检查运行方法、nightly 任务与覆盖范围 |
+
+- 运行 `node apps/web/scripts/build.mjs` 后，再以工作流使用的 `npm run test:offline --prefix apps/web` 验证。Chrome 在线启动并完成 Service Worker 预缓存后，脚本关闭静态服务器、确认该地址已不可达、启用浏览器离线网络并重新加载。配对页和二维码输入仍显示，单一版本缓存含 102 项，WASM 为 12,923,638 字节，在线与离线 SHA-256 相同（`c634c7399b7b…`），无页面异常或 `console.error`。
+- Desktop `npm test` 为 600/600 通过，生产构建通过，7 个 Chrome Smoke 场景全部通过且 `consoleErrors=0`，展示站桌面构建通过。文档索引、版本同步、Desktop guard、JS 语法和 `git diff --check` 通过。
+- 本地 Chrome 验证通过。PR 的必需检查仍需由 GitHub 执行，nightly Web 任务尚未在 GitHub 运行。构建输出包含当前已有的大型 bundle 提示和 `wasm-bindgen` 缺少 `target_features` 提示，构建及离线行为均成功。
+- 新增 114 行测试脚本、一个 Web npm 命令和一个 nightly 步骤，无运行时依赖、协议或存储格式变化。

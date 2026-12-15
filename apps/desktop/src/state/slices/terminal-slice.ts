@@ -1,6 +1,5 @@
-import { isBareHomeDir } from "@/lib/projects";
 import { normalizeCommandLines, safeSingleCommand } from "@/lib/markdown-helpers";
-import { canOfferDestination, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
+import { canOfferDestination, isHomeRelative, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
 import { pasteForReview, queueTerminalWrite } from "../../lib/terminal-paste.ts";
 import {
   orbitIpc,
@@ -76,21 +75,6 @@ export function terminalOwnerChanged(prev: OrbitUiState, next: OrbitUiState) {
   if (prev.terminalTabs === next.terminalTabs) return false;
   const active = (s: OrbitUiState) => s.terminalTabs.find(tab => tab.key === s.activeTerminalTabKey);
   return active(prev)?.terminalId !== active(next)?.terminalId;
-}
-
-function terminalHome(snap: OrbitUiState, hostId: string) {
-  const detail = snap.hostDetails[hostId];
-  const card = snap.fleet.hosts.find(host => host.host_id === hostId);
-  const home = detail?.home_dir ?? detail?.homeDir ?? detail?.host.home_dir ?? detail?.host.homeDir ??
-    card?.home_dir ?? card?.homeDir;
-  if (home) return home;
-  // Older hosts can hide the Personal Agent's home workspace from the sidebar.
-  // Never substitute a project, drive root, or an ambiguous user's directory.
-  const candidates = new Set([
-    ...(snap.sidebarView?.projects ?? []).filter(p => p.host_id === hostId && p.is_home_workspace).map(p => p.primary_cwd),
-    ...(detail?.workspaces ?? []).filter(w => !w.is_worktree && !w.archived_at && isBareHomeDir(w.cwd)).map(w => w.cwd),
-  ].filter(path => !/^(?:~|[a-z]:)?[\\/]*$/i.test(path)));
-  return candidates.size === 1 ? candidates.values().next().value : undefined;
 }
 
 export function createTerminalSlice(ctx: OrbitStoreContext) {
@@ -247,15 +231,22 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       const epoch = ctx.getInputScopeEpoch();
       if (execute && !safeSingleCommand(command)) return false;
       const cwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
-      const expectedCwd = cwd.startsWith("~") ? resolveTerminalCwd(cwd, terminalHome(snap, hostId)) : cwd;
-      const active = snap.terminalTabs.find(tab => tab.key === snap.activeTerminalTabKey);
+      const home = isHomeRelative(cwd) ? await orbitIpc.resolveHostHomeDir(hostId).catch(() => null) : null;
+      const current = getState();
+      if (ctx.isDisposed() || ctx.getInputScopeEpoch() !== epoch || current.selectedHostId !== hostId) return false;
+      const expectedCwd = resolveTerminalCwd(cwd, home);
+      if (!expectedCwd) {
+        notifyToast(translateGlobal("terminal.pasteUnavailable"));
+        return false;
+      }
+      const active = current.terminalTabs.find(tab => tab.key === current.activeTerminalTabKey);
       ctx.actions.openTerminalTab({ spawnIfEmpty: false });
       if (active?.terminalId && matchesDestination(active, hostId, active.terminalId, expectedCwd)) {
         return deliverCommand(hostId, active.terminalId, expectedCwd, payload, execute, epoch);
       }
 
       const requestId = crypto.randomUUID();
-      const known = new Set(snap.hostDetails[hostId]?.terminals.map(t => t.terminal_id));
+      const known = new Set(current.hostDetails[hostId]?.terminals.map(t => t.terminal_id));
       return new Promise<boolean>(resolve => {
         const timer = window.setTimeout(() => {
           if (pendingCommands.delete(requestId)) {

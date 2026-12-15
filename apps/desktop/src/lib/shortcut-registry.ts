@@ -412,7 +412,7 @@ export function isReservedPlatformShortcut(chord: string, isMac = isMacDesktop()
   if (!norm || isMac) return false;
   const key = physicalChord(norm, isMac);
   return /^(?:.*\+)?F(?:5|7|11)$/.test(key) ||
-    ["Mod+R", "Mod+U", "Mod+P", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key);
+    ["Mod+R", "Mod+U", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key);
 }
 
 export function isOsReservedChord(chord: string, mac = isMacDesktop()): boolean {
@@ -586,12 +586,13 @@ export function swapShortcutBinding(
   candidateChord: string,
   conflictActionId: ShortcutActionId,
   customKeybindings?: Readonly<Record<string, string>>,
+  isMac = isMacDesktop(),
 ): Record<string, string> {
   const norm = normalizeChord(candidateChord);
-  if (!norm || isOsReservedChord(norm)) {
+  const prevChordForTarget = getEffectiveChord(actionId, customKeybindings, isMac);
+  if (!norm || isOsReservedChord(norm, isMac) || isOsReservedChord(prevChordForTarget, isMac)) {
     return { ...(customKeybindings ?? {}) };
   }
-  const prevChordForTarget = getEffectiveChord(actionId, customKeybindings);
   const next: Record<string, string> = { ...(customKeybindings ?? {}) };
 
   const targetDef = SHORTCUT_ACTION_MAP[actionId];

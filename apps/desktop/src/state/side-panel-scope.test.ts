@@ -1697,7 +1697,7 @@ it("never inherits another host's agent for detached terminal files", () => {
 it("keeps spawn requests separate and rechecks the confirmed shell before writing", async () => {
   const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
   const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
-  const { startTerminal, writeTerminalInput } = orbitIpc;
+  const { startTerminal, writeTerminalInput, resolveHostHomeDir } = orbitIpc;
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
   const confirmations: string[] = [];
   const toasts: string[] = [];
@@ -1736,22 +1736,52 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
     }
     assert.equal(writes.length, 1);
     toasts.length = 0;
-    state.hostDetails["host-a"].host.home_dir = "/a";
+    orbitIpc.resolveHostHomeDir = async () => "/a";
     orbitIpc.writeTerminalInput = async () => { throw Error("unattached"); };
     assert.equal(await slice.runCommandInTerminal("echo ok", { cwd: "~" }), false);
     assert.equal(toasts.length, 1);
     assert.match(toasts[0], /unattached/);
-    state.hostDetails["host-a"].host.home_dir = "C:\\Users\\Alice";
+    const detail = JSON.parse(JSON.stringify(state.hostDetails["host-a"]));
+    assert.ok(!("home_dir" in detail) && !("home_dir" in detail.host));
+    detail.workspaces[0].cwd = "C:\\Users\\Bob\\repo";
+    detail.workspaces[1].cwd = "C:\\Users\\Bob";
+    state.hostDetails["host-a"] = detail;
+    attach("bob", "C:\\Users\\Bob");
+    const starts: string[] = [];
+    orbitIpc.startTerminal = async (_host: string, cwd: string) => { starts.push(cwd); };
     orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
+    for (const missing of [null, "", "relative", new Error("offline")]) {
+      orbitIpc.resolveHostHomeDir = async () => {
+        if (missing instanceof Error) throw missing;
+        return missing;
+      };
+      assert.equal(await slice.runCommandInTerminal("pwd", { cwd: "~" }), false);
+    }
+    assert.deepEqual(starts, []);
+    assert.equal(writes.length, 1);
+    orbitIpc.resolveHostHomeDir = async (host: string) => {
+      assert.equal(host, "host-a");
+      return "C:\\Users\\Alice";
+    };
+    const root = slice.runCommandInTerminal("pwd", { cwd: "~" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(starts, ["C:\\Users\\Alice"]);
+    attach("alice", "C:\\Users\\Alice");
+    slice.onTerminalTabAttached("host-a", "slot", "alice");
+    assert.equal(await root, true);
+    assert.deepEqual(writes.at(-1), ["host-a", "alice", "pwd\r"]);
     const home = slice.runCommandInTerminal("pwd", { cwd: "~/proj" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(starts.at(-1), "C:/Users/Alice/proj");
     attach("fallback", "C:\\Users\\Alice");
     slice.onTerminalTabAttached("host-a", "slot", "fallback");
-    assert.equal(confirmations.length, 2);
+    assert.equal(confirmations.length, 3);
     attach("project", "C:\\Users\\Alice\\proj");
     slice.onTerminalTabAttached("host-a", "slot", "project");
     assert.equal(await home, true);
     assert.deepEqual(writes.at(-1), ["host-a", "project", "pwd\r"]);
   } finally {
+    orbitIpc.resolveHostHomeDir = resolveHostHomeDir;
     orbitIpc.startTerminal = startTerminal;
     orbitIpc.writeTerminalInput = writeTerminalInput;
     if (previous) Object.defineProperty(globalThis, "window", previous);
@@ -1835,5 +1865,30 @@ it("styles all independent native overflow regions in the remaining seven views"
     const regions = source.split("\n").filter(line => /overflow-(?:[xy]-)?auto/.test(line));
     assert.ok(regions.length);
     for (const line of regions) assert.match(line, /orbit-native-scroll/, view);
+  }
+});
+
+it("persists both Windows shortcut assignments together or neither", async () => {
+  const { createPreferencesSlice } = await server.ssrLoadModule("/src/state/slices/preferences-slice.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const { swapShortcutBinding } = await server.ssrLoadModule("/src/lib/shortcut-registry.ts");
+  const original = orbitIpc.updateUiPreferences;
+  const patches: unknown[] = [];
+  let state = makeBaseState();
+  try {
+    orbitIpc.updateUiPreferences = async (patch: unknown) => { patches.push(patch); };
+    const slice = createPreferencesSlice({
+      getState: () => state,
+      setState: (update: (s: OrbitUiState) => OrbitUiState) => { state = update(state); },
+    });
+    const swapped = swapShortcutBinding("quick_open_file", "Mod+K", "command_palette", {}, false);
+    slice.setCustomKeybindings(swapped);
+    const expected = { quick_open_file: "Mod+K", command_palette: "Mod+P" };
+    assert.deepEqual(state.customKeybindings, expected);
+    slice.setCustomKeybindings({ quick_open_file: "Mod+B", command_palette: "Mod+Q" });
+    assert.deepEqual(state.customKeybindings, expected);
+    assert.deepEqual(patches, [{ custom_keybindings: expected }]);
+  } finally {
+    orbitIpc.updateUiPreferences = original;
   }
 });

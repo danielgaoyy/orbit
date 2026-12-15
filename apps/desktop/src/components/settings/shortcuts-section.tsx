@@ -316,11 +316,19 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
                               type="button"
                               size="sm"
                               onClick={() => {
+                                const previous = getEffectiveChord(pendingConflict.actionId, customKeybindings, isMac);
+                                const reserved = [pendingConflict.candidateChord, previous].find(chord => isOsReservedChord(chord, isMac));
+                                if (reserved) {
+                                  setReservedWarning({ actionId: pendingConflict.actionId, chord: reserved });
+                                  setPendingConflict(null);
+                                  return;
+                                }
                                 const swapped = swapShortcutBinding(
                                   pendingConflict.actionId,
                                   pendingConflict.candidateChord,
                                   pendingConflict.conflict.id,
                                   customKeybindings,
+                                  isMac,
                                 );
                                 orbitActions.setCustomKeybindings(swapped);
                                 setPendingConflict(null);

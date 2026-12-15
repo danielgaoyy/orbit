@@ -290,6 +290,7 @@ it("expands home only for the intended terminal and directory", () => {
     for (const relative of ["~", "~/proj", "~\\proj"]) {
       const cwd = home + (relative === "~" ? "" : home.startsWith("/") ? "/proj" : "\\proj");
       const expected = resolveTerminalCwd(relative, home);
+      assert.ok(expected);
       const tab = { hostId: "A", terminalId: "new", cwd };
       assert.ok(matchesDestination(tab, "A", "new", expected));
       assert.ok(!matchesDestination(tab, "B", "new", expected));
@@ -300,7 +301,7 @@ it("expands home only for the intended terminal and directory", () => {
 });
 
 it("reserves browser keys only on Windows/Linux and leaves shifted chords available", () => {
-  for (const chord of ["F5", "F7", "F11", "Mod+R", "Mod+U", "Mod+P", "Alt+ArrowLeft", "Alt+ArrowRight"]) {
+  for (const chord of ["F5", "F7", "F11", "Mod+R", "Mod+U", "Alt+ArrowLeft", "Alt+ArrowRight"]) {
     assert.equal(isOsReservedChord(chord, false), true, chord);
     assert.equal(isOsReservedChord(chord, true), false, chord);
     const binding = { command_palette: chord };

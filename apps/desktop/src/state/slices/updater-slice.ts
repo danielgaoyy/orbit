@@ -129,6 +129,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
             online,
             version: normalizeSemver(detail.host.daemon_version),
             revision: detail.revision,
+            connectionState: detail.host.connection_state,
           };
         },
         sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),

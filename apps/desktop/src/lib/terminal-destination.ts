@@ -1,7 +1,12 @@
 import { hostPathKey, isAbsoluteHostPath, slashPath } from "./host-path.ts";
 
+export function isHomeRelative(cwd: string) {
+  return /^~(?:[\\/]|$)/.test(cwd);
+}
+
 export function resolveTerminalCwd(cwd: string, home?: string | null) {
-  if (!/^~(?:[\\/]|$)/.test(cwd) || !home || !isAbsoluteHostPath(home)) return cwd;
+  if (!isHomeRelative(cwd)) return cwd;
+  if (!home || !isAbsoluteHostPath(home)) return null;
   const suffix = slashPath(cwd).slice(2);
   return suffix ? slashPath(home).replace(/\/$/, "") + "/" + suffix : home;
 }

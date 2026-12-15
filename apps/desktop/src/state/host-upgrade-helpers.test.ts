@@ -54,7 +54,7 @@ describe("host-upgrade-helpers", () => {
       readHostSnapshot: async () => {
         polls += 1;
         if (polls < 12) {
-          return { online: false, version: "0.15.7" };
+          return { online: false, connectionState: "disconnected", version: "0.15.7" };
         }
         return { online: true, version: "0.15.10" };
       },
@@ -65,7 +65,7 @@ describe("host-upgrade-helpers", () => {
 
     assert.deepEqual(result, { online: true, version: "0.15.10" });
     assert.equal(polls, 12);
-    assert.ok(reconnectCalls >= 4, `expected periodic reconnect nudges, got ${reconnectCalls}`);
+    assert.equal(reconnectCalls, 2); // Initial connect and one retry at 10s.
     assert.equal(sleeps.length, 11);
     assert.equal(sleeps[0], RECONNECT_FAST_POLL_MS);
     assert.equal(sleeps[RECONNECT_FAST_POLL_ATTEMPTS], RECONNECT_SLOW_POLL_MS);
@@ -146,5 +146,26 @@ it("rejects cached reconnects but accepts a matching post-dispatch revision with
     });
     assert.equal(result.online, missed);
     assert.equal(polls, 2);
+  }
+});
+
+it("never preempts slow same-version or newer-version handshakes", async () => {
+  for (const connectionState of ["connecting_direct", "connecting_relay", "reconnecting"]) {
+    for (const duration of [7000, 25000]) {
+      for (const version of ["1.0.0", "1.1.0"]) {
+        let now = 0;
+        const attempts: number[] = [];
+        const result = await pollHostReconnectedVersion({
+          fromVersion: "1.0.0", fromRevision: 1, targetVersion: version, compareSemver,
+          triggerReconnect: async () => { attempts.push(now); },
+          sleep: async ms => { now += ms; },
+          readHostSnapshot: async () => now - attempts.at(-1)! >= duration
+            ? { online: true, version, revision: 3 }
+            : { online: false, connectionState, version: null, revision: 2 },
+        });
+        assert.deepEqual(attempts, [0]);
+        assert.deepEqual(result, { online: true, version });
+      }
+    }
   }
 });

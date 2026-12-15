@@ -832,8 +832,6 @@ export interface ModelOption {
 }
 
 export interface HostCardView {
-  home_dir?: string | null;
-  homeDir?: string | null;
   host_id: string;
   display_name: string;
   hostname: string;
@@ -1521,8 +1519,6 @@ export interface ConditionalTimerRecord {
 }
 
 export interface HostDetailView {
-  home_dir?: string | null;
-  homeDir?: string | null;
   revision: number;
   host: HostCardView;
   discovered_projects: DiscoveredProject[];

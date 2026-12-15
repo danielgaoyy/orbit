@@ -214,6 +214,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "open_system_microphone_settings": return;
         case "get_last_update_status": return null;
         case "toggle_window_fullscreen": return (window.__TAURI_INTERNALS__.fullscreen = !window.__TAURI_INTERNALS__.fullscreen);
+        case "resolve_host_home_dir": return "/home/smoke";
         case "start_terminal":
         case "send_terminal_input_slot":
         case "write_terminal_input": return;

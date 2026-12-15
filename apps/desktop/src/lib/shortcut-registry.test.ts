@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  SHORTCUT_ACTIONS,
   eventToChord,
   findShortcutConflicts,
   formatChordForDisplay,
@@ -94,4 +95,17 @@ describe("ShortcutRegistry", () => {
     });
     assert.deepEqual(sanitized, { toggle_sidebar: "Mod+Shift+B" });
   });
+});
+
+it("dispatches each Windows Quick Open swap chord exactly once after persistence", () => {
+  const swapped = swapShortcutBinding("quick_open_file", "Mod+K", "command_palette", {}, false);
+  const persisted = JSON.stringify(sanitizeCustomKeybindings(swapped, false));
+  const restored = sanitizeCustomKeybindings(JSON.parse(persisted), false);
+  assert.deepEqual(restored, { quick_open_file: "Mod+K", command_palette: "Mod+P" });
+  for (const [key, action] of [["p", "command_palette"], ["k", "quick_open_file"]]) {
+    const event = { key, code: "Key" + key.toUpperCase(), ctrlKey: true, metaKey: false, altKey: false, shiftKey: false };
+    const matches: typeof SHORTCUT_ACTIONS = SHORTCUT_ACTIONS.filter(def => matchesActionChord(event, def.id, restored, false));
+    assert.deepEqual(matches.map(def => def.id), [action]);
+  }
+  assert.deepEqual(swapShortcutBinding("quick_open_file", "Ctrl+R", "command_palette", restored, false), restored);
 });

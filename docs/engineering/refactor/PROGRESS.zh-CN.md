@@ -1577,3 +1577,21 @@ Linux x86_64、rustc 1.100.1、v0.15.29，分别执行 `cargo build --locked --r
 | `docs/engineering/refactor/coverage.py` | `a1009fa16562c27405a6967258889b8c4bffeb84` | 1–71 | 区间校验、按路径与 Blob 去重、冻结清单计数 |
 
 修订时原表 498 组有记录的路径和 Blob 在本地均可读取，所有区间都在对应文件行数内。冻结清单的 1,696 个文本文件共 1,400,817 行，已去重计入 62,208 行，30 个全读、113 个部分阅读。后续变更按各自 Blob 单独记录。
+
+## 侧会话上游回归 · 释放账号监听持有的管理器
+
+`71521241` 已复现释放失败。订阅仍在构造时同步完成，等待广播时只保留弱引用，在账号更新、消息积压或指定 Provider 故障转移时才升级并执行清理。后台任务在广播关闭或发现管理器已释放后退出。原释放断言保留，测试名覆盖两个后台任务。Pi 子进程回归新增热进程收到账号更新后被移除、历史和线程 ID 均保留的断言。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `cc29a36649774a3a8c57d5133c3976e2dfc3d8bf` · 213 | `3012a80ca20149ae6d255c7b6b072a4837e0df0e` · 213 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `ad866f5d3e50404dc720f1ebf47b066a24010ba3` · 88–89、92–105、704、732 | `06780fdfe7cf274261758a158b10c74a4d5d2a4c` · 88–95、98–107、706、734–737 |
+| `crates/orbit-daemon/tests/side_turns.rs` | `8b8bb3719089ed3584b31274ac70bc3020668752` · 10 | `2b578ce4332562f9009218856b5e39ddc72edd77` · 10、60、156–177 |
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session/history.rs` | `8eec9b9b9559f74b7f6d9b127d3a45f002d0f459` | 1–44 | 快照的热状态 |
+| `crates/orbit-daemon/src/push.rs` | `405df717223fc5f0e111baadb7e005a20e0a3a80` | 552–590 | 现有广播监听模式 |
+| `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 157–181 | 快照与持久化字段 |
+
+格式及差异检查通过，侧会话单元测试 6 项通过。工作区构建出的 side_turns 集成测试二进制核对包含新增断言后直接运行，1 项通过。完整工作区与平台 CI 待回收。

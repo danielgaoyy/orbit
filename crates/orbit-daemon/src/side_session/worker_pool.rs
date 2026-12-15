@@ -85,24 +85,26 @@ fn should_evict_pool_slot(
 impl SideSessionManager {
     /// Listen for account login/logout/default-switch/failover broadcasts and promptly evict
     /// affected warm `/btw` workers & pooled Codex side servers so credentials never go stale.
-    pub(super) fn spawn_account_invalidation_listener(mgr: Arc<Self>) {
-        let mut rx = mgr.orchestrator.broadcast_tx.subscribe();
+    pub(super) fn spawn_account_invalidation_listener(self: &Arc<Self>) {
+        use crate::manager::DaemonBroadcast;
+        use tokio::sync::broadcast::error::RecvError;
+
+        let mut rx = self.orchestrator.broadcast_tx.subscribe();
+        // The manager owns the broadcaster through the orchestrator. Holding an Arc
+        // across recv would keep the sender alive even after the daemon shuts down.
+        let manager = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(crate::manager::DaemonBroadcast::AccountSlotsUpdated) => {
-                        mgr.invalidate_account_workers(None, None).await;
-                    }
-                    Ok(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(state)) => {
-                        mgr.invalidate_account_workers(Some(state.provider), None)
-                            .await;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        mgr.invalidate_account_workers(None, None).await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
+                let provider = match rx.recv().await {
+                    Ok(DaemonBroadcast::AccountSlotsUpdated) | Err(RecvError::Lagged(_)) => None,
+                    Ok(DaemonBroadcast::ConversationFailoverUpdated(state)) => Some(state.provider),
+                    Ok(_) if manager.strong_count() != 0 => continue,
+                    Ok(_) | Err(RecvError::Closed) => break,
+                };
+                let Some(mgr) = manager.upgrade() else {
+                    break;
+                };
+                mgr.invalidate_account_workers(provider, None).await;
             }
         });
     }
@@ -701,7 +703,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn idle_reaper_releases_manager_when_its_owner_drops() {
+    async fn background_tasks_release_manager_when_its_owner_drops() {
         use crate::keep_awake::KeepAwakeManager;
         use crate::manager::AgentOrchestrator;
         use crate::workspace_runtime::WorkspaceScriptRegistry;
@@ -729,7 +731,10 @@ mod tests {
             SideSessionManager::new(home, store, orchestrator, port, Default::default(), config);
         let weak = Arc::downgrade(&manager);
         drop(manager);
-        assert!(weak.upgrade().is_none(), "idle reaper retained its manager");
+        assert!(
+            weak.upgrade().is_none(),
+            "background task retained its manager"
+        );
     }
 
     #[test]

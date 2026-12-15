@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use orbit_daemon::hooks::HooksEngine;
 use orbit_daemon::keep_awake::KeepAwakeManager;
-use orbit_daemon::manager::AgentOrchestrator;
+use orbit_daemon::manager::{AgentOrchestrator, DaemonBroadcast};
 use orbit_daemon::side_session::{DaemonAskSideQuestionParams, SideSessionManager};
 use orbit_daemon::workspace_runtime::WorkspaceScriptRegistry;
 use orbit_protocol::{OrchestrationConfig, ProviderKind, SideQuestionEventPayload};
@@ -57,6 +57,7 @@ done
         HooksEngine::new(home_path.clone()),
     )
     .await;
+    let broadcasts = orchestrator.broadcast_tx.clone();
     let manager = SideSessionManager::new(
         home_path,
         store,
@@ -152,6 +153,28 @@ done
             "dropped turn is still registered"
         );
     }
+    let snapshot = || manager.get_thread(None, &params.cwd, params.thread_key.as_deref());
+    let warm = snapshot().await.expect("read warm thread").expect("thread");
+    assert!(warm.warm);
+    broadcasts
+        .send(DaemonBroadcast::AccountSlotsUpdated)
+        .expect("listener");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let saved = snapshot()
+                .await
+                .expect("read after account change")
+                .expect("thread");
+            if !saved.warm {
+                assert_eq!(saved.side_thread_id, thread_id);
+                assert_eq!(saved.entries, warm.entries);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("account change should evict the worker");
     check_missing_parent_history(&manager, params, &thread_id).await;
     manager.shutdown_all().await;
 }

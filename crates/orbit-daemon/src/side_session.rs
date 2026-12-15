@@ -210,7 +210,7 @@ impl SideSessionManager {
             in_flight: Mutex::new(HashMap::new()),
         });
         Self::spawn_idle_reaper(Arc::downgrade(&mgr));
-        Self::spawn_account_invalidation_listener(Arc::clone(&mgr));
+        mgr.spawn_account_invalidation_listener();
         mgr
     }
 

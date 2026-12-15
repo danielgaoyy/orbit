@@ -6,8 +6,9 @@
 
 .DESCRIPTION
   Phase 1 (Conditional N-1 -> N, legacy lock & live upgrade): fails fast on missing `gh`/repo,
-  auth/network errors, or repository 404, and skips ONLY after a successful GitHub Releases list
-  lookup confirms zero prior releases ship `Orbit-Windows-x64-setup.exe`. When a prior release IS
+  auth/network errors, pagination errors, or repository 404, and skips ONLY after paginated GitHub
+  Releases enumeration (`per_page=100&page=1..N`) exhausts all pages and confirms zero prior releases
+  ship `Orbit-Windows-x64-setup.exe`. When a prior release IS
   available, installs it, holds a legacy `%LOCALAPPDATA%\Orbit\orbit.exe` image lock, requires
   supervised `daemon up`, `/healthz` identity, live daemon verification (allowing legacy numeric
   `daemon.pid` in N-1 only), detached PTY terminal creation/interaction, positive SHA-256 socket
@@ -31,12 +32,12 @@
   MSI upgrade; otherwise verifies clean N MSI install -> repair/reinstall, `WindowsInstaller=1`
   registry & layout/version checks, and clean MSI uninstall while preserving `%USERPROFILE%\.orbit`.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = "Run")]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Installer,
-    [Parameter(Mandatory = $true)]
-    [string]$ExpectedVersion,
+    [Parameter(ParameterSetName = "Run", Mandatory = $true)]
+    [string]$Installer = "",
+    [Parameter(ParameterSetName = "Run", Mandatory = $true)]
+    [string]$ExpectedVersion = "",
     [string]$MsiInstaller = "",
     [string]$CliAsset = "",
     [string]$InstallDir = "",
@@ -46,33 +47,37 @@ param(
     [string]$CurrentTag = $env:ORBIT_SMOKE_TAG,
     [switch]$SkipPreviousRelease,
     [int]$ReadyTimeoutSeconds = 90,
-    [int]$InstallerTimeoutSeconds = 300
+    [int]$InstallerTimeoutSeconds = 300,
+    [Parameter(ParameterSetName = "SelfTest", Mandatory = $true)]
+    [switch]$SelfTest
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# PowerShell 5.1+ compatible Windows platform check (do not rely on PS7-only `$IsWindows`).
-if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
-    throw "windows-release-smoke.ps1 must run on Windows."
-}
+if (-not $SelfTest) {
+    # PowerShell 5.1+ compatible Windows platform check (do not rely on PS7-only `$IsWindows`).
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+        throw "windows-release-smoke.ps1 must run on Windows."
+    }
 
-$ExpectedVersion = $ExpectedVersion.Trim().TrimStart("v")
-if ([string]::IsNullOrWhiteSpace($InstallDir)) { $InstallDir = Join-Path $env:LOCALAPPDATA "Orbit" }
-if ([string]::IsNullOrWhiteSpace($MsiInstallDir)) { $MsiInstallDir = Join-Path $env:ProgramFiles "Orbit" }
-if ([string]::IsNullOrWhiteSpace($DiagnosticsDir)) { $DiagnosticsDir = Join-Path ([IO.Path]::GetTempPath()) "orbit-release-smoke" }
-$TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
-$WorkDir = Join-Path $TempRoot "orbit-release-smoke-work"
-New-Item -ItemType Directory -Force -Path $WorkDir, $DiagnosticsDir | Out-Null
+    $ExpectedVersion = $ExpectedVersion.Trim().TrimStart("v")
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) { $InstallDir = Join-Path $env:LOCALAPPDATA "Orbit" }
+    if ([string]::IsNullOrWhiteSpace($MsiInstallDir)) { $MsiInstallDir = Join-Path $env:ProgramFiles "Orbit" }
+    if ([string]::IsNullOrWhiteSpace($DiagnosticsDir)) { $DiagnosticsDir = Join-Path ([IO.Path]::GetTempPath()) "orbit-release-smoke" }
+    $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+    $WorkDir = Join-Path $TempRoot "orbit-release-smoke-work"
+    New-Item -ItemType Directory -Force -Path $WorkDir, $DiagnosticsDir | Out-Null
 
-$Installer = (Resolve-Path -LiteralPath $Installer).Path
-if (-not [string]::IsNullOrWhiteSpace($MsiInstaller)) {
-    $MsiInstaller = (Resolve-Path -LiteralPath $MsiInstaller).Path
+    $Installer = (Resolve-Path -LiteralPath $Installer).Path
+    if (-not [string]::IsNullOrWhiteSpace($MsiInstaller)) {
+        $MsiInstaller = (Resolve-Path -LiteralPath $MsiInstaller).Path
+    }
 }
-$OrbitHome = if ($env:ORBIT_HOME) { $env:ORBIT_HOME } else { Join-Path $env:USERPROFILE ".orbit" }
-$DefaultOrbitHome = Join-Path $env:USERPROFILE ".orbit"
-$InstalledCli = Join-Path $InstallDir "orbit.exe"
-$InstalledDesktop = Join-Path $InstallDir "orbit-desktop.exe"
+$OrbitHome = if ($env:ORBIT_HOME) { $env:ORBIT_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".orbit" } else { "" }
+$DefaultOrbitHome = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".orbit" } else { "" }
+$InstalledCli = if ($InstallDir) { Join-Path $InstallDir "orbit.exe" } else { "" }
+$InstalledDesktop = if ($InstallDir) { Join-Path $InstallDir "orbit-desktop.exe" } else { "" }
 $script:BackgroundProcesses = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
 $script:TerminalId = $null
 
@@ -205,15 +210,130 @@ function Parse-DaemonPidRecord([string]$Raw) {
     }
 }
 
-function Test-DaemonRoleCommand([string]$Text) {
-    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
-    if ($Text -match '(?i)(?:^|\s)(?:shim|terminal|run)(?:\s|$)') { return $false }
-    if ($Text -match '(?i)(?:^|\s)daemon\s+(?:up|down|status|restart|windows-lifecycle|install|uninstall|logs|stop|start|reload)\b') {
-        return $false
+function Split-OrbitWindowsCommandLine([string]$CommandLine) {
+    $tokens = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return @() }
+    $len = $CommandLine.Length
+    $i = 0
+    while ($i -lt $len) {
+        while ($i -lt $len -and [char]::IsWhiteSpace($CommandLine[$i])) { $i++ }
+        if ($i -ge $len) { break }
+        $sb = New-Object System.Text.StringBuilder
+        $inQuotes = $false
+        while ($i -lt $len) {
+            $c = $CommandLine[$i]
+            if (-not $inQuotes -and [char]::IsWhiteSpace($c)) { break }
+            if ($c -eq '\') {
+                $slashes = 0
+                while ($i -lt $len -and $CommandLine[$i] -eq '\') {
+                    $slashes++
+                    $i++
+                }
+                if ($i -lt $len -and $CommandLine[$i] -eq '"') {
+                    $half = [int][Math]::Floor($slashes / 2)
+                    if ($half -gt 0) { [void]$sb.Append([char]'\', $half) }
+                    if (($slashes % 2) -eq 1) {
+                        [void]$sb.Append('"')
+                    }
+                    else {
+                        $inQuotes = -not $inQuotes
+                    }
+                    $i++
+                }
+                else {
+                    [void]$sb.Append([char]'\', $slashes)
+                }
+            }
+            elseif ($c -eq '"') {
+                $inQuotes = -not $inQuotes
+                $i++
+            }
+            else {
+                [void]$sb.Append($c)
+                $i++
+            }
+        }
+        $tokens.Add($sb.ToString())
     }
-    if ($Text -match '(?i)(?:^|\s)service-run\s+daemon(?:\s|$)') { return $true }
-    if ($Text -match '(?i)(?:^|\s)service-run\s+(?!daemon(?:\s|$))\S+') { return $false }
-    return ($Text -match '(?i)(?:^|\s)daemon(?:\s|$)')
+    return @($tokens.ToArray())
+}
+
+function Get-OrbitTokenBasenameLower([string]$Token) {
+    if ([string]::IsNullOrWhiteSpace($Token)) { return "" }
+    $trimmed = $Token.Trim().Trim('"')
+    $idx = $trimmed.LastIndexOfAny([char[]]@('\', '/'))
+    if ($idx -ge 0) { return $trimmed.Substring($idx + 1).ToLowerInvariant() }
+    return $trimmed.ToLowerInvariant()
+}
+
+function Test-OrbitDaemonExecutionCommand([string]$Text) {
+    # Exact token-based CLI grammar matching `crates/orbit-cli/src/service/windows.rs:daemon_execution`.
+    # Rejects all management subcommands (`up`, `down`, `status`, `restart`, `windows-lifecycle`, etc.)
+    # regardless of intervening global flags (e.g. `orbit daemon --json status`).
+    $tokens = @(Split-OrbitWindowsCommandLine $Text)
+    if ($tokens.Count -eq 0) { return $false }
+    $i = 0
+    $firstBase = Get-OrbitTokenBasenameLower $tokens[0]
+    if ($firstBase -eq 'conhost.exe' -or $firstBase -eq 'conhost') {
+        $i++
+        if ($i -ge $tokens.Count -or -not $tokens[$i].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $i++
+        if ($i -ge $tokens.Count) { return $false }
+        $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+        if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') { return $false }
+        $i++
+    }
+    elseif ($firstBase -eq 'orbit.exe' -or $firstBase -eq 'orbit') {
+        $i++
+        if ($i -lt $tokens.Count -and $tokens[$i].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) {
+            $i++
+            if ($i -ge $tokens.Count) { return $false }
+            $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+            if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') { return $false }
+            $i++
+        }
+    }
+    elseif ($tokens[0].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) {
+        $i++
+        if ($i -ge $tokens.Count) { return $false }
+        $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+        if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') { return $false }
+        $i++
+    }
+
+    $daemon = $false
+    $service = $false
+    while ($i -lt $tokens.Count) {
+        $flag = $tokens[$i].ToLowerInvariant()
+        $i++
+        if ($flag -eq '--home' -or $flag -eq '--server' -or $flag -eq '--log-level') {
+            if ($i -ge $tokens.Count) { return $false }
+            $i++
+        }
+        elseif ($flag -eq '--json' -or $flag -eq '--via-relay' -or $flag -eq '-v' -or $flag -eq '--verbose') {
+            continue
+        }
+        elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=') -or $flag.StartsWith('--log-level=')) {
+            continue
+        }
+        elseif ($flag -eq 'service-run' -and -not $service -and -not $daemon) {
+            $service = $true
+        }
+        elseif ($flag -eq 'daemon' -and -not $daemon) {
+            $daemon = $true
+        }
+        elseif ($daemon -and -not $service -and ($flag -eq '--listen' -or $flag -eq '--serve-web' -or $flag -eq '--relay')) {
+            if ($i -ge $tokens.Count) { return $false }
+            $i++
+        }
+        elseif ($daemon -and -not $service -and ($flag.StartsWith('--listen=') -or $flag.StartsWith('--serve-web=') -or $flag.StartsWith('--relay='))) {
+            continue
+        }
+        else {
+            return $false
+        }
+    }
+    return $daemon
 }
 
 function Test-DaemonProcessMatchesHome($Proc, [string]$ExpectedHome) {
@@ -223,7 +343,7 @@ function Test-DaemonProcessMatchesHome($Proc, [string]$ExpectedHome) {
         return $false
     }
     $cmd = [string]$Proc.CommandLine
-    if (-not (Test-DaemonRoleCommand $cmd)) { return $false }
+    if (-not (Test-OrbitDaemonExecutionCommand $cmd)) { return $false }
 
     $expectedNorm = Normalize-WindowsPath $ExpectedHome
     $defaultNorm = Normalize-WindowsPath $DefaultOrbitHome
@@ -428,8 +548,8 @@ function Assert-RegisteredSupervisor(
         $expandedExe = Normalize-WindowsPath ([Environment]::ExpandEnvironmentVariables($resolvedExe))
         if (-not $expandedExe.EndsWith("\orbit.exe", [StringComparison]::OrdinalIgnoreCase)) { continue }
 
-        # Verify exact daemon execution role (excluding management subcommands like `daemon up/down/status`).
-        if (-not (Test-DaemonRoleCommand $orbitArgs)) { continue }
+        # Verify exact daemon execution role (excluding management subcommands like `daemon --json status` or `daemon up/down/status`).
+        if (-not (Test-OrbitDaemonExecutionCommand $orbitArgs)) { continue }
 
         $homeMatch = [regex]::Match($orbitArgs, '(?i)(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))')
         $belongsToHome = $false
@@ -519,6 +639,68 @@ function Assert-SurvivingShim($RecordedShim, [string]$Label) {
     Assert-True (-not [string]::IsNullOrWhiteSpace($afterSock) -and $afterSock.Equals($RecordedShim.SocketPath, [StringComparison]::OrdinalIgnoreCase)) "${Label}: surviving shim pid $($RecordedShim.ProcessId) socket path ($afterSock) matches expected $($RecordedShim.SocketPath)"
 }
 
+function Find-PreviousReleaseInList(
+    [object[]]$Releases,
+    [string]$AssetName,
+    [string]$TargetVersion,
+    [string]$SkipTag = ""
+) {
+    foreach ($rel in @($Releases)) {
+        if ($null -eq $rel) { continue }
+        if ($rel.draft) { continue }
+        $tag = [string]$rel.tag_name
+        if ([string]::IsNullOrWhiteSpace($tag)) { continue }
+        $ver = $tag.Trim().TrimStart('v', 'V')
+        if ($SkipTag -and $tag -eq $SkipTag) { continue }
+        if ((Compare-SemVer $ver $TargetVersion) -ge 0) { continue }
+        $assets = if ($null -eq $rel.assets) { @() } else { @($rel.assets | Where-Object { $null -ne $_ }) }
+        $matchingAsset = @($assets | Where-Object { [string]$_.name -eq $AssetName })
+        if ($matchingAsset.Count -gt 0) {
+            return $rel
+        }
+    }
+    return $null
+}
+
+function Find-PreviousReleaseAssetPaginated(
+    [scriptblock]$FetchPage,
+    [string]$AssetName,
+    [string]$TargetVersion,
+    [string]$SkipTag = "",
+    [int]$PerPage = 100
+) {
+    $page = 1
+    $totalReleases = 0
+    while ($true) {
+        $rawPage = & $FetchPage $page $PerPage
+        $releases = if ($null -eq $rawPage) { @() } else { @($rawPage | Where-Object { $null -ne $_ }) }
+        if ($releases.Count -eq 0) {
+            return [pscustomobject]@{
+                Selected = $null
+                PagesScanned = $page
+                TotalReleases = $totalReleases
+            }
+        }
+        $totalReleases += $releases.Count
+        $hit = Find-PreviousReleaseInList -Releases $releases -AssetName $AssetName -TargetVersion $TargetVersion -SkipTag $SkipTag
+        if ($null -ne $hit) {
+            return [pscustomobject]@{
+                Selected = $hit
+                PagesScanned = $page
+                TotalReleases = $totalReleases
+            }
+        }
+        if ($releases.Count -lt $PerPage) {
+            return [pscustomobject]@{
+                Selected = $null
+                PagesScanned = $page
+                TotalReleases = $totalReleases
+            }
+        }
+        $page += 1
+    }
+}
+
 function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdir) {
     if ($SkipPreviousRelease) {
         Write-Host "::notice::Skipping previous release lookup for $AssetName (-SkipPreviousRelease)."
@@ -530,39 +712,39 @@ function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdi
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
         Fail "Cannot resolve prior release asset ${AssetName}: required 'gh' CLI is not installed or missing from PATH."
     }
-    $apiOut = & gh api "repos/$Repo/releases?per_page=20" 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        # Never skip on missing auth, network errors, or repository-level 404; only a successful
-        # GitHub Releases list lookup can confirm zero applicable prior releases exist.
-        Fail "GitHub Releases lookup failed for ${Repo} while resolving ${AssetName} (exit $LASTEXITCODE): $($apiOut.Trim())"
+
+    $fetchPage = {
+        param([int]$PageNum, [int]$PageSize)
+        $apiOut = & gh api "repos/$Repo/releases?per_page=$PageSize&page=$PageNum" 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            # Never skip on missing auth, network errors, pagination errors, or repository-level 404;
+            # only an exhausted paginated GitHub Releases lookup can confirm zero applicable prior releases exist.
+            Fail "GitHub Releases lookup failed for ${Repo} (page $PageNum) while resolving ${AssetName} (exit $LASTEXITCODE): $($apiOut.Trim())"
+        }
+        try {
+            $parsed = $apiOut | ConvertFrom-Json
+            if ($null -eq $parsed) { return @() }
+            return @($parsed | Where-Object { $null -ne $_ })
+        }
+        catch {
+            Fail "Failed to parse GitHub Releases JSON for ${Repo} (page $PageNum): $($_.Exception.Message)"
+        }
     }
-    try {
-        $releases = @($apiOut | ConvertFrom-Json)
-    }
-    catch {
-        Fail "Failed to parse GitHub Releases JSON for ${Repo}: $($_.Exception.Message)"
-    }
-    if ($releases.Count -eq 0) {
+
+    $discovery = Find-PreviousReleaseAssetPaginated `
+        -FetchPage $fetchPage `
+        -AssetName $AssetName `
+        -TargetVersion $ExpectedVersion `
+        -SkipTag $CurrentTag `
+        -PerPage 100
+
+    if ($discovery.TotalReleases -eq 0) {
         Write-Host "::notice::Confirmed via GitHub Releases API that $Repo has zero published releases; skipping N-1 check for $AssetName."
         return $null
     }
-    $selected = $null
-    foreach ($rel in $releases) {
-        if ($rel.draft) { continue }
-        $tag = [string]$rel.tag_name
-        if ([string]::IsNullOrWhiteSpace($tag)) { continue }
-        $ver = $tag.Trim().TrimStart('v', 'V')
-        if ($CurrentTag -and $tag -eq $CurrentTag) { continue }
-        if ((Compare-SemVer $ver $ExpectedVersion) -ge 0) { continue }
-        $assets = @($rel.assets)
-        $matchingAsset = @($assets | Where-Object { [string]$_.name -eq $AssetName })
-        if ($matchingAsset.Count -gt 0) {
-            $selected = $rel
-            break
-        }
-    }
+    $selected = $discovery.Selected
     if ($null -eq $selected) {
-        Write-Host "::notice::Confirmed via GitHub Releases API that zero prior releases older than $ExpectedVersion in $Repo publish $AssetName; skipping N-1 check."
+        Write-Host "::notice::Confirmed across $($discovery.PagesScanned) page(s) ($($discovery.TotalReleases) releases) via GitHub Releases API that zero prior releases older than $ExpectedVersion in $Repo publish $AssetName; skipping N-1 check."
         return $null
     }
     $prevTag = [string]$selected.tag_name
@@ -574,7 +756,7 @@ function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdi
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $assetPath)) {
         Fail "Failed to download confirmed asset $AssetName from prior release ${prevTag}: $($dlOut.Trim())"
     }
-    Write-Host "[ok] Downloaded prior release asset $AssetName ($prevTag -> $assetPath)"
+    Write-Host "[ok] Downloaded prior release asset $AssetName ($prevTag from page $($discovery.PagesScanned) -> $assetPath)"
     return [pscustomobject]@{
         Tag = $prevTag
         Version = $prevVer
@@ -919,6 +1101,103 @@ function Invoke-MsiLifecycleSmoke {
     Assert-True (@(Get-MsiUninstallEntries).Count -eq 0) "MSI uninstall removed the 'Orbit' MSI uninstall registry entry"
     Assert-True (@(Get-OrbitShortcuts).Count -eq 0) "MSI uninstall removed Orbit Start Menu / Desktop shortcuts"
     Assert-True (Test-Path -LiteralPath $OrbitHome) "user data in $OrbitHome is preserved after MSI uninstall"
+}
+
+function Invoke-SmokeSelfTest {
+    Write-Phase "Self-test: paginated previous-release discovery & exact CLI grammar role matcher"
+
+    # 1. Page-2 asset discovery: page 1 has 100 ineligible releases (drafts, newer versions, missing asset),
+    #    page 2 carries the newest eligible older release with the requested Windows asset.
+    $page1 = @()
+    for ($idx = 0; $idx -lt 100; $idx++) {
+        if ($idx -lt 5) {
+            $page1 += [pscustomobject]@{ draft = $true; tag_name = "v0.15.$idx"; assets = @([pscustomobject]@{ name = "Orbit-Windows-x64-setup.exe" }) }
+        }
+        elseif ($idx -lt 10) {
+            $page1 += [pscustomobject]@{ draft = $false; tag_name = "v0.16.$idx"; assets = @([pscustomobject]@{ name = "Orbit-Windows-x64-setup.exe" }) }
+        }
+        else {
+            $page1 += [pscustomobject]@{ draft = $false; tag_name = "v0.15.20"; assets = @([pscustomobject]@{ name = "orbit-linux-x64" }) }
+        }
+    }
+    $page2 = @(
+        [pscustomobject]@{ draft = $false; tag_name = "v0.14.9"; assets = @([pscustomobject]@{ name = "Orbit-Windows-x64-setup.exe" }) }
+        [pscustomobject]@{ draft = $false; tag_name = "v0.14.8"; assets = @([pscustomobject]@{ name = "Orbit-Windows-x64-setup.exe" }) }
+    )
+    $pages = @{ 1 = $page1; 2 = $page2 }
+    $hit = Find-PreviousReleaseAssetPaginated `
+        -FetchPage { param($p, $s) if ($pages.ContainsKey($p)) { return $pages[$p] } else { return @() } } `
+        -AssetName "Orbit-Windows-x64-setup.exe" `
+        -TargetVersion "0.15.26" `
+        -SkipTag "v0.15.26" `
+        -PerPage 100
+    Assert-True ($null -ne $hit.Selected -and [string]$hit.Selected.tag_name -eq "v0.14.9") "paginated discovery finds eligible older asset on page 2"
+    Assert-True ($hit.PagesScanned -eq 2) "paginated discovery stopped after scanning page 2"
+
+    # 2. Pagination exhaustion: returns $null only after final short page is checked.
+    $shortPage2 = @(
+        [pscustomobject]@{ draft = $false; tag_name = "v0.14.7"; assets = @([pscustomobject]@{ name = "orbit-linux-x64" }) }
+    )
+    $exhausted = Find-PreviousReleaseAssetPaginated `
+        -FetchPage { param($p, $s) if ($p -eq 1) { return $page1 } elseif ($p -eq 2) { return $shortPage2 } else { return @() } } `
+        -AssetName "Orbit-Windows-x64-setup.exe" `
+        -TargetVersion "0.15.26" `
+        -PerPage 100
+    Assert-True ($null -eq $exhausted.Selected -and $exhausted.PagesScanned -eq 2 -and $exhausted.TotalReleases -eq 101) "paginated exhaustion scans all pages before confirming absence"
+
+    # 3. Pagination error on page 2 must propagate as a hard failure.
+    $threw = $false
+    try {
+        $null = Find-PreviousReleaseAssetPaginated `
+            -FetchPage { param($p, $s) if ($p -eq 1) { return $page1 } else { throw "simulated page-2 API error" } } `
+            -AssetName "Orbit-Windows-x64-setup.exe" `
+            -TargetVersion "0.15.26" `
+            -PerPage 100
+    }
+    catch {
+        $threw = $true
+    }
+    Assert-True $threw "pagination error on page 2 fails hard instead of skipping"
+
+    # 4. Exact CLI grammar role matcher fixtures.
+    $positiveCmds = @(
+        'orbit daemon',
+        'orbit daemon --listen 127.0.0.1:6868',
+        'orbit --home C:\x daemon --listen 127.0.0.1:6868',
+        'orbit --headless "C:\bin\orbit.exe" daemon',
+        'conhost.exe --headless "C:\bin\orbit.exe" --home "C:\Users\Alice\.orbit" daemon',
+        '--home "C:\Users\Alice\.orbit" daemon',
+        'orbit service-run daemon',
+        '"C:\ProgramData\Orbit\bin\orbit.exe" --home "C:\Users\Alice\.orbit" service-run daemon'
+    )
+    foreach ($cmd in $positiveCmds) {
+        Assert-True (Test-OrbitDaemonExecutionCommand $cmd) "role matcher accepts daemon command: $cmd"
+    }
+
+    $negativeCmds = @(
+        'orbit daemon --json status',
+        'orbit --json daemon --home C:\a status',
+        'orbit daemon --listen 127.0.0.1:6868 up',
+        'orbit daemon --via-relay down',
+        'orbit daemon --home=C:\a restart',
+        'orbit daemon --json windows-lifecycle status --install-dir C:\Orbit',
+        'orbit service-run',
+        'orbit service-run relay',
+        'orbit service-run daemon up',
+        'orbit shim --socket C:\a\shims\p_0123456789abcdef.sock',
+        'orbit run daemon',
+        'orbit daemon --home',
+        'cmd.exe /c orbit daemon'
+    )
+    foreach ($cmd in $negativeCmds) {
+        Assert-True (-not (Test-OrbitDaemonExecutionCommand $cmd)) "role matcher rejects non-daemon command: $cmd"
+    }
+}
+
+if ($SelfTest) {
+    Invoke-SmokeSelfTest
+    Write-Host "[windows-release-smoke] SELF-TEST PASS."
+    exit 0
 }
 
 $succeeded = $false

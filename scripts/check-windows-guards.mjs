@@ -94,8 +94,26 @@ if (tauriConfRaw) {
           }
         }
 
-        // 1b. NSIS_HOOK_PREINSTALL must NEVER sweep sidecars before install succeeds, must rename to orbit.exe.nsisbackup.*,
-        // must abort on double rename failure, and hooks.nsh must NEVER match or delete protected `orbit.exe.txbackup.*` updater rollback copies (R1-R3 #9, #10).
+        // 1b. Standalone NSIS transaction rollback & post-install sidecar verification (R1-R3 #9, #10; R1-R4 #3, #4, #5):
+        // NSIS_HOOK_PREINSTALL must NEVER sweep sidecars before install succeeds, must rename to orbit.exe.nsisbackup.*,
+        // must retain the exact backup filename in $OrbitStandaloneBackup, must abort on double rename failure,
+        // and hooks.nsh must NEVER match or delete protected `orbit.exe.txbackup.*` updater rollback copies.
+        if (!/^\s*Var\s+OrbitStandaloneBackup\b/m.test(hooksContent)) {
+          errors.push(`${hooksRel}: must declare 'Var OrbitStandaloneBackup' to retain the exact standalone transaction backup path`);
+        }
+        if (!macroDefs.has("_ORBIT_RESTORE_STANDALONE_BACKUP")) {
+          errors.push(`${hooksRel}: must define reusable macro '_ORBIT_RESTORE_STANDALONE_BACKUP' for standalone rollback`);
+        }
+        if (!/^\s*Function\s+\.onInstFailed\b/m.test(hooksContent)) {
+          errors.push(`${hooksRel}: must define 'Function .onInstFailed' invoking standalone sidecar rollback`);
+        }
+        if (!/^\s*!define\s+MUI_CUSTOMFUNCTION_ABORT\s+[A-Za-z0-9_]+/m.test(hooksContent)) {
+          errors.push(`${hooksRel}: must hook user cancellation via '!define MUI_CUSTOMFUNCTION_ABORT ...' for standalone sidecar rollback`);
+        }
+        if (/^\s*Function\s+\.onUserAbort\b/m.test(hooksContent)) {
+          errors.push(`${hooksRel}: must NOT define raw 'Function .onUserAbort' (collides with MUI2; use MUI_CUSTOMFUNCTION_ABORT instead)`);
+        }
+
         const preInstall = macroDefs.get("NSIS_HOOK_PREINSTALL");
         if (preInstall) {
           const activeLines = preInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
@@ -116,6 +134,11 @@ if (tauriConfRaw) {
               `${hooksRel}: NSIS_HOOK_PREINSTALL must retire orbit.exe to orbit.exe.nsisbackup.*`,
             );
           }
+          if (!activeLines.some((e) => /StrCpy\s+\$OrbitStandaloneBackup\s+"\$INSTDIR\\orbit\.exe\.nsisbackup\./i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREINSTALL must retain the exact backup filename in $OrbitStandaloneBackup`,
+            );
+          }
           if (!activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
             errors.push(
               `${hooksRel}: NSIS_HOOK_PREINSTALL must call Abort when both orbit.exe retirement renames fail`,
@@ -126,15 +149,33 @@ if (tauriConfRaw) {
         if (postInstall) {
           const activeLines = postInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
           const existsIdx = activeLines.findIndex((e) => /IfFileExists\s+"\$INSTDIR\\orbit\.exe"/i.test(e.trimmed));
+          const versionExecIdx = activeLines.findIndex((e) => /nsExec::ExecToStack\s+'"\$INSTDIR\\orbit\.exe"\s+--version'/i.test(e.trimmed));
+          const versionCheckIdx = activeLines.findIndex((e) => /\$\{StrStr\}.*\$\{VERSION\}/i.test(e.trimmed));
+          const restoreIdx = activeLines.findIndex((e) => /_ORBIT_RESTORE_STANDALONE_BACKUP/i.test(e.trimmed));
+          const deleteBackupIdx = activeLines.findIndex((e) => /Delete\s+"\$OrbitStandaloneBackup"/i.test(e.trimmed));
           const sweepIdx = activeLines.findIndex((e) => /_ORBIT_SWEEP_OLD_SIDECARS/i.test(e.trimmed));
-          if (existsIdx < 0 || sweepIdx < 0 || sweepIdx < existsIdx) {
+          if (existsIdx < 0 || versionExecIdx < 0 || versionCheckIdx < 0 || sweepIdx < 0 || deleteBackupIdx < 0) {
             errors.push(
-              `${hooksRel}: NSIS_HOOK_POSTINSTALL must verify $INSTDIR\\orbit.exe exists before sweeping retired backups`,
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL must verify $INSTDIR\\orbit.exe exists, executes --version, and matches \${VERSION} before deleting $OrbitStandaloneBackup or sweeping backups`,
+            );
+          } else if (!(existsIdx < versionExecIdx && versionExecIdx < versionCheckIdx && versionCheckIdx < deleteBackupIdx && deleteBackupIdx < sweepIdx)) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL must execute --version and \${VERSION} verification strictly BEFORE deleting $OrbitStandaloneBackup or sweeping stale backups`,
+            );
+          }
+          if (restoreIdx < 0 || !activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL must restore $OrbitStandaloneBackup and Abort when post-install sidecar verification fails`,
             );
           }
           if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || !activeLines.some((e) => /\bMessageBox\b.*MB_ICONEXCLAMATION/i.test(e.trimmed))) {
             errors.push(
               `${hooksRel}: NSIS_HOOK_POSTINSTALL must surface exit code 5 elevation warnings (DetailPrint + MessageBox MB_ICONEXCLAMATION)`,
+            );
+          }
+          if (!activeLines.some((e) => /MessageBox\b.*daemon windows-lifecycle migrate --install-dir "\$INSTDIR"/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL elevation recovery must direct users to '"$INSTDIR\\orbit.exe" daemon windows-lifecycle migrate --install-dir "$INSTDIR"'`,
             );
           }
         }
@@ -146,10 +187,16 @@ if (tauriConfRaw) {
               `${hooksRel}:${i + 1}: hooks.nsh must never match or delete protected orbit.exe.txbackup.* updater backups`,
             );
           }
+          if (/orbit\s+daemon\s+(?:up\s+--service|down)\b/i.test(trimmed)) {
+            errors.push(
+              `${hooksRel}:${i + 1}: hooks.nsh must NEVER advise 'orbit daemon up --service' or 'orbit daemon down' for legacy SCM elevation recovery (use 'daemon windows-lifecycle migrate/uninstall-cleanup --install-dir')`,
+            );
+          }
         }
 
         // 1c. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall, must NEVER use installer-only GetParameters/GetOptions,
-        // and must Abort uninstall when windows-lifecycle uninstall-cleanup returns exit code 5 (SCM elevation required).
+        // must Abort on exit code 5 (SCM elevation), and must verify zero remaining registrations via
+        // `windows-lifecycle status --install-dir` before continuing on ANY other non-zero failure (R1-R4 #3, #4).
         const preUninstall = macroDefs.get("NSIS_HOOK_PREUNINSTALL");
         if (preUninstall) {
           const activeLines = preUninstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
@@ -159,13 +206,36 @@ if (tauriConfRaw) {
                 `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREUNINSTALL must not call installer-only \${GetParameters}/\${GetOptions}; check \$UpdateMode instead`,
               );
             }
+            if (/uninstall-cleanup returned.*non-fatal/i.test(entry.trimmed)) {
+              errors.push(
+                `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREUNINSTALL must NOT treat unresolved uninstall-cleanup failures as non-fatal`,
+              );
+            }
           }
           if (!activeLines.some((e) => e.trimmed.includes("$UpdateMode"))) {
             errors.push(`${hooksRel}: NSIS_HOOK_PREUNINSTALL must check \$UpdateMode to distinguish upgrades from full uninstall`);
           }
-          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || !activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
+          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || activeLines.filter((e) => /^Abort\b/i.test(e.trimmed)).length < 2) {
             errors.push(
-              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must Abort uninstall when windows-lifecycle uninstall-cleanup returns exit code 5`,
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must Abort on exit code 5 AND on any other unresolved uninstall-cleanup failure`,
+            );
+          }
+          if (!activeLines.some((e) => /daemon windows-lifecycle status --install-dir "\$INSTDIR"/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must verify remaining registrations via 'daemon windows-lifecycle status --install-dir "$INSTDIR"' on non-zero cleanup failures`,
+            );
+          }
+          if (
+            !activeLines.some((e) => e.trimmed.includes('"scm_matches_install_dir":false')) ||
+            !activeLines.some((e) => e.trimmed.includes('"task_names":[]'))
+          ) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL status verification must confirm BOTH "scm_matches_install_dir":false AND "task_names":[] before allowing uninstall to continue`,
+            );
+          }
+          if (!activeLines.some((e) => /MessageBox\b.*daemon windows-lifecycle uninstall-cleanup --install-dir "\$INSTDIR"/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL elevation recovery must direct users to '"$INSTDIR\\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR"'`,
             );
           }
         }
@@ -368,6 +438,29 @@ if (winSmokePs1) {
   if (!smokeCode.includes("Get-TerminalShimSocketPath") || !smokeCode.includes("Assert-SurvivingShim")) {
     errors.push(
       "scripts/windows-release-smoke.ps1 must compute exact SHA-256 p_<16hex>.sock shim paths and revalidate surviving shims across upgrades",
+    );
+  }
+  if (/releases\?per_page=20\b/.test(smokeCode)) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must not use single-page releases?per_page=20 lookup (use paginated per_page=100&page=$PageNum)",
+    );
+  }
+  if (
+    !smokeCode.includes("Find-PreviousReleaseAssetPaginated") ||
+    !/releases\?per_page=\$PageSize&page=\$PageNum/.test(smokeCode) ||
+    !smokeCode.includes("Invoke-SmokeSelfTest")
+  ) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must paginate GitHub Releases (per_page=100&page=...) via Find-PreviousReleaseAssetPaginated and include Invoke-SmokeSelfTest",
+    );
+  }
+  if (
+    !smokeCode.includes("Test-OrbitDaemonExecutionCommand") ||
+    !smokeCode.includes("Split-OrbitWindowsCommandLine") ||
+    smokeCode.includes("Test-DaemonRoleCommand")
+  ) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must use exact token-based CLI grammar matcher Test-OrbitDaemonExecutionCommand (never regex Test-DaemonRoleCommand)",
     );
   }
 }

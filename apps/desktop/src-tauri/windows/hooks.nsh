@@ -1,7 +1,16 @@
-; Orbit Desktop NSIS installer hooks (W-P0-01 / W-P1-05 / R3-B).
+; Orbit Desktop NSIS installer hooks (W-P0-01 / W-P1-05 / R3-B / R4-B).
 ; Preserves running orbit.exe shims/daemon across upgrades by retiring any mapped
 ; $INSTDIR\orbit.exe aside instead of failing with "Error opening file for writing"
 ; or killing active agent sessions. Never touches protected updater txbackup files.
+
+!ifndef StrStr_INCLUDED
+  ${StrStr}
+!endif
+!ifndef UnStrStr_INCLUDED
+  ${UnStrStr}
+!endif
+
+Var OrbitStandaloneBackup
 
 !macro _ORBIT_SWEEP_OLD_SIDECARS SUFFIX
   Push $R0
@@ -26,8 +35,46 @@
   Pop $R0
 !macroend
 
+!macro _ORBIT_RESTORE_STANDALONE_BACKUP SUFFIX
+  StrCmp $OrbitStandaloneBackup "" _orbit_restore_done_${SUFFIX}
+  IfFileExists "$OrbitStandaloneBackup" 0 _orbit_restore_clear_${SUFFIX}
+    ; Remove any partial/corrupt replacement before restoring the original sidecar.
+    IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_restore_rename_${SUFFIX}
+      ClearErrors
+      Delete "$INSTDIR\orbit.exe"
+      IfErrors 0 _orbit_restore_rename_${SUFFIX}
+        ClearErrors
+        Rename "$INSTDIR\orbit.exe" "$INSTDIR\orbit.exe.partial.${SUFFIX}"
+    _orbit_restore_rename_${SUFFIX}:
+    ClearErrors
+    Rename "$OrbitStandaloneBackup" "$INSTDIR\orbit.exe"
+    IfErrors _orbit_restore_failed_${SUFFIX} 0
+      DetailPrint "Orbit: Restored original $INSTDIR\orbit.exe from $OrbitStandaloneBackup"
+      Goto _orbit_restore_clear_${SUFFIX}
+    _orbit_restore_failed_${SUFFIX}:
+      DetailPrint "Orbit: WARNING - Failed to restore $OrbitStandaloneBackup back to $INSTDIR\orbit.exe"
+      Goto _orbit_restore_done_${SUFFIX}
+  _orbit_restore_clear_${SUFFIX}:
+  StrCpy $OrbitStandaloneBackup ""
+  _orbit_restore_done_${SUFFIX}:
+!macroend
+
+; Restore the retired standalone sidecar backup if extraction fails or the user cancels.
+; MUI2 generates `.onUserAbort` via `MUI_CUSTOMFUNCTION_ABORT`, while Tauri's template
+; does not define `.onInstFailed` or `MUI_CUSTOMFUNCTION_ABORT`.
+Function .onInstFailed
+  !insertmacro _ORBIT_RESTORE_STANDALONE_BACKUP instfailed_${__LINE__}
+FunctionEnd
+
+!define MUI_CUSTOMFUNCTION_ABORT OrbitOnUserAbort
+Function OrbitOnUserAbort
+  !insertmacro _ORBIT_RESTORE_STANDALONE_BACKUP userabort_${__LINE__}
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
-  ; Never sweep retired sidecars or protected updater backups before installation succeeds.
+  ; Initialize standalone transaction backup path. Never sweep retired sidecars or
+  ; protected updater backups before the replacement sidecar is verified in POSTINSTALL.
+  StrCpy $OrbitStandaloneBackup ""
   IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_preinstall_done
     Push $0
     Push $1
@@ -35,14 +82,19 @@
     System::Call 'kernel32::GetCurrentProcessId() i .r1'
     ClearErrors
     Rename "$INSTDIR\orbit.exe" "$INSTDIR\orbit.exe.nsisbackup.$1.$0"
-    IfErrors 0 _orbit_preinstall_renamed
+    IfErrors 0 _orbit_preinstall_primary_ok
       ; Fallback unique name if a prior tick collided.
       ClearErrors
       Rename "$INSTDIR\orbit.exe" "$INSTDIR\orbit.exe.nsisbackup.$1.$0.bak"
-      IfErrors 0 _orbit_preinstall_renamed
+      IfErrors 0 _orbit_preinstall_fallback_ok
         Pop $1
         Pop $0
         Abort "Orbit Setup could not safely retire $INSTDIR\orbit.exe while upgrading. Close any conflicting tool locking orbit.exe and retry."
+    _orbit_preinstall_primary_ok:
+      StrCpy $OrbitStandaloneBackup "$INSTDIR\orbit.exe.nsisbackup.$1.$0"
+      Goto _orbit_preinstall_renamed
+    _orbit_preinstall_fallback_ok:
+      StrCpy $OrbitStandaloneBackup "$INSTDIR\orbit.exe.nsisbackup.$1.$0.bak"
     _orbit_preinstall_renamed:
     Pop $1
     Pop $0
@@ -50,50 +102,107 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; Only sweep stale NSIS backups AFTER verifying the new $INSTDIR\orbit.exe exists.
+  ; Verify the newly installed $INSTDIR\orbit.exe exists, executes cleanly, and reports
+  ; the expected ${VERSION} BEFORE deleting $OrbitStandaloneBackup or sweeping stale backups.
+  Push $R9
+  Push $R8
+  Push $R7
+  StrCpy $R9 "missing"
+  StrCpy $R8 "file not found"
+  IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_postinstall_verify_failed
+  nsExec::ExecToStack '"$INSTDIR\orbit.exe" --version'
+  Pop $R9
+  Pop $R8
+  StrCmp $R9 "0" 0 _orbit_postinstall_verify_failed
+  ${StrStr} $R7 $R8 "${VERSION}"
+  StrCmp $R7 "" _orbit_postinstall_verify_failed _orbit_postinstall_verify_ok
+
+  _orbit_postinstall_verify_failed:
+    DetailPrint "Orbit: Post-install verification of $INSTDIR\orbit.exe failed (expected version ${VERSION}, exit=$R9, output=$R8). Restoring previous sidecar."
+    !insertmacro _ORBIT_RESTORE_STANDALONE_BACKUP postinstall_verify_${__LINE__}
+    Pop $R7
+    Pop $R8
+    Pop $R9
+    Abort "Orbit Setup failed to verify $INSTDIR\orbit.exe (expected version ${VERSION}). Any previous orbit.exe has been restored."
+
+  _orbit_postinstall_verify_ok:
+  ; Replacement sidecar is verified: remove the transaction backup and sweep stale NSIS backups.
+  StrCmp $OrbitStandaloneBackup "" _orbit_postinstall_clear_backup
+    Delete "$OrbitStandaloneBackup"
+  _orbit_postinstall_clear_backup:
+  StrCpy $OrbitStandaloneBackup ""
+  !insertmacro _ORBIT_SWEEP_OLD_SIDECARS postinstall_${__LINE__}
+
   ; Migrate any Orbit-Daemon-{sid}-{home_hash} scheduled task or orbit-daemon SCM service
   ; pointing into $INSTDIR\orbit.exe via the native CLI without interrupting running shims.
-  IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_postinstall_done
-    !insertmacro _ORBIT_SWEEP_OLD_SIDECARS postinstall_${__LINE__}
-    Push $R9
-    nsExec::ExecToLog '"$INSTDIR\orbit.exe" daemon windows-lifecycle migrate --install-dir "$INSTDIR"'
-    Pop $R9
-    StrCmp $R9 "0" _orbit_postinstall_migrate_done
-    StrCmp $R9 "5" _orbit_postinstall_migrate_elev _orbit_postinstall_migrate_other
-    _orbit_postinstall_migrate_elev:
-      DetailPrint "Orbit: Administrator elevation is required to migrate the Orbit Windows service (orbit-daemon). Run 'orbit daemon up --service' from an elevated terminal."
-      IfSilent _orbit_postinstall_migrate_done 0
-      MessageBox MB_OK|MB_ICONEXCLAMATION "Orbit upgraded successfully, but Administrator privileges are required to migrate the registered Orbit Windows service (orbit-daemon).$\r$\n$\r$\nPlease run 'orbit daemon up --service' from an elevated terminal."
-      Goto _orbit_postinstall_migrate_done
-    _orbit_postinstall_migrate_other:
-      DetailPrint "Orbit: windows-lifecycle migrate returned $R9 (non-fatal)"
-    _orbit_postinstall_migrate_done:
-    Pop $R9
-  _orbit_postinstall_done:
+  nsExec::ExecToLog '"$INSTDIR\orbit.exe" daemon windows-lifecycle migrate --install-dir "$INSTDIR"'
+  Pop $R9
+  StrCmp $R9 "0" _orbit_postinstall_migrate_done
+  StrCmp $R9 "5" _orbit_postinstall_migrate_elev _orbit_postinstall_migrate_other
+  _orbit_postinstall_migrate_elev:
+    DetailPrint 'Orbit: Administrator elevation is required to migrate the Orbit Windows service (orbit-daemon). Run "$INSTDIR\orbit.exe" daemon windows-lifecycle migrate --install-dir "$INSTDIR" from an elevated Administrator terminal.'
+    IfSilent _orbit_postinstall_migrate_done 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION 'Orbit upgraded successfully, but Administrator privileges are required to migrate the registered Orbit Windows service (orbit-daemon).$\r$\n$\r$\nPlease run this command from an elevated (Administrator) terminal:$\r$\n"$INSTDIR\orbit.exe" daemon windows-lifecycle migrate --install-dir "$INSTDIR"'
+    Goto _orbit_postinstall_migrate_done
+  _orbit_postinstall_migrate_other:
+    DetailPrint "Orbit: windows-lifecycle migrate returned $R9 (non-fatal)"
+  _orbit_postinstall_migrate_done:
+  Pop $R7
+  Pop $R8
+  Pop $R9
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   ; Distinguish upgrade (/UPDATE -> $UpdateMode == 1, set by Tauri's un.onInit) from full uninstall.
   ${If} $UpdateMode <> 1
-    ; Full uninstall: clean up or migrate only supervisors pointing specifically into
-    ; $INSTDIR\orbit.exe via the native CLI. Abort if a matching SCM service requires
-    ; Administrator elevation so orbit.exe is never deleted out from under a live service.
+    ; Full uninstall: clean up only supervisors pointing specifically into $INSTDIR\orbit.exe
+    ; via the native CLI. Abort on elevation errors (exit 5) or ANY other unresolved cleanup
+    ; failure unless a separate read-only status check confirms zero matching registrations remain.
     IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_preuninstall_cli_done
       Push $R9
-      nsExec::ExecToLog '"$INSTDIR\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR"'
+      Push $R8
+      Push $R7
+      Push $R6
+      Push $R5
+      nsExec::ExecToStack '"$INSTDIR\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR"'
       Pop $R9
+      Pop $R8
       StrCmp $R9 "0" _orbit_preuninstall_cleanup_done
       StrCmp $R9 "5" _orbit_preuninstall_cleanup_elev _orbit_preuninstall_cleanup_other
       _orbit_preuninstall_cleanup_elev:
-        DetailPrint "Orbit: Uninstall aborted because Administrator elevation is required to unregister the Orbit Windows service (orbit-daemon) referencing $INSTDIR\orbit.exe."
+        DetailPrint 'Orbit: Uninstall aborted because Administrator elevation is required to unregister the Orbit Windows service (orbit-daemon) referencing $INSTDIR\orbit.exe.'
+        Pop $R5
+        Pop $R6
+        Pop $R7
+        Pop $R8
         Pop $R9
-        IfSilent _orbit_preuninstall_abort_silent 0
-        MessageBox MB_OK|MB_ICONSTOP "Cannot uninstall Orbit while the registered Orbit Windows service (orbit-daemon) still references $INSTDIR\orbit.exe.$\r$\n$\r$\nRun 'orbit daemon down' from an elevated (Administrator) terminal, then re-run uninstall."
-        _orbit_preuninstall_abort_silent:
-        Abort "Orbit Uninstall requires Administrator elevation to unregister the orbit-daemon Windows service referencing $INSTDIR\orbit.exe. Run 'orbit daemon down' from an elevated terminal and retry."
+        IfSilent _orbit_preuninstall_elev_silent 0
+        MessageBox MB_OK|MB_ICONSTOP 'Cannot uninstall Orbit while the registered Orbit Windows service (orbit-daemon) still references $INSTDIR\orbit.exe.$\r$\n$\r$\nRun this command from an elevated (Administrator) terminal, then re-run uninstall:$\r$\n"$INSTDIR\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR"'
+        _orbit_preuninstall_elev_silent:
+        Abort 'Orbit Uninstall requires Administrator elevation to unregister the orbit-daemon Windows service referencing $INSTDIR\orbit.exe. Run "$INSTDIR\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR" from an elevated Administrator terminal and retry.'
       _orbit_preuninstall_cleanup_other:
-        DetailPrint "Orbit: windows-lifecycle uninstall-cleanup returned $R9 (non-fatal)"
+        DetailPrint "Orbit: windows-lifecycle uninstall-cleanup failed (exit=$R9): $R8"
+        nsExec::ExecToStack '"$INSTDIR\orbit.exe" daemon windows-lifecycle status --install-dir "$INSTDIR"'
+        Pop $R7
+        Pop $R6
+        StrCmp $R7 "0" 0 _orbit_preuninstall_cleanup_abort
+        ${UnStrStr} $R5 $R6 '"scm_matches_install_dir":false'
+        StrCmp $R5 "" _orbit_preuninstall_cleanup_abort
+        ${UnStrStr} $R5 $R6 '"task_names":[]'
+        StrCmp $R5 "" _orbit_preuninstall_cleanup_abort
+        DetailPrint "Orbit: Verified zero remaining registrations for $INSTDIR after uninstall-cleanup exit $R9; continuing uninstall."
+        Goto _orbit_preuninstall_cleanup_done
+      _orbit_preuninstall_cleanup_abort:
+        DetailPrint "Orbit: Uninstall aborted because windows-lifecycle uninstall-cleanup failed (exit=$R9) and status verification did not confirm zero remaining registrations (status_exit=$R7)."
+        IfSilent _orbit_preuninstall_other_silent 0
+        MessageBox MB_OK|MB_ICONSTOP 'Cannot safely uninstall Orbit because service/task cleanup failed (exit code $R9).$\r$\n$\r$\nDetails: $R8$\r$\n$\r$\nRun this command from an elevated (Administrator) terminal, resolve the error, then retry uninstall:$\r$\n"$INSTDIR\orbit.exe" daemon windows-lifecycle uninstall-cleanup --install-dir "$INSTDIR"'
+        _orbit_preuninstall_other_silent:
+        Abort 'Orbit Uninstall aborted: windows-lifecycle uninstall-cleanup failed (exit=$R9, status=$R7). Output: $R8'
       _orbit_preuninstall_cleanup_done:
+      Pop $R5
+      Pop $R6
+      Pop $R7
+      Pop $R8
       Pop $R9
     _orbit_preuninstall_cli_done:
     !insertmacro _ORBIT_SWEEP_OLD_SIDECARS preuninstall_${__LINE__}

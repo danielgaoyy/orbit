@@ -784,7 +784,7 @@ function Parse-TerminalCapturedJson([string]$RawOutput) {
     }
     try {
         $parsed = $RawOutput | ConvertFrom-Json
-        if ($null -ne $parsed -and $parsed.PSObject.Properties["text"]) {
+        if ($null -ne $parsed -and $parsed.PSObject.Properties["text"] -and ($parsed.text -is [string])) {
             return [string]$parsed.text
         }
     }
@@ -1305,6 +1305,7 @@ function Invoke-SmokeSelfTest {
     Assert-True ((Parse-TerminalCapturedJson '{"text":""}') -eq '') 'capture parser returns empty string for blank screen'
     Assert-True ($null -eq (Parse-TerminalCapturedJson 'not-json error line')) 'capture parser fails closed on malformed JSON'
     Assert-True ($null -eq (Parse-TerminalCapturedJson '{"error":"terminal not found"}')) 'capture parser fails closed when text property is absent'
+    Assert-True ($null -eq (Parse-TerminalCapturedJson '{"text":123}')) 'capture parser fails closed when text property is non-string'
     Assert-True ($null -eq (Parse-TerminalCapturedJson '   ')) 'capture parser fails closed on whitespace-only output'
 }
 

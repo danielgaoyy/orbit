@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
@@ -40,6 +40,8 @@ pub(crate) const CONPTY_DSR_QUERY: &[u8] = b"\x1b[6n";
 pub(crate) const CONPTY_CPR_RESPONSE: &[u8] = b"\x1b[1;1R";
 #[cfg_attr(not(windows), allow(dead_code))]
 const CONPTY_STARTUP_SCAN_LIMIT: usize = 512;
+#[cfg_attr(not(windows), allow(dead_code))]
+const CONPTY_STARTUP_WRITE_GATE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Intercepts Windows ConPTY's single startup Cursor Position Report query (`\x1b[6n`) so
 /// headless PTY sessions (`orbit terminal create/send-keys/capture`, MCP terminal tools,
@@ -114,6 +116,13 @@ impl InitialConPtyDsrFilter {
         (combined, false)
     }
 
+    /// Returns `true` once the startup DSR probe has been answered or the startup scan window has
+    /// closed (so early normal writes no longer need to wait for a startup CPR handshake).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Flushes any held partial-prefix bytes on PTY EOF.
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         self.done = true;
@@ -124,12 +133,16 @@ impl InitialConPtyDsrFilter {
 struct PtyWriteQueueState {
     priority: VecDeque<Vec<u8>>,
     normal: VecDeque<Vec<u8>>,
+    normal_gate_until: Option<Instant>,
     closed: bool,
 }
 
 /// Two-lane PTY writer queue: ordinary client input obeys bounded async backpressure
 /// (`normal_capacity`), while startup ConPTY CPR replies enqueue onto the priority lane
 /// without blocking or failing even if the normal input queue is completely saturated.
+/// On Windows, an optional bounded startup gate defers ordinary writes until the startup
+/// ConPTY CPR reply is queued (or the startup scan finishes / timeout elapses) so an early
+/// large write cannot block `writer.write_all` ahead of the ConPTY DSR handshake.
 pub(crate) struct PtyWriteQueue {
     normal_capacity: usize,
     state: Mutex<PtyWriteQueueState>,
@@ -138,12 +151,26 @@ pub(crate) struct PtyWriteQueue {
 }
 
 impl PtyWriteQueue {
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn new(normal_capacity: usize) -> Arc<Self> {
+        Self::new_inner(normal_capacity, None)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn new_with_startup_gate(
+        normal_capacity: usize,
+        gate_timeout: Duration,
+    ) -> Arc<Self> {
+        Self::new_inner(normal_capacity, Some(Instant::now() + gate_timeout))
+    }
+
+    fn new_inner(normal_capacity: usize, normal_gate_until: Option<Instant>) -> Arc<Self> {
         Arc::new(Self {
             normal_capacity: normal_capacity.max(1),
             state: Mutex::new(PtyWriteQueueState {
                 priority: VecDeque::new(),
                 normal: VecDeque::new(),
+                normal_gate_until,
                 closed: false,
             }),
             has_data: Condvar::new(),
@@ -160,8 +187,20 @@ impl PtyWriteQueue {
             return false;
         }
         state.priority.push_back(bytes);
+        // Once the startup CPR response is queued ahead of ordinary input, normal writes may
+        // drain immediately after it without waiting for the fallback timeout.
+        state.normal_gate_until = None;
         self.has_data.notify_one();
         true
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn release_startup_gate(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && state.normal_gate_until.take().is_some()
+        {
+            self.has_data.notify_one();
+        }
     }
 
     pub(crate) fn try_push_normal(&self, bytes: Vec<u8>) -> Result<(), Option<Vec<u8>>> {
@@ -200,13 +239,28 @@ impl PtyWriteQueue {
             if let Some(bytes) = state.priority.pop_front() {
                 return Some(bytes);
             }
+            if state.closed {
+                if let Some(bytes) = state.normal.pop_front() {
+                    drop(state);
+                    self.normal_space.notify_one();
+                    return Some(bytes);
+                }
+                return None;
+            }
+            if let Some(deadline) = state.normal_gate_until {
+                let now = Instant::now();
+                if now < deadline {
+                    let wait_for = deadline.saturating_duration_since(now);
+                    let (next_state, _) = self.has_data.wait_timeout(state, wait_for).ok()?;
+                    state = next_state;
+                    continue;
+                }
+                state.normal_gate_until = None;
+            }
             if let Some(bytes) = state.normal.pop_front() {
                 drop(state);
                 self.normal_space.notify_one();
                 return Some(bytes);
-            }
-            if state.closed {
-                return None;
             }
             state = self.has_data.wait(state).ok()?;
         }
@@ -215,13 +269,14 @@ impl PtyWriteQueue {
     pub(crate) fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
+            state.normal_gate_until = None;
             self.has_data.notify_all();
         }
         self.normal_space.notify_waiters();
     }
 }
 
-struct CloseWriteQueueOnDrop(Arc<PtyWriteQueue>);
+pub(crate) struct CloseWriteQueueOnDrop(pub(crate) Arc<PtyWriteQueue>);
 
 impl Drop for CloseWriteQueueOnDrop {
     fn drop(&mut self) {
@@ -385,6 +440,12 @@ pub(crate) async fn run_pty_shim(
     // large pastes apply clean async backpressure without silently dropping bytes, while `Kill`
     // and `PtyResize` travel over `ctrl_rx` and startup ConPTY CPR replies travel over the
     // priority lane so neither can ever be starved by a saturated input queue.
+    #[cfg(windows)]
+    let pty_write_queue = PtyWriteQueue::new_with_startup_gate(
+        PTY_WRITE_QUEUE_CAPACITY,
+        CONPTY_STARTUP_WRITE_GATE_TIMEOUT,
+    );
+    #[cfg(not(windows))]
     let pty_write_queue = PtyWriteQueue::new(PTY_WRITE_QUEUE_CAPACITY);
     let pty_write_consumer = Arc::clone(&pty_write_queue);
     std::thread::spawn(move || {
@@ -430,6 +491,8 @@ pub(crate) async fn run_pty_shim(
                         let (filtered, send_cpr) = dsr_filter.feed(chunk);
                         if send_cpr {
                             let _ = dsr_write_queue.push_priority(CONPTY_CPR_RESPONSE.to_vec());
+                        } else if dsr_filter.is_done() {
+                            dsr_write_queue.release_startup_gate();
                         }
                         publish(&filtered);
                     }
@@ -440,6 +503,7 @@ pub(crate) async fn run_pty_shim(
         }
         #[cfg(windows)]
         {
+            dsr_write_queue.release_startup_gate();
             publish(&dsr_filter.finish());
             let _ = drained_tx.send(());
         }
@@ -457,8 +521,11 @@ pub(crate) async fn run_pty_shim(
     spawn_optional_parent_watchdog(&spec, kill_tx.clone());
     let master_ctrl = Arc::downgrade(&master);
     let router_write_queue = Arc::clone(&pty_write_queue);
+    // Construct the close guard BEFORE spawning so even cancellation before the task's
+    // first poll drops the guard and wakes/terminates the blocking PTY writer thread.
+    let close_on_drop = CloseWriteQueueOnDrop(Arc::clone(&router_write_queue));
     let _router_guard = AbortOnDrop(tokio::spawn(async move {
-        let _close_on_drop = CloseWriteQueueOnDrop(Arc::clone(&router_write_queue));
+        let _close_on_drop = close_on_drop;
         let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
             tokio::select! {

@@ -825,6 +825,79 @@ fn pty_write_queue_delivers_priority_cpr_ahead_of_saturated_early_input() {
     assert_eq!(queue.try_push_normal(b"after-close".to_vec()), Err(None));
 }
 
+#[test]
+fn pty_write_queue_startup_gate_holds_early_writes_for_cpr_and_releases_on_fallback_or_signal() {
+    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
+
+    // 1. Active consumer thread + early normal write before CPR arrives:
+    //    the startup gate prevents the consumer from entering a blocking write on the early
+    //    input, so CPR is delivered strictly FIRST once detected.
+    let gated = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
+    assert!(gated.try_push_normal(b"early-burst".to_vec()).is_ok());
+    let consumer_queue = Arc::clone(&gated);
+    let consumer = std::thread::spawn(move || {
+        let first = consumer_queue.recv_next_blocking();
+        let second = consumer_queue.recv_next_blocking();
+        (first, second)
+    });
+    // Give the consumer thread time to observe the early normal write while gated.
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(gated.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    let (first, second) = consumer.join().expect("consumer thread");
+    assert_eq!(first, Some(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(second, Some(b"early-burst".to_vec()));
+
+    // 2. Bounded fallback timeout releases early writes when no startup probe ever arrives.
+    let timeout_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_millis(60));
+    assert!(timeout_q.try_push_normal(b"after-timeout".to_vec()).is_ok());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        timeout_q.recv_next_blocking(),
+        Some(b"after-timeout".to_vec())
+    );
+    assert!(started.elapsed() >= Duration::from_millis(40));
+
+    // 3. Explicit `release_startup_gate` unblocks immediately without waiting for timeout.
+    let signal_q = PtyWriteQueue::new_with_startup_gate(8, Duration::from_secs(5));
+    assert!(signal_q.try_push_normal(b"after-release".to_vec()).is_ok());
+    let q_bg = Arc::clone(&signal_q);
+    let started = std::time::Instant::now();
+    let handle = std::thread::spawn(move || q_bg.recv_next_blocking());
+    std::thread::sleep(Duration::from_millis(25));
+    signal_q.release_startup_gate();
+    assert_eq!(
+        handle.join().expect("signal consumer"),
+        Some(b"after-release".to_vec())
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn pty_write_queue_close_guard_unblocks_consumer_when_unpolled_future_is_cancelled() {
+    use crate::pty::{CloseWriteQueueOnDrop, PtyWriteQueue};
+
+    let queue = PtyWriteQueue::new(4);
+    let consumer_q = Arc::clone(&queue);
+    let consumer = std::thread::spawn(move || consumer_q.recv_next_blocking());
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Construct guard before spawning and drop the future without ever polling it
+    // (simulating Tokio task abort before first poll).
+    let close_guard = CloseWriteQueueOnDrop(Arc::clone(&queue));
+    let unpolled = async move {
+        let _guard = close_guard;
+        std::future::pending::<()>().await;
+    };
+    drop(unpolled);
+
+    assert_eq!(
+        consumer
+            .join()
+            .expect("consumer exits cleanly on unpolled cancel"),
+        None
+    );
+}
+
 #[tokio::test]
 async fn pty_shim_headless_outputs_without_client_cpr() {
     let _guard = SHIM_TEST_LOCK.lock().await;

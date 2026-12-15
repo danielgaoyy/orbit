@@ -261,7 +261,8 @@ pub fn run() {
             app.manage(DesktopAppState::new(core));
 
             updater::sweep_stale_update_staging_dirs();
-            updater::reconcile_update_transaction_on_startup();
+            let initial_update_tx = updater::reconcile_update_transaction_on_startup();
+            updater::spawn_update_transaction_reconciler_if_pending(initial_update_tx.as_ref());
 
             let percent = window_state::setup_main_window_state(app);
             let persist = window_state::zoom_persistence(app);
@@ -421,6 +422,7 @@ pub fn run() {
             stage::promote_side_question_to_session,
             // --- Workspaces, Files, Boards, Scripts, Instructions, Rules, LSP, FIM & Memory ---
             workspace::list_directory,
+            workspace::resolve_host_home_dir,
             workspace::fetch_workspace_board,
             workspace::update_workspace_board,
             workspace::fetch_workspace_events,

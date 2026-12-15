@@ -94,13 +94,13 @@ if (tauriConfRaw) {
           }
         }
 
-        // 1b. NSIS_HOOK_PREINSTALL must NEVER sweep sidecars before install succeeds, must abort on double rename failure,
-        // and hooks.nsh must NEVER match or delete protected `orbit.exe.txbackup.*` updater rollback copies (R1-R2 #4).
+        // 1b. NSIS_HOOK_PREINSTALL must NEVER sweep sidecars before install succeeds, must rename to orbit.exe.nsisbackup.*,
+        // must abort on double rename failure, and hooks.nsh must NEVER match or delete protected `orbit.exe.txbackup.*` updater rollback copies (R1-R3 #9, #10).
         const preInstall = macroDefs.get("NSIS_HOOK_PREINSTALL");
         if (preInstall) {
           const activeLines = preInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
           for (const entry of activeLines) {
-            if (/_ORBIT_SWEEP_OLD_SIDECARS/i.test(entry.trimmed) || /\bDelete\b.*orbit\.exe\.(?:old|txbackup)/i.test(entry.trimmed)) {
+            if (/_ORBIT_SWEEP_OLD_SIDECARS/i.test(entry.trimmed) || /\bDelete\b.*orbit\.exe\.(?:old|nsisbackup|txbackup)/i.test(entry.trimmed)) {
               errors.push(
                 `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREINSTALL must not sweep retired sidecars before installation succeeds`,
               );
@@ -111,9 +111,30 @@ if (tauriConfRaw) {
               );
             }
           }
+          if (!activeLines.some((e) => /orbit\.exe\.nsisbackup\./i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREINSTALL must retire orbit.exe to orbit.exe.nsisbackup.*`,
+            );
+          }
           if (!activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
             errors.push(
               `${hooksRel}: NSIS_HOOK_PREINSTALL must call Abort when both orbit.exe retirement renames fail`,
+            );
+          }
+        }
+        const postInstall = macroDefs.get("NSIS_HOOK_POSTINSTALL");
+        if (postInstall) {
+          const activeLines = postInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
+          const existsIdx = activeLines.findIndex((e) => /IfFileExists\s+"\$INSTDIR\\orbit\.exe"/i.test(e.trimmed));
+          const sweepIdx = activeLines.findIndex((e) => /_ORBIT_SWEEP_OLD_SIDECARS/i.test(e.trimmed));
+          if (existsIdx < 0 || sweepIdx < 0 || sweepIdx < existsIdx) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL must verify $INSTDIR\\orbit.exe exists before sweeping retired backups`,
+            );
+          }
+          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || !activeLines.some((e) => /\bMessageBox\b.*MB_ICONEXCLAMATION/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_POSTINSTALL must surface exit code 5 elevation warnings (DetailPrint + MessageBox MB_ICONEXCLAMATION)`,
             );
           }
         }
@@ -127,7 +148,8 @@ if (tauriConfRaw) {
           }
         }
 
-        // 1c. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall and must NEVER use installer-only GetParameters/GetOptions.
+        // 1c. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall, must NEVER use installer-only GetParameters/GetOptions,
+        // and must Abort uninstall when windows-lifecycle uninstall-cleanup returns exit code 5 (SCM elevation required).
         const preUninstall = macroDefs.get("NSIS_HOOK_PREUNINSTALL");
         if (preUninstall) {
           const activeLines = preUninstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
@@ -140,6 +162,11 @@ if (tauriConfRaw) {
           }
           if (!activeLines.some((e) => e.trimmed.includes("$UpdateMode"))) {
             errors.push(`${hooksRel}: NSIS_HOOK_PREUNINSTALL must check \$UpdateMode to distinguish upgrades from full uninstall`);
+          }
+          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || !activeLines.some((e) => /^Abort\b/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must Abort uninstall when windows-lifecycle uninstall-cleanup returns exit code 5`,
+            );
           }
         }
 
@@ -331,6 +358,16 @@ if (winSmokePs1) {
   if (!smokeCode.includes("Get-ProcessCreationUnixSeconds") || !smokeCode.includes("Assert-RegisteredSupervisor")) {
     errors.push(
       "scripts/windows-release-smoke.ps1 must verify daemon CreationDate against daemon.pid StartTime and validate registered supervisor XML",
+    );
+  }
+  if (!smokeCode.includes("/healthz") || /\/health(?![a-zA-Z0-9_-])/.test(smokeCode)) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must query /healthz (shared across N-1 and N), never /health",
+    );
+  }
+  if (!smokeCode.includes("Get-TerminalShimSocketPath") || !smokeCode.includes("Assert-SurvivingShim")) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must compute exact SHA-256 p_<16hex>.sock shim paths and revalidate surviving shims across upgrades",
     );
   }
 }

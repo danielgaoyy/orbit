@@ -2212,3 +2212,18 @@ Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、
 | `docs/engineering/refactor/evidence/peer-cancellation.sh` | `fa150eca62e67a488d4f64b561908bdd73ec2afe` | 15–21 | 复算时一并取候选版本依赖的 Store 实现，批次一百一十一两版所用的该文件相同 |
 
 同一组 SQL 重新执行，改名、停用和版本保留，删除后为零行。合入 `f313043f` 后，四线程整仓编出的 Store `connected_host` 3 项、Daemon `connected_hosts::` 26 项单独通过。脚本语法通过。整仓与平台检查待汇总。
+
+## 接手批次一百一十三 · 连接管理模块复验和复算脚本
+
+连接管理基线 `connected_hosts.rs` 2413/2413 行已读。登记入口现为 808 行。以首个文件级内联 `#[cfg(test)] mod tests {` 为分界，单独测试文件整份计入测试，入口处的测试导入和小型夹具方法留在实现侧。七份文件合计 3089 行，实现侧 1875 → 2021，测试侧 538 → 1068。Store 另增 21 行实现和净增 49 行测试。这次减少了单文件职责和取消后残留的等待项，源码总量有增加。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/architecture/daemon-and-shim.md` | `b49435718dfa5e7fd20666fd6da2c5af9cffbf4e` | 87–92 | 说明连接等待、排队、取消、掉线、心跳和缓存写回约束 |
+| `docs/README.md` | `c3f260d5bafe60b4065e93f6fbb94e0d1eeffa2f` | 35、65 | 架构索引与复算入口 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `fa150eca62e67a488d4f64b561908bdd73ec2afe` | 1–45 | 复现候选加载旧库构建产物 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `25fbf7bb057323dbf87118d7d92bc661f1a8f423` | 1–47 | 解包用当前时间，保证 Store 随候选重新编译 |
+| `docs/engineering/refactor/evidence/peer-cancellation-linux-x86_64.csv` | `bb5e7b7cf47feefb45ea2b3d09959e6cc6c1c132` | 1–9 | 同输入复算两版各四组取消后的等待项 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–171 | 核对登记、重复 ID、重连通知及剩余预算 |
+
+`bfd4afff` 对 `87a2cdbc` 复算时，首次因归档保留旧时间戳导致 Cargo 沿用旧 Store。修正后，独立构建目录内两次编译和测试成功，八行 CSV 校验通过，取消 1024 次后旧版保留 1024 项，候选 0 项。`TMPDIR=/tmp cargo test --locked --workspace -- --test-threads=4` 1987 通过、0 失败、10 忽略，含编排 20、网格 7、Relay 与 PTY 12、回归 23、工作区 8。独立复跑所有文档测试成功。全仓格式、Clippy 全目标拒绝警告、doctor、文档索引、版本同步、Windows guard 和差异检查通过。平台 CI、实机峰值内存和能耗另验。

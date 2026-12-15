@@ -86,6 +86,8 @@ Protocol types separate foreground execution from passive background waits:
 - **Fleet relay propagation**: `WireMessage::ConfigureHostRelay` / `apply_relay_to_fleet` synchronize relay routes across hosts and the encrypted Cloud Vault (`pitfall_04`).
 - **Auto-Scoped Fleet Mesh**:
   - `connected_hosts`, LWW tombstones (`mesh_tombstones`), `PersonalRouterManager` caches, and `FinishSubscriptionManager` routes are partitioned by `(mesh_id, host_id)`.
+  - A peer RPC may spend up to half its timeout (at most 3 seconds) waiting for a connecting host. Sending through the queue and waiting for the reply share the remaining time. Cancelling a call releases the local waiter. The peer may still execute a request it has already received. Disconnecting or replacing a link closes its outstanding calls. A full outbound queue skips the periodic ping so the reader can still receive replies.
+  - An incomplete member update that fails validation leaves the deletion tombstone in place. A late connection report can update the cached hostname and providers only for an enabled row matching both the registration ID and the host ID. It cannot restore a deleted row or overwrite registration settings.
   - `MeshScope` propagates monotonically (`parent.attenuate(requested)`) across spawns, forks, and schedules; `orbit.mesh_id` / `orbit.mesh_hosts` are immutable under `UpdateAgent`.
   - Clients converge participating hosts declaratively via `SyncMeshMembers { mesh_id, members, removed_hosts }`, while peer daemons authenticate via revocable `StoredMeshToken` secrets (see [`security-architecture.md`](security-architecture.md)).
 

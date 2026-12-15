@@ -10,12 +10,14 @@ trap 'rm -rf "$tmp"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$tmp/target}"
 export ORBIT_HOME="$tmp/home"
 src=crates/orbit-daemon/src/connected_hosts
-git archive "$base" | tar -x -C "$tmp"
+git archive "$base" | tar -xm -C "$tmp"
 printf 'revision,cancelled,retained_waiters\n'
 for rev in "$base" "$candidate"; do
     count='pending.lock().await.len()'
     if [[ $rev == "$candidate" ]]; then
-        git archive "$candidate" "$src.rs" "$src" crates/orbit-store/src/orchestration.rs | tar -x -C "$tmp"
+        # Archive timestamps predate the first build. Reset them so Cargo rebuilds the
+        # candidate's store as well as the daemon when both use the same target directory.
+        git archive "$candidate" "$src.rs" "$src" crates/orbit-store/src | tar -xm -C "$tmp"
         count='pending.len()'
     fi
     {

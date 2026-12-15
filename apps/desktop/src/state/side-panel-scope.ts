@@ -124,7 +124,8 @@ export function parseSidePanelScopeKey(
   scopeKey: SidePanelScopeKey | null | undefined,
 ): ParsedSidePanelScopeKey | null {
   if (!scopeKey || typeof scopeKey !== "string") return null;
-  const sepIdx = scopeKey.indexOf("::");
+  // A host ID can contain IPv6 separators. Drafts have a fixed prefix, sessions end in the agent ID.
+  const sepIdx = scopeKey.startsWith("draft::") ? "draft".length : scopeKey.lastIndexOf("::");
   if (sepIdx <= 0) return null;
   const prefix = scopeKey.slice(0, sepIdx);
   const suffix = scopeKey.slice(sepIdx + 2);

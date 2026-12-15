@@ -1734,3 +1734,17 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2928–2944 | 附件、引用和拦截原因的数据形状 |
 
 原实现出现空草稿、取消后仍发送一次、其他主机标题变为 question。修改后 TypeScript、16 项侧提问测试通过。旧版上下文仍沿用 3,000 字符请求和原有问答截取上限。
+
+## 接手批次八十六 · 侧栏作用域保留完整 IPv6 主机名
+
+用已有的 IPv6 主机格式验证标签所属主机时，按首个双冒号切分会截断主机名，导致已存在会话跳过预热。普通会话在末端分隔生成的会话 ID，草稿继续按固定前缀解析，保持持久化格式。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 123–175、351–392、913–933、1447–1463 | 原分隔位置、标签校验、乐观 ID、重开 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` | 123–137 | 分离草稿前缀和会话后缀 |
+| `apps/desktop/src/state/side-question.test.ts` | `abc26069894ff7789b05d64ad9e35d44c50eb022` | 357–369 | IPv6 主机上已有会话和草稿的 IPC 目标 |
+| `apps/desktop/src/components/settings/settings-routes.ts` | `4edc2020a2a6429039419de535a548c6160b148d` | 92–102 | 设置页同类主机名处理 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 1540–1547、2544–2548 | 创建与派生会话 ID 形状 |
+
+原实现仅草稿命中，修复后两个请求均保留完整主机和线程。侧提问、侧栏与状态模块 55 项通过。持久化实机升级验证待办。

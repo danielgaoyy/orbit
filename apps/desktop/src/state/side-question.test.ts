@@ -353,3 +353,17 @@ it("a background submission cannot rename another host's tab", async (t) => {
   await store.submit();
   assert.equal(store.getState().sidePanelTabs[0].title, "Side Question");
 });
+
+it("prewarms the complete IPv6 host ID for both sessions and drafts", async (t) => {
+  const store = setup();
+  const hostId = "host:ipv6:2001:db8::2";
+  store.setState((s) => ({
+    ...s,
+    fleet: { ...s.fleet, hosts: [{ ...s.fleet.hosts[0], host_id: hostId }] },
+  }));
+  const warm = t.mock.method(orbitIpc, "warmSideSession");
+  await store.warmSideQuestionSession(hostId + "::a1::sq:t1");
+  await store.warmSideQuestionSession("draft::" + hostId + "::sq:t1");
+  assert.deepEqual(warm.mock.calls.map(({ arguments: [p] }) => [p.hostId, p.agentId, p.threadKey]),
+    [[hostId, "a1", "t1"], [hostId, null, "t1"]]);
+});

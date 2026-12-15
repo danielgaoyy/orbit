@@ -68,7 +68,9 @@ mod driver_supervisor;
 mod ingest;
 mod lifecycle;
 mod permissions;
+mod prompt_context;
 mod prompt_delivery;
+mod prompt_recovery;
 mod slots;
 mod spill_journal;
 pub mod subagent_scheduler;
@@ -90,7 +92,7 @@ use ingest::strip_internal_thinking_tags;
 use lifecycle::{has_turn_partial_output_or_mutating_tool, resolve_git_main_checkout_root};
 use permissions::{DeliveredPermissionRecord, DeliveredPlanApprovalRecord};
 #[cfg(test)]
-use prompt_delivery::read_hermes_personal_memories;
+use prompt_context::read_hermes_personal_memories;
 use prompt_delivery::{
     PendingGateCleanup, ShimPendingDispatchVerdict, evaluate_pending_dispatch_against_shim,
 };

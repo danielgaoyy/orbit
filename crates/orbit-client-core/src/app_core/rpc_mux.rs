@@ -1,6 +1,10 @@
 //! Unified request-ID-correlated RPC table (`PendingRpcTable`) and host RPC dispatch helpers.
 
+mod replies;
+
 use std::any::{Any, TypeId};
+
+pub(super) use replies::try_resolve_simple_rpc;
 
 use super::*;
 

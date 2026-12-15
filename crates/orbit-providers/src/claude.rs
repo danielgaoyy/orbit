@@ -32,6 +32,10 @@ use crate::driver::{
     handle_query_write_status, submit_planned_control_batch, wait_deadline,
 };
 
+mod step_usage;
+
+use step_usage::ClaudeStepUsage;
+
 const CLAUDE_MCP_FILE_PREFIX: &str = "claude-mcp-";
 const CLAUDE_MCP_FILE_SUFFIX: &str = ".json";
 
@@ -738,8 +742,7 @@ struct SuspendedClaudeLiveTurn {
     emitted_text_in_turn: bool,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
-    turn_step_usages: HashMap<String, (u64, u64, u64, u64)>,
-    turn_anon_step_seq: u64,
+    turn_step_usage: ClaudeStepUsage,
     reattach_guard: crate::driver::ReattachSegmentGuard,
     deferred_open_segments: crate::driver::DeferredOpenSegments,
 }
@@ -1154,8 +1157,7 @@ struct ClaudeActorState {
     suspended_live_turn: Option<SuspendedClaudeLiveTurn>,
     last_call_prompt_tokens: Option<u64>,
     root_turn_model: Option<String>,
-    turn_step_usages: HashMap<String, (u64, u64, u64, u64)>,
-    turn_anon_step_seq: u64,
+    turn_step_usage: ClaudeStepUsage,
     result_usage_tracker: ClaudeResultUsageTracker,
     managed_dispatches: HashSet<String>,
     pending_perms: HashMap<String, PendingClaudePerm>,
@@ -1278,8 +1280,7 @@ impl ClaudeActorState {
         self.emitted_text_in_turn = false;
         self.last_call_prompt_tokens = None;
         self.root_turn_model = None;
-        self.turn_step_usages.clear();
-        self.turn_anon_step_seq = 0;
+        self.turn_step_usage.reset();
     }
 
     fn hydrate_turn_open_segments(&mut self, turn_id: &str) {
@@ -1295,8 +1296,7 @@ impl ClaudeActorState {
         );
         self.last_call_prompt_tokens = None;
         self.root_turn_model = None;
-        self.turn_step_usages.clear();
-        self.turn_anon_step_seq = 0;
+        self.turn_step_usage.reset();
     }
 
     fn restore_suspended_turn_fields(
@@ -1316,8 +1316,7 @@ impl ClaudeActorState {
         self.emitted_text_in_turn = suspended.emitted_text_in_turn;
         self.last_call_prompt_tokens = suspended.last_call_prompt_tokens;
         self.root_turn_model = suspended.root_turn_model;
-        self.turn_step_usages = suspended.turn_step_usages;
-        self.turn_anon_step_seq = suspended.turn_anon_step_seq;
+        self.turn_step_usage = suspended.turn_step_usage;
         self.reattach_guard = suspended.reattach_guard;
         self.deferred_open_segments = suspended.deferred_open_segments;
         tid
@@ -1340,8 +1339,7 @@ impl ClaudeActorState {
                     emitted_text_in_turn: self.emitted_text_in_turn,
                     last_call_prompt_tokens: self.last_call_prompt_tokens.take(),
                     root_turn_model: self.root_turn_model.take(),
-                    turn_step_usages: std::mem::take(&mut self.turn_step_usages),
-                    turn_anon_step_seq: std::mem::take(&mut self.turn_anon_step_seq),
+                    turn_step_usage: std::mem::take(&mut self.turn_step_usage),
                     reattach_guard: std::mem::take(&mut self.reattach_guard),
                     deferred_open_segments: std::mem::take(&mut self.deferred_open_segments),
                 });
@@ -2902,11 +2900,7 @@ impl ClaudeActorState {
                 .await;
         }
         if !self.core.active_turn_is_historical_recovery
-            && let Some((sum_in, sum_out, sum_cr, sum_cw)) = record_claude_step_usage(
-                &mut self.turn_step_usages,
-                &mut self.turn_anon_step_seq,
-                val,
-            )
+            && let Some(totals) = self.turn_step_usage.record(val)
         {
             let progress_model = self
                 .root_turn_model
@@ -2916,10 +2910,10 @@ impl ClaudeActorState {
             let _ = self
                 .evt_tx
                 .send(DriverEvent::TurnUsageProgress {
-                    input_tokens: sum_in,
-                    output_tokens: sum_out,
-                    cache_read_tokens: sum_cr,
-                    cache_write_tokens: sum_cw,
+                    input_tokens: totals.input,
+                    output_tokens: totals.output,
+                    cache_read_tokens: totals.cache_read,
+                    cache_write_tokens: totals.cache_write,
                     reported_cost_usd: None,
                     model: progress_model,
                 })
@@ -3342,9 +3336,7 @@ impl ClaudeActorState {
         }
         let single_call_prompt = self.last_call_prompt_tokens.take();
         let turn_root_model = self.root_turn_model.take();
-        let step_usage_sum = sum_claude_step_usages(&self.turn_step_usages);
-        self.turn_step_usages.clear();
-        self.turn_anon_step_seq = 0;
+        let step_usage_sum = self.turn_step_usage.reset();
         if self.core.active_turn_is_historical_recovery {
             self.result_usage_tracker.observe_historical_result(val);
         } else {
@@ -3715,8 +3707,7 @@ async fn run_claude_actor(
         suspended_live_turn: None,
         last_call_prompt_tokens: None,
         root_turn_model: None,
-        turn_step_usages: HashMap::new(),
-        turn_anon_step_seq: 0,
+        turn_step_usage: ClaudeStepUsage::default(),
         result_usage_tracker: ClaudeResultUsageTracker::new(is_reattached),
         managed_dispatches: HashSet::new(),
         pending_perms,
@@ -3923,57 +3914,6 @@ async fn run_claude_actor(
             }
         }
     }
-}
-
-fn sum_claude_step_usages(
-    turn_step_usages: &HashMap<String, (u64, u64, u64, u64)>,
-) -> ClaudeUsageQuad {
-    let mut sum = ClaudeUsageQuad::default();
-    for &(i, o, r, w) in turn_step_usages.values() {
-        sum.input = sum.input.saturating_add(i);
-        sum.output = sum.output.saturating_add(o);
-        sum.cache_read = sum.cache_read.saturating_add(r);
-        sum.cache_write = sum.cache_write.saturating_add(w);
-    }
-    sum
-}
-
-/// Record per-step token usage from a top-level Claude `"assistant"` event, deduplicated by
-/// `message.id` so incremental frames for the same assistant message never double-count, and
-/// return the running turn cumulative `(input, output, cache_read, cache_write)` totals when updated.
-fn record_claude_step_usage(
-    turn_step_usages: &mut HashMap<String, (u64, u64, u64, u64)>,
-    anon_seq: &mut u64,
-    val: &Value,
-) -> Option<(u64, u64, u64, u64)> {
-    let usage = val.pointer("/message/usage")?;
-    let quad = ClaudeUsageQuad::from_value(usage);
-    if !quad.is_non_zero() {
-        return None;
-    }
-    let key = val
-        .pointer("/message/id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            *anon_seq = anon_seq.saturating_add(1);
-            format!("__anon_{}", *anon_seq)
-        });
-    let prev = turn_step_usages.get(&key).copied().unwrap_or((0, 0, 0, 0));
-    let merged = (
-        prev.0.max(quad.input),
-        prev.1.max(quad.output),
-        prev.2.max(quad.cache_read),
-        prev.3.max(quad.cache_write),
-    );
-    if merged == prev && turn_step_usages.contains_key(&key) {
-        return None;
-    }
-    turn_step_usages.insert(key, merged);
-    let sum = sum_claude_step_usages(turn_step_usages);
-    Some((sum.input, sum.output, sum.cache_read, sum.cache_write))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -9323,63 +9263,7 @@ mod tests {
     }
 
     #[test]
-    fn record_claude_step_usage_deduplicates_message_id_and_extracts_official_cost() {
-        let mut steps = HashMap::new();
-        let mut anon_seq = 0u64;
-
-        let step1_a = json!({
-            "message": {
-                "id": "msg_1",
-                "usage": {
-                    "input_tokens": 200,
-                    "output_tokens": 40,
-                    "cache_read_input_tokens": 1_000,
-                    "cache_creation_input_tokens": 100
-                }
-            }
-        });
-        assert_eq!(
-            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_a),
-            Some((200, 40, 1_000, 100))
-        );
-        // Repeat identical frame for same message id does not emit duplicate increment
-        assert_eq!(
-            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_a),
-            None
-        );
-        // Updated final output count for msg_1 takes max rather than summing twice
-        let step1_b = json!({
-            "message": {
-                "id": "msg_1",
-                "usage": {
-                    "input_tokens": 200,
-                    "output_tokens": 95,
-                    "cache_read_input_tokens": 1_000,
-                    "cache_creation_input_tokens": 100
-                }
-            }
-        });
-        assert_eq!(
-            record_claude_step_usage(&mut steps, &mut anon_seq, &step1_b),
-            Some((200, 95, 1_000, 100))
-        );
-
-        let step2 = json!({
-            "message": {
-                "id": "msg_2",
-                "usage": {
-                    "input_tokens": 50,
-                    "output_tokens": 60,
-                    "cache_read_input_tokens": 1_300,
-                    "cache_creation_input_tokens": 0
-                }
-            }
-        });
-        assert_eq!(
-            record_claude_step_usage(&mut steps, &mut anon_seq, &step2),
-            Some((250, 155, 2_300, 100))
-        );
-
+    fn claude_official_cost_uses_model_cost_for_auxiliary_usage() {
         let single_result = json!({
             "total_cost_usd": 0.142,
             "modelUsage": {

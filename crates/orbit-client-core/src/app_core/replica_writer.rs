@@ -95,7 +95,6 @@ impl ReplicaWriter {
         runtime.spawn_blocking(move || {
             let mut batch: Vec<ReplicaWriteOp> = Vec::with_capacity(64);
             while let Some(first) = rx.blocking_recv() {
-                batch.clear();
                 let mut should_coalesce_live =
                     matches!(first, ReplicaWriteOp::UpsertTimelineLive { .. });
                 batch.push(first);
@@ -190,9 +189,7 @@ fn clear_caught_up_on_persist_error(
 }
 
 fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
-    // Take ownership of `ops` while coalescing contiguous `UpsertTimelineLive` ops for the same host.
-    let drained: Vec<ReplicaWriteOp> = std::mem::take(ops);
-    let mut iter = drained.into_iter().peekable();
+    let mut iter = ops.drain(..).peekable();
 
     while let Some(op) = iter.next() {
         match op {
@@ -383,14 +380,21 @@ fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
                 has_older,
                 set_contiguous_seq,
             } => {
-                let _ = retry_sqlite_busy(|| {
-                    store.replace_replica_timeline_for_host(&host_id, &agent_id, &events)
-                });
-                if let Some(ho) = has_older {
-                    let _ = store.set_replica_has_older_for_host(&host_id, &agent_id, ho);
-                }
-                if let Some(seq) = set_contiguous_seq {
-                    let _ = store.set_replica_contiguous_seq_for_host(&host_id, &agent_id, seq);
+                if let Err(err) = retry_sqlite_busy(|| {
+                    store.replace_replica_timeline_with_cursor_for_host(
+                        &host_id,
+                        &agent_id,
+                        &events,
+                        set_contiguous_seq,
+                        has_older,
+                    )
+                }) {
+                    tracing::warn!(
+                        host_id = %host_id,
+                        agent_id = %agent_id,
+                        error = %err,
+                        "failed to replace replica timeline"
+                    );
                 }
             }
             ReplicaWriteOp::UpsertThreadPrefsBatch { prefs } => {
@@ -429,5 +433,67 @@ fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
                 let _ = done_tx.send(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbit_protocol::TimelinePayload;
+
+    #[test]
+    fn failed_timeline_replacement_preserves_events_and_cursor() {
+        let store = OrbitStore::open_in_memory().expect("replica store");
+        let (host, agent) = ("host_a", "ag_a");
+        let event = TimelineEvent {
+            seq: 4,
+            epoch: 0,
+            agent_id: agent.to_string(),
+            turn_id: None,
+            timestamp: chrono::Utc::now(),
+            payload: TimelinePayload::UserPrompt {
+                message_id: "msg_a".to_string(),
+                text: "original prompt".to_string(),
+                badges: Vec::new(),
+            },
+        };
+        store
+            .replace_replica_timeline_for_host(host, agent, std::slice::from_ref(&event))
+            .expect("original timeline");
+        store
+            .set_replica_has_older_for_host(host, agent, true)
+            .expect("original history flag");
+
+        let invalid = TimelineEvent {
+            seq: u64::MAX,
+            ..event
+        };
+        execute_replica_batch(
+            &store,
+            &mut vec![ReplicaWriteOp::ReplaceTimeline {
+                host_id: host.to_string(),
+                agent_id: agent.to_string(),
+                events: vec![invalid],
+                has_older: Some(false),
+                set_contiguous_seq: Some(1),
+            }],
+        );
+
+        let events = store
+            .fetch_replica_timeline_for_host(host, agent, 10)
+            .expect("persisted timeline");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 4);
+        assert_eq!(
+            store
+                .get_replica_contiguous_seq_for_host(host, agent)
+                .expect("cursor"),
+            4
+        );
+        assert!(
+            store
+                .get_replica_has_older_for_host(host, agent)
+                .expect("history flag")
+        );
     }
 }

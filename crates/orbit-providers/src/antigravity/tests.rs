@@ -13995,7 +13995,10 @@ async fn bug02_queued_retry_write_ack_timeout_recovers_without_dropping_queue() 
                                     dispatched_completed_after_seq: Some(delivered_seq),
                                 }
                             } else {
-                                ShimWriteStatus::InFlight { meta: None }
+                                ShimWriteStatus::InFlight {
+                                    meta: None,
+                                    terminator_started: false,
+                                }
                             },
                             idempotency_key: k,
                         })

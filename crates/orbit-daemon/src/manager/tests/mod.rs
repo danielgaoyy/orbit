@@ -1,6 +1,7 @@
 //! Unit & end-to-end resilience test suite for `crate::manager`.
 
 mod p1_primitives;
+mod prompt_delivery;
 mod streaming_buffer_tests;
 
 mod fast_mode_orchestrator_tests {

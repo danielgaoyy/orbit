@@ -3,7 +3,8 @@
 use orbit_daemon::{DaemonConfig, DaemonRuntime, run_daemon_until};
 use orbit_ohos::OhosCoreFacade;
 use orbit_protocol::{
-    ExternalMcpServerRecord, HostProjectEntry, ManagedSkillRecord, ProjectMemoryItem,
+    ExternalMcpServerRecord, HostProjectEntry, MAX_MEDIA_RANGE_CHUNK_BYTES, ManagedSkillRecord,
+    ProjectMemoryItem,
 };
 use orbit_store::OrbitStore;
 use std::net::SocketAddr;
@@ -162,6 +163,70 @@ impl Drop for LiveTestDaemon {
         }
         let _ = std::fs::remove_dir_all(&self._base);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_media_range_joins_multiple_daemon_chunks_in_order() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let base = unique_temp_dir("orbit_media_range");
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).expect("mkdir project");
+    let stride = MAX_MEDIA_RANGE_CHUNK_BYTES as usize;
+    let mut png = vec![1; stride];
+    png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.resize(2 * stride, 2);
+    png.resize(2 * stride + 32, 3);
+    std::fs::write(project.join("large.png"), &png).expect("write media");
+
+    let daemon = LiveTestDaemon::start(base, &[("project", &project)]).await;
+    let fleet: orbit_client_core::viewmodel::FleetOverviewView =
+        serde_json::from_str(&daemon.facade.fleet_overview_json().expect("fleet overview"))
+            .expect("parse fleet overview");
+    assert!(
+        fleet
+            .hosts
+            .iter()
+            .any(|host| host.host_id == daemon.host_id && !host.is_local)
+    );
+    let media: serde_json::Value = serde_json::from_str(
+        &daemon
+            .facade
+            .resolve_media_url_json(&daemon.host_id, &project.to_string_lossy(), "large.png")
+            .expect("resolve remote media"),
+    )
+    .expect("parse media view");
+    let url = media["url"].as_str().expect("media url");
+    let (addr, path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .expect("loopback URL");
+    let start = stride - 8;
+    let end = 2 * stride + 7;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let request = format!(
+        "GET /{path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={start}-{end}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("send range");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("remote response timeout")
+        .expect("read remote response");
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header end");
+    let headers = std::str::from_utf8(&response[..split]).expect("response headers");
+    assert!(
+        headers.starts_with("HTTP/1.1 206 Partial Content"),
+        "{headers}"
+    );
+    assert!(headers.contains(&format!("Content-Range: bytes {start}-{end}/{}", png.len())));
+    assert_eq!(&response[split + 4..], &png[start..=end]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

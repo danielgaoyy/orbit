@@ -292,6 +292,27 @@ pub(crate) fn daemon_release_asset_name() -> anyhow::Result<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn check_service_upgrade(service: bool, exe: &Path, program_data: &Path) -> anyhow::Result<()> {
+    let machine = program_data.join("Orbit").join("bin");
+    anyhow::ensure!(
+        !service
+            && !exe
+                .parent()
+                .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(machine.as_os_str())),
+        "SCM self-upgrade requires elevation. Run `orbit upgrade` as Administrator."
+    );
+    Ok(())
+}
+
+#[test]
+fn machine_upgrade_requires_administrator() {
+    let root = Path::new("ProgramData");
+    assert!(check_service_upgrade(true, Path::new("orbit.exe"), root).is_err());
+    assert!(check_service_upgrade(false, &root.join("Orbit/bin/orbit.exe"), root).is_err());
+    assert!(check_service_upgrade(false, Path::new("user/orbit.exe"), root).is_ok());
+}
+
 impl DaemonRuntime {
     /// Download the matching Orbit release binary, verify its SHA-256 against `SHA256SUMS.txt`
     /// from the exact same GitHub Release, verify `--version`, atomically install to
@@ -301,6 +322,15 @@ impl DaemonRuntime {
         &self,
         target_version: Option<String>,
     ) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        check_service_upgrade(
+            crate::platform::is_windows_service_context()
+                || std::env::args_os().any(|arg| arg == "service-run"),
+            &crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
+            &PathBuf::from(
+                std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
+            ),
+        )?;
         let _upgrade_guard = self.upgrade_lock.lock().await;
         let started = std::time::Instant::now();
 

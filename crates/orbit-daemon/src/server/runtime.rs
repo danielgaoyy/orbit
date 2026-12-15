@@ -85,11 +85,7 @@ pub struct DaemonPersistedConfig {
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    orbit_shim::ensure_private_dir(dir)?;
-    // Windows: protected DACL (Unix modes are already enforced by orbit-shim).
-    #[cfg(windows)]
-    crate::platform::harden_private_dir_best_effort(dir);
-    Ok(())
+    orbit_shim::ensure_private_dir(dir)
 }
 
 impl DaemonPersistedConfig {
@@ -526,11 +522,8 @@ impl DaemonRuntime {
 
         let keypair_path = home_dir.join("host-keypair.json");
         let keypair = if keypair_path.exists() {
+            crate::platform::harden_private_file(&keypair_path)?;
             let raw = std::fs::read_to_string(&keypair_path)?;
-            #[cfg(unix)]
-            crate::server::auth::enforce_unix_permissions(&keypair_path, 0o600)?;
-            #[cfg(windows)]
-            crate::platform::harden_private_file_best_effort(&keypair_path);
             serde_json::from_str::<HostIdentityKeypair>(&raw)?
         } else {
             let generated = HostIdentityKeypair::generate()?;

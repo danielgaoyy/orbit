@@ -681,6 +681,8 @@ pub fn metadata_is_link_or_reparse_point(meta: &std::fs::Metadata) -> bool {
 /// Fail closed (`PermissionDenied`) when `path` exists as a symlink / junction / reparse point.
 /// Missing paths are accepted (callers create them afterwards).
 pub fn reject_link_or_reparse_point(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    orbit_shim::reject_if_symlink(path)?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if metadata_is_link_or_reparse_point(&meta) => Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -696,8 +698,7 @@ pub fn reject_link_or_reparse_point(path: &Path) -> std::io::Result<()> {
 }
 
 /// Restrict an existing private directory to the current user: Unix `0700` + symlink rejection;
-/// Windows reparse-point rejection + protected DACL (`icacls /inheritance:r /grant:r`) granting
-/// only the current user SID, `SYSTEM` and `BUILTIN\Administrators` (inherited by children).
+/// Windows reparse-point rejection and service-aware private DACL.
 pub fn harden_private_dir(path: &Path) -> std::io::Result<()> {
     reject_link_or_reparse_point(path)?;
     #[cfg(unix)]
@@ -706,7 +707,7 @@ pub fn harden_private_dir(path: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    apply_windows_private_acl(path, true)?;
+    orbit_shim::harden_private_dir(path)?;
     Ok(())
 }
 
@@ -719,7 +720,7 @@ pub fn harden_private_file(path: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(windows)]
-    apply_windows_private_acl(path, false)?;
+    orbit_shim::harden_private_file(path)?;
     Ok(())
 }
 
@@ -730,14 +731,9 @@ pub fn ensure_private_dir_hardened(path: &Path) -> std::io::Result<()> {
     harden_private_dir(path)
 }
 
-/// Best-effort variant used on non-critical paths: hardening failures are logged, symlink /
-/// reparse-point rejections are still propagated (fail closed).
+/// Propagate protection errors before publication.
 pub fn harden_private_file_logged(path: &Path) -> std::io::Result<()> {
-    reject_link_or_reparse_point(path)?;
-    if let Err(err) = harden_private_file(path) {
-        tracing::warn!(path = %path.display(), error = %err, "failed to harden private file permissions");
-    }
-    Ok(())
+    harden_private_file(path)
 }
 
 /// Best-effort directory variant of [`harden_private_file_logged`].
@@ -786,13 +782,13 @@ pub fn harden_private_dir_best_effort(path: &Path) {
 }
 
 /// Well-known Windows SIDs granted on private Orbit paths.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const WINDOWS_SID_LOCAL_SYSTEM: &str = "S-1-5-18";
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const WINDOWS_SID_BUILTIN_ADMINISTRATORS: &str = "S-1-5-32-544";
 
 /// Parse the SID out of `whoami /user /fo csv /nh` output (`"host\alice","S-1-5-21-..."`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_whoami_user_sid_csv(raw: &str) -> Option<String> {
     raw.lines().find_map(|line| {
         line.split(',')
@@ -809,7 +805,7 @@ pub(crate) fn parse_whoami_user_sid_csv(raw: &str) -> Option<String> {
 /// Build the `icacls.exe` argument vector restricting `path` to `current_user` + `SYSTEM` +
 /// `Administrators`. `current_user` is either a SID (`S-1-5-...`, emitted as `*S-1-5-...`) or an
 /// account name (`DOMAIN\user`). Directories use `(OI)(CI)` so new children inherit the DACL.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn windows_private_acl_icacls_args(
     path: &Path,
     current_user: &str,
@@ -839,64 +835,6 @@ pub(crate) fn windows_private_acl_icacls_args(
     args
 }
 
-/// Current Windows user principal (SID via `whoami /user`, falling back to
-/// `%USERDOMAIN%\%USERNAME%`), cached for the process lifetime.
-#[cfg(windows)]
-fn windows_current_user_principal() -> Option<String> {
-    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let sid = headless_std_command(windows_system32_tool("whoami.exe"))
-                .args(["/user", "/fo", "csv", "/nh"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| parse_whoami_user_sid_csv(&String::from_utf8_lossy(&o.stdout)));
-            sid.or_else(|| {
-                let user = std::env::var("USERNAME")
-                    .ok()
-                    .filter(|u| !u.trim().is_empty())?;
-                Some(
-                    match std::env::var("USERDOMAIN")
-                        .ok()
-                        .filter(|d| !d.trim().is_empty())
-                    {
-                        Some(domain) => format!("{domain}\\{user}"),
-                        None => user,
-                    },
-                )
-            })
-        })
-        .clone()
-}
-
-#[cfg(windows)]
-fn apply_windows_private_acl(path: &Path, is_dir: bool) -> std::io::Result<()> {
-    let Some(principal) = windows_current_user_principal() else {
-        return Err(std::io::Error::other(
-            "cannot determine current Windows user SID; refusing to rewrite DACL",
-        ));
-    };
-    let args = windows_private_acl_icacls_args(path, &principal, is_dir);
-    let out = headless_std_command(windows_system32_tool("icacls.exe"))
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "icacls failed to restrict {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )))
-    }
-}
-
 /// Atomically write `bytes` to a private file (`0600` / protected DACL): temp file in the same
 /// directory + hardening + [`atomic_replace_file`]. Rejects a symlink / reparse point at `path`.
 pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -906,14 +844,18 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    ensure_private_dir_hardened(parent)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".orbit-private-")
         .tempfile_in(parent)?;
+    harden_private_file(tmp.path())?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     let tmp_path = tmp.into_temp_path();
-    harden_private_file_logged(&tmp_path)?;
+
     atomic_replace_file(&tmp_path, path)?;
     // Ownership moved to `path`; disarm the TempPath drop-cleanup.
     let _ = tmp_path.keep();

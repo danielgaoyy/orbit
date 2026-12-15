@@ -1056,8 +1056,10 @@ mod tests {
             fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).expect("chmod 444");
         }
         #[cfg(not(unix))]
+        let original_permissions = fs::metadata(&ro_file).expect("ro meta").permissions();
+        #[cfg(not(unix))]
         {
-            let mut perms = fs::metadata(&ro_file).expect("ro meta").permissions();
+            let mut perms = original_permissions.clone();
             perms.set_readonly(true);
             fs::set_permissions(&ro_file, perms).expect("set readonly");
         }
@@ -1080,9 +1082,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         {
-            let mut perms = fs::metadata(&ro_file).expect("ro meta").permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(&ro_file, perms).expect("clear readonly");
+            fs::set_permissions(&ro_file, original_permissions).expect("restore permissions");
         }
 
         // 2. SUID/SGID bits must be stripped on atomic replace; 0o600 must be preserved

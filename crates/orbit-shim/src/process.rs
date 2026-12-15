@@ -292,6 +292,32 @@ pub async fn kill_process_tree_async(pid: u32) {
     let _ = cmd.status().await;
 }
 
+/// Destructive cleanup requires a successful process enumeration. If the caller
+/// itself is missing, treat the result as inconclusive and preserve the profile.
+#[cfg(windows)]
+pub fn windows_pid_confirmed_absent(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    let caller = Pid::from_u32(std::process::id());
+    let owner = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[caller, owner]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system.process(caller).is_some() && system.process(owner).is_none()
+}
+
+#[cfg(windows)]
+pub fn windows_process_start(pid: u32) -> Option<u64> {
+    let start = process_snapshot(pid)?
+        .process(sysinfo::Pid::from_u32(pid))?
+        .start_time();
+    (start != 0).then_some(start)
+}
+
 #[cfg(windows)]
 fn process_snapshot(pid: u32) -> Option<sysinfo::System> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};

@@ -346,7 +346,7 @@ fn try_build_acp_spawn_spec(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn build_acp_spawn_spec(
     cfg: &SessionLaunchConfig,
     override_args: Option<Vec<String>>,

@@ -547,8 +547,12 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
         return path.to_path_buf();
     };
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        if rest.len() >= 4
+            && rest
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{}", rest.get(4..).unwrap_or_default()));
         }
         return PathBuf::from(rest);
     }
@@ -644,9 +648,9 @@ const MAX_BATCH_INSPECT_BYTES: u64 = 16 * 1024;
 const WINDOWS_REGISTRY_PATH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(windows)]
-static WINDOWS_FRESH_PATH_CACHE: OnceLock<
-    std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>,
-> = OnceLock::new();
+type RegistryPathCache = std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>;
+#[cfg(windows)]
+static WINDOWS_FRESH_PATH_CACHE: OnceLock<RegistryPathCache> = OnceLock::new();
 
 /// Clear the cached Windows registry `PATH` entries so the next discovery re-queries `HKCU`/`HKLM`.
 pub fn invalidate_windows_fresh_path_cache() {
@@ -670,15 +674,17 @@ pub(crate) fn parse_windows_reg_query_path_output(stdout: &str) -> Option<String
         if !lower.starts_with("path") {
             continue;
         }
-        let after_name = &line[4..];
+        let after_name = line.get(4..)?;
         if !after_name.starts_with(char::is_whitespace) {
             continue;
         }
         let rest = after_name.trim_start();
         for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
-            if rest.len() >= reg_type.len() && rest[..reg_type.len()].eq_ignore_ascii_case(reg_type)
+            if rest
+                .get(..reg_type.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(reg_type))
             {
-                let after_type = &rest[reg_type.len()..];
+                let after_type = rest.get(reg_type.len()..)?;
                 if after_type.is_empty() || after_type.starts_with(char::is_whitespace) {
                     let value = after_type.trim();
                     if !value.is_empty() {
@@ -1209,8 +1215,12 @@ fn batch_has_custom_set_directive(content: &str) -> bool {
             || trimmed.starts_with("::")
             || trimmed.starts_with(':')
             || (trimmed.len() >= 3
-                && trimmed[..3].eq_ignore_ascii_case("rem")
-                && trimmed[3..].starts_with(|c: char| c.is_whitespace()))
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rem"))
+                && trimmed
+                    .get(3..)
+                    .is_some_and(|s| s.starts_with(char::is_whitespace)))
         {
             continue;
         }
@@ -1218,10 +1228,16 @@ fn batch_has_custom_set_directive(content: &str) -> bool {
             let clean = seg
                 .trim_start_matches(|c: char| c.is_whitespace() || c == '@' || c == '(')
                 .trim();
-            if clean.len() < 4 || !clean[..3].eq_ignore_ascii_case("set") {
+            if clean.len() < 4
+                || !clean
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set"))
+            {
                 continue;
             }
-            let after_set = &clean[3..];
+            let Some(after_set) = clean.get(3..) else {
+                continue;
+            };
             if !after_set.starts_with(char::is_whitespace) {
                 continue;
             }
@@ -1250,7 +1266,7 @@ fn expand_batch_dp0_path(script_dir: &Path, raw: &str) -> Option<PathBuf> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let rel_after_dp0 = if lower.starts_with("%dp0%") || lower.starts_with("%~dp0") {
-        Some(&trimmed[5..])
+        trimmed.get(5..)
     } else {
         None
     };
@@ -1420,8 +1436,12 @@ pub(crate) fn parse_windows_batch_node_entrypoint(
             || trimmed.starts_with("::")
             || trimmed.starts_with(':')
             || (trimmed.len() >= 3
-                && trimmed[..3].eq_ignore_ascii_case("rem")
-                && trimmed[3..].starts_with(|c: char| c.is_whitespace()))
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rem"))
+                && trimmed
+                    .get(3..)
+                    .is_some_and(|s| s.starts_with(char::is_whitespace)))
         {
             continue;
         }
@@ -2483,7 +2503,11 @@ mod discovery_tests {
 
         let tmp = std::env::temp_dir().join(format!(
             "orbit_prov_disc_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         std::fs::create_dir_all(&tmp).expect("mkdir tmp");
 
@@ -2526,7 +2550,11 @@ mod discovery_tests {
 
         let tmp = std::env::temp_dir().join(format!(
             "orbit_prov_path_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         let bin_dir = tmp.join("bin");
         let override_dir = tmp.join("override");
@@ -3308,7 +3336,11 @@ mod capability_tests {
     fn windows_launch_abstraction_unwraps_npm_pnpm_yarn_ps1_and_guards_batch_multiline() {
         let dir = std::env::temp_dir().join(format!(
             "orbit_win_launch_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         let npm_dir = dir.join("npm");
         let pnpm_dir = dir.join("pnpm");
@@ -3497,7 +3529,11 @@ mod capability_tests {
 
         let tmp_local = std::env::temp_dir().join(format!(
             "orbit_win_localappdata_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         let programs_app_dir = tmp_local.join("Programs").join("Antigravity");
         std::fs::create_dir_all(&programs_app_dir).expect("mkdir Programs/Antigravity");
@@ -3659,5 +3695,20 @@ mod capability_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_local);
+    }
+}
+
+#[test]
+fn unicode_batch_prefixes_are_not_commands() {
+    for c in ["中", "あ", "🔑"] {
+        for i in 0..=14 {
+            let line = format!("{}{c} abc", "x".repeat(i));
+            assert!(
+                parse_windows_reg_query_path_output(&format!("Path {line} padded value")).is_none()
+            );
+            assert!(!batch_has_custom_set_directive(&line));
+            assert!(parse_windows_batch_node_entrypoint(Path::new("x.cmd"), &line, &[]).is_none());
+            let _ = strip_windows_verbatim_prefix(Path::new(&format!(r"\\?\{line}")));
+        }
     }
 }

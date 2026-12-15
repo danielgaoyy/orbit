@@ -172,16 +172,8 @@ pub struct BrowserManager {
 
 impl BrowserManager {
     /// Initialize the browser manager, loading `$ORBIT_HOME/browser-policy.json` if present,
-    /// sweeping stale `orbit-cdp-*` profile directories left behind by prior crashes, and
-    /// discovering a local Chromium-based browser binary.
+    /// and discovering a local Chromium-based browser binary.
     pub fn new(home_dir: PathBuf) -> Arc<Self> {
-        let swept = sweep_stale_profile_dirs(&home_dir);
-        if swept > 0 {
-            info!(
-                swept,
-                "Cleaned up stale browser CDP profile directories on startup"
-            );
-        }
         let policy = load_browser_policy(&home_dir);
         let chrome_binary = discover_chrome_binary();
         Arc::new(Self {
@@ -190,6 +182,11 @@ impl BrowserManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             chrome_binary: RwLock::new(chrome_binary),
         })
+    }
+
+    /// Only the daemon lock holder may clean up profiles from previous runs.
+    pub(crate) fn sweep_stale_profiles_if_owner_dead(home: &Path) -> usize {
+        sweep_stale_profile_dirs(home)
     }
 
     /// Spawn the periodic 10-minute idle session auto-shutdown reaper.
@@ -747,6 +744,13 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
     crate::platform::harden_private_dir_logged(&user_data_dir)
         .map_err(|e| format!("failed to harden browser profile dir ACL: {e}"))?;
 
+    let pid = std::process::id();
+    #[cfg(windows)]
+    let start = orbit_shim::windows_process_start(pid).ok_or("missing process start")?;
+    #[cfg(not(windows))]
+    let start = profile_owner_start(pid);
+    std::fs::write(user_data_dir.join(".owner.pid"), format!("{pid}:{start}"))
+        .map_err(|e| format!("cannot record CDP owner: {e}"))?;
     Ok(user_data_dir)
 }
 
@@ -769,6 +773,28 @@ fn remove_profile_dir_if_real(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to remove browser profile dir: {e}"))
 }
 
+#[cfg(not(windows))]
+fn profile_owner_start(pid: u32) -> u64 {
+    // BSD and GNU ps expose the same lstart format in the C locale.
+    std::process::Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            chrono::NaiveDateTime::parse_from_str(
+                std::str::from_utf8(&o.stdout).ok()?.trim(),
+                "%a %b %e %T %Y",
+            )
+            .ok()
+        })
+        .map(|t| t.and_utc().timestamp() as u64)
+        // Minimal containers may not ship ps. Keep an unknown owner conservatively.
+        .unwrap_or_default()
+}
+
 /// Sweep stale `orbit-cdp-*` directories left inside `$ORBIT_HOME/browser-profiles` from a
 /// prior crash or locked-file teardown race. Never follows symlinks or deletes non-prefixed dirs.
 fn sweep_stale_profile_dirs(home_dir: &Path) -> usize {
@@ -789,6 +815,43 @@ fn sweep_stale_profile_dirs(home_dir: &Path) -> usize {
             continue;
         }
         let path = entry.path();
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !crate::platform::metadata_is_link_or_reparse_point(&m))
+        {
+            continue;
+        }
+        let marker = path.join(".owner.pid");
+        match marker.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.len() <= 64
+                    && !crate::platform::metadata_is_link_or_reparse_point(&meta) =>
+            {
+                let Ok(record) = std::fs::read_to_string(marker) else {
+                    continue;
+                };
+                let Some((pid, stamp)) = record.trim().split_once(':') else {
+                    continue;
+                };
+                let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), stamp.parse::<u64>()) else {
+                    continue;
+                };
+                if pid == 0 || start == 0 || pid == std::process::id() {
+                    continue;
+                }
+                #[cfg(windows)]
+                if !orbit_shim::windows_pid_confirmed_absent(pid) {
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if orbit_shim::is_pid_alive(pid) {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            _ => continue,
+        }
         if remove_profile_dir_if_real(&path).is_ok() {
             swept += 1;
         }
@@ -6480,7 +6543,11 @@ mod tests {
         .expect("write");
         std::fs::create_dir_all(&other).expect("mkdir other");
 
+        let live = create_isolated_profile_dir(dir.path(), "active").expect("live profile");
+        let _manager = BrowserManager::new(dir.path().to_owned());
+        assert!(stale.exists());
         assert_eq!(sweep_stale_profile_dirs(dir.path()), 1);
+        assert!(live.is_dir());
         assert!(!stale.exists(), "stale orbit-cdp-* dir must be swept");
         assert!(other.exists(), "non-prefixed dirs must not be touched");
     }

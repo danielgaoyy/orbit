@@ -1607,6 +1607,7 @@ pub fn save_cli_sync_config(
     orbit_home: &Path,
     config: &PersistedCloudSyncConfig,
 ) -> Result<(), CloudSyncError> {
+    #[cfg(not(windows))]
     std::fs::create_dir_all(orbit_home).map_err(|e| CloudSyncError::Storage(e.to_string()))?;
     let path = cli_sync_config_path(orbit_home);
     let raw =

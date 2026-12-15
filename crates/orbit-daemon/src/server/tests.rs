@@ -4299,6 +4299,34 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let addr = addr.expect("daemon publishes daemon.addr");
+        let health: serde_json::Value = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("direct client")
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("health")
+            .json()
+            .await
+            .expect("json");
+        let key: HostIdentityKeypair =
+            serde_json::from_slice(&std::fs::read(home.join("host-keypair.json")).expect("key"))
+                .expect("keypair");
+        assert_eq!(health["host_id"], key.host_id().expect("host ID"));
+        #[cfg(windows)]
+        {
+            let pid = std::process::id();
+            assert_eq!(
+                std::fs::read_to_string(home.join(DAEMON_PID_FILENAME))
+                    .expect("record")
+                    .trim(),
+                format!(
+                    "{pid}:{}",
+                    orbit_shim::windows_process_start(pid).expect("created")
+                )
+            );
+        }
         let mcp_token = std::fs::read_to_string(home.join("mcp-token")).expect("mcp token");
         let resp = reqwest::Client::new()
             .post(format!("http://{addr}/internal/shutdown"))

@@ -190,7 +190,7 @@ impl DaemonInstanceLockGuard {
         file.try_lock().map_err(|err| {
             let existing_pid = std::fs::read_to_string(home_dir.join(DAEMON_PID_FILENAME))
                 .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
+                .and_then(|s| s.trim().split(':').next()?.parse::<u32>().ok());
             anyhow::anyhow!(
                 "another orbit daemon instance is already running for {}{} ({err})",
                 home_dir.display(),
@@ -203,10 +203,18 @@ impl DaemonInstanceLockGuard {
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.flush();
         let pid_path = home_dir.join(DAEMON_PID_FILENAME);
-        if std::fs::write(&pid_path, format!("{}\n", std::process::id())).is_ok() {
-            #[cfg(unix)]
-            let _ = enforce_unix_permissions(&pid_path, 0o600);
-        }
+        let pid = std::process::id();
+        #[cfg(windows)]
+        let record = format!(
+            "{pid}:{}",
+            orbit_shim::windows_process_start(pid)
+                .ok_or_else(|| anyhow::anyhow!("cannot determine daemon start time"))?
+        );
+        #[cfg(not(windows))]
+        let record = pid.to_string();
+        let mut tmp = tempfile::NamedTempFile::new_in(home_dir)?;
+        writeln!(tmp, "{record}")?;
+        tmp.persist(pid_path)?;
         Ok(Self {
             _file: file,
             home_dir: home_dir.to_path_buf(),
@@ -281,6 +289,7 @@ pub(crate) fn build_http_router(runtime: Arc<DaemonRuntime>, web: Option<Router>
         ));
 
     let app = Router::new()
+        .route("/health", get(healthz_handler))
         .route("/healthz", get(healthz_handler))
         .route("/metrics", get(metrics_handler))
         .route("/ws", get(ws_handler))
@@ -383,6 +392,7 @@ pub async fn run_daemon_until_with_web(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let _instance_lock = DaemonInstanceLockGuard::acquire(&config.home_dir)?;
+    crate::browser::BrowserManager::sweep_stale_profiles_if_owner_dead(&config.home_dir);
     let persisted = DaemonPersistedConfig::load(&config.home_dir);
     let effective_relay = config.relay_url.or_else(|| persisted.relay_url.clone());
     let cleaned_sockets =

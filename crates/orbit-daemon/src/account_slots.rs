@@ -25,6 +25,7 @@ use orbit_providers::{detect_pi_wrapper_override, find_provider_executable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::task_router::RoutingSlotAvailability;
@@ -222,7 +223,7 @@ impl AccountSlotsManager {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn open_with_agy_override(home_dir: &Path, agy_exe: PathBuf) -> Arc<Self> {
         let loaded = load_accounts_file(home_dir).unwrap_or_default();
         Arc::new(Self {
@@ -1856,12 +1857,14 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     #[cfg(windows)]
-    crate::platform::harden_private_dir_best_effort(dir);
+    crate::platform::harden_private_dir(dir)?;
     Ok(())
 }
 
 fn load_accounts_file(home_dir: &Path) -> Option<PersistedAccountsFile> {
-    let raw = std::fs::read_to_string(home_dir.join(ACCOUNTS_CONFIG_FILE)).ok()?;
+    let path = home_dir.join(ACCOUNTS_CONFIG_FILE);
+    crate::platform::harden_private_file(&path).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<PersistedAccountsFile>(&raw).ok()
 }
 
@@ -1869,41 +1872,7 @@ fn save_accounts_file_atomic(home_dir: &Path, data: &PersistedAccountsFile) -> s
     ensure_private_dir(home_dir)?;
     let payload = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
     let target = home_dir.join(ACCOUNTS_CONFIG_FILE);
-    crate::platform::reject_link_or_reparse_point(&target)?;
-    let tmp = home_dir.join(format!(".accounts.json.tmp.{}", Uuid::new_v4().simple()));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        let _ = crate::platform::harden_private_file_logged(&tmp);
-    }
-
-    if let Err(err) = crate::platform::atomic_replace_file(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    crate::platform::write_private_file_atomic(&target, payload.as_bytes())
 }
 
 #[cfg(test)]

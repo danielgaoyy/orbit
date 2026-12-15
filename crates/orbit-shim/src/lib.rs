@@ -47,7 +47,9 @@ pub use private::{
     atomic_replace_file, harden_private_dir, harden_private_file, reject_if_symlink,
     strip_windows_verbatim_prefix,
 };
-pub use process::{pid_file_path, set_test_parent_pid_watchdog};
+pub use process::{is_pid_alive, pid_file_path, set_test_parent_pid_watchdog};
+#[cfg(windows)]
+pub use process::{windows_pid_confirmed_absent, windows_process_start};
 pub use sandbox::{SandboxProbeStatus, probe_sandbox_support};
 #[cfg(unix)]
 pub use transport::{MAX_UNIX_SOCKET_PATH_BYTES, validate_unix_socket_path_len};
@@ -102,6 +104,8 @@ pub async fn run_shim_with_bridge(
         })
         .collect::<Result<_, _>>()?;
     #[cfg(windows)]
+    spec.env.retain(|key, _| !sandbox::host_secret(key));
+    #[cfg(windows)]
     if spec
         .sandbox
         .as_ref()
@@ -109,13 +113,7 @@ pub async fn run_shim_with_bridge(
     {
         // Explicit Orbit session variables come from the daemon. Keep filtering
         // unrelated inherited secrets in the stdio and PTY command builders.
-        spec.env.retain(|k, _| {
-            let key = k.to_ascii_uppercase();
-            !matches!(
-                key.as_str(),
-                "TEMP" | "TMP" | "ORBIT_PAIRING_SECRET" | "ORBIT_RELAY_TOKEN" | "ORBIT_FLEET_TOKEN"
-            ) && (key.starts_with("ORBIT_") || !sandbox::sensitive_env(k))
-        });
+        spec.env.retain(|key, _| sandbox::allowed_session_env(key));
     }
     spec.env.extend(plan.env);
     if let Some(path) = plan.profile {

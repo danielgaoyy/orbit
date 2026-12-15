@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 #[cfg(windows)]
-pub(crate) use windows::native::dispatch;
+pub(crate) use windows::native::{dispatch, lifecycle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {
@@ -926,7 +926,9 @@ fn start_detached_pid_service(
     }
 
     let child = cmd.spawn()?;
-    write_pid(&pid_file, child.id())?;
+    if role != ServiceRole::Daemon {
+        write_pid(&pid_file, child.id())?;
+    }
     Ok(())
 }
 
@@ -975,7 +977,7 @@ pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
     }
     #[cfg(windows)]
     {
-        windows::native::verified_start(pid, None, expected_needles).is_some()
+        windows::native::discover(pid, expected_needles)
     }
 }
 

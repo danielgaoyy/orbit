@@ -4969,7 +4969,12 @@ openai     gpt-5-mini                128K     16K      no        yes
         std::fs::create_dir_all(dir.join("node_modules/@mariozechner/pi-coding-agent/dist"))
             .expect("mkdir");
         let node_exe = dir.join("node.exe");
-        let cli_js = dir.join("node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
+        let cli_js = dir
+            .join("node_modules")
+            .join("@mariozechner")
+            .join("pi-coding-agent")
+            .join("dist")
+            .join("cli.js");
         let pi_cmd = dir.join("pi.cmd");
         let raw_batch = dir.join("pi-raw.cmd");
         std::fs::write(&node_exe, "MZ").expect("write node.exe");

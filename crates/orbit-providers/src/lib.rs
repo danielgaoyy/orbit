@@ -3366,7 +3366,11 @@ mod capability_tests {
         std::fs::write(&pwsh_exe, "fake-pwsh").expect("write pwsh.exe");
 
         // 1. Standard npm cmd-shim (`claude.cmd`)
-        let claude_js = npm_dir.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        let claude_js = npm_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("cli.js");
         std::fs::write(&claude_js, "console.log('ok');").expect("write cli.js");
         let claude_cmd = npm_dir.join("claude.cmd");
         std::fs::write(
@@ -3409,7 +3413,14 @@ mod capability_tests {
         assert_eq!(checked[2], "Line 1\nLine 2\r\nLine 3");
 
         // 2. pnpm `.cmd` shim with `--no-warnings` and `.mjs` entry script
-        let pi_mjs = pnpm_dir.join("global/5/node_modules/@mariozechner/pi/dist/cli.mjs");
+        let pi_mjs = pnpm_dir
+            .join("global")
+            .join("5")
+            .join("node_modules")
+            .join("@mariozechner")
+            .join("pi")
+            .join("dist")
+            .join("cli.mjs");
         std::fs::write(&pi_mjs, "export {};").expect("write cli.mjs");
         let pi_cmd = pnpm_dir.join("pi.cmd");
         std::fs::write(
@@ -3656,7 +3667,7 @@ mod capability_tests {
         let npm_bin = tmp_local.join("npm_test");
         std::fs::create_dir_all(npm_bin.join("node_modules/claude")).expect("mkdir npm_test");
         let posix_shim = npm_bin.join("claude");
-        let js_entry = npm_bin.join("node_modules/claude/cli.js");
+        let js_entry = npm_bin.join("node_modules").join("claude").join("cli.js");
         let cmd_shim = npm_bin.join("claude.cmd");
         let node_bin = npm_bin.join("node.exe");
         std::fs::write(&posix_shim, "#!/bin/sh\nnode cli.js\n").expect("write posix shim");

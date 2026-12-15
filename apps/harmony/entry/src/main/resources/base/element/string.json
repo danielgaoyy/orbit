@@ -1614,7 +1614,7 @@
     },
     {
       "name": "briefing_openWorkerHint",
-      "value": "Click to open conversation · Cmd/Ctrl+Click to preview in side panel"
+      "value": "Click to open conversation · %s+Click to preview in side panel"
     },
     {
       "name": "briefing_otherActiveLabel",

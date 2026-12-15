@@ -2231,7 +2231,11 @@ mod tests {
         // Extensionless POSIX shim should be skipped in favor of `npm.cmd` -> `node.exe`
         fs::write(dir.join("npm"), "#!/bin/sh\n").expect("write posix npm");
         let node_exe = dir.join("node.exe");
-        let npm_cli_js = dir.join("node_modules/npm/bin/npm-cli.js");
+        let npm_cli_js = dir
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
         fs::write(&node_exe, "MZ").expect("write node.exe");
         fs::write(&npm_cli_js, "console.log('npm');").expect("write npm-cli.js");
         fs::write(

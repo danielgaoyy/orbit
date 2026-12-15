@@ -818,3 +818,16 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 模块验收中，Provider 库 301 项和 CLI `e2e_pitfall_regressions` 23 项通过，Provider 全目标严格 Clippy 通过。CLI 回归使用隔离的 `ORBIT_HOME` 和四个测试线程，测试程序用时 34.41 秒。
 
 在 x86_64 Linux GNU 上使用 Rust 1.100.1 和 `cargo build --release --locked -p orbit-cli --bin orbit` 构建 `e7e65105`。CLI 原始体积 53,934,400 字节，`gzip -n -9 -c` 为 18,561,457 字节，SHA-256 为 `3053fd03eedea2e97b69570fab7f718556614bc7a1e0d708c980283da99e9d32`。相对同版本 daemon 恢复里程碑的测量，分别增加 20,608 字节和 9,093 字节。全新 `ORBIT_HOME` 下的 `orbit doctor` 退出码为 0。设备内存、能耗和正式发布包留待相应平台验收。
+
+## 接手批次三十五 · Codex shim 启动与握手
+
+将账号目录启动锁、shim 启动、初始化握手及 RPC 响应读取集中到 `codex/launch.rs`。同一个 `CODEX_HOME` 在目录首次创建前后共用启动锁，独立槽位各用一把锁。新进程在写入 `initialize` 前预留 RPC 编号，并在 `initialized` 写入后释放启动锁。已有 shim 走重接路径。核对了会话启动、模型探测和 actor 打开线程的调用点。迁移后的函数体逐字一致，调整了两个内部函数的可见性和测试导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `88173093cb3f4b462991675884e9788c70e44066` | 1–245、733–1070、2335–2406、4921–4985、5133–5182、7795–7872 | 启动串行化、握手、打开线程、重接引导、模型探测启动与账号槽位锁测试 |
+| `crates/orbit-providers/src/codex/launch.rs` | `8e30ebf0e2873b17297dfeba4a7c72be8efbd115` | 1–259 | 对照迁移后的启动与初始响应处理 |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | 参数生成、权限模式、模型、Fast Mode 与 Plan |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `20e933fd67cd2138a093a2110548653c166eb1d8` | 1–228 | 启动参数、Fast Mode、分叉与恢复、Plan 退出 |
+
+驱动入口由 8,803 行降至 8,560 行，生产源码合计增加 16 行。Provider 库四线程 301 项、全目标严格 Clippy 和差异检查通过。线程打开的回退与 actor 的持久化状态恢复留在后续批次。

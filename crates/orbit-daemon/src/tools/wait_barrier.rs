@@ -183,14 +183,6 @@ fn clip_wait_response(raw: Option<String>, max_chars: usize) -> (Option<String>,
     }
 }
 
-fn timeline_ready_for_wait(
-    events: &[TimelineEvent],
-    min_settled_seq: Option<u64>,
-    saw_active: bool,
-) -> bool {
-    timeline_ready_for_idle_settlement(events, min_settled_seq, saw_active, true)
-}
-
 fn latest_non_streaming_assistant_text(events: &[TimelineEvent]) -> Option<String> {
     events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::AssistantMessage {
@@ -648,10 +640,12 @@ async fn evaluate_target(
                     state.saw_active = true;
                 } else {
                     let events = ec.backend.fetch_tail_timeline(&aid).await;
-                    if timeline_ready_for_wait(
+                    if timeline_ready_for_idle_settlement(
                         &events,
                         state.spec.min_settled_seq,
                         state.saw_active,
+                        true,
+                        ag.latest_seq,
                     ) {
                         let raw = ec.backend.completed_assistant_text(&aid, &events);
                         state.settled = Some(make("completed", None, raw, Vec::new()));

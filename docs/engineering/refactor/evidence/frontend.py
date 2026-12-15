@@ -61,6 +61,9 @@ def prepare_capture(root, output):
         if source.count(old) != 1:
             raise ValueError(f"Review changes to {script} before substituting {old!r}")
         source = source.replace(old, new)
+    # The temporary script runs outside the source tree.
+    chrome = script.with_name("chrome.mjs")
+    source = source.replace('from "./chrome.mjs"', f'from "{chrome.as_uri()}"')
     harness = output / "capture.mjs"
     harness.write_text(source)
     return harness

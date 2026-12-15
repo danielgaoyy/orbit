@@ -497,3 +497,89 @@ PR #267 的提交 `29c6e3b5` 四线程 Rust 全量 1,835 通过、0 失败、10 
 
 - 临时将旧版三个判定函数与新版并排运行。对用户提示、排队和已投递的代理消息、流式和最终回复、空闲、运行、失败、关闭共九种事件，枚举长度 0 到 4 的全部有序序列，序号从 1 开始。每条序列取 4 种基线（无、0、2、4）、3 种摘要序号（0、2、4）、两种活动标志，各比较 Idle 与终态的两种选项及远端三种终态和两种归档标志。7,381 组 × 240 次判断共 1,771,440 次，结果全部一致。临时旧实现与比较器已移除。
 - 移除比较器后 10 项订阅、19 项编排、23 项 Pitfall 和 8 项工作区同步测试通过，严格 workspace Clippy、doctor 通过。运行时 2,549 → 2,526 行，测试 1,176 行不变。无依赖、协议、存储或生成物变化。对照只覆盖上述有限的事件组合，长时间运行和真机指标仍待验证。
+
+## 接手批次十八 · Desktop 浏览器检查和展示截图
+
+PR #267 经六项必需检查、Windows、HarmonyOS 和范围检测后合入 `40c9fc72`。合并树与 `29c6e3b5` 一致。工作分支在 `7f59b2a0` 同步，代码树与批次十七一致。该批已另发 PR #268。
+
+Smoke 和展示脚本各有一份 Chrome 定位、静态服务、DevTools 连接、页面收尾与临时目录清理。取 Smoke 版本为共用实现，保留展示脚本启动 15 秒、单条命令 20 秒、隐藏滚动条，Smoke 仍为 45 秒、15 秒、保留滚动条。展示夹具继续供站点演示单独导入。测量脚本在临时目录复制展示脚本时解析共用模块的位置。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `apps/desktop/scripts/smoke-render.mjs` | `196907701fd42edbe4b65d9ca8a8f8295c8523af` | 1–27、1254–1974 | 与现版 1–27、1280–1725、1813–2016、2035–2105 分段逐字相同 |
+| `apps/desktop/scripts/smoke-render.mjs` | `fda7048b7162c65d757ea578b8c2edccb345deaf` | 1–27、1280–2105 | 服务器、浏览器、页面控制、七个场景及失败传播 |
+| `apps/desktop/scripts/capture-showcase-screenshots.mjs` | `5fce74fb765d00c06cf1e0fa02e3b26de9c9850b` | 1–65、2196–2632 | 独立构建、启动参数、两个主题与像素尺寸 |
+| `apps/desktop/scripts/build-docs-demo.mjs` | `fb975464277c10396c2722002996c30b420c980a` | 1–49 | 演示站构建与夹具引用 |
+| `scripts/ci-detect-changes.py` | `fd17ce73a1284890004a21f48ff36ca5574ffe6f` | 1–382 | 路径分类、版本更新例外与平台范围 |
+| `docs/engineering/refactor/evidence/frontend.py` | `183617eef6e5f8e4646e6b35f3a2488913fd6890` | 1–90 | 对照脚本的运行目录和输入、定帧和输出 |
+| `apps/desktop/scripts/chrome.mjs` | `6b990928ad7b292e7a5a6b2a69af424a0b2af7a4` | 1–401 | 静态服务、页面和浏览器生命周期，保留场景参数 |
+| `apps/desktop/scripts/smoke-render.mjs` | `9549f19ec080478427ccc7407e17c0cacfb00450` | 1–32、1260–1282、1378–1397、1591–1604、1704–1715 | 共享调用的首尾、检查汇总与退出 |
+| `apps/desktop/scripts/capture-showcase-screenshots.mjs` | `3d1c6155bfc210328a43ead371ae074c29353f01` | 14–44、2174–2200、2305–2345 | 夹具导出、独立构建、页面及截图选项 |
+| `docs/engineering/refactor/evidence/frontend.py` | `17e5e78fcf7a3aa7680a5577ba29673c892eeee5` | 43–78 | 临时脚本从候选树导入 Chrome 工具 |
+
+- 首次只做同轮比较，两主题基线与候选均相同。和历史留存 PNG 比对发现展示启动参数漏了 `--hide-scrollbars`。用同一份产物重跑旧脚本复现差异。恢复展示专用选项后连续两轮基线、候选、复拍全部与旧脚本逐字节一致，哈希同前端构建与视觉对照段。模拟回调抛错时错误向上传递，静态服务已关闭。
+- Node 22.22.0、Chrome 159.0.8154.59，Desktop 类型检查、599 项测试、生产构建、7 个场景（零控制台错误）、演示站桌面构建与脚本注入、两端 guard、版本与文档检查通过。Tauri 格式本地通过。本机缺 GTK 和 WebKitGTK 开发包，未本地编译 Tauri。主线 `40c9fc72` 的 macOS Tauri 格式、Clippy、测试通过（CI 49519997338），本批无原生源码修改。
+- 两份脚本原共 4,737 行，拆出共用实现后三份共 4,461 行，减少 276 行。测量脚本增加 3 行。无产品代码、依赖、生成物、视觉资产或 CI 门槛改动。仍需验证 Web 断网重载。
+
+
+## 接手批次十九 · Web PWA 断网启动
+
+PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生命周期抽取提交已重放到该合入点，当前为 `2584f4a8`。Desktop 与 Web 共用 Chrome/CDP 工具后，Web 仍缺少生产资源缓存和断网启动的浏览器检查。本批增加独立命令，并在 nightly WebAssembly 构建后执行它。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/web/scripts/offline-smoke.mjs` | `d2fa6df7481102f1cd166712d2edc1af17478881` | 1–114 | Online 与 Offline 页面快照、缓存 SHA-256、错误和服务清理 |
+| `apps/web/package.json` | `4bde467b5e34a526092220e89d8134022114815f` | 1–19 | Web 本地命令入口 |
+| `.github/workflows/nightly.yml` | `77b31144d30b4ae483d426ab17978150cc6a252c` | 61–81 | WebAssembly 构建与断网检查的顺序 |
+| `.github/workflows/nightly.yml` | `77b31144d30b4ae483d426ab17978150cc6a252c` | 1–19 | 触发条件、并发、权限与构建环境 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 独立 WASM 构建、工具版本和 Web 产物路径 |
+| `apps/web/vite.config.ts` | `e50896318db1f66094e8b30bf154c50b64de79d8` | 1–69 | 生产资源枚举、缓存清单和 Service Worker 内容生成 |
+| `apps/desktop/scripts/chrome.mjs` | `6b990928ad7b292e7a5a6b2a69af424a0b2af7a4` | 334–401 | 临时服务、Chrome、页面和 DevTools 的关闭顺序 |
+| `apps/web/public/sw.js` | `69ef150a561f52e870248abdfcc007ae265daa03` | 1–37 | 安装预缓存、版本清理、根导航和同源 GET 缓存命中 |
+| `apps/web/src/main.tsx` | `c5743c841b396c7f155b93c838d102d8ae1847ab` | 1–117 | WASM 初始化、配对 UI、二维码输入与生产 Service Worker 注册 |
+| `docs/engineering/testing-and-ci.md` | `1565768fa6add7e242afdd69297f8cb5680c6a1c` | 1–117 | 离线检查运行方法、nightly 任务与覆盖范围 |
+
+- 运行 `node apps/web/scripts/build.mjs` 后，再以工作流使用的 `npm run test:offline --prefix apps/web` 验证。Chrome 在线启动并完成 Service Worker 预缓存后，脚本关闭静态服务器、确认该地址已不可达、启用浏览器离线网络并重新加载。配对页和二维码输入仍显示，单一版本缓存含 102 项，WASM 为 12,923,638 字节，在线与离线 SHA-256 相同（`c634c7399b7b…`），无页面异常或 `console.error`。
+- Desktop `npm test` 为 600/600 通过，生产构建通过，7 个 Chrome Smoke 场景全部通过且 `consoleErrors=0`，展示站桌面构建通过。文档索引、版本同步、Desktop guard、JS 语法和 `git diff --check` 通过。
+- 本地 Chrome 验证通过。PR 的必需检查仍需由 GitHub 执行，nightly Web 任务尚未在 GitHub 运行。构建输出包含当前已有的大型 bundle 提示和 `wasm-bindgen` 缺少 `target_features` 提示，构建及离线行为均成功。
+- 新增 114 行测试脚本、一个 Web npm 命令和一个 nightly 步骤，无运行时依赖、协议或存储格式变化。
+
+## 上游增量 · v0.15.27 与浏览器检查合入
+
+审阅 `7991ee3b..7ee57659` 的版本及发布说明变更。版本同步检查通过，16 个受约束的文件均对应 v0.15.27（构建号 15027）。PR #271 的六项必需检查及变更范围检测通过，五项平台检查按范围跳过。该 PR 于 2026 年 12 月 15 日合入 `a92a960a`，本批从该提交创建独立工作树。Nightly 的 Web 断网步骤已有本地 Chrome 结果，GitHub 执行结果仍待确认。
+
+| 文件 | 改前 blob 与实读行 | 改后 blob 与实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `b29cd7421ea20cf12eb5c947cd434614e4e02127` · — | `29a07ab71e35299724332617e1f337a1931f1a2d` · 13–24 |
+| `Cargo.lock` | `5b935e96f1fab2953bf93836d82daa99a7551df9` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 | `24c832028a992a4800e4bf3c66057e15172bfb47` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 |
+| `Cargo.toml` | `ab45519689ec9acc8bda9a32336774e5cf88c190` · 24 | `9f072b6360d9369f17414addaa8e03071192b113` · 24 |
+| `apps/android/app/build.gradle.kts` | `f9ac46d4cc48e135e33b413dfbef07fa597cf4a6` · 49–50 | `6b90f61717876376ec308fa960487060fdfb75ee` · 49–50 |
+| `apps/desktop/package-lock.json` | `3c62ef3267a26cda01f7ce9897d4a0f13f6bb9be` · 3、9 | `0730ee81fa16d331179346820cfb48fd8755e0ec` · 3、9 |
+| `apps/desktop/package.json` | `885840c82ddd621c068108f75122740c3cf39fcd` · 4 | `8779fde8b8bf91e58d57173f9f20c725e60fa92b` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `fda7048b7162c65d757ea578b8c2edccb345deaf` · 79、213、215 | `13e3062e2f991a2bfa74e7c714d93dbd6b6fffe3` · 79、213、215 |
+| `apps/desktop/src-tauri/Cargo.lock` | `97c363a77d6e5a59757dd884010d455f7e79aef3` · 3250、3279、3300、3328、3340、3361、3378、3394 | `6f9c191ba382a049073df5f00501fe69b7e1df33` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `8dda09d000880a9832577e60c42d027d70899260` · 3 | `7f01fad926ab27b582ed422d80e0765f057fa55c` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `8db2024362f004e53b23662fd72da4da112ba8a1` · 4 | `142aa3e85ce40388dcad40fe01672dbfeea6242d` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `01c327d73b060f2d16c0b7b031adb87381f9749d` · 49 | `a2bb3ef33659175d726c8f6710777b3085761a6f` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `4ead211bd6ce3abaf6a9ffdf740cc993e2568381` · 783 | `aca06e01cbc4e195ca1c5b85b30f690ee9615258` · 783 |
+| `apps/docs/package-lock.json` | `d347d26b5f6ce6556e48b812c9a6ae7fac20165f` · 3、9 | `2ba02a34f3bcbb98df44c416b4a8d42b9bf5ddb4` · 3、9 |
+| `apps/docs/package.json` | `542a5c76273c5201fe3587a7e719fb6796794f2f` · 4 | `083555538242676d49b85037139b4065789466df` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `2347bd5dc72bef944f6ead421a7ff25744801f2a` · 3 | `1cb49f5f9173d7776c0ac88b7bc42d2233498681` · 3 |
+| `apps/harmony/AppScope/app.json5` | `726d0a05fe8f0941f2d29f423ef1e6b791f5d8cb` · 5–6 | `c31f2471119a8025589983a93009c0f814086c09` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `da981274cacafcd6bc03a79bdea24f4efd50822b` · 10556 | `5a2262947abfcef5c869a3fc5e4eddcf0dcd4123` · 10556 |
+| `apps/ios/project.yml` | `daa25b40db7dd6752e02ae7612b14d0155f7a41e` · 13–14 | `74458349ebd420c6c67d63540b7dfe9898904321` · 13–14 |
+
+## 接手批次二十 · Daemon 事件处理和退出收尾
+
+`driver_supervisor.rs` 同时负责启动、冷重接和运行中的事件处理。将同一代际的事件消费任务及其上下文移到 `driver_supervisor/ingest_loop.rs`，启动入口继续初始化游标和延迟提交状态。事件队列按原顺序写入，SQLite 游标继续受持久化结果和代际检查约束，退出时先清理活动状态再通知等待者。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1–1590、3436–3724 | 启动与重接入口、回执补查、初步日志校验、游标及退出收尾 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `be7742126e65a3a4d40a333658baea7ca402b9ae` | 1–1389、3235–3253 | 模块入口及原调用位置对照 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/ingest_loop.rs` | `16f7e26c342343c5c15ee00818548eb0dbf45810` | 1–480 | 代际上下文、事件消费、游标推进、退出与通知 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 2306–2499 | 流式合并、来源序号、帧边界与先后顺序 |
+
+- 两处迁移的函数体和注释逐行一致。主文件 3,724 → 3,253 行，新增子模块 480 行，两文件合计增加 9 行。
+- 四线程定向测试 13 项通过，涵盖自然退出排空、代际游标、重接、繁忙会话输入、流式合并和有积压时的回放。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
+- 冷重接的缺口处理、SQLite 快照和恢复仍待审阅。本批的发布包体积与实机能耗未测。

@@ -323,9 +323,81 @@ fn add_dir_to_windows_user_path(bin_dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallCliResult {
+    /// "installed_and_added_to_path" | "already_on_path" | "installed_manual_path_required"
+    pub status: String,
+    pub installed_path: String,
+    pub bin_dir: String,
+    pub added_to_path: bool,
+    pub already_on_path: bool,
+    pub restart_shell_required: bool,
+    pub message: String,
+}
+
+pub fn build_install_cli_result(
+    bin_path: &Path,
+    bin_dir: &Path,
+    is_windows: bool,
+    added_to_path: bool,
+    already_on_path: bool,
+) -> InstallCliResult {
+    let installed_path = bin_path.display().to_string();
+    let bin_dir_str = bin_dir.display().to_string();
+    if is_windows {
+        if added_to_path {
+            InstallCliResult {
+                status: "installed_and_added_to_path".to_string(),
+                message: format!(
+                    "Installed orbit CLI at {installed_path} and added {bin_dir_str} to user PATH (open a new terminal to use `orbit`)."
+                ),
+                installed_path,
+                bin_dir: bin_dir_str,
+                added_to_path: true,
+                already_on_path: false,
+                restart_shell_required: true,
+            }
+        } else {
+            InstallCliResult {
+                status: "already_on_path".to_string(),
+                message: format!(
+                    "Orbit CLI is ready at {installed_path} and {bin_dir_str} is already on user PATH."
+                ),
+                installed_path,
+                bin_dir: bin_dir_str,
+                added_to_path: false,
+                already_on_path: true,
+                restart_shell_required: false,
+            }
+        }
+    } else if already_on_path {
+        InstallCliResult {
+            status: "already_on_path".to_string(),
+            message: format!("Orbit CLI is installed at {installed_path} and already on PATH."),
+            installed_path,
+            bin_dir: bin_dir_str,
+            added_to_path: false,
+            already_on_path: true,
+            restart_shell_required: false,
+        }
+    } else {
+        InstallCliResult {
+            status: "installed_manual_path_required".to_string(),
+            message: format!(
+                "Installed orbit CLI at {installed_path}. Add `export PATH=\"$HOME/.local/bin:$PATH\"` to your shell profile if not already present."
+            ),
+            installed_path,
+            bin_dir: bin_dir_str,
+            added_to_path: false,
+            already_on_path: false,
+            restart_shell_required: false,
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn install_cli_to_path() -> Result<String, String> {
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
+pub async fn install_cli_to_path() -> Result<InstallCliResult, String> {
+    tokio::task::spawn_blocking(move || -> Result<InstallCliResult, String> {
         ensure_bundled_sidecar_installed()?;
         let bin_path = local_cli_binary_path()
             .ok_or_else(|| "Unable to resolve user home directory for orbit CLI".to_string())?;
@@ -342,19 +414,9 @@ pub async fn install_cli_to_path() -> Result<String, String> {
         #[cfg(target_os = "windows")]
         {
             let added = add_dir_to_windows_user_path(bin_dir)?;
-            if added {
-                Ok(format!(
-                    "Installed orbit CLI at {} and added {} to user PATH (open a new terminal to use `orbit`).",
-                    bin_path.display(),
-                    bin_dir.display()
-                ))
-            } else {
-                Ok(format!(
-                    "Orbit CLI is ready at {} and {} is already on user PATH.",
-                    bin_path.display(),
-                    bin_dir.display()
-                ))
-            }
+            Ok(build_install_cli_result(
+                &bin_path, bin_dir, true, added, !added,
+            ))
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -362,17 +424,9 @@ pub async fn install_cli_to_path() -> Result<String, String> {
             let on_path = std::env::var("PATH")
                 .ok()
                 .is_some_and(|p| path_entries_contain_dir(&p, bin_dir, false));
-            if on_path {
-                Ok(format!(
-                    "Orbit CLI is installed at {} and already on PATH.",
-                    bin_path.display()
-                ))
-            } else {
-                Ok(format!(
-                    "Installed orbit CLI at {}. Add `export PATH=\"$HOME/.local/bin:$PATH\"` to your shell profile if not already present.",
-                    bin_path.display()
-                ))
-            }
+            Ok(build_install_cli_result(
+                &bin_path, bin_dir, false, false, on_path,
+            ))
         }
     })
     .await
@@ -580,8 +634,8 @@ pub fn windows_webview2_hardening_init_script() -> &'static str {
     var key = e.key || '';
     if (e.isComposing || key === 'Process' || e.keyCode === 229) return;
     var lower = key.toLowerCase();
-    var ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey;
-    var altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
+    var ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+    var altOnly = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
     var target = e.target;
     var inXterm = target && target.nodeType === 1 && typeof target.closest === 'function' && !!target.closest('.xterm');
 
@@ -688,6 +742,8 @@ mod tests {
             "e.isComposing",
             "key === 'Process'",
             "e.keyCode === 229",
+            "e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey",
+            "e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey",
             "__orbitDesktopGuardsActive",
             "F5",
             "F7",
@@ -700,6 +756,55 @@ mod tests {
                 js.contains(token),
                 "hardening script missing guard for {token}"
             );
+        }
+    }
+
+    #[test]
+    fn install_cli_result_emits_structured_status_for_all_variants() {
+        let win_bin = Path::new(r"C:\Users\Alice\.local\bin\orbit.exe");
+        let win_dir = Path::new(r"C:\Users\Alice\.local\bin");
+        let win_added = build_install_cli_result(win_bin, win_dir, true, true, false);
+        assert_eq!(win_added.status, "installed_and_added_to_path");
+        assert!(win_added.added_to_path);
+        assert!(!win_added.already_on_path);
+        assert!(win_added.restart_shell_required);
+        assert_eq!(win_added.installed_path, win_bin.display().to_string());
+        assert_eq!(win_added.bin_dir, win_dir.display().to_string());
+        assert!(!win_added.message.is_empty());
+
+        let win_already = build_install_cli_result(win_bin, win_dir, true, false, true);
+        assert_eq!(win_already.status, "already_on_path");
+        assert!(!win_already.added_to_path);
+        assert!(win_already.already_on_path);
+        assert!(!win_already.restart_shell_required);
+
+        let unix_bin = Path::new("/home/alice/.local/bin/orbit");
+        let unix_dir = Path::new("/home/alice/.local/bin");
+        let unix_already = build_install_cli_result(unix_bin, unix_dir, false, false, true);
+        assert_eq!(unix_already.status, "already_on_path");
+        assert!(!unix_already.added_to_path);
+        assert!(unix_already.already_on_path);
+        assert!(!unix_already.restart_shell_required);
+
+        let unix_manual = build_install_cli_result(unix_bin, unix_dir, false, false, false);
+        assert_eq!(unix_manual.status, "installed_manual_path_required");
+        assert!(!unix_manual.added_to_path);
+        assert!(!unix_manual.already_on_path);
+        assert!(!unix_manual.restart_shell_required);
+        assert_eq!(unix_manual.installed_path, "/home/alice/.local/bin/orbit");
+        assert_eq!(unix_manual.bin_dir, "/home/alice/.local/bin");
+
+        let json = serde_json::to_value(&unix_manual).expect("serialize InstallCliResult");
+        for key in [
+            "status",
+            "installed_path",
+            "bin_dir",
+            "added_to_path",
+            "already_on_path",
+            "restart_shell_required",
+            "message",
+        ] {
+            assert!(json.get(key).is_some(), "missing JSON field {key}");
         }
     }
 }

@@ -200,7 +200,7 @@ pub fn run() {
 
     #[cfg(all(target_os = "windows", not(debug_assertions)))]
     let builder = builder.plugin(
-        tauri::plugin::Builder::new("orbit-webview2-hardening")
+        tauri::plugin::Builder::<_, ()>::new("orbit-webview2-hardening")
             .js_init_script(shell_prefs::windows_webview2_hardening_init_script())
             .build(),
     );
@@ -735,5 +735,13 @@ mod tests {
         tray::set_tray_available_for_test(true);
         assert!(tray::is_tray_available());
         tray::set_tray_available_for_test(false);
+    }
+
+    #[test]
+    fn webview2_hardening_plugin_builder_typechecks() {
+        let _plugin: tauri::plugin::TauriPlugin<tauri::Wry, ()> =
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("orbit-webview2-hardening")
+                .js_init_script(shell_prefs::windows_webview2_hardening_init_script())
+                .build();
     }
 }

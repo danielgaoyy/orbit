@@ -363,14 +363,30 @@ pub(super) mod native {
         }
         format!("{TASK_PREFIX}{sid}-{short}")
     }
-    pub fn lifecycle(action: &str, install: &Path) -> anyhow::Result<()> {
+    pub fn lifecycle(action: &str, install: Option<&Path>) -> anyhow::Result<()> {
         use std::io::Write;
-        anyhow::ensure!(install.is_absolute(), "expected absolute install directory");
-        let exe = orbit_shim::strip_windows_verbatim_prefix(install).join("orbit.exe");
-        let sid = sid()?;
-        let stable = super::super::resolve_user_home()
-            .ok_or_else(|| anyhow::anyhow!("missing profile"))?
-            .join(".local/bin/orbit.exe");
+        let is_dev_check = action == "dev-check";
+        if !is_dev_check {
+            anyhow::ensure!(
+                matches!(action, "migrate" | "uninstall-cleanup"),
+                "unknown lifecycle action"
+            );
+        }
+        let exe = if is_dev_check {
+            PathBuf::new()
+        } else {
+            let install =
+                install.ok_or_else(|| anyhow::anyhow!("--install-dir is required for {action}"))?;
+            anyhow::ensure!(install.is_absolute(), "expected absolute install directory");
+            orbit_shim::strip_windows_verbatim_prefix(install).join("orbit.exe")
+        };
+        let stable = if is_dev_check {
+            PathBuf::new()
+        } else {
+            super::super::resolve_user_home()
+                .ok_or_else(|| anyhow::anyhow!("missing profile"))?
+                .join(".local/bin/orbit.exe")
+        };
         let script = include_str!("lifecycle.ps1");
         let invoke = |mode: &str, name: &str, xml: &str| -> anyhow::Result<Vec<u8>> {
             let mut child = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
@@ -397,17 +413,14 @@ pub(super) mod native {
             );
             Ok(out.stdout)
         };
-        if action == "dev-check" {
+        if is_dev_check {
             let out = invoke(action, "", "")?;
             let result = std::str::from_utf8(&out)?.trim();
             anyhow::ensure!(matches!(result, "dev" | "prod"), "invalid dev-check result");
             println!("{result}");
             return Ok(());
         }
-        anyhow::ensure!(
-            matches!(action, "migrate" | "uninstall-cleanup"),
-            "unknown lifecycle action"
-        );
+        let sid = sid()?;
         let tasks: Vec<[String; 3]> = serde_json::from_slice(&invoke("list", "", "")?)?;
         let mut staged = false;
         for [name, principal, xml] in tasks {

@@ -65,7 +65,7 @@ pub enum DaemonAction {
         #[arg(value_parser=["migrate","uninstall-cleanup","dev-check"])]
         action: String,
         #[arg(long)]
-        install_dir: PathBuf,
+        install_dir: Option<PathBuf>,
     },
     /// Install & start (or restart) `orbit daemon` in the background (systemd / launchd / daemon).
     Up {
@@ -207,7 +207,7 @@ pub async fn cmd_daemon(
         Some(DaemonAction::WindowsLifecycle {
             action,
             install_dir,
-        }) => crate::service::lifecycle(&action, &install_dir)?,
+        }) => crate::service::lifecycle(&action, install_dir.as_deref())?,
         None => {
             let persisted = DaemonPersistedConfig::load(&home_dir);
             let effective_listen = listen

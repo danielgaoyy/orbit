@@ -1,13 +1,11 @@
 //! Native Rust driver for OpenAI Codex (`codex app-server` JSON-RPC 2.0 + `~/.codex/auth.json` Wham Usage).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 
-use chrono::Utc;
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ProviderKind,
-    ProviderSubagentDescriptor, ProviderSubagentStatus, ReasoningEffort, SessionMode,
-    TimelinePayload, ToolCallDetail, ToolCallStatus,
+    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, ProviderSubagentStatus,
+    ReasoningEffort, SessionMode,
 };
 use orbit_shim::ShimFrame;
 use serde_json::{Value, json};
@@ -55,84 +53,9 @@ use permissions::{
     handle_codex_server_request,
 };
 use requests::build_codex_turn_start_params;
-use tools::{
-    build_codex_file_change_detail, codex_shell_detail, map_codex_item_status, truncate_str,
-};
+use subagents::CodexCollabSubagentTracker;
 pub use transfer::{CodexTransferReport, transfer_codex_rollout};
 use usage::CodexTurnUsageTracker;
-
-#[derive(Debug, Default)]
-struct CodexCollabSubagentTracker {
-    live_replies: HashSet<String>,
-    running_subagents: HashMap<String, ProviderSubagentDescriptor>,
-    settled: crate::driver::ToolCallCache<ProviderSubagentDescriptor>,
-    messages: crate::driver::ToolCallCache<String>,
-    pending_reads: crate::driver::ToolCallCache<String>,
-}
-
-impl CodexCollabSubagentTracker {
-    fn track(&mut self, desc: &ProviderSubagentDescriptor) {
-        if desc.status == ProviderSubagentStatus::Running {
-            self.settled.remove(&desc.subagent_id);
-            self.running_subagents
-                .insert(desc.subagent_id.clone(), desc.clone());
-        } else {
-            self.running_subagents.remove(&desc.subagent_id);
-            self.settled.insert(desc.subagent_id.clone(), desc.clone());
-        }
-    }
-
-    async fn settle_orphaned_placeholders(
-        &mut self,
-        item_id: &str,
-        resolved_ids: &[String],
-        terminal: ProviderSubagentStatus,
-        evt_tx: &mpsc::Sender<DriverEvent>,
-    ) {
-        // Only the item ID itself is a placeholder. A partial wait result
-        // must not settle real receivers missing from the final state map.
-        if !resolved_ids.iter().any(|id| id == item_id)
-            && let Some(mut desc) = self.running_subagents.remove(item_id)
-        {
-            desc.status = terminal;
-            desc.updated_at = Utc::now();
-            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-        }
-    }
-
-    async fn settle_all_running(
-        &mut self,
-        terminal: ProviderSubagentStatus,
-        evt_tx: &mpsc::Sender<DriverEvent>,
-    ) {
-        self.live_replies.clear();
-        self.messages.clear();
-        if self.running_subagents.is_empty() {
-            return;
-        }
-        let now = Utc::now();
-        let drained: Vec<ProviderSubagentDescriptor> =
-            self.running_subagents.drain().map(|(_, v)| v).collect();
-        for mut desc in drained {
-            desc.status = terminal;
-            desc.updated_at = now;
-            self.track(&desc);
-            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
-        }
-    }
-}
-
-fn map_codex_collab_agent_status(raw: &str) -> ProviderSubagentStatus {
-    match raw {
-        "pendingInit" | "running" => ProviderSubagentStatus::Running,
-        "completed" => ProviderSubagentStatus::Completed,
-        "errored" | "failed" => ProviderSubagentStatus::Failed,
-        "interrupted" | "shutdown" | "notFound" | "canceled" | "cancelled" => {
-            ProviderSubagentStatus::Canceled
-        }
-        _ => ProviderSubagentStatus::Completed,
-    }
-}
 
 /// Preserves an actively running foreground turn while cold-reattach replays unconfirmed frames
 /// from an earlier settled historical turn (R20-04).
@@ -1769,16 +1692,7 @@ async fn handle_codex_stdout_line(
     } else if let Some(rid) = rpc_id
         && method.is_none()
     {
-        if let Some(child) = state
-            .collab_subagents
-            .pending_reads
-            .complete(&rid.to_string())
-        {
-            // Optional history reads never affect turn delivery or surface as parent errors.
-            state
-                .collab_subagents
-                .receive_items(&child, &val, &state.evt_tx)
-                .await;
+        if state.receive_subagent_items(rid, &val).await {
             return true;
         }
         let rpc_key = crate::driver::RpcId::Num(rid as i64).as_key();
@@ -2103,6 +2017,7 @@ mod tests {
     use super::*;
     use crate::codex::launch::codex_startup_mutex_for;
     use crate::driver::PromptOrigin;
+    use orbit_protocol::ProviderKind;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;

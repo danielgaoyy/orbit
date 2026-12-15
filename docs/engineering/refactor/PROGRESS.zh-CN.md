@@ -913,3 +913,16 @@ Claude Code 驱动的 PR #276 于 2026-12-15 13:45 UTC 合入 `main` 的 `113810
 | `crates/orbit-providers/src/codex/notifications.rs` | `502b5ef5004dd4c71f97aa1255a1d3b11c8cf6d6` | 1–696 | 迁移定义对照及依赖 |
 
 驱动入口由 6,312 行降至 5,639 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，包含重接片段去重、审批取消、回合兜底和子线程结算。
+
+## 接手批次四十三 · Codex 子线程状态与回填
+
+将子线程状态、旧版协作工具事件和历史补读归入现有的 `codex/subagents.rs`。核对显式父子关系、占位项结算、同名消息隔离、历史回复晚于实时输出时的优先级，以及可选历史 RPC 与主回合响应的分流。既有事件字段和顺序保持一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `2c9999af8bbff5ecbecb47882e027925535efd2e` | 62–151、1765–1789 | 状态所有者、占位项、终态和历史响应入口 |
+| `crates/orbit-providers/src/codex/notifications.rs` | `502b5ef5004dd4c71f97aa1255a1d3b11c8cf6d6` | 409–560 | 旧版协作工具的关联、消息和状态映射 |
+| `crates/orbit-providers/src/codex/subagents.rs` | `168acaf147f56d633727392f69a712ecdd49aca7` | 1–529 | 子线程识别、转发、补读和两项回归测试 |
+| `crates/orbit-providers/src/codex/subagents.rs` | `379c50297d4449dc77d5aabf1bc08d6f5207d737` | 21–145、224–383 | 核对迁移后的状态、分流和旧版工具处理 |
+
+驱动入口由 5,639 行降至 5,554 行。首次严格 Clippy 报告入口残留的未使用导入，移除后复跑 Provider 库四线程 301 项和全目标严格 Clippy，均通过。

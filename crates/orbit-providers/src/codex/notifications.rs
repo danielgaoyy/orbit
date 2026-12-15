@@ -3,18 +3,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use orbit_protocol::{
-    AgentStatus, ProviderKind, ProviderSubagentStatus, SessionMode, TimelinePayload,
-    ToolCallDetail, ToolCallStatus,
-};
+use orbit_protocol::{AgentStatus, ProviderSubagentStatus, SessionMode, ToolCallDetail};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::subagents::CodexCollabSubagentTracker;
 use super::tools::{
     build_codex_file_change_detail, codex_shell_detail, map_codex_item_status, truncate_str,
 };
 use super::usage::CodexTurnUsageTracker;
-use super::{CodexCollabSubagentTracker, map_codex_collab_agent_status};
 use crate::driver::DriverEvent;
 
 #[derive(Debug, Clone)]
@@ -412,150 +409,15 @@ pub(super) async fn handle_codex_notification(
                         .await;
                 }
                 "collabAgentToolCall" | "CollabAgentToolCall" => {
-                    let mut receiver_ids: Vec<String> = item
-                        .get("receiverThreadIds")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToOwned::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if receiver_ids.is_empty()
-                        && let Some(single) = item
-                            .get("receiverThreadId")
-                            .or_else(|| item.get("threadId"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        receiver_ids.push(single.to_string());
-                    }
-                    let title = item
-                        .get("prompt")
-                        .or_else(|| item.get("tool"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| truncate_str(s, 72))
-                        .unwrap_or_else(|| "Codex Subagent".to_string());
-                    let raw_item_status = item.get("status").and_then(|v| v.as_str());
-                    let st = map_codex_item_status(raw_item_status, is_done);
-                    let default_pstatus = if raw_item_status == Some("interrupted") {
-                        ProviderSubagentStatus::Canceled
-                    } else {
-                        match st {
-                            ToolCallStatus::Running => ProviderSubagentStatus::Running,
-                            ToolCallStatus::Completed => ProviderSubagentStatus::Completed,
-                            ToolCallStatus::Failed | ToolCallStatus::Denied => {
-                                ProviderSubagentStatus::Failed
-                            }
-                        }
-                    };
-                    let model_opt = item
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    // Receiver IDs can arrive before their states. A successful spawn
-                    // completes the tool, not the new thread.
-                    let states = item.get("agentsStates").and_then(Value::as_object);
-                    let mut resolved_ids = receiver_ids;
-                    if let Some(states) = states {
-                        for id in states.keys() {
-                            if !id.trim().is_empty() && !resolved_ids.contains(id) {
-                                resolved_ids.push(id.clone());
-                            }
-                        }
-                    }
-                    resolved_ids.retain(|id| id != expected_thread_id);
-                    if resolved_ids.is_empty() {
-                        resolved_ids.push(item_id.clone());
-                    }
-                    for tid in &resolved_ids {
-                        let state = states.and_then(|map| map.get(tid));
-                        let mut desc = collab_subagents.descriptor(parent_agent_id, tid);
-                        if desc.title == "Codex Subagent" || item["tool"] == "spawnAgent" {
-                            desc.title = title.clone();
-                        }
-                        if model_opt.is_some() {
-                            desc.model.clone_from(&model_opt);
-                        }
-                        desc.status = state
-                            .and_then(|s| s["status"].as_str())
-                            .map(map_codex_collab_agent_status)
-                            .unwrap_or(
-                                if item["tool"] == "spawnAgent"
-                                    && tid != &item_id
-                                    && st == ToolCallStatus::Completed
-                                {
-                                    desc.status
-                                } else {
-                                    default_pstatus
-                                },
-                            );
-                        collab_subagents.publish(desc, evt_tx).await;
-                        let message = match state {
-                            Some(state) => state["message"]
-                                .as_str()
-                                .map(|msg| (format!("codex_sub_{item_id}_{tid}"), msg)),
-                            None if is_done && states.is_none_or(|m| m.is_empty()) => {
-                                item["result"]
-                                    .as_str()
-                                    .map(|msg| (format!("codex_sub_{item_id}"), msg))
-                            }
-                            _ => None,
-                        };
-                        if let Some((id, msg)) = message.filter(|(_, msg)| !msg.trim().is_empty()) {
-                            let _ = evt_tx
-                                .send(DriverEvent::ProviderSubagentTimeline {
-                                    subagent_id: tid.clone(),
-                                    payload: TimelinePayload::AssistantMessage {
-                                        item_id: id,
-                                        text: msg.to_owned(),
-                                        streaming: false,
-                                    },
-                                    dedupe_key: None,
-                                })
-                                .await;
-                        }
-                    }
-
-                    if is_done {
-                        let orphan_terminal = if default_pstatus == ProviderSubagentStatus::Running
-                        {
-                            ProviderSubagentStatus::Completed
-                        } else {
-                            default_pstatus
-                        };
-                        collab_subagents
-                            .settle_orphaned_placeholders(
-                                &item_id,
-                                &resolved_ids,
-                                orphan_terminal,
-                                evt_tx,
-                            )
-                            .await;
-                    }
-
-                    let primary_child_id =
-                        resolved_ids.first().filter(|id| *id != &item_id).cloned();
-                    let _ = evt_tx
-                        .send(DriverEvent::ToolCall {
-                            call_id: item_id,
-                            status: st,
-                            detail: ToolCallDetail::Subagent {
-                                child_agent_id: primary_child_id,
-                                role: "Codex Subagent".into(),
-                                prompt_preview: title,
-                                provider: Some(ProviderKind::Codex),
-                                model: model_opt.as_deref().map(ToOwned::to_owned),
-                                error_preview: None,
-                            },
-                            background_task: None,
-                        })
+                    collab_subagents
+                        .legacy_tool_call(
+                            parent_agent_id,
+                            expected_thread_id,
+                            item_id,
+                            item,
+                            is_done,
+                            evt_tx,
+                        )
                         .await;
                 }
                 "contextCompaction" | "ContextCompaction" => {

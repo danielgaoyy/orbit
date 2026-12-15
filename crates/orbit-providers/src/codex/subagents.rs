@@ -1,15 +1,95 @@
 //! Native Codex threads share the parent's app-server connection. Only explicit
 //! lineage or a parent activity item authorizes routing a different thread here.
 
-use super::{
-    CodexActorState, CodexCollabSubagentTracker, CodexNotificationOutcome, DriverEvent,
-    ProviderKind, ProviderSubagentDescriptor, ProviderSubagentStatus, TimelinePayload,
-    ToolCallDetail, ToolCallStatus, build_codex_file_change_detail, codex_shell_detail,
-    map_codex_item_status, truncate_str,
-};
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
+use orbit_protocol::{
+    ProviderKind, ProviderSubagentDescriptor, ProviderSubagentStatus, TimelinePayload,
+    ToolCallDetail, ToolCallStatus,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use super::CodexActorState;
+use super::notifications::CodexNotificationOutcome;
+use super::tools::{
+    build_codex_file_change_detail, codex_shell_detail, map_codex_item_status, truncate_str,
+};
+use crate::driver::DriverEvent;
+
+#[derive(Debug, Default)]
+pub(super) struct CodexCollabSubagentTracker {
+    live_replies: HashSet<String>,
+    running_subagents: HashMap<String, ProviderSubagentDescriptor>,
+    settled: crate::driver::ToolCallCache<ProviderSubagentDescriptor>,
+    messages: crate::driver::ToolCallCache<String>,
+    pending_reads: crate::driver::ToolCallCache<String>,
+}
+
+impl CodexCollabSubagentTracker {
+    fn track(&mut self, desc: &ProviderSubagentDescriptor) {
+        if desc.status == ProviderSubagentStatus::Running {
+            self.settled.remove(&desc.subagent_id);
+            self.running_subagents
+                .insert(desc.subagent_id.clone(), desc.clone());
+        } else {
+            self.running_subagents.remove(&desc.subagent_id);
+            self.settled.insert(desc.subagent_id.clone(), desc.clone());
+        }
+    }
+
+    async fn settle_orphaned_placeholders(
+        &mut self,
+        item_id: &str,
+        resolved_ids: &[String],
+        terminal: ProviderSubagentStatus,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        // Only the item ID itself is a placeholder. A partial wait result
+        // must not settle real receivers missing from the final state map.
+        if !resolved_ids.iter().any(|id| id == item_id)
+            && let Some(mut desc) = self.running_subagents.remove(item_id)
+        {
+            desc.status = terminal;
+            desc.updated_at = Utc::now();
+            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+        }
+    }
+
+    pub(super) async fn settle_all_running(
+        &mut self,
+        terminal: ProviderSubagentStatus,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        self.live_replies.clear();
+        self.messages.clear();
+        if self.running_subagents.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let drained: Vec<ProviderSubagentDescriptor> =
+            self.running_subagents.drain().map(|(_, v)| v).collect();
+        for mut desc in drained {
+            desc.status = terminal;
+            desc.updated_at = now;
+            self.track(&desc);
+            let _ = evt_tx.send(DriverEvent::ProviderSubagentUpsert(desc)).await;
+        }
+    }
+}
+
+fn map_codex_collab_agent_status(raw: &str) -> ProviderSubagentStatus {
+    match raw {
+        "pendingInit" | "running" => ProviderSubagentStatus::Running,
+        "completed" => ProviderSubagentStatus::Completed,
+        "errored" | "failed" => ProviderSubagentStatus::Failed,
+        "interrupted" | "shutdown" | "notFound" | "canceled" | "cancelled" => {
+            ProviderSubagentStatus::Canceled
+        }
+        _ => ProviderSubagentStatus::Completed,
+    }
+}
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -38,6 +118,20 @@ impl CodexActorState {
                 .pending_reads
                 .insert(id.to_string(), child.into());
         }
+    }
+    // Optional history reads never affect turn delivery or surface as parent errors.
+    pub(super) async fn receive_subagent_items(&mut self, id: u64, response: &Value) -> bool {
+        let Some(child) = self
+            .collab_subagents
+            .pending_reads
+            .complete(&id.to_string())
+        else {
+            return false;
+        };
+        self.collab_subagents
+            .receive_items(&child, response, &self.evt_tx)
+            .await;
+        true
     }
 }
 
@@ -125,6 +219,150 @@ impl CodexCollabSubagentTracker {
             desc.subtitle = Some(truncate_str(preview, 240));
         }
         self.publish(desc, tx).await;
+    }
+
+    pub(super) async fn legacy_tool_call(
+        &mut self,
+        parent_agent_id: &str,
+        expected_thread_id: &str,
+        item_id: String,
+        item: &Value,
+        is_done: bool,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        let mut receiver_ids: Vec<String> = item
+            .get("receiverThreadIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if receiver_ids.is_empty()
+            && let Some(single) = item
+                .get("receiverThreadId")
+                .or_else(|| item.get("threadId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            receiver_ids.push(single.to_string());
+        }
+        let title = item
+            .get("prompt")
+            .or_else(|| item.get("tool"))
+            .and_then(|v| v.as_str())
+            .map(|s| truncate_str(s, 72))
+            .unwrap_or_else(|| "Codex Subagent".to_string());
+        let raw_item_status = item.get("status").and_then(|v| v.as_str());
+        let st = map_codex_item_status(raw_item_status, is_done);
+        let default_pstatus = if raw_item_status == Some("interrupted") {
+            ProviderSubagentStatus::Canceled
+        } else {
+            match st {
+                ToolCallStatus::Running => ProviderSubagentStatus::Running,
+                ToolCallStatus::Completed => ProviderSubagentStatus::Completed,
+                ToolCallStatus::Failed | ToolCallStatus::Denied => ProviderSubagentStatus::Failed,
+            }
+        };
+        let model_opt = item
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        // Receiver IDs can arrive before their states. A successful spawn
+        // completes the tool, not the new thread.
+        let states = item.get("agentsStates").and_then(Value::as_object);
+        let mut resolved_ids = receiver_ids;
+        if let Some(states) = states {
+            for id in states.keys() {
+                if !id.trim().is_empty() && !resolved_ids.contains(id) {
+                    resolved_ids.push(id.clone());
+                }
+            }
+        }
+        resolved_ids.retain(|id| id != expected_thread_id);
+        if resolved_ids.is_empty() {
+            resolved_ids.push(item_id.clone());
+        }
+        for tid in &resolved_ids {
+            let state = states.and_then(|map| map.get(tid));
+            let mut desc = self.descriptor(parent_agent_id, tid);
+            if desc.title == "Codex Subagent" || item["tool"] == "spawnAgent" {
+                desc.title = title.clone();
+            }
+            if model_opt.is_some() {
+                desc.model.clone_from(&model_opt);
+            }
+            desc.status = state
+                .and_then(|s| s["status"].as_str())
+                .map(map_codex_collab_agent_status)
+                .unwrap_or(
+                    if item["tool"] == "spawnAgent"
+                        && tid != &item_id
+                        && st == ToolCallStatus::Completed
+                    {
+                        desc.status
+                    } else {
+                        default_pstatus
+                    },
+                );
+            self.publish(desc, evt_tx).await;
+            let message = match state {
+                Some(state) => state["message"]
+                    .as_str()
+                    .map(|msg| (format!("codex_sub_{item_id}_{tid}"), msg)),
+                None if is_done && states.is_none_or(|m| m.is_empty()) => item["result"]
+                    .as_str()
+                    .map(|msg| (format!("codex_sub_{item_id}"), msg)),
+                _ => None,
+            };
+            if let Some((id, msg)) = message.filter(|(_, msg)| !msg.trim().is_empty()) {
+                let _ = evt_tx
+                    .send(DriverEvent::ProviderSubagentTimeline {
+                        subagent_id: tid.clone(),
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: id,
+                            text: msg.to_owned(),
+                            streaming: false,
+                        },
+                        dedupe_key: None,
+                    })
+                    .await;
+            }
+        }
+
+        if is_done {
+            let orphan_terminal = if default_pstatus == ProviderSubagentStatus::Running {
+                ProviderSubagentStatus::Completed
+            } else {
+                default_pstatus
+            };
+            self.settle_orphaned_placeholders(&item_id, &resolved_ids, orphan_terminal, evt_tx)
+                .await;
+        }
+
+        let primary_child_id = resolved_ids.first().filter(|id| *id != &item_id).cloned();
+        let _ = evt_tx
+            .send(DriverEvent::ToolCall {
+                call_id: item_id,
+                status: st,
+                detail: ToolCallDetail::Subagent {
+                    child_agent_id: primary_child_id,
+                    role: "Codex Subagent".into(),
+                    prompt_preview: title,
+                    provider: Some(ProviderKind::Codex),
+                    model: model_opt.as_deref().map(ToOwned::to_owned),
+                    error_preview: None,
+                },
+                background_task: None,
+            })
+            .await;
     }
 
     pub(super) async fn activity(
@@ -248,7 +486,7 @@ impl CodexCollabSubagentTracker {
         self.publish(desc, tx).await;
     }
 
-    pub(super) async fn receive_items(
+    async fn receive_items(
         &mut self,
         child: &str,
         response: &Value,
@@ -271,7 +509,7 @@ impl CodexCollabSubagentTracker {
             && desc.status == ProviderSubagentStatus::Completed
             && let Some(status @ ("failed" | "interrupted")) = turn["status"].as_str()
         {
-            desc.status = super::map_codex_collab_agent_status(status);
+            desc.status = map_codex_collab_agent_status(status);
             self.publish(desc, tx).await;
         }
     }

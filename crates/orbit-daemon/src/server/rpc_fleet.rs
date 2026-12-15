@@ -14,10 +14,10 @@ use crate::push::{PushManager, PushSnapshotData};
 use crate::server::auth::{MAX_ACTIVE_MESH_TOKENS, MeshTokenRevocationEvent, SessionAuth};
 use crate::server::policy::is_agent_id_visible_to_session_async;
 use crate::server::session::{
-    AbortTaskOnDrop, RpcCtx, SessionFrame, resolve_scoped_mesh_id, rpc_blocking_map,
-    rpc_dispatch_ack, rpc_dispatch_blocking, rpc_dispatch_blocking_inline, rpc_dispatch_map,
-    rpc_dispatch_spawn, rpc_dispatch_wire, rpc_err, rpc_map, rpc_store_map, run_blocking_ok,
-    run_blocking_rpc, run_blocking_store,
+    RpcCtx, SessionFrame, resolve_scoped_mesh_id, rpc_blocking_map, rpc_dispatch_ack,
+    rpc_dispatch_blocking, rpc_dispatch_blocking_inline, rpc_dispatch_map, rpc_dispatch_spawn,
+    rpc_dispatch_wire, rpc_err, rpc_map, rpc_store_map, run_blocking_ok, run_blocking_rpc,
+    run_blocking_store,
 };
 use crate::server::upgrade::authorize_optional_skills_cwd;
 use crate::skills_manager::{SkillManagerError, SkillWritePrecondition};
@@ -950,7 +950,7 @@ async fn handle_wire_rpc_fleet_inner(
             ctx.spawn_wire(async move {
                 let _lease = keep_awake.acquire_lease(format!("side_question:{request_id}"));
                 let (ev_tx, mut ev_rx) = mpsc::channel(256);
-                let forward_task = tokio::spawn(async move {
+                let forward = async move {
                     while let Some((scope_key, side_thread_id, eid, event)) = ev_rx.recv().await {
                         let wire = if rich_events {
                             WireMessage::SideQuestionEvent {
@@ -979,31 +979,28 @@ async fn handle_wire_rpc_fleet_inner(
                             break;
                         }
                     }
-                });
-                let forward_abort = AbortTaskOnDrop(forward_task.abort_handle());
-                let result = side_sessions
-                    .ask_side_question(
-                        crate::side_session::DaemonAskSideQuestionParams {
-                            request_id,
-                            agent_id: r.agent_id,
-                            cwd: r.cwd,
-                            thread_key: r.thread_key,
-                            provider: r.provider,
-                            acp_agent_id: r.acp_agent_id,
-                            model: r.model,
-                            effort: r.effort,
-                            fast_mode: r.fast_mode,
-                            question: r.question,
-                            attachments: r.attachments,
-                            quotes: r.quotes,
-                            force_fresh_fork: r.force_fresh_fork,
-                            entry_id: r.entry_id,
-                        },
-                        ev_tx,
-                    )
-                    .await;
-                std::mem::forget(forward_abort);
-                let _ = forward_task.await;
+                };
+                let ask = side_sessions.ask_side_question(
+                    crate::side_session::DaemonAskSideQuestionParams {
+                        request_id,
+                        agent_id: r.agent_id,
+                        cwd: r.cwd,
+                        thread_key: r.thread_key,
+                        provider: r.provider,
+                        acp_agent_id: r.acp_agent_id,
+                        model: r.model,
+                        effort: r.effort,
+                        fast_mode: r.fast_mode,
+                        question: r.question,
+                        attachments: r.attachments,
+                        quotes: r.quotes,
+                        force_fresh_fork: r.force_fresh_fork,
+                        entry_id: r.entry_id,
+                    },
+                    ev_tx,
+                );
+                // Drain both event formats before the tracked RPC emits its terminal reply.
+                let (result, ()) = tokio::join!(ask, forward);
                 if rich_events {
                     match result {
                         Ok(o) => WireMessage::SideQuestionEvent {

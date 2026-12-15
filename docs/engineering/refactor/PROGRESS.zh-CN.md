@@ -1412,3 +1412,16 @@ Store 122 项、Daemon 的 `side_` 14 项、两包全目标严格 Clippy 通过�
 | `crates/orbit-daemon/tests/side_turns.rs` | `4e68282a2e6114c27ddb90e0c574614c1a4ff08c` | 1–148 | 首段文本后丢弃请求、显式取消、重复取消和同线程复用 |
 
 Linux 上修复前失败于 `dropped turn is still registered`。修复后 `cargo test --locked -p orbit-daemon --test side_turns` 和严格 Clippy 通过。测试验证服务端请求、事件及子进程交互，未模拟整条网络连接或真机断网。
+
+## 接手批次七十三 · 随 RPC 释放侧提问事件转发器
+
+旧转发路径在每次完成时遗忘带有任务引用的取消句柄，等待任务结束后仍保留分配。改为在同一个受追踪的 RPC 中并发运行问答和转发，排空富事件或旧版文本事件后发送最终回复。断线会一并丢弃两个 future。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `f2ccc5b38bb801802688d2cfb66ffea5857dd511` | 15–22、941–1048 | 旧转发任务及取消句柄 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `598620129b8960e1d2127b936112191c8e97da28` | 15–22、951–1004 | 并发接收与排空 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 197–237、549–652、1610–1627 | 连接生命周期和 RPC 追踪 |
+| `crates/orbit-daemon/src/server/tests.rs` | `cf865cda977d35edc75c2787b415ff14c04687ce` | 3870–3940 | 已完成任务释放、撤销时中断 |
+
+四线程侧会话与任务追踪 15 项、Daemon 全目标严格 Clippy 通过。Linux x86_64 上单独复现遗忘取消句柄引起的 RSS 增长。以 release Tokio 单线程执行器、容量 256 的通道回放每次一条整数事件并校验接收结果与通道关闭，两个版本各独立运行三次。按每万次记录相对初始 VmRSS 的中位数，旧路径为 4,612 / 9,212 / 13,780 / 18,344 / 22,956 KiB，改后为 12 / 64 / 124 / 124 / 124 KiB。只覆盖转发机制，未测完整守护进程或真机耗电。程序和采样见本机 `daemon-side-metrics/{abort,forward}.{rs,csv}`。

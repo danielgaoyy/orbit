@@ -1,7 +1,58 @@
 //! Pi tool details for timeline events.
 
-use orbit_protocol::ToolCallDetail;
+use orbit_protocol::{ToolCallDetail, ToolCallStatus};
 use serde_json::Value;
+
+use super::PiActorState;
+use crate::driver::DriverEvent;
+
+impl PiActorState {
+    pub(super) async fn handle_tool_execution(&mut self, event: &str, val: &Value) {
+        if event == "tool_execution_start" {
+            self.seg_state.finalize_active_message(&self.evt_tx).await;
+            self.seg_state.clear_active_thought();
+        }
+        let call_id = val
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .unwrap_or("pi_tool");
+        let name = val
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
+        let args = val.get("args");
+        let (status, detail) = if event == "tool_execution_end" {
+            let status = if val.get("isError").and_then(Value::as_bool) == Some(true) {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            let prev = self.core.tool_cache.complete(call_id);
+            (
+                status,
+                map_pi_tool_detail(name, args, val.get("result"), prev.as_ref()),
+            )
+        } else {
+            let partial = (event == "tool_execution_update")
+                .then(|| val.get("partialResult"))
+                .flatten();
+            let detail = map_pi_tool_detail(name, args, partial, self.core.tool_cache.get(call_id));
+            self.core
+                .tool_cache
+                .insert(call_id.to_owned(), detail.clone());
+            (ToolCallStatus::Running, detail)
+        };
+        let _ = self
+            .evt_tx
+            .send(DriverEvent::ToolCall {
+                call_id: call_id.to_owned(),
+                status,
+                detail,
+                background_task: None,
+            })
+            .await;
+    }
+}
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -40,7 +91,7 @@ fn extract_pi_result_text(result: Option<&Value>) -> Option<String> {
         .map(|s| truncate_preview(s, 800))
 }
 
-pub(super) fn map_pi_tool_detail(
+fn map_pi_tool_detail(
     tool_name: &str,
     args: Option<&Value>,
     result: Option<&Value>,

@@ -1118,3 +1118,17 @@ Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 
 | `crates/orbit-providers/src/pi/tests.rs` | `7386f999c7965170be499adce8e3607013f27413` | 1–22 | 命令夹具和导入 |
 
 入口由 1,642 行降至 1,141 行。以是否有活动回合、是否有待处理扩展请求、三种发送行为和两类来源枚举 24 种组合，新旧分支的调度结果一致。迁移和合并分支后分别通过 Provider 四线程 301 项和全目标严格 Clippy。
+
+## 接手批次五十六 · Pi 入站事件与重连回放
+
+将帧归属、历史回合切换和 Pi 事件路由迁入 `pi/frames.rs`。共用压缩成功后的通知和上下文清零。工具启动、进度、收尾在 `pi/tools.rs` 共用解析和事件发送，仍在启动时结束上一个文本片段，完成时从缓存取走详情。保留回放期的用量隔离、前台回合恢复、队列等待和退出时冲刷帧边界的顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `145b21541d258879c4aa9e54401e4512ac08f7c9` | 1–604 | 状态、恢复、启动失败回退、优先处理回放与重试定时器 |
+| `crates/orbit-providers/src/pi.rs` | `e3128939086a7bc9f52d255b9983c7dad5da6b57` | 1106–1642 | 迁移前的入站处理 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 896–950 | 未确认写入的帧归属，回放队列持有原始行 |
+| `crates/orbit-providers/src/pi/frames.rs` | `d5bd933e79d3a8c7ecafa263e1e09dc941093a4b` | 1–475 | 回放、控制回执、流式事件、结算和压缩 |
+| `crates/orbit-providers/src/pi/tools.rs` | `51f5f56ddf7f4acfb1d04e2bec0e23d419391d38` | 1–70 | 工具缓存更新与终态发送 |
+
+入口由 1,141 行降至 596 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。

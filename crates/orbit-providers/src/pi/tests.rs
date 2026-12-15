@@ -4,10 +4,11 @@ use crate::driver::OrbitMcpLaunchSpec;
 #[cfg(unix)]
 use crate::driver::PromptOrigin;
 #[cfg(unix)]
-use orbit_protocol::{ActiveTurnBehavior, ToolCallDetail};
+use orbit_protocol::{ActiveTurnBehavior, ToolCallDetail, ToolCallStatus};
 use orbit_protocol::{ProviderKind, ReasoningEffort};
 #[cfg(unix)]
-use orbit_shim::ShimSpawnSpec;
+use orbit_shim::{ShimFrame, ShimSpawnSpec};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -187,6 +187,12 @@ export interface HostPushPreferencesDto extends PushPreferencesDto {
   has_gateway_auth_token: boolean;
 }
 
+export interface PushTestResultDto {
+  attempted: number;
+  delivered: number;
+  detail: string;
+}
+
 export interface PushDevicesSnapshotDto {
   preferences: HostPushPreferencesDto;
 }

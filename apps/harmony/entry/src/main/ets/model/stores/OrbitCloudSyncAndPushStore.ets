@@ -30,6 +30,7 @@ import {
   PushPreferencesDto,
   PushPreferenceField,
   PushDevicesSnapshotDto,
+  PushTestResultDto,
   UpdatePushPreferencesRequestDto,
   RegisterPushDeviceRequestDto,
   OrbitScopedActionOutcome
@@ -521,15 +522,19 @@ export class OrbitCloudSyncAndPushStore {
     }
   }
 
-  public async loadPushPreferencesScoped(hostId: string): Promise<PushPreferencesDto> {
+  public async loadPushPreferencesScoped(hostId: string): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
     const bridge = this.host.getBridge();
     if (bridge === null || hostId.length === 0) {
-      return clonePushPreferences(this.getPushPreferencesForHost(hostId));
+      return { ok: true, data: clonePushPreferences(this.getPushPreferencesForHost(hostId)), errorDetail: '' };
     }
-    const raw = await bridge.listPushDevicesJson(hostId);
-    const prefs = (JSON.parse(raw) as PushDevicesSnapshotDto).preferences;
-    this.savePushPreferences(hostId, prefs);
-    return clonePushPreferences(prefs);
+    try {
+      const raw = await bridge.listPushDevicesJson(hostId);
+      const prefs = (JSON.parse(raw) as PushDevicesSnapshotDto).preferences;
+      this.savePushPreferences(hostId, prefs);
+      return { ok: true, data: clonePushPreferences(prefs), errorDetail: '' };
+    } catch (err) {
+      return { ok: false, data: null, errorDetail: (err as Error).message };
+    }
   }
 
   private setPushPreference(prefs: PushPreferencesDto, field: PushPreferenceField, value: boolean): void {
@@ -548,28 +553,33 @@ export class OrbitCloudSyncAndPushStore {
     hostId: string,
     field: PushPreferenceField,
     value: boolean
-  ): Promise<PushPreferencesDto> {
+  ): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
     const bridge = this.host.getBridge();
     if (hostId.length === 0) {
       const prefs = clonePushPreferences(this.getPushPreferencesForHost(hostId));
       this.setPushPreference(prefs, field, value);
       this.savePushPreferences(hostId, prefs);
-      return prefs;
+      return { ok: true, data: prefs, errorDetail: '' };
     }
     if (bridge === null) {
-      throw new Error('Connect a host first');
+      return { ok: false, data: null, errorDetail: 'Connect a host first' };
     }
-    const current = JSON.parse(await bridge.listPushDevicesJson(hostId)) as PushDevicesSnapshotDto;
-    this.setPushPreference(current.preferences, field, value);
-    const req: UpdatePushPreferencesRequestDto = {
-      preferences: current.preferences,
-      keep_existing_gateway_token: true
-    };
-    const updated = JSON.parse(
-      await bridge.updatePushPreferencesJson(hostId, JSON.stringify(req))
-    ) as PushDevicesSnapshotDto;
-    this.savePushPreferences(hostId, updated.preferences);
-    return clonePushPreferences(updated.preferences);
+    try {
+      // The daemon replaces the full preference record, including fields absent from this page.
+      const current = JSON.parse(await bridge.listPushDevicesJson(hostId)) as PushDevicesSnapshotDto;
+      this.setPushPreference(current.preferences, field, value);
+      const req: UpdatePushPreferencesRequestDto = {
+        preferences: current.preferences,
+        keep_existing_gateway_token: true
+      };
+      const updated = JSON.parse(
+        await bridge.updatePushPreferencesJson(hostId, JSON.stringify(req))
+      ) as PushDevicesSnapshotDto;
+      this.savePushPreferences(hostId, updated.preferences);
+      return { ok: true, data: clonePushPreferences(updated.preferences), errorDetail: '' };
+    } catch (err) {
+      return { ok: false, data: null, errorDetail: (err as Error).message || 'Failed to update push preferences' };
+    }
   }
 
   public async sendTestPushNotificationScoped(
@@ -582,8 +592,10 @@ export class OrbitCloudSyncAndPushStore {
     }
     try {
       const deviceId = this.host.getPrefsStore().getOrCreateDeviceId();
-      await bridge.testPushNotificationJson(cleanHost, deviceId);
-      return { ok: true, data: true, errorDetail: '' };
+      const result = JSON.parse(await bridge.testPushNotificationJson(cleanHost, deviceId)) as PushTestResultDto;
+      return result.delivered > 0
+        ? { ok: true, data: true, errorDetail: '' }
+        : { ok: false, data: null, errorDetail: result.detail };
     } catch (err) {
       orbitLogWarn('OrbitStore', 'testPushNotificationJson failed', err as Object);
       return {

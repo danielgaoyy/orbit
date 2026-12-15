@@ -17,6 +17,7 @@ import {
   GoalRunRecordDto,
   HostDetailDto,
   MonitorWatchRecordDto,
+  OrbitScopedActionOutcome,
   nonBlankPath,
   ScheduleRunRecordDto,
   StartDagWorkflowRequestDto,
@@ -169,15 +170,14 @@ export class OrbitAutomationsStore {
     cronExpr: string,
     prompt: string,
     useWorktree: boolean
-  ): Promise<boolean> {
+  ): Promise<OrbitScopedActionOutcome<boolean>> {
     const bridge = this.host.getBridge();
     const cleanHost = hostId.trim();
     const cleanName = name.trim();
     const cleanCron = cronExpr.trim();
     const cleanPrompt = prompt.trim();
     if (bridge === null || cleanHost.length === 0 || cleanName.length === 0 || cleanCron.length === 0 || cleanPrompt.length === 0) {
-      this.host.showToastResource($r('app.string.automations_toast_schedule_required'), true);
-      return false;
+      return { ok: false, data: null, errorDetail: '' };
     }
     const modelSnap = this.host.resolveModelSnapshotForScope(cleanHost, null);
     const payload: CreateSchedulePayloadDto = {
@@ -196,16 +196,13 @@ export class OrbitAutomationsStore {
     };
     try {
       await bridge.createScheduleConfirmedJson(JSON.stringify(payload));
-      bridge.refreshHost(cleanHost);
-      this.host.reloadHostAsync(cleanHost);
-      this.host.showToastResource($r('app.string.automations_toast_schedule_created', cleanName), false);
-      this.host.triggerHapticPreset('success');
-      return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'createScopedSchedule failed', err as Object);
-      this.host.showToast((err as Error).message || 'Failed to create schedule', true);
-      return false;
+      return { ok: false, data: null, errorDetail: (err as Error).message || 'Failed to create schedule' };
     }
+    bridge.refreshHost(cleanHost);
+    this.host.reloadHostAsync(cleanHost);
+    return { ok: true, data: true, errorDetail: '' };
   }
 
   public pauseScopedSchedule(hostId: string, scheduleId: string): void {

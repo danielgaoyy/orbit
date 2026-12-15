@@ -1148,11 +1148,23 @@ export struct OrbitAutomationsPage {
     this.syncSubmittingFlagsForCurrentTarget();
     try {
       dismissHarmonyKeyboard(this.getUIContext());
-      const ok = await this.store.createScopedSchedule(hostId, cwd, name, cron, prompt, worktree);
-      if (!ok) {
+      const result = await this.store.createScopedSchedule(hostId, cwd, name, cron, prompt, worktree);
+      const current = !this.disposed && targetKey === this.currentTargetKey();
+      if (!result.ok) {
+        if (current) {
+          if (result.errorDetail.length > 0) {
+            this.store.showToast(result.errorDetail, true);
+          } else {
+            this.store.showToastResource($r('app.string.automations_toast_schedule_required'), true);
+          }
+        }
         return;
       }
-      if (!this.disposed && targetKey === this.currentTargetKey() && submitVersion === this.scheduleEditVersion) {
+      if (current) {
+        this.store.showToastResource($r('app.string.automations_toast_schedule_created', name.trim()), false);
+        this.store.triggerHapticPreset('success');
+      }
+      if (current && submitVersion === this.scheduleEditVersion) {
         this.draftSchedName = '';
         this.draftSchedPrompt = '';
         this.draftSchedCustomCronMode = false;

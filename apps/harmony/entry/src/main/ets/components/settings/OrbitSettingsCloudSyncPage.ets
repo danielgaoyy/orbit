@@ -452,10 +452,10 @@ export struct OrbitSettingsCloudSyncPage {
                         .layoutWeight(1)
                       Toggle({
                         type: ToggleType.Switch,
-                        isOn: this.isInstantUnlockEnabled
+                        isOn: this.isInstantUnlockEnabled && !this.editingManualPassphrase
                       })
                         .selectedColor(ORBIT_COLOR.accentPrimaryFill)
-                        .switchPointColor(orbitSwitchPointColor(this.isInstantUnlockEnabled))
+                        .switchPointColor(orbitSwitchPointColor(this.isInstantUnlockEnabled && !this.editingManualPassphrase))
                         .enabled(!this.store.cloudSyncBusy && !this.editingManualPassphrase)
                         .accessibilityText($r('app.string.sync_zero_passphrase'))
                         .onChange((isOn: boolean): void => {

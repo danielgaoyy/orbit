@@ -808,7 +808,7 @@ export struct OrbitSettingsNotificationsPage {
     this.pageMounted = true;
     this.pageVisible = true;
     this.visibleEpoch += 1;
-    this.refreshNotifications();
+    void this.refreshNotifications();
   }
 
   aboutToDisappear(): void {
@@ -817,28 +817,25 @@ export struct OrbitSettingsNotificationsPage {
     this.visibleEpoch += 1;
   }
 
-  private refreshNotifications(): void {
+  private async refreshNotifications(): Promise<void> {
     void this.store.probeNotificationPermission();
     const binding = this.pushPrefBindings[0];
     this.preferences = this.store.getPushPreferencesForHost(binding.hostId);
     this.pushBusy = true;
-    this.store.loadPushPreferencesScoped(binding.hostId).then((prefs: PushPreferencesDto): void => {
-      if (this.isActionBindingActive(binding)) {
-        this.preferences = prefs;
-      }
-    }).catch((_err: Error): void => {
+    const result = await this.store.loadPushPreferencesScoped(binding.hostId);
+    if (this.isActionBindingActive(binding)) {
       // Keep the cached preferences visible when the host is offline.
-    }).finally((): void => {
-      if (this.isActionBindingActive(binding)) {
-        this.pushBusy = false;
+      if (result.data !== null) {
+        this.preferences = result.data;
       }
-    });
+      this.pushBusy = false;
+    }
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
-  onHostChanged(): void {
+  onHostChanged(_mon: IMonitor): void {
     if (this.pageVisible) {
-      this.refreshNotifications();
+      void this.refreshNotifications();
     }
   }
 
@@ -851,23 +848,21 @@ export struct OrbitSettingsNotificationsPage {
       return;
     }
     this.pushBusy = true;
-    try {
-      const prefs = await this.store.updatePushPreferences(binding.hostId, field, nextVal);
-      if (this.isActionBindingActive(binding)) {
-        this.preferences = prefs;
-        this.store.triggerHapticPreset('selection');
-        if (field === 'enabled' && nextVal && !this.store.notificationsEnabled) {
-          await this.enableSystemNotifications();
-        }
-      }
-    } catch (err) {
-      if (this.isActionBindingActive(binding)) {
-        this.store.showToast((err as Error).message || 'Failed to update push preferences', true);
-      }
-    } finally {
-      if (this.isActionBindingActive(binding)) {
-        this.pushBusy = false;
-      }
+    const result = await this.store.updatePushPreferences(binding.hostId, field, nextVal);
+    if (!this.isActionBindingActive(binding)) {
+      return;
+    }
+    this.pushBusy = false;
+    if (result.data === null) {
+      // Rebind native switches to the last confirmed state after a rejected write.
+      this.visibleEpoch += 1;
+      this.store.showToast(result.errorDetail, true);
+      return;
+    }
+    this.preferences = result.data;
+    this.store.triggerHapticPreset('selection');
+    if (field === 'enabled' && this.preferences.enabled && !this.store.notificationsEnabled) {
+      await this.enableSystemNotifications();
     }
   }
 
@@ -917,7 +912,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.enabled) {
-                        this.updatePushPrefField(binding, 'enabled', val);
+                        void this.updatePushPrefField(binding, 'enabled', val);
                       }
                     }
                   })
@@ -933,7 +928,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.notify_permission_required) {
-                        this.updatePushPrefField(binding, 'permissions', val);
+                        void this.updatePushPrefField(binding, 'permissions', val);
                       }
                     }
                   })
@@ -949,7 +944,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.notify_turn_completed) {
-                        this.updatePushPrefField(binding, 'turns', val);
+                        void this.updatePushPrefField(binding, 'turns', val);
                       }
                     }
                   })
@@ -965,7 +960,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.notify_agent_error) {
-                        this.updatePushPrefField(binding, 'errors', val);
+                        void this.updatePushPrefField(binding, 'errors', val);
                       }
                     }
                   })
@@ -981,7 +976,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.notify_goal_finished) {
-                        this.updatePushPrefField(binding, 'goals', val);
+                        void this.updatePushPrefField(binding, 'goals', val);
                       }
                     }
                   })
@@ -997,7 +992,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.notify_timer_fired) {
-                        this.updatePushPrefField(binding, 'timers', val);
+                        void this.updatePushPrefField(binding, 'timers', val);
                       }
                     }
                   })
@@ -1013,7 +1008,7 @@ export struct OrbitSettingsNotificationsPage {
                         return;
                       }
                       if (val !== this.preferences.include_message_preview) {
-                        this.updatePushPrefField(binding, 'preview', val);
+                        void this.updatePushPrefField(binding, 'preview', val);
                       }
                     }
                   })
@@ -1057,7 +1052,7 @@ export struct OrbitSettingsNotificationsPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
-        this.refreshNotifications();
+        void this.refreshNotifications();
       }
     })
     .onHidden((): void => {

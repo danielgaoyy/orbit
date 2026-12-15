@@ -360,18 +360,19 @@ export struct OrbitScopedPeerTabView {
     this.store.shellStore.setTextInputFocused(false);
     this.sendingPeerMessage = true;
     try {
-      await this.store.steerScopedAgent(targetHost, targetAgent, clean);
-      if (this.isAlive && seq === this.loadSeq) {
-        if (this.draftMsg === draft) {
-          this.draftMsg = '';
-        }
-        this.store.showToastResource($r('app.string.peer_message_sent'), false);
-        this.store.triggerHapticPreset('action');
+      const result = await this.store.steerScopedAgent(targetHost, targetAgent, clean);
+      if (!this.isAlive || seq !== this.loadSeq) {
+        return;
       }
-    } catch (err) {
-      if (this.isAlive && seq === this.loadSeq) {
-        this.store.showToastResource($r('app.string.peer_message_failed'), true, (err as Error).message);
+      if (!result.ok) {
+        this.store.showToastResource($r('app.string.peer_message_failed'), true, result.errorDetail);
+        return;
       }
+      if (this.draftMsg === draft) {
+        this.draftMsg = '';
+      }
+      this.store.showToastResource($r('app.string.peer_message_sent'), false);
+      this.store.triggerHapticPreset('action');
     } finally {
       this.sendingPeerMessage = false;
     }

@@ -12618,7 +12618,7 @@ export class OrbitHarmonyStore {
     await this.cloudSyncStore.syncPushTokenToAllHosts(force);
   }
 
-  public async loadPushPreferencesScoped(hostId: string): Promise<PushPreferencesDto> {
+  public async loadPushPreferencesScoped(hostId: string): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
     return await this.cloudSyncStore.loadPushPreferencesScoped(hostId);
   }
 
@@ -12626,7 +12626,7 @@ export class OrbitHarmonyStore {
     hostId: string,
     field: PushPreferenceField,
     value: boolean
-  ): Promise<PushPreferencesDto> {
+  ): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
     return await this.cloudSyncStore.updatePushPreferences(hostId, field, value);
   }
 
@@ -15715,8 +15715,10 @@ export class OrbitHarmonyStore {
     );
   }
 
-  public async steerScopedAgent(hostId: string, agentId: string, prompt: string): Promise<void> {
-    await this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
+  public async steerScopedAgent(
+    hostId: string, agentId: string, prompt: string
+  ): Promise<OrbitScopedActionOutcome<boolean>> {
+    return await this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
   }
 
   public archiveScopedSubagent(
@@ -15751,7 +15753,7 @@ export class OrbitHarmonyStore {
     cronExpr: string,
     prompt: string,
     useWorktree: boolean
-  ): Promise<boolean> {
+  ): Promise<OrbitScopedActionOutcome<boolean>> {
     return await this.automationsStore.createScopedSchedule(hostId, cwd, name, cronExpr, prompt, useWorktree);
   }
 

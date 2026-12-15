@@ -17,6 +17,7 @@ import { orbitLogWarn } from '../OrbitLogger';
 import {
   AgentCardDto,
   HostDetailDto,
+  OrbitScopedActionOutcome,
   isHostConnectionOnline,
   isSubagentSettledStatus,
   parseProviderSubagentTimelineJson,
@@ -1296,15 +1297,21 @@ export class OrbitSubagentCrewStore {
     }
   }
 
-  public async steerScopedAgent(hostId: string, agentId: string, prompt: string): Promise<void> {
+  public async steerScopedAgent(
+    hostId: string, agentId: string, prompt: string
+  ): Promise<OrbitScopedActionOutcome<boolean>> {
     const bridge = this.host.getBridge();
     const cleanHost = hostId.trim();
     const cleanAgent = agentId.trim();
     const cleanPrompt = prompt.trim();
     if (bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanPrompt.length === 0) {
-      throw new Error('Select a peer session first');
+      return { ok: false, data: null, errorDetail: 'Select a peer session first' };
     }
-    await bridge.sendPromptWithMeta(cleanHost, cleanAgent, cleanPrompt, cleanPrompt, null);
+    try {
+      await bridge.sendPromptWithMeta(cleanHost, cleanAgent, cleanPrompt, cleanPrompt, null);
+    } catch (err) {
+      return { ok: false, data: null, errorDetail: (err as Error).message };
+    }
     const stageStore = this.host.getStageStore();
     const sess = stageStore.getSession(cleanHost, cleanAgent);
     if (sess !== null) {
@@ -1312,6 +1319,7 @@ export class OrbitSubagentCrewStore {
         // Best-effort refresh
       });
     }
+    return { ok: true, data: true, errorDetail: '' };
   }
 
   public archiveScopedSubagent(

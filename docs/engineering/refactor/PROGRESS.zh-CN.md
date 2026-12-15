@@ -1092,3 +1092,14 @@ Pi 入口由 3,452 行降至 3,159 行。在 v0.15.28 上 Provider 库四线程 
 | `crates/orbit-providers/src/pi/extension_ui.rs` | `9962e27103039b0343b75dc2d7930f16387687e0` | 1–374 | 请求、决策、恢复与状态更新的迁移 |
 
 Pi 入口由 3,159 行降至 2,819 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十四 · Pi 驱动测试
+
+将七项驱动测试与夹具迁至 `pi/tests.rs`。对照迁移前后的断言和脚本内容，差异限于导入、平台条件与格式。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `b273a2d2e06ee4e69cc5329c3367ada91f63ea56` | 1641–1790、2183–2224、2546–2698 | 测试夹具、启动配置、重连断言和 MCP 清理 |
+| `crates/orbit-providers/src/pi/tests.rs` | `783b71ee482e79c8f8c7d606d77a6609f765a604` | 1–25 | 测试导入、平台条件和脚本夹具 |
+
+Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 全目标严格 Clippy 通过。

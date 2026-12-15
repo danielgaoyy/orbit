@@ -1245,3 +1245,15 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session.rs` | `ea8e28460168a8cec222664535f48044911221e2` | 345–355、2611–2679、2900–2928、3010–3030、3080–3109 | Provider 分发与后续迁移的测试边界 |
 
 四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。Pi 主驱动 PR #283 九项适用 CI 通过，合入文件树与预期 `58c5557e` 一致。Pi 侧会话的独立运行路径和 ACP 串联验证待模块复验。
+
+## 接手批次六十一 · Claude 侧会话
+
+把 Claude stream-json 进程启动、原生 fork、上下文回退、流式事件和对应测试移入 `side_session/claude.rs`。保留调用方使用的两个公开函数路径。参数构造的注释现在紧邻所描述的函数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2256–3037、3585–3930 | Codex 收尾、ACP 握手、回调、权限、更新，以及剩余的时钟和协议用例 |
+| `crates/orbit-providers/src/side_session.rs` | `ea8e28460168a8cec222664535f48044911221e2` | 371–494、518–555 | Claude 附件、参数和启动配置 |
+| `crates/orbit-providers/src/side_session/claude.rs` | `0c0bfa79cc1d57300d358385d1005d62a0442fbb` | 1–30 | 拆分后的模块依赖与可见性 |
+
+原始 `side_session.rs` 全 3,930 行已逐段读完。四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过，含原有 Claude 进度与静默超时的子进程测试。

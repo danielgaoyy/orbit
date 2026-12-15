@@ -2227,3 +2227,18 @@ Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、
 | `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–171 | 核对登记、重复 ID、重连通知及剩余预算 |
 
 `bfd4afff` 对 `87a2cdbc` 复算时，首次因归档保留旧时间戳导致 Cargo 沿用旧 Store。修正后，独立构建目录内两次编译和测试成功，八行 CSV 校验通过，取消 1024 次后旧版保留 1024 项，候选 0 项。`TMPDIR=/tmp cargo test --locked --workspace -- --test-threads=4` 1987 通过、0 失败、10 忽略，含编排 20、网格 7、Relay 与 PTY 12、回归 23、工作区 8。独立复跑所有文档测试成功。全仓格式、Clippy 全目标拒绝警告、doctor、文档索引、版本同步、Windows guard 和差异检查通过。平台 CI、实机峰值内存和能耗另验。
+
+## 接手批次一百一十四 · 分离编排表升级步骤
+
+把表创建、兼容补列、索引安装和 v3 版本推进放到同一份 schema.rs 中。保留原入口和调用顺序，仍在旧副本修复之后、协作表升级之前执行。没有改动字段、事务或缺省值。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1–350 | 核对编排类型、旧库补列顺序及版本边界 |
+| `crates/orbit-store/src/orchestration.rs` | `382b1c40e031b7a47d91c525083210a7c1f37198` | 129–348 | 移动前的整段迁移入口 |
+| `crates/orbit-store/src/orchestration.rs` | `805ffacb7a297efe56ecf2f7cc4a720839d291b8` | 1–28 | 声明子模块并保留迁移入口 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 1–224 | 表、索引、补列及版本检查，函数体与旧版逐字节一致 |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 1–78、731–808 | ColumnCache、v2 至 v5 的顺序和多主机迁移调用点 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 1–68 | 原模块与公开类型的导出范围 |
+
+`cmp` 核对移动前后 220 行一致。`cargo test --locked -p orbit-store --lib -- --test-threads=4` 的 124 项全部通过，含旧表冷升级、重复打开和主机登记保存。编排其他读写和上层 E2E 待续。

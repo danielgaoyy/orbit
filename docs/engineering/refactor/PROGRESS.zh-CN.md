@@ -257,3 +257,15 @@ Shim 在 stdout 屏障后登记分派边界，同一把账本锁也供带内和�
 | `docs/architecture/daemon-and-shim.md` | `7645a58eee7ec89f232208882c2a55df774d52ba` | 25 | 兼容说明 |
 
 Provider 290 项和 Shim 44 项通过。Shim 回归测试覆盖写尾部前、进行中、确认后及退出快照。整仓严格 Clippy、格式、文档索引和 16 处版本检查通过。真实混合版本设备和发行产物仍待验收。
+
+## 接手批次八 · Claude 模型名 UTF-8 边界
+
+模型匹配尝试识别 `[1m]` 时从字节长度倒数四位切片。模型标签 `模型测试` 在旧实现中从字符内部切片，在仓库回归测试里触发 panic。用 `split_at_checked` 保留其他 UTF-8 名称，并继续识别大小写混用的 ASCII 后缀。运行时代码净减一行，测试加六行。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `8522d239b509b37265c6d02d6172296a252285a6` | 3988–4139、9128–9235 | 根模型匹配、累计快照与用量夹具 |
+| `crates/orbit-providers/src/antigravity/probes.rs` | `1dc08e89f48c6a1ad142101fc193468edc32624b` | 1037–1054 | 同层模型标签后缀处理 |
+| `crates/orbit-providers/src/claude.rs` | `e0cc343db24ca1050bbd015d1f4d04704c63dcd9` | 4009–4015、9170–9175 | 使用 UTF-8 边界检查及回归用例 |
+
+仓库复现用例在修复前 panic，修复后 Provider 全套 291 项通过。格式和 diff 检查通过。

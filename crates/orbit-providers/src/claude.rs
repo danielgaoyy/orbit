@@ -4008,10 +4008,9 @@ struct ClaudeTurnAuxUsage {
 
 fn strip_claude_1m_suffix(model: &str) -> &str {
     let trimmed = model.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
-        trimmed[..trimmed.len() - 4].trim()
-    } else {
-        trimmed
+    match trimmed.split_at_checked(trimmed.len().saturating_sub(4)) {
+        Some((base, suffix)) if suffix.eq_ignore_ascii_case("[1m]") => base.trim(),
+        _ => trimmed,
     }
 }
 
@@ -9166,6 +9165,12 @@ mod tests {
                 6_000
             )
         );
+    }
+
+    #[test]
+    fn claude_model_suffix_preserves_multibyte_names() {
+        assert_eq!(strip_claude_1m_suffix(" 模型测试 "), "模型测试");
+        assert_eq!(strip_claude_1m_suffix(" 模型测试 [1M] "), "模型测试");
     }
 
     #[test]

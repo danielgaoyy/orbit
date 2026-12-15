@@ -80,7 +80,7 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
       const chord = eventToChord(e, isMac);
       if (!chord) return;
 
-      if (isOsReservedChord(chord)) {
+      if (isOsReservedChord(chord, isMac)) {
         setReservedWarning({ actionId: recordingId, chord });
         setPendingConflict(null);
         return;

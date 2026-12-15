@@ -5,12 +5,32 @@ import { isTextInputEvent, ownsTextEditing } from "./input-guards";
 import { hydrateDesktopPlatform, isMacDesktop, isTauriRuntime, orbitIpc } from "./orbit-ipc";
 import { initialThemeReady, orbitActions } from "@/state/orbit-store";
 
+function preventBrowserPrint(event: KeyboardEvent) {
+  if (isMacDesktop() || isTextInputEvent(event) || !event.ctrlKey || event.altKey ||
+      event.metaKey || event.key.toLowerCase() !== "p") return;
+  if (!(event.target instanceof Element && event.target.closest(".xterm"))) event.preventDefault();
+}
+
+// Detached windows need this at startup. Move it behind React's listener on mount.
+export function installPrintGuard() {
+  if (!isTauriRuntime()) return;
+  window.removeEventListener("keydown", preventBrowserPrint);
+  window.addEventListener("keydown", preventBrowserPrint);
+}
+
 export function startDesktopShell() {
   if (!isTauriRuntime()) return;
   void orbitIpc.getDesktopShellPrefs().then(prefs => hydrateDesktopPlatform(prefs.platform)).catch(() => {});
   if (getCurrentWindow().label === "main") {
     void listen<{ path: string; options: Parameters<typeof orbitActions.openFileInSidePanel>[1] }>(
-      "terminal-open-file", ({ payload }) => orbitActions.openFileInSidePanel(payload.path, payload.options),
+      "terminal-open-file", ({ payload }) => {
+        const host = payload.options?.hostId;
+        if (!host || !orbitActions.getSnapshot().fleet.hosts.some(h => h.host_id === host)) return;
+        if (orbitActions.getSnapshot().selectedHostId !== host) orbitActions.selectHost(host, { keepDraft: true });
+        if (orbitActions.getSnapshot().selectedHostId === host) {
+          orbitActions.openFileInSidePanel(payload.path, { ...payload.options, cwd: payload.options?.cwd || "~" });
+        }
+      },
     ).catch(() => {});
     void initialThemeReady.then(() => orbitIpc.revealMainWindow()).catch(() => {});
     void orbitIpc.getLastUpdateStatus().then(status => {
@@ -20,13 +40,14 @@ export function startDesktopShell() {
     }).catch(() => {});
   }
 
+  installPrintGuard();
   (window as unknown as { __orbitDesktopGuardsActive?: boolean }).__orbitDesktopGuardsActive = true;
   window.addEventListener("keydown", event => {
     if (isMacDesktop() || isTextInputEvent(event)) return;
     const key = event.key.toLowerCase();
     const target = event.target;
     const inXterm = target instanceof Element && Boolean(target.closest(".xterm"));
-    if (key === "f11") {
+    if (key === "f11" && !document.querySelector('[data-orbit-shortcut-recorder="true"]')) {
       event.preventDefault();
       if (!event.repeat) void orbitIpc.toggleWindowFullscreen().catch(error => orbitActions.showToast(String(error)));
       return;
@@ -35,8 +56,7 @@ export function startDesktopShell() {
       (event.altKey && !event.ctrlKey && ["arrowleft", "arrowright"].includes(key)) ||
       (event.ctrlKey && !event.altKey && !event.metaKey && (
         key === "u" ||
-        (key === "r" && !inXterm) ||
-        (key === "p" && !inXterm && Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="dialog-content"]')))
+        (key === "r" && !inXterm)
       ))) {
       event.preventDefault();
     }

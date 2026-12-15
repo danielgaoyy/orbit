@@ -29,7 +29,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { useI18n } from "@/lib/i18n";
 import { isImeKeyEvent, useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
+import { formatChordForDisplay } from "@/lib/shortcut-registry";
 import {
   type PendingPlanApprovalView,
   type PlanApprovalAction,
@@ -92,7 +92,6 @@ function PlanReviewCardInner({
   compact,
 }: PlanReviewCardProps & { scopeKey: string }) {
   const { t } = useI18n();
-  const mod = modSymbol();
   const ime = useImeCompositionGuard();
 
   const [draft, setDraft] = useState<PlanReviewDraft>(
@@ -558,7 +557,7 @@ function PlanReviewCardInner({
                 : t("planReview.approveAndBuild")}
             </span>
             {focusedWithin && submittingAction === null && (
-              <ShortcutKbd keys={`${mod}↵`} size="xs" variant="inverted" className="ml-0.5" />
+              <ShortcutKbd keys={formatChordForDisplay("Mod+Enter")} size="xs" variant="inverted" className="ml-0.5" />
             )}
           </Button>
         </div>

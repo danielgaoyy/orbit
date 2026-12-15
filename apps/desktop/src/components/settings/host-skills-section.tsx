@@ -836,7 +836,7 @@ function ManagedSkills({
                 </>
               ) : (
                 <>
-                  <pre className="border-border-subtle bg-surface-recessed text-ink-secondary overflow-auto rounded-lg border p-3 font-mono text-[13px] whitespace-pre-wrap select-text">
+                  <pre className="orbit-native-scroll border-border-subtle bg-surface-recessed text-ink-secondary overflow-auto rounded-lg border p-3 font-mono text-[13px] whitespace-pre-wrap select-text">
                     {loadedContent}
                   </pre>
                   <div className="flex flex-wrap gap-2">

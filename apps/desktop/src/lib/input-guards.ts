@@ -6,19 +6,14 @@ export interface ShortcutInput extends ImeKeyEventLike {
 }
 
 export function isTextInputEvent(event: ShortcutInput, mac = isMacDesktop()) {
-  return isImeKeyEvent(event) || Boolean(event.getModifierState?.("AltGraph")) ||
-    (!mac && event.ctrlKey && event.altKey && !event.metaKey && [...event.key].length === 1);
+  return isImeKeyEvent(event) || event.key === "Dead" || Boolean(event.getModifierState?.("AltGraph")) ||
+    (!mac && event.ctrlKey && event.altKey && !event.metaKey && [...event.key].length === 1 &&
+      !(/^[a-z0-9]$/i.test(event.key) &&
+        event.code === (/\d/.test(event.key) ? "Digit" : "Key") + event.key.toUpperCase()));
 }
 
 export function ownsTextEditing(target: EventTarget | null) {
   const el = target as HTMLElement | null;
   return Boolean(el?.isContentEditable || el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" ||
     el?.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""], .cm-editor, .xterm'));
-}
-
-/** The native WebView2 bootstrap cancels printing even before Orbit has mounted. */
-export function isNativeQuickOpen(event: KeyboardEvent) {
-  return "__orbitWebView2Hardened" in window && event.ctrlKey && !event.altKey &&
-    !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "p" &&
-    !document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="dialog-content"]');
 }

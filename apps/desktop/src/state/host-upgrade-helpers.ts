@@ -27,12 +27,14 @@ export function formatWireAndSshFallbackError(wireErr: unknown, sshErr: unknown)
 }
 
 export interface HostReconnectPollSnapshot {
+  revision?: number;
   online: boolean;
   version: string | null;
 }
 
 export interface PollHostReconnectedVersionDeps {
   fromVersion: string | null;
+  fromRevision?: number;
   targetVersion: string | null;
   compareSemver: (a: string, b: string) => number;
   triggerReconnect: () => Promise<void>;
@@ -41,35 +43,59 @@ export interface PollHostReconnectedVersionDeps {
   maxAttempts?: number;
 }
 
+export function singleFlightByHost<T>() {
+  const pending = new Map<string, Promise<T>>();
+  return {
+    pending,
+    run(host: string, task: () => Promise<T>) {
+      const existing = pending.get(host);
+      if (existing) return existing;
+      const result = Promise.resolve().then(task).finally(() => pending.delete(host));
+      pending.set(host, result);
+      return result;
+    },
+  };
+}
+
+export function installerStarted(done: boolean, progress: number) {
+  return done || progress >= 0.95;
+}
+
+function validSemver(value: string) {
+  const match = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.exec(value);
+  return !!match && !match[1]?.split(".").some(id => /^0\d+$/.test(id));
+}
+
 export function verifiedHostVersion(
   snapshot: HostReconnectPollSnapshot,
   target: string | null,
   compare: (a: string, b: string) => number,
 ): snapshot is { online: true; version: string } {
   return snapshot.online && !!snapshot.version &&
-    /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(snapshot.version) &&
-    (!target || compare(snapshot.version, target) >= 0);
+    validSemver(snapshot.version) &&
+    (target === null || (validSemver(target) && compare(snapshot.version, target) >= 0));
 }
 
 export async function pollHostReconnectedVersion(
   deps: PollHostReconnectedVersionDeps,
 ): Promise<HostReconnectPollSnapshot> {
   const maxAttempts = deps.maxAttempts ?? RECONNECT_TOTAL_ATTEMPTS;
-  try {
-    await deps.triggerReconnect();
-  } catch {
-    // best-effort initial reconnect nudge
-  }
-
+  await deps.triggerReconnect();
+  let observedDisconnect = false;
   let latestVersion: string | null = null;
   let lastOnline = false;
+  let fresh = false;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const snap = await deps.readHostSnapshot();
       lastOnline = snap.online;
       latestVersion = snap.version;
-      if (verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
+      if (!snap.online) observedDisconnect = true;
+      // A cached online card alone cannot prove a same-version restart.
+      fresh = observedDisconnect || (snap.version !== deps.fromVersion &&
+        (deps.fromRevision == null || (snap.revision != null && snap.revision > deps.fromRevision)));
+      if (fresh && verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
         return { online: true, version: snap.version };
       }
       if (!snap.online && attempt > 0 && attempt % 3 === 0) {
@@ -89,5 +115,9 @@ export async function pollHostReconnectedVersion(
     }
   }
 
+  if (!fresh &&
+      verifiedHostVersion({ online: lastOnline, version: latestVersion }, deps.targetVersion, deps.compareSemver)) {
+    return { online: false, version: latestVersion };
+  }
   return { online: lastOnline, version: latestVersion };
 }

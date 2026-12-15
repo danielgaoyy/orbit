@@ -458,11 +458,19 @@ function syncDraftMutations(prev: OrbitUiState, next: OrbitUiState): void {
   }
 }
 
+// Reject pending input even if an A → B → A switch is batched into one React commit.
+let inputScopeEpoch = 0;
+const getInputScopeEpoch = () => inputScopeEpoch;
+
 function setState(updater: (prev: OrbitUiState) => OrbitUiState, persist = false): void {
   if (disposed) return;
   const prev = kernel.getState();
   const next = updater(prev);
   if (next === prev) return;
+  if (prev.selectedHostId !== next.selectedHostId || prev.selectedAgentId !== next.selectedAgentId ||
+      prev.isDraftNewSession !== next.isDraftNewSession || prev.selectedWorkspaceCwd !== next.selectedWorkspaceCwd) {
+    inputScopeEpoch++;
+  }
   const dirtyMask = computeChangedTopicMask(prev, next);
   kernel.replaceStateSilent(next);
   if (persist) {
@@ -1070,6 +1078,7 @@ function subscribeCoreEvents(): Promise<void> {
 }
 
 const storeContext: OrbitStoreContext = {
+  getInputScopeEpoch,
   getState: () => kernel.getState(),
   setState,
   replaceStateSilent: (next) => kernel.replaceStateSilent(next),
@@ -1133,6 +1142,7 @@ export function getOrbitState(): OrbitUiState {
 }
 
 export const orbitActions = {
+  getInputScopeEpoch,
   ...fleetSlice,
   ...updaterSlice,
   ...stageStreamSlice,

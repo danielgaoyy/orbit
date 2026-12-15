@@ -657,6 +657,7 @@ export const FileViewerTab = memo(function FileViewerTab({
   ]);
 
   const handleAskSideQuestion = () => {
+    if (orbitActions.getSnapshot().selectedHostId !== hostId) return;
     const selectedText = window.getSelection()?.toString()?.trim() ?? "";
     const sourceText = isEditMode && draft ? draft.content : data?.content;
     const raw =

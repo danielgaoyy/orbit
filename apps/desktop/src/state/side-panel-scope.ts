@@ -1250,8 +1250,9 @@ export function applyOpenSidePanelTab(
   const boundTab: SidePanelTab = {
     ...rawTab,
     hostId: rawTab.hostId ?? currentScope.hostId,
-    agentId: rawTab.agentId !== undefined ? rawTab.agentId : currentScope.agentId,
-    ...(rawTab.cwd === undefined && currentScope.cwd ? { cwd: currentScope.cwd } : {}),
+    agentId: rawTab.agentId !== undefined ? rawTab.agentId :
+      rawTab.hostId && rawTab.hostId !== currentScope.hostId ? null : currentScope.agentId,
+    ...(rawTab.cwd === undefined && (!rawTab.hostId || rawTab.hostId === currentScope.hostId) && currentScope.cwd ? { cwd: currentScope.cwd } : {}),
   };
 
   let nextTabs: SidePanelTab[];

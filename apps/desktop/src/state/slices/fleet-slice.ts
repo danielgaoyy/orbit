@@ -1438,6 +1438,9 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
               ) {
                 nextTabs = [...nextTabs];
                 nextTabs[existingIdx] = entry;
+                if (existing.terminalId !== entry.terminalId) {
+                  newlyAttachedTerminal = { tabKey, terminalId: detail.active_terminal_id };
+                }
               }
             } else {
               nextTabs = [...nextTabs, entry];

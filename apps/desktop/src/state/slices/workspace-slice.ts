@@ -940,6 +940,7 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
             kind: "file",
             title,
             filePath: cleanPath,
+            agentId: hostId === s.selectedHostId ? undefined : null,
             hostId,
             cwd,
             focusColumn: opts?.focusColumn ?? null,

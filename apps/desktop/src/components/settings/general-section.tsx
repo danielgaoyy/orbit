@@ -148,6 +148,7 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
 
 function ShellSettings() {
   const { t } = useI18n();
+  const [cliHint, setCliHint] = useState("");
   const [prefs, setPrefs] = useState<DesktopShellPrefs>();
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -176,9 +177,14 @@ function ShellSettings() {
       onChange={launchAtLogin => void update(orbitIpc.setDesktopShellPrefs({ launchAtLogin }))} />
     <SettingRow title="orbit CLI">
       <Button size="sm" variant="outline" disabled={busy || prefs.cli_on_path}
-        onClick={() => void update(orbitIpc.installCliToPath().then(() => orbitIpc.getDesktopShellPrefs()))}>
+        onClick={() => void update(orbitIpc.installCliToPath().then(message => {
+          setCliHint(message);
+          orbitActions.showToast(message);
+          return orbitIpc.getDesktopShellPrefs();
+        }))}>
         {t(prefs.cli_on_path ? "shell.installed" : "shell.install")}
       </Button>
     </SettingRow>
+    {!prefs.cli_on_path && cliHint && <p className="text-ink-secondary select-text">{cliHint}</p>}
   </>;
 }

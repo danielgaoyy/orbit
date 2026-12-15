@@ -214,6 +214,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "open_system_microphone_settings": return;
         case "get_last_update_status": return null;
         case "toggle_window_fullscreen": return (window.__TAURI_INTERNALS__.fullscreen = !window.__TAURI_INTERNALS__.fullscreen);
+        case "start_terminal":
+        case "send_terminal_input_slot":
+        case "write_terminal_input": return;
         case "install_cli_to_path":
           window.__TAURI_INTERNALS__.cliInstalled = true;
           return "orbit";
@@ -2002,10 +2005,6 @@ async function main() {
           if (!window.smokeRevealed || !document.documentElement.classList.contains("orbit-windows")) {
             throw new Error("Windows main window did not reveal after theme initialization");
           }
-          window.__orbitWebView2Hardened = true;
-          window.addEventListener("keydown", event => {
-            if (event.ctrlKey && event.key === "p") event.preventDefault();
-          }, true);
           const chrome = document.createElement("button");
           chrome.style.userSelect = "none";
           const dialog = document.createElement("div");
@@ -2024,7 +2023,15 @@ async function main() {
           if (!dispatch("F5", { isComposing: true })) throw new Error("Blocked composing key");
           const menu = el => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
           if (menu(chrome) || !menu(document.querySelector("textarea"))) throw new Error("Context menu ownership failed");
+          if (!dispatch("p", { ctrlKey: true, keyCode: 229 })) throw new Error("Blocked composing print chord");
           dialog.remove();
+          const terminal = document.createElement("div");
+          terminal.className = "xterm";
+          document.body.append(terminal);
+          if (!terminal.dispatchEvent(new KeyboardEvent("keydown", {
+            key: "p", ctrlKey: true, bubbles: true, cancelable: true,
+          }))) throw new Error("Stole Ctrl+P from xterm");
+          terminal.remove();
           const wheel = () => new WheelEvent("wheel", { ctrlKey: true, deltaY: -70, bubbles: true, cancelable: true });
           const before = window.smokeZoomCalls.length;
           if (document.body.dispatchEvent(wheel()) ||

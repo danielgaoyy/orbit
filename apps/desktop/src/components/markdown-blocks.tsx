@@ -785,14 +785,14 @@ export const HighlightedCodeBlock = memo(
       [embedded, settled, language, raw_code],
     );
 
-    const handleRunInTerminal = useCallback(() => {
+    const handleRunInTerminal = useCallback(async () => {
       if (!shellMeta?.runnable) return;
-      orbitActions.runCommandInTerminal(shellMeta.cleanedCommand, {
+      const sent = await orbitActions.runCommandInTerminal(shellMeta.cleanedCommand, {
         execute: shellMeta.safeToAutoExecute,
         hostId: linkCtx.hostId,
         cwd: linkCtx.cwd,
       });
-      if (!shellMeta.safeToAutoExecute) return; // The live terminal reports whether paste succeeded.
+      if (!sent || !shellMeta.safeToAutoExecute) return; // The live terminal reports whether paste succeeded.
       setJustRan(true);
       window.clearTimeout(runTimerRef.current);
       runTimerRef.current = window.setTimeout(() => setJustRan(false), 1500);

@@ -1,3 +1,4 @@
+import { workspaceEntryPath } from "@/lib/host-path";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -250,8 +251,12 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
   const submitCreate = async () => {
     if (!canMutate || !hostId || !cwd || !createMode || createBusy) return;
-    const rawPath = createValue.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-    if (!rawPath) {
+    const rawPath = workspaceEntryPath(createValue);
+    if (rawPath === null) {
+      setActionError(t("sidePanel.relativePathRequired"));
+      return;
+    }
+    if (!rawPath.trim()) {
       setActionError(
         createMode === "dir" ? t("sidePanel.enterFolderPath") : t("sidePanel.enterFilePath"),
       );

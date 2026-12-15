@@ -1,3 +1,7 @@
+import { en } from "../lib/i18n/locales/en.ts";
+import { zhCN } from "../lib/i18n/locales/zh-CN.ts";
+import { ja } from "../lib/i18n/locales/ja.ts";
+import { installerStarted, singleFlightByHost } from "./host-upgrade-helpers.ts";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -94,4 +98,37 @@ it("never verifies a cached, missing, invalid or offline daemon version", async 
   assert.equal(verifiedHostVersion(result, "2.0.0", compareSemver), false);
   assert.equal(verifiedHostVersion({ online: false, version: "3.0.0" }, "2.0.0", compareSemver), false);
   assert.equal(verifiedHostVersion({ online: true, version: "3" }, "2.0.0", compareSemver), false);
+});
+
+it("shares the real result even for a concurrent failed upgrade", async () => {
+  const flights = singleFlightByHost<boolean>();
+  let resolve!: (value: boolean) => void;
+  const task = new Promise<boolean>(done => { resolve = done; });
+  const first = flights.run("host", () => task);
+  const fleet = flights.run("host", async () => true);
+  assert.equal(first, fleet);
+  resolve(false);
+  assert.equal(await fleet, false);
+  assert.equal(flights.pending.size, 0);
+});
+
+it("rejects failed reconnects and unchanged cached versions", async () => {
+  const deps = {
+    fromVersion: "2.0.0", targetVersion: "2.0.0", compareSemver, maxAttempts: 2,
+    sleep: async () => {}, readHostSnapshot: async () => ({ online: true, version: "2.0.0" }),
+  };
+  await assert.rejects(pollHostReconnectedVersion({ ...deps, triggerReconnect: async () => { throw Error("offline"); } }), /offline/);
+  assert.equal((await pollHostReconnectedVersion({ ...deps, triggerReconnect: async () => {} })).online, false);
+  for (const version of ["3.0.0-..", "03.0.0", "3.0.0-01", "3.0.0+.", "3.0.0-a_b"]) {
+    assert.equal(verifiedHostVersion({ online: true, version }, "2.0.0", compareSemver), false);
+  }
+});
+
+it("shows localized Windows installer text at the coordinator's 95% done event", () => {
+  for (const locale of [en, zhCN, ja]) {
+    const status = (progress: number, done: boolean) => installerStarted(done, progress) ? locale["shell.updating"] : "download";
+    assert.equal(status(0.8, false), "download");
+    assert.equal(status(0.95, true), locale["shell.updating"]);
+    assert.equal(status(0.95, false), status(0.8, true));
+  }
 });

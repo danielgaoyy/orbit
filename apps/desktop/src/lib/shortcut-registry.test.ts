@@ -69,9 +69,11 @@ describe("ShortcutRegistry", () => {
     assert.equal(conflicts.length, 1);
     assert.equal(conflicts[0].id, "command_palette");
 
-    // Non-colliding scopes (approvals vs panels) do NOT conflict with each other
+    // Approval handlers share window dispatch with panel actions
     const crossScope = findShortcutConflicts("approve_allow", "Mod+D", {});
-    assert.equal(crossScope.length, 0);
+    assert.ok(crossScope.some(c => c.id === "toggle_diff"));
+    assert.ok(findShortcutConflicts("approve_allow", "Mod+P", {}, false).some(c => c.id === "quick_open_file"));
+    for (const chord of ["F5", "F7", "F11", "Mod+Shift+V", "Ctrl+Alt+D"]) assert.ok(isOsReservedChord(chord, false));
 
     // 1-click swap exchanges chords cleanly
     const swapped = swapShortcutBinding("toggle_sidebar", "Mod+K", "command_palette", {});

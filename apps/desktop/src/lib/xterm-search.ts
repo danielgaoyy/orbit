@@ -64,9 +64,33 @@ export interface XtermSearchShortcutContext {
   inSearchInput: boolean;
 }
 
+/** Read one physical segment of a logical line, excluding xterm's
+ * synthetic padding before a wide glyph. Offsets are cells, not UTF-16. */
+function readBufferCells(buffer: XtermBufferLike, row: number, start = 0,
+  visit?: (column: number, width: number) => void) {
+  const line = buffer.getLine(row);
+  if (!line) return { value: "", cols: 0 };
+  const next = buffer.getLine(row + 1);
+  const raw = line.translateToString(!next?.isWrapped, start);
+  const cols = line.length ?? start + raw.length;
+  let offset = 0;
+  for (let x = start; x < cols && offset < raw.length; x++) {
+    const cell = line.getCell?.(x);
+    const size = cell?.getWidth() ?? 1;
+    if (!size) continue;
+    if (next?.isWrapped && x === cols - 1 && cell && !cell.getChars() &&
+        next.getCell?.(0)?.getWidth() === 2) break;
+    const chars = cell ? cell.getChars() || " " : raw[offset];
+    if (visit) for (let i = 0; i < chars.length; i++) visit(x, size);
+    offset += chars.length;
+  }
+  return { value: raw.slice(0, offset), cols };
+}
+
 /** Map UTF-16 offsets (including combined glyphs) to physical buffer cells. */
-export function readLogicalLine(buffer: XtermBufferLike, row: number) {
-  while (row > 0 && buffer.getLine(row)?.isWrapped) row--;
+export function readLogicalLine(buffer: XtermBufferLike, row: number,
+  bounds?: { startColumn: number; endRow: number }) {
+  while (!bounds && row > 0 && buffer.getLine(row)?.isWrapped) row--;
   let nextRow = row;
   let text = "";
   const starts: number[] = [];
@@ -76,27 +100,15 @@ export function readLogicalLine(buffer: XtermBufferLike, row: number) {
   do {
     const line = buffer.getLine(nextRow++);
     if (!line) break;
-    const wrapped = buffer.getLine(nextRow)?.isWrapped;
-    const raw = line.translateToString(!wrapped);
-    const cols = line.length ?? raw.length;
-    let offset = 0;
-    for (let x = 0; x < cols && offset < raw.length; x++) {
-      const cell = line.getCell?.(x);
-      const size = cell?.getWidth() ?? 1;
-      if (!size) continue;
-      // xterm leaves a padding cell before a wrapped wide glyph.
-      if (wrapped && x === cols - 1 && cell && !cell.getChars() &&
-          buffer.getLine(nextRow)?.getCell?.(0)?.getWidth() === 2) break;
-      const chars = cell ? cell.getChars() || " " : raw[offset];
-      for (let i = 0; i < chars.length; i++) {
-        starts.push(base + x);
-        ends.push(base + x + size);
-      }
-      offset += chars.length;
-    }
-    text += raw.slice(0, offset);
+    const start = nextRow === row + 1 ? bounds?.startColumn ?? 0 : 0;
+    const { value, cols } = readBufferCells(buffer, nextRow - 1, start, (x, size) => {
+      starts.push(base + x);
+      ends.push(base + x + size);
+    });
+    text += value;
     base += cols;
-  } while (nextRow < buffer.length && buffer.getLine(nextRow)?.isWrapped);
+  } while (nextRow < buffer.length && (!bounds || nextRow <= bounds.endRow) &&
+    buffer.getLine(nextRow)?.isWrapped);
 
   const stride = width || base || 1;
   function point(cell: number) {

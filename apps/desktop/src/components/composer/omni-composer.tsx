@@ -1,3 +1,4 @@
+import { capturePasteScope } from "@/lib/scoped-paste";
 import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { basenameOfPath } from "@/lib/utils";
 import {
@@ -581,8 +582,21 @@ export const OmniComposer = memo(function OmniComposer({
   const savedDraftBeforeHistoryRef = useRef<string>("");
   const pasteGeneration = useRef(0);
   const fallbackPaste = useRef<Promise<boolean> | null>(null);
-  useEffect(() => () => { pasteGeneration.current++; }, []);
-  const nativeClipboardInFlightRef = useRef<boolean>(false);
+  const pasteLifetime = useRef(0);
+  useLayoutEffect(() => () => {
+    pasteLifetime.current++;
+    pasteGeneration.current++;
+    fallbackPaste.current = null;
+  }, [selectedHostId, scopeKey]);
+
+  const captureOrigin = () => {
+    const lifetime = pasteLifetime.current;
+    const epoch = orbitActions.getInputScopeEpoch();
+    return capturePasteScope(selectedHostId, scopeKey, () => {
+      const snap = orbitActions.getSnapshot();
+      return { host: snap.selectedHostId, scope: composerScopeKey(snap) };
+    }, () => lifetime === pasteLifetime.current && epoch === orbitActions.getInputScopeEpoch());
+  };
 
   const [cursor, setCursor] = useState({ text: "", offset: 0 });
   const setCursorOffset = useCallback((offset: number, text: string) => {
@@ -1354,7 +1368,7 @@ export const OmniComposer = memo(function OmniComposer({
   const triggerAtMentionFromButton = useCallback(() => insertTriggerChar("@"), [insertTriggerChar]);
   const triggerSlashActionsFromButton = useCallback(() => insertTriggerChar("/"), [insertTriggerChar]);
 
-  const insertPastedTextAtCursor = useCallback((text: string) => {
+  const insertPastedTextAtCursor = useCallback((text: string, valid: () => boolean) => {
     if (!text) return;
     const lineCount = text.split("\n").length;
     if (lineCount >= 60 || text.length >= 4800) {
@@ -1370,32 +1384,26 @@ export const OmniComposer = memo(function OmniComposer({
     orbitActions.setComposerDraft(next);
     setCursorOffset(nextPos, next);
     requestAnimationFrame(() => {
-      if (textareaRef.current) {
+      if (valid() && textareaRef.current) {
         textareaRef.current.focus();
         textareaRef.current.setSelectionRange(nextPos, nextPos);
       }
     });
   }, [setCursorOffset]);
 
-  const tryAttachNativeClipboardImages = useCallback(async (): Promise<boolean> => {
-    if (!isTauriRuntime() || isMacDesktop()) return false;
-    if (nativeClipboardInFlightRef.current) return false;
-    nativeClipboardInFlightRef.current = true;
+  const tryAttachNativeClipboardImages = async (origin: ReturnType<typeof capturePasteScope>) => {
     try {
-      const payloads = await orbitIpc.readClipboardImages();
-      if (payloads.length === 0) return false;
-      for (const payload of payloads) {
-        void orbitActions.stageAndAttachFile(clipboardPayloadToFile(payload));
-      }
-      return true;
+      return await origin.attach(() => orbitIpc.readClipboardImages(), payload => {
+        void orbitActions.stageAndAttachFile(clipboardPayloadToFile(payload), origin.valid);
+      });
     } catch {
       return false;
-    } finally {
-      nativeClipboardInFlightRef.current = false;
     }
-  }, []);
+  };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const origin = captureOrigin();
+    if (!origin.valid()) return e.preventDefault();
     pasteGeneration.current++;
     const fallback = fallbackPaste.current;
     fallbackPaste.current = null;
@@ -1415,7 +1423,7 @@ export const OmniComposer = memo(function OmniComposer({
     if (pastedFiles.length > 0) {
       e.preventDefault();
       const attach = () => {
-        for (const file of pastedFiles) void orbitActions.stageAndAttachFile(file);
+        for (const file of pastedFiles) if (origin.valid()) void orbitActions.stageAndAttachFile(file, origin.valid);
       };
       if (fallback) void fallback.then(done => { if (!done) attach(); });
       else attach();
@@ -1432,9 +1440,10 @@ export const OmniComposer = memo(function OmniComposer({
         isStandaloneHtmlImageCopy(html);
       if (likelyImageCopy) {
         e.preventDefault();
-        void (fallback ?? tryAttachNativeClipboardImages()).then((attached) => {
+        void (fallback ?? tryAttachNativeClipboardImages(origin)).then((attached) => {
+          if (!origin.valid()) return;
           if (!attached && text) {
-            insertPastedTextAtCursor(text);
+            insertPastedTextAtCursor(text, origin.valid);
           } else if (!attached && !fallback) {
             orbitActions.showToast(t("shell.image"));
           }
@@ -1474,14 +1483,15 @@ export const OmniComposer = memo(function OmniComposer({
       !e.shiftKey &&
       e.key.toLowerCase() === "v"
     ) {
+      const origin = captureOrigin();
       const generation = ++pasteGeneration.current;
       fallbackPaste.current = null;
       window.setTimeout(() => {
-        if (generation === pasteGeneration.current) {
-          const request = tryAttachNativeClipboardImages();
+        if (origin.valid() && generation === pasteGeneration.current) {
+          const request = tryAttachNativeClipboardImages(origin);
           fallbackPaste.current = request;
           void request.then(done => {
-            if (!done && generation === pasteGeneration.current) orbitActions.showToast(t("shell.image"));
+            if (origin.valid() && !done && generation === pasteGeneration.current) orbitActions.showToast(t("shell.image"));
             window.setTimeout(() => {
               if (fallbackPaste.current === request) fallbackPaste.current = null;
             }, 500);

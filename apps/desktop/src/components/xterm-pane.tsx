@@ -3,7 +3,7 @@ import { emitTo } from "@tauri-apps/api/event";
 import { matchesActionChord } from "@/lib/shortcut-registry";
 import { isTextInputEvent } from "@/lib/input-guards";
 import { copyTextToClipboard, pasteClipboardText } from "@/lib/clipboard";
-import { registerPasteTarget } from "@/lib/terminal-paste";
+import { encodeTerminalPaste, pasteForReview, registerPasteTarget } from "@/lib/terminal-paste";
 import { terminalFileLinks } from "@/lib/terminal-links";
 import { readLogicalLine } from "@/lib/xterm-search";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -36,6 +36,7 @@ import {
   type Osc133CommandBlock,
   type Osc133Tracker,
   createOsc133Tracker,
+  selectedCommand,
   extractOsc133BlockOutput,
   findAdjacentOsc133Block,
   resolveTerminalPaneShortcut,
@@ -127,7 +128,7 @@ export function XtermPane({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchTruncated, setSearchTruncated] = useState(false);
 
-  const [oscBlocks, setOscBlocks] = useState<Osc133CommandBlock[]>([]);
+  const [oscBlocks, setOscBlocks] = useState<readonly Osc133CommandBlock[]>([]);
   const [activeOscBlockId, setActiveOscBlockId] = useState<number | null>(null);
   const [copiedBlockOutput, setCopiedBlockOutput] = useState(false);
   const copiedBlockTimerRef = useRef<number | null>(null);
@@ -135,7 +136,7 @@ export function XtermPane({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findOpenRef = useRef(false);
   findOpenRef.current = findOpen;
-  const oscBlocksRef = useRef<Osc133CommandBlock[]>(oscBlocks);
+  const oscBlocksRef = useRef<readonly Osc133CommandBlock[]>(oscBlocks);
   oscBlocksRef.current = oscBlocks;
   const activeOscBlockIdRef = useRef<number | null>(activeOscBlockId);
   activeOscBlockIdRef.current = activeOscBlockId;
@@ -154,9 +155,17 @@ export function XtermPane({
       if (termRef.current === term && term.getSelection() === text) term.clearSelection();
     });
   };
+  const pasteText = (term: Terminal, text: string) => {
+    const valid = () => termRef.current === term;
+    if (!valid() || !text) return;
+    void pasteForReview(hostId, effectiveTerminalId || "slot:" + slot, text, valid,
+      () => window.confirm(t("terminal.confirmMultiline"))).then(ok => {
+      if (!ok && valid()) orbitActions.showToast(t("terminal.pasteUnavailable"));
+    }).catch(error => { if (valid()) orbitActions.showToast(String(error)); });
+  };
   const pasteSelection = () => {
     const term = termRef.current;
-    void pasteClipboardText(text => { if (term && termRef.current === term) term.paste(text); });
+    void pasteClipboardText(text => { if (term) pasteText(term, text); });
   };
   const clearTerminal = () => {
     termRef.current?.clear();
@@ -175,14 +184,7 @@ export function XtermPane({
     };
   }, []);
 
-  const selectedOscBlock = useMemo(() => {
-    if (oscBlocks.length === 0) return null;
-    if (activeOscBlockId !== null) {
-      const found = oscBlocks.find((b) => b.id === activeOscBlockId);
-      if (found) return found;
-    }
-    return oscBlocks[oscBlocks.length - 1] ?? null;
-  }, [oscBlocks, activeOscBlockId]);
+  const selectedOscBlock = selectedCommand(oscBlocks, activeOscBlockId);
 
   const selectedOscBlockIndex = useMemo(() => {
     if (!selectedOscBlock) return -1;
@@ -211,19 +213,10 @@ export function XtermPane({
     const term = termRef.current;
     const blocks = osc133TrackerRef.current?.getBlocks() ?? [];
     if (!term || blocks.length === 0) return null;
-    const target =
-      (activeOscBlockIdRef.current !== null
-        ? blocks.find((b) => b.id === activeOscBlockIdRef.current)
-        : null) ?? blocks[blocks.length - 1];
+    const target = selectedCommand(blocks, activeOscBlockIdRef.current);
     if (!target) return null;
     const buf = term.buffer.active;
-    const output = extractOsc133BlockOutput(
-      target,
-      (row) => buf.getLine(row)?.translateToString(!buf.getLine(row + 1)?.isWrapped) ?? "",
-      buf.length,
-      200,
-      row => Boolean(buf.getLine(row)?.isWrapped),
-    );
+    const output = extractOsc133BlockOutput(target, buf, buf.length);
     return { block: target, output };
   }, []);
 
@@ -243,7 +236,7 @@ export function XtermPane({
   }, [readSelectedOscBlockOutput, t]);
 
   const sendOscBlockToComposer = useCallback(() => {
-    if (detached) return;
+    if (detached || orbitActions.getSnapshot().selectedHostId !== hostId) return;
     const res = readSelectedOscBlockOutput();
     if (!res || !res.output) {
       orbitActions.showToast(t("terminal.noBlockOutput"));
@@ -265,7 +258,7 @@ export function XtermPane({
     });
     orbitActions.focusComposer();
     orbitActions.showToast(t("terminal.sentOutputToComposer"));
-  }, [detached, paneTitle, readSelectedOscBlockOutput, t]);
+  }, [detached, hostId, paneTitle, readSelectedOscBlockOutput, t]);
 
   const syncRemoteSize = useCallback(
     (term: Terminal) => {
@@ -284,7 +277,7 @@ export function XtermPane({
   );
 
   const runBufferSearch = useCallback(
-    (query: string, opts?: { caseSensitive?: boolean; regex?: boolean }) => {
+    (query: string, opts?: { caseSensitive?: boolean; regex?: boolean; index?: number }) => {
       const term = termRef.current;
       const nextCase = opts?.caseSensitive ?? caseSensitive;
       const nextRegex = opts?.regex ?? useRegex;
@@ -308,7 +301,7 @@ export function XtermPane({
       setFindMatches(result.matches);
 
       if (result.matches.length > 0) {
-        const lastIdx = result.matches.length - 1;
+        const lastIdx = Math.min(opts?.index != null && opts.index >= 0 ? opts.index : Infinity, result.matches.length - 1);
         setFindMatchIdx(lastIdx);
         revealXtermMatch(term, result.matches[lastIdx]);
       } else {
@@ -318,6 +311,11 @@ export function XtermPane({
     },
     [caseSensitive, useRegex],
   );
+
+  const refreshSearch = useRef<() => void>(() => {});
+  refreshSearch.current = () => {
+    if (findOpen && findQuery) runBufferSearch(findQuery, { index: findMatchIdx });
+  };
 
   const stepSearch = useCallback(
     (delta: number) => {
@@ -449,13 +447,27 @@ export function XtermPane({
     });
 
     // Register FinalTerm / iTerm2 / VSCode OSC 133 shell-integration command-block handler
+    let refreshFrame = 0;
+    const scheduleRefresh = () => {
+      if (disposed || refreshFrame) return;
+      refreshFrame = requestAnimationFrame(() => {
+        refreshFrame = 0;
+        if (disposed) return;
+        const blocks = osc133Tracker.getBlocks();
+        if (blocks !== oscBlocksRef.current) {
+          setOscBlocks(blocks);
+          setActiveOscBlockId(id => selectedCommand(blocks, id)?.id ?? null);
+        }
+        refreshSearch.current();
+      });
+    };
     const osc133Tracker = createOsc133Tracker({
       maxBlocks: 200,
-      registerMarker: row => term.registerMarker(row - term.buffer.active.baseY - term.buffer.active.cursorY),
-      isWrapped: row => Boolean(term.buffer.active.getLine(row)?.isWrapped),
-      readCells: (row, start) => term.buffer.active.getLine(row)?.translateToString(
-        !term.buffer.active.getLine(row + 1)?.isWrapped, start,
-      ) ?? "",
+      registerMarker: row => {
+        const marker = term.registerMarker(row - term.buffer.active.baseY - term.buffer.active.cursorY);
+        marker?.onDispose(scheduleRefresh);
+        return marker;
+      },
     });
     osc133TrackerRef.current = osc133Tracker;
     const osc133Disposable = term.parser.registerOscHandler(133, (data) => {
@@ -464,7 +476,7 @@ export function XtermPane({
       const updated = osc133Tracker.handleOsc(
         data,
         { row: buf.baseY + buf.cursorY, col: buf.cursorX },
-        (row) => buf.getLine(row)?.translateToString(true) ?? "",
+        buf,
       );
       if (updated) {
         setOscBlocks(updated);
@@ -580,6 +592,10 @@ export function XtermPane({
     // drains via 16ms timeout when minimized/hidden (`document.hidden`), and flushes
     // immediately if buffered bytes hit 256 KiB so memory stays strictly bounded.
     let disposed = false;
+    const resizeSync = term.onResize(scheduleRefresh);
+    const writeSync = term.onWriteParsed(() => {
+      if (findOpenRef.current || oscBlocksRef.current.length) scheduleRefresh();
+    });
     const writeBatcher = createXtermWriteBatcher(
       (bytes) => {
         if (!disposed) {
@@ -636,14 +652,25 @@ export function XtermPane({
       unsubscribeFallback = orbitActions.subscribeTerminalSlot(hostId, slot, enqueueBinaryChunk);
     }
 
-    const dataDisposable = term.onData((data) => {
-      if (effectiveTerminalId) {
-        void orbitIpc.writeTerminalInput(hostId, effectiveTerminalId, data);
-      } else {
-        void orbitIpc.sendTerminalInputSlot(hostId, slot, data);
-      }
+    const writeInput = (data: string) => effectiveTerminalId
+      ? orbitIpc.writeTerminalInput(hostId, effectiveTerminalId, data)
+      : orbitIpc.sendTerminalInputSlot(hostId, slot, data);
+    const dataDisposable = term.onData(data => {
+      void writeInput(data).catch(error => { if (!disposed) orbitActions.showToast(String(error)); });
     });
-    const unregisterPaste = effectiveTerminalId ? registerPasteTarget(hostId, effectiveTerminalId, term) : undefined;
+    const unregisterPaste = registerPasteTarget(hostId, effectiveTerminalId || "slot:" + slot, {
+      get modes() { return term.modes; },
+      paste(text) {
+        const data = encodeTerminalPaste(text, term.modes.bracketedPasteMode);
+        return writeInput(data);
+      },
+    });
+    const onPaste = (event: ClipboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteText(term, event.clipboardData?.getData("text/plain") ?? "");
+    };
+    el.addEventListener("paste", onPaste, true);
 
 
     const resizeObserver = new ResizeObserver(() => {
@@ -677,10 +704,17 @@ export function XtermPane({
         resizeTimerRef.current = null;
       }
       resizeObserver.disconnect();
+      cancelAnimationFrame(refreshFrame);
+      resizeSync.dispose();
+      writeSync.dispose();
+      osc133Tracker.reset();
+      setOscBlocks([]);
+      setActiveOscBlockId(null);
       osc133Disposable.dispose();
       osc133TrackerRef.current = null;
       linkDisposable.dispose();
-      unregisterPaste?.();
+      el.removeEventListener("paste", onPaste, true);
+      unregisterPaste();
       dataDisposable.dispose();
       unsubscribeFallback?.();
       if (binarySubscriptionId) {
@@ -997,6 +1031,7 @@ export function XtermPane({
                   <button
                     type="button"
                     aria-label={t("terminal.copyLastOutput")}
+                    disabled={!selectedOscBlock}
                     onClick={copyOscBlockOutput}
                     className="text-ink-muted hover:bg-accent hover:text-ink-primary inline-flex size-5 cursor-pointer items-center justify-center rounded transition-colors"
                   >
@@ -1012,6 +1047,7 @@ export function XtermPane({
                     <button
                       type="button"
                       aria-label={t("terminal.sendOutputToComposer")}
+                      disabled={!selectedOscBlock}
                       onClick={sendOscBlockToComposer}
                       className="text-ink-muted hover:bg-accent hover:text-ink-primary inline-flex size-5 cursor-pointer items-center justify-center rounded transition-colors"
                     >

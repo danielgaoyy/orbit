@@ -308,6 +308,14 @@ fn orchestration_tables_soft_archive_detach_and_receipts() {
     store.upsert_profile(&profile).expect("upsert profile");
     assert_eq!(
         store
+            .get_profile(&profile.profile_id)
+            .expect("by id")
+            .as_ref(),
+        Some(&profile)
+    );
+    assert_eq!(store.list_profiles().expect("profiles"), [profile]);
+    assert_eq!(
+        store
             .get_profile_by_name("independent reviewer")
             .expect("by name")
             .expect("found")

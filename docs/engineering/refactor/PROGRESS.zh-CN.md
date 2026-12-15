@@ -2325,3 +2325,18 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 105–158 | 家族遍历与回收前条件 |
 
 复算 `cargo test --locked -p orbit-store --lib caller_watch_exists -- --nocapture`。同一内存库保留另一父代理的记录，匹配 0、1、16、128、1024、4096 项时布尔结果相同，SQLite VM 步数依次从 12、14、59、395、3083、12299 降至 10、11、11、11、11。也试过外层 SELECT EXISTS，零命中 15 步、有命中 17 步。Store 126 项及全目标 Clippy 严格检查通过。此处仅衡量 SQL 执行步数，延迟、耗电仍待实测。
+
+## 接手批次一百二十一 · 主机内的代理配置读写
+
+按 ID、按名称和列表读取统一使用一份 13 列投影，保留大小写处理、ACP 标识、快速模式与旧字段缺失时的回退。写入和删除沿用写锁方法。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1151–1251、2724–2755 | 原配置存取和反序列化 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 393–425 | 配置结构与缺省字段 |
+| `crates/orbit-store/src/orchestration.rs` | `53a0a8c7427cdbd60a6ad581684efd0633bdc5a2` | 9–23 | 模块声明和依赖 |
+| `crates/orbit-store/src/orchestration/profiles.rs` | `92b4402b48edfd08b79db34b820c528f128f6baf` | 1–130 | 配置读写与列顺序 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 279–335 | 已有跨域测试和配置样本 |
+| `crates/orbit-store/src/tests.rs` | `867a6ec3e0b4b91a174e1cb38db4be3f20944703` | 279–387 | 完整对象回读及后续收据、子任务测试 |
+
+逐条展开新 SQL 与旧版比对，三个查询仅空白不同。给原例补 ID 和列表的完整字段比较，保留名称忽略大小写断言。Clippy 首次指出测试中可省去一次 clone，移除后 Store 126 项及全目标 Clippy 严格检查通过。单次查询多一次短字符串格式化，未测配置加载延迟。

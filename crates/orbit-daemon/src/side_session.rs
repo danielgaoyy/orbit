@@ -156,7 +156,7 @@ impl SideSessionManager {
             shared_codex_init: AsyncMutex::new(()),
             in_flight: AsyncMutex::new(HashMap::new()),
         });
-        Self::spawn_idle_reaper(Arc::clone(&mgr));
+        Self::spawn_idle_reaper(Arc::downgrade(&mgr));
         mgr
     }
 

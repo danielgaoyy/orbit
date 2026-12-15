@@ -80,12 +80,15 @@ fn should_evict_pool_slot(
 }
 
 impl SideSessionManager {
-    pub(super) fn spawn_idle_reaper(mgr: Arc<Self>) {
+    pub(super) fn spawn_idle_reaper(manager: std::sync::Weak<Self>) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                let Some(mgr) = manager.upgrade() else {
+                    break;
+                };
                 mgr.reap_idle_workers().await;
             }
         });
@@ -591,6 +594,38 @@ impl SideSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_reaper_releases_manager_when_its_owner_drops() {
+        use crate::keep_awake::KeepAwakeManager;
+        use crate::manager::AgentOrchestrator;
+        use crate::workspace_runtime::WorkspaceScriptRegistry;
+        use tokio::sync::RwLock;
+
+        let dir = tempfile::tempdir().expect("home");
+        let home = dir.path().to_path_buf();
+        let store = Arc::new(orbit_store::OrbitStore::open_in_memory().expect("store"));
+        let port = Arc::new(RwLock::new(0));
+        let config = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));
+        let orchestrator = AgentOrchestrator::new(
+            home.clone(),
+            "host-test".into(),
+            "test".into(),
+            port.clone(),
+            config.clone(),
+            store.clone(),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(home.clone()),
+        )
+        .await;
+        let manager =
+            SideSessionManager::new(home, store, orchestrator, port, Default::default(), config);
+        let weak = Arc::downgrade(&manager);
+        drop(manager);
+        assert!(weak.upgrade().is_none(), "idle reaper retained its manager");
+    }
 
     #[test]
     fn should_evict_pool_slot_skips_in_flight_turns_even_past_idle_ttl() {

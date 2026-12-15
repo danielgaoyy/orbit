@@ -1360,3 +1360,18 @@ Provider 侧会话已通过 [PR #284](https://github.com/danielgaoyy/orbit/pull/
 | `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 1042–1071 | 终止消息和错误响应 |
 
 Daemon 的 `side_` 筛选 13 项通过，全目标严格 Clippy 通过。新增测试关闭接收端后仍能收齐其余事件，未覆盖整个 RPC 被取消后的 SQLite 结果。
+
+## 接手批次七十 · 清理任务释放侧会话管理器
+
+在单线程 Tokio 测试中销毁最后一个外部持有者，旧实现仍能通过弱引用取得管理器，定时任务使管理器与 Store 常驻。现在仅在清理过程中升级弱引用，等待下一次调度前释放，管理器已销毁时退出。保留原来的 30 秒周期和忙碌进程保护。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `706d72a15ae27c8c6a6fb0b0946bf1e1f40712ae` | 119–161 | 初始化与生命周期 |
+| `crates/orbit-daemon/src/side_session.rs` | `4d6f85deb9dfcf9f5781c4bc450d79fd070d3f54` | 156–161 | 传递弱引用 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `bc33eb41327b9571d0af79a0ebbeb750b4701822` | 70–119、571–614 | 定时回收、销毁和忙碌判定 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `374ad0f34aec079419725d005a7b5a0f4b44959c` | 81–97、594–629 | 定时任务和销毁回归 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `2ac316080f496ca04ab9a5c9ab242a6c2797c37d` | 1–42 | 测试夹具 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `d3789e60279e4fc2ac3c5489babbfc3b36cd9241` | 666–690 | 运行时的持有关系 |
+
+新增测试在旧实现失败，修复后四线程 `side_` 筛选 14 项通过，Daemon 全目标严格 Clippy 通过。该测试验证对象释放，实机空闲唤醒与功耗仍待测。

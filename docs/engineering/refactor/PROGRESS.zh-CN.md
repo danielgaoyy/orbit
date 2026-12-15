@@ -269,3 +269,21 @@ Provider 290 项和 Shim 44 项通过。Shim 回归测试覆盖写尾部前、�
 | `crates/orbit-providers/src/claude.rs` | `e0cc343db24ca1050bbd015d1f4d04704c63dcd9` | 4009–4015、9170–9175 | 使用 UTF-8 边界检查及回归用例 |
 
 仓库复现用例在修复前 panic，修复后 Provider 全套 291 项通过。格式和 diff 检查通过。
+
+## 接手批次九 · Claude 用量统计
+
+Claude 主文件从 10,252 行缩到 8,929 行。独立模块负责模型累计快照、对话轮次增量、费用和上下文窗口。步骤去重继续复用四项计数。按总量找主模型时用现有解析器，比较 `(饱和总和, 模型名)`，每个候选只算一次。Actor 保留上下文和用量事件发送顺序。Codex 输入已有缓存量，保留其独立口径。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `e0cc343db24ca1050bbd015d1f4d04704c63dcd9` | 1–84、1138–1170、2298–2332、2878–2920、3310–3407、3893–4471、6072–6105、6767–6840、9112–9255、9574–10178 | 消息和结果帧、冷重接基线、进程重启及用量测试 |
+| `crates/orbit-providers/src/claude/step_usage.rs` | `f1dcad58f0c592b0f0aa226bd96b10656fa8b1fc` | 1–123 | 单步去重、四项总量和清空 |
+| `crates/orbit-providers/src/codex/usage.rs` | `fc0d0296f45b4be6767864b5e3c3f35201e0dbcf` | 1–117 | 独立的 Codex 计量语义 |
+| `crates/orbit-providers/src/claude.rs` | `684d046b44b5499584d584e4cac12e53c067c8e9` | 30–43、3910–3924、6215–6228、8514–8532、8844–8869 | 模块入口与迁出边界 |
+| `crates/orbit-providers/src/claude/step_usage.rs` | `6d47f7cd81f34bb20bead27fcaeac6bd653a95ac` | 1–12 | 引入共用计数结构 |
+| `crates/orbit-providers/src/claude/usage.rs` | `ee69fd926458534647be4f99c22b65942965ca77` | 1–480 | 累计值、增量、计费与模型选择 |
+| `crates/orbit-providers/src/claude/usage/tests.rs` | `446b101b332f71a8885985435aeba80a91b8929d` | 1–792 | 保留 12 项测试及新增并列用例 |
+
+- 删除仅在测试中存在的第二套费用选择逻辑和元组适配器。费用用例增加非零输入，覆盖真实主辅模型输出。补饱和加法、同分按模型名选择和字段拼写变体测试。
+- 按带空行的迁移区间计算，旧实现 559 行中测试辅助代码 61 行，新实现 480 行中测试模块注册 3 行，主模块接线加 2 行。运行时净减 19 行，含辅助代码的测试净减 32 行，总计净减 51 行。无新增依赖和存储变更。
+- 依据前后两次运行输出归一化 Claude 测试模块路径，原 291 项均保留并通过，新增一项通过。整仓严格 Clippy、格式和 diff 检查通过。主文件其余处理器与集成测试仍须续读。

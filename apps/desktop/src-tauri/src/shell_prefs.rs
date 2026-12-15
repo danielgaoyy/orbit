@@ -257,8 +257,7 @@ pub fn is_cli_on_path() -> bool {
 
 #[cfg(target_os = "windows")]
 fn add_dir_to_windows_user_path(bin_dir: &Path) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ};
     use winreg::{RegKey, RegValue};
 
@@ -304,8 +303,7 @@ fn add_dir_to_windows_user_path(bin_dir: &Path) -> Result<bool, String> {
 
     // Broadcast WM_SETTINGCHANGE ("Environment") via .NET BCL without Add-Type/csc.exe
     // and without altering Path's REG_EXPAND_SZ registry value type.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = Command::new("powershell.exe")
+    let _ = orbit_client_core::windows_acl::powershell5_command()
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -317,7 +315,6 @@ fn add_dir_to_windows_user_path(bin_dir: &Path) -> Result<bool, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .status();
 
     Ok(true)

@@ -21,16 +21,43 @@ const WHISPER: &[&str] = &["whisper-cli", "whisper.cpp"];
 const SENSE: &[&str] = &["sherpa-onnx-offline"];
 const KOKORO: &[&str] = &["kokoro-tts"];
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn windows_powershell5_fallback_path(system_root: Option<&Path>) -> PathBuf {
-    system_root
-        .map(|root| {
-            root.join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe")
-        })
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+/// Resolve a validated absolute Windows system root (`%SystemRoot%` / `%windir%`), falling back
+/// to `C:\Windows` when missing or relative so both executable discovery and `PSModulePath`
+/// isolation always derive from the exact same trusted root.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn resolve_windows_system_root(system_root: Option<&Path>) -> PathBuf {
+    let valid = system_root.filter(|p| {
+        #[cfg(windows)]
+        {
+            p.is_absolute()
+        }
+        #[cfg(not(windows))]
+        {
+            let raw = p.to_string_lossy();
+            let bytes = raw.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        }
+    });
+    valid
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Derive both the inbox Windows PowerShell 5.1 executable and its matching `Modules` directory
+/// from the same validated absolute system root.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_powershell5_paths(system_root: Option<&Path>) -> (PathBuf, PathBuf) {
+    let root = resolve_windows_system_root(system_root);
+    let exe = root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let modules = orbit_shim::windows_powershell5_modules_dir(&root);
+    (exe, modules)
 }
 
 fn native_binary() -> Option<PathBuf> {
@@ -40,15 +67,12 @@ fn native_binary() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        // System.Speech.Synthesis lives in .NET Framework (Windows PowerShell 5.1); fall back
-        // to the absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` path
-        // when PATH is stripped (e.g. Task Scheduler / Windows Service).
-        binary(&["powershell.exe"]).or_else(|| {
-            let fallback = windows_powershell5_fallback_path(
-                crate::platform::windows_system_root().as_deref(),
-            );
-            fallback.is_file().then_some(fallback)
-        })
+        // System.Speech.Synthesis lives in .NET Framework (Windows PowerShell 5.1). Always
+        // resolve the inbox executable from the validated absolute SystemRoot (or C:\Windows)
+        // without consulting CWD or PATH so PATH-shadowed binaries cannot be selected.
+        let (inbox, _) =
+            windows_powershell5_paths(crate::platform::windows_system_root().as_deref());
+        inbox.is_file().then_some(inbox)
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -242,6 +266,14 @@ pub(super) async fn native(
 ) -> Result<Vec<u8>> {
     let dir = tokio::task::spawn_blocking(tempdir).await??;
     let output = dir.path().join("speech.wav");
+    #[cfg(windows)]
+    let (bin, ps5_modules) = {
+        let (exe, modules) =
+            windows_powershell5_paths(crate::platform::windows_system_root().as_deref());
+        ensure!(exe.is_file(), "native speech unavailable");
+        (exe, modules)
+    };
+    #[cfg(not(windows))]
     let bin = native_binary().context("native speech unavailable")?;
     let build_cmd = |selected_voice: Option<&str>| {
         let mut cmd = Command::new(&bin);
@@ -260,7 +292,8 @@ pub(super) async fn native(
         #[cfg(windows)]
         {
             let clean_output = crate::platform::strip_windows_verbatim_prefix(&output);
-            cmd.env("ORBIT_SPEECH_FILE", &clean_output)
+            cmd.env("PSModulePath", &ps5_modules)
+                .env("ORBIT_SPEECH_FILE", &clean_output)
                 .env("ORBIT_SPEECH_VOICE", selected_voice.unwrap_or(""))
                 .env("ORBIT_SPEECH_LANG", language.unwrap_or(""))
                 .args([
@@ -308,10 +341,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_tts_script_guards_select_voice_and_has_system_root_fallback() {
-        let fallback = windows_powershell5_fallback_path(Some(Path::new(r"C:\Windows")));
-        let rendered = fallback.to_string_lossy().replace('/', "\\");
-        assert!(rendered.ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    fn windows_tts_script_guards_select_voice_and_derives_exe_and_modules_from_validated_root() {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\");
+
+        // Valid absolute SystemRoot derives both executable and module path from the same root.
+        let (exe, modules) = windows_powershell5_paths(Some(Path::new(r"D:\Windows")));
+        assert_eq!(
+            norm(&exe),
+            r"D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        );
+        assert_eq!(
+            norm(&modules),
+            r"D:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+        );
+
+        // Missing or relative/non-absolute roots always fall back to the trusted C:\Windows root.
+        for bad in [
+            None,
+            Some(Path::new("")),
+            Some(Path::new("Windows")),
+            Some(Path::new(r".\Windows")),
+            Some(Path::new(r"C:Windows")),
+            Some(Path::new(r"\Windows")),
+        ] {
+            let (fallback_exe, fallback_modules) = windows_powershell5_paths(bad);
+            assert_eq!(
+                norm(&fallback_exe),
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "bad root: {bad:?}"
+            );
+            assert_eq!(
+                norm(&fallback_modules),
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+                "bad root: {bad:?}"
+            );
+        }
+
         assert!(
             WINDOWS_TTS_PS_SCRIPT
                 .contains("try { $s.SelectVoice($env:ORBIT_SPEECH_VOICE) } catch {}")

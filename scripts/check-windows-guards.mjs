@@ -8,6 +8,8 @@
 // 4. Verifies CI/Release/Nightly Windows gates & all 6 required CI check names stay intact.
 // 5. Verifies Docs download page Windows PowerShell tab avoids PS7-only `&&`.
 // 6. Verifies iOS `DirectoryBrowserSheet.swift` handles Windows paths (`\worktrees\`, drive/UNC roots).
+// 7. Verifies Windows release smoke preserves PS 5.1+ & StrictMode guardrails.
+// 8. Verifies internal Windows PowerShell 5.1 invocations isolate `PSModulePath` from PowerShell 7 (`pwsh`).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -484,6 +486,408 @@ if (winSmokePs1) {
     errors.push(
       "scripts/windows-release-smoke.ps1 must use exact token-based CLI grammar matcher Test-OrbitDaemonExecutionCommand (never regex Test-DaemonRoleCommand)",
     );
+  }
+}
+
+// 8. Windows PowerShell 5.1 PSModulePath isolation guardrails
+// When Orbit is launched from PowerShell 7 (`pwsh.exe`), inherited `PSModulePath` starts with
+// `PowerShell\7\Modules`, causing inbox Windows PowerShell 5.1 (`powershell.exe`) to fail with
+// `CouldNotAutoloadMatchingModule` for core cmdlets such as `Get-Acl`.
+function stripRustComments(source) {
+  let out = "";
+  let inLineComment = false;
+  let inBlockComment = 0;
+  let inString = false;
+  let rawHashes = -1;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1] ?? "";
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
+      continue;
+    }
+    if (inBlockComment > 0) {
+      if (ch === "/" && next === "*") {
+        inBlockComment += 1;
+        i += 1;
+      } else if (ch === "*" && next === "/") {
+        inBlockComment -= 1;
+        i += 1;
+        if (inBlockComment === 0) out += " ";
+      } else if (ch === "\n") {
+        out += "\n";
+      }
+      continue;
+    }
+    if (rawHashes >= 0) {
+      out += ch;
+      if (ch === '"') {
+        let hashes = 0;
+        while (source[i + 1 + hashes] === "#") hashes += 1;
+        if (hashes >= rawHashes) {
+          out += source.slice(i + 1, i + 1 + rawHashes);
+          i += rawHashes;
+          rawHashes = -1;
+        }
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < source.length) {
+        out += source[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let j = i + 1;
+      while (source[j] === "#") j += 1;
+      if (source[j] === '"') {
+        rawHashes = j - (i + 1);
+        out += source.slice(i, j + 1);
+        i = j;
+        continue;
+      }
+    }
+    if (ch === "'" && source[i + 1] === "\\") {
+      const closeQuote = source.indexOf("'", i + 3);
+      if (closeQuote > i) {
+        out += source.slice(i, closeQuote + 1);
+        i = closeQuote;
+        continue;
+      }
+    }
+    if (ch === "'" && source[i + 2] === "'") {
+      out += source.slice(i, i + 3);
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractRustFnBody(source, sigRegex) {
+  const clean = stripRustComments(source);
+  const match = sigRegex.exec(clean);
+  if (!match) return null;
+  const openIdx = clean.indexOf("{", match.index + match[0].length - 1);
+  if (openIdx < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let rawHashes = -1;
+  for (let i = openIdx; i < clean.length; i += 1) {
+    const ch = clean[i];
+    const next = clean[i + 1] ?? "";
+    if (rawHashes >= 0) {
+      if (ch === '"') {
+        let hashes = 0;
+        while (clean[i + 1 + hashes] === "#") hashes += 1;
+        if (hashes >= rawHashes) {
+          i += rawHashes;
+          rawHashes = -1;
+        }
+      }
+      continue;
+    }
+    if (inString) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let j = i + 1;
+      while (clean[j] === "#") j += 1;
+      if (clean[j] === '"') {
+        rawHashes = j - (i + 1);
+        i = j;
+        continue;
+      }
+    }
+    if (ch === "'" && clean[i + 1] === "\\") {
+      const closeQuote = clean.indexOf("'", i + 3);
+      if (closeQuote > i) {
+        i = closeQuote;
+        continue;
+      }
+    }
+    if (ch === "'" && clean[i + 2] === "'") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return clean.slice(openIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function collectWindowsPs5IsolationErrors(sources) {
+  const localErrors = [];
+
+  if (sources.shimPrivateRs != null) {
+    const fnBody = extractRustFnBody(
+      sources.shimPrivateRs,
+      /\bfn\s+apply_private_acl\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !fnBody ||
+      !/\.env\s*\(\s*"PSModulePath"\s*,\s*windows_powershell5_modules_dir\s*\(\s*&root\s*\)\s*,?\s*\)/.test(
+        fnBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-shim/src/private.rs::apply_private_acl must isolate PSModulePath via windows_powershell5_modules_dir(&root)",
+      );
+    }
+  }
+
+  if (sources.winAclRs != null) {
+    const helperBody = extractRustFnBody(
+      sources.winAclRs,
+      /\bpub\s+fn\s+powershell5_command\s*\(\s*\)[^{]*\{/,
+    );
+    if (
+      !helperBody ||
+      !/\.env\s*\(\s*"PSModulePath"\s*,\s*root\.join\s*\(\s*r"System32\\WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/.test(
+        helperBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-client-core/src/windows_acl.rs::powershell5_command must set PSModulePath to System32\\WindowsPowerShell\\v1.0\\Modules",
+      );
+    }
+    const restrictBody = extractRustFnBody(
+      sources.winAclRs,
+      /\bpub\s+fn\s+restrict_path\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !restrictBody ||
+      !restrictBody.includes("powershell5_command()") ||
+      /system_tool\s*\(\s*r#?"WindowsPowerShell\\v1\.0\\powershell\.exe"#?\s*\)/.test(restrictBody)
+    ) {
+      localErrors.push(
+        "crates/orbit-client-core/src/windows_acl.rs::restrict_path must invoke powershell5_command(), not system_tool()",
+      );
+    }
+  }
+
+  if (sources.winServiceRs != null) {
+    const ps5FnBody = extractRustFnBody(
+      sources.winServiceRs,
+      /\bfn\s+powershell5_cmd\s*\(\s*\)[^{]*\{/,
+    );
+    if (
+      !ps5FnBody ||
+      !/\.env\s*\(\s*"PSModulePath"\s*,\s*tool\s*\(\s*r"WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/.test(
+        ps5FnBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-cli/src/service/windows.rs::powershell5_cmd must set PSModulePath via tool(r\"WindowsPowerShell\\v1.0\\Modules\")",
+      );
+    }
+    const rawPs5Calls =
+      stripRustComments(sources.winServiceRs).match(/WindowsPowerShell\\v1\.0\\powershell\.exe/g) ??
+      [];
+    if (rawPs5Calls.length !== 1) {
+      localErrors.push(
+        `crates/orbit-cli/src/service/windows.rs has ${rawPs5Calls.length} WindowsPowerShell\\v1.0\\powershell.exe references; route all PowerShell 5.1 calls through powershell5_cmd()`,
+      );
+    }
+  }
+
+  if (sources.relayLibRs != null) {
+    const relayAclBody = extractRustFnBody(
+      sources.relayLibRs,
+      /\bfn\s+relay_acl\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !relayAclBody ||
+      !/\.env\s*\(\s*"PSModulePath"\s*,\s*root\.join\s*\(\s*r"System32\\WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/.test(
+        relayAclBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-relay/src/lib.rs::relay_acl must set PSModulePath to System32\\WindowsPowerShell\\v1.0\\Modules",
+      );
+    }
+  }
+
+  if (sources.voiceLocalRs != null) {
+    const nativeBinBody = extractRustFnBody(
+      sources.voiceLocalRs,
+      /\bfn\s+native_binary\s*\(\s*\)[^{]*\{/,
+    );
+    const nativeRunBody = extractRustFnBody(
+      sources.voiceLocalRs,
+      /\bpub\(super\)\s+async\s+fn\s+native\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !nativeBinBody ||
+      !nativeBinBody.includes("windows_powershell5_paths") ||
+      /binary\s*\(\s*&\[\s*"powershell\.exe"\s*\]\s*\)/.test(nativeBinBody)
+    ) {
+      localErrors.push(
+        "crates/orbit-daemon/src/voice/local.rs::native_binary must resolve Windows PowerShell 5.1 strictly via windows_powershell5_paths (no PATH fallback)",
+      );
+    }
+    if (
+      !nativeRunBody ||
+      !nativeRunBody.includes("windows_powershell5_paths") ||
+      !/\.env\s*\(\s*"PSModulePath"\s*,/.test(nativeRunBody)
+    ) {
+      localErrors.push(
+        "crates/orbit-daemon/src/voice/local.rs::native must derive executable & PSModulePath from windows_powershell5_paths",
+      );
+    }
+  }
+
+  if (sources.updaterRs != null) {
+    const updateBody = extractRustFnBody(
+      sources.updaterRs,
+      /\basync\s+fn\s+update_windows_installer_and_relaunch\s*\([^)]*\)[^{]*\{/,
+    );
+    if (!updateBody) {
+      localErrors.push(
+        "apps/desktop/src-tauri/src/updater.rs missing update_windows_installer_and_relaunch function body",
+      );
+    } else {
+      const winBranchMatch = updateBody.match(
+        /#\[cfg\(windows\)\]\s*let\s+mut\s+cmd\s*=\s*\{([\s\S]*?)\};/,
+      );
+      if (
+        !winBranchMatch ||
+        !winBranchMatch[1].includes("orbit_client_core::windows_acl::powershell5_command()") ||
+        !winBranchMatch[1].includes("apply_windows_coordinator_orig_ps_module_path") ||
+        /Command::new\s*\(\s*"powershell\.exe"\s*\)/.test(winBranchMatch[1])
+      ) {
+        localErrors.push(
+          "apps/desktop/src-tauri/src/updater.rs::update_windows_installer_and_relaunch #[cfg(windows)] branch must use orbit_client_core::windows_acl::powershell5_command() and preserve original PSModulePath",
+        );
+      }
+      const nonWinStrip = updateBody.replace(
+        /#\[cfg\(not\(windows\)\)\]\s*let\s+mut\s+cmd\s*=\s*Command::new\s*\(\s*"powershell\.exe"\s*\)\s*;/,
+        "",
+      );
+      if (/Command::new\s*\(\s*"powershell\.exe"\s*\)/.test(nonWinStrip)) {
+        localErrors.push(
+          "apps/desktop/src-tauri/src/updater.rs::update_windows_installer_and_relaunch must not invoke bare Command::new(\"powershell.exe\") outside #[cfg(not(windows))]",
+        );
+      }
+    }
+  }
+
+  if (sources.shellPrefsRs != null) {
+    const pathFnBody = extractRustFnBody(
+      sources.shellPrefsRs,
+      /\bfn\s+add_dir_to_windows_user_path\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !pathFnBody ||
+      !pathFnBody.includes("orbit_client_core::windows_acl::powershell5_command()") ||
+      /Command::new\s*\(\s*"powershell\.exe"\s*\)/.test(pathFnBody)
+    ) {
+      localErrors.push(
+        "apps/desktop/src-tauri/src/shell_prefs.rs::add_dir_to_windows_user_path must use orbit_client_core::windows_acl::powershell5_command()",
+      );
+    }
+  }
+
+  return localErrors;
+}
+
+const ps5Sources = {
+  shimPrivateRs: readText("crates/orbit-shim/src/private.rs"),
+  winAclRs: readText("crates/orbit-client-core/src/windows_acl.rs"),
+  winServiceRs,
+  relayLibRs: readText("crates/orbit-relay/src/lib.rs"),
+  voiceLocalRs: readText("crates/orbit-daemon/src/voice/local.rs"),
+  updaterRs: readText("apps/desktop/src-tauri/src/updater.rs"),
+  shellPrefsRs: readText("apps/desktop/src-tauri/src/shell_prefs.rs"),
+};
+
+for (const err of collectWindowsPs5IsolationErrors(ps5Sources)) {
+  errors.push(err);
+}
+
+// Self-check Section 8 against in-memory regression mutations so test fixtures can never mask
+// removed production PSModulePath isolation.
+if (ps5Sources.updaterRs && ps5Sources.winServiceRs && ps5Sources.relayLibRs) {
+  const mutatedUpdater = ps5Sources.updaterRs.replace(
+    "orbit_client_core::windows_acl::powershell5_command()",
+    'Command::new("powershell.exe")',
+  );
+  if (collectWindowsPs5IsolationErrors({ updaterRs: mutatedUpdater }).length === 0) {
+    errors.push("Section 8 self-check failed: updater Windows bare powershell.exe regression was not rejected");
+  }
+  const mutatedService = ps5Sources.winServiceRs.replace(
+    'cmd.env("PSModulePath", tool(r"WindowsPowerShell\\v1.0\\Modules"));',
+    "",
+  );
+  if (collectWindowsPs5IsolationErrors({ winServiceRs: mutatedService }).length === 0) {
+    errors.push("Section 8 self-check failed: service powershell5_cmd PSModulePath removal was not rejected");
+  }
+  const mutatedRelay = ps5Sources.relayLibRs.replace(
+    /\.env\s*\(\s*"PSModulePath"\s*,\s*root\.join\s*\(\s*r"System32\\WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/,
+    "",
+  );
+  if (collectWindowsPs5IsolationErrors({ relayLibRs: mutatedRelay }).length === 0) {
+    errors.push("Section 8 self-check failed: relay_acl PSModulePath removal was not rejected");
+  }
+  const commentedService = ps5Sources.winServiceRs.replace(
+    'cmd.env("PSModulePath", tool(r"WindowsPowerShell\\v1.0\\Modules"));',
+    '// cmd.env("PSModulePath", tool(r"WindowsPowerShell\\v1.0\\Modules"));',
+  );
+  if (collectWindowsPs5IsolationErrors({ winServiceRs: commentedService }).length === 0) {
+    errors.push("Section 8 self-check failed: line-commented service PSModulePath isolation was not rejected");
+  }
+  const commentedRelay = ps5Sources.relayLibRs.replace(
+    /\.env\s*\(\s*"PSModulePath"\s*,\s*root\.join\s*\(\s*r"System32\\WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/,
+    (m) => `/* ${m} */`,
+  );
+  if (collectWindowsPs5IsolationErrors({ relayLibRs: commentedRelay }).length === 0) {
+    errors.push("Section 8 self-check failed: block-commented relay PSModulePath isolation was not rejected");
+  }
+  const commentedUpdaterOrig = ps5Sources.updaterRs.replace(
+    /apply_windows_coordinator_orig_ps_module_path\s*\(\s*&mut\s+c[\s\S]*?\);/,
+    (m) => `/* ${m} */`,
+  );
+  if (collectWindowsPs5IsolationErrors({ updaterRs: commentedUpdaterOrig }).length === 0) {
+    errors.push("Section 8 self-check failed: block-commented updater original PSModulePath capture was not rejected");
   }
 }
 

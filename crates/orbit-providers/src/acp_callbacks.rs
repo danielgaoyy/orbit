@@ -397,6 +397,7 @@ impl AcpCallbackHost {
         let user_env = parse_terminal_env(params.get("env"))?;
 
         let original = build_terminal_command(command, explicit_args.as_deref())?;
+        let target_program = original.as_std().get_program().to_os_string();
         let (mut cmd, side_plan_for_env, std_plan_for_env) =
             if let Some(ref base_side) = self.side_sandbox {
                 let mut term_spec = base_side.clone();
@@ -437,21 +438,7 @@ impl AcpCallbackHost {
             .kill_on_drop(true);
         configure_isolated_process_group(&mut cmd);
 
-        // Strip Orbit internal secret env vars and dynamic-linker/shell-hook injection vectors
-        // from inherited environment BEFORE applying caller-supplied environment overrides.
-        for (k_os, _) in std::env::vars_os() {
-            if let Some(k_str) = k_os.to_str()
-                && is_blocked_terminal_env_key(k_str)
-            {
-                cmd.env_remove(&k_os);
-            }
-        }
-        cmd.env("NO_COLOR", "1");
-        for (k, v) in user_env {
-            if !is_blocked_terminal_env_key(&k) {
-                cmd.env(k, v);
-            }
-        }
+        apply_terminal_env(&mut cmd, &target_program, user_env, cfg!(windows));
 
         let (sandbox_profile_bg, side_guard_bg) = if let Some(side_plan) = side_plan_for_env {
             side_plan.apply_env(&mut cmd);
@@ -890,6 +877,32 @@ fn build_terminal_command_for_os(
             return Ok(resolved.to_tokio_command(&[]));
         }
         Ok(Command::new(command))
+    }
+}
+
+fn apply_terminal_env(
+    cmd: &mut Command,
+    target_program: &std::ffi::OsStr,
+    user_env: Vec<(String, String)>,
+    is_windows: bool,
+) {
+    // Strip Orbit internal secret env vars and dynamic-linker/shell-hook injection vectors
+    // from inherited environment BEFORE applying caller-supplied environment overrides.
+    for (k_os, _) in std::env::vars_os() {
+        if let Some(k_str) = k_os.to_str()
+            && is_blocked_terminal_env_key(k_str)
+        {
+            cmd.env_remove(&k_os);
+        }
+    }
+    // Re-apply Windows PowerShell 5.1 PSModulePath isolation on the final command (even after
+    // `side_plan.command()` / `plan.command()` reconstruction) before explicit `user_env`.
+    crate::apply_windows_ps5_env_isolation(cmd, target_program, is_windows);
+    cmd.env("NO_COLOR", "1");
+    for (k, v) in user_env {
+        if !is_blocked_terminal_env_key(&k) {
+            cmd.env(k, v);
+        }
     }
 }
 
@@ -2303,5 +2316,84 @@ mod tests {
         assert!(err.1.contains("cmd.exe"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_terminal_reconstructed_command_isolates_ps5_and_honors_user_env_override() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let ps_entry = |cmd: &Command| -> Option<Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PSModulePath"))
+                .map(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
+        };
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("orbit-acp-ps5-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let _cleanup = CleanupDir(dir.clone());
+        let ps5 =
+            std::ffi::OsStr::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let pwsh = std::ffi::OsStr::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+
+        // Reconstructed via SideSandboxCommand::command() (simulating sandboxed ACP terminal).
+        let spec = orbit_shim::sandbox::SideSandboxSpec {
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            cwd: dir.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: dir.clone(),
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let side_plan = orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
+            ps5,
+            vec![],
+            &spec,
+            orbit_shim::sandbox::SideSandboxTier::None,
+        )
+        .expect("side plan");
+        let mut rebuilt = side_plan.command();
+        apply_terminal_env(&mut rebuilt, ps5, vec![], true);
+        side_plan.apply_env(&mut rebuilt);
+        assert_eq!(ps_entry(&rebuilt), Some(None));
+
+        // Explicit user_env PSModulePath override wins on reconstructed command.
+        let side_plan_override = orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
+            ps5,
+            vec![],
+            &spec,
+            orbit_shim::sandbox::SideSandboxTier::None,
+        )
+        .expect("side plan override");
+        let mut rebuilt_override = side_plan_override.command();
+        apply_terminal_env(
+            &mut rebuilt_override,
+            ps5,
+            vec![("PSModulePath".to_string(), r"D:\AcpOverride".to_string())],
+            true,
+        );
+        side_plan_override.apply_env(&mut rebuilt_override);
+        assert_eq!(
+            ps_entry(&rebuilt_override),
+            Some(Some(r"D:\AcpOverride".to_string()))
+        );
+
+        // PowerShell 7 (pwsh.exe) keeps inherited PSModulePath untouched.
+        let mut rebuilt_pwsh = Command::new(pwsh);
+        apply_terminal_env(&mut rebuilt_pwsh, pwsh, vec![], true);
+        assert_eq!(ps_entry(&rebuilt_pwsh), None);
     }
 }

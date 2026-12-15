@@ -625,6 +625,7 @@ impl ResolvedExecutable {
     /// Build a headless `tokio::process::Command` with `fixed_args` and `extra_args`.
     pub fn to_tokio_command(&self, extra_args: &[String]) -> tokio::process::Command {
         let mut cmd = headless_tokio_command(&self.program);
+        apply_windows_ps5_env_isolation(&mut cmd, self.program.as_os_str(), cfg!(windows));
         cmd.args(&self.fixed_args);
         cmd.args(extra_args);
         cmd
@@ -638,8 +639,23 @@ impl ResolvedExecutable {
     ) -> Result<tokio::process::Command, String> {
         let checked = self.build_checked_args(extra_args)?;
         let mut cmd = headless_tokio_command(&self.program);
+        apply_windows_ps5_env_isolation(&mut cmd, self.program.as_os_str(), cfg!(windows));
         cmd.args(&checked);
         Ok(cmd)
+    }
+}
+
+/// Remove inherited `PSModulePath` when launching Windows PowerShell 5.1 (`powershell` /
+/// `powershell.exe`, never `pwsh` / `pwsh.exe`) so a parent PowerShell 7 process cannot
+/// poison module auto-loading. Call BEFORE applying explicit caller env overrides so
+/// explicit overrides still win.
+pub(crate) fn apply_windows_ps5_env_isolation(
+    cmd: &mut tokio::process::Command,
+    target_program: &std::ffi::OsStr,
+    is_windows: bool,
+) {
+    if is_windows && orbit_shim::is_windows_powershell5_program(&target_program.to_string_lossy()) {
+        cmd.env_remove("PSModulePath");
     }
 }
 
@@ -3707,6 +3723,49 @@ mod capability_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_local);
+    }
+
+    #[test]
+    fn windows_powershell5_env_isolation_covers_native_and_ps1_preserves_pwsh_and_overrides() {
+        let ps_entry = |cmd: &tokio::process::Command| -> Option<Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PSModulePath"))
+                .map(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
+        };
+
+        // Direct native powershell.exe strips inherited PSModulePath on Windows.
+        let mut native_ps5 = headless_tokio_command(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ));
+        apply_windows_ps5_env_isolation(
+            &mut native_ps5,
+            std::ffi::OsStr::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            true,
+        );
+        assert_eq!(ps_entry(&native_ps5), Some(None));
+
+        // Explicit caller override applied afterwards takes precedence.
+        native_ps5.env("PSModulePath", r"D:\CustomModules");
+        assert_eq!(
+            ps_entry(&native_ps5),
+            Some(Some(r"D:\CustomModules".to_string()))
+        );
+
+        // PowerShell 7 (pwsh.exe) never removes inherited PSModulePath.
+        let mut pwsh_cmd =
+            headless_tokio_command(Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        apply_windows_ps5_env_isolation(
+            &mut pwsh_cmd,
+            std::ffi::OsStr::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            true,
+        );
+        assert_eq!(ps_entry(&pwsh_cmd), None);
+
+        // Non-Windows leaves PSModulePath untouched.
+        let mut unix_cmd = headless_tokio_command(Path::new("powershell"));
+        apply_windows_ps5_env_isolation(&mut unix_cmd, std::ffi::OsStr::new("powershell"), false);
+        assert_eq!(ps_entry(&unix_cmd), None);
     }
 }
 

@@ -645,17 +645,24 @@ pub(super) mod native {
     static START: OnceLock<(ServiceRole, PathBuf)> = OnceLock::new();
     define_windows_service!(service_entry, service_main);
 
+    fn system_root() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    }
     fn tool(name: &str) -> PathBuf {
-        PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows")),
-        )
-        .join("System32")
-        .join(name)
+        system_root().join("System32").join(name)
     }
     fn headless_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new(program);
         cmd.creation_flags(0x0800_0000);
+        cmd
+    }
+    fn powershell5_cmd() -> Command {
+        let mut cmd = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"));
+        cmd.env("PSModulePath", tool(r"WindowsPowerShell\v1.0\Modules"));
         cmd
     }
     fn run(cmd: &mut Command) -> anyhow::Result<()> {
@@ -682,7 +689,7 @@ pub(super) mod native {
         format!("{TASK_PREFIX}{sid}-{short}")
     }
     fn lifecycle_command(mode: &str, role: ServiceRole, home: &Path, exe: &Path) -> Command {
-        let mut cmd = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"));
+        let mut cmd = powershell5_cmd();
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -918,14 +925,7 @@ if (!(Install-Reference 'conhost.exe' "--headless \\?\D:\O'Brien App\.\orbit.exe
 if (Install-Reference 'D:\O''Brien' "D:\O'Brien App\orbit.exe.old service-run daemon" 'service apostrophe backup' 'Bob') {{throw 'apostrophe backup'}}
 "#
         );
-        run(
-            headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &script,
-            ]),
-        )
+        run(powershell5_cmd().args(["-NoProfile", "-NonInteractive", "-Command", &script]))
     }
 
     #[test]
@@ -970,14 +970,7 @@ Probe $cmd $sid $local scm-migrate
 'Mocked SCM role, owner, principal, home, executable and migration arguments passed'
 "#,
         ].concat();
-        run(
-            headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &probe,
-            ]),
-        )
+        run(powershell5_cmd().args(["-NoProfile", "-NonInteractive", "-Command", &probe]))
     }
 
     #[test]
@@ -993,7 +986,7 @@ Probe $cmd $sid $local scm-migrate
             orbit_client_core::windows_acl::restrict_file(path, false)?;
         }
         let check = |path: &Path, id: &str, wanted: bool| -> anyhow::Result<()> {
-            run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+            run(powershell5_cmd()
                 .env("CHECK_PATH",path).env("CHECK_ID",id).env("WANTED",if wanted{"yes"}else{"no"})
                 .args(["-NoProfile","-NonInteractive","-Command","if ((Get-Acl -LiteralPath $env:CHECK_PATH).Sddl.Contains($env:CHECK_ID) -ne ($env:WANTED -eq 'yes')) {throw 'service grant mismatch'}"]))
         };
@@ -1029,9 +1022,90 @@ Probe $cmd $sid $local scm-migrate
                 .arg(path)
                 .args(["/grant", "*S-1-1-0:F"]))?;
             secure_machine(path)?;
-            run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).env("CHECK_PATH",path)
+            run(powershell5_cmd().env("CHECK_PATH",path)
                 .args(["-NoProfile","-NonInteractive","-Command","$acl=Get-Acl -LiteralPath $env:CHECK_PATH; if ($acl.Sddl.Contains(';;;WD)') -or !$acl.AreAccessRulesProtected -or $acl.Access.Count -ne 3) {throw 'unexpected machine ACL'}"]))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn powershell5_cmd_succeeds_with_poisoned_pwsh7_psmodulepath() -> anyhow::Result<()> {
+        const STAGE_ENV: &str = "ORBIT_TEST_CLI_POISONED_PSMODULEPATH_STAGE";
+        const TARGET_ENV: &str = "ORBIT_TEST_CLI_POISONED_TARGET";
+        if std::env::var(STAGE_ENV).as_deref() == Ok("child") {
+            let poisoned = std::env::var_os("PSModulePath")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            anyhow::ensure!(
+                poisoned.contains("fake_ps7_modules"),
+                "child must inherit poisoned PSModulePath: {poisoned}"
+            );
+            let target = PathBuf::from(
+                std::env::var_os(TARGET_ENV)
+                    .ok_or_else(|| anyhow::anyhow!("missing target path"))?,
+            );
+            return run(powershell5_cmd().env("CHECK_PATH", &target).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:CHECK_PATH",
+            ]));
+        }
+
+        let dir = tempfile::tempdir()?;
+        let fake_modules = dir.path().join("fake_ps7_modules");
+        let fake_sec = fake_modules.join("Microsoft.PowerShell.Security");
+        fs::create_dir_all(&fake_sec)?;
+        fs::write(
+            fake_sec.join("Microsoft.PowerShell.Security.psd1"),
+            "@{ GUID = 'a94c8c7e-9810-47c0-b8af-65d89c14031f'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); RootModule = 'Microsoft.PowerShell.Security.NonExistent.dll'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }\r\n",
+        )?;
+        let target = dir.path().join("probe.txt");
+        fs::write(&target, b"ok")?;
+        let poisoned = format!(
+            "{};{};{}",
+            fake_modules.display(),
+            r"C:\Program Files\PowerShell\7\Modules",
+            tool(r"WindowsPowerShell\v1.0\Modules").display()
+        );
+        // Negative control: unisolated powershell.exe inheriting poisoned PSModulePath fails Get-Acl.
+        let mut raw_cmd = powershell5_cmd();
+        let raw = raw_cmd
+            .env("PSModulePath", &poisoned)
+            .env("CHECK_PATH", &target)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:CHECK_PATH",
+            ])
+            .output()?;
+        let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
+        anyhow::ensure!(
+            !raw.status.success()
+                && (raw_stderr.contains("microsoft.powershell.security")
+                    || raw_stderr.contains("couldnotautoloadmatchingmodule")
+                    || raw_stderr.contains("powershellversion")),
+            "expected unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
+            raw.status,
+            String::from_utf8_lossy(&raw.stderr)
+        );
+        let exe = std::env::current_exe()?;
+        let child = headless_cmd(exe)
+            .args([
+                "--exact",
+                "service::windows::native::powershell5_cmd_succeeds_with_poisoned_pwsh7_psmodulepath",
+            ])
+            .env(STAGE_ENV, "child")
+            .env(TARGET_ENV, &target)
+            .env("PSModulePath", &poisoned)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        anyhow::ensure!(
+            child.status.success() && stdout.contains("1 passed"),
+            "isolated powershell5_cmd child failed under poisoned PSModulePath:\nstdout: {stdout}\nstderr: {stderr}"
+        );
         Ok(())
     }
 
@@ -1215,7 +1289,7 @@ Probe $cmd $sid $local scm-migrate
         }
         // Force handle acquisition before checking creation time so PID reuse cannot
         // redirect termination between the check and Kill.
-        if run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+        if run(powershell5_cmd()
             .env("ORBIT_STOP_PID",pid.to_string()).env("ORBIT_STOP_START",start.to_string())
             .args(["-NoProfile","-NonInteractive","-Command",r#"
                 $ErrorActionPreference='Stop'
@@ -1248,7 +1322,7 @@ Probe $cmd $sid $local scm-migrate
     }
 
     fn require_admin() -> anyhow::Result<()> {
-        let status=headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
+        let status=powershell5_cmd().args(["-NoProfile","-NonInteractive","-Command",
             "$ErrorActionPreference='Stop'; if (!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 5 }"]).status()?;
         if status.code() == Some(5) {
             return Err(ElevationRequiredError.into());
@@ -1278,14 +1352,12 @@ Probe $cmd $sid $local scm-migrate
                 p.display()
             );
         }
-        run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
-            .env("ORBIT_MACHINE_PATH", path)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                include_str!("machine_acl.ps1"),
-            ]))
+        run(powershell5_cmd().env("ORBIT_MACHINE_PATH", path).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("machine_acl.ps1"),
+        ]))
     }
 
     fn machine_runtime(source: &Path) -> anyhow::Result<PathBuf> {

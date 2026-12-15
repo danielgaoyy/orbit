@@ -44,8 +44,8 @@ pub use ledger::{
     remove_exit_ledger,
 };
 pub use private::{
-    atomic_replace_file, harden_private_dir, harden_private_file, reject_if_symlink,
-    strip_windows_verbatim_prefix,
+    atomic_replace_file, harden_private_dir, harden_private_file, is_windows_powershell5_program,
+    reject_if_symlink, strip_windows_verbatim_prefix, windows_powershell5_modules_dir,
 };
 pub use process::{is_pid_alive, pid_file_path, set_test_parent_pid_watchdog};
 #[cfg(windows)]

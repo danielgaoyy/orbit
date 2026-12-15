@@ -517,6 +517,10 @@ pub(crate) async fn run_stdio_shim(
 
     let mut cmd = Command::new(&spec.program);
     crate::sandbox::scrub_session_env(&mut cmd);
+    #[cfg(windows)]
+    if crate::private::is_windows_powershell5_program(&spec.program) {
+        cmd.env_remove("PSModulePath");
+    }
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .envs(&spec.env)

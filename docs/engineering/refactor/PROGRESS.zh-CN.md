@@ -543,3 +543,43 @@ PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生�
 - Desktop `npm test` 为 600/600 通过，生产构建通过，7 个 Chrome Smoke 场景全部通过且 `consoleErrors=0`，展示站桌面构建通过。文档索引、版本同步、Desktop guard、JS 语法和 `git diff --check` 通过。
 - 本地 Chrome 验证通过。PR 的必需检查仍需由 GitHub 执行，nightly Web 任务尚未在 GitHub 运行。构建输出包含当前已有的大型 bundle 提示和 `wasm-bindgen` 缺少 `target_features` 提示，构建及离线行为均成功。
 - 新增 114 行测试脚本、一个 Web npm 命令和一个 nightly 步骤，无运行时依赖、协议或存储格式变化。
+
+## 上游增量 · v0.15.27 与浏览器检查合入
+
+审阅 `7991ee3b..7ee57659` 的版本及发布说明变更。版本同步检查通过，16 个受约束的文件均对应 v0.15.27（构建号 15027）。PR #271 的六项必需检查及变更范围检测通过，五项平台检查按范围跳过。该 PR 于 2026 年 12 月 15 日合入 `a92a960a`，本批从该提交创建独立工作树。Nightly 的 Web 断网步骤已有本地 Chrome 结果，GitHub 执行结果仍待确认。
+
+| 文件 | 改前 blob 与实读行 | 改后 blob 与实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `b29cd7421ea20cf12eb5c947cd434614e4e02127` · — | `29a07ab71e35299724332617e1f337a1931f1a2d` · 13–24 |
+| `Cargo.lock` | `5b935e96f1fab2953bf93836d82daa99a7551df9` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 | `24c832028a992a4800e4bf3c66057e15172bfb47` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 |
+| `Cargo.toml` | `ab45519689ec9acc8bda9a32336774e5cf88c190` · 24 | `9f072b6360d9369f17414addaa8e03071192b113` · 24 |
+| `apps/android/app/build.gradle.kts` | `f9ac46d4cc48e135e33b413dfbef07fa597cf4a6` · 49–50 | `6b90f61717876376ec308fa960487060fdfb75ee` · 49–50 |
+| `apps/desktop/package-lock.json` | `3c62ef3267a26cda01f7ce9897d4a0f13f6bb9be` · 3、9 | `0730ee81fa16d331179346820cfb48fd8755e0ec` · 3、9 |
+| `apps/desktop/package.json` | `885840c82ddd621c068108f75122740c3cf39fcd` · 4 | `8779fde8b8bf91e58d57173f9f20c725e60fa92b` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `fda7048b7162c65d757ea578b8c2edccb345deaf` · 79、213、215 | `13e3062e2f991a2bfa74e7c714d93dbd6b6fffe3` · 79、213、215 |
+| `apps/desktop/src-tauri/Cargo.lock` | `97c363a77d6e5a59757dd884010d455f7e79aef3` · 3250、3279、3300、3328、3340、3361、3378、3394 | `6f9c191ba382a049073df5f00501fe69b7e1df33` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `8dda09d000880a9832577e60c42d027d70899260` · 3 | `7f01fad926ab27b582ed422d80e0765f057fa55c` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `8db2024362f004e53b23662fd72da4da112ba8a1` · 4 | `142aa3e85ce40388dcad40fe01672dbfeea6242d` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `01c327d73b060f2d16c0b7b031adb87381f9749d` · 49 | `a2bb3ef33659175d726c8f6710777b3085761a6f` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `4ead211bd6ce3abaf6a9ffdf740cc993e2568381` · 783 | `aca06e01cbc4e195ca1c5b85b30f690ee9615258` · 783 |
+| `apps/docs/package-lock.json` | `d347d26b5f6ce6556e48b812c9a6ae7fac20165f` · 3、9 | `2ba02a34f3bcbb98df44c416b4a8d42b9bf5ddb4` · 3、9 |
+| `apps/docs/package.json` | `542a5c76273c5201fe3587a7e719fb6796794f2f` · 4 | `083555538242676d49b85037139b4065789466df` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `2347bd5dc72bef944f6ead421a7ff25744801f2a` · 3 | `1cb49f5f9173d7776c0ac88b7bc42d2233498681` · 3 |
+| `apps/harmony/AppScope/app.json5` | `726d0a05fe8f0941f2d29f423ef1e6b791f5d8cb` · 5–6 | `c31f2471119a8025589983a93009c0f814086c09` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `da981274cacafcd6bc03a79bdea24f4efd50822b` · 10556 | `5a2262947abfcef5c869a3fc5e4eddcf0dcd4123` · 10556 |
+| `apps/ios/project.yml` | `daa25b40db7dd6752e02ae7612b14d0155f7a41e` · 13–14 | `74458349ebd420c6c67d63540b7dfe9898904321` · 13–14 |
+
+## 接手批次二十 · Daemon 事件处理和退出收尾
+
+`driver_supervisor.rs` 同时负责启动、冷重接和运行中的事件处理。将同一代际的事件消费任务及其上下文移到 `driver_supervisor/ingest_loop.rs`，启动入口继续初始化游标和延迟提交状态。事件队列按原顺序写入，SQLite 游标继续受持久化结果和代际检查约束，退出时先清理活动状态再通知等待者。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1–1590、3436–3724 | 启动与重接入口、回执补查、初步日志校验、游标及退出收尾 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `be7742126e65a3a4d40a333658baea7ca402b9ae` | 1–1389、3235–3253 | 模块入口及原调用位置对照 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/ingest_loop.rs` | `16f7e26c342343c5c15ee00818548eb0dbf45810` | 1–480 | 代际上下文、事件消费、游标推进、退出与通知 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 2306–2499 | 流式合并、来源序号、帧边界与先后顺序 |
+
+- 两处迁移的函数体和注释逐行一致。主文件 3,724 → 3,253 行，新增子模块 480 行，两文件合计增加 9 行。
+- 四线程定向测试 13 项通过，涵盖自然退出排空、代际游标、重接、繁忙会话输入、流式合并和有积压时的回放。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
+- 冷重接的缺口处理、SQLite 快照和恢复仍待审阅。本批的发布包体积与实机能耗未测。

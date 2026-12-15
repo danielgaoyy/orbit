@@ -493,21 +493,20 @@ if (winSmokePs1) {
 // When Orbit is launched from PowerShell 7 (`pwsh.exe`), inherited `PSModulePath` starts with
 // `PowerShell\7\Modules`, causing inbox Windows PowerShell 5.1 (`powershell.exe`) to fail with
 // `CouldNotAutoloadMatchingModule` for core cmdlets such as `Get-Acl`.
-function extractRustFnBody(source, sigRegex) {
-  const match = sigRegex.exec(source);
-  if (!match) return null;
-  const openIdx = source.indexOf("{", match.index + match[0].length - 1);
-  if (openIdx < 0) return null;
-  let depth = 0;
+function stripRustComments(source) {
+  let out = "";
   let inLineComment = false;
   let inBlockComment = 0;
   let inString = false;
   let rawHashes = -1;
-  for (let i = openIdx; i < source.length; i += 1) {
+  for (let i = 0; i < source.length; i += 1) {
     const ch = source[i];
     const next = source[i + 1] ?? "";
     if (inLineComment) {
-      if (ch === "\n") inLineComment = false;
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      }
       continue;
     }
     if (inBlockComment > 0) {
@@ -517,14 +516,19 @@ function extractRustFnBody(source, sigRegex) {
       } else if (ch === "*" && next === "/") {
         inBlockComment -= 1;
         i += 1;
+        if (inBlockComment === 0) out += " ";
+      } else if (ch === "\n") {
+        out += "\n";
       }
       continue;
     }
     if (rawHashes >= 0) {
+      out += ch;
       if (ch === '"') {
         let hashes = 0;
         while (source[i + 1 + hashes] === "#") hashes += 1;
         if (hashes >= rawHashes) {
+          out += source.slice(i + 1, i + 1 + rawHashes);
           i += rawHashes;
           rawHashes = -1;
         }
@@ -532,7 +536,9 @@ function extractRustFnBody(source, sigRegex) {
       continue;
     }
     if (inString) {
-      if (ch === "\\") {
+      out += ch;
+      if (ch === "\\" && i + 1 < source.length) {
+        out += source[i + 1];
         i += 1;
       } else if (ch === '"') {
         inString = false;
@@ -554,6 +560,7 @@ function extractRustFnBody(source, sigRegex) {
       while (source[j] === "#") j += 1;
       if (source[j] === '"') {
         rawHashes = j - (i + 1);
+        out += source.slice(i, j + 1);
         i = j;
         continue;
       }
@@ -561,11 +568,74 @@ function extractRustFnBody(source, sigRegex) {
     if (ch === "'" && source[i + 1] === "\\") {
       const closeQuote = source.indexOf("'", i + 3);
       if (closeQuote > i) {
+        out += source.slice(i, closeQuote + 1);
         i = closeQuote;
         continue;
       }
     }
     if (ch === "'" && source[i + 2] === "'") {
+      out += source.slice(i, i + 3);
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractRustFnBody(source, sigRegex) {
+  const clean = stripRustComments(source);
+  const match = sigRegex.exec(clean);
+  if (!match) return null;
+  const openIdx = clean.indexOf("{", match.index + match[0].length - 1);
+  if (openIdx < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let rawHashes = -1;
+  for (let i = openIdx; i < clean.length; i += 1) {
+    const ch = clean[i];
+    const next = clean[i + 1] ?? "";
+    if (rawHashes >= 0) {
+      if (ch === '"') {
+        let hashes = 0;
+        while (clean[i + 1 + hashes] === "#") hashes += 1;
+        if (hashes >= rawHashes) {
+          i += rawHashes;
+          rawHashes = -1;
+        }
+      }
+      continue;
+    }
+    if (inString) {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let j = i + 1;
+      while (clean[j] === "#") j += 1;
+      if (clean[j] === '"') {
+        rawHashes = j - (i + 1);
+        i = j;
+        continue;
+      }
+    }
+    if (ch === "'" && clean[i + 1] === "\\") {
+      const closeQuote = clean.indexOf("'", i + 3);
+      if (closeQuote > i) {
+        i = closeQuote;
+        continue;
+      }
+    }
+    if (ch === "'" && clean[i + 2] === "'") {
       i += 2;
       continue;
     }
@@ -578,7 +648,7 @@ function extractRustFnBody(source, sigRegex) {
     } else if (ch === "}") {
       depth -= 1;
       if (depth === 0) {
-        return source.slice(openIdx, i + 1);
+        return clean.slice(openIdx, i + 1);
       }
     }
   }
@@ -651,7 +721,8 @@ function collectWindowsPs5IsolationErrors(sources) {
       );
     }
     const rawPs5Calls =
-      sources.winServiceRs.match(/WindowsPowerShell\\v1\.0\\powershell\.exe/g) ?? [];
+      stripRustComments(sources.winServiceRs).match(/WindowsPowerShell\\v1\.0\\powershell\.exe/g) ??
+      [];
     if (rawPs5Calls.length !== 1) {
       localErrors.push(
         `crates/orbit-cli/src/service/windows.rs has ${rawPs5Calls.length} WindowsPowerShell\\v1.0\\powershell.exe references; route all PowerShell 5.1 calls through powershell5_cmd()`,
@@ -796,6 +867,27 @@ if (ps5Sources.updaterRs && ps5Sources.winServiceRs && ps5Sources.relayLibRs) {
   );
   if (collectWindowsPs5IsolationErrors({ relayLibRs: mutatedRelay }).length === 0) {
     errors.push("Section 8 self-check failed: relay_acl PSModulePath removal was not rejected");
+  }
+  const commentedService = ps5Sources.winServiceRs.replace(
+    'cmd.env("PSModulePath", tool(r"WindowsPowerShell\\v1.0\\Modules"));',
+    '// cmd.env("PSModulePath", tool(r"WindowsPowerShell\\v1.0\\Modules"));',
+  );
+  if (collectWindowsPs5IsolationErrors({ winServiceRs: commentedService }).length === 0) {
+    errors.push("Section 8 self-check failed: line-commented service PSModulePath isolation was not rejected");
+  }
+  const commentedRelay = ps5Sources.relayLibRs.replace(
+    /\.env\s*\(\s*"PSModulePath"\s*,\s*root\.join\s*\(\s*r"System32\\WindowsPowerShell\\v1\.0\\Modules"\s*\)\s*,?\s*\)/,
+    (m) => `/* ${m} */`,
+  );
+  if (collectWindowsPs5IsolationErrors({ relayLibRs: commentedRelay }).length === 0) {
+    errors.push("Section 8 self-check failed: block-commented relay PSModulePath isolation was not rejected");
+  }
+  const commentedUpdaterOrig = ps5Sources.updaterRs.replace(
+    /apply_windows_coordinator_orig_ps_module_path\s*\(\s*&mut\s+c[\s\S]*?\);/,
+    (m) => `/* ${m} */`,
+  );
+  if (collectWindowsPs5IsolationErrors({ updaterRs: commentedUpdaterOrig }).length === 0) {
+    errors.push("Section 8 self-check failed: block-commented updater original PSModulePath capture was not rejected");
   }
 }
 

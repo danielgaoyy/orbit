@@ -1233,3 +1233,15 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session/process.rs` | `33d1af8853f1522b170b8245c09e33e2c6c07cd1` | 1–206 | 拆分后环境处理、错误边界、管道读写和清理 |
 
 原有 15 项侧会话测试通过。Provider 全目标严格 Clippy 通过。各 Provider 按协议归档后复验完整套件。
+
+## 接手批次六十 · Pi 侧会话
+
+将 Pi RPC 的配置、运行循环和流式事件移入 `side_session/pi.rs`，由原 Provider 分发入口调用。保留工具列表、模型校验、空闲与硬截止以及取消后的返回路径。同步 `main` 的 Pi 主驱动合入提交 `506c115c`，合并只需拼接双方的台账追加内容。主驱动原始行和拆分项已在批次四十七至五十六登记。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2048–2255、3038–3584 | Codex 轮次及等待，ACP 权限响应结尾，Pi 启动到结束，部分测试 |
+| `crates/orbit-providers/src/side_session/pi.rs` | `698b2c9ff8e9620bc828d4c7e46163093142440b` | 23–265 | 移入的 Pi RPC 实现 |
+| `crates/orbit-providers/src/side_session.rs` | `ea8e28460168a8cec222664535f48044911221e2` | 345–355、2611–2679、2900–2928、3010–3030、3080–3109 | Provider 分发与后续迁移的测试边界 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。Pi 主驱动 PR #283 九项适用 CI 通过，合入文件树与预期 `58c5557e` 一致。Pi 侧会话的独立运行路径和 ACP 串联验证待模块复验。

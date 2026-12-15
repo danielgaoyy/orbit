@@ -3946,6 +3946,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "cpal",
+ "embed-resource",
  "flate2",
  "futures-util",
  "gdk",

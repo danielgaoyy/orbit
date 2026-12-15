@@ -289,28 +289,79 @@ fn confirmed_mobile_rpcs_correlate_errors_and_replies_and_update_host_state() {
         )
         .await;
         assert_eq!(runs.as_slice(), std::slice::from_ref(&run));
-        let home = check_rpc(
-            &core,
-            &notifications,
-            || core.resolve_host_home_dir(HOST),
-            |request| match request {
-                WireMessage::ListDirectory {
+        let picker = DirectoryListingView {
+            current_path: "/picker".into(),
+            parent_path: Some("/".into()),
+            entries: vec![entry.clone()],
+        };
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        {
+            let mut hosts = core.hosts.write().expect("hosts");
+            let h = hosts.get_mut(HOST).expect("host");
+            h.directory_listing = Some(picker.clone());
+            h.session = None;
+        }
+        assert_eq!(
+            core.resolve_host_home_dir(HOST).await,
+            Err("host home unavailable".into())
+        );
+        core.hosts
+            .write()
+            .expect("hosts")
+            .get_mut(HOST)
+            .expect("host")
+            .session = Some(session.clone());
+        for path in [None, Some("/"), Some(" "), Some(r"C:\Users\Alice")] {
+            let daemon = async {
+                let OutboundPayload::Wire(WireMessage::ListDirectory {
                     request_id,
-                    path: None,
-                } => request_id,
-                other => panic!("unexpected request: {other:?}"),
-            },
-            |request_id| WireMessage::DirectoryEntriesResponse {
-                request_id,
-                current_path: r"C:\Users\Alice".into(),
-                parent_path: None,
-                entries: vec![],
-            },
-            false,
-        )
-        .await;
-        assert_eq!(home, r"C:\Users\Alice");
-        assert_eq!(core.resolve_host_home_dir(HOST).await, Ok(home));
+                    path: requested,
+                }) = out.recv().await.expect("request")
+                else {
+                    panic!("expected home probe")
+                };
+                assert_eq!(requested.as_deref(), Some("~"));
+                let reply = match path {
+                    Some(p) => WireMessage::DirectoryEntriesResponse {
+                        request_id,
+                        current_path: p.into(),
+                        parent_path: None,
+                        entries: vec![],
+                    },
+                    None => WireMessage::RpcError {
+                        request_id: Some(request_id),
+                        code: "denied".into(),
+                        message: "daemon rejected request".into(),
+                    },
+                };
+                session.inject_test_wire(reply.clone());
+                core.handle_inbound_wire(HOST, reply);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(core.resolve_host_home_dir(HOST), daemon)
+            })
+            .await
+            .expect("home probe");
+            let expected = path.filter(|p| p.starts_with("C:"));
+            assert_eq!(
+                result,
+                expected
+                    .map(String::from)
+                    .ok_or_else(|| "host home unavailable".into())
+            );
+            let hosts = core.hosts.read().expect("hosts");
+            let h = hosts.get(HOST).expect("host");
+            assert_eq!(h.authoritative_home_dir.as_deref(), expected);
+            assert_eq!(
+                serde_json::to_value(&h.directory_listing).expect("listing"),
+                serde_json::to_value(&picker).expect("picker")
+            );
+            assert!(notifications.0.lock().expect("notifications").is_empty());
+        }
+        assert_eq!(
+            core.resolve_host_home_dir(HOST).await,
+            Ok(r"C:\Users\Alice".into())
+        );
         let listing = check_rpc(
             &core,
             &notifications,
@@ -25530,4 +25581,43 @@ fn checked_writes_require_live_binding_and_preserve_pending_creation() {
             assert!(h.pending_slot_create_by_req.contains_key(&request));
         });
     });
+}
+
+#[test]
+fn checked_attachment_exhaustion_preserves_detached_bindings_and_pending_creation() {
+    let (core, host, mut out) = setup_connected_git_test_core();
+    let attach = |h: &str, t: &str| core.ensure_terminal_attached_checked(h, t);
+    assert_eq!(
+        attach("", "other"),
+        Err("host_id and terminal_id are required".into())
+    );
+    assert_eq!(
+        attach(&host, " "),
+        Err("host_id and terminal_id are required".into())
+    );
+    assert_eq!(
+        attach("missing", "other"),
+        Err("host `missing` not found".into())
+    );
+    let request = Uuid::new_v4();
+    let bindings = {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host).expect("host");
+        h.begin_pending_slot_create(1, request, true);
+        for slot in 2..=250 {
+            h.slot_terminal_ids.insert(slot, format!("detached-{slot}"));
+        }
+        h.slot_terminal_ids.clone()
+    };
+    assert_eq!(
+        attach(&host, "other"),
+        Err("no available terminal slot".into())
+    );
+    assert_eq!(core.ensure_terminal_attached(&host, "other"), None);
+    let hosts = core.hosts.read().expect("hosts");
+    let h = hosts.get(&host).expect("host");
+    assert_eq!(h.slot_terminal_ids, bindings);
+    assert!(h.pending_slot_create_by_req.contains_key(&request));
+    assert!(h.pending_slot_create_by_slot.contains_key(&1));
+    assert!(out.try_recv().is_err());
 }

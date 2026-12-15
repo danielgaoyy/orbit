@@ -493,16 +493,27 @@ impl OrbitAppCore {
         host_id: &str,
         terminal_id: &str,
     ) -> Option<u8> {
+        self.ensure_terminal_attached_checked(host_id, terminal_id)
+            .ok()
+    }
+
+    pub fn ensure_terminal_attached_checked(
+        self: &Arc<Self>,
+        host_id: &str,
+        terminal_id: &str,
+    ) -> Result<u8, String> {
         let tid = terminal_id.trim();
-        if tid.is_empty() {
-            return None;
+        if host_id.trim().is_empty() || tid.is_empty() {
+            return Err("host_id and terminal_id are required".into());
         }
         let mut attach_req: Option<(Uuid, u8)> = None;
         let resolved_slot = {
             let Ok(mut guard) = self.hosts.write() else {
-                return None;
+                return Err("host state unavailable".into());
             };
-            let h = guard.get_mut(host_id)?;
+            let h = guard
+                .get_mut(host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
             if let Some((&existing_slot, _)) = h
                 .slot_terminal_ids
                 .iter()
@@ -522,13 +533,15 @@ impl OrbitAppCore {
                 }
                 existing_slot
             } else {
-                let slot = (1u8..=250u8).find(|s| {
-                    !h.slot_terminal_ids.contains_key(s)
-                        && !h.pending_slot_create_by_slot.contains_key(s)
-                        && !h.pending_slot_attach_by_slot.contains_key(s)
-                        && !h.blocked_terminal_slots.contains(s)
-                        && !h.suppressed_legacy_temp_slots.contains_key(s)
-                })?;
+                let slot = (1u8..=250u8)
+                    .find(|s| {
+                        !h.slot_terminal_ids.contains_key(s)
+                            && !h.pending_slot_create_by_slot.contains_key(s)
+                            && !h.pending_slot_attach_by_slot.contains_key(s)
+                            && !h.blocked_terminal_slots.contains(s)
+                            && !h.suppressed_legacy_temp_slots.contains_key(s)
+                    })
+                    .ok_or("no available terminal slot")?;
                 let req_id = Uuid::new_v4();
                 h.emulator_slot_mut(slot).clear();
                 h.pending_slot_frames.remove(&slot);
@@ -552,7 +565,7 @@ impl OrbitAppCore {
                 },
             );
         }
-        Some(resolved_slot)
+        Ok(resolved_slot)
     }
 
     pub fn kill_terminal(self: &Arc<Self>, host_id: &str, terminal_id: &str) {

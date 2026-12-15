@@ -263,3 +263,80 @@ async fn run_pi_single_turn(
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::side_session::{WarmSideTurnRequest, spawn_warm_side_session, tests::sample_cfg};
+
+    #[tokio::test]
+    async fn pi_side_abort_returns_partial_text_and_keeps_worker_available() {
+        let dir = std::env::temp_dir().join(format!("orbit_side_pi_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        let executable = dir.join("mock-pi");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"message":"first"'*)
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}'
+      ;;
+    *'"type":"abort"'*)
+      printf '%s\n' '{"type":"agent_end"}'
+      ;;
+    *'"message":"second"'*)
+      printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}' '{"type":"agent_end"}'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write mock Pi worker");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+
+        let mut cfg = sample_cfg(None);
+        cfg.provider = ProviderKind::Pi;
+        cfg.executable = executable;
+        cfg.cwd = dir.clone();
+        cfg.model = None;
+        let handle = spawn_warm_side_session(cfg, None)
+            .await
+            .expect("spawn Pi side worker");
+        let request = |prompt: &str| WarmSideTurnRequest {
+            prompt: prompt.to_owned(),
+            attachment_paths: Vec::new(),
+            model: None,
+            effort: None,
+            timeouts: SideTurnTimeouts::new(Duration::from_secs(5), Duration::from_secs(10)),
+        };
+
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let (first, ()) = tokio::join!(handle.run_turn(request("first"), event_tx), async {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("receive partial text before abort");
+            assert!(matches!(event, Some(SideTurnEvent::TextDelta(text)) if text == "partial"));
+            handle.cancel_active();
+        });
+        let first = first.expect("abort should complete the turn");
+        assert!(first.cancelled);
+        assert_eq!(first.full_text, "partial");
+        assert!(handle.is_alive());
+
+        let (event_tx, _events) = mpsc::unbounded_channel();
+        let second = handle
+            .run_turn(request("second"), event_tx)
+            .await
+            .expect("reuse Pi side worker");
+        assert!(!second.cancelled);
+        assert_eq!(second.full_text, "done");
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

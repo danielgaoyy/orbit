@@ -1279,3 +1279,14 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session/codex.rs` | `5b225d59a49942a851c1db3016c48a56d1f96a55` | 1–53、837–862 | 拆分后的依赖、共享服务状态和清理断言 |
 
 四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。子进程测试确认超时请求携带线程和轮次标识，另一会话仍可使用共享进程，并覆盖丢弃句柄时的线程退订。
+
+## 接手批次六十四 · Pi 和 ACP 侧会话回归
+
+补上两条通过公共入口启动子进程的回归测试。Pi 收到首段文本后触发取消，返回已输出内容，随后在同一个 worker 上完成第二问。ACP 宣告支持 fork 后返回失败，接着建立干净会话，返回新会话的流式输出和最终结果。两条用例均使用临时目录中的协议模拟进程。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session/pi.rs` | `5b837b6cae58448218cf41df9ced213162a4294b` | 267–342 | 进程接收顺序、取消结果、再次运行 |
+| `crates/orbit-providers/src/side_session/acp.rs` | `6154a59ee3e57187f823ed7d8a23441c3f1c98b9` | 853–934 | fork 失败后的握手顺序、上下文策略和流式输出 |
+
+侧会话 17 项及 Provider 全目标严格 Clippy 通过。八批达到 Provider 侧会话完整模块的合入范围。待在同步后的代码运行完整 Rust 工作区验证，并核对发布体积。

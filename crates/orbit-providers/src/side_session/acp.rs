@@ -849,3 +849,86 @@ mod tests {
         assert_eq!(name4, "Edit");
     }
 }
+
+#[cfg(all(test, unix))]
+mod worker_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::side_session::{WarmSideTurnRequest, spawn_warm_side_session, tests::sample_cfg};
+
+    #[tokio::test]
+    async fn acp_side_reopens_after_failed_fork_and_finishes_prompt() {
+        let dir = std::env::temp_dir().join(format!("orbit_side_acp_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
+        let executable = dir.join("mock-acp");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+fork_failed=no
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"fork":true}}}}'
+      ;;
+    *'"method":"session/fork"'*'"sessionId":"parent"'*)
+      fork_failed=yes
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"test fork failure"}}'
+      ;;
+    *'"method":"session/new"'*)
+      [ "$fork_failed" = yes ] || exit 1
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"fresh"}}'
+      ;;
+    *'"method":"session/prompt"'*'"sessionId":"fresh"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fresh","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fresh response"}}}}' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write mock ACP worker");
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+
+        let mut cfg = sample_cfg(Some("parent"));
+        cfg.provider = ProviderKind::Acp;
+        cfg.executable = executable;
+        cfg.cwd = dir.clone();
+        cfg.model = None;
+        let handle =
+            tokio::time::timeout(Duration::from_secs(5), spawn_warm_side_session(cfg, None))
+                .await
+                .expect("complete ACP handshake")
+                .expect("spawn ACP side worker");
+        assert_eq!(
+            handle.meta.strategy,
+            SideQuestionContextStrategy::ContextSnapshot
+        );
+        assert!(!handle.meta.cache_eligible);
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let outcome = handle
+            .run_turn(
+                WarmSideTurnRequest {
+                    prompt: "use fresh session".into(),
+                    attachment_paths: Vec::new(),
+                    model: None,
+                    effort: None,
+                    timeouts: SideTurnTimeouts::new(
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    ),
+                },
+                event_tx,
+            )
+            .await
+            .expect("finish ACP turn after fallback");
+        assert_eq!(outcome.full_text, "fresh response");
+        assert!(
+            matches!(events.try_recv(), Ok(SideTurnEvent::TextDelta(text)) if text == "fresh response")
+        );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

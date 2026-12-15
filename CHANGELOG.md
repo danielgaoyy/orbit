@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.32] - 2026-12-16
+
+*(Supersedes unpublished `v0.15.30` and `v0.15.31` tags after `windows-release-smoke` Phase 2 caught the Windows PowerShell 5.1 `PSModulePath` inheritance failure when `orbit` runs under PowerShell 7.)*
+
+### Fixed
+- **Windows PowerShell 5.1 `PSModulePath` Isolation**: isolated all internal Windows PowerShell 5.1 (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`) system invocations (`orbit-shim` private ACLs, `orbit-client-core` `windows_acl::powershell5_command()`, `orbit-cli` Windows lifecycle/service/machine ACLs, `orbit-relay` ACLs, `orbit-daemon` Windows SAPI TTS with single validated absolute system root, and Desktop updater/`shell_prefs`) from inherited PowerShell 7 (`pwsh.exe`) `PSModulePath` entries that previously broke `Get-Acl` / `Microsoft.PowerShell.Security` auto-loading with `CouldNotAutoloadMatchingModule`; preserved and restored the parent's original `PSModulePath` (present or absent) when the Desktop update coordinator relaunches `orbit-desktop.exe` or invokes `orbit daemon up`; stripped inherited `PSModulePath` on Windows PowerShell 5.1 launches across PTY/stdio shims, provider `.ps1`/direct PS5/side-session/ACP terminal commands, daemon hot-restart, hooks, and external terminal fallbacks while preserving `pwsh.exe` and explicit env overrides; added live Windows poisoned-`PSModulePath` regression tests with module-loading negative controls and comment-stripped function-scoped static guardrails in `scripts/check-windows-guards.mjs` ([#291](https://github.com/danielgaoyy/orbit/pull/291)).
+
+---
+
 ## [0.15.31] - 2026-12-16
 
 *(Supersedes unpublished `v0.15.30` tag after the `windows-release-smoke` gate caught the headless Windows ConPTY startup DSR stall below.)*

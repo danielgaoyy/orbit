@@ -1268,3 +1268,14 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session/acp.rs` | `255700de708aa981c49e79c37b79d6ada22c104b` | 1–32、806–851 | 迁移后依赖、回包末尾和测试 |
 
 四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。
+
+## 接手批次六十三 · Codex 侧会话共享服务
+
+将 Codex 进程启动、RPC 请求与通知、每个线程的转发、超时和取消，以及对应测试集中到 `side_session/codex.rs`。父模块继续导出原有服务类型和参数构造函数，处理 Provider 选择和通用会话句柄。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 1546–2285、3501–3568、3818–3930 | 共享进程、协议帧路由、线程生命周期和测试 |
+| `crates/orbit-providers/src/side_session/codex.rs` | `5b225d59a49942a851c1db3016c48a56d1f96a55` | 1–53、837–862 | 拆分后的依赖、共享服务状态和清理断言 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。子进程测试确认超时请求携带线程和轮次标识，另一会话仍可使用共享进程，并覆盖丢弃句柄时的线程退订。

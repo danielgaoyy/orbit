@@ -29,11 +29,7 @@ impl SshHostEntry {
 
 /// Parse `~/.ssh/config` (including `Include` directives) and return concrete remote server entries.
 pub fn discover_ssh_hosts() -> Vec<SshHostEntry> {
-    let Some(home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-    else {
+    let Some(home) = orbit_client_core::desktop_ops::resolve_user_home() else {
         return Vec::new();
     };
     let ssh_dir = home.join(".ssh");
@@ -335,6 +331,8 @@ pub fn provision_relay_via_ssh(
         .map_err(|e| anyhow::anyhow!(e));
     }
 
+    orbit_client_core::desktop_ops::require_posix_ssh_host(&entry.alias)
+        .map_err(anyhow::Error::msg)?;
     let escaped_key = allow_pubkey.replace('\'', "");
     let repo = orbit_protocol::configured_github_repo();
     let remote_cmd = format!(

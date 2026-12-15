@@ -30,8 +30,7 @@ import type {
 
 export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
-  const cancelledSideQuestionIds = new Set<string>();
-  const sideQuestionRequestByEntryId = new Map<string, { hostId: string; requestId: string }>();
+  const cancelByEntryId = new Map<string, () => void>();
   const sideQuestionWarmThrottleAt = new Map<string, number>();
   const inFlightSideHydrations = new Set<string>();
 
@@ -96,6 +95,23 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       return sideQuestionTabStateKey(activeTab);
     }
     return sideQuestionScopeKey(snap);
+  }
+
+  function cancelStreamingInScope(scope: string) {
+    const entries = getState().sideQuestionsByScope[scope];
+    if (!entries?.some((entry) => entry.status === "streaming")) return;
+    for (const entry of entries) {
+      if (entry.status === "streaming") cancelByEntryId.get(entry.id)?.();
+    }
+    setState((s) => ({
+      ...s,
+      sideQuestionsByScope: {
+        ...s.sideQuestionsByScope,
+        [scope]: entries.map((entry) =>
+          entry.status === "streaming" ? { ...entry, status: "cancelled", error: null } : entry,
+        ),
+      },
+    }));
   }
 
   function sideEntryViewToEntry(v: SideQuestionEntryView): SideQuestionEntry {
@@ -575,20 +591,6 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       const scope = resolved.scope;
-      const cancelStreamingInScope = (scope: string): string[] => {
-        const cancelledIds: string[] = [];
-        for (const e of getState().sideQuestionsByScope[scope] ?? []) {
-          if (e.status !== "streaming") continue;
-          cancelledIds.push(e.id);
-          cancelledSideQuestionIds.add(e.id);
-          const activeReq = sideQuestionRequestByEntryId.get(e.id);
-          if (activeReq) {
-            void orbitIpc.cancelSideQuestion(activeReq.hostId, activeReq.requestId).catch(() => {});
-            sideQuestionRequestByEntryId.delete(e.id);
-          }
-        }
-        return cancelledIds;
-      };
       cancelStreamingInScope(scope);
       if (resolved.hostId && resolved.hostCard?.supports_rich_side_sessions) {
         await orbitIpc
@@ -659,40 +661,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
 
     cancelSideQuestion(scopeOverride?: string): void {
       const scope = scopeOverride ?? resolveDefaultSideQuestionStateScope(getState());
-      const list = getState().sideQuestionsByScope[scope];
-      if (!list) return;
-      const streamingEntries = list.filter((e) => e.status === "streaming");
-      if (streamingEntries.length === 0) return;
-      const streamingIds = streamingEntries.map((e) => e.id);
-      for (const entry of streamingEntries) {
-        cancelledSideQuestionIds.add(entry.id);
-        const activeReq = sideQuestionRequestByEntryId.get(entry.id);
-        if (activeReq) {
-          void orbitIpc
-            .cancelSideQuestion(activeReq.hostId, activeReq.requestId)
-            .catch(() => {});
-          sideQuestionRequestByEntryId.delete(entry.id);
-        }
-      }
-      setState((s) => {
-        const cur = s.sideQuestionsByScope[scope];
-        if (!cur) return s;
-        return {
-          ...s,
-          sideQuestionsByScope: {
-            ...s.sideQuestionsByScope,
-            [scope]: cur.map((e) =>
-              streamingIds.includes(e.id)
-                ? {
-                    ...e,
-                    status: "cancelled" as const,
-                    error: null,
-                  }
-                : e,
-            ),
-          },
-        };
-      });
+      cancelStreamingInScope(scope);
     },
 
     sendSideQuestionToMainChat(
@@ -1007,17 +976,22 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         });
       };
 
-      const scheduleLegacyMarkdownParse = (text: string, streaming: boolean) => {
-        const rev = ++parseRevision;
+      const invalidatePreview = () => {
+        parseRevision++;
         if (parseTimer) {
           clearTimeout(parseTimer);
           parseTimer = null;
         }
+      };
+
+      const scheduleLegacyMarkdownParse = (text: string, streaming: boolean) => {
+        invalidatePreview();
+        const rev = parseRevision;
         const run = () => {
           void orbitIpc
             .parseMarkdownPreview(text, streaming)
             .then((blocks) => {
-              if (rev !== parseRevision && streaming) return;
+              if (rev !== parseRevision) return;
               if (blocks.length > 0) {
                 patchEntry((e) => ({ ...e, blocks }));
               }
@@ -1030,6 +1004,22 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           run();
         }
       };
+
+      // The IPC acknowledgement and the stream can finish in either order.
+      let requestId: string | null = null;
+      let cancelled = false;
+      const finish = () => {
+        cancelByEntryId.delete(entryId);
+        invalidatePreview();
+      };
+      const interrupt = (id: string) => {
+        void orbitIpc.cancelSideQuestion(hostId, id).catch(() => {});
+      };
+      cancelByEntryId.set(entryId, () => {
+        cancelled = true;
+        finish();
+        if (requestId) interrupt(requestId);
+      });
 
       try {
         const reqId = await orbitIpc.askSideQuestion(
@@ -1051,13 +1041,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             entryId,
           },
           (ev) => {
-            if (cancelledSideQuestionIds.has(entryId)) {
-              if (parseTimer) {
-                clearTimeout(parseTimer);
-                parseTimer = null;
-              }
-              return;
-            }
+            if (!cancelByEntryId.has(entryId)) return;
             switch (ev.kind) {
               case "session_meta": {
                 patchEntry((e) => ({
@@ -1123,10 +1107,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
               }
               case "blocks": {
                 receivedNativeBlocks = true;
-                if (parseTimer) {
-                  clearTimeout(parseTimer);
-                  parseTimer = null;
-                }
+                invalidatePreview();
                 patchEntry((e) => ({ ...e, blocks: ev.blocks }));
                 break;
               }
@@ -1139,7 +1120,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
                 break;
               }
               case "done": {
-                sideQuestionRequestByEntryId.delete(entryId);
+                finish();
                 const finalText = ev.full_text || accumText;
                 const hasError = Boolean(ev.error && ev.error.trim().length > 0);
                 const isCancelled = Boolean(ev.cancelled);
@@ -1160,29 +1141,17 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             }
           },
         );
-        if (reqId) {
-          if (cancelledSideQuestionIds.has(entryId)) {
-            void orbitIpc.cancelSideQuestion(hostId, reqId).catch(() => {});
-          } else {
-            sideQuestionRequestByEntryId.set(entryId, { hostId, requestId: reqId });
-            patchEntry((e) => ({ ...e, requestId: reqId }));
-          }
+        if (!reqId) return;
+        if (cancelled) {
+          interrupt(reqId);
+        } else if (cancelByEntryId.has(entryId)) {
+          requestId = reqId;
+          patchEntry((e) => ({ ...e, requestId: reqId }));
         }
       } catch (err) {
-        if (parseTimer) {
-          clearTimeout(parseTimer);
-          parseTimer = null;
-        }
-        sideQuestionRequestByEntryId.delete(entryId);
-        if (!cancelledSideQuestionIds.has(entryId)) {
-          patchEntry((e) => ({
-            ...e,
-            status: "error",
-            error: String(err),
-          }));
-        }
-      } finally {
-        cancelledSideQuestionIds.delete(entryId);
+        if (!cancelByEntryId.has(entryId)) return;
+        finish();
+        patchEntry((e) => ({ ...e, status: "error", error: String(err) }));
       }
     },
   };

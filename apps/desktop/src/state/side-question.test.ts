@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { after, before, it } from "node:test";
+import { after, before, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import type { OrbitStoreContext } from "./store-runtime.ts";
 import type { OrbitUiState } from "./store-types.ts";
+
+type Ask = typeof import("../lib/orbit-ipc.ts").orbitIpc.askSideQuestion;
+type Emit = Parameters<Ask>[1];
 
 let server: ViteDevServer;
 let orbitIpc: typeof import("../lib/orbit-ipc.ts").orbitIpc;
@@ -59,12 +62,12 @@ function setup() {
   const submit = () => slice.submitSideQuestion("question", {
     ...target, workspaceCwd: target.cwd, scopeKey: scope, isDraftNewSession: false,
   });
-  return { ...ctx, ...slice, submit };
+  return { ...ctx, ...slice, actions: actions as typeof slice, submit };
 }
 
 it("sends the scoped parent even before the host detail or stage has loaded", async (t) => {
   const store = setup();
-  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<typeof orbitIpc.askSideQuestion>) => "req");
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
   await store.submit();
   const [request] = ask.mock.calls[0].arguments;
   assert.equal(request.agentId, target.agentId);
@@ -74,4 +77,64 @@ it("sends the scoped parent even before the host detail or stage has loaded", as
     hostId: target.hostId, workspaceCwd: target.cwd, isDraftNewSession: true, agentId: null,
   });
   assert.equal(ask.mock.calls[1].arguments[0].agentId, null);
+});
+
+function mockStream(t: TestContext, start?: (emit: Emit) => void): Emit {
+  let emit!: Emit;
+  const ask: Ask = async (_input, callback) => {
+    emit = callback;
+    start?.(emit);
+    return "req";
+  };
+  t.mock.method(orbitIpc, "askSideQuestion", ask);
+  return (event) => emit(event);
+}
+
+it("keeps a cancelled answer terminal when the request ID arrives later", async (t) => {
+  const store = setup();
+  const cancel = t.mock.method(orbitIpc, "cancelSideQuestion", async () => {});
+  const emit = mockStream(t);
+  const pending = store.submit();
+  emit({ kind: "delta", request_id: "req", text_delta: "partial" });
+  store.cancelSideQuestion(scope);
+  await pending;
+  store.cancelSideQuestion(scope);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.deepEqual(cancel.mock.calls[0].arguments, ["h1", "req"]);
+  const cancelled = store.getState();
+  assert.equal(cancelled.sideQuestionsByScope[scope][0].status, "cancelled");
+  assert.equal(cancelled.sideQuestionsByScope[scope][0].answer, "partial");
+  emit({ kind: "delta", request_id: "req", text_delta: "late" });
+  emit({ kind: "done", request_id: "req", full_text: "late", error: null });
+  assert.equal(store.getState().sideQuestionsByScope[scope][0].status, "cancelled");
+  assert.equal(store.getState(), cancelled);
+});
+
+it("does not register or restart a finished stream on late acknowledgement", async (t) => {
+  const store = setup();
+  const emit = mockStream(t, (send) => {
+    send({ kind: "done", request_id: "req", full_text: "", error: null });
+  });
+  await store.submit();
+  const finished = store.getState();
+  assert.equal(finished.sideQuestionsByScope[scope][0].requestId, null);
+  emit({ kind: "delta", request_id: "req", text_delta: "late" });
+  assert.equal(store.getState(), finished);
+});
+
+it("refresh interrupts an acknowledged stream once and retains its partial answer", async (t) => {
+  const store = setup();
+  const emit = mockStream(t);
+  const cancel = t.mock.method(orbitIpc, "cancelSideQuestion", async () => {});
+  t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  t.mock.method(store.actions, "warmSideQuestionSession", async () => {});
+  await store.submit();
+  emit({ kind: "delta", request_id: "req", text_delta: "partial" });
+  await store.resetSideQuestionThread(false, scope, target);
+  store.cancelSideQuestion(scope);
+  emit({ kind: "delta", request_id: "req", text_delta: "late" });
+  const [entry] = store.getState().sideQuestionsByScope[scope];
+  assert.equal(entry.status, "cancelled");
+  assert.equal(entry.answer, "partial");
+  assert.equal(cancel.mock.callCount(), 1);
 });

@@ -1638,3 +1638,16 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/harmony/entry/src/main/ets/model/stores/OrbitSideQuestionStore.ets` | `a6bb45fcab8a81adfd284fa1e4c2c3eec75f3a6e` | 1611–1669 | 异步 ID 与所属作用域 |
 
 修复前用例收到 null，期望 a1。修复后 TypeScript 与新用例通过，包括尾部空格目录、线程键和真正的草稿。未改移动端和协议。
+
+## 接手批次七十九 · 侧提问取消与结束顺序
+
+确认请求 ID 与流式回调相互独立。此前在确认前取消，确认后到达的内容仍把已取消回复改成完成。若先结束再确认，已完成条目又会注册。现在每个请求只登记一次取消动作。结束、取消、异常移除登记并使旧预览失效。刷新和手动取消复用中断逻辑，保留已经显示的部分回答。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `9c8b48193e822648dc480a963b9fdae593e065ae` | 29–36、550–603、621–699、963–1066、1135–1189 | 重置与取消重复，确认后删除标记过早 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `cc72f644fa385280dc750a45d63a68b7cfcca008` | 29–36、96–119、583–611、656–669、978–1048、1106–1158 | 统一释放与预览版本 |
+| `apps/desktop/src/state/side-question.test.ts` | `e45e7634ce9b4033cf1aa8cf31e50b3ad41967da` | 1–140 | 晚确认、晚事件、刷新与部分回答 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 263–301、911–949 | 标签目标和中断按钮 |
+
+原实现分别收到 done 与 req，期望 cancelled 与 null。修改后 Desktop TypeScript、侧提问 4 项通过。服务端历史回填和本地提交并发另验。

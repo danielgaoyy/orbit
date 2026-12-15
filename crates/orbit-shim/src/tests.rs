@@ -5023,3 +5023,42 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
     }
     Ok(())
 }
+
+#[test]
+fn pty_strip_inherited_ps_module_path_targets_only_windows_powershell5() {
+    use portable_pty::CommandBuilder;
+
+    let mut ps5_cmd =
+        CommandBuilder::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    ps5_cmd.env("PSModulePath", r"C:\Program Files\PowerShell\7\Modules");
+    ps5_cmd.env("OTHER_VAR", "keep");
+    crate::pty::strip_inherited_ps_module_path_if_ps5(
+        &mut ps5_cmd,
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    );
+    assert!(
+        !ps5_cmd
+            .iter_full_env_as_str()
+            .any(|(k, _)| k.eq_ignore_ascii_case("PSModulePath")),
+        "Windows PowerShell 5.1 PTY must drop inherited PSModulePath"
+    );
+    assert!(
+        ps5_cmd
+            .iter_full_env_as_str()
+            .any(|(k, v)| k == "OTHER_VAR" && v == "keep")
+    );
+
+    let mut pwsh_cmd = CommandBuilder::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+    pwsh_cmd.env("PSModulePath", r"C:\Program Files\PowerShell\7\Modules");
+    crate::pty::strip_inherited_ps_module_path_if_ps5(
+        &mut pwsh_cmd,
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+    );
+    assert!(
+        pwsh_cmd
+            .iter_full_env_as_str()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PSModulePath")
+                && v == r"C:\Program Files\PowerShell\7\Modules"),
+        "PowerShell 7 (pwsh) PTY must preserve PSModulePath"
+    );
+}

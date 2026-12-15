@@ -625,6 +625,10 @@ impl ResolvedExecutable {
     /// Build a headless `tokio::process::Command` with `fixed_args` and `extra_args`.
     pub fn to_tokio_command(&self, extra_args: &[String]) -> tokio::process::Command {
         let mut cmd = headless_tokio_command(&self.program);
+        #[cfg(windows)]
+        if self.kind == LaunchKind::PowerShellScript && is_windows_powershell5_exe(&self.program) {
+            cmd.env_remove("PSModulePath");
+        }
         cmd.args(&self.fixed_args);
         cmd.args(extra_args);
         cmd
@@ -638,9 +642,24 @@ impl ResolvedExecutable {
     ) -> Result<tokio::process::Command, String> {
         let checked = self.build_checked_args(extra_args)?;
         let mut cmd = headless_tokio_command(&self.program);
+        #[cfg(windows)]
+        if self.kind == LaunchKind::PowerShellScript && is_windows_powershell5_exe(&self.program) {
+            cmd.env_remove("PSModulePath");
+        }
         cmd.args(&checked);
         Ok(cmd)
     }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_windows_powershell5_exe(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    basename.eq_ignore_ascii_case("powershell.exe") || basename.eq_ignore_ascii_case("powershell")
 }
 
 const WINDOWS_LAUNCHABLE_EXTS: &[&str] = &[".exe", ".com", ".cmd", ".bat", ".ps1"];
@@ -3707,6 +3726,27 @@ mod capability_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_local);
+    }
+
+    #[test]
+    fn windows_powershell5_exe_detector_excludes_pwsh7() {
+        for yes in [
+            "powershell.exe",
+            "powershell",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/PowerShell.exe",
+        ] {
+            assert!(is_windows_powershell5_exe(Path::new(yes)), "{yes}");
+        }
+        for no in [
+            "",
+            "pwsh.exe",
+            "pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "cmd.exe",
+        ] {
+            assert!(!is_windows_powershell5_exe(Path::new(no)), "{no}");
+        }
     }
 }
 

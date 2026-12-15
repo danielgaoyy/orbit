@@ -346,6 +346,24 @@ pub(crate) fn scrub_pty_env(cmd: &mut CommandBuilder) {
         }
     }
 }
+
+/// Remove any inherited `PSModulePath` when launching Windows PowerShell 5.1 (`powershell.exe`)
+/// so a parent PowerShell 7 (`pwsh`) environment cannot poison module auto-loading. Call before
+/// applying `spec.env` so explicit caller overrides still take precedence.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn strip_inherited_ps_module_path_if_ps5(cmd: &mut CommandBuilder, program: &str) {
+    if !crate::private::is_windows_powershell5_program(program) {
+        return;
+    }
+    let keys: Vec<_> = cmd
+        .iter_full_env_as_str()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("PSModulePath"))
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for k in keys {
+        cmd.env_remove(k);
+    }
+}
 pub(crate) async fn run_pty_shim(
     socket_path: &Path,
     spec: ShimSpawnSpec,
@@ -379,6 +397,8 @@ pub(crate) async fn run_pty_shim(
     cmd.args(&spec.args);
     cmd.cwd(&spec.cwd);
     scrub_pty_env(&mut cmd);
+    #[cfg(windows)]
+    strip_inherited_ps_module_path_if_ps5(&mut cmd, &spec.program);
     for (k, v) in build_pty_env_pairs(&spec.program, &spec.env) {
         cmd.env(k, v);
     }

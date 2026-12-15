@@ -2571,6 +2571,15 @@ async fn update_windows_installer_and_relaunch(
         None,
     );
 
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = orbit_client_core::windows_acl::powershell5_command();
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        c.creation_flags(0x0000_0200 | 0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
         "-NoProfile",
@@ -2585,12 +2594,6 @@ async fn update_windows_installer_and_relaunch(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
     match cmd.spawn() {
         Ok(child) => {
             record_installing_status(
@@ -5262,7 +5265,7 @@ foreach ($verOut in @('orbit 0.15.280','orbit 0.15.28-rc.1','orbit 0.15.28')) {{
 }}"#
             );
             assert!(
-                Command::new("powershell.exe")
+                orbit_client_core::windows_acl::powershell5_command()
                     .args(["-NoProfile", "-NonInteractive", "-Command", &test])
                     .status()
                     .expect("version matcher")
@@ -5303,7 +5306,7 @@ try {{
 }}"#
             );
             assert!(
-                Command::new("powershell.exe")
+                orbit_client_core::windows_acl::powershell5_command()
                     .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
                     .status()
                     .expect("migration probe")
@@ -5603,7 +5606,7 @@ $ok = Relaunch-OrbitDesktop
 if ($ok) {{ throw 'Expected Relaunch-OrbitDesktop to return $false on immediate exit 0 with no surviving process' }}
 "#
             );
-            let out = Command::new("powershell.exe")
+            let out = orbit_client_core::windows_acl::powershell5_command()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
                 .output()
                 .expect("run powershell.exe relaunch test");
@@ -5767,7 +5770,7 @@ foreach ($n in $negatives) {{
 }}
 "#
             );
-            let out = Command::new("powershell.exe")
+            let out = orbit_client_core::windows_acl::powershell5_command()
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
                 .output()
                 .expect("run powershell.exe role matcher test");

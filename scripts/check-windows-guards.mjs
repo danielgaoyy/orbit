@@ -8,6 +8,8 @@
 // 4. Verifies CI/Release/Nightly Windows gates & all 6 required CI check names stay intact.
 // 5. Verifies Docs download page Windows PowerShell tab avoids PS7-only `&&`.
 // 6. Verifies iOS `DirectoryBrowserSheet.swift` handles Windows paths (`\worktrees\`, drive/UNC roots).
+// 7. Verifies Windows release smoke preserves PS 5.1+ & StrictMode guardrails.
+// 8. Verifies internal Windows PowerShell 5.1 invocations isolate `PSModulePath` from PowerShell 7 (`pwsh`).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -483,6 +485,113 @@ if (winSmokePs1) {
   ) {
     errors.push(
       "scripts/windows-release-smoke.ps1 must use exact token-based CLI grammar matcher Test-OrbitDaemonExecutionCommand (never regex Test-DaemonRoleCommand)",
+    );
+  }
+}
+
+// 8. Windows PowerShell 5.1 PSModulePath isolation guardrails
+// When Orbit is launched from PowerShell 7 (`pwsh.exe`), inherited `PSModulePath` starts with
+// `PowerShell\7\Modules`, causing inbox Windows PowerShell 5.1 (`powershell.exe`) to fail with
+// `CouldNotAutoloadMatchingModule` for core cmdlets such as `Get-Acl`.
+const shimPrivateRs = readText("crates/orbit-shim/src/private.rs");
+if (shimPrivateRs) {
+  if (
+    !shimPrivateRs.includes("windows_powershell5_modules_dir") ||
+    !/\.env\(\s*"PSModulePath"\s*,\s*windows_powershell5_modules_dir\(&root\)\s*\)/.test(shimPrivateRs)
+  ) {
+    errors.push(
+      "crates/orbit-shim/src/private.rs must isolate PSModulePath via windows_powershell5_modules_dir(&root) when invoking Windows PowerShell 5.1",
+    );
+  }
+}
+
+const winAclRs = readText("crates/orbit-client-core/src/windows_acl.rs");
+if (winAclRs) {
+  const prodWinAcl = winAclRs.split("#[cfg(test)]")[0] ?? winAclRs;
+  if (
+    !prodWinAcl.includes("pub fn powershell5_command()") ||
+    !prodWinAcl.includes('"PSModulePath"') ||
+    !prodWinAcl.includes(String.raw`WindowsPowerShell\v1.0\Modules`)
+  ) {
+    errors.push(
+      "crates/orbit-client-core/src/windows_acl.rs must expose powershell5_command() isolating PSModulePath to System32\\WindowsPowerShell\\v1.0\\Modules",
+    );
+  }
+  if (/system_tool\s*\(\s*r#"WindowsPowerShell\\v1\.0\\powershell\.exe"#|system_tool\s*\(\s*r"WindowsPowerShell\\v1\.0\\powershell\.exe"/.test(prodWinAcl)) {
+    errors.push(
+      "crates/orbit-client-core/src/windows_acl.rs production code must route Windows PowerShell 5.1 through powershell5_command(), not system_tool()",
+    );
+  }
+}
+
+if (winServiceRs) {
+  if (
+    !winServiceRs.includes("fn powershell5_cmd()") ||
+    !winServiceRs.includes('"PSModulePath"') ||
+    !winServiceRs.includes(String.raw`WindowsPowerShell\v1.0\Modules`)
+  ) {
+    errors.push(
+      "crates/orbit-cli/src/service/windows.rs must define powershell5_cmd() isolating PSModulePath to System32\\WindowsPowerShell\\v1.0\\Modules",
+    );
+  }
+  const rawPs5Calls =
+    winServiceRs.match(/WindowsPowerShell\\v1\.0\\powershell\.exe/g) ?? [];
+  if (rawPs5Calls.length !== 1) {
+    errors.push(
+      `crates/orbit-cli/src/service/windows.rs has ${rawPs5Calls.length} WindowsPowerShell\\v1.0\\powershell.exe references; route all PowerShell 5.1 calls through powershell5_cmd()`,
+    );
+  }
+}
+
+const relayLibRs = readText("crates/orbit-relay/src/lib.rs");
+if (relayLibRs) {
+  if (
+    !relayLibRs.includes('"PSModulePath"') ||
+    !relayLibRs.includes(String.raw`System32\WindowsPowerShell\v1.0\Modules`)
+  ) {
+    errors.push(
+      "crates/orbit-relay/src/lib.rs must isolate PSModulePath to System32\\WindowsPowerShell\\v1.0\\Modules when invoking Windows PowerShell 5.1",
+    );
+  }
+}
+
+const voiceLocalRs = readText("crates/orbit-daemon/src/voice/local.rs");
+if (voiceLocalRs) {
+  if (
+    !voiceLocalRs.includes('"PSModulePath"') ||
+    !voiceLocalRs.includes("windows_powershell5_modules_dir")
+  ) {
+    errors.push(
+      "crates/orbit-daemon/src/voice/local.rs must isolate PSModulePath via windows_powershell5_modules_dir when invoking Windows PowerShell 5.1 TTS",
+    );
+  }
+}
+
+const updaterRs = readText("apps/desktop/src-tauri/src/updater.rs");
+if (updaterRs) {
+  if (!updaterRs.includes("orbit_client_core::windows_acl::powershell5_command()")) {
+    errors.push(
+      "apps/desktop/src-tauri/src/updater.rs must invoke Windows PowerShell 5.1 via orbit_client_core::windows_acl::powershell5_command()",
+    );
+  }
+  const prodUpdater = updaterRs.split("#[cfg(test)]")[0] ?? updaterRs;
+  const barePs5 = prodUpdater.match(/Command::new\s*\(\s*"powershell\.exe"\s*\)/g) ?? [];
+  // Only the #[cfg(not(windows))] compile-only branch may retain bare Command::new("powershell.exe").
+  if (barePs5.length > 1) {
+    errors.push(
+      `apps/desktop/src-tauri/src/updater.rs has ${barePs5.length} bare Command::new("powershell.exe") calls; use orbit_client_core::windows_acl::powershell5_command() on Windows`,
+    );
+  }
+}
+
+const shellPrefsRs = readText("apps/desktop/src-tauri/src/shell_prefs.rs");
+if (shellPrefsRs) {
+  if (
+    !shellPrefsRs.includes("orbit_client_core::windows_acl::powershell5_command()") ||
+    /Command::new\s*\(\s*"powershell\.exe"\s*\)/.test(shellPrefsRs)
+  ) {
+    errors.push(
+      "apps/desktop/src-tauri/src/shell_prefs.rs must invoke Windows PowerShell 5.1 via orbit_client_core::windows_acl::powershell5_command()",
     );
   }
 }

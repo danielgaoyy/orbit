@@ -2430,6 +2430,7 @@ pub fn open_in_external_editor(
                     })
                     .or_else(|_| {
                         Command::new("powershell.exe")
+                            .env_remove("PSModulePath")
                             .current_dir(dir)
                             .creation_flags(0x10)
                             .spawn()

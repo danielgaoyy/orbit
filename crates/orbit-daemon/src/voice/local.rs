@@ -40,15 +40,18 @@ fn native_binary() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        // System.Speech.Synthesis lives in .NET Framework (Windows PowerShell 5.1); fall back
-        // to the absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` path
-        // when PATH is stripped (e.g. Task Scheduler / Windows Service).
-        binary(&["powershell.exe"]).or_else(|| {
-            let fallback = windows_powershell5_fallback_path(
-                crate::platform::windows_system_root().as_deref(),
-            );
-            fallback.is_file().then_some(fallback)
-        })
+        // System.Speech.Synthesis lives in .NET Framework (Windows PowerShell 5.1); prefer the
+        // absolute inbox `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` binary
+        // directly before consulting PATH (covers stripped-PATH services and avoids PATH shadowing).
+        let inbox = windows_powershell5_fallback_path(
+            crate::platform::windows_system_root()
+                .filter(|p| p.is_absolute())
+                .as_deref(),
+        );
+        inbox
+            .is_file()
+            .then_some(inbox)
+            .or_else(|| binary(&["powershell.exe"]))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -260,16 +263,23 @@ pub(super) async fn native(
         #[cfg(windows)]
         {
             let clean_output = crate::platform::strip_windows_verbatim_prefix(&output);
-            cmd.env("ORBIT_SPEECH_FILE", &clean_output)
-                .env("ORBIT_SPEECH_VOICE", selected_voice.unwrap_or(""))
-                .env("ORBIT_SPEECH_LANG", language.unwrap_or(""))
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    WINDOWS_TTS_PS_SCRIPT,
-                ]);
+            let system_root = crate::platform::windows_system_root()
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            cmd.env(
+                "PSModulePath",
+                orbit_shim::windows_powershell5_modules_dir(&system_root),
+            )
+            .env("ORBIT_SPEECH_FILE", &clean_output)
+            .env("ORBIT_SPEECH_VOICE", selected_voice.unwrap_or(""))
+            .env("ORBIT_SPEECH_LANG", language.unwrap_or(""))
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_TTS_PS_SCRIPT,
+            ]);
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {

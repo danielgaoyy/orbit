@@ -2100,12 +2100,20 @@ async fn execute_command_hook(
     crate::platform::configure_isolated_process_group(&mut cmd);
 
     // Scrub dangerous environment variables from inherited environment + hook config.
+    // Also omit inherited PSModulePath when falling back to Windows PowerShell 5.1 so a parent
+    // PowerShell 7 (`pwsh`) process cannot poison module auto-loading (explicit hook_env wins).
+    let strip_inherited_ps_module_path =
+        cfg!(windows) && orbit_shim::is_windows_powershell5_program(&program.to_string_lossy());
     cmd.env_clear();
     for (k, v) in std::env::vars_os() {
         let key_lossy = k.to_string_lossy();
-        if !is_dangerous_env_key(&key_lossy) {
-            cmd.env(k, v);
+        if is_dangerous_env_key(&key_lossy) {
+            continue;
         }
+        if strip_inherited_ps_module_path && key_lossy.eq_ignore_ascii_case("PSModulePath") {
+            continue;
+        }
+        cmd.env(k, v);
     }
     for (k, v) in hook_env {
         if !is_dangerous_env_key(k) {

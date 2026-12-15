@@ -514,8 +514,12 @@ impl DaemonRuntime {
                 });
             let powershell = crate::platform::resolve_windows_powershell();
             let encoded = crate::platform::encode_powershell_command(&ps_script);
+            let is_ps5 = orbit_shim::is_windows_powershell5_program(&powershell.to_string_lossy());
             let spawn_helper = |extra_flags: u32| {
                 let mut cmd = std::process::Command::new(&powershell);
+                if is_ps5 {
+                    cmd.env_remove("PSModulePath");
+                }
                 match active_relay_url.as_deref() {
                     Some(relay) => cmd.env("ORBIT_RELAY_URL", relay),
                     None => cmd.env_remove("ORBIT_RELAY_URL"),

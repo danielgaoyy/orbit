@@ -123,6 +123,29 @@ fn retry_replace(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> 
     replace()
 }
 
+/// Returns `<system_root>\System32\WindowsPowerShell\v1.0\Modules` so internal Windows
+/// PowerShell 5.1 subprocesses never inherit PowerShell 7 (`pwsh`) or user-writable module
+/// directories via `PSModulePath` (which breaks module auto-loading with
+/// `CouldNotAutoloadMatchingModule` for `Get-Acl` / `Microsoft.PowerShell.Security`).
+pub fn windows_powershell5_modules_dir(system_root: &Path) -> PathBuf {
+    system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("Modules")
+}
+
+/// Returns `true` when `program` refers to Windows PowerShell 5.1 (`powershell` /
+/// `powershell.exe`), excluding PowerShell 7+ (`pwsh` / `pwsh.exe`).
+pub fn is_windows_powershell5_program(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    basename.eq_ignore_ascii_case("powershell.exe") || basename.eq_ignore_ascii_case("powershell")
+}
+
 #[cfg(windows)]
 fn apply_private_acl(path: &Path) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
@@ -133,6 +156,7 @@ fn apply_private_acl(path: &Path) -> io::Result<()> {
     let out =
         std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
             .creation_flags(crate::process::WIN_CREATE_NO_WINDOW)
+            .env("PSModulePath", windows_powershell5_modules_dir(&root))
             .env(
                 "ORBIT_ACL_PATH",
                 strip_windows_verbatim_prefix(&std::path::absolute(path)?),
@@ -181,6 +205,36 @@ mod tests {
         assert_eq!(calls, 4);
     }
 
+    #[test]
+    fn windows_powershell5_helpers_match_only_ps5_and_build_inbox_modules_dir() {
+        let dir = windows_powershell5_modules_dir(Path::new(r"C:\Windows"));
+        let rendered = dir.to_string_lossy().replace('/', "\\");
+        assert_eq!(
+            rendered,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+        );
+        for yes in [
+            "powershell.exe",
+            "POWERSHELL.EXE",
+            "powershell",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/PowerShell.exe",
+        ] {
+            assert!(is_windows_powershell5_program(yes), "expected true: {yes}");
+        }
+        for no in [
+            "",
+            "   ",
+            "pwsh.exe",
+            "pwsh",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "cmd.exe",
+            "powershell_ise.exe",
+        ] {
+            assert!(!is_windows_powershell5_program(no), "expected false: {no}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn clean_drive_and_unc() {
@@ -193,5 +247,83 @@ mod tests {
                 Path::new(clean)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_private_file_succeeds_with_poisoned_pwsh7_psmodulepath() -> io::Result<()> {
+        const STAGE_ENV: &str = "ORBIT_TEST_SHIM_POISONED_PSMODULEPATH_STAGE";
+        const TARGET_ENV: &str = "ORBIT_TEST_SHIM_POISONED_TARGET";
+        if std::env::var(STAGE_ENV).as_deref() == Ok("child") {
+            let poisoned = std::env::var_os("PSModulePath")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            assert!(
+                poisoned.contains("fake_ps7_modules"),
+                "child must inherit poisoned PSModulePath: {poisoned}"
+            );
+            let target = PathBuf::from(
+                std::env::var_os(TARGET_ENV)
+                    .ok_or_else(|| io::Error::other("missing target path"))?,
+            );
+            harden_private_file(&target)?;
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let fake_modules = dir.path().join("fake_ps7_modules");
+        let fake_sec = fake_modules.join("Microsoft.PowerShell.Security");
+        fs::create_dir_all(&fake_sec)?;
+        fs::write(
+            fake_sec.join("Microsoft.PowerShell.Security.psd1"),
+            "@{ GUID = 'a94c8c7e-9810-47c0-b8af-65d89c14031f'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); RootModule = 'Microsoft.PowerShell.Security.NonExistent.dll'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }\r\n",
+        )?;
+        let target = dir.path().join("shim.sock");
+        fs::write(&target, b"token")?;
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+        let poisoned = format!(
+            "{};{};{}",
+            fake_modules.display(),
+            r"C:\Program Files\PowerShell\7\Modules",
+            windows_powershell5_modules_dir(&root).display()
+        );
+        // Negative control: raw Windows PowerShell 5.1 inheriting poisoned PSModulePath fails Get-Acl.
+        let raw = std::process::Command::new(
+            root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .env("PSModulePath", &poisoned)
+        .env("ORBIT_TEST_PATH", &target)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH",
+        ])
+        .output()?;
+        assert!(
+            !raw.status.success(),
+            "expected raw unisolated powershell.exe to fail under poisoned PSModulePath"
+        );
+
+        let exe = std::env::current_exe()?;
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "private::tests::harden_private_file_succeeds_with_poisoned_pwsh7_psmodulepath",
+            ])
+            .env(STAGE_ENV, "child")
+            .env(TARGET_ENV, &target)
+            .env("PSModulePath", &poisoned)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "isolated harden_private_file child failed under poisoned PSModulePath:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        Ok(())
     }
 }

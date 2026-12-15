@@ -1779,3 +1779,16 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `docs/engineering/refactor/evidence/side-question-stream.mjs` | `98464ad881446c2565cd9874f241ca73d731666d` | 1–92 | 两版真实状态模块、同一输入、计数与计时分开 |
 
 原用例向另一台主机回填会话信息且重复提示改变状态。修复后 TypeScript 和 20 项通过。Linux x86_64、Node 26.14.0，根目录执行 `taskset -c 6 node docs/engineering/refactor/evidence/side-question-stream.mjs > stream.csv`。对比 70903798，预热 10 组后交替 100 组，每组 1,000 个片段，历史 8、128、512 条时 p50 从 0.537、2.725、8.840 ms 变为 0.582、0.704、1.178 ms，512 条 p95 从 9.629 变为 1.861 ms。短历史中位数有回退。历史 ID 读取 1,024,000 次降为 0 次，仍有一次按引用重定位和每次列表浅拷贝。计时仅含状态回调，无渲染、IPC 及功耗。
+
+## 接手批次八十九 · 取消只作用于当前回答
+
+另一台主机返回相同条目 ID 的未完成历史时，停止该条目会误取消本机正在进行的请求。按本地回答对象登记取消操作，每次不可变更新转移登记，完成、报错、取消均清除。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `046998ad4a32747be53fd35136b5fccbd2c11bf4` | 39–42、157–171、394–398、965–988、1095–1113 | 原字符串索引的误命中 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c1e473029448cdce07d9cb2e4cb59ec35c78cf87` | 36–42、158–164、394–400、892–1119 | 保存中、事件更新和结束都检查活动对象 |
+| `apps/desktop/src/state/side-question.test.ts` | `7275b3857fed296ea9401cf98d0509adecd23808` | 456–476 | 从另一主机恢复相同 ID 后依次取消 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2954、2967 | 历史记录允许 streaming |
+
+原实现对无关主机调用了一次取消。修复后 TypeScript、21 项通过，含另一主机取消后本机继续接收并可自行取消。最终状态流性能需重测。

@@ -36,7 +36,7 @@ import type {
 
 export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
-  const cancelByEntryId = new Map<string, () => void>();
+  const cancelByEntry = new WeakMap<SideQuestionEntry, () => void>();
   const warmByScope = new Map<string, { key: string; at: number }>();
   const pendingReset = new Map<string, Promise<void>>();
   const pendingHistory = new Map<string, { cwd: string }>();
@@ -158,7 +158,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     const entries = getState().sideQuestionsByScope[scope];
     if (!entries?.some((entry) => entry.status === "streaming")) return;
     for (const entry of entries) {
-      if (entry.status === "streaming") cancelByEntryId.get(entry.id)?.();
+      if (entry.status === "streaming") cancelByEntry.get(entry)?.();
     }
     setState((s) => ({
       ...s,
@@ -394,7 +394,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             for (const entry of entries) {
               const changed = original && !original.has(entry);
               const local = entry.status === "streaming" || entry.status === "error";
-              if (changed || cancelByEntryId.has(entry.id) || (local && !byId.has(entry.id))) {
+              if (changed || cancelByEntry.has(entry) || (local && !byId.has(entry.id))) {
                 byId.set(entry.id, entry);
               }
             }
@@ -924,6 +924,11 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           const next = mutate(activeEntry);
           if (next === activeEntry && !meta) return s;
           const list = entries[activeScope].slice();
+          const cancel = cancelByEntry.get(activeEntry);
+          if (cancel) {
+            cancelByEntry.delete(activeEntry);
+            cancelByEntry.set(next, cancel);
+          }
           activeEntry = next;
           list[index] = next;
           return {
@@ -969,13 +974,13 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       let requestId: string | null = null;
       let cancelled = false;
       const finish = () => {
-        cancelByEntryId.delete(entryId);
+        cancelByEntry.delete(activeEntry);
         invalidatePreview();
       };
       const interrupt = (id: string) => {
         void orbitIpc.cancelSideQuestion(hostId, id).catch(() => {});
       };
-      cancelByEntryId.set(entryId, () => {
+      cancelByEntry.set(activeEntry, () => {
         cancelled = true;
         finish();
         if (requestId) interrupt(requestId);
@@ -1007,7 +1012,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             entryId,
           },
           (ev) => {
-            if (!cancelByEntryId.has(entryId)) return;
+            if (!cancelByEntry.has(activeEntry)) return;
             switch (ev.kind) {
               case "session_meta": {
                 warmByScope.delete(scope);
@@ -1100,12 +1105,12 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         if (!reqId) return;
         if (cancelled) {
           interrupt(reqId);
-        } else if (cancelByEntryId.has(entryId)) {
+        } else if (cancelByEntry.has(activeEntry)) {
           requestId = reqId;
           patchEntry((e) => ({ ...e, requestId: reqId }));
         }
       } catch (err) {
-        if (!cancelByEntryId.has(entryId)) return;
+        if (!cancelByEntry.has(activeEntry)) return;
         finish();
         patchEntry((e) => ({ ...e, status: "error", error: String(err) }));
       }

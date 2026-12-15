@@ -452,3 +452,25 @@ it("leaves store subscribers alone for duplicate write notices", async (t) => {
   emit({ kind: "write_blocked", request_id: "req", notice: { ...notice } });
   assert.ok(store.getState() === state);
 });
+
+it("cancelling a restored entry with a matching ID cannot stop a live turn elsewhere", async (t) => {
+  const store = setup();
+  const emit = mockStream(t);
+  const cancel = t.mock.method(orbitIpc, "cancelSideQuestion", async () => {});
+  await store.submit();
+  const other = "h2::a1::sq:t1";
+  const [entry] = store.getState().sideQuestionsByScope[scope];
+  t.mock.method(orbitIpc, "getSideQuestionThread", async () => {
+    const thread = history(entry.id);
+    thread.entries[0].status = "streaming";
+    return thread;
+  });
+  await store.hydrateSideQuestionThread(other, { ...target, hostId: "h2" });
+  store.cancelSideQuestion(other);
+  assert.equal(cancel.mock.callCount(), 0);
+  emit({ kind: "delta", request_id: "req", text_delta: "still active" });
+  assert.equal(store.getState().sideQuestionsByScope[scope][0].answer, "still active");
+  store.cancelSideQuestion(scope);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.deepEqual(cancel.mock.calls[0].arguments, ["h1", "req"]);
+});

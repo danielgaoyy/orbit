@@ -141,16 +141,24 @@ function Install-Reference([string]$image, [string]$arguments, [string]$registra
     if (!(Matches-InstallExe $image $arguments $target)) { return }
     # Never expose unrelated command-line arguments in diagnostics.
     $homeLabel = 'default'
-    $tokens = Split-WinArgs ([Environment]::ExpandEnvironmentVariables($arguments))
-    for ($i = 0; $i -lt $tokens.Count; $i++) {
-        $tok = $tokens[$i]
-        if ($tok -eq '--home' -and ($i + 1) -lt $tokens.Count) {
-            $homeLabel = $tokens[$i + 1]
-            break
-        } elseif ($tok.StartsWith('--home=')) {
-            $homeLabel = $tok.Substring(7)
-            break
+    $expandedArgs = [Environment]::ExpandEnvironmentVariables($arguments)
+    $homeSources = @($expandedArgs)
+    if ($expandedArgs -match '(?i)(?:^|\s)/(?:c|k)\s+"(.+)"\s*$') {
+        $homeSources += $Matches[1]
+    }
+    foreach ($src in $homeSources) {
+        $tokens = Split-WinArgs $src
+        for ($i = 0; $i -lt $tokens.Count; $i++) {
+            $tok = $tokens[$i]
+            if ($tok -eq '--home' -and ($i + 1) -lt $tokens.Count) {
+                $homeLabel = $tokens[$i + 1].Trim("'")
+                break
+            } elseif ($tok.StartsWith('--home=')) {
+                $homeLabel = $tok.Substring(7).Trim("'")
+                break
+            }
         }
+        if ($homeLabel -ne 'default') { break }
     }
     "$registration (principal=$principal, home=$homeLabel)"
 }

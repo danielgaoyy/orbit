@@ -232,8 +232,9 @@ if (tauriConfRaw) {
             preUninstallSweepIdx < 0 ||
             missingAbortIdx >= preUninstallSweepIdx ||
             !activeLines.some((e) => /\$PROFILE\\\.local\\bin\\orbit\.exe/i.test(e.trimmed)) ||
-            !activeLines.some((e) => /OrbitRuntime\\current\\orbit\.exe/i.test(e.trimmed)) ||
-            !activeLines.some((e) => /ReadEnvStr\s+\$R3\s+"ProgramData"/i.test(e.trimmed))
+            !activeLines.some((e) => /\$LOCALAPPDATA\\OrbitRuntime\\current\\orbit\.exe/i.test(e.trimmed)) ||
+            !activeLines.some((e) => /ReadEnvStr\s+\$R3\s+"ProgramData"/i.test(e.trimmed)) ||
+            !activeLines.some((e) => /\$R3\\Orbit\\bin\\orbit\.exe/i.test(e.trimmed))
           ) {
             errors.push(
               `${hooksRel}: NSIS_HOOK_PREUNINSTALL must fall back to verified independent runtime CLIs ($PROFILE\\.local\\bin\\orbit.exe, $LOCALAPPDATA\\OrbitRuntime\\current\\orbit.exe, %ProgramData%\\Orbit\\bin\\orbit.exe) when $INSTDIR\\orbit.exe is missing and Abort BEFORE sweeping backups if zero remaining references cannot be established`,

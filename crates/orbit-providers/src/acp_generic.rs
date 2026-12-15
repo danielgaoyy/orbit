@@ -71,10 +71,13 @@ fn resolve_launch_spec(cfg: &SessionLaunchConfig) -> Result<AcpAgentSpec, String
     })
 }
 
-fn build_acp_spawn_env(cfg: &SessionLaunchConfig, spec: &AcpAgentSpec) -> HashMap<String, String> {
+async fn build_acp_spawn_env(
+    cfg: &SessionLaunchConfig,
+    spec: &AcpAgentSpec,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     env.insert("NO_COLOR".into(), "1".into());
-    crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
+    crate::shell_snapshot::merge_login_shell_env_into_map_async(&mut env).await;
     // Apply custom ACP spec env BEFORE Orbit's own `extra_env`, never honoring untrusted
     // `RemoteRegistry` env entries or blocked dynamic-linker / ORBIT_* overrides.
     if spec.source != AcpAgentSource::RemoteRegistry {
@@ -88,6 +91,9 @@ fn build_acp_spawn_env(cfg: &SessionLaunchConfig, spec: &AcpAgentSpec) -> HashMa
     for (k, v) in &cfg.extra_env {
         env.insert(k.clone(), v.clone());
     }
+    // Inherit OS system proxy when no explicit proxy env var is configured, and always enforce
+    // loopback `NO_PROXY` hygiene so local Orbit MCP endpoints never get routed through a proxy.
+    crate::system_proxy::apply_system_proxy_to_map(&mut env).await;
     env
 }
 
@@ -116,7 +122,7 @@ pub(crate) async fn spawn_fresh_acp_shim(
     kill_existing_shim(&cfg.shim_socket).await;
     cfg.shim_seq_tracker.store(0, Ordering::Relaxed);
 
-    let env = build_acp_spawn_env(cfg, spec);
+    let env = build_acp_spawn_env(cfg, spec).await;
     let shim_spec = ShimSpawnSpec {
         sandbox: cfg.sandbox.clone(),
         egress_proxy_url: None,
@@ -633,8 +639,8 @@ done
         }
     }
 
-    #[test]
-    fn spawn_env_precedence_and_error_heuristics() {
+    #[tokio::test]
+    async fn spawn_env_precedence_and_error_heuristics() {
         let mut cfg = SessionLaunchConfig {
             sandbox: None,
             egress_proxy_url: None,
@@ -695,7 +701,7 @@ done
             source: AcpAgentSource::Custom,
             enabled: true,
         };
-        let env = build_acp_spawn_env(&cfg, &custom_spec);
+        let env = build_acp_spawn_env(&cfg, &custom_spec).await;
         assert_eq!(
             env.get("ORBIT_HOME").map(String::as_str),
             Some("/real/orbit")
@@ -707,11 +713,20 @@ done
         assert_eq!(env.get("CUSTOM_ONLY").map(String::as_str), Some("ok"));
         assert!(!env.contains_key("LD_PRELOAD"));
 
+        // When a proxy is active, loopback NO_PROXY exclusions must always be merged
+        let mut proxy_cfg = cfg.clone();
+        proxy_cfg
+            .extra_env
+            .insert("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into());
+        let proxy_env = build_acp_spawn_env(&proxy_cfg, &custom_spec).await;
+        let no_proxy = proxy_env.get("NO_PROXY").map(String::as_str).unwrap_or("");
+        assert!(no_proxy.contains("127.0.0.1") && no_proxy.contains("localhost"));
+
         // RemoteRegistry env must never be injected
         let mut remote_spec = custom_spec.clone();
         remote_spec.source = AcpAgentSource::RemoteRegistry;
         cfg.extra_env.clear();
-        let remote_env = build_acp_spawn_env(&cfg, &remote_spec);
+        let remote_env = build_acp_spawn_env(&cfg, &remote_spec).await;
         assert!(!remote_env.contains_key("CUSTOM_ONLY"));
 
         // Missing-session heuristic excludes auth/HTTP errors

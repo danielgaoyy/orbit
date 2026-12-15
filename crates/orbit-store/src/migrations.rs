@@ -1132,6 +1132,7 @@ impl OrbitStore {
             read_pool,
             db_path,
             control_handoff_io_lock,
+            usage_write_rev: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

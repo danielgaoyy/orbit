@@ -83,6 +83,7 @@ pub(super) struct CodexTurnUsageTracker {
     accum_last: CodexUsageBreakdown,
     last_call_prompt_tokens: Option<u64>,
     context_window_tokens: Option<u64>,
+    inference_steps: u32,
     model: Option<String>,
 }
 
@@ -146,9 +147,13 @@ impl CodexTurnUsageTracker {
             }
             if total.is_none() {
                 self.accum_last = self.accum_last.saturating_add(l);
+                self.inference_steps = self.inference_steps.saturating_add(1);
             }
         }
         if let Some(t) = total {
+            if self.latest_total != Some(t) {
+                self.inference_steps = self.inference_steps.saturating_add(1);
+            }
             self.latest_total = Some(t);
         }
     }
@@ -169,6 +174,7 @@ impl CodexTurnUsageTracker {
         let accum_last = std::mem::take(&mut self.accum_last);
         let last_call_prompt_tokens = self.last_call_prompt_tokens.take();
         let context_window_tokens = self.context_window_tokens;
+        let inference_steps = std::mem::take(&mut self.inference_steps);
 
         let breakdown = if let Some(u) = completed_usage {
             if let Some(t) = latest_total {
@@ -195,6 +201,7 @@ impl CodexTurnUsageTracker {
             cache_write_tokens: 0,
             last_call_prompt_tokens,
             context_window_tokens,
+            inference_steps: (inference_steps > 0).then_some(inference_steps),
             reported_cost_usd: None,
             model,
         })
@@ -217,6 +224,8 @@ impl CodexTurnUsageTracker {
             output_tokens: breakdown.output_tokens,
             cache_read_tokens: breakdown.cache_read_tokens,
             cache_write_tokens: 0,
+            last_call_prompt_tokens: self.last_call_prompt_tokens,
+            inference_steps: (self.inference_steps > 0).then_some(self.inference_steps),
             reported_cost_usd: None,
             model: self.model.clone(),
         })
@@ -267,6 +276,7 @@ mod tests {
                 cache_write_tokens,
                 last_call_prompt_tokens,
                 context_window_tokens,
+                inference_steps,
                 reported_cost_usd,
                 model,
             } => {
@@ -280,6 +290,7 @@ mod tests {
                 // Instantaneous single-call prompt occupancy is 35000 (NOT 83000!)
                 assert_eq!(last_call_prompt_tokens, Some(35_000));
                 assert_eq!(context_window_tokens, Some(272_000));
+                assert_eq!(inference_steps, Some(3));
                 assert_eq!(model.as_deref(), Some("gpt-5.4"));
             }
             other => panic!("expected TurnUsage, got {other:?}"),

@@ -7,7 +7,6 @@ import {
   findQuotaSnapshotForSlot,
   formatResetRemaining,
   getSlotResetAt,
-  isSlotExhausted,
   resolveActiveSlotForAgent,
 } from "@/lib/accounts";
 import { shouldRunWithTtl, useAutoRevalidate } from "@/lib/auto-revalidate";
@@ -38,6 +37,7 @@ export interface ComposerQuotaPillProps {
   hostId: string;
   agentId: string | null;
   provider: ProviderKind | null | undefined;
+  model?: string | null;
   compact?: boolean;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -53,6 +53,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
   hostId,
   agentId,
   provider,
+  model = null,
   compact = false,
   open: controlledOpen,
   onOpenChange,
@@ -150,8 +151,19 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
         quotas.find((q) => q.provider === provider) ??
         null);
     const status = snap ? resolveQuotaStatus(snap) : null;
-    const exhausted = hasActiveFailover || Boolean(slot && isSlotExhausted(slot, quotas));
-    const resolvedSummary = snap && status === "ready" ? resolveQuotaSummary(snap) : null;
+    const resolvedSummary =
+      snap && status === "ready" ? resolveQuotaSummary(snap, { provider, model }) : null;
+    const slotCooldownActive = Boolean(
+      slot?.cooldown_until &&
+        !Number.isNaN(Date.parse(slot.cooldown_until)) &&
+        Date.parse(slot.cooldown_until) > Date.now(),
+    );
+    const slotExplicitlyExhausted = slot?.auth_state === "exhausted" || slotCooldownActive;
+    const relevantWindowExhausted =
+      resolvedSummary?.remainingPercent !== null &&
+      resolvedSummary?.remainingPercent !== undefined &&
+      resolvedSummary.remainingPercent <= 0;
+    const exhausted = hasActiveFailover || slotExplicitlyExhausted || relevantWindowExhausted;
     const resetIso = slot ? getSlotResetAt(slot, quotas) : null;
     return {
       activeSlot: slot,
@@ -160,7 +172,7 @@ export const ComposerQuotaPill = memo(function ComposerQuotaPill({
       isExhausted: exhausted,
       resetAtIso: resetIso,
     };
-  }, [provider, allSlots, pinnedSlotId, quotas, hasActiveFailover]);
+  }, [provider, model, allSlots, pinnedSlotId, quotas, hasActiveFailover]);
 
   const windowGroups = useMemo(
     () => (open && snapshot ? groupQuotaWindows(snapshot.provider, snapshot.windows) : []),

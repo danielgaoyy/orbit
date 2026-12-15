@@ -227,7 +227,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill({
     }
     return scheduleIdleTask(() => {
       void fetchBreakdown(hostId, agentId);
-    }, 1200);
+    }, 150);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDraft, hostId, agentId, fetchBreakdown]);
 

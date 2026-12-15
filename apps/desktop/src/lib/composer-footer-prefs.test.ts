@@ -6,6 +6,7 @@ import {
   computeAverageTtftMs,
   computeCacheHitPercent,
   computeTotalTokens,
+  filterRelevantQuotaWindows,
   formatCompactTokens,
   formatCostUsd,
   formatDurationShortMs,
@@ -231,6 +232,80 @@ describe("composer-footer-prefs", () => {
         severity: "normal",
         creditsRemaining: 15,
       },
+    );
+  });
+
+  it("scopes multi-pool quota summary to the active model family without false 0% alerts", () => {
+    const agySnapshot = {
+      provider: "antigravity",
+      windows: [
+        { label: "Gemini Models · Weekly Limit Remaining", used_percent: 20 },
+        { label: "Gemini Models · Five Hour Limit Remaining", used_percent: 5 },
+        { label: "Claude and GPT models · Weekly Limit Remaining", used_percent: 100 },
+        { label: "Claude and GPT models · Five Hour Limit Remaining", used_percent: 100 },
+      ],
+      credits_remaining: null,
+    };
+
+    // Gemini 4 Neon must NOT show 0% remaining when only Claude & GPT pool is exhausted.
+    assert.deepEqual(
+      resolveQuotaSummary(agySnapshot, { provider: "antigravity", model: "gemini-4-neon-xhigh" }),
+      {
+        remainingPercent: 80,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+
+    // Selecting Claude Opus on Antigravity scopes to the Claude & GPT pool and reports 0% danger.
+    assert.deepEqual(
+      resolveQuotaSummary(agySnapshot, { provider: "antigravity", model: "claude-opus-4-6" }),
+      {
+        remainingPercent: 0,
+        severity: "danger",
+        creditsRemaining: null,
+      },
+    );
+
+    // Claude Code Sonnet ignores exhausted Weekly Opus window.
+    const claudeSnapshot = {
+      provider: "claude_code",
+      windows: [
+        { label: "Claude · 5-Hour Window", used_percent: 15 },
+        { label: "Claude · Weekly Window", used_percent: 30 },
+        { label: "Claude · Weekly Opus", used_percent: 100 },
+      ],
+      credits_remaining: null,
+    };
+    assert.deepEqual(
+      resolveQuotaSummary(claudeSnapshot, { provider: "claude_code", model: "claude-sonnet-4-6" }),
+      {
+        remainingPercent: 70,
+        severity: "normal",
+        creditsRemaining: null,
+      },
+    );
+    assert.deepEqual(
+      resolveQuotaSummary(claudeSnapshot, { provider: "claude_code", model: "claude-opus-4-6" }),
+      {
+        remainingPercent: 0,
+        severity: "danger",
+        creditsRemaining: null,
+      },
+    );
+
+    // Fallback: without model context or when no pool label matches, all windows remain included.
+    assert.equal(
+      filterRelevantQuotaWindows(agySnapshot.windows, { provider: "antigravity", model: null })
+        .length,
+      4,
+    );
+    assert.equal(
+      filterRelevantQuotaWindows(agySnapshot.windows, {
+        provider: "antigravity",
+        model: "unknown-model",
+      }).length,
+      4,
     );
   });
 });

@@ -1060,6 +1060,8 @@ pub(crate) async fn handle_acp_usage_session_update(
                     output_tokens: turn_usage.output_tokens,
                     cache_read_tokens: turn_usage.cache_read_tokens,
                     cache_write_tokens: turn_usage.cache_write_tokens,
+                    last_call_prompt_tokens: turn_usage.last_call_prompt_tokens,
+                    inference_steps: None,
                     reported_cost_usd: turn_usage.reported_cost_usd,
                     model: turn_usage.model.clone(),
                 })

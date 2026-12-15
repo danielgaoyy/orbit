@@ -46,6 +46,7 @@ struct StatusTransitionEffects {
     completed_running_turn: bool,
     compact_after_idle: bool,
     preempted_running_turn: bool,
+    preempted_turn_id: Option<String>,
     status_was_background_waiting: bool,
     status_was_active_before: bool,
 }
@@ -180,7 +181,13 @@ impl AgentOrchestrator {
 
         // Phase 3: Non-timeline usage, subagent, session metadata & delivery-status events.
         let Some(evt) = self
-            .handle_usage_and_meta_event(agent_id, evt, strict_persist, spill_checkpoint.as_ref())
+            .handle_usage_and_meta_event(
+                agent_id,
+                evt,
+                resolved_turn_id.as_deref(),
+                strict_persist,
+                spill_checkpoint.as_ref(),
+            )
             .await?
         else {
             return Ok(());
@@ -200,7 +207,7 @@ impl AgentOrchestrator {
             DriverEvent::ThinkingText { item_id, text } => {
                 let now_ms = Utc::now().timestamp_millis();
                 if self.slots.with_state_mut(agent_id, |st| {
-                    st.telemetry.on_stream_text(&item_id, &text, now_ms)
+                    st.telemetry.on_stream_text(&item_id, &text, true, now_ms)
                 }) {
                     self.broadcast_live_telemetry(agent_id, now_ms);
                 }
@@ -213,7 +220,8 @@ impl AgentOrchestrator {
             } => {
                 let now_ms = Utc::now().timestamp_millis();
                 if self.slots.with_state_mut(agent_id, |st| {
-                    st.telemetry.on_stream_text(&item_id, &text, now_ms)
+                    st.telemetry
+                        .on_stream_text(&item_id, &text, streaming, now_ms)
                 }) {
                     self.broadcast_live_telemetry(agent_id, now_ms);
                 }
@@ -1137,7 +1145,7 @@ impl AgentOrchestrator {
                     tracing::warn!(%err, "{log_label}");
                     return;
                 }
-                if let Ok(totals) = store_bg.session_telemetry_totals(&aid_bg) {
+                if let Ok((totals, rev)) = store_bg.session_telemetry_totals_with_rev(&aid_bg) {
                     let telemetry_snap = slots_bg.with_existing_state_mut(&aid_bg, |st| {
                         if let Some(settled_at_ms) = settled_turn_at_ms {
                             st.telemetry.apply_settled_cost(
@@ -1149,12 +1157,11 @@ impl AgentOrchestrator {
                         }
                         st.telemetry_provider_slug = Some(provider_slug.clone());
                         st.telemetry_fallback_model = Some(effective_model.clone());
-                        st.cached_telemetry_totals = Some(totals.clone());
-                        st.telemetry_totals_hydrated = true;
+                        super::telemetry::apply_cached_telemetry_totals(st, totals.clone(), rev);
                         super::telemetry::assemble_telemetry_snapshot(
                             &aid_bg,
                             Some(st),
-                            Some(&totals),
+                            None,
                             None,
                             recorded_at_ms,
                         )
@@ -1173,6 +1180,7 @@ impl AgentOrchestrator {
         self: &Arc<Self>,
         agent_id: &str,
         evt: DriverEvent,
+        resolved_turn_id: Option<&str>,
         strict_persist: bool,
         spill_checkpoint: Option<&SpillReplayCheckpointArg>,
     ) -> anyhow::Result<Option<DriverEvent>> {
@@ -1523,7 +1531,7 @@ impl AgentOrchestrator {
                 Ok(None)
             }
             DriverEvent::SubagentTurnUsage {
-                subagent_id: _,
+                subagent_id,
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
@@ -1532,6 +1540,16 @@ impl AgentOrchestrator {
                 reported_cost_usd,
                 model,
             } => {
+                let entry_kind = if subagent_id.starts_with("model:") {
+                    orbit_store::UsageEntryKind::AuxModel
+                } else {
+                    orbit_store::UsageEntryKind::Subagent
+                };
+                let metrics = orbit_store::TurnTimingMetrics {
+                    entry_kind,
+                    turn_id: resolved_turn_id.map(ToOwned::to_owned),
+                    ..Default::default()
+                };
                 self.spawn_record_usage_entry(
                     agent_id,
                     input_tokens,
@@ -1540,7 +1558,7 @@ impl AgentOrchestrator {
                     cache_write_tokens,
                     last_call_prompt_tokens,
                     reported_cost_usd,
-                    None,
+                    Some(metrics),
                     model,
                     Utc::now().timestamp_millis(),
                     None,
@@ -1553,6 +1571,8 @@ impl AgentOrchestrator {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                last_call_prompt_tokens,
+                inference_steps,
                 reported_cost_usd,
                 model,
             } => {
@@ -1575,7 +1595,7 @@ impl AgentOrchestrator {
                             .then(|| s.get_agent(&aid_p).ok().flatten())
                             .flatten();
                         let totals = (!has_totals)
-                            .then(|| s.session_telemetry_totals(&aid_p).ok())
+                            .then(|| s.session_telemetry_totals_with_rev(&aid_p).ok())
                             .flatten();
                         (meta, totals)
                     })
@@ -1591,9 +1611,8 @@ impl AgentOrchestrator {
                             st.telemetry_fallback_model = ag.model.clone();
                         }
                     }
-                    if let Some(totals) = fetched_totals {
-                        st.cached_telemetry_totals = Some(totals);
-                        st.telemetry_totals_hydrated = true;
+                    if let Some((totals, rev)) = fetched_totals {
+                        super::telemetry::apply_cached_telemetry_totals(st, totals, rev);
                     }
                     let eff_prov = st
                         .telemetry_provider_slug
@@ -1605,11 +1624,14 @@ impl AgentOrchestrator {
                         .or(known_model);
                     st.telemetry.on_live_usage_progress(
                         super::telemetry::LiveUsageProgressInput {
+                            home_dir: Some(&self.home_dir),
                             provider_slug: eff_prov.as_deref(),
                             input_tokens,
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
+                            last_call_prompt_tokens,
+                            inference_steps,
                             reported_cost_usd,
                             model: eff_model,
                         },
@@ -1628,29 +1650,41 @@ impl AgentOrchestrator {
                 cache_write_tokens,
                 last_call_prompt_tokens,
                 context_window_tokens,
+                inference_steps,
                 reported_cost_usd,
                 model,
             } => {
                 let recorded_at_ms = Utc::now().timestamp_millis();
                 let reported_cost_usd = reported_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
                 let cost_is_official = reported_cost_usd.is_some();
-                let settled_tel = self.slots.with_state_mut(agent_id, |st| {
+                let (settled_tel, settled_turn_id) = self.slots.with_state_mut(agent_id, |st| {
                     st.turn_usage_recorded = true;
-                    st.telemetry.on_turn_settled(
+                    let tel = st.telemetry.on_turn_settled(
                         super::telemetry::SettledTurnUsage {
                             input_tokens,
                             output_tokens,
                             cache_read_tokens,
                             cache_write_tokens,
+                            inference_steps,
                             estimated_cost_usd: reported_cost_usd.unwrap_or(0.0),
                             cost_is_official,
                             is_estimated: false,
                             model: model.clone(),
                         },
                         recorded_at_ms,
-                    )
+                    );
+                    let tid = st
+                        .telemetry
+                        .last_settled_turn_id()
+                        .map(ToOwned::to_owned)
+                        .or_else(|| resolved_turn_id.map(ToOwned::to_owned));
+                    (tel, tid)
                 });
-                let metrics = super::telemetry::timing_metrics_from_turn_telemetry(&settled_tel);
+                let metrics = super::telemetry::timing_metrics_from_turn_telemetry(
+                    &settled_tel,
+                    orbit_store::UsageEntryKind::Primary,
+                    settled_turn_id,
+                );
                 if let Some(prompt_tokens) = last_call_prompt_tokens.filter(|&toks| toks > 0) {
                     self.record_context_telemetry(
                         agent_id,
@@ -2096,12 +2130,12 @@ impl AgentOrchestrator {
                 {
                     next_attention = Some(AttentionState::None);
                 }
-                let was_preempted = matches!(
-                    &prev,
-                    Some(p) if matches!(&p.status, AgentStatus::Running { turn_id: old_tid } if old_tid != turn_id)
-                );
-                if was_preempted {
+                if let Some(p) = &prev
+                    && let AgentStatus::Running { turn_id: old_tid } = &p.status
+                    && old_tid != turn_id
+                {
                     effects.preempted_running_turn = true;
+                    effects.preempted_turn_id = Some(old_tid.clone());
                 } else {
                     self.slots.with_existing_state_mut(agent_id, |st| {
                         st.turn_usage_recorded = false;
@@ -2771,7 +2805,7 @@ impl AgentOrchestrator {
             .is_some_and(|p| self.cached_raw_foreground_phase(agent_id) != Some(p));
         let aid_save = agent_id.to_string();
         let tid_for_err = resolved_turn_id.clone();
-        let tid_save = resolved_turn_id;
+        let tid_save = resolved_turn_id.clone();
         let cp_save = spill_checkpoint;
         let sseq_save = source_shim_seq;
         let sgen_save = source_shim_gen.to_string();
@@ -2994,15 +3028,29 @@ impl AgentOrchestrator {
             let ag_needs_auto_naming = effects.completed_running_turn
                 && crate::workspace_organizer::needs_auto_naming(&ag);
             if effects.completed_running_turn || effects.preempted_running_turn {
-                let (already_recorded, expected_turn_seq) = self
-                    .slots
-                    .with_existing_state_mut(agent_id, |st| {
-                        (
-                            std::mem::replace(&mut st.turn_usage_recorded, false),
-                            st.telemetry.current_turn_seq(),
-                        )
-                    })
-                    .unwrap_or((false, 0));
+                let (already_recorded, expected_turn_seq, fallback_turn_id) =
+                    if effects.preempted_running_turn {
+                        let already = self
+                            .slots
+                            .with_existing_state_mut(agent_id, |st| {
+                                std::mem::replace(&mut st.turn_usage_recorded, false)
+                            })
+                            .unwrap_or(false);
+                        (already, 0, effects.preempted_turn_id.clone())
+                    } else {
+                        self.slots
+                            .with_existing_state_mut(agent_id, |st| {
+                                (
+                                    std::mem::replace(&mut st.turn_usage_recorded, false),
+                                    st.telemetry.current_turn_seq(),
+                                    st.telemetry
+                                        .active_turn_id()
+                                        .map(ToOwned::to_owned)
+                                        .or_else(|| resolved_turn_id.clone()),
+                                )
+                            })
+                            .unwrap_or((false, 0, resolved_turn_id.clone()))
+                    };
                 if !already_recorded {
                     let store_bg = Arc::clone(&self.store);
                     let aid_bg = agent_id.to_string();
@@ -3069,6 +3117,7 @@ impl AgentOrchestrator {
                                                         output_tokens,
                                                         cache_read_tokens: 0,
                                                         cache_write_tokens: 0,
+                                                        inference_steps: None,
                                                         estimated_cost_usd,
                                                         cost_is_official: false,
                                                         is_estimated: true,
@@ -3077,14 +3126,27 @@ impl AgentOrchestrator {
                                                     now_ms,
                                                 )
                                                 .map(|turn_tel| {
+                                                    let tid = st
+                                                        .telemetry
+                                                        .last_settled_turn_id()
+                                                        .map(ToOwned::to_owned)
+                                                        .or_else(|| fallback_turn_id.clone());
                                                     super::telemetry::timing_metrics_from_turn_telemetry(
                                                         &turn_tel,
+                                                        orbit_store::UsageEntryKind::Primary,
+                                                        tid,
                                                     )
                                                 })
                                         })
                                         .flatten()
                                 } else {
-                                    None
+                                    fallback_turn_id.clone().map(|tid| {
+                                        orbit_store::TurnTimingMetrics {
+                                            entry_kind: orbit_store::UsageEntryKind::Primary,
+                                            turn_id: Some(tid),
+                                            ..Default::default()
+                                        }
+                                    })
                                 };
                                 let entry = orbit_protocol::UsageLedgerEntry {
                                     id: format!("ul_{}", Uuid::new_v4().simple()),
@@ -3111,18 +3173,22 @@ impl AgentOrchestrator {
                                     tracing::warn!(%err,"Failed to persist usage");
                                 } else if should_settle_telemetry {
                                     settled_with_usage = true;
-                                    let totals = store_bg.session_telemetry_totals(&aid_bg).ok();
+                                    let totals_rev =
+                                        store_bg.session_telemetry_totals_with_rev(&aid_bg).ok();
                                     let snap = slots_bg.with_existing_state_mut(&aid_bg, |st| {
                                         st.telemetry_provider_slug = Some(provider_slug.clone());
                                         st.telemetry_fallback_model = Some(effective_model.clone());
-                                        if let Some(ref t) = totals {
-                                            st.cached_telemetry_totals = Some(t.clone());
-                                            st.telemetry_totals_hydrated = true;
+                                        if let Some((ref t, rev)) = totals_rev {
+                                            super::telemetry::apply_cached_telemetry_totals(
+                                                st,
+                                                t.clone(),
+                                                rev,
+                                            );
                                         }
                                         super::telemetry::assemble_telemetry_snapshot(
                                             &aid_bg,
                                             Some(st),
-                                            totals.as_ref(),
+                                            None,
                                             None,
                                             now_ms,
                                         )

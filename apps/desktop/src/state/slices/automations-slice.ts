@@ -37,6 +37,7 @@ function turnTelemetryEqual(a: T.TurnTelemetry | null | undefined, b: T.TurnTele
     a.output_tps === b.output_tps &&
     a.ttft_ms === b.ttft_ms &&
     a.active_generation_ms === b.active_generation_ms &&
+    (a.timed_output_tokens ?? 0) === (b.timed_output_tokens ?? 0) &&
     a.total_duration_ms === b.total_duration_ms &&
     (a.steps ?? 0) === (b.steps ?? 0) &&
     (a.model_duration_ms ?? 0) === (b.model_duration_ms ?? 0) &&

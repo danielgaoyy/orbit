@@ -64,6 +64,12 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
     if version.contains("sonnet-4-6") || version.contains("sonnet-5") {
         return rate(3., 15., 0.3, 3.75, claude_window);
     }
+    if m.contains("gpt-6") && (m.contains("luna") || m.contains("mini") || m.contains("nano")) {
+        return rate(0.75, 4.5, 0.075, 0.75, 400_000);
+    }
+    if m.contains("gpt-6") {
+        return rate(2.5, 15., 0.25, 2.5, 1_050_000);
+    }
     if m.contains("gpt-5.4") && !m.contains("mini") && !m.contains("nano") {
         return rate(2.5, 15., 0.25, 2.5, 1_050_000);
     }
@@ -81,6 +87,12 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
     }
     if m.contains("gpt-5.2") {
         return rate(1.75, 14., 0.175, 1.75, 400_000);
+    }
+    if m.contains("gemini-4") && (m.contains("hydrogen") || m.contains("flash")) {
+        return rate(0.5, 3., 0.05, 0.5, gemini_window);
+    }
+    if m.contains("gemini-4") || m.contains("gemini-pro-orchestrator") {
+        return rate(2., 12., 0.2, 2., gemini_window);
     }
     if m.contains("gemini-3") && m.contains("flash") {
         return rate(0.5, 3., 0.05, 0.5, gemini_window);

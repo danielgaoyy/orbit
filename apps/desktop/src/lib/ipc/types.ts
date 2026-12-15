@@ -3793,6 +3793,7 @@ export interface TurnTelemetry {
   output_tps?: number | null;
   ttft_ms?: number | null;
   active_generation_ms: number;
+  timed_output_tokens?: number;
   total_duration_ms: number;
   steps?: number;
   model_duration_ms?: number;

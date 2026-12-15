@@ -807,6 +807,12 @@ pub enum DriverEvent {
         output_tokens: u64,
         cache_read_tokens: u64,
         cache_write_tokens: u64,
+        /// Latest single-call prompt token count so live pricing matches settled tier selection.
+        #[serde(default)]
+        last_call_prompt_tokens: Option<u64>,
+        /// Authoritative count of completed LLM inference steps observed so far in this turn.
+        #[serde(default)]
+        inference_steps: Option<u32>,
         #[serde(default)]
         reported_cost_usd: Option<f64>,
         model: Option<String>,
@@ -822,6 +828,9 @@ pub enum DriverEvent {
         last_call_prompt_tokens: Option<u64>,
         /// Authoritative model context window size reported by the provider, when available.
         context_window_tokens: Option<u64>,
+        /// Authoritative count of LLM inference steps in this completed turn, when known.
+        #[serde(default)]
+        inference_steps: Option<u32>,
         #[serde(default)]
         reported_cost_usd: Option<f64>,
         model: Option<String>,

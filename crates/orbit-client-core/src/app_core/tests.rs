@@ -5181,8 +5181,29 @@ fn coalescing_subscriber_collapses_fleet_and_host_bursts() {
         assert_eq!(got.len(), 2);
     }
 
-    // Wait for trailing flush (2 * 20ms = 40ms)
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for trailing flush (2 * 20ms = 40ms); poll up to 1s to tolerate Windows 15.6ms timer jitter.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let ready = {
+            let got = received.lock().expect("lock");
+            let fleet_count = got
+                .iter()
+                .filter(|e| matches!(e, CoreNotification::FleetChanged { .. }))
+                .count();
+            let host_count = got
+                .iter()
+                .filter(
+                    |e| matches!(e, CoreNotification::HostChanged { host_id, .. } if host_id == "h1"),
+                )
+                .count();
+            fleet_count >= 2 && host_count >= 2
+        };
+        if ready || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(60));
     let got = received.lock().expect("lock");
     let fleet_revs: Vec<u64> = got
         .iter()

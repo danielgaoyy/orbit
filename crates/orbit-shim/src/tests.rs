@@ -4701,20 +4701,50 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         cmd.env("TEST_ENV_STAGE", "child");
         cmd.env("ORBIT_AGENT_ID", "injected");
         let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
         let drain = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut seen = String::new();
+            let mut answered_dsr = false;
             while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
                 if n == 0 {
                     break;
                 }
+                let chunk = String::from_utf8_lossy(&buf[..n]);
+                if !answered_dsr {
+                    seen.push_str(&chunk);
+                    if seen.contains("\x1b[6n") {
+                        // Windows ConPTY waits for a CPR reply to its initial DSR query.
+                        let _ = std::io::Write::write_all(&mut writer, b"\x1b[1;1R");
+                        let _ = std::io::Write::flush(&mut writer);
+                        answered_dsr = true;
+                    }
+                }
             }
+            seen
         });
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
-        let status = child.wait()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                drop(pair.master);
+                let captured = drain.join().unwrap_or_default();
+                panic!("PTY child timed out in mode {mode:?}; captured output: {captured:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         drop(pair.master);
-        let _ = drain.join();
-        assert!(status.success());
+        let captured = drain.join().unwrap_or_default();
+        assert!(
+            status.success(),
+            "PTY child failed in mode {mode:?} (exit {:?}); output: {captured:?}",
+            status.exit_code()
+        );
     }
     Ok(())
 }

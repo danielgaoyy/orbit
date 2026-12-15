@@ -95,7 +95,6 @@ impl ReplicaWriter {
         runtime.spawn_blocking(move || {
             let mut batch: Vec<ReplicaWriteOp> = Vec::with_capacity(64);
             while let Some(first) = rx.blocking_recv() {
-                batch.clear();
                 let mut should_coalesce_live =
                     matches!(first, ReplicaWriteOp::UpsertTimelineLive { .. });
                 batch.push(first);
@@ -190,9 +189,7 @@ fn clear_caught_up_on_persist_error(
 }
 
 fn execute_replica_batch(store: &OrbitStore, ops: &mut Vec<ReplicaWriteOp>) {
-    // Take ownership of `ops` while coalescing contiguous `UpsertTimelineLive` ops for the same host.
-    let drained: Vec<ReplicaWriteOp> = std::mem::take(ops);
-    let mut iter = drained.into_iter().peekable();
+    let mut iter = ops.drain(..).peekable();
 
     while let Some(op) = iter.next() {
         match op {

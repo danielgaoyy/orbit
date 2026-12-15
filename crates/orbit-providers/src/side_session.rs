@@ -19,7 +19,7 @@
 //! - **Real end-to-end cancellation** (`interrupt` / `turn/interrupt` / `session/cancel` / `abort`)
 //!   and isolated process groups with `-- -<pgid>` safe Unix termination (`pitfall_07`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use orbit_protocol::{
-    AcpAgentSpec, ProviderKind, ReasoningEffort, SideQuestionContextStrategy, SideQuestionStepKind,
+    AcpAgentSpec, ProviderKind, ReasoningEffort, SideQuestionContextStrategy,
     SideQuestionStepRecord, SideQuestionStepStatus, SideQuestionUsage,
     SideQuestionWriteBlockNotice,
 };
@@ -48,9 +48,12 @@ use crate::driver::{
 use crate::side_question::validate_cli_model_name;
 
 mod clock;
+mod steps;
 
 use clock::SideTurnClock;
 pub use clock::{DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SideTurnTimeouts};
+pub use steps::classify_side_step;
+use steps::upsert_side_step;
 
 const MAX_STDERR_BYTES: usize = 24 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -406,105 +409,6 @@ async fn write_ndjson_line(stdin: &mut ChildStdin, payload: &str) -> Result<(), 
         .map_err(|e| format!("Failed flushing side session stdin: {e}"))
 }
 
-// ---------------------------------------------------------------------------
-// Step classification & attachment encoding helpers
-// ---------------------------------------------------------------------------
-
-pub fn classify_side_step(
-    tool_name: &str,
-    input: &Value,
-    step_id: String,
-    status: SideQuestionStepStatus,
-) -> SideQuestionStepRecord {
-    let lower = tool_name.trim().to_ascii_lowercase();
-    let path = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .or_else(|| input.get("target_file"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let command = input
-        .get("command")
-        .or_else(|| input.get("cmd"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let pattern = input
-        .get("pattern")
-        .or_else(|| input.get("query"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
-    let (kind, label) = if matches!(
-        lower.as_str(),
-        "read" | "read_file" | "file_read" | "view_file"
-    ) {
-        let short = path
-            .as_deref()
-            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("file");
-        (SideQuestionStepKind::Read, format!("Read {short}"))
-    } else if matches!(
-        lower.as_str(),
-        "grep" | "grep_search" | "glob" | "find_by_name" | "ls" | "list_dir"
-    ) {
-        let label = match pattern.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(q) => format!("Search `{}`", truncate_label(q, 48)),
-            None => format!("List {}", path.as_deref().unwrap_or("workspace")),
-        };
-        (SideQuestionStepKind::Search, label)
-    } else if matches!(
-        lower.as_str(),
-        "bash" | "shell" | "run_command" | "commandexecution" | "command_execution"
-    ) {
-        let label = match command.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(c) => format!("Run `{}`", truncate_label(c, 52)),
-            None => "Run read-only command".to_string(),
-        };
-        (SideQuestionStepKind::Shell, label)
-    } else if matches!(
-        lower.as_str(),
-        "websearch" | "web_search" | "webfetch" | "web_fetch" | "search_web" | "read_url_content"
-    ) {
-        let label = match pattern
-            .as_deref()
-            .or_else(|| input.get("url").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(q) => format!("Web: {}", truncate_label(q, 52)),
-            None => "Web lookup".to_string(),
-        };
-        (SideQuestionStepKind::Web, label)
-    } else if lower.starts_with("mcp__") {
-        let short = tool_name
-            .strip_prefix("mcp__orbit__")
-            .unwrap_or(tool_name)
-            .replace('_', " ");
-        (SideQuestionStepKind::Mcp, format!("Orbit {short}"))
-    } else {
-        (SideQuestionStepKind::Tool, tool_name.to_string())
-    };
-
-    SideQuestionStepRecord {
-        step_id,
-        kind,
-        label,
-        path,
-        command,
-        detail: pattern,
-        status,
-    }
-}
-
-fn truncate_label(raw: &str, max_chars: usize) -> String {
-    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.chars().count() <= max_chars {
-        return single;
-    }
-    let mut out: String = single.chars().take(max_chars).collect();
-    out.push('…');
-    out
-}
-
 fn detect_image_mime(path: &Path) -> Option<&'static str> {
     let ext = path
         .extension()
@@ -706,23 +610,6 @@ fn parse_side_stdout_next(
         Ok(v) => SideStdoutLineAction::Json(v),
         Err(_) => SideStdoutLineAction::Skip,
     }
-}
-
-fn upsert_side_step(
-    active_steps: &mut HashMap<String, SideQuestionStepRecord>,
-    step_id: String,
-    step: SideQuestionStepRecord,
-    force_update: bool,
-    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
-) {
-    let existed = active_steps.contains_key(&step_id);
-    active_steps.insert(step_id, step.clone());
-    let ev = if existed || force_update {
-        SideTurnEvent::StepUpdated(step)
-    } else {
-        SideTurnEvent::StepStarted(step)
-    };
-    let _ = event_tx.send(ev);
 }
 
 struct SpawnedSideChild {
@@ -1102,6 +989,31 @@ async fn spawn_claude_warm_side_session(
     })
 }
 
+fn record_claude_tool(
+    block: &Value,
+    streaming_start: bool,
+    active_steps: &mut HashMap<String, SideQuestionStepRecord>,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+) {
+    let step_id = block.get("id").and_then(Value::as_str).unwrap_or("tool");
+    let name = block.get("name").and_then(Value::as_str).unwrap_or("Tool");
+    let input = block.get("input").unwrap_or(&Value::Null);
+    let step = classify_side_step(
+        name,
+        input,
+        step_id.to_owned(),
+        SideQuestionStepStatus::Running,
+    );
+    // Claude needs the original record when a later result or denial contains only the ID.
+    let previous = active_steps.insert(step_id.to_owned(), step.clone());
+    let event = if streaming_start || previous.is_none() {
+        SideTurnEvent::StepStarted(step)
+    } else {
+        SideTurnEvent::StepUpdated(step)
+    };
+    let _ = event_tx.send(event);
+}
+
 async fn send_claude_interrupt(stdin: &mut ChildStdin, ctrl_seq: &mut u64) {
     *ctrl_seq = ctrl_seq.saturating_add(1);
     let interrupt_req = json!({
@@ -1196,24 +1108,7 @@ async fn run_claude_single_turn(
                                 && let Some(block) = ev.get("content_block")
                                 && block.get("type").and_then(Value::as_str) == Some("tool_use")
                             {
-                                let step_id = block
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_string();
-                                let tool_name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Tool");
-                                let input = block.get("input").unwrap_or(&Value::Null);
-                                let step = classify_side_step(
-                                    tool_name,
-                                    input,
-                                    step_id.clone(),
-                                    SideQuestionStepStatus::Running,
-                                );
-                                active_steps.insert(step_id, step.clone());
-                                let _ = event_tx.send(SideTurnEvent::StepStarted(step));
+                                record_claude_tool(block, true, &mut active_steps, event_tx);
                             }
                         }
                     }
@@ -1231,23 +1126,7 @@ async fn run_claude_single_turn(
                                 {
                                     combined.push_str(t);
                                 } else if btype == "tool_use" {
-                                    let step_id = block
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("tool")
-                                        .to_string();
-                                    let tool_name = block
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("Tool");
-                                    let input = block.get("input").unwrap_or(&Value::Null);
-                                    let step = classify_side_step(
-                                        tool_name,
-                                        input,
-                                        step_id.clone(),
-                                        SideQuestionStepStatus::Running,
-                                    );
-                                    upsert_side_step(&mut active_steps, step_id, step, false, event_tx);
+                                    record_claude_tool(block, false, &mut active_steps, event_tx);
                                 }
                             }
                             if !combined.is_empty() {
@@ -1440,7 +1319,7 @@ struct ActiveCodexTurnState {
     accumulated: String,
     streamed_any: bool,
     usage: Option<SideQuestionUsage>,
-    steps: HashMap<String, SideQuestionStepRecord>,
+    seen_step_ids: HashSet<String>,
     cancelled: bool,
 }
 
@@ -1877,8 +1756,8 @@ async fn dispatch_codex_side_notification(
                     } else {
                         SideQuestionStepStatus::Running
                     };
-                    let step = classify_side_step(itype, item, item_id.clone(), status);
-                    upsert_side_step(&mut st.steps, item_id, step, is_completed, &st.event_tx);
+                    let step = classify_side_step(itype, item, item_id, status);
+                    upsert_side_step(&mut st.seen_step_ids, step, is_completed, &st.event_tx);
                 }
             }
         }
@@ -2054,7 +1933,7 @@ async fn spawn_codex_warm_side_session(
                             accumulated: String::new(),
                             streamed_any: false,
                             usage: None,
-                            steps: HashMap::new(),
+                            seen_step_ids: HashSet::new(),
                             cancelled: false,
                         },
                     );
@@ -2134,7 +2013,7 @@ async fn spawn_codex_warm_side_session(
                                     });
                                 }
                                 let turn_id = removed.as_ref().and_then(|s| s.turn_id.clone());
-                                let steps = removed.as_ref().map_or(0, |s| s.steps.len());
+                                let steps = removed.as_ref().map_or(0, |s| s.seen_step_ids.len());
                                 srv_bg.interrupt_turn_with_id(&tid_bg, turn_id).await;
                                 break Err(clock.format_timeout_error(
                                     "Codex side question",
@@ -2589,7 +2468,7 @@ async fn run_acp_single_turn(
     timeouts: SideTurnTimeouts,
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
-    let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
+    let mut seen_step_ids = HashSet::new();
     let mut clock = SideTurnClock::start(timeouts);
 
     loop {
@@ -2612,7 +2491,7 @@ async fn run_acp_single_turn(
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
                 send_acp_cancel(stdin, session_id).await;
-                return Err(clock.format_timeout_error("ACP side question", deadline_reason, active_steps.len()));
+                return Err(clock.format_timeout_error("ACP side question", deadline_reason, seen_step_ids.len()));
             }
             next = stdout_lines.next_line() => {
                 let v = match parse_side_stdout_next(next, clock.cancel_requested(), &accumulated, None, "ACP") {
@@ -2755,8 +2634,8 @@ async fn run_acp_single_turn(
                                 _ => SideQuestionStepStatus::Running,
                             };
                             let step =
-                                classify_side_step(title, raw_input, step_id.clone(), status);
-                            upsert_side_step(&mut active_steps, step_id, step, false, event_tx);
+                                classify_side_step(title, raw_input, step_id, status);
+                            upsert_side_step(&mut seen_step_ids, step, false, event_tx);
                         }
                         "plan" | "current_mode_update" => {
                             clock.note_activity();
@@ -3192,6 +3071,28 @@ async fn run_pi_single_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_tool_summary_updates_streamed_step_but_starts_unseen_step() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut active = HashMap::new();
+        let mut tool = json!({"id": "s1", "name": "Read"});
+        record_claude_tool(&tool, true, &mut active, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(SideTurnEvent::StepStarted(step)) if step.step_id == "s1")
+        );
+        tool["input"] = json!({"path": "lib.rs"});
+        record_claude_tool(&tool, false, &mut active, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(SideTurnEvent::StepUpdated(step)) if step.path.as_deref() == Some("lib.rs") && active.get("s1") == Some(&step))
+        );
+        tool["id"] = json!("s2");
+        record_claude_tool(&tool, false, &mut active, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(SideTurnEvent::StepStarted(step)) if step.step_id == "s2")
+        );
+        assert_eq!(active.len(), 2);
+    }
 
     fn sample_cfg(fork_sid: Option<&str>) -> WarmSideLaunchConfig {
         WarmSideLaunchConfig {

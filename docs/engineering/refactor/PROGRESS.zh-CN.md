@@ -466,3 +466,17 @@ PR #266 的 10 项已运行检查通过，两项 iOS 和一项 Android 按变更
 | `apps/web/vite.config.ts` | `e50896318db1f66094e8b30bf154c50b64de79d8` | 1–69 | 与 Desktop 共用打包配置、预缓存资源和版本 |
 | `apps/desktop/scripts/capture-showcase-screenshots.mjs` | `5fce74fb765d00c06cf1e0fa02e3b26de9c9850b` | 1–115、1599–1617、2196–2632 | 主题、时间、浏览器控制、场景校验、产物落点和清理 |
 | `docs/engineering/refactor/evidence/frontend.py` | `183617eef6e5f8e4646e6b35f3a2488913fd6890` | 1–90 | 比较两个构建，固定相同输入和循环动画采样时间 |
+
+## 接手批次十六 · 远端已活动订阅的过期 Idle
+
+批次十五 `89f26282` 的四线程 workspace 全量结束，1,835 通过、0 失败、10 忽略。另用实际 SQLite 时间线构造无基线、已观察到 Running 的远端轮询，Idle 摘要后紧跟更新的 Error。旧判定返回 `Some("finished")`，应等待下一次摘要。投递后订阅就会清除，父代理会漏掉该次失败。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1efbb176a7ce79823934f7ed8b45e3064589f007` | 625–692、1358–1433 | 已活动远端订阅与最新状态的优先级 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `cc9b87ff0adf3750f90d26c2497e0d2fecdc870e` | 1086–1152 | 缺少时间线、单独状态与归档回退 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `aa65227d2a967d8df5b2e403349f3a4e2c513856` | 625–692、1358–1432 | 新状态先于活动标志判断 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `d138fd991a5c14b2c7e9ebf05b31252b1baada3a` | 1086–1176 | 加入更新错误、下一次摘要和原有降级分支的对照 |
+
+- 对照测试先失败，修复后 10 项订阅测试和 19 项编排 E2E 通过，含跨主机失败恢复场景 17。严格 workspace Clippy、doctor 通过。仅在有更新的非 Idle 状态时等待再次轮询，保留缺少时间线时按已观察活动完成的行为。生产代码净减 1 行，测试净增 24 行。未改变消息格式和查询次数。
+- 本里程碑暂计基线 1,696 个文本文件中 17 个完整、88 个部分，40,665 / 1,400,817 行。同步等待重复条件、实际浏览器离线打开和平台验收待续。

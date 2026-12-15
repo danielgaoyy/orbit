@@ -1115,10 +1115,34 @@ async fn remote_finish_keeps_baseline_and_status_only_fallbacks() {
         None
     );
 
-    child.status = AgentStatus::Error {
+    // The remote poll saw Idle, but the tail fetched for the notification has
+    // already advanced to Error. A previous Running event cannot override it.
+    let failed = AgentStatus::Error {
         message: "failed".into(),
         recoverable: true,
     };
+    store
+        .append_timeline_event(
+            "child",
+            0,
+            Some("t1"),
+            TimelinePayload::StatusChanged {
+                status: failed.clone(),
+            },
+        )
+        .expect("append failure");
+    let failed_tail = manager.local_tail_events("child");
+    assert_eq!(
+        remote_finish_reason(&child, None, false, &failed_tail),
+        None
+    );
+    assert_eq!(remote_finish_reason(&child, None, true, &failed_tail), None);
+
+    child.status = failed;
+    assert_eq!(
+        remote_finish_reason(&child, None, true, &failed_tail),
+        Some("errored")
+    );
     assert_eq!(
         remote_finish_reason(&child, None, false, &[]),
         Some("errored")

@@ -1378,9 +1378,8 @@ fn remote_finish_reason(
                     child.latest_seq,
                 )
             } else {
-                saw_running
-                    || (!idle_snapshot_superseded(events, child.latest_seq)
-                        && timeline_has_completed_latest_turn(events))
+                !idle_snapshot_superseded(events, child.latest_seq)
+                    && (saw_running || timeline_has_completed_latest_turn(events))
             };
             ready.then_some("finished")
         }

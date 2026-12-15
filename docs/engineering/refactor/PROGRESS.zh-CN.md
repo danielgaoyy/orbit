@@ -866,3 +866,15 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4125–4227 | 账号目录选择、迁移回退与持久化线程引用 |
 
 驱动入口由 8,086 行降至 7,865 行，生产源码合计增加 7 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，包含迁移字段清理、合成会话事件和序号连续性断言。
+
+## 接手批次三十九 · Codex 模型目录
+
+将实时查询、`models_cache.json`、内置回退及模型和推理选项映射迁到 `codex/catalog.rs`。对照了配置默认模型的优先级、目录过滤、Fast Mode 能力字段和启动锁释放时机。生产定义逐字一致，两项既有测试随目录迁移，测试断言一致。第一次编译发现三处测试仍依赖入口中的异步读取导入，已把导入放到测试作用域。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `688335f864bb0cf3e1eedd202dedabda9ccbd1bf` | 3567–4192、4245–4272、5324–5348 | 实时目录、缓存、内置模型、配置和能力判断 |
+| `crates/orbit-providers/src/codex/catalog.rs` | `02fbfdf83f35fc3949c0940397971b971a76cacf` | 1–640 | 对照目录迁移后的实现与依赖范围 |
+| `crates/orbit-providers/src/codex/catalog/tests.rs` | `8ab9cb8d32bed458cb370e66d9739eb968509281` | 1–56 | Fast Mode 能力和推理等级回退 |
+
+驱动入口由 7,865 行降至 7,188 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。

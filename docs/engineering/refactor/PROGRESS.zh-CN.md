@@ -1079,3 +1079,16 @@ PR #280 的九项适用检查通过，Android 和两项 iOS 检查按改动范�
 | `crates/orbit-providers/src/pi/stream.rs` | `f7cf04ae377a43dbdd465158c86d357efff63e80` | 1–305 | 迁移后的流式片段处理与 ID 分配 |
 
 Pi 入口由 3,452 行降至 3,159 行。在 v0.15.28 上 Provider 库四线程 301 项和全目标严格 Clippy 通过。重连续接测试检查旧片段未重复输出、后续片段 ID 和文本准确以及游标向前推进。
+
+## 接手批次五十三 · Pi 扩展交互
+
+将扩展通知、确认对话框、提问及恢复逻辑集中到 `pi/extension_ui.rs`。确认请求仍先登记持久化路由再通知客户端。写入失败时保留待处理请求以便重试，成功后用原始帧序号记录确认，再发出交付回执与状态更新。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `ab698d9d94d9d0b04c2f4dc694e0501d44a20736` | 49–63、97–134、527–559、1025–1058、1095–1220、1692–1709、1796–1980 | 挂起请求、启动恢复、取消、决策、通知与交付 |
+| `crates/orbit-providers/src/driver/types.rs` | `88e4492ff72c95901093988348b69727528d6310` | 276–290、617–639 | 持久化路由与回执类型 |
+| `crates/orbit-providers/src/driver/receipts.rs` | `1e400e6e9ea694664c0ff91a745338927d522588` | 10–91 | 已确认请求的序号匹配及 shim 写入回执 |
+| `crates/orbit-providers/src/pi/extension_ui.rs` | `9962e27103039b0343b75dc2d7930f16387687e0` | 1–374 | 请求、决策、恢复与状态更新的迁移 |
+
+Pi 入口由 3,159 行降至 2,819 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。

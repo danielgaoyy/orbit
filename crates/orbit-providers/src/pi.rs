@@ -8,8 +8,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, QuestionItem, SessionMode,
-    ToolCallDetail, ToolCallStatus,
+    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, SessionMode, ToolCallStatus,
 };
 use orbit_shim::{ShimClient, ShimFrame, spawn_detached_shim};
 use serde_json::{Value, json};
@@ -27,12 +26,14 @@ use crate::driver::{
 };
 
 mod catalog;
+mod extension_ui;
 mod launch;
 mod settings;
 mod stream;
 mod tools;
 mod usage;
 
+use extension_ui::{PendingExtensionRequest, restore_pending_extension_requests};
 use launch::{
     boot_pi_get_state, build_pi_spawn_spec, kill_and_wait_shim, write_pi_mcp_config_file,
 };
@@ -45,12 +46,6 @@ use usage::PiTurnUsageAccumulator;
 pub use catalog::{
     fallback_pi_models, parse_pi_list_models_output, pi_thinking_level, probe_pi_models,
 };
-
-struct PendingExtensionRequest {
-    rpc_id: String,
-    method: String,
-    source_shim_seq: u64,
-}
 
 /// Preserves an actively running foreground turn and its live streaming accumulators while
 /// cold-reattach replays unconfirmed frames from an earlier settled historical turn (R20-04).
@@ -92,44 +87,6 @@ async fn build_pi_prompt_command_async(
         obj["images"] = Value::Array(images);
     }
     obj.to_string()
-}
-
-async fn cancel_pending_ext_reqs(
-    shim: &ShimClient,
-    pending_ext_reqs: &mut HashMap<String, PendingExtensionRequest>,
-) {
-    for (_, req) in pending_ext_reqs.drain() {
-        let cancel = json!({
-            "type": "extension_ui_response",
-            "id": req.rpc_id,
-            "cancelled": true
-        })
-        .to_string();
-        let _ = shim.write_stdin_line(cancel).await;
-    }
-}
-
-async fn emit_status_after_ext_resolve(
-    active_turn_id: &Option<String>,
-    pending_ext_reqs: &HashMap<String, PendingExtensionRequest>,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-) {
-    if let Some(next_req_id) = pending_ext_reqs.keys().next().cloned() {
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(
-                AgentStatus::AwaitingPermission {
-                    turn_id: active_turn_id.clone().unwrap_or_default(),
-                    request_id: next_req_id,
-                },
-            ))
-            .await;
-    } else if let Some(tid) = active_turn_id {
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(AgentStatus::Running {
-                turn_id: tid.clone(),
-            }))
-            .await;
-    }
 }
 
 async fn finalize_and_emit_unexpected_exit(
@@ -524,39 +481,14 @@ async fn run_pi_actor_with_readiness(
         return;
     };
 
-    let mut pending_ext_reqs: HashMap<String, PendingExtensionRequest> = HashMap::new();
-    if is_reattached {
-        for p in &cfg.persisted_reattach_state.persisted_pending_permissions {
-            if p.resolved {
-                core.resolved_perms.record(
-                    p.provider_rpc_id_json.clone(),
-                    p.source_shim_seq,
-                    p.request_id.clone(),
-                );
-                continue;
-            }
-            if let Ok(rpc_id) = serde_json::from_str::<String>(&p.provider_rpc_id_json)
-                && !rpc_id.is_empty()
-            {
-                let method = serde_json::from_str::<Value>(&p.provider_routing_json)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("method")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_else(|| "confirm".to_string());
-                pending_ext_reqs.insert(
-                    p.request_id.clone(),
-                    PendingExtensionRequest {
-                        rpc_id,
-                        method,
-                        source_shim_seq: p.source_shim_seq,
-                    },
-                );
-            }
-        }
-    }
+    let pending_ext_reqs = if is_reattached {
+        restore_pending_extension_requests(
+            &cfg.persisted_reattach_state.persisted_pending_permissions,
+            &mut core.resolved_perms,
+        )
+    } else {
+        HashMap::new()
+    };
 
     let mut state = PiActorState {
         cfg,
@@ -901,7 +833,7 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
                         return true;
                     }
                     ActiveTurnBehavior::Interrupt => {
-                        cancel_pending_ext_reqs(&state.shim, &mut state.pending_ext_reqs).await;
+                        state.cancel_pending_ext_reqs().await;
                         if state.active_turn_id.is_some() {
                             if !state.send_abort().await {
                                 emit_prompt_delivery(
@@ -1025,7 +957,7 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
         DriverCommand::Interrupt => {
             state.core.uncertain_prompts.clear();
             state.core.drop_queued_prompts(&state.evt_tx).await;
-            cancel_pending_ext_reqs(&state.shim, &mut state.pending_ext_reqs).await;
+            state.cancel_pending_ext_reqs().await;
             if !state.send_abort().await {
                 if let Some(ref tid) = state.active_turn_id {
                     let active_ids = std::mem::take(&mut state.core.active_turn_message_ids);
@@ -1043,7 +975,7 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
             }
         }
         DriverCommand::InterruptAndDrainQueue => {
-            cancel_pending_ext_reqs(&state.shim, &mut state.pending_ext_reqs).await;
+            state.cancel_pending_ext_reqs().await;
             if state.active_turn_id.is_some() {
                 if !state.send_abort().await {
                     state
@@ -1097,53 +1029,9 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
             decision,
             delivery_receipt,
         } => {
-            if let Some(req) = state.pending_ext_reqs.remove(&request_id) {
-                let confirmed = matches!(decision.as_str(), "allow" | "allow_always");
-                let resp = json!({
-                    "type": "extension_ui_response",
-                    "id": req.rpc_id,
-                    "confirmed": confirmed,
-                })
-                .to_string();
-                let require_ack = delivery_receipt.is_some();
-                if let Err(err) = crate::driver::write_permission_response_to_shim(
-                    &state.shim,
-                    &request_id,
-                    decision.as_str(),
-                    resp,
-                    require_ack,
-                )
-                .await
-                {
-                    state.pending_ext_reqs.insert(request_id.clone(), req);
-                    if let Some(receipt) = delivery_receipt {
-                        receipt.confirm_err(format!(
-                            "failed to write Pi permission response to child stdin: {err}"
-                        ));
-                    }
-                } else {
-                    let rpc_id_json =
-                        serde_json::to_string(&req.rpc_id).unwrap_or_else(|_| "null".to_string());
-                    state.core.resolved_perms.record(
-                        rpc_id_json,
-                        req.source_shim_seq,
-                        request_id.clone(),
-                    );
-                    if let Some(receipt) = delivery_receipt {
-                        receipt.confirm_ok();
-                    }
-                    emit_status_after_ext_resolve(
-                        &state.active_turn_id,
-                        &state.pending_ext_reqs,
-                        &state.evt_tx,
-                    )
-                    .await;
-                }
-            } else if let Some(receipt) = delivery_receipt {
-                receipt.confirm_err(format!(
-                    "permission request `{request_id}` not found in attached Pi driver"
-                ));
-            }
+            state
+                .resolve_extension_permission(request_id, decision, delivery_receipt)
+                .await;
         }
         DriverCommand::ResolvePlanApproval {
             request_id,
@@ -1152,70 +1040,19 @@ async fn handle_pi_driver_command(state: &mut PiActorState, cmd: DriverCommand) 
             delivery_receipt,
             ..
         } => {
-            if matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild) {
-                state.mode = target_mode;
-            }
-            if let Some(req) = state.pending_ext_reqs.remove(&request_id) {
-                let confirmed =
-                    matches!(action, orbit_protocol::PlanApprovalAction::ApproveAndBuild);
-                let resp = json!({
-                    "type": "extension_ui_response",
-                    "id": req.rpc_id,
-                    "confirmed": confirmed,
-                })
-                .to_string();
-                if state.shim.write_stdin_line(resp).await.is_err() {
-                    if let Some(r) = delivery_receipt {
-                        r.confirm_err("Pi shim stdin closed while sending plan approval");
-                    }
-                    state.finalize_and_unexpected_exit().await;
-                    return false;
-                }
-                if let Some(r) = delivery_receipt {
-                    r.confirm_ok();
-                }
-                emit_status_after_ext_resolve(
-                    &state.active_turn_id,
-                    &state.pending_ext_reqs,
-                    &state.evt_tx,
-                )
-                .await;
-            } else if let Some(r) = delivery_receipt {
-                r.confirm_ok();
+            if !state
+                .resolve_extension_plan(request_id, action, target_mode, delivery_receipt)
+                .await
+            {
+                return false;
             }
         }
         DriverCommand::AnswerQuestion {
             request_id,
             answers,
         } => {
-            if let Some(req) = state.pending_ext_reqs.remove(&request_id) {
-                let first = answers.first().map(|v| v.join(", ")).unwrap_or_default();
-                let resp = if req.method == "confirm" {
-                    json!({
-                        "type": "extension_ui_response",
-                        "id": req.rpc_id,
-                        "confirmed": matches!(
-                            first.to_ascii_lowercase().as_str(),
-                            "yes" | "true" | "allow" | "ok"
-                        ),
-                    })
-                } else {
-                    json!({
-                        "type": "extension_ui_response",
-                        "id": req.rpc_id,
-                        "value": first,
-                    })
-                };
-                if state.shim.write_stdin_line(resp.to_string()).await.is_err() {
-                    state.finalize_and_unexpected_exit().await;
-                    return false;
-                }
-                emit_status_after_ext_resolve(
-                    &state.active_turn_id,
-                    &state.pending_ext_reqs,
-                    &state.evt_tx,
-                )
-                .await;
+            if !state.answer_extension_question(request_id, answers).await {
+                return false;
             }
         }
         DriverCommand::ConfirmUncertainPrompt {
@@ -1794,188 +1631,11 @@ async fn handle_pi_stdout_line(
             }
         }
         "extension_ui_request" => {
-            handle_pi_extension_ui_request(
-                &val,
-                &state.mode,
-                &state.active_turn_id,
-                state.core.pending_frame_boundary,
-                &state.shim,
-                &mut state.pending_ext_reqs,
-                &state.core.resolved_perms,
-                &state.evt_tx,
-            )
-            .await;
+            state.handle_extension_ui_request(&val).await;
         }
         _ => {}
     }
     true
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_pi_extension_ui_request(
-    val: &Value,
-    mode: &SessionMode,
-    active_turn_id: &Option<String>,
-    frame_seq: Option<u64>,
-    shim: &ShimClient,
-    pending_ext_reqs: &mut HashMap<String, PendingExtensionRequest>,
-    resolved_perms: &crate::driver::ResolvedPermissionTracker,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-) {
-    let rpc_id = val
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let method = val
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    if method == "notify" {
-        if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            let level = val
-                .get("notifyType")
-                .and_then(Value::as_str)
-                .unwrap_or("info")
-                .to_string();
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level,
-                    message: msg.to_string(),
-                })
-                .await;
-        }
-        return;
-    }
-
-    if rpc_id.is_empty() {
-        return;
-    }
-
-    if method == "confirm" {
-        let provider_rpc_id_json =
-            serde_json::to_string(&rpc_id).unwrap_or_else(|_| "null".to_string());
-        if resolved_perms
-            .lookup_resolved(&provider_rpc_id_json, frame_seq)
-            .is_some()
-        {
-            return;
-        }
-        if matches!(mode, SessionMode::FullAccess) {
-            let resp = json!({
-                "type": "extension_ui_response",
-                "id": rpc_id,
-                "confirmed": true
-            })
-            .to_string();
-            let _ = shim.write_stdin_line(resp).await;
-            return;
-        }
-        let existing_req_id = pending_ext_reqs
-            .iter()
-            .find(|(_, r)| r.rpc_id == rpc_id && r.method == method)
-            .map(|(id, _)| id.clone());
-        let req_id =
-            existing_req_id.unwrap_or_else(|| format!("pi_perm_{}", uuid::Uuid::new_v4().simple()));
-        let title = val
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Confirm Pi action")
-            .to_string();
-        let message = val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let provider_routing_json = json!({ "method": method }).to_string();
-        pending_ext_reqs.insert(
-            req_id.clone(),
-            PendingExtensionRequest {
-                rpc_id,
-                method,
-                source_shim_seq: frame_seq.unwrap_or(0),
-            },
-        );
-        let _ = evt_tx
-            .send(DriverEvent::PermissionRouteRegistered {
-                request_id: req_id.clone(),
-                provider_rpc_id_json,
-                provider_routing_json,
-            })
-            .await;
-        let _ = evt_tx
-            .send(DriverEvent::PermissionRequest {
-                request_id: req_id.clone(),
-                title: title.clone(),
-                detail: ToolCallDetail::Generic {
-                    tool_name: title,
-                    arguments_json: message,
-                },
-                // Pi `confirm` extension dialogs carry only free-text display titles without an
-                // authoritative tool/command/path identity; keep them individual (never allow_always).
-                allowed_decisions: vec!["allow".into(), "deny".into()],
-                plan_approval: None,
-            })
-            .await;
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(
-                AgentStatus::AwaitingPermission {
-                    turn_id: active_turn_id.clone().unwrap_or_default(),
-                    request_id: req_id,
-                },
-            ))
-            .await;
-        return;
-    }
-
-    if matches!(method.as_str(), "select" | "input" | "editor") {
-        let req_id = format!("pi_q_{}", uuid::Uuid::new_v4().simple());
-        let question = val
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Pi input requested")
-            .to_string();
-        let options = val
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        pending_ext_reqs.insert(
-            req_id.clone(),
-            PendingExtensionRequest {
-                rpc_id,
-                method,
-                source_shim_seq: frame_seq.unwrap_or(0),
-            },
-        );
-        let _ = evt_tx
-            .send(DriverEvent::QuestionRequest {
-                request_id: req_id.clone(),
-                questions: vec![QuestionItem {
-                    id: "q0".into(),
-                    header: None,
-                    question,
-                    options,
-                    is_multi_select: false,
-                }],
-            })
-            .await;
-        let _ = evt_tx
-            .send(DriverEvent::StatusChanged(
-                AgentStatus::AwaitingPermission {
-                    turn_id: active_turn_id.clone().unwrap_or_default(),
-                    request_id: req_id,
-                },
-            ))
-            .await;
-    }
 }
 
 #[cfg(test)]
@@ -1984,7 +1644,7 @@ mod tests {
     use crate::driver::OrbitMcpLaunchSpec;
     #[cfg(unix)]
     use crate::driver::PromptOrigin;
-    use orbit_protocol::{ProviderKind, ReasoningEffort};
+    use orbit_protocol::{ProviderKind, ReasoningEffort, ToolCallDetail};
     use orbit_shim::ShimSpawnSpec;
     use std::collections::HashSet;
     use std::path::PathBuf;

@@ -1683,3 +1683,57 @@ it("renders two SideQuestionTab instances under the same parent session with iso
   assert.match(html2, /Thread two unique question/);
   assert.doesNotMatch(html2, /Thread one unique question/);
 });
+
+it("never inherits another host's agent for detached terminal files", () => {
+  const state = makeBaseState({ selectedHostId: "host-b", selectedAgentId: "agent-c", sidePanelScopeKey: "host-b::agent-c" });
+  const next = applyOpenSidePanelTab(state, {
+    id: "detached", kind: "file", title: "file", filePath: "file", hostId: "host-a", cwd: "/repo-a",
+  });
+  const tab = next.sidePanelTabs.find(t => t.id === "detached");
+  assert.equal(tab?.hostId, "host-a");
+  assert.equal(tab?.agentId, null);
+});
+
+it("keeps spawn requests separate and rechecks the confirmed shell before writing", async () => {
+  const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const { startTerminal, writeTerminalInput } = orbitIpc;
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const confirmations: string[] = [];
+  const writes: string[][] = [];
+  const state = makeBaseState();
+  const attach = (id: string, cwd: string) => {
+    state.terminalTabs = [{ key: "slot", hostId: "host-a", terminalId: id, slot: 1, title: "sh", cwd }];
+    state.activeTerminalTabKey = "slot";
+    state.hostDetails["host-a"].terminals = [{ terminal_id: id, cwd } as never];
+  };
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: {
+      setTimeout, clearTimeout, confirm: (label: string) => { confirmations.push(label); return true; },
+    } });
+    orbitIpc.startTerminal = async () => {};
+    orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
+    const slice = createTerminalSlice({
+      getState: () => state, isDisposed: () => false, getInputScopeEpoch: () => 1,
+      actions: { openTerminalTab() {} }, notifyToast() {},
+    });
+    const first = slice.runCommandInTerminal("first", { cwd: "/a" });
+    const second = slice.runCommandInTerminal("second", { cwd: "/b" });
+    attach("unrelated", "/other");
+    slice.onTerminalTabAttached("host-a", "slot", "unrelated");
+    assert.equal(confirmations.length, 0);
+    attach("second-shell", "/b");
+    slice.onTerminalTabAttached("host-a", "slot", "second-shell");
+    attach("first-shell", "/a");
+    slice.onTerminalTabAttached("host-a", "slot", "first-shell");
+    assert.deepEqual(await Promise.all([first, second]), [true, false]);
+    assert.deepEqual(writes, [["host-a", "first-shell", "first\r"]]);
+    assert.match(confirmations[0], /second$/);
+    assert.match(confirmations[1], /first$/);
+  } finally {
+    orbitIpc.startTerminal = startTerminal;
+    orbitIpc.writeTerminalInput = writeTerminalInput;
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

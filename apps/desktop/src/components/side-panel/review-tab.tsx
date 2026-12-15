@@ -54,7 +54,7 @@ import {
 } from "@/lib/git-patch";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
+import { formatChordForDisplay } from "@/lib/shortcut-registry";
 import {
   orbitIpc,
   type DiffFileView,
@@ -986,7 +986,7 @@ export const ReviewTab = memo(function ReviewTab({
     () => deriveDefaultPrTitle(branchName, lastCommitSummary),
     [branchName, lastCommitSummary],
   );
-  const commitShortcutLabel = `${modSymbol()}↵`;
+  const commitShortcutLabel = formatChordForDisplay("Mod+Enter");
   const showBulkStageButton =
     isWorkingTreeWritable && (diffStaged ? stagedCount > 0 : unstagedCount > 0);
 

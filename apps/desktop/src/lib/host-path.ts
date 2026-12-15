@@ -24,3 +24,9 @@ export function normalizeHostPath(value: string) {
   }
   return root + parts.join("/");
 }
+
+export function workspaceEntryPath(value: string) {
+  if (isAbsoluteHostPath(value.trimStart()) || /^[a-z]:/i.test(value.trimStart())) return null;
+  const path = slashPath(value).replace(/\/+$/, "");
+  return path.split("/").includes("..") ? null : path;
+}

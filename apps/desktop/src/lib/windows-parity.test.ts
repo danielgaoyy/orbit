@@ -1,3 +1,9 @@
+import { capturePasteScope } from "./scoped-paste.ts";
+import { canOfferDestination, matchesDestination } from "./terminal-destination.ts";
+import { selectedCommand } from "./xterm-osc133.ts";
+import { encodeTerminalPaste } from "./terminal-paste.ts";
+import { isAgentInGitRepo } from "./projects.ts";
+import { workspaceEntryPath } from "./host-path.ts";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { eventToChord, findShortcutConflicts, isOsReservedChord, matchApprovalShortcut, matchesActionChord } from "./shortcut-registry.ts";
@@ -141,7 +147,7 @@ it("follows OSC markers through reflow, joins soft wraps and drops trimmed block
 
 it("uses the live host terminal paste mode and never executes unquoted multiline commands", async () => {
   const pasted: string[] = [];
-  const target = { modes: { bracketedPasteMode: false }, paste: (text: string) => pasted.push(text) };
+  const target = { modes: { bracketedPasteMode: false }, paste: async (text: string) => { pasted.push(text); } };
   const unregister = registerPasteTarget("a", "1", target);
   assert.equal(await pasteForReview("a", "1", "echo x\necho y"), false);
   assert.ok(await pasteForReview("a", "1", "echo x"));
@@ -149,4 +155,95 @@ it("uses the live host terminal paste mode and never executes unquoted multiline
   assert.ok(await pasteForReview("a", "1", "echo x\necho y"));
   assert.deepEqual(pasted, ["echo x", "echo x\necho y"]);
   unregister();
+});
+
+it("discards late native clipboard data on host changes, scope changes and unmount", async () => {
+  for (const change of ["host", "scope", "unmount"]) {
+    const live = { host: "A", scope: "session" };
+    let mounted = true;
+    const origin = capturePasteScope(live.host, live.scope, () => live, () => mounted);
+    let resolve!: (value: string[]) => void;
+    const read = new Promise<string[]>(done => { resolve = done; });
+    const staged: string[] = [];
+    const pending = origin.attach(() => read, item => staged.push(item));
+    if (change === "unmount") mounted = false;
+    else live[change as keyof typeof live] = "B";
+    resolve(["private.png"]);
+    assert.equal(await pending, false);
+    assert.deepEqual(staged, []);
+  }
+});
+
+it("dispatches US Overview and split chords but preserves layout text and dead keys", () => {
+  const event = { ...ctrl, altKey: true, key: "o", code: "KeyO", getModifierState: () => false };
+  const ctx = { isMac: false, terminalHasFocus: true, findOpen: false, hasCommandBlocks: false, canSplit: true };
+  assert.ok(matchesActionChord(event, "toggle_overview_hud", {}, false));
+  assert.equal(resolveTerminalPaneShortcut({ ...event, key: "d", code: "KeyD" }, ctx), "split_vertical");
+  for (const key of ["Dead", "ó", "đ", "@", "€", "{", "}", "x"]) {
+    assert.equal(eventToChord({ ...event, key }, false), null);
+    assert.equal(resolveTerminalPaneShortcut({ ...event, key, code: "KeyD" }, ctx), null);
+  }
+});
+
+it("keeps workspace creation relative and matches UNC repos case insensitively", () => {
+  for (const path of ["C:\\src", "\\\\server\\share\\file", "\\\\?\\C:\\file", "/etc/passwd", "../a"]) {
+    assert.equal(workspaceEntryPath(path), null);
+  }
+  assert.equal(workspaceEntryPath("src\\a.rs"), "src/a.rs");
+  const inRepo = (cwd: string, path: string) => isAgentInGitRepo("A", { cwd } as never,
+    { workspaces: [], discovered_projects: [{ path, is_git_repo: true }] } as never);
+  assert.ok(inRepo("\\\\Srv\\Share\\Repo\\src", "//srv/share/repo"));
+  assert.equal(inRepo("/Repo/src", "/repo"), false);
+  assert.deepEqual(terminalFileLinks('C:\\repo\\app.exe failed at src/foo.rs:3:4 "C:\\My Repo\\src\\foo.rs:3:4"')
+    .map(l => l.target.rawPath), ["src/foo.rs", "C:\\My Repo\\src\\foo.rs"]);
+});
+
+it("validates terminal host, identity, workspace and preexisting IDs", () => {
+  const tab = { hostId: "A", terminalId: "new", cwd: "/repo" };
+  const req = { hostId: "A", expectedCwd: "/repo", known: new Set(["old"]) };
+  assert.equal(canOfferDestination(req, { ...tab, terminalId: "old" }), false);
+  assert.equal(canOfferDestination(req, tab), true);
+  for (const changed of [{ cwd: "/other" }, { terminalId: "replaced" }, { hostId: "B" }]) {
+    assert.equal(matchesDestination({ ...tab, ...changed }, "A", "new", "/repo"), false);
+  }
+});
+
+it("serializes pending pastes, confirms multiline and propagates IPC failures", async () => {
+  const calls: string[] = [];
+  const send = (s: string, confirm?: () => boolean) => pasteForReview("A", "pty", s, () => true, confirm);
+  const pending = [send("a"), send("b")];
+  await Promise.resolve();
+  const unregister = registerPasteTarget("A", "pty", { modes: { bracketedPasteMode: false },
+    async paste(s) {
+      if (s === "fail") throw new Error("write failed");
+      calls.push(s);
+    } });
+  assert.deepEqual(await Promise.all(pending), [true, true]);
+  await assert.rejects(send("fail"), /write failed/);
+  for (const s of ["\x1b[200~", "a\x1b[201~b", "a\rb", "a\nb"]) assert.equal(await send(s), false);
+  assert.ok(await send("a\nb", () => true));
+  assert.deepEqual(calls, ["a", "b", "a\nb"]);
+  assert.equal(encodeTerminalPaste("a\r\nb", true), "\x1b[200~a\rb\x1b[201~");
+  unregister();
+});
+
+it("shares wide wrap padding and cell offsets across search, OSC commands and output", () => {
+  const rows = [["a","b","c",""],["中","","d","e"]];
+  const buffer = { length: 2, getLine(row: number) {
+    const cells = rows[row];
+    if (!cells) return;
+    return { isWrapped: row === 1, length: 4,
+      translateToString: (_trim?: boolean, start = 0) => row === 0 ? "abc ".slice(start) : "中de",
+      getCell: (x: number) => ({ getChars: () => cells[x], getWidth: () => row || x !== 3 ? (x === 0 && row ? 2 : cells[x] ? 1 : 0) : 1 }) };
+  }};
+  assert.equal(readLogicalLine(buffer, 1).text, "abc中de");
+  const tracker = createOsc133Tracker();
+  tracker.handleOsc("B", { row: 0, col: 1 });
+  tracker.handleOsc("C", { row: 2, col: 0 }, buffer);
+  const block = tracker.getBlocks()[0];
+  assert.equal(block.commandLine, "bc中de");
+  assert.equal(extractOsc133BlockOutput({ ...block, outputStartRow: 0 }, buffer, 2), "abc中de");
+  assert.equal(selectedCommand([block], block.id + 1), null);
+  tracker.reset();
+  assert.deepEqual(tracker.getBlocks(), []);
 });

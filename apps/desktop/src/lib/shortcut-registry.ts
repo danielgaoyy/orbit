@@ -409,7 +409,13 @@ function physicalChord(chord: string, mac: boolean) {
 
 export function isOsReservedChord(chord: string, mac = isMacDesktop()): boolean {
   const norm = normalizeChord(chord);
-  return norm !== null && OS_RESERVED_CHORDS.has(physicalChord(norm, mac));
+  if (!norm) return false;
+  const key = physicalChord(norm, mac);
+  if (/^(?:.*\+)?F(?:5|7|11)$/.test(key)) return true;
+  if (/^Mod\+[1-9]$/.test(key) ||
+      ["Mod+Shift+D", "Mod+Alt+D", "Mod+Enter", "Shift+Enter", "Mod+Shift+Enter"].includes(key)) return true;
+  return OS_RESERVED_CHORDS.has(key) || (!mac &&
+    ["Mod+Shift+C", "Mod+Shift+V", "Mod+Shift+K", "Mod+R", "Mod+U", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key));
 }
 
 export function sanitizeCustomKeybindings(
@@ -541,14 +547,7 @@ export function getActionShortcutDisplay(
   return formatChordForDisplay(chord, isMac);
 }
 
-function scopesCanCollide(a: ShortcutScope, b: ShortcutScope): boolean {
-  return a === b || a === "global" || b === "global";
-}
-
-/**
- * Finds any other registered shortcut in the same (or colliding global) scope that is
- * currently bound to `candidateChord`.
- */
+// All registry scopes participate in the same window dispatch chain.
 export function findShortcutConflicts(
   actionId: ShortcutActionId,
   candidateChord: string,
@@ -557,12 +556,10 @@ export function findShortcutConflicts(
 ): ShortcutActionDefinition[] {
   const norm = normalizeChord(candidateChord);
   if (!norm) return [];
-  const targetDef = SHORTCUT_ACTION_MAP[actionId];
   const conflicts: ShortcutActionDefinition[] = [];
   const candidate = physicalChord(norm, isMac);
   for (const def of SHORTCUT_ACTIONS) {
     if (def.id === actionId) continue;
-    if (!scopesCanCollide(targetDef.scope, def.scope)) continue;
     const eff = getEffectiveChord(def.id, customKeybindings, isMac);
     const alt = !customKeybindings?.[def.id] && def.altDefaultChord;
     if (physicalChord(eff, isMac) === candidate || (alt && physicalChord(alt, isMac) === candidate)) {

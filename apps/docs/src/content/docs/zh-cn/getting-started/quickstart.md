@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 
 
 也支持参数化调用（`-Version`、`-Arch x64|arm64`、`-InstallDir`、`-NoPath`），或前往 [下载页](../../download/) 与 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 下载桌面安装包（`Orbit-Windows-x64-setup.exe`、`Orbit-Windows-arm64-setup.exe`、`.msi`）。
 
-两个安装脚本均强制 HTTPS（TLS 1.2+），限制仅从 GitHub Release 域名下载，并在落盘前通过 `SHA256SUMS.txt` 严格校验 SHA-256。Windows 上 `install.ps1` 会将 `orbit.exe` 安装到 `%USERPROFILE%\.local\bin`，升级时自动将正在运行的旧文件重命名为 `orbit.exe.old.<pid>` 以保持活跃会话不中断，并幂等更新用户 `PATH` 且广播 `WM_SETTINGCHANGE`。Fork 或企业镜像可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖下载源。
+两个安装脚本均通过 HTTPS 请求发布文件，并在安装前使用 `SHA256SUMS.txt` 校验二进制文件的 SHA-256。Windows 上 `install.ps1` 会将 `orbit.exe` 安装到 `%USERPROFILE%\.local\bin`，升级时自动将正在运行的旧文件重命名为 `orbit.exe.old.<pid>.<suffix>` 以保持活跃会话不中断，并幂等更新用户 `PATH` 且广播 `WM_SETTINGCHANGE`。Fork 或企业镜像可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖下载源。
 
 :::tip[一键迁移现有 IDE / CLI 配置]
 运行 `orbit migrate` 可预览从 Claude Code、Codex、Antigravity、Cursor 或 VS Code 导入 MCP Server 与规则，确认后加 `--apply` 应用迁移。
@@ -44,7 +44,8 @@ orbit pair          # 输出 orbit://pair/... 配对 URI 与终端二维码
 ### Windows 安装、数据目录与排错说明
 
 - **NSIS 与 MSI 升级建议**：个人工作站推荐使用用户态 **NSIS**（`Orbit-Windows-*-setup.exe`，安装到 `%LOCALAPPDATA%\Orbit`）；企业批量部署可使用机级 **MSI**（`Orbit-Windows-*.msi`，安装到 `Program Files`）。升级时请保持同类型安装包，避免产生重复的快捷方式或双份安装。
-- **数据目录（`%USERPROFILE%\.orbit`）**：主机身份密钥、配对密钥、`orbit.db`、`config.toml`、独立 Shim 日志与版本化运行时均存放在 `%USERPROFILE%\.orbit`（可用 `ORBIT_HOME` 覆盖）。桌面端升级或卸载均会保留此目录。
+- **数据目录（`%USERPROFILE%\.orbit`）**：主机身份密钥、配对密钥、`orbit.db`、`config.json`、独立 Shim 日志均存放在 `%USERPROFILE%\.orbit`（可用 `ORBIT_HOME` 覆盖）。桌面端升级或卸载均会保留此目录。
+- **运行时与清理**：用户 CLI 位于 `%USERPROFILE%\.local\bin\orbit.exe`，机器服务使用 `%ProgramData%\Orbit\bin\orbit.exe`。卸载桌面端后，如不再使用单独安装的 CLI，请停止守护进程后手动删除用户 CLI。仅当其他工具不再使用该目录时，才从用户 `PATH` 中移除该目录。
 - **彻底卸载**：如需同时停止后台守护进程并移除计划任务，先运行 `orbit daemon down`，再在 **设置 → 应用** 中卸载 **Orbit**；仅在确认不再需要历史记录与密钥时手动删除 `%USERPROFILE%\.orbit`。
 - **PowerShell 5.1 与 SmartScreen 排错**：Windows PowerShell 5.1 不支持 `&&`，串联命令请改用分号 `;`（例如 `orbit daemon up; orbit pair`）。若未签名版本触发 Microsoft Defender SmartScreen 提示，可先执行 `Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256` 核对 `SHA256SUMS.txt`，再点击 **更多信息 → 仍要运行**；遇到 PATH、WebView2 或 AI CLI 探测问题可随时执行 `orbit doctor`。
 

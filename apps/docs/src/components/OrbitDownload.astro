@@ -19,6 +19,7 @@ const checksumsUrl = `${releaseBase}/SHA256SUMS.txt`;
 
 const macDmg = `${releaseBase}/Orbit-macOS-AppleSilicon.dmg`;
 const winExe = `${releaseBase}/Orbit-Windows-x64-setup.exe`;
+const winArm64Msi = `${releaseBase}/Orbit-Windows-arm64.msi`;
 const winMsi = `${releaseBase}/Orbit-Windows-x64.msi`;
 const winArm64Exe = `${releaseBase}/Orbit-Windows-arm64-setup.exe`;
 const linuxDebX64 = `${releaseBase}/Orbit-Linux-x64.deb`;
@@ -268,7 +269,11 @@ const copy = isZh
               <span aria-hidden="true">↓</span>
             </a>
             <a class="orbit-dl-link" href={winMsi}>
-              <span>Enterprise (.msi)</span>
+              <span>Enterprise x64 (.msi)</span>
+              <span aria-hidden="true">↓</span>
+            </a>
+            <a class="orbit-dl-link" href={winArm64Msi}>
+              <span>Enterprise ARM64 (.msi)</span>
               <span aria-hidden="true">↓</span>
             </a>
           </div>

@@ -1,4 +1,5 @@
-import { isNativeQuickOpen, isTextInputEvent } from "./input-guards";
+import { installPrintGuard } from "./desktop-guards";
+import { isTextInputEvent } from "./input-guards";
 import { useEffect, useRef } from "react";
 import {
   hasOpenSettingsBlockingOverlay,
@@ -124,12 +125,12 @@ export function useGlobalErgonomicKeybindings(): void {
   useEffect(() => {
     const innerEscapes = new WeakSet<KeyboardEvent>();
     const captureOverlayEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && orbitActions.getSnapshot().activeView === "settings"
+      if (!isTextInputEvent(event) && event.key === "Escape" && orbitActions.getSnapshot().activeView === "settings"
         && hasOpenSettingsBlockingOverlay()) innerEscapes.add(event);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       // A nested layer may have already dismissed itself during event propagation.
-      if (isTextInputEvent(e) || (e.defaultPrevented && !isNativeQuickOpen(e))) return;
+      if (isTextInputEvent(e) || e.defaultPrevented) return;
 
       // Guard: shortcut recorder & confirmation alertdialogs own keyboard focus
       if (isShortcutRecorderActive() || isConfirmDialogOpen()) {
@@ -270,7 +271,7 @@ export function useGlobalErgonomicKeybindings(): void {
       }
 
       // Guard: if xterm canvas is focused, do not hijack standard shell keys unless `Mod` is pressed on macOS
-      if (snap.terminalFocused && !e.metaKey) {
+      if (!e.metaKey && (snap.terminalFocused || (e.target instanceof Element && e.target.closest(".xterm")))) {
         return;
       }
 
@@ -579,6 +580,7 @@ export function useGlobalErgonomicKeybindings(): void {
 
     window.addEventListener("keydown", captureOverlayEscape, true);
     window.addEventListener("keydown", onKeyDown);
+    installPrintGuard();
     return () => {
       window.removeEventListener("keydown", captureOverlayEscape, true);
       window.removeEventListener("keydown", onKeyDown);

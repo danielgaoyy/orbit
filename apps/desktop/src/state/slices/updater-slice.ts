@@ -9,6 +9,8 @@ import {
 } from "@/lib/orbit-ipc";
 import {
   formatWireAndSshFallbackError,
+  singleFlightByHost,
+  installerStarted,
   pollHostReconnectedVersion,
   verifiedHostVersion,
 } from "../host-upgrade-helpers";
@@ -29,6 +31,7 @@ const versionSuffix = (ver: string | null | undefined) =>
   ver ? t("store.versionSuffix", { version: ver }) : "";
 
 export function createUpdaterSlice(ctx: OrbitStoreContext) {
+  const upgrades = singleFlightByHost<HostUpgradeOutcome>();
   const { getState, notifyToast, setState } = ctx;
 
   const setHostUpgrade = (hostId: string, entry: HostUpgradeEntry | null) =>
@@ -43,6 +46,166 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
 
   const patchFleetUpdate = (patch: Partial<FleetUpdateState>) =>
     setState((s) => ({ ...s, fleetUpdate: { ...s.fleetUpdate, ...patch } }));
+
+  async function performHostUpgrade(hostId: string, opts?: Parameters<typeof ctx.actions.upgradeHostDaemon>[1]): Promise<HostUpgradeOutcome> {
+    const host = getState().fleet.hosts.find((h) => h.host_id === hostId);
+    if (!host) return { ok: false, error: "Host not found" };
+
+    const isLocal = isLocalHostCard(host);
+    const isOnline = isHostOnline(host);
+    const supportsWire = (host.daemon_protocol_version ?? 0) >= 4;
+    const normApp = normalizeSemver(getState().appVersion);
+    const fromVersion = normalizeSemver(host.daemon_version);
+    const before = getState().hostDetails[hostId];
+    const targetVersion =
+      normalizeSemver(opts?.targetVersion) ??
+      resolveFleetTargetVersion(getState().appVersion, getState().releaseUpdateInfo);
+
+    if (!isLocal && !isOnline && !host.ssh_alias) {
+      const reason = t("store.hostOfflineSkipped");
+      const now = Date.now();
+      setHostUpgrade(hostId, {
+        status: "skipped",
+        mode: "wire",
+        fromVersion,
+        toVersion: fromVersion,
+        error: reason,
+        startedAt: now,
+        finishedAt: now,
+      });
+      return { ok: false, skipped: true, error: reason, version: fromVersion };
+    }
+
+    const localNeedsRemoteDownload =
+      isLocal &&
+      isOnline &&
+      supportsWire &&
+      Boolean(targetVersion && normApp && compareSemver(targetVersion, normApp) > 0);
+    const mode: "local" | "ssh" | "wire" = isLocal
+      ? localNeedsRemoteDownload
+        ? "wire"
+        : "local"
+      : isOnline && supportsWire
+        ? "wire"
+        : host.ssh_alias
+          ? "ssh"
+          : "wire";
+
+    const startedAt = Date.now();
+    setHostUpgrade(hostId, {
+      status: "upgrading",
+      mode,
+      fromVersion,
+      toVersion: targetVersion,
+      startedAt,
+    });
+
+    const waitForReconnectedVersion = async (): Promise<{
+      online: boolean;
+      version: string | null;
+    }> => {
+      const result = await pollHostReconnectedVersion({
+        fromVersion: normalizeSemver(before?.host.daemon_version) ?? fromVersion,
+        fromRevision: before?.revision,
+        targetVersion,
+        compareSemver,
+        triggerReconnect: async () => {
+          await orbitIpc.connectHost(host.host_id);
+          await orbitIpc.refreshHost(host.host_id);
+        },
+        readHostSnapshot: async () => {
+          const detail = await orbitIpc.getHostDetail(hostId);
+          if (!detail || detail.host.host_id !== hostId) throw new Error("Missing host snapshot");
+          return {
+            online: isHostOnline(detail.host),
+            version: normalizeSemver(detail.host.daemon_version),
+            revision: detail.revision,
+          };
+        },
+        sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
+      });
+      if (!verifiedHostVersion(result, targetVersion, compareSemver)) {
+        throw new Error(t("shell.verify", { host: host.display_name, version: targetVersion ?? "Orbit" }));
+      }
+      return result;
+    };
+
+    // Omit explicit remotePort so `orbit daemon up` preserves the remote host's own persisted
+    // / live listen port (e.g. multi-user isolated ports like 6870) rather than forcing a
+    // potentially stale client-cached port, and `orbit pair` refreshes the live port afterward.
+    const runSshUpgrade = () =>
+      orbitIpc.upgradeRemoteDaemon(host.host_id, host.ssh_alias!, undefined);
+
+    try {
+      let resolvedVer: string | null = targetVersion ?? fromVersion;
+      let toastMsg: string;
+
+      if (mode === "local") {
+        const res = await orbitIpc.syncLocalDaemon(hostId, Boolean(opts?.force));
+        if (res.status === "skipped_dev") {
+          setHostUpgrade(hostId, null);
+          return { ok: false, skipped: true, version: fromVersion };
+        }
+        resolvedVer = (await waitForReconnectedVersion()).version;
+        toastMsg =
+          res.status === "updated"
+            ? t("store.localServiceUpdated", { version: versionSuffix(resolvedVer) })
+            : t("store.localServiceRestarted");
+      } else {
+        if (mode === "wire") {
+          try {
+            await orbitIpc.upgradeHostDaemonOverWire(host.host_id, targetVersion ?? null);
+          } catch (wireErr) {
+            if (!isLocal && host.ssh_alias) {
+              try {
+                await runSshUpgrade();
+              } catch (sshErr) {
+                throw new Error(formatWireAndSshFallbackError(wireErr, sshErr));
+              }
+            } else {
+              throw wireErr;
+            }
+          }
+        } else if (host.ssh_alias) {
+          await runSshUpgrade();
+        }
+        const reconnected = await waitForReconnectedVersion();
+        resolvedVer = reconnected.version;
+        toastMsg = resolvedVer
+          ? t("store.hostUpdatedToVersion", { host: host.display_name, version: resolvedVer })
+          : t("store.hostUpdated", { host: host.display_name, version: "" });
+      }
+
+      if (!opts?.skipReload) {
+        await ctx.actions.reloadFleetAndHosts(false);
+      }
+      setHostUpgrade(hostId, {
+        status: "done",
+        mode,
+        fromVersion,
+        toVersion: resolvedVer,
+        startedAt,
+        finishedAt: Date.now(),
+      });
+      if (!opts?.silent) notifyToast(toastMsg);
+      return { ok: true, version: resolvedVer };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setHostUpgrade(hostId, {
+        status: "failed",
+        mode,
+        fromVersion,
+        toVersion: targetVersion,
+        error: msg,
+        startedAt,
+        finishedAt: Date.now(),
+      });
+      if (!opts?.silent) {
+        notifyToast(t("store.hostUpdateFailed", { host: host.display_name, detail: msg }));
+      }
+      return { ok: false, error: msg, version: fromVersion };
+    }
+  }
 
   return {
     async checkFleetUpdates(opts?: { silent?: boolean }): Promise<ReleaseUpdateInfo | null> {
@@ -95,7 +258,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
             : t("store.updatingDesktopPct", { percent: pct });
           patchFleetUpdate({
             phase: "upgrading_desktop",
-            desktopStatus: isWindowsDesktop() && pct >= 100 ? t("shell.updating") : label,
+            desktopStatus: isWindowsDesktop() && installerStarted(ev.done, normalized) ? t("shell.updating") : label,
             desktopProgress: normalized,
             desktopError: null,
           });
@@ -118,7 +281,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
       }
     },
 
-    async upgradeHostDaemon(
+    upgradeHostDaemon(
       hostId: string,
       opts?: {
         force?: boolean;
@@ -127,163 +290,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
         skipReload?: boolean;
       },
     ): Promise<HostUpgradeOutcome> {
-      const host = getState().fleet.hosts.find((h) => h.host_id === hostId);
-      if (!host) return { ok: false, error: "Host not found" };
-      if (getState().hostUpgradeStates[hostId]?.status === "upgrading") {
-        return { ok: true, skipped: true };
-      }
-
-      const isLocal = isLocalHostCard(host);
-      const isOnline = isHostOnline(host);
-      const supportsWire = (host.daemon_protocol_version ?? 0) >= 4;
-      const normApp = normalizeSemver(getState().appVersion);
-      const fromVersion = normalizeSemver(host.daemon_version);
-      const targetVersion =
-        normalizeSemver(opts?.targetVersion) ??
-        resolveFleetTargetVersion(getState().appVersion, getState().releaseUpdateInfo);
-
-      if (!isLocal && !isOnline && !host.ssh_alias) {
-        const reason = t("store.hostOfflineSkipped");
-        const now = Date.now();
-        setHostUpgrade(hostId, {
-          status: "skipped",
-          mode: "wire",
-          fromVersion,
-          toVersion: fromVersion,
-          error: reason,
-          startedAt: now,
-          finishedAt: now,
-        });
-        return { ok: false, skipped: true, error: reason, version: fromVersion };
-      }
-
-      const localNeedsRemoteDownload =
-        isLocal &&
-        isOnline &&
-        supportsWire &&
-        Boolean(targetVersion && normApp && compareSemver(targetVersion, normApp) > 0);
-      const mode: "local" | "ssh" | "wire" = isLocal
-        ? localNeedsRemoteDownload
-          ? "wire"
-          : "local"
-        : isOnline && supportsWire
-          ? "wire"
-          : host.ssh_alias
-            ? "ssh"
-            : "wire";
-
-      const startedAt = Date.now();
-      setHostUpgrade(hostId, {
-        status: "upgrading",
-        mode,
-        fromVersion,
-        toVersion: targetVersion,
-        startedAt,
-      });
-
-      const waitForReconnectedVersion = async (): Promise<{
-        online: boolean;
-        version: string | null;
-      }> => {
-        const result = await pollHostReconnectedVersion({
-          fromVersion,
-          targetVersion,
-          compareSemver,
-          triggerReconnect: async () => {
-            await orbitIpc.connectHost(host.host_id);
-            await orbitIpc.refreshHost(host.host_id);
-          },
-          readHostSnapshot: async () => {
-            const snap = await orbitIpc.getFleetOverview();
-            const refreshed = snap.hosts.find((h) => h.host_id === host.host_id);
-            return {
-              online: isHostOnline(refreshed),
-              version: normalizeSemver(refreshed?.daemon_version),
-            };
-          },
-          sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
-        });
-        if (!verifiedHostVersion(result, targetVersion, compareSemver)) {
-          throw new Error(t("shell.verify", { host: host.display_name, version: targetVersion ?? "Orbit" }));
-        }
-        return result;
-      };
-
-      // Omit explicit remotePort so `orbit daemon up` preserves the remote host's own persisted
-      // / live listen port (e.g. multi-user isolated ports like 6870) rather than forcing a
-      // potentially stale client-cached port, and `orbit pair` refreshes the live port afterward.
-      const runSshUpgrade = () =>
-        orbitIpc.upgradeRemoteDaemon(host.host_id, host.ssh_alias!, undefined);
-
-      try {
-        let resolvedVer: string | null = targetVersion ?? fromVersion;
-        let toastMsg: string;
-
-        if (mode === "local") {
-          const res = await orbitIpc.syncLocalDaemon(hostId, Boolean(opts?.force));
-          if (res.status === "skipped_dev") {
-            setHostUpgrade(hostId, null);
-            return { ok: true, skipped: true, version: fromVersion };
-          }
-          resolvedVer = (await waitForReconnectedVersion()).version;
-          toastMsg =
-            res.status === "updated"
-              ? t("store.localServiceUpdated", { version: versionSuffix(resolvedVer) })
-              : t("store.localServiceRestarted");
-        } else {
-          if (mode === "wire") {
-            try {
-              await orbitIpc.upgradeHostDaemonOverWire(host.host_id, targetVersion ?? null);
-            } catch (wireErr) {
-              if (!isLocal && host.ssh_alias) {
-                try {
-                  await runSshUpgrade();
-                } catch (sshErr) {
-                  throw new Error(formatWireAndSshFallbackError(wireErr, sshErr));
-                }
-              } else {
-                throw wireErr;
-              }
-            }
-          } else if (host.ssh_alias) {
-            await runSshUpgrade();
-          }
-          const reconnected = await waitForReconnectedVersion();
-          resolvedVer = reconnected.version;
-          toastMsg = resolvedVer
-            ? t("store.hostUpdatedToVersion", { host: host.display_name, version: resolvedVer })
-            : t("store.hostUpdated", { host: host.display_name, version: "" });
-        }
-
-        if (!opts?.skipReload) {
-          await ctx.actions.reloadFleetAndHosts(false);
-        }
-        setHostUpgrade(hostId, {
-          status: "done",
-          mode,
-          fromVersion,
-          toVersion: resolvedVer,
-          startedAt,
-          finishedAt: Date.now(),
-        });
-        if (!opts?.silent) notifyToast(toastMsg);
-        return { ok: true, version: resolvedVer };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setHostUpgrade(hostId, {
-          status: "failed",
-          mode,
-          fromVersion,
-          toVersion: targetVersion,
-          error: msg,
-          startedAt,
-          finishedAt: Date.now(),
-        });
-        if (!opts?.silent) {
-          notifyToast(t("store.hostUpdateFailed", { host: host.display_name, detail: msg }));
-        }
-        return { ok: false, error: msg, version: fromVersion };
-      }
+      return upgrades.run(hostId, () => performHostUpgrade(hostId, opts));
     },
 
     async upgradeAllConnectedHosts(opts?: {
@@ -296,6 +303,8 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
         return;
       }
 
+      // Keep the original promises even if they settle during the fleet refresh.
+      const joining = new Map(upgrades.pending);
       const force = Boolean(opts?.force);
       const includeDesktopApp = opts?.includeDesktopApp ?? true;
       const onlyIdSet = opts?.onlyHostIds ? new Set(opts.onlyHostIds) : null;
@@ -337,6 +346,10 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
       for (const host of candidateHosts) {
         const isLocal = isLocalHostCard(host);
         const normDaemon = normalizeSemver(host.daemon_version);
+        if (joining.has(host.host_id) || upgrades.pending.has(host.host_id)) {
+          hostsToUpgrade.push(host);
+          continue;
+        }
         if (isLocal && desktopNeedsUpdate && !onlyIdSet) continue;
 
         const now = Date.now();
@@ -409,7 +422,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
 
         const results = await Promise.allSettled(
           hostsToUpgrade.map((host) =>
-            ctx.actions.upgradeHostDaemon(host.host_id, {
+            joining.get(host.host_id) ?? ctx.actions.upgradeHostDaemon(host.host_id, {
               force: true,
               silent: true,
               targetVersion,
@@ -418,8 +431,9 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
           ),
         );
         for (const r of results) {
-          if (r.status === "fulfilled" && r.value.ok) succeeded += 1;
-          else if (r.status === "fulfilled" && r.value.skipped) skippedOffline += 1;
+          if (r.status === "fulfilled" && r.value.skipped && !r.value.ok) skippedOffline += 1;
+          else if (r.status === "fulfilled" && r.value.ok && !r.value.skipped &&
+            verifiedHostVersion({ online: true, version: r.value.version ?? null }, targetVersion, compareSemver)) succeeded += 1;
           else failed += 1;
         }
         await ctx.actions.reloadFleetAndHosts(false).catch(() => {});

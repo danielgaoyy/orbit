@@ -1,3 +1,4 @@
+import { canOfferDestination, matchesDestination } from "../../lib/terminal-destination.ts";
 import { pasteForReview } from "../../lib/terminal-paste.ts";
 import {
   orbitIpc,
@@ -28,6 +29,10 @@ interface PendingTerminalSplit {
 }
 
 interface PendingTerminalCommand {
+  epoch: number;
+  expectedCwd: string;
+  known: Set<string>;
+  resolve: (success: boolean) => void;
   hostId: string;
   payload: string;
   execute: boolean;
@@ -72,20 +77,30 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
   } = ctx;
 
   let pendingSplit: PendingTerminalSplit | null = null;
-  async function deliverCommand(host: string, id: string, text: string, execute: boolean) {
+  async function deliverCommand(host: string, id: string, cwd: string, text: string, execute: boolean, epoch: number) {
+    const valid = () => {
+      const snap = getState();
+      return !ctx.isDisposed() && epoch === ctx.getInputScopeEpoch() && snap.selectedHostId === host && snap.terminalTabs.some(tab =>
+        tab.key === snap.activeTerminalTabKey && matchesDestination(tab, host, id, cwd)) &&
+        !!snap.hostDetails[host]?.terminals.some(term => term.terminal_id === id &&
+          matchesDestination({ hostId: host, terminalId: id, cwd: term.cwd }, host, id, cwd));
+    };
+    if (!valid()) return false;
     try {
       if (execute) await orbitIpc.writeTerminalInput(host, id, text + "\r");
-      else if (!await pasteForReview(host, id, text)) {
-        notifyToast(translateGlobal("terminal.pasteUnavailable"));
-        return;
+      else if (!await pasteForReview(host, id, text, valid)) {
+        if (valid()) notifyToast(translateGlobal("terminal.pasteUnavailable"));
+        return false;
       }
-      notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));
+      if (valid()) notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));
+      return true;
     } catch (error) {
-      notifyToast(String(error));
+      if (valid()) notifyToast(String(error));
+      return false;
     }
   }
 
-  let pendingCommand: PendingTerminalCommand | null = null;
+  const pendingCommands = new Map<string, PendingTerminalCommand>();
 
   return {
 
@@ -188,38 +203,43 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
     },
 
 
-    runCommandInTerminal(
+    async runCommandInTerminal(
       command: string,
       opts?: { execute?: boolean; hostId?: string; cwd?: string },
-    ): void {
-      const cleaned = command.replace(/\r\n/g, "\n").trim();
-      if (!cleaned) return;
+    ): Promise<boolean> {
+      const payload = command.replace(/\r\n/g, "\n").trim();
       const snap = getState();
       const hostId = opts?.hostId ?? snap.selectedHostId;
-      if (!hostId) return;
+      if (!payload || !hostId || hostId !== snap.selectedHostId) return false;
       const execute = opts?.execute ?? true;
-      const payload = cleaned;
-
-      const hostTabs = snap.terminalTabs.filter((t) => t.hostId === hostId);
-      const activeTab =
-        hostTabs.find((t) => t.key === snap.activeTerminalTabKey) ?? hostTabs[0] ?? null;
-
+      const epoch = ctx.getInputScopeEpoch();
+      const expectedCwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
+      const active = snap.terminalTabs.find(tab => tab.key === snap.activeTerminalTabKey);
       ctx.actions.openTerminalTab({ spawnIfEmpty: false });
-
-      if (activeTab?.terminalId) {
-        setState((s) => ({ ...s, activeTerminalTabKey: activeTab.key }));
-        void deliverCommand(hostId, activeTab.terminalId, payload, execute);
-        return;
+      if (active?.terminalId && matchesDestination(active, hostId, active.terminalId, expectedCwd)) {
+        return deliverCommand(hostId, active.terminalId, expectedCwd, payload, execute, epoch);
       }
 
-      pendingCommand = {
-        hostId,
-        payload,
-        execute,
-        requestedAtMs: Date.now(),
-      };
-      const targetCwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
-      void orbitIpc.startTerminal(hostId, targetCwd, 110, 28);
+      const requestId = crypto.randomUUID();
+      const known = new Set(snap.hostDetails[hostId]?.terminals.map(t => t.terminal_id));
+      return new Promise<boolean>(resolve => {
+        const timer = window.setTimeout(() => {
+          if (pendingCommands.delete(requestId)) {
+            resolve(false);
+            if (ctx.getInputScopeEpoch() === epoch) notifyToast(translateGlobal("terminal.pasteUnavailable"));
+          }
+        }, PENDING_CMD_TTL_MS);
+        pendingCommands.set(requestId, {
+          epoch, hostId, expectedCwd, known, payload, execute, requestedAtMs: Date.now(),
+          resolve: ok => { window.clearTimeout(timer); resolve(ok); },
+        });
+        void orbitIpc.startTerminal(hostId, expectedCwd, 110, 28).catch(error => {
+          if (!pendingCommands.delete(requestId)) return;
+          window.clearTimeout(timer);
+          resolve(false);
+          if (ctx.getInputScopeEpoch() === epoch) notifyToast(String(error));
+        });
+      });
     },
 
 
@@ -274,18 +294,31 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         });
       }
 
-      if (
-        pendingCommand &&
-        pendingCommand.hostId === hostId &&
-        now - pendingCommand.requestedAtMs <= PENDING_CMD_TTL_MS &&
-        terminalId
-      ) {
-        const cmd = pendingCommand;
-        pendingCommand = null;
-        // Brief delay lets the interactive shell finish initial prompt setup on first spawn
+      const snap = getState();
+      const tab = snap.terminalTabs.find(t => t.key === tabKey && t.terminalId === terminalId);
+      if (!tab || !terminalId) return;
+      for (const [requestId, cmd] of pendingCommands) {
+        if (ctx.getInputScopeEpoch() !== cmd.epoch || snap.selectedHostId !== cmd.hostId || now - cmd.requestedAtMs > PENDING_CMD_TTL_MS) {
+          pendingCommands.delete(requestId);
+          cmd.resolve(false);
+          continue;
+        }
+        if (snap.activeTerminalTabKey !== tabKey || !canOfferDestination(cmd, tab)) continue;
+        // start_terminal returns void. A HostChanged event cannot prove spawn
+        // identity, so only explicit user selection may bind this request.
+        pendingCommands.delete(requestId);
+        const label = translateGlobal("terminal.confirmDestination", {
+          host: hostId, id: terminalId, cwd: cmd.expectedCwd,
+        });
+        if (!window.confirm(label + "\n\n" + cmd.payload)) {
+          cmd.resolve(false);
+          return;
+        }
         window.setTimeout(() => {
-          void deliverCommand(hostId, terminalId, cmd.payload, cmd.execute);
+          if (Date.now() - cmd.requestedAtMs > PENDING_CMD_TTL_MS) return cmd.resolve(false);
+          void deliverCommand(hostId, terminalId, cmd.expectedCwd, cmd.payload, cmd.execute, cmd.epoch).then(cmd.resolve);
         }, 280);
+        return;
       }
     },
 

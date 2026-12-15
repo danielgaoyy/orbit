@@ -278,7 +278,7 @@ export interface OrbitCrossSliceActions {
   runCommandInTerminal(
     command: string,
     opts?: { execute?: boolean; hostId?: string; cwd?: string },
-  ): void;
+  ): Promise<boolean>;
   onTerminalTabAttached(hostId: string, tabKey: string, terminalId: string): void;
   openBrowserTab(
     initialUrl?: string,
@@ -420,6 +420,7 @@ export interface OrbitCrossSliceActions {
 }
 
 export interface OrbitStoreContext {
+  getInputScopeEpoch(): number;
   getState(): OrbitUiState;
   setState(updater: (prev: OrbitUiState) => OrbitUiState, persist?: boolean): void;
   replaceStateSilent(next: OrbitUiState): void;

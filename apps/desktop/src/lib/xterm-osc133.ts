@@ -1,3 +1,7 @@
+import { readLogicalLine, type XtermBufferLike } from "./xterm-search.ts";
+
+type LineSource = XtermBufferLike | ((row: number) => string);
+
 import { isTextInputEvent, type ShortcutInput } from "./input-guards.ts";
 export const MAX_OSC133_BLOCKS = 200;
 
@@ -21,6 +25,10 @@ export interface Osc133CommandBlock {
   finishedAt: number | null;
 }
 
+export function selectedCommand(blocks: readonly Osc133CommandBlock[], id: number | null) {
+  return blocks.find(block => block.id === id) ?? null;
+}
+
 export interface Osc133CursorPos {
   /** 0-based absolute buffer row (`buffer.active.baseY + buffer.active.cursorY`) */
   row: number;
@@ -32,7 +40,7 @@ export interface Osc133Tracker {
   handleOsc(
     data: string,
     cursor: Osc133CursorPos,
-    readLine?: (row: number) => string,
+    readLine?: LineSource,
   ): Osc133CommandBlock[] | null;
   getBlocks(): readonly Osc133CommandBlock[];
   reset(): void;
@@ -113,25 +121,39 @@ export function parseOsc133Payload(rawData: string): Osc133Event | null {
   return { kind: "D", exitCode: null };
 }
 
+function readBlockLines(source: LineSource, start: number, end: number, startCol: number,
+  isWrapped?: (row: number) => boolean) {
+  const buffer: XtermBufferLike = typeof source === "function" ? {
+    length: end + 1,
+    getLine(row) {
+      if (row > end) return;
+      return {
+        isWrapped: isWrapped?.(row),
+        translateToString: (_trim, col) => (source(row) ?? "").slice(col),
+      };
+    },
+  } : source;
+  const lines: string[] = [];
+  for (let row = start; row <= end;) {
+    const line = readLogicalLine(buffer, row, { startColumn: row === start ? startCol : 0, endRow: end });
+    lines.push(line.text.trimEnd());
+    row = line.nextRow;
+  }
+  return lines;
+}
+
 function readCommandLineFromBuffer(
   startRow: number,
   startCol: number,
   endRow: number,
-  readLine?: (row: number) => string,
-  options?: { isWrapped?: (row: number) => boolean; readCells?: (row: number, col: number) => string },
+  readLine?: LineSource,
+  options?: { isWrapped?: (row: number) => boolean },
 ): string {
   if (!readLine) return "";
-  const safeStart = Math.max(0, startRow);
-  const safeEnd = Math.max(safeStart, endRow);
-  const maxSpan = Math.min(safeEnd, safeStart + 8);
-  const segments: string[] = [];
-  for (let r = safeStart; r <= maxSpan; r += 1) {
-    const col = r === safeStart ? startCol : 0;
-    const slice = options?.readCells?.(r, col) ?? (readLine(r) ?? "").slice(col);
-    if (segments.length && options?.isWrapped?.(r)) segments[segments.length - 1] += slice;
-    else if (slice.trim()) segments.push(slice);
-  }
-  return segments.join(" ").trim();
+  const start = Math.max(0, startRow);
+  const end = Math.min(Math.max(start, endRow), start + 8);
+  return readBlockLines(readLine, start, end, startCol, options?.isWrapped)
+    .filter(line => line.trim()).join(" ").trim();
 }
 
 /**
@@ -144,7 +166,6 @@ export function createOsc133Tracker(opts?: {
   now?: () => number;
   registerMarker?: (row: number) => { readonly line: number; dispose(): void } | undefined;
   isWrapped?: (row: number) => boolean;
-  readCells?: (row: number, startColumn: number) => string;
 }): Osc133Tracker {
   const maxBlocks = Math.max(1, opts?.maxBlocks ?? MAX_OSC133_BLOCKS);
   const now = opts?.now ?? (() => Date.now());
@@ -184,20 +205,25 @@ export function createOsc133Tracker(opts?: {
   const refresh = () => {
     if (promptMarker) pendingPromptRow = promptMarker.line;
     if (commandMarker) pendingCmdRow = commandMarker.line;
+    if (pendingPromptRow === -1 || pendingCmdRow === -1) resetPending();
     if (!anchors.size) return;
-    blocks = blocks.flatMap(block => {
+    let changed = false;
+    const refreshed = blocks.flatMap(block => {
       const next = { ...block };
       for (const [key, marker] of anchors.get(block.id) ?? []) {
         if (marker.line < 0) {
+          changed = true;
           release(block.id);
           if (activeBlock?.id === block.id) activeBlock = null;
           return [];
         }
+        if (next[key] !== marker.line) changed = true;
         next[key] = marker.line;
       }
       if (activeBlock?.id === next.id) activeBlock = next;
       return [next];
     });
+    if (changed) blocks = refreshed;
   };
 
   const pushBlock = (block: Osc133CommandBlock): Osc133CommandBlock[] => {
@@ -227,7 +253,7 @@ export function createOsc133Tracker(opts?: {
     handleOsc(
       data: string,
       cursor: Osc133CursorPos,
-      readLine?: (row: number) => string,
+      readLine?: LineSource,
     ): Osc133CommandBlock[] | null {
       const ev = parseOsc133Payload(data);
       if (!ev || ev.kind === "P") return null;
@@ -401,7 +427,7 @@ export function findAdjacentOsc133Block(
  */
 export function extractOsc133BlockOutput(
   block: Osc133CommandBlock,
-  readLine: (row: number) => string,
+  readLine: LineSource,
   bufferLength: number,
   maxLines = 200,
   isWrapped?: (row: number) => boolean,
@@ -411,13 +437,7 @@ export function extractOsc133BlockOutput(
   const rawEnd = block.endRow !== null ? Math.min(block.endRow, bufferLength - 1) : bufferLength - 1;
   if (start > rawEnd) return "";
 
-  const lines: string[] = [];
-  for (let row = start; row <= rawEnd; row += 1) {
-    const text = readLine(row) ?? "";
-    const chunk = isWrapped?.(row + 1) ? text : text.trimEnd();
-    if (lines.length && isWrapped?.(row)) lines[lines.length - 1] += chunk;
-    else lines.push(chunk);
-  }
+  const lines = readBlockLines(readLine, start, rawEnd, 0, isWrapped);
 
   // Trim leading/trailing blank rows introduced by the shell newline before prompt redraw
   while (lines.length > 0 && lines[0].length === 0) {

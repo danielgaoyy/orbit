@@ -75,12 +75,12 @@ export function isAgentInGitRepo(
   const rawRoot = activeWs?.project_root || activeWs?.source_cwd || activeWs?.cwd || agent.cwd || "";
   if (!rawRoot.trim()) return false;
   const normRoot = normalizeProjectPath(rawRoot);
-  const cmpRoot = /^[A-Za-z]:\//.test(normRoot) ? normRoot.toLowerCase() : normRoot;
+  const cmpRoot = hostPathKey(normRoot);
   return Boolean(
     hostDetail?.discovered_projects.some((p) => {
       if (!p.is_git_repo) return false;
       const normProj = normalizeProjectPath(p.path);
-      const cmpProj = /^[A-Za-z]:\//.test(normProj) ? normProj.toLowerCase() : normProj;
+      const cmpProj = hostPathKey(normProj);
       const isBareRoot =
         normProj === "/" || normProj === "~" || /^[A-Za-z]:\/?$/.test(normProj);
       return cmpProj === cmpRoot || (!isBareRoot && cmpRoot.startsWith(`${cmpProj}/`));

@@ -602,8 +602,8 @@ export const orbitIpc = {
     if (transport() && subscriptionId) await invoke<void>("unsubscribe_terminal_binary", { subscriptionId });
   },
   ensureTerminalSlot: (hostId: string, terminalId: string): Promise<number | null> => invokeNullable("ensure_terminal_slot", { hostId, terminalId }),
-  writeTerminalInput: (hostId: string, terminalId: string, data: string): Promise<void> => invokeVoid("write_terminal_input", { hostId, terminalId, data }),
-  sendTerminalInputSlot: (hostId: string, slot: number, data: string): Promise<void> => invokeVoid("send_terminal_input_slot", { hostId, slot, data }),
+  writeTerminalInput: (hostId: string, terminalId: string, data: string): Promise<void> => invokeRequired<void>("write_terminal_input", { hostId, terminalId, data }),
+  sendTerminalInputSlot: (hostId: string, slot: number, data: string): Promise<void> => invokeRequired<void>("send_terminal_input_slot", { hostId, slot, data }),
   resizeTerminal: (hostId: string, cols: number, rows: number, terminalId?: string | null): Promise<void> =>
     invokeVoid("resize_terminal", { hostId, cols, rows, terminalId: terminalId ?? null }),
   resizeTerminalSlot: (hostId: string, slot: number, cols: number, rows: number): Promise<void> =>

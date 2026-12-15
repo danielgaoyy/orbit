@@ -1683,6 +1683,9 @@ export function buildShowcaseFixture(theme, opts = {}) {
           case "open_system_microphone_settings": return;
           case "get_last_update_status": return null;
           case "toggle_window_fullscreen": return (window.__TAURI_INTERNALS__.fullscreen = !window.__TAURI_INTERNALS__.fullscreen);
+          case "start_terminal":
+          case "send_terminal_input_slot":
+          case "write_terminal_input": return;
           case "install_cli_to_path":
             window.__TAURI_INTERNALS__.cliInstalled = true;
             return "orbit";

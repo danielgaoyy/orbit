@@ -467,7 +467,7 @@ function VisibleGoalShelf({
                     {goal.last_verify_exit_code != null &&
                       goal.last_verify_exit_code !== 0 &&
                       goal.last_verify_output && (
-                        <pre className="bg-surface-sunken/70 border-border-subtle/70 max-h-[84px] overflow-auto rounded-[8px] border px-2 py-1.5 font-mono text-[11px] leading-[1.4] whitespace-pre-wrap break-all text-ink-tertiary">
+                        <pre className="orbit-native-scroll bg-surface-sunken/70 border-border-subtle/70 max-h-[84px] overflow-auto rounded-[8px] border px-2 py-1.5 font-mono text-[11px] leading-[1.4] whitespace-pre-wrap break-all text-ink-tertiary">
                           {goal.last_verify_output.trim().slice(-600)}
                         </pre>
                       )}

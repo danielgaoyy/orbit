@@ -198,3 +198,62 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 | `apps/harmony/AppScope/app.json5` | `3b19bd7b4f423122d7b89b2bce914901e5c2f126` · 5–6 | `726d0a05fe8f0941f2d29f423ef1e6b791f5d8cb` · 5–6 |
 | `apps/ios/Sources/Store/OrbitIosStore.swift` | `77bad1943c9bf90c3d5129052c30ccb27b8ea952` · 10556 | `da981274cacafcd6bc03a79bdea24f4efd50822b` · 10556 |
 | `apps/ios/project.yml` | `3e59bf7bdaa3271e2a7b8999098847e5b9c965da` · 13–14 | `daa25b40db7dd6752e02ae7612b14d0155f7a41e` · 13–14 |
+
+## 里程碑一合入与接手批次六 · 远程路由能力探测
+
+[PR #264](https://github.com/danielgaoyy/orbit/pull/264) 在 `92e9d30b` 上 13 项检查通过。合入 `main` 的 `9e8aef94` 与被测版本共享同一棵树 `182b35c24d21aa9efa8424a327a3496599d5f21c`。v0.15.26 下本地 Desktop 类型、599 项测试、生产构建与七项 Chrome Smoke 通过。WASM 目标检查、临时主目录下的 doctor 通过。各端视觉、实机和性能仍待验收。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/personal_router.rs` | `698fdf995f4a665fca46f76397dc34fd0a54fc4d` | 1–100、475–616、1700–1795、1845–1919、2030–2235 | 本机能力、远程发现、版本解析与测试 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 757–827 | 远程请求、回复与超时 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 644–663 | 远端能力请求处理 |
+| `crates/orbit-daemon/src/platform.rs` | `f4acd2145b4b1b1e32bf43fba58af3b0e945b976` | 1–56 | 无窗口命令构造 |
+| `crates/orbit-daemon/src/side_context.rs` | `2ca782e7da5a4c00605ebef1c0b4c02fb9d080af` | 36–80 | 已有子进程超时处理 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `956dfe7c15bec8838860cc21c69e2712366f82c0` | 1170–1310 | 跨主机发现与路由 |
+| `crates/orbit-cli/tests/common/mocks.rs` | `a2478768aa55c8709d4a067705f2077dddc8f1d6` | 1273–1310 | 测试环境中的可执行文件 |
+| `crates/orbit-providers/src/acp_registry.rs` | `f425acfb829a3b98398be8b922d72387f3eebaf8` | 847–894 | ACP 探测 |
+| `crates/orbit-providers/src/lib.rs` | `4ca0bc7a51e4b33d085a5dffeba172c367e066b6` | 518–722 | Provider 发现入口 |
+| `crates/orbit-providers/src/shell_snapshot.rs` | `8591344604b152cea7d848a1b98a2f0f29c32b13` | 1175–1215 | 登录环境与测试 PATH |
+| `crates/orbit-daemon/src/personal_router.rs` | `0fd776d73b366c06cb435d890b8e2ed3e53fd53f` | 41–49、502–535、1753–1760、1887–1908、2213–2232 | 版本探测限时与快慢两条回归路径 |
+
+场景 11 在 `ORBIT_DISABLE_SHELL_SNAPSHOT=1` 下将 PATH 首项指向只处理 `hermes --version` 的脚本。立即输出版本时通过，先 sleep 6 秒时在 1267 行断言远端在线失败。独立复现了一个足以导致断言失败的条件，不能据此认定历史失败均由此触发。
+
+- 远程 RPC 仍为 5 秒。本机发现仍在阻塞线程做文件检查，版本改用已有 Tokio 无窗口命令，4 秒后取消并终止子进程。超时只缺少版本字符串，保留安装状态及其他能力。其他探测或传输本身若超过余量，RPC 仍会超时。运行时代码净增 10 行，测试新增 20 行。无依赖、协议与存储变更。
+- 同一慢脚本的场景 11 修复后通过。路由单测 6 项、严格 workspace Clippy、格式、文档索引、16 处版本和 diff 检查通过。
+- 首次 workspace 链接时磁盘耗尽，清理本工作树构建产物并隔离主目录，设置 `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 TMPDIR=/tmp`，执行 `cargo test -j 3 --workspace --no-fail-fast -- --test-threads=4`。共 1,828 通过、0 失败、10 忽略，含 daemon 651、Core 388、Provider 290，场景 11 和 Pi 自动压缩用例均通过。忽略的压力用例单独跟踪。R24 在该轮通过，另有延迟注入可复现错归，下一批单独处理。
+
+## 接手批次七 · Shim 回执与回复归属
+
+在 `92e9d30b` 的隔离工作树重跑 R24-01，在测试用 prompt D 的换行 flush 后、采样完成序号之前额外等待 75 毫秒。测试中 turn A 的 AAA-final 后多出 turn D 的流式帧。移植修复后，以同一延迟重跑 R24 与 R25 两组测试均通过。延迟仅用于测试工作树。
+
+Shim 在 stdout 屏障后登记分派边界，同一把账本锁也供带内和带外查询使用。写尾部期间，查询在现有 `InFlight` 状态附带 `terminator_started`。Provider 沿现有暂存、游标钳制与顺序回放路径等待确认。验证旧 Shim 省略字段时新读端默认 false，旧读端可解析新返回值，退出快照沿用原有序列化。运行时代码净增 23 行，测试净增 55 行。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-shim/src/stdio.rs` | `1714729ed721e50e65c265efbd8f5b18a293a925` | 1–1517 | 串行 stdin、stdout 屏障、双路查询、附着和退出 |
+| `crates/orbit-shim/src/lib.rs` | `17524aeeb44d2000274449af0cbf1ca0911d372c` | 1–117 | 公共边界 |
+| `crates/orbit-shim/src/ledger.rs` | `e1074b13357c903c1458a5ec4bf8bdd1c8043a7a` | 1–196、1448–2124 | 写账本、分派记录与退出快照 |
+| `crates/orbit-shim/src/client.rs` | `8fb6212ac7eb54471c16f47d35381804ff2e1c94` | 1–90、109–175、270–304、334–477、570–638、1030–1148、1179–1209 | 确认回执与查询接口 |
+| `crates/orbit-shim/src/frame.rs` | `9a9fbf9fcd7511213cc807d76a128064d991afce` | 139–227、280–312 | IPC 帧 |
+| `crates/orbit-shim/src/tests.rs` | `0fee7777410ba95ab93ee9bd3717722a30ccf853` | 1–55、2218–2254、2330–2405、2450–2480、2499–2542、2549–2584、2620–2668、3640–3700 | 回执、屏障、去重、退出测试 |
+| `crates/orbit-providers/src/driver/attribution.rs` | `ec7cdd452c006ebcc480a73fcf69755c8ac0b5c9` | 1–270、2300–2744 | 暂存、游标和运行时归属判定 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 1–124、785–950 | 帧落库及回放 |
+| `crates/orbit-providers/src/driver/tests.rs` | `d5b7f7f0be14a25df071ad6f9cef99061568bddb` | 1–42、461–490 | 延迟和边界测试 |
+| `crates/orbit-providers/src/acp/actor.rs` | `ce85efa843258f4abe20dc46c97a4c7f1fa03221` | 1665–1816 | ACP 帧分发 |
+| `crates/orbit-providers/src/antigravity/tests.rs` | `790ab393ba3c7401171e23440f1ceba9b5767438` | 13950–14020 | 确认超时重试夹具 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1198–1292、2374–2552 | 冷重接与投递队列 |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `7ef1b53ee9489d08b7198a0c2fb7076a6b6d5cff` | 644–774 | 结果提交和激活 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `af0661b2ef2c29318fe1985c23a894911fa3d9c9` | 660–761 | 帧归属持久化 |
+| `crates/orbit-daemon/src/manager/prompt_recovery.rs` | `667cb5e92f3b230018b41633c072f1a00abb4ed4` | 169–239 | 离线查询 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 11925–13048、13482–13633 | R24 与 R25 对照 |
+| `docs/README.md` | `1934b44c08b1bb0576eb34ad6e4a999b425870f9` | 35 | 规范入口 |
+| `docs/architecture/daemon-and-shim.md` | `8b56e6dbeda4ad86878e23771a493a92c267ae3b` | 19–26 | 投递约束 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 86–93、1979–1984、2086–2107 | 实时状态和快照分支 |
+| `crates/orbit-shim/src/tests.rs` | `49c41dd5831d0cb1f705f18a1e7a7cf546f64a07` | 2242–2243、2376–2426 | 权限回执及混合版本测试 |
+| `crates/orbit-providers/src/driver/attribution.rs` | `32a2ad9c1d0f7f5dd9a3f9158bd11dcf9386849c` | 2555–2560 | 写尾部窗口复用现有延迟归属 |
+| `crates/orbit-providers/src/antigravity/tests.rs` | `b8b0bc01f4cc082b197ef7d532298ee37809354c` | 13998–14001 | 回执夹具 |
+| `docs/README.md` | `ce5c1a562ffac17bacc6c50ac79e7a31f1f4161c` | 35 | 规范入口 |
+| `docs/architecture/daemon-and-shim.md` | `7645a58eee7ec89f232208882c2a55df774d52ba` | 25 | 兼容说明 |
+
+Provider 290 项和 Shim 44 项通过。Shim 回归测试覆盖写尾部前、进行中、确认后及退出快照。整仓严格 Clippy、格式、文档索引和 16 处版本检查通过。真实混合版本设备和发行产物仍待验收。

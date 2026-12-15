@@ -2239,7 +2239,8 @@ for _ in range(200):
     assert_eq!(
         st_inflight.entries[0].status,
         ShimWriteStatus::InFlight {
-            meta: Some("deny".into())
+            meta: Some("deny".into()),
+            terminator_started: false,
         }
     );
 
@@ -2370,6 +2371,57 @@ for _ in range(200):
     let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
     drop(c);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn live_write_status_marks_in_flight_ndjson_terminator() {
+    let mut state = ShimLedgerState::new(None);
+    let key = "prompt";
+    let keys = [key.to_string()];
+    state.write_ledger.begin_or_attach(key, None, None);
+    let legacy_json = serde_json::json!({"state": "in_flight"});
+    let legacy_status: ShimWriteStatus =
+        serde_json::from_value(legacy_json.clone()).expect("read older shim status");
+    assert_eq!(state.query_write_status(&keys)[0].status, legacy_status);
+    assert_eq!(
+        serde_json::to_value(&legacy_status).expect("encode in-flight status"),
+        legacy_json
+    );
+
+    state.dispatched_log.record(DispatchedPromptRecord {
+        message_id: key.to_string(),
+        turn_id: Some("turn".into()),
+        dispatched_after_seq: 4,
+    });
+    let status = &state.query_write_status(&keys)[0].status;
+    let wire = serde_json::to_value(status).expect("encode live status");
+    assert_eq!(
+        wire,
+        serde_json::json!({"state": "in_flight", "terminator_started": true})
+    );
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    enum LegacyStatus {
+        InFlight { meta: Option<String> },
+    }
+    assert_eq!(
+        serde_json::from_value::<LegacyStatus>(wire).expect("older reader accepts live status"),
+        LegacyStatus::InFlight { meta: None }
+    );
+    let exit = state
+        .build_exit_snapshot("shim", None, 5)
+        .expect("exit snapshot");
+    assert_eq!(exit.write_entries[0].status, legacy_status);
+
+    state.write_ledger.finish_delivered(key, Some(4), Some(5));
+    assert_eq!(
+        state.query_write_status(&keys)[0].status,
+        ShimWriteStatus::Delivered {
+            meta: None,
+            dispatched_after_seq: Some(4),
+            dispatched_completed_after_seq: Some(5),
+        }
+    );
 }
 
 /// R25-01 & R25-03 regression:

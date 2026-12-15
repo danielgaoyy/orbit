@@ -1317,3 +1317,15 @@ Daemon 相关测试 11 项、Store 相关测试 2 项和 Daemon 全目标严格 
 四线程上下文测试 3 项通过，格式、差异检查通过。
 
 Provider 侧会话已通过 [PR #284](https://github.com/danielgaoyy/orbit/pull/284) 合入 `main` 的 `a206c7df`。九项适用 CI 通过，三项移动端按变更范围跳过。工作区全目标严格 Clippy 通过。本地全量测试为 1,866 通过、1 失败、10 忽略，唯一失败的 Daemon 重连用例在相同提交单独复跑通过。512 个工具步骤的 Linux 回放中，100 次测量的进程 RSS 增量中位数由 778 KiB 降至 94 KiB，耗时中位数由 0.943 ms 降至 0.481 ms。发布体积复测正在进行。
+
+## 接手批次六十七 · Daemon 侧会话工作进程池
+
+将预热、按会话复用、共享 Codex 进程的初始化、过期回收和关闭迁入 `side_session/worker_pool.rs`。保留池容量、回收间隔、进程启动配置与权限检查。全局池锁只用于检查或替换条目，启动与等待退出在释放池锁后进行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `eec4a433bb6f1a91ce1229dc1d7c88b17f5b76a2` | 424–524、1097–1291、1411–1488 | 共享进程与启动配置、流式汇总、SQLite 收尾和终止事件前的顺序 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `bc33eb41327b9571d0af79a0ebbeb750b4701822` | 1–614 | 将工作进程池实现及回收测试与原文件逐段对应迁移 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 941–1046 | RPC 取消、转发、旧客户端文本和终止事件 |
+
+通过 Daemon 相关测试 12 项和全目标严格 Clippy。批次六十六的全目标严格 Clippy 也通过。分支已叠到 `70903798`，上游 HarmonyOS 改动未触及 Daemon、Provider 或 Store。HarmonyOS 改动的审阅和回归随客户端验证批次记录。

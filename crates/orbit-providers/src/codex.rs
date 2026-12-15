@@ -29,9 +29,14 @@ use crate::driver::{
     emit_turn_activated, emit_turn_running_dispatched, handle_query_write_status, wait_deadline,
 };
 
+mod requests;
 mod subagents;
 mod usage;
 
+use requests::{
+    CodexThreadOpenMode, build_codex_launch_args, build_codex_thread_open,
+    build_codex_turn_start_params,
+};
 use usage::CodexTurnUsageTracker;
 
 /// Resolve effective `CODEX_HOME` directory from process environment or `$HOME/.codex`.
@@ -115,149 +120,6 @@ fn codex_startup_mutex_for(codex_home: &Path) -> Arc<AsyncMutex<()>> {
             .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
     )
-}
-
-fn build_codex_launch_args(fast_mode: bool, mode: &SessionMode) -> Vec<String> {
-    let mut args = vec!["app-server".to_string()];
-    if fast_mode {
-        args.push("-c".to_string());
-        args.push("service_tier=\"fast\"".to_string());
-    }
-    if matches!(mode, SessionMode::FullAccess) {
-        args.push("-c".to_string());
-        args.push("approval_policy=\"never\"".to_string());
-        args.push("-c".to_string());
-        args.push("sandbox_mode=\"danger-full-access\"".to_string());
-    }
-    args
-}
-
-fn build_codex_thread_start_params(
-    cfg: &SessionLaunchConfig,
-    approval_policy: &str,
-    start_sandbox: &str,
-    inner_config: &serde_json::Map<String, Value>,
-) -> Value {
-    let mut params = json!({
-        "cwd": cfg.cwd.to_string_lossy(),
-        "approvalPolicy": approval_policy,
-        "sandbox": start_sandbox,
-        "approvalsReviewer": "user",
-        "ephemeral": false
-    });
-    if let Some(ref m) = cfg.model {
-        params["model"] = Value::String(m.clone());
-    }
-    if cfg.fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
-    }
-    if !inner_config.is_empty() {
-        params["config"] = Value::Object(inner_config.clone());
-    }
-    params
-}
-
-fn build_codex_thread_resume_params(
-    tid: &str,
-    model: Option<&str>,
-    fast_mode: bool,
-    approval_policy: &str,
-    start_sandbox: &str,
-    inner_config: &serde_json::Map<String, Value>,
-) -> Value {
-    let mut params = json!({
-        "threadId": tid,
-        "excludeTurns": true,
-        "approvalPolicy": approval_policy,
-        "sandbox": start_sandbox,
-        "approvalsReviewer": "user"
-    });
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-        params["model"] = Value::String(m.to_string());
-    }
-    if fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
-    }
-    if !inner_config.is_empty() {
-        params["config"] = Value::Object(inner_config.clone());
-    }
-    params
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_codex_turn_start_params(
-    cfg: &SessionLaunchConfig,
-    thread_id: &str,
-    mode: &SessionMode,
-    explicit_default_collaboration_mode: bool,
-    resolved_model: &Option<String>,
-    current_effort: Option<ReasoningEffort>,
-    fast_mode: bool,
-    service_tier_explicitly_controlled: bool,
-    input_items: Value,
-) -> Value {
-    let strict_tool_gating = cfg
-        .extra_env
-        .get("ORBIT_STRICT_TOOL_GATING")
-        .is_some_and(|v| v == "1");
-    let (pol, sandbox_policy) = codex_turn_policies(mode, &cfg.extra_dirs, strict_tool_gating);
-    let mut params = json!({
-        "threadId": thread_id,
-        "input": input_items,
-        "cwd": cfg.cwd.to_string_lossy(),
-        "approvalPolicy": pol,
-        "approvalsReviewer": "user",
-        "sandboxPolicy": sandbox_policy
-    });
-    let clean_model = resolved_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let eff_str = current_effort.map(|eff| match eff {
-        ReasoningEffort::Off => "none",
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-        ReasoningEffort::Ultra => "ultra",
-    });
-    if let Some(m) = clean_model {
-        params["model"] = Value::String(m.to_string());
-    }
-    if let Some(s) = eff_str {
-        params["effort"] = Value::String(s.to_string());
-    }
-    if fast_mode {
-        params["serviceTier"] = Value::String("fast".to_string());
-    } else if service_tier_explicitly_controlled {
-        // Codex app-server uses three-state `Option<Option<ServiceTier>>`:
-        // explicit `null` clears `-c service_tier="fast"` / thread / user config.
-        params["serviceTier"] = Value::Null;
-    }
-    // Codex app-server schema requires `CollaborationMode.settings.model` to be a non-empty string.
-    // In Plan mode, emit `collaborationMode: "plan"`. When exiting Plan mode into Default/build,
-    // explicitly emit `collaborationMode: "default"` so Codex does not inherit Plan mode from the
-    // previous turn on the thread.
-    if let Some(m) = clean_model
-        && (matches!(mode, SessionMode::Plan) || explicit_default_collaboration_mode)
-    {
-        let mut settings = serde_json::Map::new();
-        settings.insert("model".to_string(), Value::String(m.to_string()));
-        if let Some(s) = eff_str {
-            settings.insert("reasoning_effort".to_string(), Value::String(s.to_string()));
-        }
-        let collab_mode = if matches!(mode, SessionMode::Plan) {
-            "plan"
-        } else {
-            "default"
-        };
-        params["collaborationMode"] = json!({
-            "mode": collab_mode,
-            "settings": Value::Object(settings)
-        });
-    }
-    params
 }
 
 pub async fn spawn_codex_session(
@@ -907,17 +769,10 @@ async fn run_codex_actor_with_readiness(
     let mut inject_handoff_on_next_prompt = false;
     let pending_handoff_context = cfg.fallback_handoff_context.clone();
 
-    let strict_tool_gating = cfg
-        .extra_env
-        .get("ORBIT_STRICT_TOOL_GATING")
-        .is_some_and(|v| v == "1");
-
     let (thread_id, resolved_model) = if is_reattached && let Some(ref tid) = cfg.resume_session_id
     {
         (tid.clone(), cfg.model.clone())
     } else {
-        // Start or resume thread (injecting Orbit MCP server into `config.mcp_servers`)
-        let (approval_policy, start_sandbox) = codex_thread_mode_strings(&mode, strict_tool_gating);
         let mut next_i64 = next_id as i64;
         let thread_req_id = match rpc_registry.reserve_rpc_id(&mut next_i64).await {
             Ok(allocated) => {
@@ -938,91 +793,6 @@ async fn run_codex_actor_with_readiness(
             }
         };
 
-        let mut inner_config = serde_json::Map::new();
-        if let Some(ref mcp) = cfg.mcp_spec {
-            inner_config.insert(
-                "mcp_servers".into(),
-                json!({
-                    mcp.server_name.clone(): {
-                        "url": mcp.http_url,
-                        "http_headers": {
-                            "Authorization": format!("Bearer {}", mcp.bearer_token)
-                        },
-                        "tool_timeout_sec": 120
-                    }
-                }),
-            );
-        }
-        if let Some(ref sys_append) = cfg.system_prompt_append
-            && !sys_append.trim().is_empty()
-        {
-            inner_config.insert(
-                "developer_instructions".into(),
-                Value::String(sys_append.clone()),
-            );
-        }
-
-        enum CodexThreadOpenMode<'a> {
-            Start,
-            Resume(&'a str),
-            Fork(&'a str),
-        }
-
-        let build_open_msg = |req_id: u64, open_mode: CodexThreadOpenMode<'_>| match open_mode {
-            CodexThreadOpenMode::Fork(tid) => {
-                let mut params = json!({
-                    "threadId": tid,
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "approvalPolicy": approval_policy,
-                    "sandbox": start_sandbox,
-                    "approvalsReviewer": "user",
-                    "ephemeral": false
-                });
-                if let Some(ref m) = cfg.model {
-                    params["model"] = Value::String(m.clone());
-                }
-                if cfg.fast_mode {
-                    params["serviceTier"] = Value::String("fast".to_string());
-                }
-                if !inner_config.is_empty() {
-                    params["config"] = Value::Object(inner_config.clone());
-                }
-                json!({
-                    "id": req_id,
-                    "method": "thread/fork",
-                    "params": params
-                })
-            }
-            CodexThreadOpenMode::Resume(tid) => {
-                let params = build_codex_thread_resume_params(
-                    tid,
-                    cfg.model.as_deref(),
-                    cfg.fast_mode,
-                    approval_policy,
-                    start_sandbox,
-                    &inner_config,
-                );
-                json!({
-                    "id": req_id,
-                    "method": "thread/resume",
-                    "params": params
-                })
-            }
-            CodexThreadOpenMode::Start => {
-                let params = build_codex_thread_start_params(
-                    &cfg,
-                    approval_policy,
-                    start_sandbox,
-                    &inner_config,
-                );
-                json!({
-                    "id": req_id,
-                    "method": "thread/start",
-                    "params": params
-                })
-            }
-        };
-
         let initial_open = if let Some(ref fork_tid) = cfg.fork_from_session_id {
             CodexThreadOpenMode::Fork(fork_tid.as_str())
         } else if let Some(ref resume_tid) = cfg.resume_session_id {
@@ -1031,7 +801,7 @@ async fn run_codex_actor_with_readiness(
             CodexThreadOpenMode::Start
         };
 
-        let start_msg = build_open_msg(thread_req_id, initial_open);
+        let start_msg = build_codex_thread_open(&cfg, thread_req_id, initial_open);
         if let Err(err) = shim.write_stdin_line(start_msg.to_string()).await {
             let _ = evt_tx
                 .send(DriverEvent::StatusChanged(AgentStatus::Error {
@@ -1107,7 +877,8 @@ async fn run_codex_actor_with_readiness(
                         return;
                     }
                 };
-                let fallback_msg = build_open_msg(fallback_id, CodexThreadOpenMode::Start);
+                let fallback_msg =
+                    build_codex_thread_open(&cfg, fallback_id, CodexThreadOpenMode::Start);
                 if let Err(err) = shim.write_stdin_line(fallback_msg.to_string()).await {
                     let op_label = if is_fork { "fork" } else { "resume" };
                     let _ = evt_tx
@@ -2627,68 +2398,6 @@ async fn wait_codex_id_response(
             }
             _ => return Err("codex shim closed".into()),
         }
-    }
-}
-
-fn codex_thread_mode_strings(
-    mode: &SessionMode,
-    strict_tool_gating: bool,
-) -> (&'static str, &'static str) {
-    match mode {
-        SessionMode::FullAccess => ("never", "danger-full-access"),
-        SessionMode::Plan => ("on-request", "read-only"),
-        // Auto (Guardian) keeps approval policy `on-request` (or `untrusted` when Orbit Deny
-        // rules / PreToolUse hooks must intercept built-in safe shell commands) so Orbit's
-        // daemon classifies requests.
-        SessionMode::Auto => (
-            if strict_tool_gating {
-                "untrusted"
-            } else {
-                "on-request"
-            },
-            "workspace-write",
-        ),
-        _ => (
-            if strict_tool_gating {
-                "untrusted"
-            } else {
-                "on-request"
-            },
-            "workspace-write",
-        ),
-    }
-}
-
-fn codex_turn_policies(
-    mode: &SessionMode,
-    extra_dirs: &[PathBuf],
-    strict_tool_gating: bool,
-) -> (&'static str, Value) {
-    let writable_roots: Vec<String> = extra_dirs
-        .iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
-    let policy_str = if strict_tool_gating {
-        "untrusted"
-    } else {
-        "on-request"
-    };
-    match mode {
-        SessionMode::FullAccess => ("never", json!({ "type": "dangerFullAccess" })),
-        SessionMode::Plan => ("on-request", json!({ "type": "readOnly" })),
-        SessionMode::Auto
-        | SessionMode::Default
-        | SessionMode::AcceptEdits
-        | SessionMode::Custom(_) => (
-            policy_str,
-            json!({
-                "type": "workspaceWrite",
-                "networkAccess": false,
-                "writableRoots": writable_roots,
-                "excludeSlashTmp": false,
-                "excludeTmpdirEnvVar": false
-            }),
-        ),
     }
 }
 
@@ -5469,117 +5178,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn launch_args_and_rpc_params_respect_fast_mode() {
-        assert_eq!(
-            build_codex_launch_args(false, &SessionMode::AcceptEdits),
-            vec!["app-server"]
-        );
-        assert_eq!(
-            build_codex_launch_args(true, &SessionMode::AcceptEdits),
-            vec!["app-server", "-c", "service_tier=\"fast\""]
-        );
-        assert_eq!(
-            build_codex_launch_args(false, &SessionMode::FullAccess),
-            vec![
-                "app-server",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "sandbox_mode=\"danger-full-access\"",
-            ]
-        );
-
-        let empty_cfg = serde_json::Map::new();
-        let off_thread = build_codex_thread_start_params(
-            &sample_cfg(false),
-            "on-request",
-            "workspace-write",
-            &empty_cfg,
-        );
-        assert!(off_thread.get("serviceTier").is_none());
-        assert!(off_thread.get("service_tier").is_none());
-
-        let on_thread = build_codex_thread_start_params(
-            &sample_cfg(true),
-            "on-request",
-            "workspace-write",
-            &empty_cfg,
-        );
-        assert_eq!(on_thread["serviceTier"], json!("fast"));
-        assert!(on_thread.get("service_tier").is_none());
-
-        let resume_off = build_codex_thread_resume_params(
-            "thr_old",
-            None,
-            false,
-            "on-request",
-            "workspace-write",
-            &empty_cfg,
-        );
-        assert!(resume_off.get("model").is_none());
-        assert!(resume_off.get("serviceTier").is_none());
-        assert_eq!(resume_off["approvalPolicy"], json!("on-request"));
-        assert_eq!(resume_off["sandbox"], json!("workspace-write"));
-        let resume_on = build_codex_thread_resume_params(
-            "thr_old",
-            Some("gpt-6.1-terra"),
-            true,
-            "never",
-            "danger-full-access",
-            &empty_cfg,
-        );
-        assert_eq!(resume_on["model"], json!("gpt-6.1-terra"));
-        assert_eq!(resume_on["serviceTier"], json!("fast"));
-        assert_eq!(resume_on["approvalPolicy"], json!("never"));
-        assert_eq!(resume_on["sandbox"], json!("danger-full-access"));
-
-        let cfg = sample_cfg(false);
-        let turn_uncontrolled_off = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::AcceptEdits,
-            false,
-            &Some("gpt-5.4".into()),
-            Some(ReasoningEffort::High),
-            false,
-            false,
-            json!([]),
-        );
-        assert!(turn_uncontrolled_off.get("serviceTier").is_none());
-
-        let turn_on = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::AcceptEdits,
-            false,
-            &Some("gpt-5.4".into()),
-            Some(ReasoningEffort::High),
-            true,
-            true,
-            json!([]),
-        );
-        assert_eq!(turn_on["serviceTier"], json!("fast"));
-
-        let turn_explicit_reset = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::AcceptEdits,
-            false,
-            &Some("gpt-5.4".into()),
-            Some(ReasoningEffort::High),
-            false,
-            true,
-            json!([]),
-        );
-        assert_eq!(
-            turn_explicit_reset
-                .as_object()
-                .expect("object")
-                .get("serviceTier"),
-            Some(&Value::Null)
-        );
-    }
+    mod launch;
 
     #[test]
     fn codex_catalog_marks_gpt5_and_codex_models_as_fast_capable() {
@@ -6009,140 +5608,6 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
-    }
-
-    #[test]
-    fn codex_plan_mode_turn_start_params_require_model_and_include_effort() {
-        let cfg = SessionLaunchConfig {
-            sandbox: None,
-            egress_proxy_url: None,
-            agent_id: "ag_plan".into(),
-            provider: ProviderKind::Codex,
-            executable: PathBuf::from("/bin/true"),
-            orbit_exe: PathBuf::from("/bin/true"),
-            shim_socket: PathBuf::from("/tmp/plan.sock"),
-            runtime_dir: std::env::temp_dir(),
-            cwd: PathBuf::from("/tmp/repo"),
-            extra_dirs: vec![],
-            attachments_dir: None,
-            model: Some("gpt-5.4".into()),
-            effort: Some(ReasoningEffort::High),
-            fast_mode: false,
-            mode: SessionMode::Plan,
-            resume_session_id: None,
-            fork_from_session_id: None,
-            native_fork_only: false,
-            mcp_spec: None,
-            system_prompt_append: None,
-            extra_env: HashMap::new(),
-            reattach_existing_shim: false,
-            shim_after_seq: None,
-            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
-            persisted_active_turn_id: None,
-            persisted_turn_step_seq: 0,
-            persisted_open_assistant_segments: vec![],
-            persisted_deferred_prompts: vec![],
-            persisted_settled_turn_ids: Default::default(),
-            persisted_reattach_state: Default::default(),
-            fallback_handoff_context: None,
-            persisted_running_bg_tasks: vec![],
-            persisted_bg_wait: false,
-            persisted_initializing: false,
-            acp_agent_id: None,
-            acp_spec: None,
-        };
-
-        // With model + effort: collaborationMode includes required `settings.model` + `reasoning_effort`
-        let with_model = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::Plan,
-            false,
-            &Some("gpt-5.4".to_string()),
-            Some(ReasoningEffort::High),
-            false,
-            false,
-            json!([]),
-        );
-        assert_eq!(with_model["collaborationMode"]["mode"], json!("plan"));
-        assert_eq!(
-            with_model["collaborationMode"]["settings"]["model"],
-            json!("gpt-5.4")
-        );
-        assert_eq!(
-            with_model["collaborationMode"]["settings"]["reasoning_effort"],
-            json!("high")
-        );
-        assert_eq!(with_model["sandboxPolicy"]["type"], json!("readOnly"));
-
-        // Exiting Plan mode -> Default MUST explicitly emit `collaborationMode: "default"` so
-        // Codex app-server does not keep the thread stuck in Plan collaboration mode.
-        let exiting_plan = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::Default,
-            true,
-            &Some("gpt-5.4".to_string()),
-            Some(ReasoningEffort::High),
-            false,
-            false,
-            json!([]),
-        );
-        assert_eq!(exiting_plan["collaborationMode"]["mode"], json!("default"));
-        assert_eq!(
-            exiting_plan["collaborationMode"]["settings"]["model"],
-            json!("gpt-5.4")
-        );
-        assert_eq!(
-            exiting_plan["collaborationMode"]["settings"]["reasoning_effort"],
-            json!("high")
-        );
-        assert_eq!(
-            exiting_plan["sandboxPolicy"]["type"],
-            json!("workspaceWrite")
-        );
-
-        // With model but no effort: omits `reasoning_effort`, keeps `model`
-        let with_model_no_effort = build_codex_turn_start_params(
-            &cfg,
-            "thr_1",
-            &SessionMode::Plan,
-            false,
-            &Some("gpt-5.4".to_string()),
-            None,
-            false,
-            false,
-            json!([]),
-        );
-        assert_eq!(
-            with_model_no_effort["collaborationMode"]["settings"]["model"],
-            json!("gpt-5.4")
-        );
-        assert!(
-            with_model_no_effort["collaborationMode"]["settings"]
-                .get("reasoning_effort")
-                .is_none()
-        );
-
-        // Without model (None or empty): omit `collaborationMode` so app-server never rejects with missing `model`
-        for empty_model in [None, Some(String::new()), Some("   ".to_string())] {
-            let without_model = build_codex_turn_start_params(
-                &cfg,
-                "thr_1",
-                &SessionMode::Plan,
-                false,
-                &empty_model,
-                Some(ReasoningEffort::Medium),
-                false,
-                false,
-                json!([]),
-            );
-            assert!(
-                without_model.get("collaborationMode").is_none(),
-                "must omit collaborationMode when model is unset/empty"
-            );
-            assert_eq!(without_model["sandboxPolicy"]["type"], json!("readOnly"));
-        }
     }
 
     #[cfg(unix)]

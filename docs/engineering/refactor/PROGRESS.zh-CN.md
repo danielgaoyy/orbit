@@ -341,3 +341,27 @@ Claude 主文件从 10,252 行缩到 8,929 行。独立模块负责模型累计�
 
 - Nightly 现有参数实际运行 0 项、忽略 1 项。显式 `--ignored --nocapture` 并用 `ORBIT_STRESS_BIN` 指向上述 release 产物后实际运行 1 项。基线停在第 506 行的双主机连接，第一里程碑一次停在第 367 行的 Relay 启动，重跑到第 6 阶段的远程工作区创建时受限 Mesh 拒绝操作。第 7–15 阶段未完成。先核对测试夹具与现有授权契约，保留断言和产品权限边界。
 - 单独 compile 工作流内嵌 Python 的第 142–218 行，`nonlocal deleted, freed` 无外层绑定触发 SyntaxError。未执行任何远端缓存操作。分开跟进。
+
+## 接手批次十一 · Codex 启动和请求组装
+
+Actor 继续负责重接、RPC 编号预留、写入和异常回退。启动参数、线程请求和每轮请求归入 requests。新建和分叉共享 cwd、ephemeral 和模型值，恢复保留 excludeTurns 及空白过滤。审批策略共用一个判断，每轮读取当前模式。启动配置只构造本次需要的值，避免克隆整份 MCP 映射。线程沙箱字符串与每轮沙箱对象分别编码。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `dbcdf2343c11bcb1799a290c962741f6503b9df0` | 1–1529、2592–2923、4787–4852、5210–5245、5417–5586、6014–6149、8330–8440 | 启动锁、握手、重接和队列、回退、控制和 prompt 回执、模型目录入口与测试 |
+| `crates/orbit-providers/src/driver/types.rs` | `e1edbc7a1813b9009f04fcf658412d7c5d725428` | 1–150 | cfg、分叉、启动和持久化状态 |
+| `crates/orbit-providers/src/driver/mod.rs` | `d12374cc0607aceb3028eef4bd462e343f084e22` | 1–28 | 公共导出 |
+| `crates/orbit-providers/src/claude.rs` | `684d046b44b5499584d584e4cac12e53c067c8e9` | 331–398 | 平行启动路径 |
+| `crates/orbit-protocol/src/agent.rs` | `dfdb7bb4044a7d15a63c37c2c8aca9d44a03ef0c` | 244–338 | 模式和推理强度 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 2281–2318、2919–2965 | 分叉入口和原生快照 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `899eee46c02e34447e8d4aef4c03b4a7f47a45d9` | 12640–12695 | 回退与编号测试夹具 |
+| `crates/orbit-cli/tests/common/mocks.rs` | `a2478768aa55c8709d4a067705f2077dddc8f1d6` | 618–683 | 模拟启动与恢复 |
+| `crates/orbit-providers/Cargo.toml` | `c804bf5da45d3c02eba4cb532a0d1d36b64cd5e0` | 1–25 | 依赖 |
+| `crates/orbit-providers/src/codex.rs` | `5c517cc9423e85ec908702467180818855d795c3` | 1–1526、2589–2919、4997–5062、5420–5455、5627–5796、6329–6464、8730–8840 | 与上述实读区间逐行字节相同的基线映射，排除中间新增行 |
+| `crates/orbit-providers/src/codex.rs` | `88173093cb3f4b462991675884e9788c70e44066` | 27–43、117–126、769–810、875–884、2399–2408、5178–5188、5609–5617 | 组装与回退调用、测试注册和迁出边界 |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | 启动、线程和每轮参数 |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `10ebd81d4fe8d297cc346f05308d4fd318d0c31e` | 1–227 | 迁移两项测试，补齐分叉和恢复 |
+
+- 临时测试探针在父版本和本批版本遍历 6 种模式 × 严格开关 × 快速开关 × 4 种模型值 × 有无模拟 MCP 与附加指令，逐组收集 start、resume、fork 及 serviceTier 两种控制状态的 turn。960 份 JSON 序列化后 cmp 一致，SHA-256 为 `ac2cd82203079701da24cc790f8012262688b696d817af399b246e7f2efd8a51`。未使用真实凭据。
+- 原 292 项 Provider 单测归一模块路径后均通过，新增一项通过。daemon R36 和 R37 两项通过。严格 workspace Clippy、格式与 diff 检查通过。主文件 9,338 → 8,803 行，新增 requests 202 和 launch 测试 227 行，运行时净减 87、测试净减 19，共净减 106 行。依赖与公共接口不变。
+- 目录探测与启动锁对空路径和非 UTF-8 路径的处理不同，保留现状待单独验证。其他 actor 命令与重接分支仍需续读。

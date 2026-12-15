@@ -2340,3 +2340,17 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/tests.rs` | `867a6ec3e0b4b91a174e1cb38db4be3f20944703` | 279–387 | 完整对象回读及后续收据、子任务测试 |
 
 逐条展开新 SQL 与旧版比对，三个查询仅空白不同。给原例补 ID 和列表的完整字段比较，保留名称忽略大小写断言。Clippy 首次指出测试中可省去一次 clone，移除后 Store 126 项及全目标 Clippy 严格检查通过。单次查询多一次短字符串格式化，未测配置加载延迟。
+
+## 接手批次一百二十二 · 定时任务、心跳和运行日志
+
+将计划生命周期与历史记录集中到 schedules。按 ID 与两类列表共用 17 列查询，保留完成状态过滤、运行状态兼容值和更新时已有 Mesh 范围。补充无范围更新、关联代理和工作区保留、级联删除的持久化验证。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1249–1463、2755–2802、3023–3040 | 原计划读写、字段回退和运行状态编解码 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 1–46、490–627 | Mesh 范围、计划目标与运行记录 |
+| `crates/orbit-store/src/orchestration.rs` | `48988bcd776b4acdb5f8c8591749192e58b560e2` | 9–23 | 入口及导入 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `dbcd46b9b7c5720833210cad4dece65b55ea8714` | 1–291 | 计划存取、运行历史和共用字段 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `ff6dbd809b609d4507b29fafcda63ecbd35f7b11` | 1–75 | 保留范围、完成过滤和运行日志测试 |
+
+三处 SELECT 展开后逐条核对仅空白不同，增加一次查询字符串构造。Store 128 项通过，全目标 Clippy 严格检查通过。心跳判断和清理仍会取回所有计划，下批继续核对。

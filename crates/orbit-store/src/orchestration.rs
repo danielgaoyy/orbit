@@ -9,17 +9,16 @@
 mod finish_subscriptions;
 mod mesh;
 mod profiles;
+mod schedules;
 mod schema;
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    AgentStatus, AgentSummary, AttentionState, MeshScope, ProviderSubagentDescriptor,
-    ProviderSubagentEvent, ProviderSubagentStatus, ReasoningEffort, ScheduleKind,
-    ScheduleRunRecord, ScheduleRunStatus, ScheduleSpec, ScheduleStatus, ScheduleTarget,
-    SessionMode, TimelinePayload, ToolCallDetail, ToolCallStatus, WorkspaceSetupStatus,
-    WorkspaceSummary,
+    AgentStatus, AgentSummary, AttentionState, ProviderSubagentDescriptor, ProviderSubagentEvent,
+    ProviderSubagentStatus, ReasoningEffort, SessionMode, TimelinePayload, ToolCallDetail,
+    ToolCallStatus, WorkspaceSetupStatus, WorkspaceSummary,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -613,221 +612,6 @@ impl OrbitStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    // --- Schedules & Heartbeats ---
-
-    pub fn upsert_schedule(&self, sched: &ScheduleSpec) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let kind_str = match sched.kind {
-            ScheduleKind::Schedule => "schedule",
-            ScheduleKind::Heartbeat => "heartbeat",
-        };
-        let status_str = match sched.status {
-            ScheduleStatus::Active => "active",
-            ScheduleStatus::Paused => "paused",
-            ScheduleStatus::Completed => "completed",
-        };
-        let target_json = serde_json::to_string(&sched.target)?;
-        let mesh_scope_json = sched
-            .mesh_scope
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        conn.execute(
-            "INSERT INTO schedules (
-                schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
-                max_runs, run_count, expires_at, last_run_at, next_run_at,
-                created_by_agent, created_at, updated_at, mesh_scope_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT(schedule_id) DO UPDATE SET
-                name = excluded.name,
-                cron_expr = excluded.cron_expr,
-                timezone = excluded.timezone,
-                prompt = excluded.prompt,
-                status = excluded.status,
-                target_json = excluded.target_json,
-                max_runs = excluded.max_runs,
-                run_count = excluded.run_count,
-                expires_at = excluded.expires_at,
-                last_run_at = excluded.last_run_at,
-                next_run_at = excluded.next_run_at,
-                updated_at = excluded.updated_at,
-                mesh_scope_json = COALESCE(excluded.mesh_scope_json, schedules.mesh_scope_json)",
-            params![
-                sched.schedule_id,
-                kind_str,
-                sched.name,
-                sched.cron_expr,
-                sched.timezone,
-                sched.prompt,
-                status_str,
-                target_json,
-                sched.max_runs.map(i64::from),
-                i64::from(sched.run_count),
-                sched.expires_at.map(|t| t.to_rfc3339()),
-                sched.last_run_at.map(|t| t.to_rfc3339()),
-                sched.next_run_at.map(|t| t.to_rfc3339()),
-                sched.created_by_agent,
-                sched.created_at.to_rfc3339(),
-                sched.updated_at.to_rfc3339(),
-                mesh_scope_json,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_schedule(&self, schedule_id: &str) -> Result<Option<ScheduleSpec>, StoreError> {
-        let conn = self.read_conn()?;
-        conn.query_row(
-            "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
-                    max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at, mesh_scope_json
-             FROM schedules WHERE schedule_id = ?1",
-            params![schedule_id],
-            map_schedule_row,
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
-    pub fn list_schedules(&self, include_completed: bool) -> Result<Vec<ScheduleSpec>, StoreError> {
-        let conn = self.read_conn()?;
-        let sql = if include_completed {
-            "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
-                    max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at, mesh_scope_json
-             FROM schedules ORDER BY created_at DESC"
-        } else {
-            "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
-                    max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at, mesh_scope_json
-             FROM schedules WHERE status != 'completed' ORDER BY created_at DESC"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map([], map_schedule_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn delete_schedule(&self, schedule_id: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        conn.execute(
-            "DELETE FROM schedules WHERE schedule_id = ?1",
-            params![schedule_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_heartbeats_for_agent(&self, agent_id: &str) -> Result<Vec<String>, StoreError> {
-        let all = self.list_schedules(true)?;
-        let mut removed = Vec::new();
-        for s in all {
-            if s.kind == ScheduleKind::Heartbeat
-                && matches!(&s.target, ScheduleTarget::ExistingAgent { agent_id: aid } if aid == agent_id)
-            {
-                self.delete_schedule(&s.schedule_id)?;
-                removed.push(s.schedule_id);
-            }
-        }
-        Ok(removed)
-    }
-
-    pub fn has_active_heartbeats_for_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
-        let active = self.list_schedules(false)?;
-        Ok(active.iter().any(|s| {
-            s.kind == ScheduleKind::Heartbeat
-                && s.status == ScheduleStatus::Active
-                && matches!(&s.target, ScheduleTarget::ExistingAgent { agent_id: aid } if aid == agent_id)
-        }))
-    }
-
-    pub fn insert_schedule_run(&self, run: &ScheduleRunRecord) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let status_str = schedule_run_status_str(run.status);
-        conn.execute(
-            "INSERT INTO schedule_runs (
-                run_id, schedule_id, agent_id, workspace_id, status,
-                summary, error, started_at, finished_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                run.run_id,
-                run.schedule_id,
-                run.agent_id,
-                run.workspace_id,
-                status_str,
-                run.summary,
-                run.error,
-                run.started_at.to_rfc3339(),
-                run.finished_at.map(|t| t.to_rfc3339()),
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn finish_schedule_run(
-        &self,
-        run_id: &str,
-        status: ScheduleRunStatus,
-        agent_id: Option<&str>,
-        workspace_id: Option<&str>,
-        summary: Option<&str>,
-        error: Option<&str>,
-    ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let status_str = schedule_run_status_str(status);
-        conn.execute(
-            "UPDATE schedule_runs
-             SET status = ?1,
-                 agent_id = COALESCE(?2, agent_id),
-                 workspace_id = COALESCE(?3, workspace_id),
-                 summary = COALESCE(?4, summary),
-                 error = COALESCE(?5, error),
-                 finished_at = ?6
-             WHERE run_id = ?7",
-            params![
-                status_str,
-                agent_id,
-                workspace_id,
-                summary,
-                error,
-                Utc::now().to_rfc3339(),
-                run_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_schedule_runs(
-        &self,
-        schedule_id: &str,
-        limit: usize,
-    ) -> Result<Vec<ScheduleRunRecord>, StoreError> {
-        let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT run_id, schedule_id, agent_id, workspace_id, status,
-                    summary, error, started_at, finished_at
-             FROM schedule_runs
-             WHERE schedule_id = ?1
-             ORDER BY started_at DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![schedule_id, limit as i64], |row| {
-            let status_s: String = row.get(4)?;
-            let started_s: String = row.get(7)?;
-            let finished_opt: Option<String> = row.get(8)?;
-            Ok(ScheduleRunRecord {
-                run_id: row.get(0)?,
-                schedule_id: row.get(1)?,
-                agent_id: row.get(2)?,
-                workspace_id: row.get(3)?,
-                status: parse_schedule_run_status(&status_s),
-                summary: row.get(5)?,
-                error: row.get(6)?,
-                started_at: parse_ts(&started_s),
-                finished_at: finished_opt.as_deref().map(parse_ts),
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     // --- Idempotency Receipts ---
@@ -1645,54 +1429,6 @@ impl OrbitStore {
     }
 }
 
-fn map_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleSpec> {
-    let kind_s: String = row.get(1)?;
-    let status_s: String = row.get(6)?;
-    let target_s: String = row.get(7)?;
-    let max_runs_opt: Option<i64> = row.get(8)?;
-    let run_count: i64 = row.get(9)?;
-    let expires_opt: Option<String> = row.get(10)?;
-    let last_run_opt: Option<String> = row.get(11)?;
-    let next_run_opt: Option<String> = row.get(12)?;
-    let created_s: String = row.get(14)?;
-    let updated_s: String = row.get(15)?;
-    let mesh_scope_opt: Option<String> = row.get(16)?;
-    let target: ScheduleTarget =
-        serde_json::from_str(&target_s).unwrap_or_else(|_| ScheduleTarget::ExistingAgent {
-            agent_id: String::new(),
-        });
-    let mesh_scope = mesh_scope_opt
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<MeshScope>(s).ok());
-    Ok(ScheduleSpec {
-        schedule_id: row.get(0)?,
-        kind: if kind_s == "heartbeat" {
-            ScheduleKind::Heartbeat
-        } else {
-            ScheduleKind::Schedule
-        },
-        name: row.get(2)?,
-        cron_expr: row.get(3)?,
-        timezone: row.get(4)?,
-        prompt: row.get(5)?,
-        status: match status_s.as_str() {
-            "paused" => ScheduleStatus::Paused,
-            "completed" => ScheduleStatus::Completed,
-            _ => ScheduleStatus::Active,
-        },
-        target,
-        max_runs: max_runs_opt.map(|v| v.max(0) as u32),
-        run_count: run_count.max(0) as u32,
-        expires_at: expires_opt.as_deref().map(parse_ts),
-        last_run_at: last_run_opt.as_deref().map(parse_ts),
-        next_run_at: next_run_opt.as_deref().map(parse_ts),
-        created_by_agent: row.get(13)?,
-        mesh_scope,
-        created_at: parse_ts(&created_s),
-        updated_at: parse_ts(&updated_s),
-    })
-}
-
 fn provider_subagent_dedupe_key(payload: &TimelinePayload) -> Option<String> {
     match payload {
         TimelinePayload::AssistantThinking { item_id, .. } if !item_id.is_empty() => {
@@ -1858,24 +1594,6 @@ fn find_pre_upgrade_replayed_notice_in_tx(
         Ok(Some(found))
     } else {
         Ok(None)
-    }
-}
-
-fn schedule_run_status_str(status: ScheduleRunStatus) -> &'static str {
-    match status {
-        ScheduleRunStatus::Running => "running",
-        ScheduleRunStatus::Succeeded => "succeeded",
-        ScheduleRunStatus::Failed => "failed",
-        ScheduleRunStatus::Skipped => "skipped",
-    }
-}
-
-fn parse_schedule_run_status(s: &str) -> ScheduleRunStatus {
-    match s {
-        "succeeded" => ScheduleRunStatus::Succeeded,
-        "failed" => ScheduleRunStatus::Failed,
-        "skipped" => ScheduleRunStatus::Skipped,
-        _ => ScheduleRunStatus::Running,
     }
 }
 

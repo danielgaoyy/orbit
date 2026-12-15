@@ -1694,6 +1694,81 @@ it("never inherits another host's agent for detached terminal files", () => {
   assert.equal(tab?.agentId, null);
 });
 
+it("rejects home resolution after A → B and A → B → A even with identical directories", async () => {
+  const { orbitActions, getOrbitState } = await server.ssrLoadModule("/src/state/orbit-store.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const { resolveHostHomeDir, writeTerminalInput, startTerminal } = orbitIpc;
+  const tabs = ["a", "b"].map((key, i) => ({
+    key, hostId: "host-a", terminalId: key, slot: i + 1, title: "sh", cwd: "/home/user",
+  }));
+  const state = makeBaseState({ terminalTabs: tabs, activeTerminalTabKey: "a" });
+  state.hostDetails["host-a"].terminals = tabs.map(t => ({ terminal_id: t.key, cwd: t.cwd } as never));
+  Object.assign(getOrbitState(), state);
+  let writes = 0;
+  let starts = 0;
+  try {
+    orbitIpc.writeTerminalInput = async () => { writes++; };
+    orbitIpc.startTerminal = async () => { starts++; };
+    for (const back of [false, true]) {
+      orbitActions.setActiveTerminalTab("a");
+      const epoch = orbitActions.getTerminalInputEpoch();
+      const composer = orbitActions.getInputScopeEpoch();
+      let finish!: (home: string) => void;
+      orbitIpc.resolveHostHomeDir = () => new Promise<string>(resolve => { finish = resolve; });
+      const pending = orbitActions.runCommandInTerminal("pwd", { cwd: "~" });
+      orbitActions.setActiveTerminalTab("b");
+      assert.equal(orbitActions.getTerminalInputEpoch(), epoch + 1);
+      if (back) {
+        orbitActions.setActiveTerminalTab("a");
+        assert.equal(orbitActions.getTerminalInputEpoch(), epoch + 2);
+      }
+      assert.equal(orbitActions.getInputScopeEpoch(), composer);
+      finish("/home/user");
+      assert.equal(await pending, false);
+      assert.equal(writes, 0);
+      assert.equal(starts, 0);
+    }
+  } finally {
+    Object.assign(orbitIpc, { resolveHostHomeDir, writeTerminalInput, startTerminal });
+  }
+});
+
+it("preserves pending and detached slots when native attachment runs out of slots", async () => {
+  const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const calls: string[] = [];
+  const toasts: string[] = [];
+  const tab = { key: "a", hostId: "host-a", terminalId: "a", slot: 1, title: "sh", cwd: "/" };
+  const state = makeBaseState({ activeTerminalTabKey: "a", terminalTabs: [
+    tab, { ...tab, key: "pending", terminalId: null, slot: 2 },
+  ] });
+  const detachedTerminalIds = new Set(["host-a::other"]);
+  try {
+    Object.defineProperty(globalThis, "window", { configurable: true, value: {
+      __TAURI_INTERNALS__: { async invoke(command: string) {
+        calls.push(command);
+        if (command === "ensure_terminal_slot") throw Error("no available terminal slot");
+      } },
+    } });
+    const slice = createTerminalSlice({
+      detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => 1, isDisposed: () => false,
+      setState(update: (s: OrbitUiState) => OrbitUiState) { Object.assign(state, update(state)); },
+      notifyToast(message: string) { toasts.push(message); },
+      actions: { openTerminalTab() { assert.fail("opened unattached terminal"); } },
+    });
+    await slice.attachExistingTerminal("host-a", "other", "/", "sh");
+    assert.deepEqual(calls, ["ensure_terminal_slot"]);
+    assert.equal(state.activeTerminalTabKey, "a");
+    assert.deepEqual(state.terminalTabs.map(t => t.key), ["a", "pending"]);
+    assert.ok(detachedTerminalIds.has("host-a::other"));
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /Could not attach terminal.*no available terminal slot/);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
 it("keeps spawn requests separate and rechecks the confirmed shell before writing", async () => {
   const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
   const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
@@ -1715,7 +1790,7 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
     orbitIpc.startTerminal = async () => {};
     orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
     const slice = createTerminalSlice({
-      getState: () => state, isDisposed: () => false, getInputScopeEpoch: () => 1,
+      getState: () => state, isDisposed: () => false, getInputScopeEpoch: () => 1, getTerminalInputEpoch: () => 1,
       actions: { openTerminalTab() {} }, notifyToast(message: string) { toasts.push(message); },
     });
     const first = slice.runCommandInTerminal("first", { cwd: "/a" });
@@ -1750,7 +1825,7 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
     const starts: string[] = [];
     orbitIpc.startTerminal = async (_host: string, cwd: string) => { starts.push(cwd); };
     orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
-    for (const missing of [null, "", "relative", new Error("offline")]) {
+    for (const missing of [null, "", "/", "relative", new Error("offline")]) {
       orbitIpc.resolveHostHomeDir = async () => {
         if (missing instanceof Error) throw missing;
         return missing;
@@ -1851,7 +1926,7 @@ it("tracks pane, panel and terminal ownership even when React batches transition
   const state = makeBaseState({ activeTerminalTabKey: "tab",
     terminalTabs: [{ key: "tab", hostId: "host-a", terminalId: "one", slot: 1, title: "sh", cwd: "/" }] });
   assert.equal(terminalOwnerChanged(state, { ...state }), false);
-  for (const change of [{ activeTerminalTabKey: "other" }, { sidePanelOpen: !state.sidePanelOpen },
+  for (const change of [{ selectedHostId: "host-b" }, { activeTerminalTabKey: "other" }, { sidePanelOpen: !state.sidePanelOpen },
     { activeSidePanelTabId: "other" }, { terminalTabs: [{ ...state.terminalTabs[0], terminalId: "two" }] }]) {
     assert.equal(terminalOwnerChanged(state, { ...state, ...change }), true);
   }

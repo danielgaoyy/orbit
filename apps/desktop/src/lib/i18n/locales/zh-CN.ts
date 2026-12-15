@@ -76,6 +76,7 @@ export const zhCN: MessageDictionary = {
   "shell.cliAdded": "已安装到 {path}，并将 {dir} 添加到 PATH。",
   "shell.cliReady": "已安装到 {path}。PATH 已包含 {dir}。",
   "shell.cliRestart": "请打开新终端使用 orbit。",
+  "terminal.attachFailed": "无法连接终端。 {error}",
   "terminal.deliveryFailed": "终端输入失败。{error}",
   "shell.install": "将 orbit CLI 添加到 PATH",
   "shell.installed": "已添加到 PATH",

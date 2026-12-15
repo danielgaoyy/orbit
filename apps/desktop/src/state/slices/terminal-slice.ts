@@ -2,6 +2,7 @@ import { normalizeCommandLines, safeSingleCommand } from "@/lib/markdown-helpers
 import { canOfferDestination, isHomeRelative, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
 import { pasteForReview, queueTerminalWrite } from "../../lib/terminal-paste.ts";
 import {
+  isTauriRuntime,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { t as translateGlobal } from "@/lib/i18n";
@@ -70,11 +71,13 @@ function pruneSplitsForClosedTab(
 }
 
 export function terminalOwnerChanged(prev: OrbitUiState, next: OrbitUiState) {
-  if (prev.activeTerminalTabKey !== next.activeTerminalTabKey ||
+  if (prev.selectedHostId !== next.selectedHostId || prev.activeTerminalTabKey !== next.activeTerminalTabKey ||
       prev.activeSidePanelTabId !== next.activeSidePanelTabId || prev.sidePanelOpen !== next.sidePanelOpen) return true;
   if (prev.terminalTabs === next.terminalTabs) return false;
   const active = (s: OrbitUiState) => s.terminalTabs.find(tab => tab.key === s.activeTerminalTabKey);
-  return active(prev)?.terminalId !== active(next)?.terminalId;
+  const before = active(prev);
+  const after = active(next);
+  return before?.terminalId !== after?.terminalId || before?.hostId !== after?.hostId || before?.slot !== after?.slot;
 }
 
 export function createTerminalSlice(ctx: OrbitStoreContext) {
@@ -231,15 +234,20 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       const epoch = ctx.getInputScopeEpoch();
       if (execute && !safeSingleCommand(command)) return false;
       const cwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
+      const terminalEpoch = ctx.getTerminalInputEpoch();
+      const key = snap.activeTerminalTabKey;
+      const terminalId = snap.terminalTabs.find(tab => tab.key === key)?.terminalId;
       const home = isHomeRelative(cwd) ? await orbitIpc.resolveHostHomeDir(hostId).catch(() => null) : null;
       const current = getState();
       if (ctx.isDisposed() || ctx.getInputScopeEpoch() !== epoch || current.selectedHostId !== hostId) return false;
+      const active = current.terminalTabs.find(tab => tab.key === current.activeTerminalTabKey);
+      if (ctx.getTerminalInputEpoch() !== terminalEpoch || current.activeTerminalTabKey !== key ||
+          active?.terminalId !== terminalId) return false;
       const expectedCwd = resolveTerminalCwd(cwd, home);
       if (!expectedCwd) {
         notifyToast(translateGlobal("terminal.pasteUnavailable"));
         return false;
       }
-      const active = current.terminalTabs.find(tab => tab.key === current.activeTerminalTabKey);
       ctx.actions.openTerminalTab({ spawnIfEmpty: false });
       if (active?.terminalId && matchesDestination(active, hostId, active.terminalId, expectedCwd)) {
         return deliverCommand(hostId, active.terminalId, expectedCwd, payload, execute, epoch);
@@ -356,24 +364,40 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       preferredSlot?: number | null,
       source: SidePanelOpenSource = "user",
     ): Promise<void> {
-      detachedTerminalIds.delete(`${hostId}::${terminalId}`);
+      const detachedKey = `${hostId}::${terminalId}`;
       const existing = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
       );
       if (existing) {
+        detachedTerminalIds.delete(detachedKey);
         setState((s) => ({ ...s, activeTerminalTabKey: existing.key }));
         ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
         return;
       }
 
-      // Query Rust core for the authoritative slot bound to `terminalId` (reusing its existing slot
-      // or allocating a free slot across BOTH main-window tabs and open floating detached windows!)
-      // so reattaching one terminal can never steal a slot from another open detached window.
-      const coreSlot =
-        preferredSlot && preferredSlot >= 1
+      // Only native allocation knows about pending creations and detached windows.
+      const native = isTauriRuntime();
+      let coreSlot: number | null;
+      if (native) {
+        const epoch = ctx.getInputScopeEpoch();
+        try {
+          coreSlot = await orbitIpc.ensureTerminalSlot(hostId, terminalId);
+          if (!coreSlot || !Number.isInteger(coreSlot) || coreSlot < 1 || coreSlot > 255) {
+            throw new Error("Invalid terminal slot");
+          }
+        } catch (error) {
+          if (!ctx.isDisposed() && epoch === ctx.getInputScopeEpoch()) {
+            notifyToast(translateGlobal("terminal.attachFailed", { error: String(error) }));
+          }
+          return;
+        }
+      } else {
+        coreSlot = preferredSlot && preferredSlot >= 1
           ? preferredSlot
           : await orbitIpc.ensureTerminalSlot(hostId, terminalId).catch(() => null);
+      }
 
+      detachedTerminalIds.delete(detachedKey);
       // Re-check after async IPC in case a concurrent HostChanged event already inserted this tab
       const existingAfterResolve = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
@@ -412,7 +436,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         };
       });
       ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-      if (shouldDispatchLegacyAttach) {
+      if (!native && shouldDispatchLegacyAttach) {
         void orbitIpc.attachTerminal(hostId, terminalId, slot);
       }
     },

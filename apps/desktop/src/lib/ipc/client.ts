@@ -613,7 +613,10 @@ export const orbitIpc = {
   unsubscribeTerminalBinary: async (subscriptionId: string): Promise<void> => {
     if (transport() && subscriptionId) await invoke<void>("unsubscribe_terminal_binary", { subscriptionId });
   },
-  ensureTerminalSlot: (hostId: string, terminalId: string): Promise<number | null> => invokeNullable("ensure_terminal_slot", { hostId, terminalId }),
+  ensureTerminalSlot: (hostId: string, terminalId: string): Promise<number | null> =>
+    isTauriRuntime()
+      ? invokeRequired<number>("ensure_terminal_slot", { hostId, terminalId })
+      : invokeNullable("ensure_terminal_slot", { hostId, terminalId }),
   writeTerminalInput: (hostId: string, terminalId: string, data: string): Promise<void> => invokeRequired<void>("write_terminal_input", { hostId, terminalId, data }),
   sendTerminalInputSlot: (hostId: string, slot: number, data: string): Promise<void> => invokeRequired<void>("send_terminal_input_slot", { hostId, slot, data }),
   resizeTerminal: (hostId: string, cols: number, rows: number, terminalId?: string | null): Promise<void> =>

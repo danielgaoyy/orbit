@@ -94,3 +94,54 @@ async fn finishing_an_old_rpc_keeps_a_new_waiter_with_the_same_id() {
         Ok(WireMessage::Pong { ts_ms: 2 })
     ));
 }
+
+#[tokio::test]
+async fn a_full_outbound_queue_respects_the_rpc_deadline() {
+    let (_dir, manager, mut rx) = online_peer().await;
+    let id = Uuid::new_v4();
+    let mut first = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        list_models(&manager, Uuid::new_v4(), Duration::from_millis(20)),
+    )
+    .await
+    .expect("enqueue must be bounded by the RPC timeout");
+    assert!(
+        result
+            .expect_err("queue full")
+            .to_string()
+            .contains("timed out")
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::ListModels { request_id }) if request_id == id)
+    );
+    assert!(rx.try_recv().is_err());
+    let pending = Arc::clone(&manager.links.read().await["registration"].pending_rpcs);
+    assert_eq!(pending.len(), 1);
+    pending
+        .take(id)
+        .expect("first waiter")
+        .send(WireMessage::Pong { ts_ms: 3 })
+        .expect("first reply");
+    assert!(matches!(first.await, Ok(WireMessage::Pong { ts_ms: 3 })));
+}
+
+#[tokio::test]
+async fn closing_the_writer_or_timing_out_a_reply_releases_the_waiter() {
+    let (_dir, manager, rx) = online_peer().await;
+    let pending = Arc::clone(&manager.links.read().await["registration"].pending_rpcs);
+    let id = Uuid::new_v4();
+    let err = list_models(&manager, id, Duration::from_millis(20))
+        .await
+        .expect_err("no reply");
+    assert!(err.to_string().contains("timed out"));
+    assert_eq!(pending.len(), 0);
+
+    drop(rx);
+    let err = list_models(&manager, id, Duration::from_secs(1))
+        .await
+        .expect_err("writer gone");
+    assert!(err.to_string().contains("link closed"));
+    assert_eq!(pending.len(), 0);
+}

@@ -858,18 +858,18 @@ impl ConnectedHostsManager {
             anyhow::bail!("RPC to connected host `{target_host_id}` timed out before send");
         }
 
-        let mut rpc = pending_rpcs.register(request_id)?;
-        if tx.send(msg).await.is_err() {
-            anyhow::bail!("failed to send RPC to host `{target_host_id}`: link closed");
-        }
-
-        match tokio::time::timeout(remaining_timeout, &mut rpc.reply).await {
-            Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => {
-                anyhow::bail!("connected host `{target_host_id}` disconnected before replying");
-            }
-            Err(_) => anyhow::bail!("RPC to connected host `{target_host_id}` timed out"),
-        }
+        // A busy writer must not extend the budget already spent waiting for the link.
+        tokio::time::timeout(remaining_timeout, async {
+            let mut rpc = pending_rpcs.register(request_id)?;
+            tx.send(msg).await.map_err(|_| {
+                anyhow::anyhow!("failed to send RPC to host `{target_host_id}`: link closed")
+            })?;
+            (&mut rpc.reply).await.map_err(|_| {
+                anyhow::anyhow!("connected host `{target_host_id}` disconnected before replying")
+            })
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("RPC to connected host `{target_host_id}` timed out"))?
     }
 
     async fn restart_link_task(self: &Arc<Self>, row: StoredConnectedHost) {

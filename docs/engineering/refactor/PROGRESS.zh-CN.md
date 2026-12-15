@@ -2011,3 +2011,16 @@ Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控
 `cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 通过 14 项（含 3 个新用例），`git diff --check` 通过。队列满时发送阶段可超时滞留，已单独复现，下一批处理。
 
 此前 `c4751b99` 的四线程 Rust 整仓三次依次为 1,965/1/10、1,965/1/10、1,966/0/10（通过、失败、忽略）。前两次分别为场景 16 和 15 等待对端上线 10 秒超时，独立复验 3/3、1/1，编排整组 20/20。上线失败发生在 RPC 之前，根因仍未确认。
+
+## 接手批次九十九 · 将跨主机 RPC 入队纳入超时
+
+在 `5b1b078e` 用容量 1 的队列保留第一条消息，第二条调用预算为 20 ms，旧版 1 秒后仍未返回。沿用初始建链等待窗口，连接就绪后的剩余预算同时约束排队和收取回复。队列等待被取消时，消息不会在腾出容量后补发。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `0a7c197ded5df5cbcf8c64d55d36fcc175e221c2` | 846–874 | 原超时从发送完成后才开始 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `79e40b772bb31ea739fa9051839b129dbd6acb29` | 859–874 | 发送和回复共享剩余预算，分别报告写端关闭和断链 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `84248c941abdcab8e9c0446d023a344ec7ed087e` | 95–147 | 验证第一条请求仍能完成、超时请求没有补发、写端关闭及无回复清理 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 1427–1511 | 检查 Welcome 的主机信息来源和中继地址读写 |
+
+`cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 16 项通过，`git diff --check` 通过。生产路径 +12 / −12 行，测试 +51 行，无新增依赖或协议变更。下一批验证连接被替换时已经发出和等待入队的请求。

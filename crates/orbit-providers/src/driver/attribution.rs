@@ -2552,6 +2552,12 @@ pub async fn query_uncertain_prompt_ledger_state(
         }) => UncertainPromptLedgerState::Delivered {
             dispatched_after_seq,
         },
+        // Once the terminator is in progress, a fast reply can already be readable.
+        // Hold unbound frames until the write settles instead of assigning them to the prior turn.
+        Some(orbit_shim::ShimWriteStatus::InFlight {
+            terminator_started: true,
+            ..
+        }) => UncertainPromptLedgerState::Unknown,
         Some(orbit_shim::ShimWriteStatus::InFlight { .. }) => UncertainPromptLedgerState::InFlight,
         Some(orbit_shim::ShimWriteStatus::Failed { error }) => {
             UncertainPromptLedgerState::Failed(error)

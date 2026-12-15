@@ -86,6 +86,10 @@ pub enum ShimWriteStatus {
     InFlight {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<String>,
+        /// Set when the writer is about to release the NDJSON terminator. A reply can
+        /// arrive during this interval, before the pipe write receipt is recorded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminator_started: bool,
     },
     Delivered {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1974,9 +1978,10 @@ impl WriteIdempotencyLedger {
                 continue;
             }
             let status = match self.entries.get(key) {
-                Some(WriteLedgerSlot::InFlight { meta, .. }) => {
-                    ShimWriteStatus::InFlight { meta: meta.clone() }
-                }
+                Some(WriteLedgerSlot::InFlight { meta, .. }) => ShimWriteStatus::InFlight {
+                    meta: meta.clone(),
+                    terminator_started: false,
+                },
                 Some(WriteLedgerSlot::Delivered {
                     meta,
                     dispatched_after_seq,
@@ -2082,11 +2087,23 @@ impl ShimLedgerState {
         &self,
         idempotency_keys: &[String],
     ) -> Vec<ShimWriteStatusEntry> {
-        self.write_ledger.query_with_control(
+        let mut entries = self.write_ledger.query_with_control(
             idempotency_keys,
             &self.dispatched_log,
             Some(&self.control_ledger),
-        )
+        );
+        for entry in &mut entries {
+            if let ShimWriteStatus::InFlight {
+                terminator_started, ..
+            } = &mut entry.status
+            {
+                *terminator_started = self
+                    .dispatched_log
+                    .find_after_seq(&entry.idempotency_key)
+                    .is_some();
+            }
+        }
+        entries
     }
 
     pub(crate) fn build_exit_snapshot(

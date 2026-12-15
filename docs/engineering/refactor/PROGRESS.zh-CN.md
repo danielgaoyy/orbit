@@ -649,3 +649,16 @@ PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0
 | `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 3200–3395 | 缺口恢复事务提交后才广播、解除写入边界和清理已确认日志 |
 
 - Store 库 122 项通过。Daemon 的 R14–R34 共 22 组回归通过，涵盖有积压时的退出排空、跨代际重接、发送回执缺失、旧版前缀保留、控制操作和崩溃恢复。格式、文档索引、版本和差异检查通过。
+
+## 接手批次二十四 · Daemon 启动与重接恢复
+
+将 shim 探测、回执核对、回放证据审核和驱动恢复状态组装移入 `driver_supervisor/reattach.rs`。启动入口依次调用 shim 探测、SQLite 快照加载和驱动状态恢复。重接阶段先持久化帧缺口，再核对待投递提示，最后合并流式片段并恢复游标。对照检查两个函数和三个数据类型的源码，只调整了模块可见性。启动入口的三个调用及其前后顺序逐字节一致。主文件由 2,677 行降至 896 行，本批增加 7 行模块边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 82–112、460–562、907–2658 | 原数据类型、启动调用和完整重接实现 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `a9be1ada88c15e9b883ce712ba83445bc49f56b0` | 77–82、434–538 | 模块入口、启动阶段排序和状态传递 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/reattach.rs` | `8feb228a80ad888e556a1f8ae85abd64d29f4ae5` | 1–1788 | shim 实例校验、提示回执、帧证据、流式片段和控制状态恢复 |
+
+- Daemon 库四线程全套 657 项通过，1 项交互式登录测试跳过。Store 库 122 项通过。严格 Clippy 覆盖两个包的全部目标。格式、文档索引、版本和差异检查通过。
+- 同口径 Linux GNU CLI release 原始体积 53,913,792 字节，`gzip -n -9 -c` 为 18,552,364 字节，SHA-256 为 `f360a60935d9a019099d5caa996a36a1b25c2ff8b04ded4902141485be4d6a02`。临时 `ORBIT_HOME` 的 `orbit doctor` 退出码为 0。相对同版本启动快照候选 `aa51f318`，原始体积减少 1,792 字节，gzip 体积增加 891 字节。正式发布包、其他平台、跨版本升级和设备内存与能耗继续按计划验收。

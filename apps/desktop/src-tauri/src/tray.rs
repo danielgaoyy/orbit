@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -15,6 +15,20 @@ use crate::{DesktopAppState, shell_prefs, updater, zoom};
 pub const TRAY_ID: &str = "orbit-main-tray";
 pub const TRAY_NEW_CONVERSATION_EVENT: &str = "orbit://tray-new-conversation";
 pub const TRAY_CHECK_UPDATES_EVENT: &str = "orbit://tray-check-updates";
+
+static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` only when `setup_system_tray` successfully built a native tray icon.
+/// Used by `WindowEvent::CloseRequested` so close-to-tray never hides the window without a
+/// live tray restore path (`R1-#24`).
+pub fn is_tray_available() -> bool {
+    TRAY_AVAILABLE.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn set_tray_available_for_test(available: bool) {
+    TRAY_AVAILABLE.store(available, Ordering::Release);
+}
 
 #[cfg(target_os = "macos")]
 const MACOS_TRAY_TEMPLATE_ICON: tauri::image::Image<'static> =
@@ -154,6 +168,7 @@ pub fn focus_main_window_impl(app: &AppHandle) -> Result<(), String> {
 /// Initialize the native menu bar / system tray icon without ever panicking if the host
 /// environment lacks a tray daemon or bundled icon.
 pub fn setup_system_tray(app: &App) {
+    TRAY_AVAILABLE.store(false, Ordering::Release);
     let initial_label = format_tray_status_label(0, 0);
 
     let Ok(status_item) =
@@ -300,6 +315,7 @@ pub fn setup_system_tray(app: &App) {
 
     match builder.build(app) {
         Ok(_tray) => {
+            TRAY_AVAILABLE.store(true, Ordering::Release);
             if let Some(tray_state) = app.try_state::<TrayMenuState>()
                 && let Ok(mut guard) = tray_state.status_item.lock()
             {
@@ -307,6 +323,7 @@ pub fn setup_system_tray(app: &App) {
             }
         }
         Err(err) => {
+            TRAY_AVAILABLE.store(false, Ordering::Release);
             tracing::warn!(error = %err, "Failed to initialize native system tray; continuing without tray");
         }
     }

@@ -33,6 +33,7 @@ jobs:
       desktop: ${{ steps.classify.outputs.desktop }}
       tauri_rust: ${{ steps.classify.outputs.tauri_rust }}
       windows_rust: ${{ steps.classify.outputs.windows_rust }}
+      windows_frontend: ${{ steps.classify.outputs.windows_frontend }}
       ios: ${{ steps.classify.outputs.ios }}
       android: ${{ steps.classify.outputs.android }}
       bindings_sync: ${{ steps.classify.outputs.bindings_sync }}
@@ -260,22 +261,29 @@ jobs:
   windows-rust-and-desktop-check:
     name: Windows Rust Check, Tests & Tauri Desktop Build
     needs: detect-changes
-    if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
+      - name: Skip Windows check when no Windows-relevant files changed
+        if: (needs.detect-changes.outputs.windows_rust != 'true' && needs.detect-changes.outputs.windows_frontend != 'true') || needs.detect-changes.outputs.release_bump_push == 'true'
+        shell: pwsh
+        run: Write-Output "Skipped Windows Rust & Desktop tests (windows_rust=${{ needs.detect-changes.outputs.windows_rust }}, windows_frontend=${{ needs.detect-changes.outputs.windows_frontend }}, release_bump_push=${{ needs.detect-changes.outputs.release_bump_push }})." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
       - name: Exclude build paths from Windows Defender real-time scanning
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: pwsh
         run: |
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
       - uses: actions/setup-node@v4
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           node-version: "22"
       - name: Restore npm cache (Windows, read-only)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/AppData/Local/npm-cache
@@ -283,9 +291,11 @@ jobs:
           restore-keys: |
             npm-Windows-
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           components: clippy
       - name: Configure lld-link on Windows if preinstalled
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: pwsh
         run: |
           $llvmBin = "C:\Program Files\LLVM\bin"
@@ -295,6 +305,7 @@ jobs:
             Write-Host "Enabled lld-link from $llvmBin"
           }
       - uses: Swatinem/rust-cache@v2
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         with:
           shared-key: "orbit-rust-windows-desktop"
           workspaces: |
@@ -302,6 +313,7 @@ jobs:
             apps/desktop/src-tauri -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cargo clippy (--workspace --all-targets) & cross-platform tests on Windows
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
@@ -310,6 +322,7 @@ jobs:
           cargo test --workspace --lib --bins -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
           cargo test -p orbit-cli --test e2e_pitfall_regressions
       - name: Clippy (--all-targets) & unit tests for Tauri Windows crate (updater, notifications, window state)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
@@ -318,6 +331,7 @@ jobs:
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Desktop frontend unit tests on native Windows Node (paths, shortcuts, xterm)
+        if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         shell: bash
         working-directory: apps/desktop
         run: |

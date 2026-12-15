@@ -47,6 +47,99 @@ if (tauriConfRaw) {
         if (!hooksContent.includes("NSIS_HOOK_PREINSTALL")) {
           errors.push(`NSIS hooks file ${hooksRel} must define NSIS_HOOK_PREINSTALL`);
         }
+
+        // Static NSIS hooks safety guardrails (R1-#1, R1-#8, R1-#9, QA-#1, QA-#2):
+        const hookLines = hooksContent.split(/\r?\n/);
+        const macroDefs = new Map();
+        const macroUses = new Map();
+        let currentMacro = null;
+        for (let i = 0; i < hookLines.length; i += 1) {
+          const line = hookLines[i];
+          const trimmed = line.trim();
+          const macroStart = trimmed.match(/^!macro\s+([A-Za-z0-9_]+)/i);
+          if (macroStart) {
+            currentMacro = { name: macroStart[1], startLine: i + 1, lines: [] };
+            macroDefs.set(currentMacro.name, currentMacro);
+            continue;
+          }
+          if (/^!macroend\b/i.test(trimmed)) {
+            currentMacro = null;
+            continue;
+          }
+          if (currentMacro) {
+            currentMacro.lines.push({ lineno: i + 1, raw: line, trimmed });
+          }
+          if (!trimmed.startsWith(";")) {
+            const insertMatch = trimmed.match(/^!insertmacro\s+([A-Za-z0-9_]+)/i);
+            if (insertMatch) {
+              const target = insertMatch[1];
+              macroUses.set(target, (macroUses.get(target) ?? 0) + 1);
+            }
+          }
+        }
+
+        // 1a. Helper macros expanded multiple times must use parameterized / line-unique labels.
+        for (const [macroName, def] of macroDefs.entries()) {
+          const useCount = macroUses.get(macroName) ?? 0;
+          if (useCount > 1 || macroName.startsWith("_")) {
+            for (const entry of def.lines) {
+              if (!entry.trimmed || entry.trimmed.startsWith(";")) continue;
+              const labelMatch = entry.trimmed.match(/^([A-Za-z_][A-Za-z0-9_${}]*):$/);
+              if (labelMatch && !labelMatch[1].includes("${")) {
+                errors.push(
+                  `${hooksRel}:${entry.lineno}: reusable NSIS macro '${macroName}' defines non-unique label '${labelMatch[1]}:' (parameterize or append \${__LINE__})`,
+                );
+              }
+            }
+          }
+        }
+
+        // 1b. NSIS_HOOK_PREUNINSTALL runs inside Section Uninstall and must NEVER use installer-only GetParameters/GetOptions.
+        const preUninstall = macroDefs.get("NSIS_HOOK_PREUNINSTALL");
+        if (preUninstall) {
+          const activeLines = preUninstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
+          for (const entry of activeLines) {
+            if (/\$\{GetParameters\}|\$\{GetOptions\}/.test(entry.trimmed)) {
+              errors.push(
+                `${hooksRel}:${entry.lineno}: NSIS_HOOK_PREUNINSTALL must not call installer-only \${GetParameters}/\${GetOptions}; check \$UpdateMode instead`,
+              );
+            }
+          }
+          if (!activeLines.some((e) => e.trimmed.includes("$UpdateMode"))) {
+            errors.push(`${hooksRel}: NSIS_HOOK_PREUNINSTALL must check \$UpdateMode to distinguish upgrades from full uninstall`);
+          }
+        }
+
+        // 1c. Every nsExec::Exec* call must immediately Pop its exit code from the NSIS stack.
+        for (let i = 0; i < hookLines.length; i += 1) {
+          const trimmed = hookLines[i].trim();
+          if (!trimmed || trimmed.startsWith(";")) continue;
+          if (/\bnsExec::Exec(?:ToLog|ToStack)?\b/i.test(trimmed)) {
+            let nextCodeLine = "";
+            for (let j = i + 1; j < hookLines.length; j += 1) {
+              const cand = hookLines[j].trim();
+              if (!cand || cand.startsWith(";")) continue;
+              nextCodeLine = cand;
+              break;
+            }
+            if (!/^Pop\s+\$/i.test(nextCodeLine)) {
+              errors.push(
+                `${hooksRel}:${i + 1}: nsExec::Exec* must be immediately followed by 'Pop $...' to avoid NSIS stack corruption`,
+              );
+            }
+          }
+          // 1d. Never hardcode legacy OrbitDaemon task name or interpolate $INSTDIR inside PowerShell strings.
+          if (/\bOrbitDaemon\b/.test(trimmed)) {
+            errors.push(
+              `${hooksRel}:${i + 1}: hooks.nsh must not hardcode legacy 'OrbitDaemon' task name (use native 'orbit.exe daemon windows-lifecycle')`,
+            );
+          }
+          if (/powershell/i.test(trimmed) && trimmed.includes("$INSTDIR")) {
+            errors.push(
+              `${hooksRel}:${i + 1}: hooks.nsh must not interpolate $INSTDIR inside inline PowerShell commands`,
+            );
+          }
+        }
       }
     } else if (fs.existsSync(defaultHooksPath)) {
       errors.push(
@@ -161,6 +254,35 @@ if (iosDirSheet) {
   if (/!\$0\.path\.contains\("\/worktrees\/"\)/.test(iosDirSheet)) {
     errors.push(
       'apps/ios/Sources/Sheets/DirectoryBrowserSheet.swift must filter Windows `\\worktrees\\` paths too (do not check only `"/worktrees/"`)',
+    );
+  }
+  if (!iosDirSheet.includes("OrbitDirectoryPathLogic")) {
+    errors.push(
+      "apps/ios/Sources/Sheets/DirectoryBrowserSheet.swift must delegate path/breadcrumb/worktree logic to shared OrbitDirectoryPathLogic",
+    );
+  }
+}
+
+// 7. Windows release smoke PS 5.1+ & StrictMode guardrails
+const winSmokePs1 = readText("scripts/windows-release-smoke.ps1");
+if (winSmokePs1) {
+  const smokeCode = winSmokePs1
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith("#"))
+    .join("\n");
+  if (/\$IsWindows\b/.test(smokeCode)) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must not rely on PS7-only $IsWindows (use [System.Environment]::OSVersion.Platform)",
+    );
+  }
+  if (/\.Kill\s*\(\s*\$true\s*\)/.test(smokeCode)) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must not call .NET Core-only Process.Kill($true) (use Stop-ProcessTree / taskkill)",
+    );
+  }
+  if (/(?<!@)\(\s*Get-(?:UninstallEntries|OrbitShortcuts)\s*\)\.Count/.test(smokeCode)) {
+    errors.push(
+      "scripts/windows-release-smoke.ps1 must wrap @(Get-UninstallEntries).Count / @(Get-OrbitShortcuts).Count for Set-StrictMode safety",
     );
   }
 }

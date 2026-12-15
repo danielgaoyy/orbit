@@ -578,6 +578,7 @@ pub fn windows_webview2_hardening_init_script() -> &'static str {
 
   window.addEventListener('keydown', function(e) {
     var key = e.key || '';
+    if (e.isComposing || key === 'Process' || e.keyCode === 229) return;
     var lower = key.toLowerCase();
     var ctrlOnly = e.ctrlKey && !e.altKey && !e.metaKey;
     var altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
@@ -684,6 +685,10 @@ mod tests {
     fn webview2_hardening_script_blocks_browser_defaults() {
         let js = windows_webview2_hardening_init_script();
         for token in [
+            "e.isComposing",
+            "key === 'Process'",
+            "e.keyCode === 229",
+            "__orbitDesktopGuardsActive",
             "F5",
             "F7",
             "ArrowLeft",

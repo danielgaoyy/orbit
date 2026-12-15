@@ -170,36 +170,24 @@ fn init_desktop_file_logging() {
     }
 }
 
+/// Decides whether `WindowEvent::CloseRequested` for `"main"` should hide to tray.
+/// Requires an actually initialized tray icon so systems without a tray daemon never hide
+/// the window with no restore path (`R1-#24`).
+pub(crate) fn should_intercept_close_to_tray(
+    is_quitting: bool,
+    close_to_tray_pref: bool,
+    tray_available: bool,
+) -> bool {
+    !is_quitting && close_to_tray_pref && tray_available
+}
+
 pub fn run() {
     init_desktop_file_logging();
 
-    let db_path = default_desktop_db_path();
-    tracing::info!(
-        version = CURRENT_APP_VERSION,
-        db_path = %db_path.display(),
-        "Starting Orbit Desktop"
-    );
-    let core = match OrbitAppCore::open(&db_path, false).or_else(|err| {
-        tracing::error!(
-            error = %err,
-            "Failed to open desktop replica SQLite; falling back to in-memory store"
-        );
-        OrbitAppCore::open_in_memory_with_discovery(false)
-    }) {
-        Ok(core) => core,
-        Err(error) => {
-            tracing::error!(%error, "Failed to initialize OrbitAppCore");
-            std::process::exit(1);
-        }
-    };
-    core.connect_all_hosts();
-
-    updater::sweep_stale_update_staging_dirs();
-    updater::reconcile_update_transaction_on_startup();
-
     let builder = tauri::Builder::default();
-    // W-P0-07: Single-instance plugin MUST be registered first on Builder on Windows
-    // (macOS enforces single-instance via LaunchServices; Linux avoids libdbus-1-dev dependency).
+    // W-P0-07 / R1-#25: Single-instance plugin MUST be registered first on Builder on Windows
+    // BEFORE opening SQLite, connecting hosts, or running updater maintenance (all moved into
+    // `.setup(...)` so secondary launches exit immediately without touching shared state).
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
         let _ = tray::focus_main_window_impl(app);
@@ -218,14 +206,15 @@ pub fn run() {
     );
 
     let app = builder
-        .manage(DesktopAppState::new(core))
         .manage(tray::TrayMenuState::default())
         .manage(shell_prefs::ShellPrefsState::load_default())
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
-                if !shell_prefs::is_app_quitting()
-                    && shell_prefs::should_close_to_tray(window.app_handle())
-                {
+                if should_intercept_close_to_tray(
+                    shell_prefs::is_app_quitting(),
+                    shell_prefs::should_close_to_tray(window.app_handle()),
+                    tray::is_tray_available(),
+                ) {
                     window_state::flush_on_exit(window.app_handle());
                     api.prevent_close();
                     let _ = window.hide();
@@ -254,6 +243,26 @@ pub fn run() {
         })
         .on_menu_event(app_menu::on_menu_event)
         .setup(|app| {
+            // Primary-instance initialization (runs strictly AFTER single-instance ownership is established).
+            let db_path = default_desktop_db_path();
+            tracing::info!(
+                version = CURRENT_APP_VERSION,
+                db_path = %db_path.display(),
+                "Starting Orbit Desktop"
+            );
+            let core = OrbitAppCore::open(&db_path, false).or_else(|err| {
+                tracing::error!(
+                    error = %err,
+                    "Failed to open desktop replica SQLite; falling back to in-memory store"
+                );
+                OrbitAppCore::open_in_memory_with_discovery(false)
+            })?;
+            core.connect_all_hosts();
+            app.manage(DesktopAppState::new(core));
+
+            updater::sweep_stale_update_staging_dirs();
+            updater::reconcile_update_transaction_on_startup();
+
             let percent = window_state::setup_main_window_state(app);
             let persist = window_state::zoom_persistence(app);
             app.manage(zoom::ZoomController::new(percent, persist));
@@ -712,5 +721,19 @@ mod tests {
         );
         core.unsubscribe_terminal_binary(rx_b1.subscription_id());
         assert_eq!(core.active_terminal_binary_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn close_to_tray_requires_live_tray_availability() {
+        assert!(!should_intercept_close_to_tray(false, true, false));
+        assert!(!should_intercept_close_to_tray(true, true, true));
+        assert!(!should_intercept_close_to_tray(false, false, true));
+        assert!(should_intercept_close_to_tray(false, true, true));
+
+        tray::set_tray_available_for_test(false);
+        assert!(!tray::is_tray_available());
+        tray::set_tray_available_for_test(true);
+        assert!(tray::is_tray_available());
+        tray::set_tray_available_for_test(false);
     }
 }

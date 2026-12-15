@@ -878,7 +878,7 @@ jobs:
           path: apps/desktop/Orbit-Windows-${{ matrix.arch }}-setup.exe
 
   windows-release-smoke:
-    name: Windows Release Smoke (NSIS Install, Live Daemon/Shim Upgrade & Uninstall)
+    name: Windows Release Smoke (NSIS Live Daemon/Shim Upgrade & MSI Lifecycle)
     if: ${{ inputs.warm_caches_only != true }}
     needs:
       - build-windows-cli
@@ -893,6 +893,10 @@ jobs:
           path: release-smoke
       - uses: actions/download-artifact@v4
         with:
+          name: Orbit-Windows-x64.msi
+          path: release-smoke
+      - uses: actions/download-artifact@v4
+        with:
           name: orbit-windows-x86_64.exe
           path: release-smoke
       - name: Resolve expected release version
@@ -900,7 +904,7 @@ jobs:
         run: |
           EXPECTED_VER="$(sed -nE '/^\[workspace\.package\]/,/^\[/ s/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
           echo "ORBIT_EXPECTED_VERSION=${EXPECTED_VER}" >> "$GITHUB_ENV"
-      - name: N-1 to N upgrade over a live legacy lock, live daemon/shim reinstall survival & clean uninstall
+      - name: NSIS upgrade & live daemon/shim survival + MSI install/upgrade/uninstall smoke
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -909,6 +913,7 @@ jobs:
         run: |
           ./scripts/windows-release-smoke.ps1 `
             -Installer release-smoke/Orbit-Windows-x64-setup.exe `
+            -MsiInstaller release-smoke/Orbit-Windows-x64.msi `
             -CliAsset release-smoke/orbit-windows-x86_64.exe `
             -ExpectedVersion $env:ORBIT_EXPECTED_VERSION `
             -DiagnosticsDir "$env:RUNNER_TEMP/orbit-release-smoke"

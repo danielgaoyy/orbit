@@ -2,8 +2,8 @@
 """Deterministic path & change classifier for GitHub Actions CI.
 
 Computes exact scope booleans (`docs_only`, `version_bump_only`, `release_bump_push`,
-`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `ios`, `android`, `bindings_sync`,
-`web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
+`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`,
+`bindings_sync`, `web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
 """
 
 from __future__ import annotations
@@ -183,6 +183,7 @@ def main() -> int:
             "desktop": "true",
             "tauri_rust": "false" if release_bump_push else "true",
             "windows_rust": "false" if release_bump_push else "true",
+            "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
             "android": "false" if release_bump_push else "true",
             "bindings_sync": "false" if release_bump_push else "true",
@@ -205,6 +206,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "true",
                 "windows_rust": "true",
+                "windows_frontend": "true",
                 "ios": "true",
                 "android": "true",
                 "bindings_sync": "true",
@@ -220,6 +222,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -234,6 +237,7 @@ def main() -> int:
                 "desktop": "true" if matches_any(files, ("apps/docs/",)) else "false",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -248,6 +252,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -305,6 +310,16 @@ def main() -> int:
                 files,
                 ("crates/", "apps/desktop/src-tauri/") + WINDOWS_RELEASE_COUPLED_PREFIXES,
                 {"Cargo.toml", "Cargo.lock"} | WINDOWS_RELEASE_COUPLED_FILES,
+            )
+            windows_frontend = ci_touched or windows_rust or matches_any(
+                files,
+                ("apps/desktop/src/", "apps/desktop/scripts/"),
+                {
+                    "apps/desktop/package.json",
+                    "apps/desktop/package-lock.json",
+                    "scripts/check-desktop-guards.mjs",
+                    "scripts/check-windows-guards.mjs",
+                },
             )
             ios = ci_touched or matches_any(
                 files,
@@ -377,6 +392,7 @@ def main() -> int:
                 "desktop": "true" if desktop else "false",
                 "tauri_rust": "true" if tauri_rust else "false",
                 "windows_rust": "true" if windows_rust else "false",
+                "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
                 "android": "true" if android else "false",
                 "bindings_sync": "true" if bindings_sync else "false",

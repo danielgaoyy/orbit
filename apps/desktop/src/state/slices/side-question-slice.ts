@@ -90,6 +90,37 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     return { snap, hostId, isDraft, agentId, cwd, baseScope, threadKey, scope, detail, currentAgent, hostCard };
   }
 
+  // Legacy hosts need a client-side snapshot of the turns preceding this question.
+  async function legacyContext(target: ReturnType<typeof resolveSideTarget>): Promise<string> {
+    const { snap, scope, hostId, agentId: targetAgentId, cwd, detail } = target;
+    const gitReview = snap.gitReviews[`${hostId}::${cwd}`] ?? null;
+    const branchName =
+      gitReview?.status?.branch ??
+      detail?.workspaces.find((w) => w.cwd === cwd)?.git_branch ??
+      null;
+    const rustContext =
+      hostId && targetAgentId
+        ? await orbitIpc
+            .buildSideQuestionContext(hostId, targetAgentId, 3000)
+            .catch(() => "")
+        : "";
+    const priorSideTurns = (snap.sideQuestionsByScope[scope] ?? [])
+      .filter((e) => e.status === "done" && e.answer.trim().length > 0)
+      .slice(-4);
+    const priorHistoryBlock =
+      priorSideTurns.length > 0
+        ? `\n\nPrior side-thread Q&A:\n${priorSideTurns
+            .map(
+              (e, i) =>
+                `Q${i + 1}: ${e.question.slice(0, 400)}\nA${i + 1}: ${e.answer.slice(0, 900)}`,
+            )
+            .join("\n\n")}`
+        : "";
+    const baseContext =
+      rustContext || `Workspace: ${cwd || "~"}${branchName ? ` (branch: ${branchName})` : ""}`;
+    return baseContext + priorHistoryBlock;
+  }
+
   function resolveDefaultSideQuestionStateScope(snap: OrbitUiState): string {
     const activeTab = snap.sidePanelTabs.find((t) => t.id === snap.activeSidePanelTabId);
     if (activeTab?.kind === "side_question") {
@@ -798,7 +829,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         threadKey: targetOverride.threadKey,
       });
       const {
-        snap, hostId, agentId: targetAgentId, isDraft, scope, threadKey, cwd, detail, currentAgent,
+        snap, hostId, agentId: targetAgentId, isDraft, scope, threadKey, cwd, currentAgent,
       } = resolved;
       if (!hostId) {
         notifyToast(t("sideQuestion.connectHostFirst"));
@@ -852,38 +883,6 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
             ? (acpAgentId ?? formatProviderLabel("acp"))
             : formatProviderLabel(provider);
 
-      // Upgraded daemons build authoritative full SQLite context & native forks on the host;
-      // only compute client-side summary for legacy daemons without `supports_rich_side_sessions`.
-      let contextSummary = "";
-      if (!supportsRichSide) {
-        const gitReview = snap.gitReviews[`${hostId}::${cwd}`] ?? null;
-        const branchName =
-          gitReview?.status?.branch ??
-          detail?.workspaces.find((w) => w.cwd === cwd)?.git_branch ??
-          null;
-        const rustContext =
-          !isDraft && targetAgentId
-            ? await orbitIpc
-                .buildSideQuestionContext(hostId, targetAgentId, 3000)
-                .catch(() => "")
-            : "";
-        const priorSideTurns = (getState().sideQuestionsByScope[scope] ?? [])
-          .filter((e) => e.status === "done" && e.answer.trim().length > 0)
-          .slice(-4);
-        const priorHistoryBlock =
-          priorSideTurns.length > 0
-            ? `\n\nPrior side-thread Q&A:\n${priorSideTurns
-                .map(
-                  (e, i) =>
-                    `Q${i + 1}: ${e.question.slice(0, 400)}\nA${i + 1}: ${e.answer.slice(0, 900)}`,
-                )
-                .join("\n\n")}`
-            : "";
-        const baseContext =
-          rustContext || `Workspace: ${cwd || "~"}${branchName ? ` (branch: ${branchName})` : ""}`;
-        contextSummary = `${baseContext}${priorHistoryBlock}`;
-      }
-
       const entryId = `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const newEntry: SideQuestionEntry = {
         id: entryId,
@@ -925,7 +924,9 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         }
       }
       setState((s) => {
-        const tabIdx = s.sidePanelTabs.findIndex((t) => t.id === targetTabId);
+        const tabIdx = s.sidePanelTabs.findIndex((tab) =>
+          tab.id === targetTabId && tab.kind === "side_question" && sideQuestionTabStateKey(tab) === scope
+        );
         let nextTabs = s.sidePanelTabs;
         if (tabIdx >= 0 && s.sidePanelTabs[tabIdx].title === "Side Question" && tabTitle !== "Side Question") {
           nextTabs = s.sidePanelTabs.slice();
@@ -1036,6 +1037,8 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         // A clear deletes the remote thread. Start the new turn only after deletion finishes.
         const reset = pendingReset.get(scope);
         if (reset) await reset;
+        if (cancelled) return;
+        const contextSummary = supportsRichSide ? "" : await legacyContext(resolved);
         if (cancelled) return;
         const reqId = await orbitIpc.askSideQuestion(
           {

@@ -1721,3 +1721,16 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/state/slices/fleet-slice.ts` | `a732530773f92d53cb04a583f5888cbc039dff07` | 1130–1158 | 指定主机详情重载及全局概览 |
 
 复现切换后仍调用一次 selectAgent。修复后 TypeScript 和 13 项侧提问测试通过。旧版上下文等待期间的用户输入仍待核对。
+
+## 接手批次八十五 · 旧主机的上下文等待与新输入隔离
+
+旧主机需要客户端异步生成上下文。提交时先取走本轮输入并登记可取消的回答，再用提交快照中的最近四轮生成上下文。等待期间的清空可阻止发送，下一条草稿、附件和引用留在输入区。按完整讨论键更新标题。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c7ce42a1a84dc0aeccc6c23cc555f7e49429c962` | 810–931、1021–1041 | 旧版等待与延后清理输入 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `b3b5344a7502dd7de28c1cc0a8d2eaaabd9af66b` | 93–122、817–832、907–937、1031–1047 | 旧版上下文快照、清空与标题范围 |
+| `apps/desktop/src/state/side-question.test.ts` | `99cfbe1e2866202da50b3d9fe5fe1560197b8de4` | 308–355 | 保存新输入、等待时清空与跨主机标题 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2928–2944 | 附件、引用和拦截原因的数据形状 |
+
+原实现出现空草稿、取消后仍发送一次、其他主机标题变为 question。修改后 TypeScript、16 项侧提问测试通过。旧版上下文仍沿用 3,000 字符请求和原有问答截取上限。

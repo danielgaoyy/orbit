@@ -304,3 +304,52 @@ it("refreshes the promoted host without taking focus back from a new selection",
   assert.equal(await store.promoteSideQuestionToSession(opts), "new");
   assert.deepEqual(select.mock.calls[0].arguments, ["h1", "new"]);
 });
+
+function legacyStore() {
+  const store = setup();
+  store.setState((s) => ({
+    ...s,
+    fleet: { ...s.fleet, hosts: s.fleet.hosts.map((host) => ({ ...host, supports_rich_side_sessions: false })) },
+  }));
+  return store;
+}
+
+it("preserves the next draft and its attachments during legacy context collection", async (t) => {
+  const store = legacyStore();
+  t.mock.method(orbitIpc, "buildSideQuestionContext", async () => "legacy context");
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+  store.addSideQuestionAttachment({ path: "first" }, scope);
+  const pending = store.submit();
+  store.setSideQuestionDraft("next", scope);
+  store.addSideQuestionAttachment({ path: "second" }, scope);
+  store.addSideQuestionQuote({ label: "second", content: "quote" }, scope);
+  await pending;
+  const [request] = ask.mock.calls[0].arguments;
+  assert.equal(request.contextSummary, "legacy context");
+  assert.deepEqual(request.attachments, [{ path: "first" }]);
+  assert.equal(store.getState().sideQuestionDrafts[scope], "next");
+  assert.deepEqual(store.getState().sideQuestionAttachmentsByScope[scope], [{ path: "second" }]);
+  assert.equal(store.getState().sideQuestionQuotesByScope[scope][0].content, "quote");
+});
+
+it("does not start a legacy request cleared during context collection", async (t) => {
+  const store = legacyStore();
+  t.mock.method(orbitIpc, "buildSideQuestionContext", async () => "legacy context");
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async () => "req");
+  const pending = store.submit();
+  await store.resetSideQuestionThread(true, scope, target);
+  await pending;
+  assert.equal(ask.mock.callCount(), 0);
+  assert.equal(store.getState().sideQuestionsByScope[scope], undefined);
+});
+
+it("a background submission cannot rename another host's tab", async (t) => {
+  const store = setup();
+  mockStream(t);
+  store.setState((s) => ({
+    ...s, selectedHostId: "h2", selectedAgentId: "a2",
+    sidePanelTabs: s.sidePanelTabs.map((tab) => ({ ...tab, hostId: "h2", agentId: "a2" })),
+  }));
+  await store.submit();
+  assert.equal(store.getState().sidePanelTabs[0].title, "Side Question");
+});

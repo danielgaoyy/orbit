@@ -889,6 +889,7 @@ impl AgentOrchestrator {
         #[cfg(windows)]
         orbit_providers::readiness::authorize_session_env(
             summary.provider,
+            summary.model.as_deref(),
             isolated,
             &mut extra_env,
             |key| std::env::var(key).ok(),

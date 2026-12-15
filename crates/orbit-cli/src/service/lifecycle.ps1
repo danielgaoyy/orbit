@@ -24,12 +24,12 @@ function Same-Home([string]$arguments,[bool]$machine) {
                 if ($i -ge $tokens.Count) { return $false }
                 $homeArg = $tokens[$i]
             } else { $homeArg = $arg.Substring(7) }
-        } else { $positional += $arg }
+        } elseif ($arg -notin @('--json','--via-relay')) { $positional += $arg }
     }
     if ($null -eq $homeArg) { $homeArg = Join-Path $env:USERPROFILE '.orbit' }
     if ((Normal $homeArg) -ne $env:ORBIT_REQUEST_HOME) { return $false }
-    if ($machine) { return ($positional.Count -ge 2 -and $positional[0] -eq 'service-run' -and $positional[1] -eq $env:ORBIT_ROLE) }
-    return ($positional.Count -ge 1 -and $positional[0] -eq 'daemon')
+    if ($machine) { return ($positional.Count -eq 2 -and $positional[0] -eq 'service-run' -and $positional[1] -eq $env:ORBIT_ROLE) }
+    return ($positional.Count -eq 1 -and $positional[0] -eq 'daemon')
 }
 function Principal-Sid([string]$name) {
     if (!$name) { return '' }
@@ -73,7 +73,9 @@ if ($mode -eq 'scm-migrate') {
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
-if ($mode -eq 'list' -or $mode -eq 'dev-check') {
+if ($mode -in @('list','dev-check','status')) {
+    $names = @()
+    $isDev = $matched -and $source -match $dev
     $tasks = @()
     foreach ($task in $folder.GetTasks(1)) {
         $pattern = '^'+[regex]::Escape($env:ORBIT_PREFIX+$sid+'-')+'[0-9a-f]{16}$'
@@ -91,9 +93,34 @@ if ($mode -eq 'list' -or $mode -eq 'dev-check') {
         }
         if ($exe -notmatch '[\\/]orbit\.exe$' -or !(Same-Home $arguments $false)) { continue }
         if ($mode -eq 'dev-check' -and $exe -match $dev) { 'dev'; exit 0 }
-        $tasks += ,@($task.Name,$user,$task.Xml)
+        if ($mode -eq 'status') {
+            $image = Normal $exe
+            if (!$image -or !(Test-Path -LiteralPath $image -PathType Leaf)) { continue }
+            $names += $task.Name
+            if ($image -match $dev) { $isDev = $true }
+        } else { $tasks += ,@($task.Name,$user,$task.Xml) }
     }
-    if ($mode -eq 'dev-check') {
+    if ($mode -eq 'status') {
+        $sameInstall = $matched -and $env:ORBIT_INSTALL -and $source -eq (Normal $env:ORBIT_INSTALL)
+        $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $live = $false
+        if ($env:ORBIT_VERIFIED_PID -match '^[1-9][0-9]*$') {
+            $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $env:ORBIT_VERIFIED_PID)
+            if ($proc -and [DateTimeOffset]::new($proc.CreationDate).ToUnixTimeSeconds() -eq [long]$env:ORBIT_VERIFIED_START) {
+                $principal = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid
+                $live = ($principal.ReturnValue -eq 0 -and $principal.Sid -eq $sid) -or ($matched -and $service.ProcessId -eq $proc.ProcessId)
+                if ($live -and $proc.ExecutablePath -match $dev) { $isDev = $true }
+            }
+        }
+        [ordered]@{
+            has_supervisor = ($matched -or $names.Count -gt 0)
+            has_live_daemon = $live
+            is_dev = $isDev
+            scm_matches_install_dir = $sameInstall
+            requires_elevation_for_install_dir = ($sameInstall -and !$admin)
+            task_names = $names
+        } | ConvertTo-Json -Compress
+    } elseif ($mode -eq 'dev-check') {
         if ($matched -and $source -match $dev) { 'dev' } else { 'prod' }
     } else { ConvertTo-Json -InputObject $tasks -Compress -Depth 4 }
     exit 0

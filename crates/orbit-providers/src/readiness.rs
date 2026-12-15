@@ -111,11 +111,21 @@ fn resolve_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn selector_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
 fn has_non_empty_env(env_lookup: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> bool {
     keys.iter().any(|key| {
-        env_lookup(key)
-            .as_deref()
-            .is_some_and(|val| !val.trim().is_empty())
+        env_lookup(key).as_deref().is_some_and(|val| match *key {
+            "CLAUDE_CODE_USE_VERTEX" | "CLAUDE_CODE_USE_BEDROCK" | "GOOGLE_GENAI_USE_VERTEXAI" => {
+                selector_enabled(val)
+            }
+            _ => !val.trim().is_empty(),
+        })
     })
 }
 
@@ -821,7 +831,6 @@ fn auth_keys(kind: ProviderKind) -> &'static [&'static str] {
         ProviderKind::GeminiCli => &[
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_GENAI_USE_VERTEXAI",
         ],
         ProviderKind::CursorAgent => &["CURSOR_API_KEY"],
@@ -848,46 +857,188 @@ fn auth_keys(kind: ProviderKind) -> &'static [&'static str] {
     }
 }
 
+const GEMINI_VERTEX: &[&str] = &[
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUD_ML_REGION",
+];
+const CLAUDE_VERTEX: &[&str] = &[
+    "CLAUDE_CODE_USE_VERTEX",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+];
+const CLAUDE_BEDROCK: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+];
+
+fn model_auth_key(model: &str) -> Option<&'static str> {
+    let model = model.trim().to_ascii_lowercase();
+    let vendor = model.split(['/', ':']).next()?;
+    match vendor {
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "gemini" | "google" => Some("GEMINI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "opencode" => Some("OPENCODE_API_KEY"),
+        _ if vendor.starts_with("claude-") => Some("ANTHROPIC_API_KEY"),
+        _ if vendor.starts_with("gpt-") => Some("OPENAI_API_KEY"),
+        _ if vendor.starts_with("gemini-") => Some("GEMINI_API_KEY"),
+        _ => None,
+    }
+}
+
 /// Isolated slots supply their own overrides. Never fall back to the user's default key.
 pub fn authorize_session_env(
     kind: ProviderKind,
+    model: Option<&str>,
     isolated: bool,
     target: &mut std::collections::HashMap<String, String>,
     lookup: impl Fn(&str) -> Option<String>,
 ) {
-    let keys = auth_keys(kind);
-    if !isolated {
-        for &key in keys {
-            if let Some(value) = lookup(key).filter(|s| !s.trim().is_empty()) {
-                target.insert(key.into(), value);
-                break;
+    if isolated {
+        return;
+    }
+    let read = |key: &str| lookup(key).filter(|s| !s.trim().is_empty());
+    let modes: &[&[&str]] = match kind {
+        ProviderKind::GeminiCli => &[GEMINI_VERTEX],
+        ProviderKind::ClaudeCode => &[CLAUDE_BEDROCK, CLAUDE_VERTEX],
+        _ => &[],
+    };
+    for mode in modes {
+        if let Some((&selector, companions)) = mode.split_first()
+            && let Some(value) = read(selector)
+            && selector_enabled(&value)
+        {
+            target.insert(selector.into(), value);
+            for &key in companions {
+                if let Some(value) = read(key) {
+                    target.insert(key.into(), value);
+                }
             }
+            return;
         }
     }
+    let keys = auth_keys(kind);
+    let multi = matches!(
+        kind,
+        ProviderKind::OpenCode | ProviderKind::Goose | ProviderKind::Pi | ProviderKind::Cline
+    );
+    let selected = if multi {
+        match model.filter(|m| !m.trim().is_empty()) {
+            Some(m) => match model_auth_key(m) {
+                Some("GEMINI_API_KEY") if kind == ProviderKind::Goose => Some("GOOGLE_API_KEY"),
+                Some(key) => Some(key),
+                None => return,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut available = keys
+        .iter()
+        .copied()
+        .filter(|key| !modes.iter().any(|mode| mode.first() == Some(key)))
+        .filter(|key| selected.is_none_or(|wanted| wanted == *key))
+        .filter_map(|key| read(key).map(|value| (key, value)));
+    if let Some((key, value)) = available.next()
+        && (!multi || available.next().is_none())
+    {
+        target.insert(key.into(), value);
+    }
+}
+
+#[test]
+fn auth_mode_scopes_companions_and_multi_vendor_keys() {
+    for (kind, mode) in [
+        (ProviderKind::GeminiCli, GEMINI_VERTEX),
+        (ProviderKind::ClaudeCode, CLAUDE_VERTEX),
+        (ProviderKind::ClaudeCode, CLAUDE_BEDROCK),
+    ] {
+        for isolated in [false, true] {
+            let mut env = std::collections::HashMap::new();
+            authorize_session_env(kind, None, isolated, &mut env, |key| {
+                if key == mode[0] {
+                    Some("true".into())
+                } else {
+                    Some("value".into())
+                }
+            });
+            assert_eq!(env.len(), if isolated { 0 } else { mode.len() });
+            assert!(env.keys().all(|k| mode.contains(&k.as_str())));
+        }
+    }
+    for (model, key) in [
+        (Some("openai/gpt-5"), Some("OPENAI_API_KEY")),
+        (Some("anthropic/claude"), Some("ANTHROPIC_API_KEY")),
+        (None, None),
+        (Some("other/model"), None),
+    ] {
+        let mut env = std::collections::HashMap::new();
+        authorize_session_env(ProviderKind::Pi, model, false, &mut env, |_| {
+            Some("key".into())
+        });
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            key.into_iter().collect::<Vec<_>>()
+        );
+    }
+    let mut env = std::collections::HashMap::new();
+    authorize_session_env(ProviderKind::GeminiCli, None, false, &mut env, |_| {
+        Some("false".into())
+    });
+    assert_eq!(env.len(), 1);
+    assert!(env.contains_key("GEMINI_API_KEY"));
 }
 
 #[test]
 fn launch_matches_readiness_for_every_provider() {
     for &kind in ProviderKind::all() {
         for &key in auth_keys(kind) {
-            let lookup = |k: &str| (k == key).then(|| "default".to_string());
+            let value = if key.contains("_USE_") {
+                "true"
+            } else {
+                "default"
+            };
+            let lookup = |k: &str| (k == key).then(|| value.to_string());
             assert_eq!(
                 probe_provider_auth_status(kind, None, &lookup),
                 ProviderAuthStatus::Authenticated
             );
             let mut target = std::collections::HashMap::new();
-            authorize_session_env(kind, false, &mut target, lookup);
-            assert_eq!(target.get(key).map(String::as_str), Some("default"));
+            authorize_session_env(kind, None, false, &mut target, lookup);
+            assert_eq!(target.get(key).map(String::as_str), Some(value));
             target.clear();
-            authorize_session_env(kind, true, &mut target, lookup);
+            authorize_session_env(kind, None, true, &mut target, lookup);
             assert!(target.is_empty());
             target.insert(key.into(), "slot".into());
-            authorize_session_env(kind, true, &mut target, lookup);
+            authorize_session_env(kind, None, true, &mut target, lookup);
             assert_eq!(target.get(key).map(String::as_str), Some("slot"));
         }
         let mut target = std::collections::HashMap::new();
-        authorize_session_env(kind, false, &mut target, |_| Some("credential".into()));
-        assert_eq!(target.len(), usize::from(!auth_keys(kind).is_empty()));
+        authorize_session_env(kind, None, false, &mut target, |_| {
+            Some("credential".into())
+        });
+        let ambiguous = matches!(
+            kind,
+            ProviderKind::OpenCode | ProviderKind::Goose | ProviderKind::Pi | ProviderKind::Cline
+        );
+        assert_eq!(
+            target.len(),
+            usize::from(!ambiguous && !auth_keys(kind).is_empty())
+        );
     }
 }
 

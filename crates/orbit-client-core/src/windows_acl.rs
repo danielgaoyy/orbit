@@ -93,14 +93,22 @@ pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
 }
 
 pub fn restrict_file(path: &Path, service: bool) -> io::Result<()> {
-    restrict_path(path, false, if service { "orbit-daemon" } else { "" })
+    restrict_path(
+        path,
+        false,
+        if service {
+            "registered-orbit-daemon"
+        } else {
+            ""
+        },
+    )
 }
 
-pub fn secure_identity(home: &Path, service: bool) -> io::Result<()> {
+pub fn secure_identity(home: &Path) -> io::Result<()> {
     for name in ["pairing-secret", "host-keypair.json", "mcp-token"] {
         let path = home.join(name);
         if path.try_exists()? {
-            restrict_file(&path, service)?;
+            restrict_file(&path, true)?;
         }
     }
     Ok(())
@@ -133,6 +141,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn marker_alone_cannot_grant_identity_access() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("orbit-daemon.supervisor"), "scm")?;
+        let file = dir.join("pairing-secret");
+        fs::write(&file, "secret")?;
+        secure_identity(&dir)?;
+        let check = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+            .env("ORBIT_TEST_PATH",&file)
+            .args(["-NoProfile","-Command","$ErrorActionPreference='Stop'; if ((Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).Sddl.Contains('S-1-5-80-193592288-')) { exit 1 }"]).output()?;
+        fs::remove_dir_all(dir)?;
+        assert!(check.status.success());
+        Ok(())
+    }
+
+    #[test]
     fn atomic_secret_replacement_strips_inheritance() -> io::Result<()> {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(&dir)?;
@@ -144,7 +168,7 @@ mod tests {
                 .args(["/grant", "*S-1-1-0:F"])
                 .output()?;
             assert!(grant.status.success());
-            restrict_file(&path, true)?;
+            restrict_path(&path, false, "orbit-daemon")?;
             let check = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
                 .env("ORBIT_TEST_PATH",&path)
                 .args(["-NoProfile","-Command","$d=(Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).Sddl; if (!$d.Contains('S-1-5-80-193592288-') -or $d.Contains(';;;WD)')) { exit 1 }"]).output()?;

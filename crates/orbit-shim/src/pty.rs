@@ -84,6 +84,18 @@ pub(crate) fn build_pty_env_pairs(
     env
 }
 
+pub(crate) fn scrub_pty_env(cmd: &mut CommandBuilder) {
+    // portable-pty also reads the Windows registry.
+    let keys: Vec<_> = cmd
+        .iter_full_env_as_str()
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for k in keys {
+        if crate::sandbox::session_inheritance_blocked(&k) {
+            cmd.env_remove(k);
+        }
+    }
+}
 pub(crate) async fn run_pty_shim(
     socket_path: &Path,
     spec: ShimSpawnSpec,
@@ -116,14 +128,7 @@ pub(crate) async fn run_pty_shim(
     let mut cmd = CommandBuilder::new(&spec.program);
     cmd.args(&spec.args);
     cmd.cwd(&spec.cwd);
-    #[cfg(windows)]
-    {
-        for (k, _) in std::env::vars_os() {
-            if crate::sandbox::sensitive_env(&k.to_string_lossy()) {
-                cmd.env_remove(k);
-            }
-        }
-    }
+    scrub_pty_env(&mut cmd);
     for (k, v) in build_pty_env_pairs(&spec.program, &spec.env) {
         cmd.env(k, v);
     }

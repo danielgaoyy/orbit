@@ -2130,7 +2130,8 @@ mod tests {
                 .into_owned();
         snapshot.insert("PATH".into(), joined_snapshot_path);
         snapshot.insert("ORBIT_TEST_SNAP_EXPLICIT".into(), "from_snapshot".into());
-        snapshot.insert("ORBIT_TEST_SNAP_ONLY".into(), "snapshot_value".into());
+        snapshot.insert("ORBIT_TEST_SNAP_ONLY".into(), "untrusted".into());
+        snapshot.insert("TEST_SNAP_ONLY".into(), "snapshot_value".into());
         snapshot.insert(
             "ORBIT_TEST_SNAP_REMOVED".into(),
             "should_not_reappear".into(),
@@ -2159,7 +2160,7 @@ mod tests {
         );
         assert_eq!(envs.get(OsStr::new("ORBIT_TEST_SNAP_REMOVED")), Some(&None));
         assert_eq!(
-            envs.get(OsStr::new("ORBIT_TEST_SNAP_ONLY")),
+            envs.get(OsStr::new("TEST_SNAP_ONLY")),
             Some(&Some(OsString::from("snapshot_value")))
         );
 
@@ -2178,7 +2179,7 @@ mod tests {
             Some(&Some(OsString::from("tokio_caller")))
         );
         assert_eq!(
-            tokio_envs.get(OsStr::new("ORBIT_TEST_SNAP_ONLY")),
+            tokio_envs.get(OsStr::new("TEST_SNAP_ONLY")),
             Some(&Some(OsString::from("snapshot_value")))
         );
         let merged_path = tokio_envs
@@ -2197,6 +2198,12 @@ mod tests {
         let mut map_target = HashMap::new();
         map_target.insert("ORBIT_TEST_SNAP_EXPLICIT".into(), "shim_caller".into());
         merge_shell_env_into_map(&snapshot, &mut map_target);
+        #[cfg(windows)]
+        {
+            assert!(!map_target.contains_key("ORBIT_TEST_SNAP_ONLY"));
+            assert!(!envs.contains_key(OsStr::new("ORBIT_TEST_SNAP_ONLY")));
+            assert!(!tokio_envs.contains_key(OsStr::new("ORBIT_TEST_SNAP_ONLY")));
+        }
         assert_eq!(
             map_target
                 .get("ORBIT_TEST_SNAP_EXPLICIT")
@@ -2204,7 +2211,7 @@ mod tests {
             Some("shim_caller")
         );
         assert_eq!(
-            map_target.get("ORBIT_TEST_SNAP_ONLY").map(String::as_str),
+            map_target.get("TEST_SNAP_ONLY").map(String::as_str),
             Some("snapshot_value")
         );
         assert!(
@@ -2220,7 +2227,7 @@ mod tests {
             probe_cmd
                 .args([
                     "-c",
-                    "printf '%s|%s|%s' \"$ORBIT_TEST_SNAP_EXPLICIT\" \"$ORBIT_TEST_SNAP_ONLY\" \"$PATH\"",
+                    "printf '%s|%s|%s' \"$ORBIT_TEST_SNAP_EXPLICIT\" \"$TEST_SNAP_ONLY\" \"$PATH\"",
                 ])
                 .env("ORBIT_TEST_SNAP_EXPLICIT", "live_caller_wins")
                 .env("PATH", "/caller/live/bin:/usr/bin:/bin");

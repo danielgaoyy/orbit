@@ -280,6 +280,10 @@ fn main() -> anyhow::Result<()> {
             .stack_size(8 * 1024 * 1024)
             .spawn(main_impl)?;
         match handle.join() {
+            Ok(Err(err)) if err.is::<service::ElevationRequiredError>() => {
+                eprintln!("{err:#}");
+                std::process::exit(5)
+            }
             Ok(res) => res,
             Err(payload) => std::panic::resume_unwind(payload),
         }
@@ -321,6 +325,19 @@ fn main_impl() -> anyhow::Result<()> {
 
 async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow::Result<()> {
     let home_dir = resolve_home(cli.home);
+    #[cfg(windows)]
+    if let Commands::Daemon(DaemonArgs {
+        action:
+            Some(cli::daemon_cmd::DaemonAction::WindowsLifecycle {
+                action,
+                install_dir,
+            }),
+        ..
+    }) = &cli.command
+        && action == "status"
+    {
+        return service::lifecycle(action, &home_dir, install_dir.as_deref());
+    }
     let explicit_server =
         resolve_effective_explicit_server(home_from_cli, cli.server, server_from_cli);
     let server = resolve_server_url(&home_dir, explicit_server.clone());

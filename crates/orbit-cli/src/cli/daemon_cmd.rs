@@ -62,7 +62,7 @@ pub enum DaemonAction {
     #[cfg(windows)]
     #[command(hide = true)]
     WindowsLifecycle {
-        #[arg(value_parser=["migrate","uninstall-cleanup","dev-check"])]
+        #[arg(value_parser=["migrate","uninstall-cleanup","dev-check","status"])]
         action: String,
         #[arg(long)]
         install_dir: Option<PathBuf>,
@@ -673,9 +673,7 @@ fn load_or_create_host_keypair_lightweight(home_dir: &Path) -> anyhow::Result<Ho
 
 #[cfg(windows)]
 fn secure_identity(home: &Path) -> anyhow::Result<()> {
-    let scm =
-        std::fs::read_to_string(home.join("orbit-daemon.supervisor")).is_ok_and(|v| v == "scm");
-    orbit_client_core::windows_acl::secure_identity(home, scm)?;
+    orbit_client_core::windows_acl::secure_identity(home)?;
     Ok(())
 }
 

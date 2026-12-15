@@ -4578,6 +4578,8 @@ fn credentials_scrubbed_in_every_sandbox_mode() -> std::io::Result<()> {
         )?;
         let mut cmd = tokio::process::Command::new("orbit.exe");
         let keys = [
+            "ORBIT_SYNC_PASSPHRASE",
+            "ORBIT_DEVICE_LINK_URI",
             "ORBIT_SERVER",
             "ORBIT_RELAY_URL",
             "ORBIT_PAIRING_SECRET",
@@ -4607,6 +4609,98 @@ fn credentials_scrubbed_in_every_sandbox_mode() -> std::io::Result<()> {
                 }
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::error::Error>> {
+    use orbit_protocol::SandboxMode;
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySystem};
+    const KEYS: &[&str] = &[
+        "ORBIT_SYNC_PASSPHRASE",
+        "ORBIT_DEVICE_LINK_URI",
+        "ORBIT_PAIRING_SECRET",
+        "ORBIT_MCP_TOKEN",
+        "ORBIT_RELAY_URL",
+        "ORBIT_SERVER",
+        "ORBIT_UNKNOWN",
+        #[cfg(windows)]
+        "AWS_PROFILE",
+        #[cfg(windows)]
+        "GOOGLE_CLOUD_LOCATION",
+    ];
+    let exe = std::env::current_exe()?;
+    let args = [
+        "--exact",
+        "tests::session_children_exclude_inherited_credentials",
+    ];
+    match std::env::var("TEST_ENV_STAGE").as_deref() {
+        Ok("child") => {
+            for key in KEYS {
+                assert!(std::env::var_os(key).is_none(), "{key}");
+            }
+            assert_eq!(std::env::var("ORBIT_AGENT_ID").as_deref(), Ok("injected"));
+            return Ok(());
+        }
+        Ok("parent") => (),
+        _ => {
+            let mut cmd = std::process::Command::new(exe);
+            for key in KEYS {
+                cmd.env(key, "canary");
+            }
+            assert!(
+                cmd.args(args)
+                    .env("TEST_ENV_STAGE", "parent")
+                    .status()?
+                    .success()
+            );
+            return Ok(());
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    for mode in [
+        SandboxMode::Off,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::StrictReadOnly,
+    ] {
+        let policy = orbit_protocol::SandboxPolicy {
+            mode,
+            ..Default::default()
+        };
+        let mut cmd = tokio::process::Command::new(&exe);
+        #[cfg(windows)]
+        let plan = crate::sandbox::SandboxCommand::prepare_scoped(
+            exe.as_os_str(),
+            vec![],
+            dir.path(),
+            Some(&policy),
+            None,
+            (None, None),
+            Some(dir.path()),
+        )?;
+        #[cfg(windows)]
+        plan.apply_env(&mut cmd);
+        #[cfg(not(windows))]
+        let _ = (&dir, &policy);
+        crate::sandbox::scrub_session_env(&mut cmd);
+        cmd.args(args)
+            .env("TEST_ENV_STAGE", "child")
+            .env("ORBIT_AGENT_ID", "injected");
+        assert!(cmd.as_std_mut().status()?.success());
+
+        let pair = NativePtySystem::default().openpty(Default::default())?;
+        let mut cmd = CommandBuilder::new(&exe);
+        cmd.args(args);
+        crate::pty::scrub_pty_env(&mut cmd);
+        #[cfg(windows)]
+        for (key, value) in &plan.env {
+            cmd.env(key, value);
+        }
+        cmd.env("TEST_ENV_STAGE", "child");
+        cmd.env("ORBIT_AGENT_ID", "injected");
+        let mut child = pair.slave.spawn_command(cmd)?;
+        assert!(child.wait()?.success());
     }
     Ok(())
 }

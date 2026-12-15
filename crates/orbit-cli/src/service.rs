@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 #[cfg(windows)]
-pub(crate) use windows::native::{dispatch, lifecycle};
+pub(crate) use windows::{
+    ElevationRequiredError,
+    native::{dispatch, lifecycle},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {

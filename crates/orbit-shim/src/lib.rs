@@ -82,14 +82,14 @@ pub async fn run_shim_with_bridge(
     }
     let mut early_cleanup = EarlyCleanupGuard(spec.cleanup_paths.clone());
     validate_spawn_spec(&spec)?;
-    let plan = sandbox::SandboxCommand::prepare_with_bridge(
+    let plan = sandbox::SandboxCommand::prepare_scoped(
         spec.program.as_ref(),
         spec.args.iter().map(Into::into).collect(),
         &spec.cwd,
         spec.sandbox.as_ref(),
         spec.egress_proxy_url.as_deref(),
-        bridge_socket,
-        bridge_exe,
+        (bridge_socket, bridge_exe),
+        spec.env.get("ORBIT_HOME").map(Path::new),
     )?;
     spec.program = plan
         .program

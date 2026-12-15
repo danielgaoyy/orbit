@@ -1,6 +1,39 @@
 //! Windows SCM and interactive-token Task Scheduler supervisors.
 use super::ServiceRole;
 
+#[derive(Debug)]
+pub(crate) struct ElevationRequiredError;
+impl std::fmt::Display for ElevationRequiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ORBIT_ELEVATION_REQUIRED: Run Orbit as Administrator to manage the matching SCM service")
+    }
+}
+impl std::error::Error for ElevationRequiredError {}
+
+fn parse_status(raw: &[u8]) -> anyhow::Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(raw)?;
+    for field in [
+        "has_supervisor",
+        "has_live_daemon",
+        "is_dev",
+        "scm_matches_install_dir",
+        "requires_elevation_for_install_dir",
+    ] {
+        anyhow::ensure!(
+            value.get(field).is_some_and(|v| v.is_boolean()),
+            "invalid lifecycle status field {field}"
+        );
+    }
+    anyhow::ensure!(
+        value
+            .get("task_names")
+            .and_then(|v| v.as_array())
+            .is_some_and(|names| names.iter().all(|v| v.is_string())),
+        "invalid lifecycle tasks"
+    );
+    Ok(value)
+}
+
 fn quote(arg: &str) -> String {
     let mut out = String::from("\"");
     let mut slashes = 0;
@@ -75,6 +108,40 @@ fn failure_args(role: ServiceRole) -> [&'static str; 6] {
     ]
 }
 
+fn daemon_execution(args: &[std::ffi::OsString]) -> bool {
+    let mut argv = args.iter().skip(1);
+    let mut daemon = false;
+    let mut service = false;
+    while let Some(arg) = argv.next() {
+        let Some(flag) = arg.to_str() else {
+            return false;
+        };
+        match flag {
+            "--home" | "--server" => {
+                if argv.next().is_none() {
+                    return false;
+                }
+            }
+            "--json" | "--via-relay" => (),
+            _ if flag.starts_with("--home=") || flag.starts_with("--server=") => (),
+            "service-run" if !service && !daemon => service = true,
+            "daemon" if !daemon => daemon = true,
+            "--listen" | "--serve-web" | "--relay" if daemon && !service => {
+                if argv.next().is_none() {
+                    return false;
+                }
+            }
+            _ if daemon
+                && !service
+                && ["--listen=", "--serve-web=", "--relay="]
+                    .iter()
+                    .any(|prefix| flag.starts_with(prefix)) => {}
+            _ => return false,
+        }
+    }
+    daemon
+}
+
 fn matches_identity(
     exe: &str,
     args: &[std::ffi::OsString],
@@ -84,6 +151,19 @@ fn matches_identity(
     expected: &[&str],
     home: &std::path::Path,
 ) -> bool {
+    start != 0 && recorded == Some(start) && matches_command(exe, args, environment, expected, home)
+}
+
+fn matches_command(
+    exe: &str,
+    args: &[std::ffi::OsString],
+    environment: &[std::ffi::OsString],
+    expected: &[&str],
+    home: &std::path::Path,
+) -> bool {
+    if expected == ["orbit", "daemon"] && !daemon_execution(args) {
+        return false;
+    }
     let Some((name, roles)) = expected.split_first() else {
         return false;
     };
@@ -97,9 +177,14 @@ fn matches_identity(
                 let Some(value) = argv.next() else {
                     return false;
                 };
-                actual_home = Some(std::path::Path::new(value));
+                if actual_home.replace(std::path::Path::new(value)).is_some() {
+                    return false;
+                }
             }
             _ if flag.starts_with("--home=") => {
+                if actual_home.is_some() {
+                    return false;
+                }
                 actual_home = flag.strip_prefix("--home=").map(std::path::Path::new)
             }
             "--server" => {
@@ -129,26 +214,25 @@ fn matches_identity(
             return false;
         }
     }
-    // Clap falls back to the target process's ORBIT_HOME when argv omitted --home.
-    let actual_home = actual_home.or_else(|| {
+    // Resolve defaults from the target process. The caller may have a different profile.
+    let env_path = |wanted: &str| {
         environment.iter().find_map(|entry| {
             let (name, value) = entry.to_str()?.split_once('=')?;
-            name.eq_ignore_ascii_case("ORBIT_HOME")
+            name.eq_ignore_ascii_case(wanted)
                 .then(|| std::path::Path::new(value))
         })
-    });
-    start != 0
-        && recorded == Some(start)
-        && (*name != "orbit"
-            || match actual_home {
-                Some(path) => {
-                    path.is_absolute()
-                        && std::fs::canonicalize(path).is_ok_and(|actual| {
-                            std::fs::canonicalize(home).is_ok_and(|wanted| wanted == actual)
-                        })
-                }
-                None => super::is_default_orbit_home(home),
-            })
+    };
+    let default_home = env_path("USERPROFILE").map(|profile| profile.join(".orbit"));
+    let actual_home = actual_home
+        .or_else(|| env_path("ORBIT_HOME"))
+        .or(default_home.as_deref());
+    (*name != "orbit"
+        || actual_home.is_some_and(|path| {
+            path.is_absolute()
+                && std::fs::canonicalize(path).is_ok_and(|actual| {
+                    std::fs::canonicalize(home).is_ok_and(|wanted| wanted == actual)
+                })
+        }))
         && exe.eq_ignore_ascii_case(&format!("{name}.exe"))
         && !args.is_empty()
         && roles
@@ -262,50 +346,17 @@ fn legacy_task(xml_text: &str, installer: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
 }
 
-fn request_shutdown(home: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    return shutdown_exchange(home, native::verify_listener);
-    #[cfg(not(windows))]
-    shutdown_exchange(home, |_, _| Ok(()))
-}
-
 fn shutdown_exchange(
     home: &std::path::Path,
     verify: impl FnOnce(&std::path::Path, &std::net::TcpStream) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::{
         fs,
-        io::{BufReader, ErrorKind, Read, Write},
-        time::Duration,
+        io::{ErrorKind, Write},
     };
     let denied = ErrorKind::PermissionDenied;
-    let key_path = home.join("host-keypair.json");
-    orbit_shim::reject_if_symlink(&key_path)?;
-    let key: orbit_crypto::HostIdentityKeypair =
-        serde_json::from_reader(fs::File::open(key_path)?)?;
-    let expected = key.host_id().map_err(|_| denied)?;
-    let port = orbit_daemon::read_live_daemon_port(home);
-    let timeout = Duration::from_secs(2);
-    let stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    // Keep the verified connection open across both requests. No proxy or redirects.
-    let mut io = BufReader::new(stream);
-    write!(
-        io.get_mut(),
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-    )?;
-    let (status, len) = response_headers(&mut io)?;
-    if status != 200 {
-        return Err(denied.into());
-    }
-    let mut body = vec![0; len.filter(|n| *n <= 16384).ok_or(denied)?];
-    io.read_exact(&mut body)?;
-    let health: serde_json::Value = serde_json::from_slice(&body)?;
-    if health.get("host_id").and_then(|v| v.as_str()) != Some(expected.as_str()) {
-        return Err(denied.into());
-    }
-    verify(home, io.get_ref())?;
+    let mut io = verified_connection(home, verify)?;
+    let port = io.get_ref().peer_addr()?.port();
     let token = home.join("mcp-token");
     orbit_shim::reject_if_symlink(&token)?;
     let (prefix, raw) = match fs::read_to_string(token) {
@@ -329,6 +380,46 @@ fn shutdown_exchange(
         200 | 204 => Ok(()),
         _ => Err(denied.into()),
     }
+}
+
+fn verified_connection(
+    home: &std::path::Path,
+    verify: impl FnOnce(&std::path::Path, &std::net::TcpStream) -> std::io::Result<()>,
+) -> std::io::Result<std::io::BufReader<std::net::TcpStream>> {
+    use std::{
+        fs,
+        io::{BufReader, ErrorKind, Read, Write},
+        time::Duration,
+    };
+    let denied = ErrorKind::PermissionDenied;
+    let key_path = home.join("host-keypair.json");
+    orbit_shim::reject_if_symlink(&key_path)?;
+    let key: orbit_crypto::HostIdentityKeypair =
+        serde_json::from_reader(fs::File::open(key_path)?)?;
+    let expected = key.host_id().map_err(|_| denied)?;
+    let port = orbit_daemon::read_live_daemon_port(home);
+    let timeout = Duration::from_secs(2);
+    let stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    // Keep the verified connection open across both requests. No proxy or redirects.
+    let mut io = BufReader::new(stream);
+    write!(
+        io.get_mut(),
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )?;
+    let (status, len) = response_headers(&mut io)?;
+    if status != 200 {
+        return Err(denied.into());
+    }
+    let mut body = vec![0; len.filter(|n| *n <= 16384).ok_or(denied)?];
+    io.read_exact(&mut body)?;
+    let health: serde_json::Value = serde_json::from_slice(&body)?;
+    if health.get("host_id").and_then(|v| v.as_str()) != Some(expected.as_str()) {
+        return Err(denied.into());
+    }
+    verify(home, io.get_ref())?;
+    Ok(io)
 }
 
 fn response_headers(reader: &mut impl std::io::BufRead) -> std::io::Result<(u16, Option<usize>)> {
@@ -474,13 +565,14 @@ pub(super) mod native {
         let role = ServiceRole::Daemon;
         use std::io::Write;
         let is_dev_check = action == "dev-check";
-        if !is_dev_check {
+        let status = action == "status";
+        if !is_dev_check && !status {
             anyhow::ensure!(
                 matches!(action, "migrate" | "uninstall-cleanup"),
                 "unknown lifecycle action"
             );
         }
-        let exe = if is_dev_check {
+        let exe = if is_dev_check || (status && install.is_none()) {
             PathBuf::new()
         } else {
             let install =
@@ -488,7 +580,7 @@ pub(super) mod native {
             anyhow::ensure!(install.is_absolute(), "expected absolute install directory");
             canonical_windows_path(install)?.join("orbit.exe")
         };
-        let stable = if is_dev_check {
+        let stable = if is_dev_check || status {
             PathBuf::new()
         } else {
             super::super::resolve_user_home()
@@ -496,8 +588,17 @@ pub(super) mod native {
                 .join(".local/bin/orbit.exe")
         };
 
+        let live = status.then(|| verified_live_daemon(&home)).flatten();
         let invoke = |mode: &str, name: &str, xml: &str| -> anyhow::Result<Vec<u8>> {
             let mut child = lifecycle_command(mode, role, &home, &exe)
+                .env(
+                    "ORBIT_VERIFIED_PID",
+                    live.map(|v| v.0.to_string()).unwrap_or_default(),
+                )
+                .env(
+                    "ORBIT_VERIFIED_START",
+                    live.map(|v| v.1.to_string()).unwrap_or_default(),
+                )
                 .env("ORBIT_TASK", name)
                 .env("ORBIT_PREFIX", TASK_PREFIX)
                 .env("ORBIT_LEGACY", LEGACY_TASK)
@@ -519,6 +620,10 @@ pub(super) mod native {
             );
             Ok(out.stdout)
         };
+        if status {
+            println!("{}", parse_status(&invoke(action, "", "")?)?);
+            return Ok(());
+        }
         if is_dev_check {
             let out = invoke(action, "", "")?;
             let result = std::str::from_utf8(&out)?.trim();
@@ -526,7 +631,6 @@ pub(super) mod native {
             println!("{result}");
             return Ok(());
         }
-        let sid = sid()?;
         if registration(role, &home, &exe)? == Registration::Match {
             require_admin()?;
             if action == "migrate" {
@@ -535,7 +639,7 @@ pub(super) mod native {
                     "SCM runtime must be outside the installer directory"
                 );
                 let machine = machine_runtime(&exe)?;
-                install_service_access(role, &home)?;
+                install_service_access(role, &home, &exe)?;
                 require_registration(role, &home, &exe)?;
                 run(lifecycle_command("scm-migrate", role, &home, &exe)
                     .env("ORBIT_STABLE", &machine))?;
@@ -549,6 +653,7 @@ pub(super) mod native {
                 }
             }
         }
+        let sid = sid()?;
         let tasks: Vec<[String; 3]> = serde_json::from_slice(&invoke("list", "", "")?)?;
         let mut staged = false;
         for [name, principal, xml] in tasks {
@@ -597,6 +702,9 @@ if (Same-Home 'daemon' $false) {{throw 'default task leaked'}}
 if (Same-Home '--home "D:\Orbit Home" service-run relay' $true) {{throw 'wrong role'}}
 $env:ORBIT_REQUEST_HOME=Join-Path $env:USERPROFILE '.orbit'
 if (!(Same-Home 'service-run daemon' $true)) {{throw 'default service'}}
+foreach ($verb in @('up','down','status','restart','windows-lifecycle')) {{
+ if (Same-Home ("daemon "+$verb) $false) {{throw 'management action'}}
+}}
 if (!(Same-Home 'daemon' $false)) {{throw 'default task'}}
 "#
         );
@@ -684,8 +792,14 @@ Probe $cmd $sid $local scm-migrate
         check(&relay, "S-1-5-80-1308913816-", true)?;
         service_resources(ServiceRole::Daemon, &home, true)?;
         check(&endpoint, "S-1-5-80-193592288-", true)?;
+        let scratch = home.join("scratch");
+        assert!(scratch.is_dir());
+        check(&scratch, "S-1-5-80-193592288-", true)?;
+        let inherited = tempfile::tempdir_in(&scratch)?;
+        check(inherited.path(), "S-1-5-80-193592288-", true)?;
         service_resources(ServiceRole::Daemon, &home, false)?;
         check(&endpoint, "S-1-5-80-193592288-", false)?;
+        check(&scratch, "S-1-5-80-193592288-", false)?;
         service_resources(ServiceRole::Relay, &home, false)?;
         check(&relay, "S-1-5-80-1308913816-", false)
     }
@@ -745,6 +859,9 @@ Probe $cmd $sid $local scm-migrate
         let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else {
             return false;
         };
+        if expected == ["orbit", "daemon"] && !daemon_execution(process.cmd()) {
+            return false;
+        }
         expected.first().is_some_and(|name| {
             process
                 .exe()
@@ -762,10 +879,19 @@ Probe $cmd $sid $local scm-migrate
     pub(super) fn verify_listener(
         home: &Path,
         stream: &std::net::TcpStream,
+        record: (u32, Option<u64>),
+        start: u64,
     ) -> std::io::Result<()> {
         let raw = fs::read_to_string(home.join("daemon.pid"))?;
         let denied = std::io::ErrorKind::PermissionDenied;
         let (pid, recorded) = super::super::parse_pid(&raw).ok_or(denied)?;
+        if pid <= 1
+            || (pid, recorded) != record
+            || start == 0
+            || recorded.is_some_and(|ts| ts != start)
+        {
+            return Err(denied.into());
+        }
         let system = snapshot(pid).ok_or(denied)?;
         let p = system.process(sysinfo::Pid::from_u32(pid)).ok_or(denied)?;
         let exe = p
@@ -774,15 +900,9 @@ Probe $cmd $sid $local scm-migrate
             .and_then(|v| v.to_str())
             .ok_or(denied)?;
         // A legacy record still needs the exact listener, command and home.
-        if !matches_identity(
-            exe,
-            p.cmd(),
-            p.environ(),
-            p.start_time(),
-            recorded.or(Some(p.start_time())),
-            &["orbit", "daemon"],
-            home,
-        ) {
+        if p.start_time() != start
+            || !matches_command(exe, p.cmd(), p.environ(), &["orbit", "daemon"], home)
+        {
             return Err(denied.into());
         }
         let local = stream.local_addr()?.to_string();
@@ -816,7 +936,13 @@ Probe $cmd $sid $local scm-migrate
         }
         if expected == ["orbit", "daemon"] {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            let _ = request_shutdown(home);
+            if shutdown_exchange(home, |h, stream| {
+                verify_listener(h, stream, (pid, recorded), start)
+            })
+            .is_err()
+            {
+                return false;
+            }
             while std::time::Instant::now() < deadline {
                 let released = match fs::OpenOptions::new()
                     .read(true)
@@ -832,12 +958,17 @@ Probe $cmd $sid $local scm-migrate
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        // Legacy PID files may use the initial snapshot only after authenticated
-        // shutdown was attempted. Require a second matching start time, role and home.
-        if recorded.is_none() && expected != ["orbit", "daemon"] {
+        // A numeric record is never evidence of creation time. Require fresh
+        // listener ownership and host identity even after authenticated shutdown.
+        if recorded.is_none()
+            && (expected != ["orbit", "daemon"]
+                || verified_connection(home, |h, stream| {
+                    verify_listener(h, stream, (pid, None), start)
+                })
+                .is_err())
+        {
             return false;
         }
-        let recorded = recorded.or(Some(start));
         // Pin the process handle and recheck creation time before terminating. Never end
         // the scheduler job or a process tree, which could include live shims.
         let Some(system) = snapshot(pid) else {
@@ -853,15 +984,22 @@ Probe $cmd $sid $local scm-migrate
         else {
             return false;
         };
-        if !matches_identity(
-            exe,
-            process.cmd(),
-            process.environ(),
-            process.start_time(),
-            recorded,
-            expected,
-            home,
-        ) {
+        let verified = match recorded {
+            Some(_) => matches_identity(
+                exe,
+                process.cmd(),
+                process.environ(),
+                process.start_time(),
+                recorded,
+                expected,
+                home,
+            ),
+            None => {
+                process.start_time() == start
+                    && matches_command(exe, process.cmd(), process.environ(), expected, home)
+            }
+        };
+        if !verified {
             return false;
         }
         // Force handle acquisition before checking creation time so PID reuse cannot
@@ -899,8 +1037,25 @@ Probe $cmd $sid $local scm-migrate
     }
 
     fn require_admin() -> anyhow::Result<()> {
-        run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
-            "if (!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Orbit as Administrator to manage the SCM service' }"]))
+        let status=headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
+            "$ErrorActionPreference='Stop'; if (!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 5 }"]).status()?;
+        if status.code() == Some(5) {
+            return Err(ElevationRequiredError.into());
+        }
+        anyhow::ensure!(status.success(), "failed to determine elevation");
+        Ok(())
+    }
+
+    fn verified_live_daemon(home: &Path) -> Option<(u32, u64)> {
+        let file = home.join("daemon.pid");
+        orbit_shim::reject_if_symlink(&file).ok()?;
+        let (pid, recorded) = super::super::parse_pid(&fs::read_to_string(file).ok()?)?;
+        let start = recorded?;
+        verified_connection(home, |h, stream| {
+            verify_listener(h, stream, (pid, recorded), start)
+        })
+        .ok()?;
+        Some((pid, start))
     }
 
     fn secure_machine(path: &Path) -> anyhow::Result<()> {
@@ -1043,7 +1198,7 @@ Probe $cmd $sid $local scm-migrate
                 &home.to_string_lossy(),
                 exists,
             )))?;
-            install_service_access(role, &home)?;
+            install_service_access(role, &home, &exe)?;
             secure_machine(&exe)?;
             require_registration(role, &home, &exe)?;
             run(headless_cmd(&sc).args(failure_args(role)))?;
@@ -1075,7 +1230,7 @@ Probe $cmd $sid $local scm-migrate
             Ok(format!("Task Scheduler ({name})"))
         }
     }
-    fn install_service_access(role: ServiceRole, home: &Path) -> anyhow::Result<()> {
+    fn install_service_access(role: ServiceRole, home: &Path, exe: &Path) -> anyhow::Result<()> {
         let name = role.unit_name();
         run(headless_cmd(tool("sc.exe")).args(["sidtype", name, "unrestricted"]))?;
         run(headless_cmd(tool("reg.exe")).args([
@@ -1100,6 +1255,7 @@ Probe $cmd $sid $local scm-migrate
             &home.to_string_lossy(),
             "/f",
         ]))?;
+        require_registration(role, home, exe)?;
         service_resources(role, home, true)
     }
 
@@ -1124,6 +1280,11 @@ Probe $cmd $sid $local scm-migrate
             return Ok(());
         }
         restrict_path(home, true, name)?;
+        if grant {
+            let scratch = home.join("scratch");
+            orbit_client_core::windows_acl::reject_links(&scratch)?;
+            fs::create_dir_all(&scratch)?;
+        }
         let mut dirs = vec![home.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(&dir)? {
@@ -1136,6 +1297,7 @@ Probe $cmd $sid $local scm-migrate
                     && !matches!(
                         file,
                         "shims"
+                            | "scratch"
                             | "runtime"
                             | "logs"
                             | "browser-profiles"
@@ -1352,6 +1514,18 @@ Probe $cmd $sid $local scm-migrate
 mod tests {
     use super::*;
     #[test]
+    fn lifecycle_json_and_elevation_error() -> anyhow::Result<()> {
+        let raw = br#"{"has_supervisor":true,"has_live_daemon":false,"is_dev":false,"scm_matches_install_dir":true,"requires_elevation_for_install_dir":true,"task_names":["OrbitDaemon"]}"#;
+        let status = parse_status(raw)?;
+        assert_eq!(status["task_names"][0], "OrbitDaemon");
+        assert!(parse_status(br#"{"has_supervisor":"false"}"#).is_err());
+        let error = anyhow::Error::new(ElevationRequiredError).context("migration");
+        assert!(error.is::<ElevationRequiredError>());
+        assert!(!anyhow::anyhow!("access denied").is::<ElevationRequiredError>());
+        Ok(())
+    }
+
+    #[test]
     fn recycled_pid_or_wrong_command_fails_closed() -> std::io::Result<()> {
         let home = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
@@ -1372,6 +1546,30 @@ mod tests {
             home.path()
         ));
         let implicit = ["orbit.exe".into(), "daemon".into()];
+        let default = home.path().join(".orbit");
+        std::fs::create_dir(&default)?;
+        let profile = [format!("USERPROFILE={}", home.path().display()).into()];
+        assert!(matches_command(
+            "orbit.exe",
+            &implicit,
+            &profile,
+            expected,
+            &default
+        ));
+        assert!(!matches_command(
+            "orbit.exe",
+            &implicit,
+            &[],
+            expected,
+            &default
+        ));
+        assert!(!matches_command(
+            "orbit.exe",
+            &implicit,
+            &profile,
+            expected,
+            other.path()
+        ));
         let environment = [format!("orbit_home={}", home.path().display()).into()];
         assert!(matches_identity(
             "orbit.exe",
@@ -1429,6 +1627,51 @@ mod tests {
             expected,
             home.path()
         ));
+        for action in [
+            "up",
+            "down",
+            "restart",
+            "status",
+            "windows-lifecycle",
+            "stop",
+            "--help",
+        ] {
+            let mut wrong = args.to_vec();
+            wrong.extend(["--listen".into(), "127.0.0.1:6868".into(), action.into()]);
+            assert!(!matches_command(
+                "orbit.exe",
+                &wrong,
+                &[],
+                expected,
+                home.path()
+            ));
+            assert!(!matches_identity(
+                "orbit.exe",
+                &wrong,
+                &[],
+                123,
+                Some(123),
+                expected,
+                home.path()
+            ));
+        }
+        let mut service = args.to_vec();
+        service.insert(3, "service-run".into());
+        assert!(matches_command(
+            "orbit.exe",
+            &service,
+            &[],
+            expected,
+            home.path()
+        ));
+        service.push("up".into());
+        assert!(!matches_command(
+            "orbit.exe",
+            &service,
+            &[],
+            expected,
+            home.path()
+        ));
         for command in ["run", "shim"] {
             let mut wrong = args.to_vec();
             wrong.insert(3, command.into());
@@ -1449,7 +1692,7 @@ mod tests {
     fn shutdown_is_authenticated_and_loopback_only() -> anyhow::Result<()> {
         use std::io::{BufRead, Read, Write};
         let home = tempfile::tempdir()?;
-        assert!(request_shutdown(home.path()).is_err());
+        assert!(shutdown_exchange(home.path(), |_, _| Ok(())).is_err());
         let key = orbit_crypto::HostIdentityKeypair::generate()?;
         std::fs::write(
             home.path().join("host-keypair.json"),
@@ -1457,11 +1700,13 @@ mod tests {
         )?;
         std::fs::write(home.path().join("pairing-secret"), "test-secret\n")?;
         std::fs::write(home.path().join("mcp-token"), "test-token\n")?;
-        for (valid, status, token) in [
-            (false, 204, true),
-            (true, 204, true),
-            (true, 401, true),
-            (true, 200, false),
+        for (valid, owned, read_only, status, token) in [
+            (false, true, false, 204, true),
+            (true, false, false, 204, true),
+            (true, true, true, 204, true),
+            (true, true, false, 204, true),
+            (true, true, false, 401, true),
+            (true, true, false, 200, false),
         ] {
             if !token {
                 std::fs::remove_file(home.path().join("mcp-token"))?;
@@ -1486,7 +1731,7 @@ mod tests {
                     .take_while(|l| !l.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
-                assert!(get.starts_with("GET /health HTTP/1.1"));
+                assert!(get.starts_with("GET /healthz HTTP/1.1"));
                 assert!(!get.contains("test-"));
                 let body = serde_json::json!({"host_id":id}).to_string();
                 write!(
@@ -1501,7 +1746,7 @@ mod tests {
                     .take_while(|l| !l.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !valid {
+                if !valid || !owned || read_only {
                     assert!(post.is_empty());
                     return Ok(());
                 }
@@ -1510,9 +1755,20 @@ mod tests {
                 assert_eq!(post.contains("X-Orbit-Pairing-Secret: test-secret"), !token);
                 write!(io.get_mut(), "HTTP/1.1 {status} Result\r\n\r\n")
             });
-            let result = shutdown_exchange(home.path(), |_, _| Ok(()));
+            let verify = |_: &std::path::Path, _: &std::net::TcpStream| {
+                if owned {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                }
+            };
+            let result = if read_only {
+                verified_connection(home.path(), verify).map(drop)
+            } else {
+                shutdown_exchange(home.path(), verify)
+            };
             server.join().expect("server")?;
-            assert_eq!(result.is_ok(), valid && status != 401);
+            assert_eq!(result.is_ok(), valid && owned && status != 401);
         }
         Ok(())
     }

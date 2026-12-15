@@ -289,6 +289,28 @@ fn confirmed_mobile_rpcs_correlate_errors_and_replies_and_update_host_state() {
         )
         .await;
         assert_eq!(runs.as_slice(), std::slice::from_ref(&run));
+        let home = check_rpc(
+            &core,
+            &notifications,
+            || core.resolve_host_home_dir(HOST),
+            |request| match request {
+                WireMessage::ListDirectory {
+                    request_id,
+                    path: None,
+                } => request_id,
+                other => panic!("unexpected request: {other:?}"),
+            },
+            |request_id| WireMessage::DirectoryEntriesResponse {
+                request_id,
+                current_path: r"C:\Users\Alice".into(),
+                parent_path: None,
+                entries: vec![],
+            },
+            false,
+        )
+        .await;
+        assert_eq!(home, r"C:\Users\Alice");
+        assert_eq!(core.resolve_host_home_dir(HOST).await, Ok(home));
         let listing = check_rpc(
             &core,
             &notifications,
@@ -25445,4 +25467,67 @@ fn cloud_sync_auth_expired_disables_etag_polling_and_exposes_structured_backoff(
         Some(crate::cloud_sync::CloudSyncErrorKind::RateLimited)
     );
     assert_eq!(st_rate.retry_after_unix_ms, Some(future_backoff_ms));
+}
+
+#[test]
+fn checked_writes_require_live_binding_and_preserve_pending_creation() {
+    let (core, host, mut rx) = setup_connected_git_test_core();
+    core.runtime.block_on(async {
+        let write = |slot| core.write_terminal_input_slot_checked(&host, slot, b"x");
+        assert_eq!(write(0).await, Err("invalid terminal slot".into()));
+        assert!(write(1).await.is_err());
+        let request = Uuid::new_v4();
+        let change = |f: &dyn Fn(&mut HostMemoryState)| {
+            let mut hosts = core.hosts.write().expect("hosts");
+            f(hosts.get_mut(&host).expect("host"));
+        };
+        change(&|h| {
+            h.slot_confirmed_gen.insert(1, h.session_gen);
+        });
+        assert!(write(1).await.is_err());
+        change(&|h| {
+            h.slot_terminal_ids.insert(1, "old".into());
+        });
+        write(1).await.expect("live binding");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::OutboundPayload::Terminal(_))
+        ));
+        change(&|h| {
+            h.slot_confirmed_gen.clear();
+        });
+        assert!(write(1).await.is_err());
+        change(&|h| {
+            h.slot_confirmed_gen.insert(1, h.session_gen);
+        });
+        while rx.capacity() > 0 {
+            write(1).await.expect("fill transport");
+        }
+        let pending = core.write_terminal_input_checked(&host, "old", b"pending");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            early = &mut pending => panic!("expected backpressure, got {early:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        change(&|h| {
+            h.begin_pending_slot_create(1, request, true);
+        });
+        assert!(write(1).await.is_err());
+        rx.try_recv().expect("free one frame");
+        assert_eq!(pending.await, Err("terminal attachment changed".into()));
+        assert_eq!(
+            core.write_terminal_input_checked(&host, "old", b"x").await,
+            Err("terminal not attached".into())
+        );
+        assert_eq!(core.ensure_terminal_attached(&host, "old"), Some(2));
+        change(&|h| {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+            h.blocked_terminal_slots.extend(3..=250);
+        });
+        assert_eq!(core.ensure_terminal_attached(&host, "other"), None);
+        change(&|h| {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+        });
+    });
 }

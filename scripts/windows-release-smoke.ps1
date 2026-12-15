@@ -778,14 +778,70 @@ function Wait-DaemonReady([int]$TimeoutSeconds) {
     return $false
 }
 
+function Get-TerminalCapturedText([string]$TerminalId) {
+    $raw = & $InstalledCli --home $OrbitHome --json terminal capture $TerminalId --lines 200 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) {
+        return $null
+    }
+    try {
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -ne $parsed -and $parsed.PSObject.Properties["text"]) {
+            return [string]$parsed.text
+        }
+    }
+    catch {}
+    return $raw
+}
+
+function Wait-TerminalOutput([string]$TerminalId, [int]$TimeoutSeconds = 15) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $text = Get-TerminalCapturedText $TerminalId
+        if (-not [string]::IsNullOrWhiteSpace($text)) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
 function Wait-TerminalText([string]$TerminalId, [string]$Needle, [int]$TimeoutSeconds = 45) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        $raw = & $InstalledCli --home $OrbitHome --json terminal capture $TerminalId --lines 200 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $raw.Contains($Needle)) { return $true }
+        $text = Get-TerminalCapturedText $TerminalId
+        if ($null -ne $text -and $text.Contains($Needle)) { return $true }
         Start-Sleep -Seconds 2
     }
     return $false
+}
+
+function Send-AndWaitTerminalEcho(
+    [string]$TerminalId,
+    [string]$Token,
+    [int]$TimeoutSeconds = 45,
+    [switch]$AllowLegacyConPtyDsrUnblock
+) {
+    if ($AllowLegacyConPtyDsrUnblock) {
+        # Prior releases before `orbit-shim`'s ConPTY startup DSR responder wait for a CPR reply
+        # (`\x1b[1;1R`) before rendering headless PTY output. Only send it if the N-1 terminal
+        # stays blank, so future N-1 releases that self-unblock are exercised unmodified.
+        if (-not (Wait-TerminalOutput $TerminalId 3)) {
+            $cpr = "$([char]27)[1;1R"
+            $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $TerminalId, "--text", $cpr)
+            $null = Wait-TerminalOutput $TerminalId 12
+        }
+    }
+    else {
+        # Target release N MUST emit initial shell output autonomously without any client CPR.
+        Assert-True (Wait-TerminalOutput $TerminalId 20) "headless terminal $TerminalId emitted initial shell output without client CPR"
+    }
+
+    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $TerminalId, "--text", "echo $Token", "--key", "Enter")
+    if (Wait-TerminalText $TerminalId $Token 15) {
+        return $true
+    }
+    # Cold Windows PowerShell / PSReadLine startup can swallow keys sent right as the prompt renders;
+    # re-send once and wait for the remaining timeout budget.
+    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $TerminalId, "--text", "echo $Token", "--key", "Enter")
+    return (Wait-TerminalText $TerminalId $Token ([Math]::Max(15, $TimeoutSeconds - 15)))
 }
 
 function Start-DetachedProcess([string]$Exe, [string[]]$Arguments) {
@@ -854,6 +910,10 @@ function Save-Diagnostics {
         }
         if (Test-Path -LiteralPath $InstalledCli) {
             & $InstalledCli --home $OrbitHome daemon status *>&1 | Out-String | Set-Content -LiteralPath (Join-Path $DiagnosticsDir "daemon-status.txt")
+            if ($script:TerminalId) {
+                & $InstalledCli --home $OrbitHome --json terminal capture $script:TerminalId --lines 200 *>&1 |
+                    Out-String | Set-Content -LiteralPath (Join-Path $DiagnosticsDir "terminal-capture.txt")
+            }
         }
         & schtasks.exe /Query /FO LIST /V 2>&1 | Out-String | Set-Content -LiteralPath (Join-Path $DiagnosticsDir "schtasks.txt")
     }
@@ -915,8 +975,7 @@ function Invoke-PreviousReleaseUpgrade {
     $n1TermId = [string]$n1TermObj.terminal_id
     Assert-True (-not [string]::IsNullOrWhiteSpace($n1TermId)) "N-1 created detached PTY terminal $n1TermId"
     $script:TerminalId = $n1TermId
-    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $n1TermId, "--text", "echo orbit-n1-before-upgrade", "--key", "Enter")
-    Assert-True (Wait-TerminalText $n1TermId "orbit-n1-before-upgrade" 45) "N-1 terminal $n1TermId echoed input before upgrade"
+    Assert-True (Send-AndWaitTerminalEcho -TerminalId $n1TermId -Token "orbit-n1-before-upgrade" -TimeoutSeconds 45 -AllowLegacyConPtyDsrUnblock) "N-1 terminal $n1TermId echoed input before upgrade"
     $n1Shims = @(Get-SmokeShimProcesses -TerminalId $n1TermId -TargetHome $OrbitHome)
     Assert-True ($n1Shims.Count -gt 0) "N-1 positively identified $($n1Shims.Count) detached shim(s) matching exact SHA-256 socket path for $n1TermId"
     foreach ($shim in $n1Shims) {
@@ -988,8 +1047,7 @@ function Invoke-LiveReinstall([bool]$AlreadyInstalled) {
     $terminal = $created.Output | ConvertFrom-Json
     $script:TerminalId = [string]$terminal.terminal_id
     Assert-True (-not [string]::IsNullOrWhiteSpace($script:TerminalId)) "created detached PTY terminal $($script:TerminalId)"
-    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $script:TerminalId, "--text", "echo orbit-smoke-before-upgrade", "--key", "Enter")
-    Assert-True (Wait-TerminalText $script:TerminalId "orbit-smoke-before-upgrade") "terminal echoes input before reinstall"
+    Assert-True (Send-AndWaitTerminalEcho -TerminalId $script:TerminalId -Token "orbit-smoke-before-upgrade" -TimeoutSeconds 45) "terminal echoes input before reinstall"
 
     $shimsBefore = @(Get-SmokeShimProcesses -TerminalId $script:TerminalId -TargetHome $OrbitHome)
     Assert-True ($shimsBefore.Count -gt 0) "found $($shimsBefore.Count) live detached shim process(es) matching exact SHA-256 socket path for terminal $($script:TerminalId) under $OrbitHome"

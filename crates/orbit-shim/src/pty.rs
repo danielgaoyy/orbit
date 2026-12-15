@@ -34,6 +34,87 @@ enum PtyControlCmd {
     Kill,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CONPTY_DSR_QUERY: &[u8] = b"\x1b[6n";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CONPTY_CPR_RESPONSE: &[u8] = b"\x1b[1;1R";
+#[cfg_attr(not(windows), allow(dead_code))]
+const CONPTY_STARTUP_SCAN_LIMIT: usize = 512;
+
+/// Intercepts Windows ConPTY's single startup Cursor Position Report query (`\x1b[6n`) so
+/// headless PTY sessions (`orbit terminal create/send-keys/capture`, MCP terminal tools,
+/// background scripts) unblock immediately without waiting for an attached `xterm.js` frontend.
+/// Strips only that initial startup probe (preventing stale replay into a later-attached xterm)
+/// and forwards all subsequent output — including interactive TUI `\x1b[6n` queries — untouched.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct InitialConPtyDsrFilter {
+    done: bool,
+    bytes_scanned: usize,
+    pending: Vec<u8>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl InitialConPtyDsrFilter {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processes a raw PTY output chunk and returns `(filtered_bytes, should_send_cpr)`.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> (Vec<u8>, bool) {
+        if self.done {
+            return (chunk.to_vec(), false);
+        }
+        let mut combined = if self.pending.is_empty() {
+            Vec::with_capacity(chunk.len())
+        } else {
+            let mut v = std::mem::take(&mut self.pending);
+            v.reserve(chunk.len());
+            v
+        };
+        combined.extend_from_slice(chunk);
+
+        if let Some(pos) = combined
+            .windows(CONPTY_DSR_QUERY.len())
+            .position(|w| w == CONPTY_DSR_QUERY)
+            && self.bytes_scanned.saturating_add(pos) <= CONPTY_STARTUP_SCAN_LIMIT
+        {
+            self.done = true;
+            let mut out = Vec::with_capacity(combined.len().saturating_sub(CONPTY_DSR_QUERY.len()));
+            out.extend_from_slice(&combined[..pos]);
+            out.extend_from_slice(&combined[pos + CONPTY_DSR_QUERY.len()..]);
+            return (out, true);
+        }
+
+        if self.bytes_scanned.saturating_add(combined.len()) > CONPTY_STARTUP_SCAN_LIMIT {
+            self.done = true;
+            return (combined, false);
+        }
+
+        let max_prefix = (CONPTY_DSR_QUERY.len() - 1).min(combined.len());
+        let mut hold = 0;
+        for len in (1..=max_prefix).rev() {
+            if combined.ends_with(&CONPTY_DSR_QUERY[..len]) {
+                hold = len;
+                break;
+            }
+        }
+        let emit_len = combined.len() - hold;
+        if hold > 0 {
+            self.pending.extend_from_slice(&combined[emit_len..]);
+            combined.truncate(emit_len);
+        }
+        self.bytes_scanned = self.bytes_scanned.saturating_add(combined.len());
+        (combined, false)
+    }
+
+    /// Flushes any held partial-prefix bytes on PTY EOF.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        self.done = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 pub(crate) fn is_zsh_program(program: &str) -> bool {
     let trimmed = program.trim();
     if trimmed.is_empty() {
@@ -186,33 +267,66 @@ pub(crate) async fn run_pty_shim(
         drop(child);
         let _ = exit_tx.blocking_send(code);
     };
+    // Decouple blocking PTY master writes onto an OS thread with generous bounded queuing so
+    // large pastes apply clean async backpressure without silently dropping bytes, while `Kill`
+    // and `PtyResize` travel over `ctrl_rx` and can NEVER be starved by a stalled PTY master.
+    let (pty_write_tx, mut pty_write_rx) = mpsc::channel::<Vec<u8>>(PTY_WRITE_QUEUE_CAPACITY);
+    std::thread::spawn(move || {
+        while let Some(bytes) = pty_write_rx.blocking_recv() {
+            let _ = writer.write_all(&bytes);
+            let _ = writer.flush();
+        }
+    });
+
     #[cfg(windows)]
     let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+    #[cfg(windows)]
+    let dsr_write_tx = pty_write_tx.clone();
     let out_tx_pty = out_tx.clone();
     let scrollback_reader = Arc::clone(&scrollback);
     std::thread::spawn(move || {
+        let publish = |chunk: &[u8]| {
+            if chunk.is_empty() {
+                return;
+            }
+            if let Ok(mut sb) = scrollback_reader.lock() {
+                for &b in chunk {
+                    if sb.len() >= PTY_SNAPSHOT_BYTES {
+                        sb.pop_front();
+                    }
+                    sb.push_back(b);
+                }
+            }
+            let _ = out_tx_pty.send(ShimFrame::PtyOutput {
+                data_b64: B64.encode(chunk),
+            });
+        };
+        #[cfg(windows)]
+        let mut dsr_filter = InitialConPtyDsrFilter::new();
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let chunk = &buf[..n];
-                    if let Ok(mut sb) = scrollback_reader.lock() {
-                        for &b in chunk {
-                            if sb.len() >= PTY_SNAPSHOT_BYTES {
-                                sb.pop_front();
-                            }
-                            sb.push_back(b);
+                    #[cfg(windows)]
+                    {
+                        let (filtered, send_cpr) = dsr_filter.feed(chunk);
+                        if send_cpr {
+                            let _ = dsr_write_tx.try_send(CONPTY_CPR_RESPONSE.to_vec());
                         }
+                        publish(&filtered);
                     }
-                    let _ = out_tx_pty.send(ShimFrame::PtyOutput {
-                        data_b64: B64.encode(chunk),
-                    });
+                    #[cfg(not(windows))]
+                    publish(chunk);
                 }
             }
         }
         #[cfg(windows)]
-        let _ = drained_tx.send(());
+        {
+            publish(&dsr_filter.finish());
+            let _ = drained_tx.send(());
+        }
         #[cfg(not(windows))]
         wait_for_exit();
     });
@@ -225,16 +339,6 @@ pub(crate) async fn run_pty_shim(
     #[cfg(windows)]
     job.watch_process_count(kill_tx.clone());
     spawn_optional_parent_watchdog(&spec, kill_tx.clone());
-    // Decouple blocking PTY master writes onto an OS thread with generous bounded queuing so
-    // large pastes apply clean async backpressure without silently dropping bytes, while `Kill`
-    // and `PtyResize` travel over `ctrl_rx` and can NEVER be starved by a stalled PTY master.
-    let (pty_write_tx, mut pty_write_rx) = mpsc::channel::<Vec<u8>>(PTY_WRITE_QUEUE_CAPACITY);
-    std::thread::spawn(move || {
-        while let Some(bytes) = pty_write_rx.blocking_recv() {
-            let _ = writer.write_all(&bytes);
-            let _ = writer.flush();
-        }
-    });
     let master_ctrl = Arc::downgrade(&master);
     let _router_guard = AbortOnDrop(tokio::spawn(async move {
         let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();

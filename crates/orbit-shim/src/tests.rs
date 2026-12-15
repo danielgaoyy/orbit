@@ -722,6 +722,148 @@ async fn pty_shim_echoes_output_over_shim_ipc() {
 }
 
 #[test]
+fn initial_conpty_dsr_filter_handles_split_probes_and_preserves_later_tui_queries() {
+    use crate::pty::InitialConPtyDsrFilter;
+
+    // 1. Single-chunk startup DSR is stripped and triggers CPR, while surrounding bytes survive.
+    let mut filter = InitialConPtyDsrFilter::new();
+    let (out, cpr) = filter.feed(b"\x1b[?9001h\x1b[6nPS C:\\> ");
+    assert!(cpr);
+    assert_eq!(out, b"\x1b[?9001hPS C:\\> ");
+    // Subsequent interactive TUI DSR queries are passed through untouched without sending CPR.
+    let (out2, cpr2) = filter.feed(b"tui\x1b[6n");
+    assert!(!cpr2);
+    assert_eq!(out2, b"tui\x1b[6n");
+
+    // 2. DSR split across read boundaries (`\x1b[` + `6n`) is detected and stripped cleanly.
+    let mut split = InitialConPtyDsrFilter::new();
+    let (a, cpr_a) = split.feed(b"pre\x1b[");
+    assert!(!cpr_a);
+    assert_eq!(a, b"pre");
+    let (b, cpr_b) = split.feed(b"6npost\x1b[6n");
+    assert!(cpr_b);
+    assert_eq!(b, b"post\x1b[6n");
+
+    // 3. Non-DSR escape split (`\x1b[` + `2J`) is flushed intact, and partial ESC flushes on EOF.
+    let mut non_dsr = InitialConPtyDsrFilter::new();
+    let (c, cpr_c) = non_dsr.feed(b"\x1b[");
+    assert!(!cpr_c);
+    assert!(c.is_empty());
+    let (d, cpr_d) = non_dsr.feed(b"2Jok\x1b");
+    assert!(!cpr_d);
+    assert_eq!(d, b"\x1b[2Jok");
+    assert_eq!(non_dsr.finish(), b"\x1b");
+
+    // 4. Once startup scan budget expires without DSR, later TUI `\x1b[6n` is never intercepted.
+    let mut budget = InitialConPtyDsrFilter::new();
+    let padding = vec![b'x'; 520];
+    let (p_out, p_cpr) = budget.feed(&padding);
+    assert!(!p_cpr);
+    assert_eq!(p_out.len(), 520);
+    let (late_out, late_cpr) = budget.feed(b"\x1b[6n");
+    assert!(!late_cpr);
+    assert_eq!(late_out, b"\x1b[6n");
+}
+
+#[tokio::test]
+async fn pty_shim_headless_outputs_without_client_cpr() {
+    let _guard = SHIM_TEST_LOCK.lock().await;
+    let tmp = std::env::temp_dir().join(format!("orbit_pty_shim_headless_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let sock_path = tmp.join("pty_headless.sock");
+    let (program, args) = if cfg!(windows) {
+        (
+            "cmd.exe".into(),
+            vec![
+                "/C".into(),
+                "echo ORBIT_SHIM_HEADLESS_OK & ping -n 4 127.0.0.1 >NUL".into(),
+            ],
+        )
+    } else {
+        (
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'ORBIT_SHIM_HEADLESS_OK\\n'; sleep 3".into(),
+            ],
+        )
+    };
+    let spec = ShimSpawnSpec {
+        sandbox: None,
+        egress_proxy_url: None,
+        shim_id: "pty_headless_test".into(),
+        mode: ShimMode::Pty { cols: 80, rows: 24 },
+        program,
+        args,
+        cwd: tmp.clone(),
+        env: HashMap::new(),
+        cleanup_paths: Vec::new(),
+    };
+
+    let sock_bg = sock_path.clone();
+    let shim_task = tokio::spawn(async move { run_shim(&sock_bg, spec).await });
+
+    let mut client = None;
+    for _ in 0..250 {
+        if sock_path.exists()
+            && let Ok(c) = ShimClient::connect(&sock_path).await
+        {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut client = client.expect("connect to in-process headless pty shim");
+
+    // Deliberately NEVER send `\x1b[1;1R` from the client: `run_pty_shim` must unblock ConPTY
+    // autonomously so headless CLI / MCP terminals work without an attached xterm frontend.
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), client.rx.recv()).await {
+            Ok(Some(ShimFrame::PtyOutput { data_b64 }))
+            | Ok(Some(ShimFrame::PtySnapshot { data_b64 })) => {
+                if let Ok(bytes) = B64.decode(data_b64) {
+                    collected.push_str(&String::from_utf8_lossy(&bytes));
+                    if collected.contains("ORBIT_SHIM_HEADLESS_OK") {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(ShimFrame::Exited { .. })) | Ok(None) => break,
+            _ => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = client.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), shim_task).await;
+    }
+    #[cfg(windows)]
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(8), shim_task).await,
+            Ok(Ok(Ok(())))
+        ),
+        "headless ConPTY shim failed to exit after cmd.exe completed"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        collected.contains("ORBIT_SHIM_HEADLESS_OK"),
+        "expected headless PTY output without client CPR, got: {:?}",
+        collected
+    );
+    #[cfg(windows)]
+    assert!(
+        !collected.contains("\x1b[6n"),
+        "startup ConPTY DSR query must be stripped from scrollback/output, got: {:?}",
+        collected
+    );
+}
+
+#[test]
 fn stdin_spec_roundtrip_and_bounds_checks() {
     let mut env = HashMap::new();
     env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-secret-12345".into());

@@ -514,3 +514,70 @@ fn pr5_start_terminal_slot_and_minified_highlight_budget_isolation() {
             >= 3
     );
 }
+
+#[test]
+fn ohos_facade_set_agent_config_atomically_clears_fast_mode() {
+    let facade = OhosCoreFacade::open_in_memory().expect("open");
+    let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keypair");
+    let offer = orbit_crypto::PairingOffer {
+        host_id: "host_cfg_fast".into(),
+        hostname: "ohos-cfg".into(),
+        label: None,
+        daemon_pubkey_b64: kp.public_key_b64,
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: "secret".into(),
+    };
+    facade
+        .pair_host_json(&offer.to_qr_uri().expect("uri"))
+        .expect("pair");
+    let opt_id = facade
+        .create_agent_full(
+            "host_cfg_fast",
+            "/workspace/cfg",
+            None,
+            "claude_code",
+            None,
+            None,
+            None,
+            "accept_edits",
+            "Check atomic config",
+            None,
+            None,
+            None,
+        )
+        .expect("create");
+    facade.set_agent_fast_mode("host_cfg_fast", &opt_id, true);
+    let before_json = facade
+        .host_detail_json("host_cfg_fast")
+        .expect("host detail before");
+    let before: Value = serde_json::from_str(&before_json).expect("parse before");
+    let before_agent = before["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["agent_id"].as_str() == Some(opt_id.as_str()))
+        .expect("target agent before");
+    assert_eq!(before_agent["fast_mode"].as_bool(), Some(true));
+
+    facade.set_agent_config(
+        "host_cfg_fast",
+        &opt_id,
+        Some("claude-sonnet-5-5".into()),
+        Some("high"),
+        Some(false),
+    );
+    let after_json = facade
+        .host_detail_json("host_cfg_fast")
+        .expect("host detail after");
+    let after: Value = serde_json::from_str(&after_json).expect("parse after");
+    let after_agent = after["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["agent_id"].as_str() == Some(opt_id.as_str()))
+        .expect("target agent after");
+    assert_eq!(after_agent["model"].as_str(), Some("claude-sonnet-5-5"));
+    assert_eq!(after_agent["effort"].as_str(), Some("high"));
+    assert_eq!(after_agent["fast_mode"].as_bool(), Some(false));
+}

@@ -740,10 +740,11 @@ export class OrbitCoreBridge
     hostId: string,
     agentId: string,
     model?: string | null,
-    effort?: string | null
+    effort?: string | null,
+    fastMode?: boolean | null
   ): void {
     this.traceVoidSync('setAgentConfig', 0, (): void => {
-      this.core.setAgentConfig(hostId, agentId, model, effort);
+      this.core.setAgentConfig(hostId, agentId, model, effort, fastMode);
     });
   }
 

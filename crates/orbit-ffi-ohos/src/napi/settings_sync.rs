@@ -95,9 +95,10 @@ impl OrbitHarmonyCore {
         agent_id: String,
         model: Option<String>,
         effort: Option<String>,
+        fast_mode: Option<bool>,
     ) {
         self.facade
-            .set_agent_config(&host_id, &agent_id, model, effort.as_deref());
+            .set_agent_config(&host_id, &agent_id, model, effort.as_deref(), fast_mode);
     }
 
     #[napi]

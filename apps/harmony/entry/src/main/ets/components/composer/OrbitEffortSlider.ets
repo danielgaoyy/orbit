@@ -24,6 +24,7 @@ import {
   isEffortStopCoveredByThumb,
   isPeakHapticEffortStop,
   normalizeEffortSliderSlug,
+  resolveEffortCaptionBounds,
   resolveEffortFillWidthVp,
   resolveEffortThumbCenterXVp,
   resolveEffortVisualTier,
@@ -1169,22 +1170,22 @@ export struct OrbitEffortSlider {
     );
   }
 
-  private stopCaptionSlotWidthVp(): number {
-    const count = Math.max(1, this.sliderOptions.length);
-    return Math.max(36, Math.floor(this.trackWidthVp / count));
+  private stopCaptionSlotWidthVp(stopIdx: number): number {
+    return resolveEffortCaptionBounds(
+      stopIdx,
+      this.sliderOptions.length,
+      this.trackWidthVp,
+      ORBIT_EFFORT_TRACK_INSET_VP
+    ).widthVp;
   }
 
   private stopCaptionTranslateXVp(stopIdx: number): number {
-    const count = this.sliderOptions.length;
-    const slotW = this.stopCaptionSlotWidthVp();
-    if (count <= 1 || stopIdx <= 0) {
-      return 0;
-    }
-    if (stopIdx >= count - 1) {
-      return Math.max(0, this.trackWidthVp - slotW);
-    }
-    const rawX = this.stopCenterXVp(stopIdx) - slotW / 2;
-    return Math.max(0, Math.min(Math.max(0, this.trackWidthVp - slotW), rawX));
+    return resolveEffortCaptionBounds(
+      stopIdx,
+      this.sliderOptions.length,
+      this.trackWidthVp,
+      ORBIT_EFFORT_TRACK_INSET_VP
+    ).translateXVp;
   }
 
   private stopCaptionTextAlign(stopIdx: number): TextAlign {
@@ -1427,7 +1428,7 @@ export struct OrbitEffortSlider {
       }
       .width('100%')
       .height(ORBIT_EFFORT_SLIDER_ROOT_HEIGHT_VP)
-      .responseRegion({ x: 0, y: -8, width: '100%', height: 44 })
+      .responseRegion({ x: 0, y: -10, width: '100%', height: 42 })
       .accessibilityRole(AccessibilityRoleType.SLIDER)
       .attributeModifier(new OrbitEffortSliderA11yModifier(this.sliderA11yLabel()))
       .onAreaChange((_oldArea: Area, newArea: Area): void => {
@@ -1479,7 +1480,7 @@ export struct OrbitEffortSlider {
                   .textAlign(this.stopCaptionTextAlign(ri.index))
                   .width('100%')
               }
-              .width(this.stopCaptionSlotWidthVp())
+              .width(this.stopCaptionSlotWidthVp(ri.index))
               .constraintSize({ minHeight: 20 })
               .padding({
                 left: ri.index === 0 ? OrbitTokens.SPACE_XS : 2,

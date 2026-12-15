@@ -1836,3 +1836,22 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/state/store-slices.test.ts` | `619ebf1a7c896e6709e03402972530c90f1005f8` | 319–391 | 公共导出、分片和行数约束 |
 
 复验通过 TypeScript、676 项 Desktop 测试、生产构建、8 个 Chrome 冒烟场景（含模拟 Windows 外壳，控制台错误为零）、Web PWA 生产构建与在线及离线配对入口（缓存 102 项）、Desktop 和 Windows 守卫、移动端守卫、版本与文档索引、Tauri 格式。Linux 本机缺 GTK 与 WebKitGTK 开发包，原生 Tauri 构建、Clippy 与测试由平台 CI 另验。
+
+## 接手批次九十二 · 回答结束后停止工具步骤动画
+
+恢复含未收到最终步骤更新的历史记录时，展开已取消回答仍显示转圈。沿用回答本身的流式状态控制步骤高亮与图标，保留原始步骤、错误和受限提示。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 1–1117 | 累计通读，核对折叠与展开行、发送、附件、历史、菜单和提示 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `59a1fe862a6b38d9090d4d35841de61fb97d77e0` | 175–257 | 摘要与工具行共用回答状态 |
+| `apps/desktop/scripts/smoke-render.mjs` | `67cd1b168ae7453c6f6ddd0decf74fb548e2ed65` | 48–73、991–1012、1179–1187、1279–1428、1747–1789 | 启动脚本、页面驱动和场景注册 |
+| `apps/desktop/scripts/smoke-render.mjs` | `5c7ecb6aaa4cbc05e178f3c30376753375bc3927` | 991–1022、1331–1410、1453–1460、1798–1821 | 恢复四类回答并逐行检查展开内容 |
+| `apps/desktop/src/components/ui/trace.tsx` | `de62ddce276d51146505bf4c1607d0de7cbc93e4` | 20–45、103–153 | 状态样式与折叠组件 |
+| `apps/desktop/src/components/ui/orbit-spinner.tsx` | `2d0c7072bed32f1959c954d791b316b98c825585` | 1–45 | 图标与减弱动效 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `dddd85736b0d9820acf56fe2764eb5306746956f` | 174–208、310–385 | 历史记录与现有回答合并 |
+| `apps/desktop/src/lib/ipc/types.ts` | `7bd3864b52102c41ee4329a132f10994e14157d6` | 2903–2933、2954–2989 | 回答状态和工具步骤字段 |
+| `docs/README.md` | `e78fc635831eaacf52c0ee7cb2ff72997904a8b5` | 62 | 冒烟场景索引 |
+| `docs/engineering/testing-and-ci.md` | `d717e26c1c084e771570b3355ee9c4534a4a0fcf` | 86–102 | 补录模拟 Windows 外壳及历史恢复检查 |
+
+Chrome 修复前只有新增场景失败，报 `Unexpected step activity for cancelled answer`。修改后通过 9 项冒烟检查，控制台零错误。另以浅色及深色确认取消、完成、失败都没有运行标识，流式回答仍显示动画。TypeScript、676 项 Desktop 测试、生产构建、Web 在线离线启动、文档演示与 21 页站点构建通过。真实宿主原生渲染仍待验。

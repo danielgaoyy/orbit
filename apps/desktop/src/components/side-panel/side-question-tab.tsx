@@ -231,16 +231,13 @@ const SideEntryTrace = memo(function SideEntryTrace({
             {steps.map((step: SideQuestionStepRecord) => {
               const Icon = stepKindIcon(step.kind);
               const clickablePath = Boolean(step.path && hostId);
-              const lineStatus =
-                step.status === "running"
-                  ? "running"
-                  : step.status === "failed"
-                    ? "error"
-                    : undefined;
+              // An interrupted turn can retain a step without a final update.
+              const running = isStreaming && step.status === "running";
+              const lineStatus = running ? "running" : step.status === "failed" ? "error" : undefined;
               const inner = (
                 <TraceLine status={lineStatus} className="min-h-[22px] text-[12px]">
                   <TraceIcon>
-                    {step.status === "running" ? (
+                    {running ? (
                       <OrbitSpinner size={11} />
                     ) : step.status === "blocked" ? (
                       <ShieldAlert className="text-signal-warning size-[12px]" />

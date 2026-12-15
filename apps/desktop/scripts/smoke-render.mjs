@@ -988,6 +988,39 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
   };
 })();`;
 
+const MOCK_SIDE_QUESTION_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
+  const hostId = "host_smoke_1";
+  const agentId = "ag_smoke_1";
+  const tab = {
+    id: "tab:side_question:t1", kind: "side_question", title: "Side Question",
+    hostId, agentId, cwd: "/tmp/smoke", sideQuestionThreadKey: "t1",
+  };
+  localStorage.setItem("orbit.desktop.sidePanel.v1", JSON.stringify({
+    version: 1, byScope: { [hostId + "::" + agentId]: {
+      open: true, tabs: [tab], activeTabId: tab.id, split: null, userDismissed: false,
+      closedTabs: [], unseenTabIds: [], lastUsedAt: Date.now(),
+    } },
+  }));
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+    if (cmd === "get_side_question_thread") {
+      const common = { provider: "codex", strategy: "context_snapshot", synced_parent_seq: 6, updated_at_ms: 123 };
+      return {
+        ...common, scope_key: "agent:" + agentId + "::t1", side_thread_id: "thread",
+        cwd: tab.cwd, warm: false, parent_latest_seq: 6,
+        entries: ["cancelled", "done", "error", "streaming"].map((status, i) => ({
+          ...common, entry_id: status, seq: i + 1, question: status, answer: "Partial text",
+          status, created_at_ms: 100, provider_label: "Codex",
+          steps: [{ step_id: "read", kind: "read", status: "running", label: "Open README.md" }],
+        })),
+      };
+    }
+    const result = await invoke(cmd, args);
+    if (cmd === "get_fleet_overview") result.hosts[0].supports_rich_side_sessions = true;
+    return result;
+  };
+})();`;
+
 const MOCK_TAURI_MULTI_HOST_INIT_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
   const invoke = window.__TAURI_INTERNALS__.invoke;
   const remoteId = "host:ipv6:2001:db8::2";
@@ -1760,6 +1793,30 @@ async function main() {
         initScript: paginatedSessionScript({ history: true, delayHistory: true }),
         colorScheme: "light",
         exercise: exerciseStageFindCancellation,
+        assertHealth: () => [],
+      }),
+      await runPass({
+        port,
+        serverUrl,
+        name: "mocked-tauri-side-question-history",
+        initScript: MOCK_SIDE_QUESTION_SCRIPT,
+        colorScheme: "dark",
+        exercise: cdp => runStageExercise(cdp, async function () {
+          const rows = [...document.querySelectorAll("[data-side-question-id]")];
+          if (rows.length !== 4) throw new Error("Expected four restored side questions");
+          for (const row of rows) row.querySelector('[data-slot="trace-collapsible-trigger"]').click();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          for (const row of rows) {
+            const status = row.dataset.sideQuestionId;
+            const details = row.querySelector('[data-slot="trace-collapsible-content"]');
+            if (!details?.textContent.includes("Open README.md")) throw new Error("Missing step for " + status);
+            const running = Boolean(details.querySelector('[data-status="running"]'));
+            const spinner = Boolean(details.querySelector(".orbit-spinner-reduced"));
+            if (running !== (status === "streaming") || spinner !== running) {
+              throw new Error("Unexpected step activity for " + status + " answer");
+            }
+          }
+        }),
         assertHealth: () => [],
       }),
       await runPass({

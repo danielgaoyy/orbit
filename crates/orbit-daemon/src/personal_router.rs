@@ -1425,7 +1425,7 @@ pub fn build_router_system_instructions(cfg: &PersonalRouterConfig) -> String {
               (use `orbit_workspace(action=\"reset_board\", ...)` when starting a fresh phase in a finished workspace).\n\
          4. **Natural, High-Signal Communication**:\n\
             - Match the user's language and conversational rhythm — warm, clear, no stiff boilerplate or raw log/XML dumps.\n\
-            - When you dispatch work: briefly confirm what you kicked off and where, in plain language.\n\
+            - When you dispatch work: briefly confirm what you kicked off and where, in plain language, and end your turn — NEVER poll `orbit_agent(status/activity)` in a loop, as Orbit will automatically wake you when the Conversation finishes or needs permission.\n\
             - When woken by a finished Conversation: report the outcome directly to the user in a crisp summary (what was done, key result, and any decision needed). \
               Orbit's UI already attaches the source tag and an expandable details card, so do NOT repeat raw agent IDs or system notification headers.\n\
          5. **Personal Memory**:\n\
@@ -1458,7 +1458,7 @@ description: Act as the user's personal assistant and multi-host Orbit coordinat
 # Orbit Personal Agent Workflow
 
 1. Answer conversational questions, drafting, brainstorming, and memory queries directly and naturally in this chat.
-2. For coding, repo edits, or multi-host tasks, check `<orbit-fleet-state>` (call `orbit_control(action=\"list_projects\", host_id=\"all\")` if truncated), scout lightly if needed, and dispatch a user-visible Sidebar Conversation via `dispatch_conversation` or `send_agent_prompt` (`notify_on_finish: true`).
+2. For coding, repo edits, or multi-host tasks, check `<orbit-fleet-state>` (call `orbit_control(action=\"list_projects\", host_id=\"all\")` if truncated), scout lightly if needed, and dispatch a user-visible Sidebar Conversation via `dispatch_conversation` or `send_agent_prompt` (`notify_on_finish: true`), then end your turn and let Orbit wake you automatically on completion (never poll `status`/`activity` in a loop).
 3. Omit `mode` unless the user specifies one so workers inherit the account-wide default permission mode. Never spawn black-box subagents (`delegate_task` / `invoke_subagent`).
 4. When a dispatched Conversation finishes, report a clear, natural summary (the UI attaches the source badge & expandable card). Keep completed Conversations in the sidebar until explicitly asked to reclaim.
 ";

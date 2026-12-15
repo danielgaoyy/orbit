@@ -710,6 +710,7 @@ fn mark_active_status(states: &mut [WaitTargetState], agent_id: &str, status: &A
 pub(super) async fn await_agents_barrier(
     rt: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
+    is_side_read_only: bool,
     target_mesh_id: Option<&str>,
     target_host: Option<&str>,
     targets: Vec<WaitTargetSpec>,
@@ -751,6 +752,13 @@ pub(super) async fn await_agents_barrier(
         caller_agent_id.map(|cid| rt.orchestrator.subagent_scheduler.suspend_for_wait(cid));
 
     let tracked: HashSet<String> = states.iter().map(|s| s.spec.agent_id.clone()).collect();
+    if !is_side_read_only {
+        for aid in &tracked {
+            rt.finish_subs
+                .clear_status_poll(caller_agent_id, aid, target_host)
+                .await;
+        }
+    }
     let started_at = Instant::now();
     let deadline = started_at + opts.timeout;
     let backend = match target_host {
@@ -885,14 +893,84 @@ pub(super) async fn await_agents_barrier(
             WaitMode::Any => terminal_count > 0,
         };
 
-    Ok(json!({
+    let (mut subscribed_pending, mut unsubscribed_pending) = (Vec::new(), Vec::new());
+    if !is_side_read_only && timed_out && pending_count > 0 {
+        for entry in &mut results_json {
+            let is_pending = entry
+                .get("outcome")
+                .and_then(Value::as_str)
+                .is_some_and(|o| matches!(o, "pending" | "timed_out"));
+            if !is_pending {
+                continue;
+            }
+            let Some(aid) = entry
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            let has_sub = match caller_agent_id {
+                Some(cid) => {
+                    rt.finish_subs
+                        .has_active_watch(cid, &aid, target_host)
+                        .await
+                }
+                None => false,
+            };
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("notify_on_finish".into(), Value::Bool(has_sub));
+            }
+            if has_sub {
+                subscribed_pending.push(aid);
+            } else {
+                unsubscribed_pending.push(aid);
+            }
+        }
+    }
+
+    let mut res = json!({
         "ok": true, "wait_mode": opts.wait_mode.as_str(), "completed": completed,
         "timed_out": timed_out, "broken_on_permission": broken_on_permission,
         "broken_on_error": broken_on_error,
         "elapsed_ms": started_at.elapsed().as_millis() as u64,
         "settled_count": terminal_count, "pending_count": pending_count,
         "suppressed_finish_notifications": suppressed, "results": results_json,
-    }))
+    });
+    if !is_side_read_only {
+        if broken_on_permission {
+            attach_next_step(&mut res, PERMISSION_NEXT_STEP);
+        } else if timed_out && pending_count > 0 {
+            if unsubscribed_pending.is_empty() && !subscribed_pending.is_empty() {
+                attach_next_step(
+                    &mut res,
+                    "Wait timed out while subscribed agent(s) are still running. Do NOT poll `orbit_agent(status/activity)` in a loop — end your turn now (call no more tools) and Orbit will automatically wake you when they finish.",
+                );
+            } else if subscribed_pending.is_empty() {
+                let id_refs: Vec<&str> = unsubscribed_pending.iter().map(String::as_str).collect();
+                let wait_call = format_wait_call(&id_refs, target_host, target_mesh_id);
+                attach_next_step(
+                    &mut res,
+                    &format!(
+                        "Wait timed out while agent(s) are still running without an active finish notification subscription. Do NOT poll `orbit_agent(status/activity)` in a loop — call `{wait_call}` once if you still need to wait."
+                    ),
+                );
+            } else {
+                let sub_list = subscribed_pending.join(", ");
+                let unsub_refs: Vec<&str> =
+                    unsubscribed_pending.iter().map(String::as_str).collect();
+                let wait_call = format_wait_call(&unsub_refs, target_host, target_mesh_id);
+                attach_next_step(
+                    &mut res,
+                    &format!(
+                        "Wait timed out with partial finish notification coverage: [{sub_list}] will wake you automatically when finished, but [{}] have no active finish subscription. Do NOT poll status in a loop — call `{wait_call}` once to wait on the uncovered agent(s).",
+                        unsubscribed_pending.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+    Ok(res)
 }
 
 pub(super) fn merge_inline_wait_fields(target: &mut Value, wait_res: Value, update_status: bool) {
@@ -941,9 +1019,10 @@ pub(super) async fn run_inline_wait_with_fallback(
         min_settled_seq,
         delivery_ack,
     };
-    let barrier = Box::pin(await_agents_barrier(
+    let mut barrier = Box::pin(await_agents_barrier(
         rt,
         caller_agent_id,
+        false,
         target_mesh_id,
         target_host,
         vec![target],
@@ -951,6 +1030,7 @@ pub(super) async fn run_inline_wait_with_fallback(
     ))
     .await?;
     let registered_fallback = if barrier["timed_out"].as_bool() == Some(true)
+        && barrier["pending_count"].as_u64().unwrap_or(0) > 0
         && explicit_notify.is_none()
         && let Some(cid) = caller_agent_id
     {
@@ -964,6 +1044,15 @@ pub(super) async fn run_inline_wait_with_fallback(
                 None,
             )
             .await?;
+        if let Some(first) = barrier
+            .get_mut("results")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            first.insert("notify_on_finish".into(), Value::Bool(true));
+        }
+        attach_next_step(&mut barrier, INLINE_WAIT_TIMEOUT_ASYNC_NEXT_STEP);
         true
     } else {
         false

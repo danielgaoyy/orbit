@@ -150,7 +150,7 @@ if (tauriConfRaw) {
           const activeLines = postInstall.lines.filter((e) => e.trimmed && !e.trimmed.startsWith(";"));
           const existsIdx = activeLines.findIndex((e) => /IfFileExists\s+"\$INSTDIR\\orbit\.exe"/i.test(e.trimmed));
           const versionExecIdx = activeLines.findIndex((e) => /nsExec::ExecToStack\s+'"\$INSTDIR\\orbit\.exe"\s+--version'/i.test(e.trimmed));
-          const versionCheckIdx = activeLines.findIndex((e) => /\$\{StrStr\}.*\$\{VERSION\}/i.test(e.trimmed));
+          const versionCheckIdx = activeLines.findIndex((e) => e.trimmed === 'StrCmp $R8 "orbit ${VERSION}" _orbit_postinstall_verify_ok _orbit_postinstall_verify_failed');
           const restoreIdx = activeLines.findIndex((e) => /_ORBIT_RESTORE_STANDALONE_BACKUP/i.test(e.trimmed));
           const deleteBackupIdx = activeLines.findIndex((e) => /Delete\s+"\$OrbitStandaloneBackup"/i.test(e.trimmed));
           const sweepIdx = activeLines.findIndex((e) => /_ORBIT_SWEEP_OLD_SIDECARS/i.test(e.trimmed));
@@ -226,11 +226,13 @@ if (tauriConfRaw) {
             );
           }
           if (
+            !activeLines.some((e, i) => e.trimmed.includes('"install_dir_refs_remaining":false') &&
+              activeLines[i + 1]?.trimmed === 'StrCmp $R5 "" _orbit_preuninstall_cleanup_abort') ||
             !activeLines.some((e) => e.trimmed.includes('"scm_matches_install_dir":false')) ||
             !activeLines.some((e) => e.trimmed.includes('"task_names":[]'))
           ) {
             errors.push(
-              `${hooksRel}: NSIS_HOOK_PREUNINSTALL status verification must confirm BOTH "scm_matches_install_dir":false AND "task_names":[] before allowing uninstall to continue`,
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL status verification must confirm "install_dir_refs_remaining":false, "scm_matches_install_dir":false and "task_names":[] before allowing uninstall to continue`,
             );
           }
           if (!activeLines.some((e) => /MessageBox\b.*daemon windows-lifecycle uninstall-cleanup --install-dir "\$INSTDIR"/i.test(e.trimmed))) {

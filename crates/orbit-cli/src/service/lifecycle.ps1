@@ -37,6 +37,39 @@ function Principal-Sid([string]$name) {
     try { return [Security.Principal.NTAccount]::new($name).Translate([Security.Principal.SecurityIdentifier]).Value }
     catch [Security.Principal.IdentityNotMappedException] { return '' }
 }
+# Read-only discovery deliberately bypasses the owner, name and role filters used for mutation.
+function Install-Reference([string]$image, [string]$arguments, [string]$registration, [string]$principal) {
+    $target = Normal $env:ORBIT_INSTALL
+    if (!$target) { throw 'Cannot verify installation path for registration discovery' }
+    $image = [Environment]::ExpandEnvironmentVariables($image.Trim().Trim('"'))
+    $command = [Environment]::ExpandEnvironmentVariables($arguments).Replace('/','\')
+    # Also match wrappers such as conhost --headless and unquoted SCM paths with spaces.
+    $pattern = '(?:^|[\s"''])' + [regex]::Escape($target) + '(?=$|[\s"''])'
+    if ((Normal $image) -ne $target -and $command -notmatch $pattern) { return }
+    # Never expose unrelated command-line arguments in diagnostics.
+    $homeLabel = 'default'
+    if ($arguments -match '(?:^|\s)"?--home(?:=|\s+)(?:"([^"]+)"|([^"\s]+))') {
+        $homeLabel = $Matches[1] + $Matches[2]
+    }
+    "$registration (principal=$principal, home=$homeLabel)"
+}
+function Install-References {
+    foreach ($svc in (Get-CimInstance Win32_Service -ErrorAction Stop)) {
+        if ($svc.PathName -match '^\s*(?:"([^"]+)"|(\S+))') {
+            Install-Reference ($Matches[1] + $Matches[2]) $svc.PathName "service $($svc.Name)" $svc.StartName
+        }
+    }
+    # Query all folders and all actions, including hidden and multi-action tasks.
+    foreach ($scheduled in (Get-ScheduledTask -ErrorAction Stop)) {
+        $principal = $scheduled.Principal.UserId
+        if (!$principal) { $principal = $scheduled.Principal.GroupId }
+        foreach ($action in $scheduled.Actions) {
+            if (!$action.Execute) { continue }
+            $ref = Install-Reference $action.Execute $action.Arguments "task $($scheduled.TaskPath)$($scheduled.TaskName)" $principal
+            if ($ref) { $ref; break }
+        }
+    }
+}
 $service = Get-CimInstance Win32_Service -Filter ("Name='" + $env:ORBIT_SCM + "'")
 $matched = $false
 if ($service -and $service.PathName -match '^\s*(?:"([^"]+)"|(\S+))(\s+.+)$') {
@@ -101,6 +134,8 @@ if ($mode -in @('list','dev-check','status')) {
         } else { $tasks += ,@($task.Name,$user,$task.Xml) }
     }
     if ($mode -eq 'status') {
+        $refs = @()
+        if ($env:ORBIT_INSTALL) { $refs = @(Install-References) }
         $sameInstall = $matched -and $env:ORBIT_INSTALL -and $source -eq (Normal $env:ORBIT_INSTALL)
         $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         $live = $false
@@ -117,6 +152,9 @@ if ($mode -in @('list','dev-check','status')) {
             has_live_daemon = $live
             is_dev = $isDev
             scm_matches_install_dir = $sameInstall
+            install_dir_refs_remaining = ($refs.Count -gt 0)
+            install_dir_ref_count = $refs.Count
+            install_dir_refs = $refs
             requires_elevation_for_install_dir = ($sameInstall -and !$admin)
             task_names = $names
         } | ConvertTo-Json -Compress

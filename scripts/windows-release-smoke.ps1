@@ -96,6 +96,10 @@ function Assert-True([bool]$Condition, [string]$Message) {
     Write-Host "[ok] $Message"
 }
 
+function Test-ExactOrbitCliVersion([string]$RawOutput, [string]$ExpectedVersion) {
+    return ($RawOutput.Trim() -match ('(?i)^orbit\s+' + [regex]::Escape($ExpectedVersion) + '$'))
+}
+
 function Normalize-WindowsPath([string]$RawPath) {
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
     $trimmed = $RawPath.Trim().Trim('"').Trim("'")
@@ -304,25 +308,25 @@ function Test-OrbitDaemonExecutionCommand([string]$Text) {
     $daemon = $false
     $service = $false
     while ($i -lt $tokens.Count) {
-        $flag = $tokens[$i].ToLowerInvariant()
+        $flag = $tokens[$i]
         $i++
-        if ($flag -eq '--home' -or $flag -eq '--server' -or $flag -eq '--log-level') {
+        if ($flag -ceq '--home' -or $flag -ceq '--server') {
             if ($i -ge $tokens.Count) { return $false }
             $i++
         }
-        elseif ($flag -eq '--json' -or $flag -eq '--via-relay' -or $flag -eq '-v' -or $flag -eq '--verbose') {
+        elseif ($flag -ceq '--json' -or $flag -ceq '--via-relay') {
             continue
         }
-        elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=') -or $flag.StartsWith('--log-level=')) {
+        elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=')) {
             continue
         }
-        elseif ($flag -eq 'service-run' -and -not $service -and -not $daemon) {
+        elseif ($flag -ceq 'service-run' -and -not $service -and -not $daemon) {
             $service = $true
         }
-        elseif ($flag -eq 'daemon' -and -not $daemon) {
+        elseif ($flag -ceq 'daemon' -and -not $daemon) {
             $daemon = $true
         }
-        elseif ($daemon -and -not $service -and ($flag -eq '--listen' -or $flag -eq '--serve-web' -or $flag -eq '--relay')) {
+        elseif ($daemon -and -not $service -and ($flag -ceq '--listen' -or $flag -ceq '--serve-web' -or $flag -ceq '--relay')) {
             if ($i -ge $tokens.Count) { return $false }
             $i++
         }
@@ -673,7 +677,7 @@ function Find-PreviousReleaseAssetPaginated(
     $totalReleases = 0
     while ($true) {
         $rawPage = & $FetchPage $page $PerPage
-        $releases = if ($null -eq $rawPage) { @() } else { @($rawPage | Where-Object { $null -ne $_ }) }
+        $releases = @($rawPage | Where-Object { $null -ne $_ })
         if ($releases.Count -eq 0) {
             return [pscustomobject]@{
                 Selected = $null
@@ -828,7 +832,7 @@ function Assert-LayoutAt([string]$TargetDir, [string]$Label) {
     Assert-True (Test-Path -LiteralPath $cli) "${Label}: $cli exists"
     Assert-True (Test-Path -LiteralPath $desktop) "${Label}: $desktop exists"
     $ver = Invoke-Native -Exe $cli -Arguments @("--version")
-    Assert-True ($ver.Output.Contains($ExpectedVersion)) "${Label}: installed orbit.exe reports version $ExpectedVersion"
+    Assert-True (Test-ExactOrbitCliVersion $ver.Output $ExpectedVersion) "${Label}: installed orbit.exe reports version $ExpectedVersion"
 }
 
 function Assert-InstalledLayout([string]$Label) {
@@ -884,7 +888,7 @@ function Invoke-PreviousReleaseUpgrade {
     Invoke-SilentInstaller -Path $prev.Path -Label "N-1 ($($prev.Tag)) NSIS install"
     Assert-True (Test-Path -LiteralPath $InstalledCli) "N-1 install placed $InstalledCli"
     $prevVerOut = Invoke-Native -Exe $InstalledCli -Arguments @("--version")
-    Assert-True (-not $prevVerOut.Output.Contains($ExpectedVersion)) "N-1 installed orbit.exe ($($prevVerOut.Output.Trim())) is distinct from target $ExpectedVersion"
+    Assert-True (-not (Test-ExactOrbitCliVersion $prevVerOut.Output $ExpectedVersion)) "N-1 installed orbit.exe ($($prevVerOut.Output.Trim())) is distinct from target $ExpectedVersion"
 
     # Legacy layout: a long-running process executing directly from the install dir (exactly what
     # pre-fix `orbit daemon up` registered) keeps an image lock on %LOCALAPPDATA%\Orbit\orbit.exe.
@@ -1073,7 +1077,7 @@ function Invoke-MsiLifecycleSmoke {
         $prevCli = Join-Path $detectedMsiDir "orbit.exe"
         Assert-True (Test-Path -LiteralPath $prevCli) "N-1 MSI install placed $prevCli"
         $prevMsiVer = Invoke-Native -Exe $prevCli -Arguments @("--version")
-        Assert-True (-not $prevMsiVer.Output.Contains($ExpectedVersion)) "N-1 MSI installed version ($($prevMsiVer.Output.Trim())) is distinct from target $ExpectedVersion"
+        Assert-True (-not (Test-ExactOrbitCliVersion $prevMsiVer.Output $ExpectedVersion)) "N-1 MSI installed version ($($prevMsiVer.Output.Trim())) is distinct from target $ExpectedVersion"
 
         Invoke-MsiExec -ArgumentString ('/i "' + $MsiInstaller + '" /qn /norestart /l*v "' + $upgradeLog + '"') -Label "MSI N-1 ($($prevMsi.Tag)) -> N ($ExpectedVersion) major upgrade"
         $msiEntriesAfter = @(Get-MsiUninstallEntries)
@@ -1145,6 +1149,32 @@ function Invoke-SmokeSelfTest {
         -PerPage 100
     Assert-True ($null -eq $exhausted.Selected -and $exhausted.PagesScanned -eq 2 -and $exhausted.TotalReleases -eq 101) "paginated exhaustion scans all pages before confirming absence"
 
+    foreach ($count in @(0, 1, 100, 200)) {
+        $result = Find-PreviousReleaseAssetPaginated -AssetName 'Orbit-Windows-x64-setup.exe' -TargetVersion '0.15.26' -FetchPage {
+            param($p, $s)
+            if ($count -eq 1) { return $shortPage2 }
+            if ($p * $s -le $count) { return $page1 }
+            return @()
+        }
+        Assert-True ($null -eq $result.Selected -and $result.TotalReleases -eq $count -and $result.PagesScanned -eq (1 + [Math]::Floor($count / 100))) "exhaustion after $count releases"
+    }
+    Assert-True (Test-ExactOrbitCliVersion " orbit 0.15.28`r`n" '0.15.28') 'exact CLI version'
+    foreach ($bad in @('orbit 0.15.280', 'orbit 0.15.28-rc.1', 'other 0.15.28')) {
+        Assert-True (-not (Test-ExactOrbitCliVersion $bad '0.15.28')) "reject $bad"
+    }
+
+    # Windows PowerShell 5.1 wraps redirected stderr in NativeCommandError.
+    $shell = (Get-Process -Id $PID).Path
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $migrateOut = (& $shell -NoProfile -NonInteractive -Command "[Console]::Error.WriteLine('ORBIT_ELEVATION_REQUIRED'); exit 5" 2>&1 | ForEach-Object { "$_" }) -join '; '
+        $migrateCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    Assert-True ($migrateCode -eq 5 -and $migrateOut -match 'ORBIT_ELEVATION_REQUIRED' -and $ErrorActionPreference -eq 'Stop') 'native stderr preserves elevation exit code and restores Stop'
+
     # 3. Pagination error on page 2 must propagate as a hard failure.
     $threw = $false
     try {
@@ -1160,6 +1190,10 @@ function Invoke-SmokeSelfTest {
     Assert-True $threw "pagination error on page 2 fails hard instead of skipping"
 
     # 4. Exact CLI grammar role matcher fixtures.
+    foreach ($case in (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-daemon-roles.txt'))) {
+        $expected, $cmd = $case -split ' ', 2
+        Assert-True ((Test-OrbitDaemonExecutionCommand $cmd) -eq ($expected -eq 'yes')) "shared role fixture: $cmd"
+    }
     $positiveCmds = @(
         'orbit daemon',
         'orbit daemon --listen 127.0.0.1:6868',

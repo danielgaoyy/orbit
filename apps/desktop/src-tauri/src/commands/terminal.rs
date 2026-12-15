@@ -66,15 +66,13 @@ pub async fn send_terminal_input_slot(
     send_terminal_input_slot_impl(&state.core, &host_id, slot, &data).await
 }
 
-#[tauri::command]
-pub fn subscribe_terminal_binary(
-    window: WebviewWindow,
-    state: State<'_, DesktopAppState>,
-    host_id: String,
-    terminal_id: String,
+fn subscribe_terminal_binary_impl(
+    state: &DesktopAppState,
+    window_label: &str,
+    host_id: &str,
+    terminal_id: &str,
     slot: Option<u8>,
-    on_chunk: Channel<InvokeResponseBody>,
-) -> Result<String, String> {
+) -> Result<orbit_client_core::app_core::TerminalBinaryReceiver, String> {
     let trimmed_host = host_id.trim();
     if trimmed_host.is_empty() {
         return Err("host_id is required for binary terminal subscription".into());
@@ -84,17 +82,30 @@ pub fn subscribe_terminal_binary(
         return Err("terminal_id or slot is required for binary terminal subscription".into());
     }
     if !trimmed_tid.is_empty() {
-        let _ = state
+        state
             .core
-            .ensure_terminal_attached(trimmed_host, trimmed_tid);
+            .ensure_terminal_attached_checked(trimmed_host, trimmed_tid)?;
     }
 
-    let mut rx = state
+    let rx = state
         .core
         .subscribe_terminal_binary_with_slot(trimmed_host, trimmed_tid, slot);
-    let subscription_id = rx.subscription_id().to_string();
-    state.register_window_terminal_subscription(window.label(), &subscription_id);
+    state.register_window_terminal_subscription(window_label, rx.subscription_id());
+    Ok(rx)
+}
 
+#[tauri::command]
+pub fn subscribe_terminal_binary(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    slot: Option<u8>,
+    on_chunk: Channel<InvokeResponseBody>,
+) -> Result<String, String> {
+    let mut rx =
+        subscribe_terminal_binary_impl(&state, window.label(), &host_id, &terminal_id, slot)?;
+    let subscription_id = rx.subscription_id().to_string();
     let core = Arc::clone(&state.core);
     let window_subs = Arc::clone(&state.window_terminal_subs);
     let sub_id_for_task = subscription_id.clone();
@@ -296,6 +307,22 @@ fn build_detached_terminal_url(
     url
 }
 
+fn prepare_detached_terminal(
+    state: &DesktopAppState,
+    trimmed_host: &str,
+    trimmed_tid: &str,
+) -> Result<String, String> {
+    if trimmed_host.is_empty() || trimmed_tid.is_empty() {
+        return Err("host_id and terminal_id are required to detach terminal".into());
+    }
+
+    state
+        .core
+        .ensure_terminal_attached_checked(trimmed_host, trimmed_tid)?;
+
+    Ok(detached_terminal_window_label(trimmed_host, trimmed_tid))
+}
+
 #[tauri::command]
 pub async fn open_detached_terminal_window(
     app: AppHandle,
@@ -307,10 +334,7 @@ pub async fn open_detached_terminal_window(
 ) -> Result<String, String> {
     let trimmed_host = host_id.trim();
     let trimmed_tid = terminal_id.trim();
-    if trimmed_host.is_empty() || trimmed_tid.is_empty() {
-        return Err("host_id and terminal_id are required to detach terminal".into());
-    }
-
+    let label = prepare_detached_terminal(&state, trimmed_host, trimmed_tid)?;
     let clean_title: String = title
         .trim()
         .chars()
@@ -323,11 +347,6 @@ pub async fn open_detached_terminal_window(
         clean_title
     };
 
-    let _ = state
-        .core
-        .ensure_terminal_attached(trimmed_host, trimmed_tid);
-
-    let label = detached_terminal_window_label(trimmed_host, trimmed_tid);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -402,6 +421,25 @@ pub async fn open_detached_terminal_window(
     Ok(label)
 }
 
+fn reattach_detached_terminal_impl(
+    state: &DesktopAppState,
+    window_label: &str,
+    trimmed_host: &str,
+    trimmed_tid: &str,
+    deliver: impl FnOnce(u8) -> Result<(), String>,
+    close: impl FnOnce(),
+) -> Result<(), String> {
+    let slot = state
+        .core
+        .ensure_terminal_attached_checked(trimmed_host, trimmed_tid)?;
+    deliver(slot)?;
+    if window_label != "main" {
+        state.cleanup_window_terminal_subscriptions(window_label);
+        close();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn reattach_detached_terminal(
     app: AppHandle,
@@ -412,35 +450,100 @@ pub async fn reattach_detached_terminal(
     title: String,
     cwd: Option<String>,
 ) -> Result<(), String> {
-    let trimmed_host = host_id.trim().to_string();
-    let trimmed_tid = terminal_id.trim().to_string();
-    let slot = if !trimmed_host.is_empty() && !trimmed_tid.is_empty() {
-        state
-            .core
-            .ensure_terminal_attached(&trimmed_host, &trimmed_tid)
-    } else {
-        None
-    };
-    let payload = ReattachTerminalPayload {
-        host_id: trimmed_host,
-        terminal_id: trimmed_tid,
-        title: title.trim().to_string(),
-        cwd: cwd.unwrap_or_default().trim().to_string(),
-        slot,
-    };
-    let _ = app.emit_to("main", REATTACH_TERMINAL_EVENT, payload);
-    let _ = tray::focus_main_window_impl(&app);
-    if window.label() != "main" {
-        state.cleanup_window_terminal_subscriptions(window.label());
-        let _ = window.close();
-    }
-    Ok(())
+    let trimmed_host = host_id.trim();
+    let trimmed_tid = terminal_id.trim();
+    reattach_detached_terminal_impl(
+        &state,
+        window.label(),
+        trimmed_host,
+        trimmed_tid,
+        |slot| {
+            let main_win = app
+                .get_webview_window("main")
+                .ok_or("main window unavailable")?;
+            let payload = ReattachTerminalPayload {
+                host_id: trimmed_host.into(),
+                terminal_id: trimmed_tid.into(),
+                title: title.trim().to_string(),
+                cwd: cwd.unwrap_or_default().trim().to_string(),
+                slot: Some(slot),
+            };
+            main_win
+                .emit(REATTACH_TERMINAL_EVENT, payload)
+                .map_err(|e| format!("Failed to deliver terminal reattachment: {e}"))?;
+            let _ = tray::focus_main_window_impl(&app);
+            Ok(())
+        },
+        || {
+            let _ = window.close();
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::desktop_ops::decode_percent_utf8;
+
+    #[test]
+    fn exhaustion_and_delivery_errors_propagate_before_window_or_subscription_changes() {
+        let core = orbit_client_core::app_core::OrbitAppCore::open_in_memory_with_discovery(false)
+            .expect("core");
+        let offer = orbit_crypto::PairingOffer {
+            host_id: "host".into(),
+            hostname: "host".into(),
+            label: None,
+            daemon_pubkey_b64: String::new(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: String::new(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("offer"))
+            .expect("pair");
+        for slot in 1..=250 {
+            assert_eq!(
+                core.ensure_terminal_attached_checked("host", &format!("term-{slot}")),
+                Ok(slot)
+            );
+        }
+        let state = DesktopAppState::new(core);
+        let rx = subscribe_terminal_binary_impl(&state, "detached", "host", "term-1", None)
+            .expect("existing binding");
+        let exhausted = "no available terminal slot";
+        assert_eq!(
+            subscribe_terminal_binary_impl(&state, "detached", "host", "extra", None)
+                .err()
+                .as_deref(),
+            Some(exhausted)
+        );
+        assert_eq!(
+            prepare_detached_terminal(&state, "host", "extra"),
+            Err(exhausted.into())
+        );
+        for (tid, expected) in [("extra", exhausted), ("term-1", "emit failed")] {
+            let mut delivered = false;
+            let mut closed = false;
+            let result = reattach_detached_terminal_impl(
+                &state,
+                "detached",
+                "host",
+                tid,
+                |_| {
+                    delivered = true;
+                    Err("emit failed".into())
+                },
+                || closed = true,
+            );
+            assert_eq!(result, Err(expected.into()));
+            assert_eq!(delivered, tid == "term-1");
+            assert!(!closed);
+            let subs = state.window_terminal_subs.lock().expect("subscriptions");
+            assert_eq!(
+                subs.get("detached").expect("retained"),
+                &[rx.subscription_id()]
+            );
+        }
+    }
 
     #[test]
     fn detached_terminal_window_label_is_bounded_sanitized_and_deterministic() {

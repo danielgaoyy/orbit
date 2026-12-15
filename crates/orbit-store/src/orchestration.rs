@@ -54,6 +54,10 @@ pub enum ReceiptOutcome {
     Conflict,
 }
 
+fn finish_target_host(host: Option<&str>) -> Option<&str> {
+    host.map(str::trim).filter(|h| !h.is_empty())
+}
+
 impl OrbitStore {
     // --- Extended Workspace Operations ---
 
@@ -656,11 +660,7 @@ impl OrbitStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let normalized_host = sub
-            .target_host_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty());
+        let normalized_host = finish_target_host(sub.target_host_id.as_deref());
         // Atomically replace any existing subscription(s) for the same
         // `(caller_agent_id, child_agent_id, target_host_id)` so repeated `register()` calls
         // (which mint a fresh `id`) can never orphan stale rows in SQLite.
@@ -827,7 +827,7 @@ impl OrbitStore {
         target_host_id: Option<&str>,
     ) -> Result<usize, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let removed = match target_host_id.filter(|h| !h.trim().is_empty()) {
+        let removed = match finish_target_host(target_host_id) {
             Some(host_id) => conn.execute(
                 "DELETE FROM finish_subscriptions
                  WHERE caller_agent_id = ?1 AND child_agent_id = ?2 AND target_host_id = ?3",
@@ -835,7 +835,8 @@ impl OrbitStore {
             )?,
             None => conn.execute(
                 "DELETE FROM finish_subscriptions
-                 WHERE caller_agent_id = ?1 AND child_agent_id = ?2 AND target_host_id IS NULL",
+                 WHERE caller_agent_id = ?1 AND child_agent_id = ?2
+                   AND (target_host_id IS NULL OR TRIM(target_host_id) = '')",
                 params![caller_agent_id, child_agent_id],
             )?,
         };
@@ -2728,6 +2729,45 @@ mod tests {
             .fetch_provider_subagent_events_since("ag_parent", "sub_1", 0, 100)
             .expect("fetch all");
         assert_eq!(all.len(), 3, "expected [burst1, thinking, burst2]");
+    }
+
+    #[test]
+    fn cancel_finish_subscription_matches_the_registered_host_only() {
+        let store = OrbitStore::open_in_memory().expect("store");
+        for (id, host) in [
+            ("local", None),
+            ("remote", Some(" peer ")),
+            ("other", Some("other")),
+        ] {
+            store
+                .upsert_finish_subscription(&StoredFinishSubscription {
+                    id: id.into(),
+                    caller_agent_id: "caller".into(),
+                    child_agent_id: "child".into(),
+                    target_host_id: host.map(str::to_owned),
+                    require_parent_owner: true,
+                    delivered_perm_ids: Vec::new(),
+                    created_at: Utc::now(),
+                    min_settled_seq: None,
+                })
+                .expect("register");
+        }
+        let cancel = |host| {
+            store
+                .delete_finish_subscription_for_pair("caller", "child", host)
+                .expect("cancel")
+        };
+        assert_eq!(cancel(Some(" peer ")), 1);
+        assert_eq!(cancel(Some("peer")), 0);
+        store
+            .execute_raw_sql_batch(
+                "UPDATE finish_subscriptions SET target_host_id = '  ' WHERE id = 'local'",
+            )
+            .expect("legacy local row");
+        assert_eq!(cancel(None), 1);
+        let rows = store.list_finish_subscriptions().expect("remaining");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "other");
     }
 
     #[test]

@@ -2286,3 +2286,15 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 922–1150、3741–3834 | 订阅持久化、删除、读取和本地远端共存测试 |
 
 新用例修复前 0 通过、1 失败，修复后 Daemon `finish_subscriptions::` 11 项通过。新增断言核对整行只变更目标标识。上游 `83462308` 为 v0.15.31 版本同步，已读增量，待合入复验。
+
+## 接手批次一百一十八 · 登记和取消订阅时使用一致的主机标识
+
+同一对调用方和子任务可在多台主机上有独立订阅。登记时会去掉主机名首尾空白，原取消路径只检查了是否为空，导致用相同带空格的主机名取消时删除 0 行。第二次单独复现了旧数据用空格表示本机时传入 `None` 也删除 0 行。现在两条路径共用输入规整，取消本机订阅使用与登记相同的 NULL 和空格条件。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `36eace31eec9e6e494afcdff7ebcb26fef8c282f` | 653–685、823–843 | 原登记与取消条件 |
+| `crates/orbit-store/src/orchestration.rs` | `d5654aa18ec9f2338c6dc9d8ad863e993fe11b7e` | 57–60、663、830–843、2734–2772 | 规整、删除条件及三主机回归 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–350 | 测试注入旧记录及连接访问 |
+
+修改前两次独立断言均为预期 1、实际 0。修改后 `cargo test --locked -p orbit-store --lib -- --test-threads=4` 125 项全过，Store 全目标 Clippy 严格检查通过。重复取消返回 0，其他远端记录保留。未改表结构，旧库端到端验收待续。

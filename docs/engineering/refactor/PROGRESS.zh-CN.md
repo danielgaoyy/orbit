@@ -790,3 +790,15 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 ## Daemon 与 SQLite 恢复里程碑合入
 
 PR #273 的 13 项检查均通过，包括 Rust 全套、四组 E2E、桌面前端、macOS Tauri、Windows、Android、HarmonyOS 及两项 iOS 检查。初次运行未分配到 iOS runner，两项检查于 GitHub Actions 运行 `49541562575` 的重试通过。2026 年 12 月 15 日以 `d91f491e` 合入 `main`，合入文件树与通过 CI 的 `df063e42` 一致，均为 `ab7489ab69014288c68464d600091785b95e931f`。Claude 驱动的独立提交从该合入点继续。
+
+## 接手批次三十四 · Claude 驱动回归测试
+
+将十项现有测试移至独立文件。启动与输入帧测试使用共用启动配置，控制场景覆盖模型、推理力度、Fast Mode 和权限，轮次场景覆盖排队、连续插话、中断、后台唤醒和重接。六份相同的 shim 标准输出帧写入合为一份。对照验证测试输入、断言与平台条件一致。格式化工具在一处匹配分支为 `break` 补上了代码块。入口文件由 4,093 行降至 1,749 行，总源代码减少 60 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `dc67aa98989d9165344d6316f3bdad9e8c7b83c8` | 1749–2167 | 两套启动配置、启动测试及 Fast Mode 回执场景 |
+| `crates/orbit-providers/src/claude/tests.rs` | `401ef4c778065c7c26f8a3c135c3e1af5f25c73a` | 1–212 | 共享配置、shim 帧写入和启动断言 |
+| `crates/orbit-providers/src/claude/tests/control.rs` | `716054afe32460f32d2eb2914cf169867c51c7a8` | 671–688 | 复核格式化后的权限等待断言 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。迁移测试的完整逐行审阅继续记入驱动台账。

@@ -89,6 +89,7 @@ export struct OrbitScopedPeerTabView {
   @Local private showPeerHydrationSpinner: boolean = false;
   @Local private shouldAnimatePeerReveal: boolean = false;
   @Local private draftMsg: string = '';
+  @Local private sendingPeerMessage: boolean = false;
   @Local private currentTargetKey: string = '';
 
   private loadSeq: number = 0;
@@ -346,17 +347,34 @@ export struct OrbitScopedPeerTabView {
     );
   }
 
-  private sendToPeer(): void {
-    const clean = this.draftMsg.trim();
+  private async sendToPeer(): Promise<void> {
+    const draft = this.draftMsg;
+    const clean = draft.trim();
     const targetHost = this.tab.hostId.trim();
     const targetAgent = this.tab.agentId !== null ? this.tab.agentId.trim() : '';
-    if (clean.length === 0 || targetHost.length === 0 || targetAgent.length === 0) {
+    if (this.sendingPeerMessage || clean.length === 0 || targetHost.length === 0 || targetAgent.length === 0) {
       return;
     }
+    const seq = this.loadSeq;
     dismissHarmonyKeyboard(this.getUIContext());
     this.store.shellStore.setTextInputFocused(false);
-    if (this.store.steerScopedAgent(targetHost, targetAgent, clean)) {
-      this.draftMsg = '';
+    this.sendingPeerMessage = true;
+    try {
+      const result = await this.store.steerScopedAgent(targetHost, targetAgent, clean);
+      if (!this.isAlive || seq !== this.loadSeq) {
+        return;
+      }
+      if (!result.ok) {
+        this.store.showToastResource($r('app.string.peer_message_failed'), true, result.errorDetail);
+        return;
+      }
+      if (this.draftMsg === draft) {
+        this.draftMsg = '';
+      }
+      this.store.showToastResource($r('app.string.peer_message_sent'), false);
+      this.store.triggerHapticPreset('action');
+    } finally {
+      this.sendingPeerMessage = false;
     }
   }
 
@@ -533,7 +551,7 @@ export struct OrbitScopedPeerTabView {
           })
           .enterKeyType(EnterKeyType.Send)
           .onSubmit((): void => {
-            this.sendToPeer();
+            void this.sendToPeer();
           })
 
         Button($r('app.string.action_send'), { type: ButtonType.Capsule, stateEffect: true })
@@ -545,10 +563,10 @@ export struct OrbitScopedPeerTabView {
             top: OrbitTokens.SPACE_XS,
             bottom: OrbitTokens.SPACE_XS
           })
-          .enabled(this.draftMsg.trim().length > 0)
+          .enabled(!this.sendingPeerMessage && this.draftMsg.trim().length > 0)
           .flexShrink(0)
           .onClick((): void => {
-            this.sendToPeer();
+            void this.sendToPeer();
           })
       }
       .width('100%')

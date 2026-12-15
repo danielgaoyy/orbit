@@ -379,7 +379,7 @@ export function mergeWorkspaceFileChunk(
     etag_mismatch: false,
     highlight_truncated: current.highlight_truncated,
     highlighted_lines: current.highlighted_lines,
-    markdown_blocks: current.markdown_blocks
+    markdown_blocks: []
   };
   return {
     ok: true,

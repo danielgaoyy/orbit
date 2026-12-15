@@ -107,7 +107,7 @@ Run `npm run build` and then `npm run test:offline` from `apps/web`. The smoke t
 ### HarmonyOS PR Build & On-Device Hypium Suite
 
 [`.github/workflows/harmony-ci.yml`](../../.github/workflows/harmony-ci.yml) validates HarmonyOS PRs with:
-- N-API declaration sync (`bash scripts/check-ohos-dts-sync.sh --print-count`, **313** exports; regenerate with `--write`)
+- N-API declaration sync (`bash scripts/check-ohos-dts-sync.sh --print-count`, **318** exports; regenerate with `--write`)
 - Rust DTO fixtures (`export_dto_fixtures --check`) and ArkTS interface parity (`node scripts/check-harmony-dto-contract.mjs`, **29** fixtures / **28** interfaces)
 - Trilingual resource & avatar checks (`node scripts/gen-harmony-strings.mjs --check`, `bash scripts/check-harmony-i18n.sh`, `node scripts/gen-harmony-avatars.mjs --check`)
 - 500-frame host stage replay (`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`)

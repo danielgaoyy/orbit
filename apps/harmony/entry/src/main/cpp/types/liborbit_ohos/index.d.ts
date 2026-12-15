@@ -317,5 +317,6 @@ export class OrbitHarmonyCore {
   openAgentTimelineAsync(hostId: string, agentId: string): Promise<boolean>;
   prewarmAgentTimelineAsync(hostId: string, agentId: string, fetchRemote: boolean, warmStageCache: boolean): Promise<boolean>;
   resolveWorkspaceConflict(hostId: string, workspaceId: string, filePath?: string | null, resolution?: string | null): void;
+  createScheduleConfirmedJson(reqJson: string): Promise<string>;
 }
 export { OrbitHarmonyCore as OhosOrbitCore };

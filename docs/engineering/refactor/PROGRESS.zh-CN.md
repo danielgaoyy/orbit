@@ -1183,3 +1183,110 @@ Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 
 | `apps/harmony/AppScope/app.json5` | `525cf9a96856c523a772f5d1e28459cb41a83a58` · 5–6 | `da901f37732201850d8968118a66914bef8eb5b4` · 5–6 |
 | `apps/ios/Sources/Store/OrbitIosStore.swift` | `36924bdcf98041e91c25747a7a29e012f9981e38` · 10562 | `8156b3c113b15a14531159fac1513e9acdaf74f9` · 10562 |
 | `apps/ios/project.yml` | `bb1974df05e6f74f5c27de178bb1b654c9ffb4f3` · 13–14 | `7b232bd243b9aa1e778d7b35c86f3096dc9a29f0` · 13–14 |
+
+## 接手批次五十七 · 侧会话计时与取消
+
+将 `/btw` 的空闲期限、总时长和取消宽限期归到 `side_session/clock.rs`。Claude、Codex、ACP、Pi 各自的循环都从取消截止时间读取取消状态，去掉四个局部布尔值。保留各自的中断指令、先发中断再开始计时和原有事件优先顺序。Codex 通知任务仍用独立的回合状态处理异步回包。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 1–881、1238–1271、1484–1524、1885–1910、2010–2034、2214–2264、2704–2760、3188–3216、3276–3310、3567–3616 | 基线和 7ddc77b3 一致。启动入口、句柄、进程、事件与四类循环的取消和超时 |
+| `crates/orbit-daemon/src/side_session.rs` | `eec4a433bb6f1a91ce1229dc1d7c88b17f5b76a2` | 1–125、1292–1410 | 复用键、事件汇总、请求超时与池内水位线 |
+| `crates/orbit-providers/src/side_session/clock.rs` | `d0d0945fcd22cdd30d31b09f7e7290e8966ce48d` | 1–201 | 默认值、时钟、测试及可见性 |
+
+原有 12 项侧会话测试先通过。增加一项测试，覆盖取消后活动不能推迟到期、空闲截止比宽限期早时保留原截止时间。四线程侧会话测试 13 项和 Provider 全目标严格 Clippy 通过。步骤缓存和各协议事件处理待续。
+
+## 接手批次五十八 · 侧会话工具步骤
+
+Codex 和 ACP 仅用历史步骤判断是否已出现及统计超时步数。发送完整事件后仅保留唯一 ID，避免在驱动内额外保留命令、路径、标签和详情。Claude 的工具结果和拒绝回包需要按 ID 找回原步骤，继续保留详情，把两处工具解析合并。Pi 只计数，沿用原路径。Daemon 仍汇总完整事件供 UI 展示和持久化。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 441–535、820–836、1303–1398、1452–1484、1544–1559、1965–2001、2153–2173、2851–2881、3238–3278 | 分类、四类事件、超时统计和回包对历史详情的依赖 |
+| `crates/orbit-providers/src/side_session.rs` | `2fe73a39e8e81b5113407d9906dc7fdbe3e78fbc` | 413–507、711–726、1195–1256、1433–1447、1841–1885、2731–2761 | 确认迁移前事件与缓存读写 |
+| `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 1–76 | 步骤标识、完整详情和序列化默认值 |
+| `crates/orbit-providers/src/side_session/steps.rs` | `1a6602afc67d1fcb07ac8e412723a499d005e59d` | 1–158 | 分类、首次与重复事件、无开始事件的完成通知和断言 |
+| `crates/orbit-providers/src/side_session.rs` | `77aa0c03ed9f3124be5a915fd256c0cdfaf39bdf` | 993–1016、3075–3096 | Claude 工具步骤和摘要回填测试 |
+
+新增两项测试后，四线程侧会话 15 项和 Provider 全目标严格 Clippy 通过。完整 Provider 套件和多协议串联待模块复验。
+
+### 步骤缓存对照
+
+Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`，使用同一份未优化的测试依赖和 `rustc -O` 编译同一程序。固定 CPU 7，每档两种实现交替顺序各启动 100 个独立进程。每个唯一 ID 连发开始、更新、完成三个事件，命令为 1,024 个 ASCII 字符，最后一次强制更新。逐条通过 Tokio 无界通道发送和取走，断言种类、内容和最终唯一 ID 数。耗时按整组循环排序，取第 50、95、99 个值。内存取循环结束仍持有缓存时的 VmRSS 减去循环开始前 VmRSS 的中位数。
+
+| 唯一步骤 | 原耗时 p50 / p95 / p99（ns） | 改后耗时 p50 / p95 / p99（ns） | 原 RSS 增量（KiB） | 改后 RSS 增量（KiB） |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 66,710 / 447,342 / 557,725 | 37,328 / 63,258 / 351,807 | 92 | 40 |
+| 512 | 943,212 / 1,614,766 / 2,107,865 | 480,589 / 1,064,562 / 1,222,736 | 778 | 94 |
+| 4,096 | 10,079,660 / 10,881,882 / 11,115,369 | 4,672,722 / 5,157,566 / 5,666,074 | 5,812 | 456 |
+
+本机保留 600 行原始样本，CSV SHA-256 为 `e5bd6f930f3d064b9c5716c8323d4d34b6698328664e115ae8cfc74f624c157d`。微基准只测步骤记录与通知，包含分配器开销。真实侧会话、Daemon 总内存、UI 延迟和能耗另行验收。
+
+## 接手批次五十九 · 侧会话进程与管道
+
+将子进程、管道处理、错误输出收集和沙箱包装集中到 `side_session/process.rs`。四种 Provider 共用进程配置。明确删除四项继承的 Orbit 凭据，保持先加载缓存环境、后应用沙箱环境的顺序。去掉命令构造函数中三个调用者都丢弃的沙箱等级返回值。保留 stderr 收集上限、各协议启动握手和清理顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 882–2047 | Claude 启动和单轮收尾，Codex 共享进程、分发与退出 |
+| `crates/orbit-providers/src/side_session.rs` | `77aa0c03ed9f3124be5a915fd256c0cdfaf39bdf` | 228–412、573–722、752–776、871–991、1424–1454、2083–2107、2264–2286、2842–2939 | 共用管道、不同启动者及进程所有权 |
+| `crates/orbit-providers/src/side_session/process.rs` | `33d1af8853f1522b170b8245c09e33e2c6c07cd1` | 1–206 | 拆分后环境处理、错误边界、管道读写和清理 |
+
+原有 15 项侧会话测试通过。Provider 全目标严格 Clippy 通过。各 Provider 按协议归档后复验完整套件。
+
+## 接手批次六十 · Pi 侧会话
+
+将 Pi RPC 的配置、运行循环和流式事件移入 `side_session/pi.rs`，由原 Provider 分发入口调用。保留工具列表、模型校验、空闲与硬截止以及取消后的返回路径。同步 `main` 的 Pi 主驱动合入提交 `506c115c`，合并只需拼接双方的台账追加内容。主驱动原始行和拆分项已在批次四十七至五十六登记。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2048–2255、3038–3584 | Codex 轮次及等待，ACP 权限响应结尾，Pi 启动到结束，部分测试 |
+| `crates/orbit-providers/src/side_session/pi.rs` | `698b2c9ff8e9620bc828d4c7e46163093142440b` | 23–265 | 移入的 Pi RPC 实现 |
+| `crates/orbit-providers/src/side_session.rs` | `ea8e28460168a8cec222664535f48044911221e2` | 345–355、2611–2679、2900–2928、3010–3030、3080–3109 | Provider 分发与后续迁移的测试边界 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。Pi 主驱动 PR #283 九项适用 CI 通过，合入文件树与预期 `58c5557e` 一致。Pi 侧会话的独立运行路径和 ACP 串联验证待模块复验。
+
+## 接手批次六十一 · Claude 侧会话
+
+把 Claude stream-json 进程启动、原生 fork、上下文回退、流式事件和对应测试移入 `side_session/claude.rs`。保留调用方使用的两个公开函数路径。参数构造的注释现在紧邻所描述的函数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2256–3037、3585–3930 | Codex 收尾、ACP 握手、回调、权限、更新，以及剩余的时钟和协议用例 |
+| `crates/orbit-providers/src/side_session.rs` | `ea8e28460168a8cec222664535f48044911221e2` | 371–494、518–555 | Claude 附件、参数和启动配置 |
+| `crates/orbit-providers/src/side_session/claude.rs` | `0c0bfa79cc1d57300d358385d1005d62a0442fbb` | 1–30 | 拆分后的模块依赖与可见性 |
+
+原始 `side_session.rs` 全 3,930 行已逐段读完。四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过，含原有 Claude 进度与静默超时的子进程测试。
+
+## 接手批次六十二 · ACP 侧会话
+
+把 ACP 启动、能力探测、fork 与新建会话、NDJSON 回包和权限逻辑归到 `side_session/acp.rs`。Antigravity 启动锁随 ACP 握手移入，覆盖同一段启动流程。保留权限映射和不支持的 RPC 的公开路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2286–3050、3446–3482 | ACP 从能力探测到回包，以及权限映射断言 |
+| `crates/orbit-providers/src/side_session/acp.rs` | `255700de708aa981c49e79c37b79d6ada22c104b` | 1–32、806–851 | 迁移后依赖、回包末尾和测试 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。
+
+## 接手批次六十三 · Codex 侧会话共享服务
+
+将 Codex 进程启动、RPC 请求与通知、每个线程的转发、超时和取消，以及对应测试集中到 `side_session/codex.rs`。父模块继续导出原有服务类型和参数构造函数，处理 Provider 选择和通用会话句柄。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 1546–2285、3501–3568、3818–3930 | 共享进程、协议帧路由、线程生命周期和测试 |
+| `crates/orbit-providers/src/side_session/codex.rs` | `5b225d59a49942a851c1db3016c48a56d1f96a55` | 1–53、837–862 | 拆分后的依赖、共享服务状态和清理断言 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。子进程测试确认超时请求携带线程和轮次标识，另一会话仍可使用共享进程，并覆盖丢弃句柄时的线程退订。
+
+## 接手批次六十四 · Pi 和 ACP 侧会话回归
+
+补上两条通过公共入口启动子进程的回归测试。Pi 收到首段文本后触发取消，返回已输出内容，随后在同一个 worker 上完成第二问。ACP 宣告支持 fork 后返回失败，接着建立干净会话，返回新会话的流式输出和最终结果。两条用例均使用临时目录中的协议模拟进程。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session/pi.rs` | `5b837b6cae58448218cf41df9ced213162a4294b` | 267–342 | 进程接收顺序、取消结果、再次运行 |
+| `crates/orbit-providers/src/side_session/acp.rs` | `6154a59ee3e57187f823ed7d8a23441c3f1c98b9` | 853–934 | fork 失败后的握手顺序、上下文策略和流式输出 |
+
+侧会话 17 项及 Provider 全目标严格 Clippy 通过。八批达到 Provider 侧会话完整模块的合入范围。待在同步后的代码运行完整 Rust 工作区验证，并核对发布体积。

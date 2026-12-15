@@ -759,6 +759,11 @@
     "zh-CN": "推送与通知",
     "ja": "Push Kit と通知"
   },
+  "settings_request_notification_permission": {
+    "en": "Enable system notifications",
+    "zh-CN": "开启系统通知",
+    "ja": "システム通知を許可"
+  },
   "push_pref_permissions": {
     "en": "Approval Requests",
     "zh-CN": "审批请求提醒",
@@ -3819,6 +3824,11 @@
     "zh-CN": "监听任务名称",
     "ja": "モニター名"
   },
+  "automations_ph_log_regex": {
+    "en": "Log match pattern (required)",
+    "zh-CN": "日志匹配规则（必填）",
+    "ja": "ログの一致パターン（必須）"
+  },
   "automations_ph_regex": {
     "en": "Regex / pattern (optional)",
     "zh-CN": "正则 / 匹配模式（可选）",
@@ -4908,6 +4918,16 @@
     "en": "Peer · %s",
     "zh-CN": "协作代理 · %s",
     "ja": "ピア · %s"
+  },
+  "peer_message_sent": {
+    "en": "Message sent",
+    "zh-CN": "消息已发送",
+    "ja": "メッセージを送信しました"
+  },
+  "peer_message_failed": {
+    "en": "Could not send message",
+    "zh-CN": "无法发送消息",
+    "ja": "メッセージを送信できませんでした"
   },
   "peer_message_placeholder": {
     "en": "Message peer…",

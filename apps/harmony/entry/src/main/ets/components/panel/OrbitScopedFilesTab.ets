@@ -283,22 +283,22 @@ export struct OrbitScopedFilesTabView {
     return encodeSidePanelKeyTuple(['files', this.scopeKey, this.tab.tabId, this.tab.hostId, cwd]);
   }
 
-  private registerDirBackHandler(): void {
-    if (this.activePreviewPath.length > 0) {
-      // FileViewer child owns the back handler while previewing a file.
-      return;
+  private readonly dirBackHandler = (): boolean => {
+    if (this.currentDir.length > 0) {
+      this.navigateUpDirectory();
+      return true;
     }
-    this.store.registerFileViewerBackHandler((): boolean => {
-      if (this.currentDir.length > 0) {
-        this.navigateUpDirectory();
-        return true;
-      }
-      if (this.query.trim().length > 0) {
-        this.updateQuery('');
-        return true;
-      }
-      return false;
-    });
+    if (this.query.trim().length > 0) {
+      this.updateQuery('');
+      return true;
+    }
+    return false;
+  };
+
+  private registerDirBackHandler(): void {
+    if (this.activePreviewPath.length === 0) {
+      this.store.registerFileViewerBackHandler(this.dirBackHandler);
+    }
   }
 
   aboutToAppear(): void {
@@ -318,7 +318,7 @@ export struct OrbitScopedFilesTabView {
     if (this.activePreviewPath.length > 0) {
       this.onPreviewStateChange(false);
     }
-    this.store.registerFileViewerBackHandler(null);
+    this.store.clearFileViewerBackHandler(this.dirBackHandler);
   }
 
   @Monitor('tab', 'scopeKey', 'store.gitPanelRevision', 'store.panelDataRevision')

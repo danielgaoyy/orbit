@@ -865,3 +865,69 @@ async fn pr6_explicit_slash_delete_revokes_cache_and_same_dir_relist_succeeds_on
     );
     assert!(!bs_slash_path.exists(), "east\\ memory must be deleted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_schedule_waits_for_daemon_validation() {
+    let base = unique_temp_dir("orbit_schedule_confirmation");
+    let daemon = LiveTestDaemon::start(base, &[]).await;
+    let mut request = serde_json::json!({
+        "host_id": daemon.host_id,
+        "name": "Check build",
+        "cron_expr": "61 4 * * *",
+        "prompt": "Summarize the build status",
+        "cwd": "~",
+        "provider": "codex",
+        "mode": "default"
+    });
+
+    let err = daemon
+        .facade
+        .create_schedule_confirmed_json(&request.to_string())
+        .expect_err("invalid cron must be rejected by the daemon");
+    assert!(err.contains("61"), "{err}");
+
+    request["cron_expr"] = serde_json::json!("0 4 * * *");
+    let result = daemon
+        .facade
+        .create_schedule_confirmed_json(&request.to_string())
+        .expect("daemon confirms valid schedule");
+    let schedule: orbit_protocol::ScheduleSpec =
+        serde_json::from_str(&result).expect("schedule reply");
+    assert_eq!(schedule.name, "Check build");
+    assert_eq!(schedule.cron_expr, "0 4 * * *");
+    assert!(!schedule.schedule_id.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_preview_update_keeps_other_host_preferences() {
+    let base = unique_temp_dir("orbit_push_preferences");
+    let daemon = LiveTestDaemon::start(base, &[]).await;
+    let initial = serde_json::json!({
+        "preferences": {
+            "quiet_hours_enabled": true,
+            "quiet_start_hour": 21,
+            "quiet_end_hour": 6,
+            "push_gateway_url": "https://example.com/push",
+            "notify_goal_finished": false
+        },
+        "gateway_auth_token": "test-fixture-token"
+    });
+    let saved = daemon
+        .facade
+        .update_push_preferences_json(daemon.host_id.clone(), initial.to_string())
+        .expect("configure push preferences");
+    let mut snapshot: serde_json::Value = serde_json::from_str(&saved).expect("push snapshot");
+    snapshot["preferences"]["include_message_preview"] = serde_json::json!(true);
+    let update = serde_json::json!({
+        "preferences": snapshot["preferences"],
+        "keep_existing_gateway_token": true
+    });
+    let saved = daemon
+        .facade
+        .update_push_preferences_json(daemon.host_id.clone(), update.to_string())
+        .expect("update the preview switch");
+    let snapshot: serde_json::Value = serde_json::from_str(&saved).expect("updated snapshot");
+    assert_eq!(snapshot["preferences"], update["preferences"]);
+    assert_eq!(snapshot["preferences"]["has_gateway_auth_token"], true);
+    assert!(snapshot["preferences"].get("gateway_auth_token").is_none());
+}

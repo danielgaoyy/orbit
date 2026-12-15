@@ -286,6 +286,8 @@ impl OhosCoreFacade {
     ohos_forward! {
         pub fn on_app_foreground(&self) => self.inner.on_app_foreground();
         pub fn on_app_background(&self) => self.inner.on_app_background();
+        pub fn mark_app_background(&self) => self.inner.mark_app_background();
+        pub fn flush_mobile_replica(&self) => self.inner.flush_mobile_replica();
         pub fn on_network_changed(&self) => self.inner.on_network_changed();
         pub fn on_network_state_changed(&self, is_online: bool, is_cellular: bool) =>
             self.inner.on_network_state_changed(is_online, is_cellular);

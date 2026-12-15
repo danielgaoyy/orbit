@@ -28,6 +28,10 @@ import {
   GithubDeviceFlowStartDto,
   HostCardDto,
   PushPreferencesDto,
+  PushPreferenceField,
+  PushDevicesSnapshotDto,
+  PushTestResultDto,
+  UpdatePushPreferencesRequestDto,
   RegisterPushDeviceRequestDto,
   OrbitScopedActionOutcome
 } from '../OrbitTypes';
@@ -324,23 +328,27 @@ export class OrbitCloudSyncAndPushStore {
     });
   }
 
-  public async setCloudSyncManualPassphraseMode(requireManual: boolean): Promise<void> {
+  public async setCloudSyncUnlockMode(passphrase: string | null): Promise<boolean> {
     const bridge = this.host.getBridge();
     if (bridge === null || this.cloudSyncBusy) {
-      return;
+      return false;
     }
     this.cloudSyncBusy = true;
     try {
-      const json = await bridge.cloudSyncSetManualPassphraseModeJson(requireManual);
+      const json = passphrase === null
+        ? await bridge.cloudSyncSetManualPassphraseModeJson(false)
+        : await bridge.cloudSyncEnableManualPassphraseJson(passphrase);
       this.applyCloudSyncStatus(JSON.parse(json) as CloudSyncStatusDto);
       this.host.showToast(
-        requireManual ? 'Manual passphrase required' : 'Zero-passphrase instant unlock enabled',
+        passphrase !== null ? 'Manual passphrase required' : 'Zero-passphrase instant unlock enabled',
         false
       );
       this.host.triggerHapticPreset('selection');
+      return true;
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncSetManualPassphraseModeJson failed', err as Object);
+      orbitLogWarn('OrbitStore', 'Failed to update cloud sync unlock mode', err as Object);
       this.host.showToast((err as Error).message || 'Failed to update unlock mode', true);
+      return false;
     } finally {
       this.cloudSyncBusy = false;
     }
@@ -504,24 +512,73 @@ export class OrbitCloudSyncAndPushStore {
     }
   }
 
-  public async updatePushPreferences(nextPrefs: PushPreferencesDto): Promise<void> {
-    const copy = clonePushPreferences(nextPrefs);
-    this.pushPrefs = copy;
-    const selectedHostId = this.host.getSelectedHostId();
-    const scopeKey = selectedHostId.trim().length > 0 ? selectedHostId.trim() : '__default__';
+  private savePushPreferences(hostId: string, preferences: PushPreferencesDto): void {
+    const scopeKey = hostId.length > 0 ? hostId : '__default__';
+    const copy = clonePushPreferences(preferences);
     this.pushPrefsByHost.set(scopeKey, copy);
     this.host.getPrefsStore().savePushPreferencesForHost(scopeKey, copy);
+    if (this.host.getSelectedHostId() === hostId) {
+      this.pushPrefs = copy;
+    }
+  }
+
+  public async loadPushPreferencesScoped(hostId: string): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
     const bridge = this.host.getBridge();
-    if (bridge === null || selectedHostId.length === 0) {
-      return;
+    if (bridge === null || hostId.length === 0) {
+      return { ok: true, data: clonePushPreferences(this.getPushPreferencesForHost(hostId)), errorDetail: '' };
     }
     try {
-      await bridge.updatePushPreferencesJson(selectedHostId, JSON.stringify(copy));
-      this.host.showToast('Push preferences updated', false);
-      this.host.triggerHapticPreset('selection');
+      const raw = await bridge.listPushDevicesJson(hostId);
+      const prefs = (JSON.parse(raw) as PushDevicesSnapshotDto).preferences;
+      this.savePushPreferences(hostId, prefs);
+      return { ok: true, data: clonePushPreferences(prefs), errorDetail: '' };
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'updatePushPreferencesJson failed', err as Object);
-      this.host.showToast((err as Error).message || 'Failed to update push preferences', true);
+      return { ok: false, data: null, errorDetail: (err as Error).message };
+    }
+  }
+
+  private setPushPreference(prefs: PushPreferencesDto, field: PushPreferenceField, value: boolean): void {
+    switch (field) {
+      case 'enabled': prefs.enabled = value; break;
+      case 'permissions': prefs.notify_permission_required = value; break;
+      case 'turns': prefs.notify_turn_completed = value; break;
+      case 'errors': prefs.notify_agent_error = value; break;
+      case 'goals': prefs.notify_goal_finished = value; break;
+      case 'timers': prefs.notify_timer_fired = value; break;
+      case 'preview': prefs.include_message_preview = value; break;
+    }
+  }
+
+  public async updatePushPreferences(
+    hostId: string,
+    field: PushPreferenceField,
+    value: boolean
+  ): Promise<OrbitScopedActionOutcome<PushPreferencesDto>> {
+    const bridge = this.host.getBridge();
+    if (hostId.length === 0) {
+      const prefs = clonePushPreferences(this.getPushPreferencesForHost(hostId));
+      this.setPushPreference(prefs, field, value);
+      this.savePushPreferences(hostId, prefs);
+      return { ok: true, data: prefs, errorDetail: '' };
+    }
+    if (bridge === null) {
+      return { ok: false, data: null, errorDetail: 'Connect a host first' };
+    }
+    try {
+      // The daemon replaces the full preference record, including fields absent from this page.
+      const current = JSON.parse(await bridge.listPushDevicesJson(hostId)) as PushDevicesSnapshotDto;
+      this.setPushPreference(current.preferences, field, value);
+      const req: UpdatePushPreferencesRequestDto = {
+        preferences: current.preferences,
+        keep_existing_gateway_token: true
+      };
+      const updated = JSON.parse(
+        await bridge.updatePushPreferencesJson(hostId, JSON.stringify(req))
+      ) as PushDevicesSnapshotDto;
+      this.savePushPreferences(hostId, updated.preferences);
+      return { ok: true, data: clonePushPreferences(updated.preferences), errorDetail: '' };
+    } catch (err) {
+      return { ok: false, data: null, errorDetail: (err as Error).message || 'Failed to update push preferences' };
     }
   }
 
@@ -535,8 +592,10 @@ export class OrbitCloudSyncAndPushStore {
     }
     try {
       const deviceId = this.host.getPrefsStore().getOrCreateDeviceId();
-      await bridge.testPushNotificationJson(cleanHost, deviceId);
-      return { ok: true, data: true, errorDetail: '' };
+      const result = JSON.parse(await bridge.testPushNotificationJson(cleanHost, deviceId)) as PushTestResultDto;
+      return result.delivered > 0
+        ? { ok: true, data: true, errorDetail: '' }
+        : { ok: false, data: null, errorDetail: result.detail };
     } catch (err) {
       orbitLogWarn('OrbitStore', 'testPushNotificationJson failed', err as Object);
       return {
@@ -549,6 +608,10 @@ export class OrbitCloudSyncAndPushStore {
 
   public async probeNotificationPermission(): Promise<void> {
     this.notificationsEnabled = await checkHarmonyNotificationEnabled();
+  }
+
+  public async requestNotificationPermission(context: common.Context | undefined): Promise<void> {
+    this.notificationsEnabled = await requestHarmonyNotificationPermission(context);
   }
 
   public async configurePushAndNotifications(context: common.Context | undefined): Promise<void> {

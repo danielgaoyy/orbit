@@ -188,6 +188,7 @@ export interface StartGoalRunRequestDto {
 }
 
 export interface StartMonitorWatchRequestDto {
+  parse_command_line?: boolean;
   host_id: string;
   agent_id: string;
   name: string;
@@ -198,7 +199,7 @@ export interface StartMonitorWatchRequestDto {
 export interface DagStepSpecDto {
   step_id: string;
   name: string;
-  prompt: string;
+  prompt_template: string;
   depends_on: string[];
 }
 

@@ -24920,6 +24920,16 @@ fn mobile_background_suppresses_non_critical_emissions_and_resyncs_on_foreground
 }
 
 #[test]
+fn mobile_replica_flush_cannot_reenter_background_after_foreground() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    core.mark_app_background();
+    assert!(core.app_in_background.load(Ordering::Acquire));
+    core.on_app_foreground();
+    core.flush_mobile_replica();
+    assert!(!core.app_in_background.load(Ordering::Acquire));
+}
+
+#[test]
 fn mobile_memory_pressure_trims_inactive_caches_and_preserves_active_agent() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
     let host_id = "mem-host".to_string();

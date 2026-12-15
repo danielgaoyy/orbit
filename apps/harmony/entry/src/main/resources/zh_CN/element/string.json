@@ -833,6 +833,10 @@
       "value": "自主目标说明…"
     },
     {
+      "name": "automations_ph_log_regex",
+      "value": "日志匹配规则（必填）"
+    },
+    {
       "name": "automations_ph_max",
       "value": "上限"
     },
@@ -3517,8 +3521,16 @@
       "value": "协作代理 · %s"
     },
     {
+      "name": "peer_message_failed",
+      "value": "无法发送消息"
+    },
+    {
       "name": "peer_message_placeholder",
       "value": "给协作代理发消息…"
+    },
+    {
+      "name": "peer_message_sent",
+      "value": "消息已发送"
     },
     {
       "name": "peers_empty_notice",
@@ -4423,6 +4435,10 @@
     {
       "name": "settings_remove_host_title",
       "value": "移除 %s？"
+    },
+    {
+      "name": "settings_request_notification_permission",
+      "value": "开启系统通知"
     },
     {
       "name": "settings_risk_low",

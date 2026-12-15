@@ -257,3 +257,143 @@ Shim 在 stdout 屏障后登记分派边界，同一把账本锁也供带内和�
 | `docs/architecture/daemon-and-shim.md` | `7645a58eee7ec89f232208882c2a55df774d52ba` | 25 | 兼容说明 |
 
 Provider 290 项和 Shim 44 项通过。Shim 回归测试覆盖写尾部前、进行中、确认后及退出快照。整仓严格 Clippy、格式、文档索引和 16 处版本检查通过。真实混合版本设备和发行产物仍待验收。
+
+## 接手批次八 · Claude 模型名 UTF-8 边界
+
+模型匹配尝试识别 `[1m]` 时从字节长度倒数四位切片。模型标签 `模型测试` 在旧实现中从字符内部切片，在仓库回归测试里触发 panic。用 `split_at_checked` 保留其他 UTF-8 名称，并继续识别大小写混用的 ASCII 后缀。运行时代码净减一行，测试加六行。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `8522d239b509b37265c6d02d6172296a252285a6` | 3988–4139、9128–9235 | 根模型匹配、累计快照与用量夹具 |
+| `crates/orbit-providers/src/antigravity/probes.rs` | `1dc08e89f48c6a1ad142101fc193468edc32624b` | 1037–1054 | 同层模型标签后缀处理 |
+| `crates/orbit-providers/src/claude.rs` | `e0cc343db24ca1050bbd015d1f4d04704c63dcd9` | 4009–4015、9170–9175 | 使用 UTF-8 边界检查及回归用例 |
+
+仓库复现用例在修复前 panic，修复后 Provider 全套 291 项通过。格式和 diff 检查通过。
+
+## 接手批次九 · Claude 用量统计
+
+Claude 主文件从 10,252 行缩到 8,929 行。独立模块负责模型累计快照、对话轮次增量、费用和上下文窗口。步骤去重继续复用四项计数。按总量找主模型时用现有解析器，比较 `(饱和总和, 模型名)`，每个候选只算一次。Actor 保留上下文和用量事件发送顺序。Codex 输入已有缓存量，保留其独立口径。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `e0cc343db24ca1050bbd015d1f4d04704c63dcd9` | 1–84、1138–1170、2298–2332、2878–2920、3310–3407、3893–4471、6072–6105、6767–6840、9112–9255、9574–10178 | 消息和结果帧、冷重接基线、进程重启及用量测试 |
+| `crates/orbit-providers/src/claude/step_usage.rs` | `f1dcad58f0c592b0f0aa226bd96b10656fa8b1fc` | 1–123 | 单步去重、四项总量和清空 |
+| `crates/orbit-providers/src/codex/usage.rs` | `fc0d0296f45b4be6767864b5e3c3f35201e0dbcf` | 1–117 | 独立的 Codex 计量语义 |
+| `crates/orbit-providers/src/claude.rs` | `684d046b44b5499584d584e4cac12e53c067c8e9` | 30–43、3910–3924、6215–6228、8514–8532、8844–8869 | 模块入口与迁出边界 |
+| `crates/orbit-providers/src/claude/step_usage.rs` | `6d47f7cd81f34bb20bead27fcaeac6bd653a95ac` | 1–12 | 引入共用计数结构 |
+| `crates/orbit-providers/src/claude/usage.rs` | `ee69fd926458534647be4f99c22b65942965ca77` | 1–480 | 累计值、增量、计费与模型选择 |
+| `crates/orbit-providers/src/claude/usage/tests.rs` | `446b101b332f71a8885985435aeba80a91b8929d` | 1–792 | 保留 12 项测试及新增并列用例 |
+
+- 删除仅在测试中存在的第二套费用选择逻辑和元组适配器。费用用例增加非零输入，覆盖真实主辅模型输出。补饱和加法、同分按模型名选择和字段拼写变体测试。
+- 按带空行的迁移区间计算，旧实现 559 行中测试辅助代码 61 行，新实现 480 行中测试模块注册 3 行，主模块接线加 2 行。运行时净减 19 行，含辅助代码的测试净减 32 行，总计净减 51 行。无新增依赖和存储变更。
+- 依据前后两次运行输出归一化 Claude 测试模块路径，原 291 项均保留并通过，新增一项通过。整仓严格 Clippy、格式和 diff 检查通过。主文件其余处理器与集成测试仍须续读。
+
+## 第二个合入里程碑与接手批次十 · 可复算的对照
+
+[PR #265](https://github.com/danielgaoyy/orbit/pull/265) 在 `24ef11bb` 上 10 项检查通过，含 6 项必需检查。两项 iOS 与一项 Android 按影响范围跳过。`main` 的 `1f05902e` 与被测版本共享树 `5e0a5853653ca9a7c17b338b34079aaac64bf064`。合入 Provider 工作分支的 `80feef85` 与合入前 `6680c168` 无文件差异。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/server/mod.rs` | `0ab120c72de5b558ae79f13265b635e0e824ddb6` | 187–223 | 监听和健康检查 |
+| `crates/orbit-cli/src/service.rs` | `f73ad47636a8e5cfba792f39bbbee0e9a74f2790` | 342–370 | 启动就绪探测 |
+| `.github/workflows/nightly.yml` | `b9763106f3108400697c3e9a9f391778d0e19208` | 1–219 | Nightly 运行参数与缓存维护 |
+| `crates/orbit-cli/tests/common/mod.rs` | `39db9c9ece5d19fd0d71ddc4c54313b01dc5b611` | 75–144 | 测试进程与就绪检查 |
+| `crates/orbit-cli/tests/common/rpc.rs` | `6b3dd965479a22c34cad5ed6fbb99b73dd347ede` | 278–345 | 工具请求和错误 |
+| `crates/orbit-cli/tests/e2e_stress_cross_env.rs` | `5da326b0583bd31e544bae86f3e2ccf33ce05617` | 1–1718 | 四进程夹具、主路由、跨主机分发、白板、权限与热重启 |
+| `crates/orbit-client-core/src/app_core/fleet_mesh.rs` | `032a97206f3d0b5a8e8b986265d092d7e548e98a` | 720–873、1480–1593 | 自动同步和连接目标 |
+| `crates/orbit-cli/src/cli/relay_cmd.rs` | `8042a46cce91006dc57a6be24824facca64b6c70` | 122–190 | Relay 配置 |
+| `docs/architecture/security-architecture.md` | `43795cb6cfc59b03d8bf87336a81d097f89e2d72` | 23–33 | 受限会话边界 |
+| `Cargo.toml` | `fd1fdb9f3930aabcb69faf864fb69b989c259925` | 100–117 | release 与模拟器配置 |
+| `Cargo.toml` | `ab45519689ec9acc8bda9a32336774e5cf88c190` | 100–117 | release 与模拟器配置 |
+| `crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 3922–4046 | 步骤计数原实现与四项用量解析 |
+| `crates/orbit-providers/src/claude.rs` | `8522d239b509b37265c6d02d6172296a252285a6` | 3913–3986 | 用量解析一致性对照 |
+| `crates/orbit-providers/src/claude/step_usage.rs` | `f1dcad58f0c592b0f0aa226bd96b10656fa8b1fc` | 1–123 | 逐字段去重、饱和增量与重置 |
+| `docs/README.md` | `e2749214d2b416480371edc3e6b446813ff1d1f3` | 60–68 | 台账与脚本入口 |
+| `docs/engineering/refactor/coverage.py` | `a1009fa16562c27405a6967258889b8c4bffeb84` | 1–71 | 冻结清单与区间并集 |
+| `docs/engineering/refactor/evidence/step-usage.sh` | `fb0823dc517af78d3c7c723ff15aea19431ca6a7` | 1–91 | 两版函数与相同输入 |
+| `docs/engineering/refactor/evidence/daemon-start.py` | `3d140dafb22d063671d8d9c9bde22935f2e8d063` | 1–81 | 进程、健康检查及内存采样 |
+
+### 审阅统计
+
+在仓库根运行 `python3 docs/engineering/refactor/coverage.py`，可追加基线文件路径查看缺口。按文件路径和 blob 严格匹配并对实读行号取并集。此时覆盖基线文本 30,897 / 1,400,817 行，9 / 1,696 文件完整，82 部分。已验证带提交前缀、交叠区间、双列差异、空侧与非法区间。改版、迁移和上游新增的实读行另列，未经映射不抵扣基线。清单含非源码文本，55 个二进制另验。
+
+### 第一里程碑 Linux 实测
+
+对比 `d5fd60e9` 与 `92e9d30b`。同一台 8 vCPU Xeon E5-2686 v4，rustc 1.100.1，x86_64-unknown-linux-gnu。两版 release 都用 opt-level s、thin LTO、16 个 codegen units、strip symbols 和 panic abort。预热一对后交替顺序测 100 对，每列从小到大排序取第 50、95、99 个。每组都是独立的同输入对照。
+
+| 场景 / 单位 | 基线 p50 / p95 / p99 | 第一里程碑 p50 / p95 / p99 |
+| --- | ---: | ---: |
+| Claude 8 条 / ns | 19524 / 20783 / 22908 | 18627 / 20289 / 21833 |
+| Claude 128 条 / ns | 372885 / 393790 / 400959 | 308003 / 330154 / 335437 |
+| Claude 1,024 条 / ns | 5948098 / 6221477 / 6320686 | 2733730 / 2904469 / 3022284 |
+| Claude 4,096 条 / ns | 64870465 / 65839828 / 66927233 | 13620351 / 14551128 / 14681142 |
+| daemon 就绪 / μs | 59179 / 60779 / 61721 | 59356 / 60967 / 62077 |
+| RSS / KiB | 36028 / 36292 / 36372 | 35708 / 36076 / 36148 |
+| PSS / KiB | 33966 / 34224 / 34304 | 33646 / 34009 / 34089 |
+| VmHWM / KiB | 36028 / 36292 / 36372 | 35708 / 36076 / 36148 |
+
+- 在仓库根设置 `dir=docs/engineering/refactor/evidence`，执行 `taskset -c 7 bash "$dir/step-usage.sh"`。脚本提取两版步骤计数源码并核对解析器。每条消息重放初始、增长、重复三帧，核对逐帧输出和最终总量，排除 JSON 构造。四种规模每次分别重复 256、16、2、1 遍取均值。[400 对计数样本](evidence/step-usage-linux-x86_64.csv)中最大规模中位数降低 79.0%。仅度量步骤计数，未测模型推理、整轮耗时或后续文件拆分。
+- 在对应工作树用 `cargo build -j2 --locked --release -p orbit-cli --bin orbit`，将两个产物都保留为名为 orbit 的文件。运行 `python3 "$dir/daemon-start.py" /path/to/base/orbit /path/to/milestone/orbit`。每轮从创建进程到回环 /healthz 返回 200，拒连后等 1 ms。新 HOME 与空库，关闭 shell 快照，系统缓存已预热，无连接。就绪后等 250 ms 读取 smaps_rollup 和进程状态。[100 对启动样本](evidence/daemon-start-linux-x86_64.csv)中就绪中位数多 177 μs，RSS 和 PSS 中位数各少 320 KiB，未据此推断稳态、负载表现或能耗。当前环境无可读的功耗计数器或电池。
+- 用 `stat -c %s` 和 `gzip -n -9 -c "$binary" | wc -c`。CLI 0.15.25 → 0.15.26 裸文件 53,799,360 → 53,805,344 字节（+5,984），gzip 18,498,268 → 18,499,314 字节（+1,046）。包括同期上游改动，未减重。原始 SHA-256 分别为 `2d88a29b8d43684bb2ed9828ded969a42f2c0b3d3e05d39326bedf01f54afdf4`、`990149a8677ade5ad32a2256c5c3d72c5ebd960b64bca54f36425fd82292a595`。尚待正式发布包和其他平台。
+- 仅新增审阅和测量工具、说明与原始数据，产品代码、测试和依赖无变更。文档索引、版本同步与 diff 检查通过。
+
+### 另行跟踪的 Nightly 失败
+
+- Nightly 现有参数实际运行 0 项、忽略 1 项。显式 `--ignored --nocapture` 并用 `ORBIT_STRESS_BIN` 指向上述 release 产物后实际运行 1 项。基线停在第 506 行的双主机连接，第一里程碑一次停在第 367 行的 Relay 启动，重跑到第 6 阶段的远程工作区创建时受限 Mesh 拒绝操作。第 7–15 阶段未完成。先核对测试夹具与现有授权契约，保留断言和产品权限边界。
+- 单独 compile 工作流内嵌 Python 的第 142–218 行，`nonlocal deleted, freed` 无外层绑定触发 SyntaxError。未执行任何远端缓存操作。分开跟进。
+
+## 接手批次十一 · Codex 启动和请求组装
+
+Actor 继续负责重接、RPC 编号预留、写入和异常回退。启动参数、线程请求和每轮请求归入 requests。新建和分叉共享 cwd、ephemeral 和模型值，恢复保留 excludeTurns 及空白过滤。审批策略共用一个判断，每轮读取当前模式。启动配置只构造本次需要的值，避免克隆整份 MCP 映射。线程沙箱字符串与每轮沙箱对象分别编码。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `dbcdf2343c11bcb1799a290c962741f6503b9df0` | 1–1529、2592–2923、4787–4852、5210–5245、5417–5586、6014–6149、8330–8440 | 启动锁、握手、重接和队列、回退、控制和 prompt 回执、模型目录入口与测试 |
+| `crates/orbit-providers/src/driver/types.rs` | `e1edbc7a1813b9009f04fcf658412d7c5d725428` | 1–150 | cfg、分叉、启动和持久化状态 |
+| `crates/orbit-providers/src/driver/mod.rs` | `d12374cc0607aceb3028eef4bd462e343f084e22` | 1–28 | 公共导出 |
+| `crates/orbit-providers/src/claude.rs` | `684d046b44b5499584d584e4cac12e53c067c8e9` | 331–398 | 平行启动路径 |
+| `crates/orbit-protocol/src/agent.rs` | `dfdb7bb4044a7d15a63c37c2c8aca9d44a03ef0c` | 244–338 | 模式和推理强度 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 2281–2318、2919–2965 | 分叉入口和原生快照 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `899eee46c02e34447e8d4aef4c03b4a7f47a45d9` | 12640–12695 | 回退与编号测试夹具 |
+| `crates/orbit-cli/tests/common/mocks.rs` | `a2478768aa55c8709d4a067705f2077dddc8f1d6` | 618–683 | 模拟启动与恢复 |
+| `crates/orbit-providers/Cargo.toml` | `c804bf5da45d3c02eba4cb532a0d1d36b64cd5e0` | 1–25 | 依赖 |
+| `crates/orbit-providers/src/codex.rs` | `5c517cc9423e85ec908702467180818855d795c3` | 1–1526、2589–2919、4997–5062、5420–5455、5627–5796、6329–6464、8730–8840 | 与上述实读区间逐行字节相同的基线映射，排除中间新增行 |
+| `crates/orbit-providers/src/codex.rs` | `88173093cb3f4b462991675884e9788c70e44066` | 27–43、117–126、769–810、875–884、2399–2408、5178–5188、5609–5617 | 组装与回退调用、测试注册和迁出边界 |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | 启动、线程和每轮参数 |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `10ebd81d4fe8d297cc346f05308d4fd318d0c31e` | 1–227 | 迁移两项测试，补齐分叉和恢复 |
+
+- 临时测试探针在父版本和本批版本遍历 6 种模式 × 严格开关 × 快速开关 × 4 种模型值 × 有无模拟 MCP 与附加指令，逐组收集 start、resume、fork 及 serviceTier 两种控制状态的 turn。960 份 JSON 序列化后 cmp 一致，SHA-256 为 `ac2cd82203079701da24cc790f8012262688b696d817af399b246e7f2efd8a51`。未使用真实凭据。
+- 原 292 项 Provider 单测归一模块路径后均通过，新增一项通过。daemon R36 和 R37 两项通过。严格 workspace Clippy、格式与 diff 检查通过。主文件 9,338 → 8,803 行，新增 requests 202 和 launch 测试 227 行，运行时净减 87、测试净减 19，共净减 106 行。依赖与公共接口不变。
+- 目录探测与启动锁对空路径和非 UTF-8 路径的处理不同，保留现状待单独验证。其他 actor 命令与重接分支仍需续读。
+
+## 接手批次十二 · 冷重接分派与历史回放
+
+`b449a9d5` → 本批。逐键查询先于 AttachAck，保留首个同键记录。按消息查找复用去重表，按时间的借用列表维护回放与 512 项 FIFO 的顺序。移除记录深拷贝和二次边界排序，环形缓冲淘汰区间为 [after, earliest)，启动时取代区间为 (after, boot]。保留相同序号下持久化消息先于仅存于 shim 的记录。历史路由统一组装，已结算与已确认仍分开判断。协议、存储和依赖不变。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/driver/reattach.rs` | `72d400010c83d6c1787c2c90d84738b54525582d` | 1–597 | 重接、片段、启动边界、已投递与历史队列 |
+| `crates/orbit-providers/src/driver/types.rs` | `e1edbc7a1813b9009f04fcf658412d7c5d725428` | 151–315、525–563 | 延迟消息、分派、来源和队列 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 125–306 | 重接初始化和调用 |
+| `crates/orbit-providers/src/driver/receipts.rs` | `1e400e6e9ea694664c0ff91a745338927d522588` | 123–204 | 消息去重、淘汰顺序和移除 |
+| `crates/orbit-providers/src/driver/tests.rs` | `d5b7f7f0be14a25df071ad6f9cef99061568bddb` | 1–45、1275–1464 | 去重上界、已结束与尚有回放 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 1–55 | 持久化记录定义 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 141–170 | 队列与请求 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 2465–2690 | 重接回归与快照边界 |
+| `crates/orbit-shim/src/ledger.rs` | `e1074b13357c903c1458a5ec4bf8bdd1c8043a7a` | 1–55 | 与上述区间逐行一致 |
+| `crates/orbit-providers/src/driver/reattach.rs` | `7be227174907b70d8d5754c61fa59fa5ce3cdd85` | 362–506 | 去重、边界与路由结果 |
+| `crates/orbit-providers/src/driver/tests.rs` | `52226835e72b3605757966b7ca4e7d998d4c7291` | 1806–1849 | 逐键覆盖、同序号和原文保留 |
+| `docs/engineering/refactor/evidence/replay.sh` | `a68859310076f2687e970076b78eeee31faf4e91` | 1–114 | 比较输入、断言与调度 |
+
+- 新测试先在旧实现通过。Provider 单测 294 项、daemon R18–22、R24、R25 共 7 项通过，包含 4,100 条快照溢出、权限重放、混合代际及重接。严格 workspace Clippy、格式和 diff 通过。运行时 597 → 506 行，测试增加 45 行，合计净减 46 行。
+- 在仓库根执行 `taskset -c 7 bash docs/engineering/refactor/evidence/replay.sh`。固定基线提交与候选 blob，复用 Rust 原函数和数据结构，去掉序列化标注，以 Queue 占位未读的行为字段。固定种子生成 10,000 组包含重复键、缺失或带空白的 turn、已结算、活动和游标缺口的组合，路由、三种队列和去重命中逐组相同。
+- Linux x86_64 Xeon E5-2686 v4、rustc 1.100.1。各组舍弃首对，交替执行 100 对，按组中单次均值取最近秩 p50 / p95 / p99，单位 µs。原始纳秒记录见 [CSV](evidence/replay-linux-x86_64.csv)。样本为顺序分派，持久化键位于末尾，已结束且无新帧。仅测进程内重建和释放，未含磁盘、传输与真实会话重连。大量同 turn 的边界搜索仍可能线性扫描，实机耗电和发布体积待验。
+
+| 分派数 / 持久化数 | 改前 | 改后 |
+| --- | --- | --- |
+| 8 / 1 | 3.242 / 6.034 / 7.157 | 1.851 / 4.569 / 4.984 |
+| 128 / 8 | 70.631 / 105.274 / 107.607 | 30.717 / 72.327 / 77.661 |
+| 4096 / 1 | 2046.865 / 2488.877 / 2564.553 | 733.055 / 1440.292 / 1482.325 |
+| 4096 / 4096 | 25925.259 / 26936.569 / 27572.502 | 3159.401 / 3629.617 / 3860.708 |
+
+冻结文本基线按路径与 blob 去重后已核 35,259 / 1,400,817 行，1,696 份中 12 份完整、87 份部分。后续继续逐个核对跨 Provider 的开放片段与平台链路。

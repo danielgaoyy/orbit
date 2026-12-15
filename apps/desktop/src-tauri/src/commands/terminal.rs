@@ -36,6 +36,26 @@ core_passthrough! {
         => |c| c.resize_terminal_slot(&host_id, slot, cols, rows);
 }
 
+async fn send_terminal_input_slot_impl(
+    core: &Arc<orbit_client_core::app_core::OrbitAppCore>,
+    host_id: &str,
+    slot: u8,
+    data: &str,
+) -> Result<(), String> {
+    let trimmed_host = host_id.trim();
+    if trimmed_host.is_empty() {
+        return Err("host_id is required".into());
+    }
+    if slot == 0 {
+        return Err("terminal slot must be greater than 0".into());
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    core.write_terminal_input_slot_checked(trimmed_host, slot, data.as_bytes())
+        .await
+}
+
 #[tauri::command]
 pub async fn send_terminal_input_slot(
     state: State<'_, DesktopAppState>,
@@ -43,17 +63,7 @@ pub async fn send_terminal_input_slot(
     slot: u8,
     data: String,
 ) -> Result<(), String> {
-    let trimmed_host = host_id.trim();
-    if trimmed_host.is_empty() {
-        return Err("host_id is required".into());
-    }
-    if data.is_empty() {
-        return Ok(());
-    }
-    state
-        .core
-        .write_terminal_input_slot_checked(trimmed_host, slot, data.as_bytes())
-        .await
+    send_terminal_input_slot_impl(&state.core, &host_id, slot, &data).await
 }
 
 #[tauri::command]
@@ -135,6 +145,13 @@ pub fn ensure_terminal_slot(
         .ok_or_else(|| format!("host `{trimmed_host}` not found"))
 }
 
+/// Returns `true` ONLY when an initial write failed because the destination terminal was not
+/// yet attached. Never returns `true` for `"terminal attachment changed"` (an attachment
+/// invalidated mid-write must fail closed rather than silently re-attaching).
+fn should_attempt_initial_terminal_attach(err: &str) -> bool {
+    err == "terminal not attached"
+}
+
 async fn write_terminal_input_impl(
     core: &Arc<orbit_client_core::app_core::OrbitAppCore>,
     host_id: &str,
@@ -154,7 +171,9 @@ async fn write_terminal_input_impl(
         .await
     {
         Ok(()) => Ok(()),
-        Err(err) if err == "terminal not attached" => {
+        // ONLY attempt initial attachment when the FIRST call reports `"terminal not attached"`.
+        // Never re-attach when `"terminal attachment changed"` or any other error occurs.
+        Err(err) if should_attempt_initial_terminal_attach(&err) => {
             let known_terminal = core
                 .host_detail(trimmed_host)
                 .is_some_and(|d| d.terminals.iter().any(|t| t.terminal_id == trimmed_tid));
@@ -503,8 +522,33 @@ mod tests {
                 .is_err()
         );
         assert!(
-            rt.block_on(core.write_terminal_input_slot_checked("missing-host", 1, b"ls\r"))
-                .is_err()
+            rt.block_on(send_terminal_input_slot_impl(
+                &core,
+                "missing-host",
+                1,
+                "ls\r"
+            ))
+            .is_err()
         );
+        let zero_slot_err = rt
+            .block_on(send_terminal_input_slot_impl(&core, "any-host", 0, "ls\r"))
+            .expect_err("slot 0 must be rejected");
+        assert!(
+            zero_slot_err.contains("greater than 0"),
+            "unexpected slot 0 error: {zero_slot_err}"
+        );
+
+        // Initial auto-attach is strictly limited to `"terminal not attached"` and MUST NOT
+        // fire when `"terminal attachment changed"` or any other error occurs.
+        assert!(should_attempt_initial_terminal_attach(
+            "terminal not attached"
+        ));
+        assert!(!should_attempt_initial_terminal_attach(
+            "terminal attachment changed"
+        ));
+        assert!(!should_attempt_initial_terminal_attach("host disconnected"));
+        assert!(!should_attempt_initial_terminal_attach(
+            "terminal slot unavailable"
+        ));
     }
 }

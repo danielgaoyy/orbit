@@ -5,17 +5,23 @@
   Runs in .github/workflows/release.yml (`windows-release-smoke`) and blocks `publish-github-release`.
 
 .DESCRIPTION
-  Phase 1 (Conditional N-1 -> N, legacy lock & live upgrade): distinguishes confirmed 404 / asset
-  absence from GitHub API/download failures. When a prior GitHub release ships a distinct older
-  `Orbit-Windows-x64-setup.exe`, installs it, holds a legacy `%LOCALAPPDATA%\Orbit\orbit.exe`
-  image lock (and exercises supervised daemon/terminal continuity when supported by N-1), then
-  silently upgrades to N and asserts version N-1 -> N, zero lock failures, and supervisor migration.
+  Phase 1 (Conditional N-1 -> N, legacy lock & live upgrade): fails fast on missing `gh`/repo,
+  auth/network errors, or repository 404, and skips ONLY after a successful GitHub Releases list
+  lookup confirms zero prior releases ship `Orbit-Windows-x64-setup.exe`. When a prior release IS
+  available, installs it, holds a legacy `%LOCALAPPDATA%\Orbit\orbit.exe` image lock, requires
+  supervised `daemon up`, `/healthz` identity, live daemon verification (allowing legacy numeric
+  `daemon.pid` in N-1 only), detached PTY terminal creation/interaction, positive SHA-256 socket
+  shim identification (`p_<16hex>.sock`), then silently upgrades to N and asserts version N-1 -> N,
+  zero lock failures, daemon + shim PID/CreationEpoch/socket survival, and supervisor migration.
 
   Phase 2 (Mandatory N -> N over a live install): requires `orbit daemon up` supervisor setup and
-  readiness to succeed (no detached fallback), verifies daemon PID + StartTime epoch + host_id +
-  `/health` identity + registered scheduled task XML pointing outside `%LOCALAPPDATA%\Orbit`,
-  creates a live detached PTY terminal (shim strictly scoped to that terminal ID and `$OrbitHome`),
-  re-runs the installer, and asserts exit code 0, daemon/shim survival, and terminal continuity.
+  readiness to succeed (no detached fallback), mandates timestamped `pid:start_time` in `daemon.pid`
+  verified to exact UTC epoch (<= 1s) against `Win32_Process.CreationDate`, `/healthz` `host_id`
+  identity, and registered scheduled task XML matching current user SID, exact daemon role,
+  canonical `$OrbitHome`, enabled/running state, and exact normalized executable equality with the
+  live daemon outside `%LOCALAPPDATA%\Orbit`; creates a live detached PTY terminal, matches its
+  exact `p_<sha256[0..8]>.sock` shim, re-runs the installer, and asserts exit code 0, daemon/shim
+  PID + CreationEpoch + socket survival, and terminal continuity.
 
   Phase 3 (Mandatory NSIS clean uninstall): silent uninstall must remove binaries, shortcuts, and
   the uninstall registry entry while preserving user data in `%USERPROFILE%\.orbit`.
@@ -87,12 +93,22 @@ function Assert-True([bool]$Condition, [string]$Message) {
 
 function Normalize-WindowsPath([string]$RawPath) {
     if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
-    $trimmed = $RawPath.Trim().Trim('"')
+    $trimmed = $RawPath.Trim().Trim('"').Trim("'")
+    if ($trimmed.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $trimmed = '\\' + $trimmed.Substring(8)
+    }
+    elseif ($trimmed.StartsWith('\\?\')) {
+        $trimmed = $trimmed.Substring(4)
+    }
     try {
-        return [IO.Path]::GetFullPath($trimmed).TrimEnd('\')
+        $full = [IO.Path]::GetFullPath($trimmed).TrimEnd('\')
+        if ($full.Length -eq 2 -and $full[1] -eq ':') { return $full + '\' }
+        return $full
     }
     catch {
-        return $trimmed.Replace('/', '\').TrimEnd('\')
+        $fallback = $trimmed.Replace('/', '\').TrimEnd('\')
+        if ($fallback.Length -eq 2 -and $fallback[1] -eq ':') { return $fallback + '\' }
+        return $fallback
     }
 }
 
@@ -189,6 +205,17 @@ function Parse-DaemonPidRecord([string]$Raw) {
     }
 }
 
+function Test-DaemonRoleCommand([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    if ($Text -match '(?i)(?:^|\s)(?:shim|terminal|run)(?:\s|$)') { return $false }
+    if ($Text -match '(?i)(?:^|\s)daemon\s+(?:up|down|status|restart|windows-lifecycle|install|uninstall|logs|stop|start|reload)\b') {
+        return $false
+    }
+    if ($Text -match '(?i)(?:^|\s)service-run\s+daemon(?:\s|$)') { return $true }
+    if ($Text -match '(?i)(?:^|\s)service-run\s+(?!daemon(?:\s|$))\S+') { return $false }
+    return ($Text -match '(?i)(?:^|\s)daemon(?:\s|$)')
+}
+
 function Test-DaemonProcessMatchesHome($Proc, [string]$ExpectedHome) {
     if ($null -eq $Proc) { return $false }
     $exe = [string]$Proc.ExecutablePath
@@ -196,15 +223,13 @@ function Test-DaemonProcessMatchesHome($Proc, [string]$ExpectedHome) {
         return $false
     }
     $cmd = [string]$Proc.CommandLine
-    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
-    if ($cmd -notmatch '(?i)(?:^|\s)(daemon|service-run)(?:\s|$)') { return $false }
-    if ($cmd -match '(?i)\sdaemon\s+(up|down|status|restart|windows-lifecycle)\b') { return $false }
+    if (-not (Test-DaemonRoleCommand $cmd)) { return $false }
 
     $expectedNorm = Normalize-WindowsPath $ExpectedHome
     $defaultNorm = Normalize-WindowsPath $DefaultOrbitHome
-    $homeMatch = [regex]::Match($cmd, '(?i)--home(?:=|\s+)(?:"([^"]+)"|(\S+))')
+    $homeMatch = [regex]::Match($cmd, '(?i)(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))')
     if ($homeMatch.Success) {
-        $actualHome = if ($homeMatch.Groups[1].Success) { $homeMatch.Groups[1].Value } else { $homeMatch.Groups[2].Value }
+        $actualHome = if ($homeMatch.Groups[1].Success) { $homeMatch.Groups[1].Value } elseif ($homeMatch.Groups[2].Success) { $homeMatch.Groups[2].Value } else { $homeMatch.Groups[3].Value }
         return (Normalize-WindowsPath $actualHome).Equals($expectedNorm, [StringComparison]::OrdinalIgnoreCase)
     }
     return $expectedNorm.Equals($defaultNorm, [StringComparison]::OrdinalIgnoreCase)
@@ -214,7 +239,7 @@ function Get-ProcessCreationUnixSeconds($Proc) {
     if ($null -eq $Proc -or $null -eq $Proc.CreationDate) { return $null }
     try {
         $dt = [DateTime]$Proc.CreationDate
-        return ([DateTimeOffset]$dt).ToUnixTimeSeconds()
+        return [DateTimeOffset]::new($dt.ToUniversalTime()).ToUnixTimeSeconds()
     }
     catch {
         return $null
@@ -243,7 +268,7 @@ function Compare-SemVer([string]$A, [string]$B) {
     return [StringComparer]::Ordinal.Compare($va.Pre, $vb.Pre)
 }
 
-function Get-DaemonProcess([string]$TargetHome = $OrbitHome) {
+function Get-DaemonProcess([string]$TargetHome = $OrbitHome, [switch]$AllowLegacyNumericPid) {
     $pidFile = Join-Path $TargetHome "daemon.pid"
     if (-not (Test-Path -LiteralPath $pidFile)) {
         Write-Host "Get-DaemonProcess: missing $pidFile"
@@ -255,7 +280,7 @@ function Get-DaemonProcess([string]$TargetHome = $OrbitHome) {
         Write-Host "Get-DaemonProcess: unparseable daemon.pid content '$raw'"
         return $null
     }
-    if ($null -eq $parsed.StartTime) {
+    if ($null -eq $parsed.StartTime -and -not $AllowLegacyNumericPid) {
         Write-Host "Get-DaemonProcess: daemon.pid '$raw' missing required StartTime epoch timestamp"
         return $null
     }
@@ -265,20 +290,28 @@ function Get-DaemonProcess([string]$TargetHome = $OrbitHome) {
         return $null
     }
     if (-not (Test-DaemonProcessMatchesHome -Proc $proc -ExpectedHome $TargetHome)) {
-        Write-Host "Get-DaemonProcess: PID $($parsed.Pid) does not match expected home $TargetHome (cmd=$($proc.CommandLine))"
+        Write-Host "Get-DaemonProcess: PID $($parsed.Pid) does not match expected daemon role & home $TargetHome (cmd=$($proc.CommandLine))"
         return $null
     }
     $procStartSec = Get-ProcessCreationUnixSeconds $proc
     if ($null -eq $procStartSec) {
-        Write-Host "Get-DaemonProcess: could not read CreationDate for PID $($parsed.Pid)"
+        Write-Host "Get-DaemonProcess: could not read UTC CreationDate for PID $($parsed.Pid)"
         return $null
     }
-    $deltaSec = [Math]::Abs([int64]$procStartSec - [int64]$parsed.StartTime)
-    if ($deltaSec -gt 5) {
-        Write-Host "Get-DaemonProcess: PID $($parsed.Pid) CreationDate ($procStartSec) disagrees with daemon.pid StartTime ($($parsed.StartTime)) by ${deltaSec}s"
-        return $null
+    if ($null -ne $parsed.StartTime) {
+        $deltaSec = [Math]::Abs([int64]$procStartSec - [int64]$parsed.StartTime)
+        if ($deltaSec -gt 1) {
+            Write-Host "Get-DaemonProcess: PID $($parsed.Pid) UTC CreationDate ($procStartSec) disagrees with daemon.pid StartTime ($($parsed.StartTime)) by ${deltaSec}s (max allowed: 1s)"
+            return $null
+        }
     }
-    return $proc
+    return [pscustomobject]@{
+        ProcessId = [int]$proc.ProcessId
+        CreationEpoch = [int64]$procStartSec
+        RecordedStartTime = $parsed.StartTime
+        ExecutablePath = [string]$proc.ExecutablePath
+        CommandLine = [string]$proc.CommandLine
+    }
 }
 
 function Assert-DaemonIdentity([string]$TargetHome, [string]$ExpectedHostId = "") {
@@ -292,18 +325,17 @@ function Assert-DaemonIdentity([string]$TargetHome, [string]$ExpectedHostId = ""
         Assert-True ($actualHostId -eq $ExpectedHostId) "daemon host_id matches expected identity ($ExpectedHostId)"
     }
     $listenAddr = [string]$status.listen_addr
-    if (-not [string]::IsNullOrWhiteSpace($listenAddr)) {
-        $health = Invoke-RestMethod -Uri "http://$listenAddr/health" -TimeoutSec 10
-        Assert-True ([string]$health.host_id -eq $actualHostId) "daemon /health host_id ($($health.host_id)) matches daemon status host_id ($actualHostId)"
-    }
+    Assert-True (-not [string]::IsNullOrWhiteSpace($listenAddr)) "daemon status reports non-empty listen_addr ($listenAddr)"
+    $health = Invoke-RestMethod -Uri "http://$listenAddr/healthz" -TimeoutSec 10
+    Assert-True ([string]$health.status -eq "ok") "daemon /healthz reports status=ok"
+    Assert-True ([string]$health.host_id -eq $actualHostId) "daemon /healthz host_id ($($health.host_id)) matches daemon status host_id ($actualHostId)"
     return $status
 }
 
-function Get-OrbitHomeHash([string]$TargetHome) {
-    $norm = (Normalize-WindowsPath $TargetHome).ToLowerInvariant()
+function Get-Sha256ShortHex([string]$Value) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
         $hash = $sha.ComputeHash($bytes)
         $sb = New-Object System.Text.StringBuilder
         for ($i = 0; $i -lt 8; $i++) {
@@ -316,10 +348,41 @@ function Get-OrbitHomeHash([string]$TargetHome) {
     }
 }
 
-function Assert-RegisteredSupervisor([string]$TargetHome, [string]$ForbiddenInstallDir, [string]$Label) {
+function Get-OrbitHomeHash([string]$TargetHome) {
+    return Get-Sha256ShortHex ((Normalize-WindowsPath $TargetHome).ToLowerInvariant())
+}
+
+function Get-TerminalShimSocketPath([string]$TerminalId, [string]$TargetHome) {
+    # Matches `AgentOrchestrator::shim_socket_path("p", &term_id)` in
+    # `crates/orbit-daemon/src/manager/driver_supervisor.rs` + `orbit_shim::resolve_private_shim_socket_path`.
+    $shortId = Get-Sha256ShortHex $TerminalId
+    $shimsDir = Join-Path (Normalize-WindowsPath $TargetHome) "shims"
+    return Normalize-WindowsPath (Join-Path $shimsDir "p_${shortId}.sock")
+}
+
+function Extract-ShimSocketPath([string]$CommandLine) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    if ($CommandLine -notmatch '(?i)(?:^|\s)shim(?:\s|$)') { return $null }
+    $sockMatch = [regex]::Match($CommandLine, '(?i)(?:^|\s)--socket(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))')
+    if (-not $sockMatch.Success) { return $null }
+    $rawSock = if ($sockMatch.Groups[1].Success) { $sockMatch.Groups[1].Value } elseif ($sockMatch.Groups[2].Success) { $sockMatch.Groups[2].Value } else { $sockMatch.Groups[3].Value }
+    if ([string]::IsNullOrWhiteSpace($rawSock)) { return $null }
+    return Normalize-WindowsPath $rawSock
+}
+
+function Assert-RegisteredSupervisor(
+    [string]$TargetHome,
+    [string]$ForbiddenInstallDir,
+    [string]$Label,
+    [string]$ExpectedDaemonExe = "",
+    [switch]$RequireRunning
+) {
     $expectedNorm = Normalize-WindowsPath $TargetHome
     $defaultNorm = Normalize-WindowsPath $DefaultOrbitHome
     $expectedHash = Get-OrbitHomeHash $TargetHome
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Assert-True (-not [string]::IsNullOrWhiteSpace($currentSid)) "${Label}: resolved current user SID ($currentSid)"
+
     $csv = @(& schtasks.exe /Query /FO CSV /NH 2>$null)
     $taskNames = @()
     foreach ($line in $csv) {
@@ -330,60 +393,130 @@ function Assert-RegisteredSupervisor([string]$TargetHome, [string]$ForbiddenInst
     $taskNames = @($taskNames | Select-Object -Unique)
     $matchedTask = $null
     $matchedExe = $null
+    $matchedPrincipalSid = $null
     foreach ($tn in $taskNames) {
         $xmlRaw = (& schtasks.exe /Query /TN $tn /XML 2>$null) -join "`n"
         if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($xmlRaw)) { continue }
         $decoded = $xmlRaw.Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&')
+
+        $principalBlock = [regex]::Match($decoded, '(?is)<Principals\b[^>]*>.*?</Principals>')
+        if (-not $principalBlock.Success) { continue }
+        $userIdMatch = [regex]::Match($principalBlock.Value, '(?is)<UserId>\s*([^<]+?)\s*</UserId>')
+        if (-not $userIdMatch.Success) { continue }
+        $taskUserId = $userIdMatch.Groups[1].Value.Trim()
+        if (-not $taskUserId.Equals($currentSid, [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        $settingsBlock = [regex]::Match($decoded, '(?is)<Settings\b[^>]*>.*?</Settings>')
+        if ($settingsBlock.Success -and $settingsBlock.Value -match '(?is)<Enabled>\s*false\s*</Enabled>') {
+            continue
+        }
+
         $cmdMatch = [regex]::Match($decoded, '(?is)<Command>\s*([^<]+?)\s*</Command>')
         if (-not $cmdMatch.Success) { continue }
         $cmdVal = $cmdMatch.Groups[1].Value.Trim().Trim('"')
         $argsMatch = [regex]::Match($decoded, '(?is)<Arguments>\s*([^<]*?)\s*</Arguments>')
         $argsVal = if ($argsMatch.Success) { $argsMatch.Groups[1].Value.Trim() } else { "" }
 
-        $homeMatch = [regex]::Match($argsVal, '(?i)--home(?:=|\s+)(?:"([^"]+)"|(\S+))')
+        $resolvedExe = $cmdVal
+        $orbitArgs = $argsVal
+        if ($cmdVal -match '(?i)(?:^|\\)conhost\.exe$') {
+            $exeMatch = [regex]::Match($argsVal, '(?i)^\s*--headless\s+(?:"([^"]+)"|(\S+))(?:\s+(.*))?$')
+            if (-not $exeMatch.Success) { continue }
+            $resolvedExe = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
+            $orbitArgs = if ($exeMatch.Groups[3].Success) { $exeMatch.Groups[3].Value } else { "" }
+        }
+        $expandedExe = Normalize-WindowsPath ([Environment]::ExpandEnvironmentVariables($resolvedExe))
+        if (-not $expandedExe.EndsWith("\orbit.exe", [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+        # Verify exact daemon execution role (excluding management subcommands like `daemon up/down/status`).
+        if (-not (Test-DaemonRoleCommand $orbitArgs)) { continue }
+
+        $homeMatch = [regex]::Match($orbitArgs, '(?i)(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))')
         $belongsToHome = $false
         if ($homeMatch.Success) {
-            $taskHome = if ($homeMatch.Groups[1].Success) { $homeMatch.Groups[1].Value } else { $homeMatch.Groups[2].Value }
+            $taskHome = if ($homeMatch.Groups[1].Success) { $homeMatch.Groups[1].Value } elseif ($homeMatch.Groups[2].Success) { $homeMatch.Groups[2].Value } else { $homeMatch.Groups[3].Value }
             $belongsToHome = (Normalize-WindowsPath $taskHome).Equals($expectedNorm, [StringComparison]::OrdinalIgnoreCase)
         }
-        elseif ($tn -match '(?i)^Orbit-Daemon-.+-([0-9a-f]{16})$') {
-            $belongsToHome = $Matches[1].ToLowerInvariant() -eq $expectedHash
+        elseif ($tn -match '(?i)^Orbit-Daemon-(S-[0-9-]+)-([0-9a-f]{16})$') {
+            $belongsToHome = $Matches[1].Equals($currentSid, [StringComparison]::OrdinalIgnoreCase) -and ($Matches[2].ToLowerInvariant() -eq $expectedHash)
         }
         else {
             $belongsToHome = $expectedNorm.Equals($defaultNorm, [StringComparison]::OrdinalIgnoreCase)
         }
         if (-not $belongsToHome) { continue }
 
-        $resolvedExe = $cmdVal
-        if ($cmdVal -match '(?i)(?:^|\\)conhost\.exe$') {
-            $exeMatch = [regex]::Match($argsVal, '(?i)--headless\s+(?:"([^"]+)"|(\S+))')
-            if ($exeMatch.Success) {
-                $resolvedExe = if ($exeMatch.Groups[1].Success) { $exeMatch.Groups[1].Value } else { $exeMatch.Groups[2].Value }
-            }
-        }
         $matchedTask = $tn
-        $matchedExe = [Environment]::ExpandEnvironmentVariables($resolvedExe)
+        $matchedExe = $expandedExe
+        $matchedPrincipalSid = $taskUserId
         break
     }
-    Assert-True (-not [string]::IsNullOrWhiteSpace($matchedTask)) "${Label}: found registered scheduled task matching home $TargetHome"
+    Assert-True (-not [string]::IsNullOrWhiteSpace($matchedTask)) "${Label}: found registered scheduled task matching SID $currentSid, daemon role, and home $TargetHome"
+    Assert-True ($matchedPrincipalSid.Equals($currentSid, [StringComparison]::OrdinalIgnoreCase)) "${Label}: scheduled task $matchedTask Principal UserId ($matchedPrincipalSid) matches current user SID ($currentSid)"
     Assert-True (-not [string]::IsNullOrWhiteSpace($matchedExe) -and (Test-Path -LiteralPath $matchedExe)) "${Label}: scheduled task $matchedTask executable exists ($matchedExe)"
     Assert-True (-not (Test-UnderDirectory $matchedExe $ForbiddenInstallDir)) "${Label}: scheduled task $matchedTask points to independent runtime outside $ForbiddenInstallDir ($matchedExe)"
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedDaemonExe)) {
+        $expectedExeNorm = Normalize-WindowsPath $ExpectedDaemonExe
+        Assert-True ($matchedExe.Equals($expectedExeNorm, [StringComparison]::OrdinalIgnoreCase)) "${Label}: scheduled task $matchedTask executable ($matchedExe) equals live daemon ExecutablePath ($expectedExeNorm)"
+    }
+
+    # Verify enabled & runtime state via Task Scheduler COM API (locale-independent: 3=Ready, 4=Running).
+    $schedSvc = New-Object -ComObject Schedule.Service
+    $schedSvc.Connect()
+    $comTask = $schedSvc.GetFolder('\').GetTask($matchedTask)
+    Assert-True ($null -ne $comTask) "${Label}: Schedule.Service resolved task $matchedTask"
+    Assert-True ([bool]$comTask.Enabled) "${Label}: scheduled task $matchedTask is enabled"
+    $taskState = [int]$comTask.State
+    if ($RequireRunning) {
+        $waitEnd = (Get-Date).AddSeconds(5)
+        while ($taskState -ne 4 -and (Get-Date) -lt $waitEnd) {
+            Start-Sleep -Milliseconds 250
+            $comTask = $schedSvc.GetFolder('\').GetTask($matchedTask)
+            $taskState = [int]$comTask.State
+        }
+        Assert-True ($taskState -eq 4) "${Label}: scheduled task $matchedTask is Running (state=$taskState, expected 4)"
+    }
+    else {
+        Assert-True ($taskState -eq 3 -or $taskState -eq 4) "${Label}: scheduled task $matchedTask is Ready or Running (state=$taskState)"
+    }
 }
 
 function Get-SmokeShimProcesses([string]$TerminalId, [string]$TargetHome = $OrbitHome) {
     if ([string]::IsNullOrWhiteSpace($TerminalId) -or [string]::IsNullOrWhiteSpace($TargetHome)) {
         return @()
     }
-    return @(Get-OrbitProcesses | Where-Object {
-        $cmd = [string]$_.CommandLine
-        if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
-        if ($cmd -notmatch '(?i)\sshim(\s|$)') { return $false }
-        if ($cmd.IndexOf($TerminalId, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
-        $sockMatch = [regex]::Match($cmd, '(?i)--socket(?:=|\s+)(?:"([^"]+)"|(\S+))')
-        if (-not $sockMatch.Success) { return $false }
-        $sockPath = if ($sockMatch.Groups[1].Success) { $sockMatch.Groups[1].Value } else { $sockMatch.Groups[2].Value }
-        return (Test-UnderDirectory $sockPath $TargetHome)
-    })
+    $expectedSock = Get-TerminalShimSocketPath -TerminalId $TerminalId -TargetHome $TargetHome
+    $matches = @()
+    foreach ($proc in @(Get-OrbitProcesses)) {
+        $exe = [string]$proc.ExecutablePath
+        if ([string]::IsNullOrWhiteSpace($exe) -or -not $exe.EndsWith("\orbit.exe", [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $actualSock = Extract-ShimSocketPath ([string]$proc.CommandLine)
+        if ([string]::IsNullOrWhiteSpace($actualSock)) { continue }
+        if (-not $actualSock.Equals($expectedSock, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $epoch = Get-ProcessCreationUnixSeconds $proc
+        if ($null -eq $epoch) { continue }
+        $matches += [pscustomobject]@{
+            ProcessId = [int]$proc.ProcessId
+            CreationEpoch = [int64]$epoch
+            SocketPath = $actualSock
+            ExecutablePath = $exe
+            CommandLine = [string]$proc.CommandLine
+        }
+    }
+    return @($matches)
+}
+
+function Assert-SurvivingShim($RecordedShim, [string]$Label) {
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($RecordedShim.ProcessId)" -ErrorAction SilentlyContinue
+    Assert-True ($null -ne $proc) "${Label}: shim pid $($RecordedShim.ProcessId) is still running"
+    $exe = [string]$proc.ExecutablePath
+    Assert-True (-not [string]::IsNullOrWhiteSpace($exe) -and $exe.EndsWith("\orbit.exe", [StringComparison]::OrdinalIgnoreCase)) "${Label}: surviving shim pid $($RecordedShim.ProcessId) executable is orbit.exe ($exe)"
+    $afterEpoch = Get-ProcessCreationUnixSeconds $proc
+    Assert-True ($null -ne $afterEpoch -and ([Math]::Abs([int64]$afterEpoch - [int64]$RecordedShim.CreationEpoch) -le 1)) "${Label}: surviving shim pid $($RecordedShim.ProcessId) creation epoch ($afterEpoch) matches pre-upgrade epoch ($($RecordedShim.CreationEpoch))"
+    $afterSock = Extract-ShimSocketPath ([string]$proc.CommandLine)
+    Assert-True (-not [string]::IsNullOrWhiteSpace($afterSock) -and $afterSock.Equals($RecordedShim.SocketPath, [StringComparison]::OrdinalIgnoreCase)) "${Label}: surviving shim pid $($RecordedShim.ProcessId) socket path ($afterSock) matches expected $($RecordedShim.SocketPath)"
 }
 
 function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdir) {
@@ -391,21 +524,26 @@ function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdi
         Write-Host "::notice::Skipping previous release lookup for $AssetName (-SkipPreviousRelease)."
         return $null
     }
-    if ([string]::IsNullOrWhiteSpace($Repo) -or -not (Get-Command gh -ErrorAction SilentlyContinue)) {
-        Write-Host "::notice::Skipping previous release lookup for $AssetName (no repository / gh CLI available)."
-        return $null
+    if ([string]::IsNullOrWhiteSpace($Repo)) {
+        Fail "Cannot resolve prior release asset ${AssetName}: -Repo / ORBIT_SMOKE_REPO is required for mandatory release runs."
     }
-    $apiOut = & gh api "repos/$Repo/releases?per_page=15" 2>&1 | Out-String
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        Fail "Cannot resolve prior release asset ${AssetName}: required 'gh' CLI is not installed or missing from PATH."
+    }
+    $apiOut = & gh api "repos/$Repo/releases?per_page=20" 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
-        if ($apiOut -match '(?i)\b404\b|Not Found') {
-            Write-Host "::notice::No published releases found in $Repo (confirmed HTTP 404); skipping N-1 check for $AssetName."
-            return $null
-        }
-        Fail "GitHub API error while querying prior releases in ${Repo}: $($apiOut.Trim())"
+        # Never skip on missing auth, network errors, or repository-level 404; only a successful
+        # GitHub Releases list lookup can confirm zero applicable prior releases exist.
+        Fail "GitHub Releases lookup failed for ${Repo} while resolving ${AssetName} (exit $LASTEXITCODE): $($apiOut.Trim())"
     }
-    $releases = @($apiOut | ConvertFrom-Json)
+    try {
+        $releases = @($apiOut | ConvertFrom-Json)
+    }
+    catch {
+        Fail "Failed to parse GitHub Releases JSON for ${Repo}: $($_.Exception.Message)"
+    }
     if ($releases.Count -eq 0) {
-        Write-Host "::notice::No published releases exist in $Repo; skipping N-1 check for $AssetName."
+        Write-Host "::notice::Confirmed via GitHub Releases API that $Repo has zero published releases; skipping N-1 check for $AssetName."
         return $null
     }
     $selected = $null
@@ -416,21 +554,19 @@ function Resolve-PreviousReleaseAsset([string]$AssetName, [string]$DownloadSubdi
         $ver = $tag.Trim().TrimStart('v', 'V')
         if ($CurrentTag -and $tag -eq $CurrentTag) { continue }
         if ((Compare-SemVer $ver $ExpectedVersion) -ge 0) { continue }
-        $selected = $rel
-        break
+        $assets = @($rel.assets)
+        $matchingAsset = @($assets | Where-Object { [string]$_.name -eq $AssetName })
+        if ($matchingAsset.Count -gt 0) {
+            $selected = $rel
+            break
+        }
     }
     if ($null -eq $selected) {
-        Write-Host "::notice::No prior release older than $ExpectedVersion exists in $Repo; skipping N-1 check for $AssetName."
+        Write-Host "::notice::Confirmed via GitHub Releases API that zero prior releases older than $ExpectedVersion in $Repo publish $AssetName; skipping N-1 check."
         return $null
     }
     $prevTag = [string]$selected.tag_name
     $prevVer = $prevTag.Trim().TrimStart('v', 'V')
-    $assets = @($selected.assets)
-    $matchingAsset = @($assets | Where-Object { [string]$_.name -eq $AssetName })
-    if ($matchingAsset.Count -eq 0) {
-        Write-Host "::notice::Prior release $prevTag does not publish $AssetName (confirmed asset absence); skipping N-1 check."
-        return $null
-    }
     $prevDir = Join-Path $WorkDir $DownloadSubdir
     New-Item -ItemType Directory -Force -Path $prevDir | Out-Null
     $dlOut = & gh release download $prevTag --repo $Repo --pattern $AssetName --dir $prevDir --clobber 2>&1 | Out-String
@@ -576,37 +712,29 @@ function Invoke-PreviousReleaseUpgrade {
     Start-Sleep -Seconds 5
     Assert-True (-not $legacy.HasExited) "legacy N-1 process (pid $($legacy.Id)) is running from $InstalledCli and holds its image lock"
 
-    # If the prior release supports supervised `daemon up` + detached terminal, exercise real
-    # N-1 -> N daemon/shim preservation and supervisor migration across the version upgrade.
-    $n1Supervised = $false
-    $n1DaemonPid = $null
-    $n1TermId = $null
-    $n1Shims = @()
-    $n1Up = Invoke-Orbit @("--home", $OrbitHome, "daemon", "up") -AllowFailure
-    if ($n1Up.Code -eq 0 -and (Wait-DaemonReady 45)) {
-        $n1Supervised = $true
-        $n1Daemon = Get-DaemonProcess -TargetHome $OrbitHome
-        if ($null -ne $n1Daemon) {
-            $n1DaemonPid = [int]$n1Daemon.ProcessId
-            Write-Host "[ok] N-1 supervised daemon started (pid=$n1DaemonPid image=$($n1Daemon.ExecutablePath))"
-        }
-        $n1TermRes = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "create", "--title", "orbit-n1-upgrade-smoke", "--cwd", $WorkDir) -AllowFailure
-        if ($n1TermRes.Code -eq 0 -and -not [string]::IsNullOrWhiteSpace($n1TermRes.Output)) {
-            try {
-                $n1TermObj = $n1TermRes.Output | ConvertFrom-Json
-                if ($n1TermObj.PSObject.Properties["terminal_id"] -and -not [string]::IsNullOrWhiteSpace([string]$n1TermObj.terminal_id)) {
-                    $n1TermId = [string]$n1TermObj.terminal_id
-                    $script:TerminalId = $n1TermId
-                    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $n1TermId, "--text", "echo orbit-n1-before-upgrade", "--key", "Enter") -AllowFailure
-                    $null = Wait-TerminalText $n1TermId "orbit-n1-before-upgrade" 30
-                    $n1Shims = @(Get-SmokeShimProcesses -TerminalId $n1TermId -TargetHome $OrbitHome)
-                    Write-Host "[ok] N-1 detached terminal $n1TermId active with $($n1Shims.Count) scoped shim(s)"
-                }
-            }
-            catch {
-                Write-Host "N-1 terminal probe note: $($_.Exception.Message)"
-            }
-        }
+    # Mandatory whenever a prior release is available: exercise real N-1 -> N daemon/shim
+    # preservation and supervisor migration across the version upgrade (zero silent skips).
+    $null = Invoke-Orbit @("--home", $OrbitHome, "daemon", "up")
+    Assert-True (Wait-DaemonReady $ReadyTimeoutSeconds) "N-1 supervised daemon started by 'orbit daemon up' became reachable within ${ReadyTimeoutSeconds}s"
+    $n1StatusBefore = Assert-DaemonIdentity -TargetHome $OrbitHome
+    $n1HostId = [string]$n1StatusBefore.host_id
+    # Legacy numeric-only daemon.pid is permitted ONLY in the N-1 phase and is verified via live
+    # UTC creation time, exact daemon role, canonical $OrbitHome, and /healthz host identity.
+    $n1Daemon = Get-DaemonProcess -TargetHome $OrbitHome -AllowLegacyNumericPid
+    Assert-True ($null -ne $n1Daemon) "located and verified live N-1 daemon process (PID + UTC CreationEpoch + role + home) for $OrbitHome"
+    Write-Host "[ok] N-1 supervised daemon started (pid=$($n1Daemon.ProcessId) epoch=$($n1Daemon.CreationEpoch) image=$($n1Daemon.ExecutablePath))"
+
+    $n1TermRes = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "create", "--title", "orbit-n1-upgrade-smoke", "--cwd", $WorkDir)
+    $n1TermObj = $n1TermRes.Output | ConvertFrom-Json
+    $n1TermId = [string]$n1TermObj.terminal_id
+    Assert-True (-not [string]::IsNullOrWhiteSpace($n1TermId)) "N-1 created detached PTY terminal $n1TermId"
+    $script:TerminalId = $n1TermId
+    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $n1TermId, "--text", "echo orbit-n1-before-upgrade", "--key", "Enter")
+    Assert-True (Wait-TerminalText $n1TermId "orbit-n1-before-upgrade" 45) "N-1 terminal $n1TermId echoed input before upgrade"
+    $n1Shims = @(Get-SmokeShimProcesses -TerminalId $n1TermId -TargetHome $OrbitHome)
+    Assert-True ($n1Shims.Count -gt 0) "N-1 positively identified $($n1Shims.Count) detached shim(s) matching exact SHA-256 socket path for $n1TermId"
+    foreach ($shim in $n1Shims) {
+        Write-Host "[ok] N-1 shim pid=$($shim.ProcessId) epoch=$($shim.CreationEpoch) socket=$($shim.SocketPath)"
     }
 
     Invoke-SilentInstaller -Path $Installer -Label "N ($ExpectedVersion) NSIS upgrade over the locked N-1 ($($prev.Tag)) install"
@@ -619,25 +747,21 @@ function Invoke-PreviousReleaseUpgrade {
         Stop-ProcessTree $legacy
     }
 
-    if ($n1Supervised) {
-        Assert-True (Wait-DaemonReady 45) "N-1 -> N upgrade kept supervised daemon reachable"
-        $null = Assert-DaemonIdentity -TargetHome $OrbitHome
-        Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -Label "N-1 -> N supervisor migration"
-        if ($null -ne $n1DaemonPid) {
-            Assert-True (Test-ProcessAlive $n1DaemonPid) "N-1 supervised daemon pid $n1DaemonPid survived N-1 -> N upgrade"
-        }
-        foreach ($shim in $n1Shims) {
-            Assert-True (Test-ProcessAlive ([int]$shim.ProcessId)) "N-1 shim pid $($shim.ProcessId) survived N-1 -> N upgrade"
-        }
-        if (-not [string]::IsNullOrWhiteSpace($n1TermId)) {
-            $listedN1 = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "ls")
-            Assert-True ($listedN1.Output.Contains($n1TermId)) "N-1 terminal $n1TermId remained listed after N-1 -> N upgrade"
-            $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $n1TermId, "--text", "echo orbit-n1-after-upgrade", "--key", "Enter")
-            Assert-True (Wait-TerminalText $n1TermId "orbit-n1-after-upgrade") "N-1 terminal $n1TermId remained interactive after N-1 -> N upgrade"
-            $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "kill", $n1TermId) -AllowFailure
-            $script:TerminalId = $null
-        }
+    Assert-True (Wait-DaemonReady 45) "N-1 -> N upgrade kept supervised daemon reachable"
+    $null = Assert-DaemonIdentity -TargetHome $OrbitHome -ExpectedHostId $n1HostId
+    Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -Label "N-1 -> N supervisor migration"
+    $n1DaemonAfter = Get-DaemonProcess -TargetHome $OrbitHome -AllowLegacyNumericPid
+    Assert-True ($null -ne $n1DaemonAfter -and $n1DaemonAfter.ProcessId -eq $n1Daemon.ProcessId) "N-1 supervised daemon pid $($n1Daemon.ProcessId) survived N-1 -> N upgrade"
+    Assert-True ([Math]::Abs([int64]$n1DaemonAfter.CreationEpoch - [int64]$n1Daemon.CreationEpoch) -le 1) "N-1 supervised daemon creation epoch ($($n1DaemonAfter.CreationEpoch)) matches pre-upgrade epoch ($($n1Daemon.CreationEpoch))"
+    foreach ($shim in $n1Shims) {
+        Assert-SurvivingShim -RecordedShim $shim -Label "N-1 -> N upgrade"
     }
+    $listedN1 = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "ls")
+    Assert-True ($listedN1.Output.Contains($n1TermId)) "N-1 terminal $n1TermId remained listed after N-1 -> N upgrade"
+    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "send-keys", $n1TermId, "--text", "echo orbit-n1-after-upgrade", "--key", "Enter")
+    Assert-True (Wait-TerminalText $n1TermId "orbit-n1-after-upgrade") "N-1 terminal $n1TermId remained interactive after N-1 -> N upgrade"
+    $null = Invoke-Orbit @("--home", $OrbitHome, "terminal", "kill", $n1TermId) -AllowFailure
+    $script:TerminalId = $null
     return $true
 }
 
@@ -666,12 +790,13 @@ function Invoke-LiveReinstall([bool]$AlreadyInstalled) {
 
     $statusBefore = Assert-DaemonIdentity -TargetHome $OrbitHome -ExpectedHostId $expectedHostId
     $expectedHostId = [string]$statusBefore.host_id
-    Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -Label "Phase 2 pre-reinstall"
 
+    # Current release MUST write timestamped `pid:start_time` in daemon.pid verified to exact UTC epoch (<= 1s).
     $daemon = Get-DaemonProcess -TargetHome $OrbitHome
-    Assert-True ($null -ne $daemon) "located and verified live daemon process (PID + StartTime + home) for $OrbitHome"
-    Write-Host "Daemon pid=$($daemon.ProcessId) image=$($daemon.ExecutablePath) cmd=$($daemon.CommandLine)"
+    Assert-True ($null -ne $daemon) "located and verified live daemon process (PID + exact StartTime + daemon role + home) for $OrbitHome"
+    Write-Host "Daemon pid=$($daemon.ProcessId) epoch=$($daemon.CreationEpoch) image=$($daemon.ExecutablePath) cmd=$($daemon.CommandLine)"
     Assert-True (-not (Test-UnderDirectory $daemon.ExecutablePath $InstallDir)) "daemon runs from a runtime OUTSIDE $InstallDir (no installer file lock)"
+    Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -ExpectedDaemonExe $daemon.ExecutablePath -RequireRunning -Label "Phase 2 pre-reinstall"
 
     $created = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "create", "--title", "orbit-release-smoke", "--cwd", $WorkDir)
     $terminal = $created.Output | ConvertFrom-Json
@@ -681,23 +806,24 @@ function Invoke-LiveReinstall([bool]$AlreadyInstalled) {
     Assert-True (Wait-TerminalText $script:TerminalId "orbit-smoke-before-upgrade") "terminal echoes input before reinstall"
 
     $shimsBefore = @(Get-SmokeShimProcesses -TerminalId $script:TerminalId -TargetHome $OrbitHome)
-    Assert-True ($shimsBefore.Count -gt 0) "found $($shimsBefore.Count) live detached shim process(es) strictly scoped to terminal $($script:TerminalId) and $OrbitHome"
+    Assert-True ($shimsBefore.Count -gt 0) "found $($shimsBefore.Count) live detached shim process(es) matching exact SHA-256 socket path for terminal $($script:TerminalId) under $OrbitHome"
     foreach ($shim in $shimsBefore) {
-        Write-Host "Shim pid=$($shim.ProcessId) image=$($shim.ExecutablePath)"
+        Write-Host "Shim pid=$($shim.ProcessId) epoch=$($shim.CreationEpoch) socket=$($shim.SocketPath) image=$($shim.ExecutablePath)"
         Assert-True (-not (Test-UnderDirectory $shim.ExecutablePath $InstallDir)) "shim $($shim.ProcessId) runs outside $InstallDir"
     }
 
     Invoke-SilentInstaller -Path $Installer -Label "N ($ExpectedVersion) NSIS reinstall over the live installation"
     Assert-InstalledLayout "live reinstall"
 
-    Assert-True (Test-ProcessAlive ([int]$daemon.ProcessId)) "daemon pid $($daemon.ProcessId) survived the reinstall"
+    Assert-True (Test-ProcessAlive $daemon.ProcessId) "daemon pid $($daemon.ProcessId) survived the reinstall"
     $daemonAfter = Get-DaemonProcess -TargetHome $OrbitHome
-    Assert-True ($null -ne $daemonAfter -and [int]$daemonAfter.ProcessId -eq [int]$daemon.ProcessId) "daemon.pid StartTime and PID still match surviving daemon pid $($daemon.ProcessId)"
+    Assert-True ($null -ne $daemonAfter -and $daemonAfter.ProcessId -eq $daemon.ProcessId) "daemon.pid StartTime and PID still match surviving daemon pid $($daemon.ProcessId)"
+    Assert-True ([Math]::Abs([int64]$daemonAfter.CreationEpoch - [int64]$daemon.CreationEpoch) -le 1) "surviving daemon creation epoch ($($daemonAfter.CreationEpoch)) matches pre-reinstall epoch ($($daemon.CreationEpoch))"
     $null = Assert-DaemonIdentity -TargetHome $OrbitHome -ExpectedHostId $expectedHostId
-    Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -Label "Phase 2 post-reinstall"
+    Assert-RegisteredSupervisor -TargetHome $OrbitHome -ForbiddenInstallDir $InstallDir -ExpectedDaemonExe $daemonAfter.ExecutablePath -RequireRunning -Label "Phase 2 post-reinstall"
 
     foreach ($shim in $shimsBefore) {
-        Assert-True (Test-ProcessAlive ([int]$shim.ProcessId)) "shim pid $($shim.ProcessId) survived the reinstall"
+        Assert-SurvivingShim -RecordedShim $shim -Label "Phase 2 post-reinstall"
     }
     Assert-True (Wait-DaemonReady 30) "daemon is still reachable after the reinstall"
     $listed = Invoke-Orbit @("--home", $OrbitHome, "--json", "terminal", "ls")

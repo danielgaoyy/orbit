@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.31] - 2026-12-16
+
+*(Supersedes unpublished `v0.15.30` tag after the `windows-release-smoke` gate caught the headless Windows ConPTY startup DSR stall below.)*
+
+### Fixed
+- **Headless Windows ConPTY Startup DSR Unblocking**: added a split-invariant `InitialConPtyDsrFilter` and two-lane `PtyWriteQueue` with bounded startup write gating in `orbit-shim` so Windows ConPTY's initial `\x1b[6n` DSR query is answered immediately (`\x1b[1;1R`) without waiting for an attached `xterm.js` frontend (unblocking `orbit terminal create/send-keys/capture`, MCP terminal tools, and background scripts) while stripping only that single startup probe and preserving all subsequent interactive TUI `\x1b[6n` queries; hardened `windows-release-smoke.ps1` with fail-closed JSON capture parsing and autonomous Phase 2 verification ([#287](https://github.com/danielgaoyy/orbit/pull/287)).
+- Kept `/btw` side follow-ups synchronized with current sessions, separated draft history from unavailable sessions, and preserved original session ownership for side answers and restored Desktop tabs ([#285](https://github.com/danielgaoyy/orbit/pull/285), [#288](https://github.com/danielgaoyy/orbit/pull/288)).
+
+---
+
 ## [0.15.30] - 2026-12-16
 
 ### Added

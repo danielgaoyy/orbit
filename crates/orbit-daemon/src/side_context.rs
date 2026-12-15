@@ -336,10 +336,11 @@ pub fn build_daemon_side_context_from_store(
         }
     }
 
-    let (events, _) = match store.fetch_timeline_since(aid, after_seq, 2000) {
-        Ok(res) => res,
-        Err(_) => return (header_lines.join("\n\n"), latest_seq),
-    };
+    let (events, _) =
+        match store.fetch_timeline_tail_since_budgeted(aid, after_seq, 2_000, usize::MAX) {
+            Ok(res) => res,
+            Err(_) => return (header_lines.join("\n\n"), latest_seq),
+        };
 
     let observed_max_seq = events
         .iter()
@@ -386,22 +387,16 @@ fn format_timeline_entries_recency_first(
         return String::new();
     }
 
-    let mut rendered: Vec<String> = Vec::with_capacity(events.len().min(256));
-    for ev in events {
-        if let Some(chunk) = format_single_event(ev, cwd) {
-            rendered.push(chunk);
-        }
-    }
-    if rendered.is_empty() {
-        return String::new();
-    }
-
     // Pack from newest backward so recent turns and errors are NEVER truncated away.
     let mut kept_rev: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped_earlier = 0usize;
 
-    for chunk in rendered.into_iter().rev() {
+    for chunk in events
+        .iter()
+        .rev()
+        .filter_map(|ev| format_single_event(ev, cwd))
+    {
         let len = chunk.chars().count() + 2;
         if used + len <= budget_chars {
             used += len;
@@ -595,11 +590,13 @@ pub fn build_warm_side_turn_prompt(
         // If a warm worker was cold-restarted mid-thread, restore prior side Q&A succinctly.
         let completed_prior: Vec<&SideQuestionEntryRecord> = prior_side_entries
             .iter()
+            .rev()
             .filter(|e| e.status == SideQuestionEntryStatus::Done && !e.answer.trim().is_empty())
+            .take(6)
             .collect();
         if !completed_prior.is_empty() {
             out.push_str("\n<PRIOR_SIDE_THREAD>\n");
-            for (idx, entry) in completed_prior.iter().rev().take(6).rev().enumerate() {
+            for (idx, entry) in completed_prior.into_iter().rev().enumerate() {
                 out.push_str(&format!(
                     "Q{}: {}\nA{}: {}\n\n",
                     idx + 1,
@@ -652,9 +649,11 @@ pub fn build_promotion_initial_prompt(
     );
     let recent: Vec<&SideQuestionEntryRecord> = entries
         .iter()
+        .rev()
         .filter(|e| !e.question.trim().is_empty())
+        .take(8)
         .collect();
-    for (idx, entry) in recent.iter().rev().take(8).rev().enumerate() {
+    for (idx, entry) in recent.into_iter().rev().enumerate() {
         out.push_str(&format!(
             "### Side Q{}\n{}\n",
             idx + 1,
@@ -716,6 +715,93 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn restored_and_promoted_prompts_keep_recent_eligible_entries_in_order() {
+        let entry = |seq, question: String, status| SideQuestionEntryRecord {
+            entry_id: format!("sq-{seq}"),
+            seq,
+            question,
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            answer: format!("answer-{seq:02}"),
+            thinking: None,
+            steps: Vec::new(),
+            write_blocks: Vec::new(),
+            status,
+            error: None,
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            provider_label: "Claude Code".into(),
+            model: None,
+            strategy: SideQuestionContextStrategy::ContextSnapshot,
+            synced_parent_seq: 0,
+            usage: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let mut entries: Vec<_> = (1..=10)
+            .map(|seq| {
+                entry(
+                    seq,
+                    format!("question-{seq:02}"),
+                    SideQuestionEntryStatus::Done,
+                )
+            })
+            .collect();
+        entries.push(entry(11, " ".into(), SideQuestionEntryStatus::Streaming));
+        entries.push(entry(
+            12,
+            "pending-question".into(),
+            SideQuestionEntryStatus::Streaming,
+        ));
+
+        let restored = build_warm_side_turn_prompt(
+            "new question",
+            SideQuestionContextStrategy::ContextSnapshot,
+            true,
+            "",
+            "",
+            &entries,
+            &[],
+        );
+        let restored_questions: Vec<_> = restored
+            .lines()
+            .filter(|line| line.contains(": question-"))
+            .collect();
+        assert_eq!(
+            restored_questions,
+            [
+                "Q1: question-05",
+                "Q2: question-06",
+                "Q3: question-07",
+                "Q4: question-08",
+                "Q5: question-09",
+                "Q6: question-10"
+            ]
+        );
+        assert!(!restored.contains("pending-question"));
+
+        let promoted = build_promotion_initial_prompt(&entries, None);
+        let promoted_questions: Vec<_> = promoted
+            .lines()
+            .filter(|line| line.starts_with("question-") || *line == "pending-question")
+            .collect();
+        assert_eq!(
+            promoted_questions,
+            [
+                "question-04",
+                "question-05",
+                "question-06",
+                "question-07",
+                "question-08",
+                "question-09",
+                "question-10",
+                "pending-question"
+            ]
+        );
+        assert_eq!(promoted.matches("### Side Q").count(), 8);
+    }
 
     #[test]
     fn daemon_context_builder_preserves_newest_turns_and_supports_incremental_delta_sync() {
@@ -851,6 +937,55 @@ mod tests {
         assert!(!delta_ctx.contains("FIRST_QUESTION_MARKER"));
         assert!(delta_ctx.contains("error[E0425]"));
         assert!(delta_ctx.contains("LATEST_ANSWER_MARKER"));
+
+        // Fill the row window, then verify both full and delta contexts retain the newest event.
+        for i in 0..2_000 {
+            store
+                .append_timeline_event(
+                    "ag_1",
+                    1,
+                    Some("t2"),
+                    TimelinePayload::Notice {
+                        level: "debug".into(),
+                        message: format!("debug event {i}"),
+                    },
+                )
+                .expect("debug event");
+        }
+        let newest = store
+            .append_timeline_event(
+                "ag_1",
+                1,
+                Some("t3"),
+                TimelinePayload::UserPrompt {
+                    message_id: "m_newest".into(),
+                    text: "NEWEST_AFTER_WINDOW".into(),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("newest event");
+        for after_seq in [0, ev1.seq, ev3.seq] {
+            let (context, synced_seq) = build_daemon_side_context_from_store(
+                &store,
+                Some("ag_1"),
+                "/tmp/repo",
+                &git,
+                after_seq,
+            );
+            assert!(context.contains("NEWEST_AFTER_WINDOW"), "after {after_seq}");
+            assert!(!context.contains("FIRST_QUESTION_MARKER"));
+            assert_eq!(synced_seq, newest.seq);
+        }
+
+        let (empty_delta, synced_seq) = build_daemon_side_context_from_store(
+            &store,
+            Some("ag_1"),
+            "/tmp/repo",
+            &git,
+            newest.seq,
+        );
+        assert!(empty_delta.is_empty());
+        assert_eq!(synced_seq, newest.seq);
     }
 
     #[test]

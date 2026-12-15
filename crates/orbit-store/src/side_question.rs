@@ -141,7 +141,24 @@ fn decode_entry_row(row: &Row<'_>) -> rusqlite::Result<SideQuestionEntryRecord> 
     })
 }
 
+fn side_thread_id_for_scope(conn: &Connection, scope_key: &str) -> rusqlite::Result<String> {
+    conn.query_row(
+        "SELECT side_thread_id FROM side_question_threads WHERE scope_key = ?1",
+        params![scope_key],
+        |row| row.get(0),
+    )
+}
+
 impl OrbitStore {
+    /// Resolve a warm thread without loading its entries or decoding their tool steps.
+    pub fn get_side_question_thread_id_by_scope(
+        &self,
+        scope_key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.read_conn()?;
+        Ok(side_thread_id_for_scope(&conn, scope_key).optional()?)
+    }
+
     /// Load the persisted `/btw` side thread (and its ordered entries) for `scope_key`.
     pub fn get_side_question_thread_by_scope(
         &self,
@@ -277,12 +294,7 @@ impl OrbitStore {
             ],
         )?;
 
-        let existing_id: String = conn.query_row(
-            "SELECT side_thread_id FROM side_question_threads WHERE scope_key = ?1",
-            params![input.scope_key],
-            |row| row.get(0),
-        )?;
-        Ok(existing_id)
+        Ok(side_thread_id_for_scope(&conn, input.scope_key)?)
     }
 
     /// Upsert a `/btw` Q&A entry and keep the thread bounded to [`MAX_ENTRIES_PER_SIDE_THREAD`].
@@ -517,6 +529,12 @@ mod tests {
         );
         assert!(
             store
+                .get_side_question_thread_id_by_scope(&scope)
+                .expect("lookup after delete")
+                .is_none()
+        );
+        assert!(
+            store
                 .get_side_question_thread_by_scope(&scope, 15, false)
                 .expect("load after delete")
                 .is_none()
@@ -606,6 +624,15 @@ mod tests {
             .expect("load B")
             .expect("thread B exists");
 
+        for (scope, expected) in [(&scope_a, &tid_a), (&scope_b, &tid_b)] {
+            assert_eq!(
+                store
+                    .get_side_question_thread_id_by_scope(scope)
+                    .expect("lookup")
+                    .as_ref(),
+                Some(expected)
+            );
+        }
         assert_eq!(loaded_a.entries.len(), 1);
         assert_eq!(loaded_a.entries[0].question, "Question A");
         assert_eq!(loaded_b.entries.len(), 1);

@@ -1584,19 +1584,34 @@ impl OrbitStore {
         limit: usize,
         max_bytes: usize,
     ) -> Result<(Vec<TimelineEvent>, bool), StoreError> {
+        self.fetch_timeline_tail_since_budgeted(agent_id, 0, limit, max_bytes)
+    }
+
+    /// Fetch the newest events for `agent_id` strictly after `since_seq`. The count and byte
+    /// budgets are applied from the newest event backward. Returns events in ascending order
+    /// and whether earlier events in the requested range remain.
+    pub fn fetch_timeline_tail_since_budgeted(
+        &self,
+        agent_id: &str,
+        since_seq: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<TimelineEvent>, bool), StoreError> {
+        let since_i64 = i64::try_from(since_seq)
+            .map_err(|_| StoreError::InvalidArgument("since_seq exceeds i64".into()))?;
         let limit = limit.max(1);
         let conn = self.read_conn()?;
         let fetch_limit = (limit.saturating_add(1)) as i64;
         let mut stmt = conn.prepare(
             "SELECT seq, epoch, agent_id, turn_id, timestamp, payload_json
              FROM timeline_events
-             WHERE agent_id = ?1
+             WHERE agent_id = ?1 AND seq > ?2
              ORDER BY seq DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
         let (mut events, has_older) = Self::collect_timeline_rows_budgeted(
             &mut stmt,
-            params![agent_id, fetch_limit],
+            params![agent_id, since_i64, fetch_limit],
             limit,
             max_bytes,
         )?;

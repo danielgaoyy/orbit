@@ -2024,3 +2024,17 @@ Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控
 | `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 1427–1511 | 检查 Welcome 的主机信息来源和中继地址读写 |
 
 `cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 16 项通过，`git diff --check` 通过。生产路径 +12 / −12 行，测试 +51 行，无新增依赖或协议变更。下一批验证连接被替换时已经发出和等待入队的请求。
+
+## 接手批次一百 · 停用或替换对端时释放请求
+
+旧版在移除链接时只取消后台任务，跳过普通断线清理。用持久化记录和在线测试通道调用 update_registration 停用主机，已经发出的请求仍处于等待态。由链接统一承担任务和等待项的清理，在同一把写锁内发布替代链接。请求在读取链接时登记，等候发送时也响应关闭信号。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `79e40b772bb31ea739fa9051839b129dbd6acb29` | 142–150、345–440、516–525、791–815、856–925 | 检查启动、用户停用、显式移除、同步删除、重连与发送 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `8f2b5c3a55d1a471fb55982dc0c0d2165d116130` | 77–87、146–163、431–445、516–529、793–812、864–879、883–904 | 移除三处重复的任务取消，合并启停初始化 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `d174359d27deeaf105c76abb6b1fa9a457c47782` | 2–6、19–23、27–31、48–58 | 等待对象仅持有登记表，离开链接读锁后等待 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `8def72fbaf49d71bde40c7172aa5239a4c81cc02` | 80、146–200 | 保留写端接收器，断言已发送和待入队的两个请求立即失败，未补发 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 47–72、1466–1525 | 核对启用状态及主机元数据写入 |
+
+旧版新用例在停用后第一次轮询失败。修改后 `connected_hosts::` 四线程 17 项通过，`git diff --check` 通过。生产路径 +52 / −71 行，测试净增 53 行。普通断线与旧任务状态回写的交错仍待验证。

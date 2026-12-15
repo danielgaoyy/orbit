@@ -77,7 +77,7 @@ async fn a_duplicate_request_cannot_replace_the_original_waiter() {
 
 #[tokio::test]
 async fn finishing_an_old_rpc_keeps_a_new_waiter_with_the_same_id() {
-    let pending = PendingRpcs::default();
+    let pending = Arc::new(PendingRpcs::default());
     let id = Uuid::new_v4();
     let old = pending.register(id).expect("first registration");
     let sender = pending.take(id).expect("first waiter");
@@ -144,4 +144,57 @@ async fn closing_the_writer_or_timing_out_a_reply_releases_the_waiter() {
         .expect_err("writer gone");
     assert!(err.to_string().contains("link closed"));
     assert_eq!(pending.len(), 0);
+}
+
+#[tokio::test]
+async fn disabling_a_link_fails_sent_and_queued_calls_without_waiting_for_timeout() {
+    let (_dir, manager, mut rx) = online_peer().await;
+    let now = Utc::now();
+    manager
+        .store
+        .upsert_connected_host(&StoredConnectedHost {
+            registration_id: "registration".into(),
+            mesh_id: "mesh".into(),
+            host_id: Some("peer".into()),
+            label: "Peer".into(),
+            daemon_pubkey_b64: "pk_peer".into(),
+            direct_endpoints: Vec::new(),
+            relay_url: None,
+            pairing_secret: String::new(),
+            token_id: None,
+            ssh_alias: None,
+            remote_daemon_port: None,
+            cached_hostname: None,
+            cached_providers: Vec::new(),
+            updated_at_ms: 100,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        })
+        .expect("persist peer");
+    let id = Uuid::new_v4();
+    let mut sent = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    let mut queued = Box::pin(list_models(
+        &manager,
+        Uuid::new_v4(),
+        Duration::from_secs(30),
+    ));
+    assert!(futures_util::poll!(&mut sent).is_pending());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+
+    let disabled = manager
+        .update_registration("registration", None, Some(false))
+        .await
+        .expect("disable");
+    assert_eq!(disabled.status, ConnectedHostStatus::Disabled);
+    for mut rpc in [sent, queued] {
+        assert!(matches!(
+            futures_util::poll!(&mut rpc),
+            std::task::Poll::Ready(Err(_))
+        ));
+    }
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::ListModels { request_id }) if request_id == id)
+    );
+    assert!(rx.try_recv().is_err());
 }

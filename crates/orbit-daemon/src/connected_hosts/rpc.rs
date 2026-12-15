@@ -1,7 +1,7 @@
 //! Correlate replies for one connected host, including when a caller drops its RPC.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use orbit_protocol::WireMessage;
 use tokio::sync::oneshot;
@@ -18,7 +18,7 @@ impl PendingRpcs {
         self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(super) fn register(&self, id: Uuid) -> anyhow::Result<PendingRpc<'_>> {
+    pub(super) fn register(self: &Arc<Self>, id: Uuid) -> anyhow::Result<PendingRpc> {
         let mut waiters = self.waiters();
         let Entry::Vacant(slot) = waiters.entry(id) else {
             anyhow::bail!("connected host RPC `{id}` is already pending");
@@ -26,7 +26,7 @@ impl PendingRpcs {
         let (sender, reply) = oneshot::channel();
         slot.insert(sender);
         Ok(PendingRpc {
-            pending: self,
+            pending: Arc::clone(self),
             id,
             reply,
         })
@@ -47,13 +47,13 @@ impl PendingRpcs {
     }
 }
 
-pub(super) struct PendingRpc<'a> {
-    pending: &'a PendingRpcs,
+pub(super) struct PendingRpc {
+    pending: Arc<PendingRpcs>,
     id: Uuid,
     pub(super) reply: oneshot::Receiver<WireMessage>,
 }
 
-impl Drop for PendingRpc<'_> {
+impl Drop for PendingRpc {
     fn drop(&mut self) {
         // The reply may have been taken and the ID reused before this future ran again.
         self.reply.close();

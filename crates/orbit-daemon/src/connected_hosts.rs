@@ -74,6 +74,16 @@ struct LiveHostLink {
     abort_handle: Option<AbortHandle>,
 }
 
+impl Drop for LiveHostLink {
+    fn drop(&mut self) {
+        if let Some(task) = &self.abort_handle {
+            task.abort();
+        }
+        // Aborting a connection task skips its normal disconnect path.
+        self.pending_rpcs.clear();
+    }
+}
+
 /// Manages outbound Daemon-to-Daemon links and single-hop RPC routing.
 pub struct ConnectedHostsManager {
     self_host_id: String,
@@ -144,7 +154,7 @@ impl ConnectedHostsManager {
             return;
         };
         for host in saved {
-            self.ensure_link_task(host).await;
+            self.restart_link_task(host).await;
         }
     }
 
@@ -427,11 +437,7 @@ impl ConnectedHostsManager {
         }
         let mesh_id = existing.mesh_id.clone();
         let old_host_id = existing.host_id.clone();
-        if let Some(link) = self.links.write().await.remove(registration_id)
-            && let Some(abort) = link.abort_handle
-        {
-            abort.abort();
-        }
+        self.links.write().await.remove(registration_id);
         self.store.delete_connected_host(registration_id)?;
         if let Some(ref hid) = old_host_id {
             let now_ms = Utc::now().timestamp_millis().max(1);
@@ -515,11 +521,7 @@ impl ConnectedHostsManager {
             self.store
                 .upsert_mesh_tombstone(&effective_mesh_id, hid, effective_del_ts)?;
             if let Some(existing) = by_host.remove(hid) {
-                if let Some(link) = self.links.write().await.remove(&existing.registration_id)
-                    && let Some(abort) = link.abort_handle
-                {
-                    abort.abort();
-                }
+                self.links.write().await.remove(&existing.registration_id);
                 self.store
                     .delete_connected_host(&existing.registration_id)?;
                 removed_reg_ids.push(existing.registration_id);
@@ -790,7 +792,7 @@ impl ConnectedHostsManager {
         let wait_budget = timeout.min(Duration::from_secs(6)) / 2;
         let wait_deadline = started + wait_budget;
 
-        let (tx, pending_rpcs) = loop {
+        let (tx, mut rpc) = loop {
             let mut status_rx = self.status_updates_tx.subscribe();
             let state = {
                 let links = self.links.read().await;
@@ -803,7 +805,8 @@ impl ConnectedHostsManager {
                     )),
                     Some(link) if link.status == ConnectedHostStatus::Online => {
                         if let Some(tx) = link.tx.clone() {
-                            Ok(Ok((tx, Arc::clone(&link.pending_rpcs))))
+                            // Register under the read lock so replacement cannot miss this call.
+                            Ok(Ok((tx, link.pending_rpcs.register(request_id)?)))
                         } else {
                             Err(anyhow::anyhow!(
                                 "connected host `{target_host_id}` transport unavailable"
@@ -860,11 +863,16 @@ impl ConnectedHostsManager {
 
         // A busy writer must not extend the budget already spent waiting for the link.
         tokio::time::timeout(remaining_timeout, async {
-            let mut rpc = pending_rpcs.register(request_id)?;
-            tx.send(msg).await.map_err(|_| {
-                anyhow::anyhow!("failed to send RPC to host `{target_host_id}`: link closed")
-            })?;
-            (&mut rpc.reply).await.map_err(|_| {
+            // A disabled or replaced link can still have a full writer queue.
+            let reply = tokio::select! {
+                biased;
+                reply = &mut rpc.reply => reply,
+                sent = tx.send(msg) => {
+                    sent.map_err(|_| anyhow::anyhow!("failed to send RPC to host `{target_host_id}`: link closed"))?;
+                    (&mut rpc.reply).await
+                }
+            };
+            reply.map_err(|_| {
                 anyhow::anyhow!("connected host `{target_host_id}` disconnected before replying")
             })
         })
@@ -873,54 +881,27 @@ impl ConnectedHostsManager {
     }
 
     async fn restart_link_task(self: &Arc<Self>, row: StoredConnectedHost) {
-        if let Some(old) = self.links.write().await.remove(&row.registration_id)
-            && let Some(abort) = old.abort_handle
-        {
-            abort.abort();
-        }
-        self.ensure_link_task(row).await;
-    }
-
-    async fn ensure_link_task(self: &Arc<Self>, row: StoredConnectedHost) {
-        let reg_id = row.registration_id.clone();
-        if !row.enabled {
-            self.links.write().await.insert(
-                reg_id.clone(),
-                LiveHostLink {
-                    mesh_id: row.mesh_id,
-                    host_id: row.host_id.clone(),
-                    status: ConnectedHostStatus::Disabled,
-                    last_error: None,
-                    remote_info: None,
-                    tx: None,
-                    pending_rpcs: Arc::new(PendingRpcs::default()),
-                    abort_handle: None,
-                },
-            );
-            return;
-        }
-
+        let mut links = self.links.write().await;
         let pending_rpcs = Arc::new(PendingRpcs::default());
-        let this = Arc::clone(self);
-        let row_bg = row.clone();
-        let pending_bg = Arc::clone(&pending_rpcs);
-        let handle = tokio::spawn(async move {
-            this.run_host_connection_loop(row_bg, pending_bg).await;
-        });
-
-        self.links.write().await.insert(
-            reg_id,
-            LiveHostLink {
-                mesh_id: row.mesh_id,
-                host_id: row.host_id,
-                status: ConnectedHostStatus::Connecting,
-                last_error: None,
-                remote_info: None,
-                tx: None,
-                pending_rpcs,
-                abort_handle: Some(handle.abort_handle()),
-            },
-        );
+        let registration_id = row.registration_id.clone();
+        let mut link = LiveHostLink {
+            mesh_id: row.mesh_id.clone(),
+            host_id: row.host_id.clone(),
+            status: ConnectedHostStatus::Disabled,
+            last_error: None,
+            remote_info: None,
+            tx: None,
+            pending_rpcs: Arc::clone(&pending_rpcs),
+            abort_handle: None,
+        };
+        if row.enabled {
+            let this = Arc::clone(self);
+            let task = tokio::spawn(this.run_host_connection_loop(row, pending_rpcs));
+            link.status = ConnectedHostStatus::Connecting;
+            link.abort_handle = Some(task.abort_handle());
+        }
+        // Publish the replacement before the new task can report a state change.
+        links.insert(registration_id, link);
     }
 
     async fn run_host_connection_loop(

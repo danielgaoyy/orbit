@@ -129,15 +129,6 @@ impl LinkTask {
                     )
                     .await;
 
-                    // Drain failed RPC waiters on disconnect
-                    self.pending_rpcs.clear();
-                    let _ = self
-                        .remote_events_tx
-                        .send(RemoteHostEvent::HostDisconnected {
-                            mesh_id: row.mesh_id.clone(),
-                            host_id: remote_host_id,
-                            reason: "connection dropped".into(),
-                        });
                     self.set_link_state(
                         &row.registration_id,
                         ConnectedHostStatus::Connecting,
@@ -175,7 +166,7 @@ impl LinkTask {
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
-        let pin = {
+        let (pin, disconnected) = {
             let mut links = manager.links.write().await;
             let Some(link) = links
                 .get_mut(registration_id)
@@ -190,9 +181,26 @@ impl LinkTask {
                 link.host_id = Some(info.host_id.clone());
             }
             link.remote_info = remote_info.clone();
+            // Detach the writer and drain registrations under the same lock used
+            // to admit RPCs. No request can slip into the old connection afterward.
+            let disconnected = if link.tx.is_some() && tx.is_none() {
+                self.pending_rpcs.clear();
+                link.host_id
+                    .as_ref()
+                    .map(|host_id| RemoteHostEvent::HostDisconnected {
+                        mesh_id: link.mesh_id.clone(),
+                        host_id: host_id.clone(),
+                        reason: "connection dropped".into(),
+                    })
+            } else {
+                None
+            };
             link.tx = tx;
-            pin
+            (pin, disconnected)
         };
+        if let Some(event) = disconnected {
+            let _ = self.remote_events_tx.send(event);
+        }
         if pin && let Some(info) = &remote_info {
             let _ = manager
                 .store
@@ -318,6 +326,43 @@ mod tests {
         let links = manager.links.read().await;
         assert_eq!(links["registration"].status, ConnectedHostStatus::Disabled);
         assert!(notifications.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_includes_registrations_until_the_writer_is_detached() {
+        let (_dir, manager, _rx) = online_peer().await;
+        let task = current_task(&manager).await;
+        let mut events = manager.remote_events_tx.subscribe();
+        // Simulate the last registration accepted before the disconnect takes the lock.
+        let mut rpc = task
+            .pending_rpcs
+            .register(Uuid::new_v4())
+            .expect("late caller");
+        task.set_link_state(
+            "registration",
+            ConnectedHostStatus::Connecting,
+            Some("lost".into()),
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            rpc.reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(
+            matches!(events.try_recv(), Ok(RemoteHostEvent::HostDisconnected {mesh_id, host_id, ..}) if mesh_id=="mesh" && host_id=="peer")
+        );
+        assert!(manager.links.read().await["registration"].tx.is_none());
+        task.set_link_state(
+            "registration",
+            ConnectedHostStatus::Connecting,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(events.try_recv().is_err(), "only one disconnect per link");
     }
 
     #[tokio::test]

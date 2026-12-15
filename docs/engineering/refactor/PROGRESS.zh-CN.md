@@ -2118,3 +2118,14 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `8a451a45f050241f8057429d7ba40f1ee2e63be7` | 3、149 | 供同模块测试复用主机样本 |
 
 新用例修复前实际为 Error，期望 Disabled。修复后 `connected_hosts::` 四线程 22 项通过，`git diff --check` 通过。生产路径净增 17 行，测试净增 32 行。另已复现普通断线等待写锁期间仍能登记 RPC 的问题。
+
+## 接手批次一百零七 · 断线交接时清理最后登记的请求
+
+复现了先清等待表、后撤下写端的空隙。此时进入的请求仍能登记，断线后却等不到答复。现将清表和撤下写端置于同一个连接表写锁内，离锁后只在确实撤下写端时通知一次，再广播状态。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `9f7256d34fc0e41067ff2a467301a2e03d47b3bf` | 130–142、176–180、191–197 | 旧版断线清理与换代检查 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `e02e0154803e52a1ca6f9e306a4dbffd952552bb` | 167–171、182–205、329–369 | 写端交接、事件顺序和最后登记的请求 |
+
+旧实现定向测试在接收端仍未关闭处失败。修复后 `cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 23 项通过，覆盖一次断线通知、主机和网格归属及重进连接中状态。跨主机编排和整仓验证待汇总。

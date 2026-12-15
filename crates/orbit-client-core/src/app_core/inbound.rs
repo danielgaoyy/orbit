@@ -1,4 +1,4 @@
-//! Authoritative inbound wire & binary terminal frame processing.
+//! Authoritative inbound wire message processing.
 
 use super::preview_tunnel::enqueue_client_preview_tunnel_data;
 use super::*;
@@ -4651,110 +4651,6 @@ impl OrbitAppCore {
                 scope_key,
             });
         }
-    }
-
-    pub(super) fn dispatch_terminal_binary_bytes(
-        &self,
-        host_id: &str,
-        slot: u8,
-        resolved_terminal_id: Option<&str>,
-        data: &[u8],
-        make_resync: impl Fn() -> Vec<u8>,
-    ) {
-        if data.is_empty() {
-            return;
-        }
-        if let Ok(mut subs) = self.terminal_binary_subscribers.lock() {
-            subs.retain(|sub| {
-                if sub.queue.is_closed() {
-                    return false;
-                }
-                if matches_terminal_binary_subscriber(sub, host_id, slot, resolved_terminal_id) {
-                    sub.queue.push_with_resync(data, &make_resync)
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    pub(super) fn handle_inbound_terminal(&self, host_id: &str, frame: TerminalBinaryFrame) {
-        let mut raw_out: Option<(u8, Vec<u8>)> = None;
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(state) = guard.get_mut(host_id)
-        {
-            match frame {
-                TerminalBinaryFrame::Output { slot, data } => {
-                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, false);
-                }
-                TerminalBinaryFrame::Snapshot { slot, data } => {
-                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, true);
-                }
-                TerminalBinaryFrame::Resize { slot, cols, rows } => {
-                    let slot = slot.max(1);
-                    if state.suppressed_legacy_temp_slots.contains_key(&slot) {
-                        return;
-                    }
-                    state.emulator_slot_mut(slot).resize(cols, rows);
-                }
-                TerminalBinaryFrame::Input { .. } => {}
-            }
-        }
-
-        if let Some((slot, raw_bytes)) = raw_out {
-            self.emit(|revision| CoreNotification::TerminalChanged {
-                revision,
-                host_id: host_id.to_string(),
-                slot,
-                raw_bytes,
-            });
-        }
-    }
-
-    fn apply_terminal_frame(
-        &self,
-        host_id: &str,
-        state: &mut HostMemoryState,
-        slot: u8,
-        data: Vec<u8>,
-        is_snapshot: bool,
-    ) -> Option<(u8, Vec<u8>)> {
-        let slot = slot.max(1);
-        if state.suppressed_legacy_temp_slots.contains_key(&slot)
-            || (!is_snapshot && state.rebinding_drop_slots.contains_key(&slot))
-        {
-            return None;
-        }
-        let emu = state.emulator_slot_mut(slot);
-        if is_snapshot {
-            emu.clear();
-        }
-        emu.process(&data);
-        let resync_fn = || {
-            state
-                .terminal_emulators
-                .get(&slot)
-                .map(TerminalGridEmulator::render_resync_bytes)
-                .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec())
-        };
-        let resolved_tid = state.slot_terminal_ids.get(&slot).cloned();
-        let hist = if let Some(ref tid) = resolved_tid {
-            state.terminal_raw_history.entry(tid.clone()).or_default()
-        } else {
-            state.pending_slot_raw_history.entry(slot).or_default()
-        };
-        if is_snapshot {
-            hist.clear();
-        }
-        append_terminal_history_or_resync(hist, &data, MAX_TERMINAL_RAW_HISTORY_BYTES, resync_fn);
-        self.dispatch_terminal_binary_bytes(
-            host_id,
-            slot,
-            resolved_tid.as_deref(),
-            &data,
-            resync_fn,
-        );
-        Some((slot, data))
     }
 }
 

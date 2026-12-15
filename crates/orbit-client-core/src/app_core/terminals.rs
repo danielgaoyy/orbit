@@ -89,6 +89,86 @@ impl OrbitAppCore {
         Ok(())
     }
 
+    pub async fn write_terminal_input_slot_checked(
+        &self,
+        host_id: &str,
+        slot: u8,
+        data: &[u8],
+    ) -> Result<(), String> {
+        type Queue = tokio::sync::Mutex<()>;
+        type Queues = HashMap<(usize, String, u8), std::sync::Weak<Queue>>;
+        static SLOT_QUEUES: std::sync::LazyLock<std::sync::Mutex<Queues>> =
+            std::sync::LazyLock::new(Default::default);
+        if data.is_empty() {
+            return Err("empty terminal input".into());
+        }
+        let slot = slot.max(1);
+        let queue = {
+            let mut queues = SLOT_QUEUES
+                .lock()
+                .map_err(|_| "terminal queues unavailable")?;
+            queues.retain(|_, v| v.strong_count() > 0);
+            let entry = queues
+                .entry((std::ptr::from_ref(self) as usize, host_id.into(), slot))
+                .or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let q = Arc::new(Queue::new(()));
+                *entry = Arc::downgrade(&q);
+                q
+            })
+        };
+        let destination = |h: &HostMemoryState| -> Result<_, String> {
+            if !matches!(
+                h.profile.state,
+                HostConnectionState::OnlineDirect | HostConnectionState::OnlineRelay
+            ) {
+                return Err("host disconnected".into());
+            }
+            if h.suppressed_legacy_temp_slots.contains_key(&slot)
+                || h.blocked_terminal_slots.contains(&slot)
+                || h.pending_slot_create_by_slot.contains_key(&slot)
+            {
+                return Err("terminal slot unavailable".into());
+            }
+            if h.slot_terminal_ids.contains_key(&slot)
+                && h.slot_confirmed_gen.get(&slot) != Some(&h.session_gen)
+            {
+                return Err("terminal not attached".into());
+            }
+            Ok((
+                h.session.clone().ok_or("no live session")?,
+                h.session_gen,
+                h.slot_terminal_ids.get(&slot).cloned(),
+            ))
+        };
+        let (handle, generation, bound_tid) = {
+            let hosts = self.hosts.read().map_err(|_| "host unavailable")?;
+            destination(hosts.get(host_id).ok_or("unknown host")?)?
+        };
+        let _turn = queue.lock().await;
+        let permit = handle
+            .reserve_wire_permit()
+            .await
+            .map_err(|e| e.to_string())?;
+        let hosts = self.hosts.read().map_err(|_| "host unavailable")?;
+        let (current, current_gen, current_tid) =
+            destination(hosts.get(host_id).ok_or("host removed")?)?;
+        if generation != current_gen
+            || current_tid != bound_tid
+            || !current.same_channel(&handle)
+            || handle.is_closed()
+        {
+            return Err("terminal attachment changed".into());
+        }
+        permit.send(crate::OutboundPayload::Terminal(
+            TerminalBinaryFrame::Input {
+                slot,
+                data: data.to_vec(),
+            },
+        ));
+        Ok(())
+    }
+
     pub fn terminal_screen(&self, host_id: &str) -> Option<TerminalScreenView> {
         let guard = self.hosts.read().ok()?;
         let state = guard.get(host_id)?;

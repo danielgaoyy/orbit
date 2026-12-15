@@ -32,10 +32,28 @@ core_passthrough! {
         => |c| c.attach_terminal(&host_id, &terminal_id, slot);
     kill_terminal(host_id: String, terminal_id: String)
         => |c| c.kill_terminal(&host_id, &terminal_id);
-    send_terminal_input_slot(host_id: String, slot: u8, data: String)
-        => |c| c.send_terminal_input_slot(&host_id, slot, data.into_bytes());
     resize_terminal_slot(host_id: String, slot: u8, cols: u16, rows: u16)
         => |c| c.resize_terminal_slot(&host_id, slot, cols, rows);
+}
+
+#[tauri::command]
+pub async fn send_terminal_input_slot(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    slot: u8,
+    data: String,
+) -> Result<(), String> {
+    let trimmed_host = host_id.trim();
+    if trimmed_host.is_empty() {
+        return Err("host_id is required".into());
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+    state
+        .core
+        .write_terminal_input_slot_checked(trimmed_host, slot, data.as_bytes())
+        .await
 }
 
 #[tauri::command]
@@ -117,22 +135,67 @@ pub fn ensure_terminal_slot(
         .ok_or_else(|| format!("host `{trimmed_host}` not found"))
 }
 
-#[tauri::command]
-pub fn write_terminal_input(
-    state: State<'_, DesktopAppState>,
-    host_id: String,
-    terminal_id: String,
-    data: String,
+async fn write_terminal_input_impl(
+    core: &Arc<orbit_client_core::OrbitAppCore>,
+    host_id: &str,
+    terminal_id: &str,
+    data: &str,
 ) -> Result<(), String> {
     let trimmed_host = host_id.trim();
     let trimmed_tid = terminal_id.trim();
     if trimmed_host.is_empty() || trimmed_tid.is_empty() {
         return Err("host_id and terminal_id are required".into());
     }
-    state
-        .core
-        .send_terminal_input_by_id(trimmed_host, trimmed_tid, data.into_bytes());
-    Ok(())
+    if data.is_empty() {
+        return Ok(());
+    }
+    match core
+        .write_terminal_input_checked(trimmed_host, trimmed_tid, data.as_bytes())
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(err) if err == "terminal not attached" => {
+            let known_terminal = core
+                .host_detail(trimmed_host)
+                .is_some_and(|d| d.terminals.iter().any(|t| t.terminal_id == trimmed_tid));
+            if !known_terminal {
+                return Err(err);
+            }
+            if core
+                .ensure_terminal_attached(trimmed_host, trimmed_tid)
+                .is_none()
+            {
+                return Err(err);
+            }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                match core
+                    .write_terminal_input_checked(trimmed_host, trimmed_tid, data.as_bytes())
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(retry_err) if retry_err == "terminal not attached" => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(retry_err);
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[tauri::command]
+pub async fn write_terminal_input(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    terminal_id: String,
+    data: String,
+) -> Result<(), String> {
+    write_terminal_input_impl(&state.core, &host_id, &terminal_id, &data).await
 }
 
 #[tauri::command]
@@ -416,5 +479,32 @@ mod tests {
 
         let encoded = encode_query_component("Build & Test 🚀 /a?b=c");
         assert_eq!(decode_percent_utf8(&encoded), "Build & Test 🚀 /a?b=c");
+    }
+
+    #[test]
+    fn write_terminal_input_rejects_unattached_or_unknown_host() {
+        let core =
+            orbit_client_core::OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let err = rt
+            .block_on(write_terminal_input_impl(
+                &core,
+                "missing-host",
+                "term-1",
+                "ls\r",
+            ))
+            .expect_err("unknown host must fail");
+        assert!(err.contains("unknown host"), "unexpected error: {err}");
+        assert!(
+            rt.block_on(write_terminal_input_impl(&core, "", "term-1", "ls\r"))
+                .is_err()
+        );
+        assert!(
+            rt.block_on(core.write_terminal_input_slot_checked("missing-host", 1, b"ls\r"))
+                .is_err()
+        );
     }
 }

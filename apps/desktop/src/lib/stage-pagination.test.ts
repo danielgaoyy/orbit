@@ -265,6 +265,24 @@ describe("stage turn tail-window pagination (F-06)", () => {
     assert.equal(staleByKey.prependedCount, 0);
     assert.strictEqual(staleByKey.turns, resetStage.turns);
   });
+
+  it("keeps the current window when a stale slice is truncated, missing an index or repeats a key", () => {
+    const turns = makeTurnRange(4, 2);
+    const stage = { turns, window_start_turn_index: 4, total_turn_count: 6 };
+    for (const earlier of [
+      makeTurnRange(0, 3),
+      [makeTurn(0), makeTurn(1), makeTurn(3), makeTurn(4)],
+      [...makeTurnRange(0, 3), { ...makeTurn(3), key: turns[0].key }],
+    ]) {
+      const result = mergePrependedStageTurns(stage, earlier, 0, 4, turns[0].key);
+      assert.equal(result.applied, false);
+      assert.equal(result.window_start_turn_index, 4);
+      assert.strictEqual(result.turns, turns);
+    }
+    const contiguous = mergePrependedStageTurns(stage, makeTurnRange(2, 2), 0, 4, turns[0].key);
+    assert.equal(contiguous.window_start_turn_index, 2);
+    assert.equal(contiguous.prependedCount, 2);
+  });
 });
 
 describe("log viewer automatic top-scroll pagination (F-08)", () => {

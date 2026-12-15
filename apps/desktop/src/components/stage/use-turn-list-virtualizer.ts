@@ -87,14 +87,12 @@ export interface UseTurnListVirtualizerOptions {
   stickToBottomRef: RefObject<boolean>;
   hasPendingJump?: boolean;
   holdActiveRef?: RefObject<boolean>;
-  restoringPrependRef?: RefObject<boolean>;
   defaultViewportWidth?: number;
   defaultViewportHeight?: number;
   rangeExtractor?: (range: Range, estimateSize: (index: number) => number) => number[];
   onChange?: (instance: Virtualizer<HTMLDivElement, HTMLDivElement>) => void;
   scrollPaddingStart?: number;
   overscan?: number;
-  useAnimationFrameWithResizeObserver?: boolean;
 }
 
 export interface UseTurnListVirtualizerResult {
@@ -124,14 +122,12 @@ export function useTurnListVirtualizer({
   stickToBottomRef,
   hasPendingJump = false,
   holdActiveRef,
-  restoringPrependRef,
   defaultViewportWidth = 480,
   defaultViewportHeight = 720,
   rangeExtractor,
   onChange,
   scrollPaddingStart = 0,
   overscan = 4,
-  useAnimationFrameWithResizeObserver = false,
 }: UseTurnListVirtualizerOptions): UseTurnListVirtualizerResult {
   const { typographyKey, readScale, codeLinePx } = useTypography();
   const turnSizeMetrics = useMemo(() => ({ readScale, codeLinePx }), [readScale, codeLinePx]);
@@ -155,10 +151,9 @@ export function useTurnListVirtualizer({
   hasPendingJumpRef.current = hasPendingJump;
 
   const getScrollElement = useCallback(() => scrollRef.current, [scrollRef]);
-  const getItemKey = useCallback(
-    (index: number) => rowsRef.current[index]?.key ?? index,
-    [],
-  );
+  // Rows retain identity across token updates, but a same-length history
+  // replacement must invalidate TanStack's memoized index-to-key mapping.
+  const getItemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows]);
   const estimateSize = useCallback((index: number) => {
     const row = rowsRef.current[index];
     if (!row) return 120;
@@ -251,6 +246,10 @@ export function useTurnListVirtualizer({
     count: turns.length,
     getScrollElement,
     getItemKey,
+    // Resolve the visible key before extracting the new range on prepend.
+    // Follow-at-bottom is owned by the stage, including holds and dock resizes.
+    anchorTo: "end",
+    scrollEndThreshold: -1,
     estimateSize,
     measureElement: measureTurn,
     initialRect,
@@ -262,7 +261,6 @@ export function useTurnListVirtualizer({
     scrollPaddingStart,
     overscan,
     useScrollendEvent: true,
-    ...(useAnimationFrameWithResizeObserver ? { useAnimationFrameWithResizeObserver: true } : {}),
     directDomUpdates: true,
   });
 
@@ -327,7 +325,7 @@ export function useTurnListVirtualizer({
   }, [typographyKey, virtualizer, scrollRef, stickToBottomRef]);
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
-    if (holdActiveRef?.current || restoringPrependRef?.current) {
+    if (holdActiveRef?.current) {
       return false;
     }
     const scrollOffset = instance.scrollOffset ?? 0;

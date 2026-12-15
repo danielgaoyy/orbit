@@ -1021,7 +1021,7 @@ const MOCK_TAURI_MULTI_HOST_INIT_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
   };
 })();`;
 
-function paginatedSessionScript({ longReplies = false } = {}) {
+function paginatedSessionScript({ longReplies = false, history = false, delayHistory = false } = {}) {
   const makeParagraph = (text) => [
     {
       kind: "paragraph",
@@ -1056,11 +1056,11 @@ function paginatedSessionScript({ longReplies = false } = {}) {
     additions: 0,
     deletions: 0,
   };
-  const turns = [117, 118, 119].map((idx) => {
+  const makeTurn = (idx) => {
     const promptSeq = idx * 3;
     const replySeq = idx * 3 + 1;
     const promptText = `Paginated prompt turn ${idx}`;
-    const replyText = longReplies
+    const replyText = longReplies || (history && idx >= 118)
       ? `Paginated response ${idx}. `.repeat(200)
       : `Paginated response ${idx}`;
     const replyBlocks = makeParagraph(replyText);
@@ -1096,7 +1096,7 @@ function paginatedSessionScript({ longReplies = false } = {}) {
     };
     return {
       key: `turn-${idx}`,
-      turn_index: idx,
+      turn_index: history ? idx - 92 : idx,
       anchor_seq: promptSeq,
       user_prompt: {
         item_type: "user_prompt",
@@ -1141,7 +1141,8 @@ function paginatedSessionScript({ longReplies = false } = {}) {
       latest_activity_ms: 1732360001000 + idx * 1000,
       latest_visible_progress_ms: 1732360001000 + idx * 1000,
     };
-  });
+  };
+  const turns = [117, 118, 119].map(makeTurn);
   if (turns.length > 0) {
     turns[0].agent_message = {
       item_type: "agent_message",
@@ -1164,8 +1165,14 @@ function paginatedSessionScript({ longReplies = false } = {}) {
       timestamp_ms: 1732360000500,
     };
   }
+  const boundaryTurn = makeTurn(92);
+  boundaryTurn.key = "turn-boundary";
+  boundaryTurn.terminal_reply.blocks = makeParagraph("Earlier content merged into the first reply. ".repeat(50));
   const baseScript = MOCK_TAURI_INIT_SCRIPT.slice(0, -5);
   return `${baseScript}
+  const older = ${JSON.stringify(history ? Array.from({ length: 25 }, (_, i) => makeTurn(92 + i)) : [])};
+  let remotePage = false;
+  window.historyRequests = [];
   const origInvoke = window.__TAURI_INTERNALS__.invoke;
   window.__TAURI_INTERNALS__.invoke = async (cmd, args = {}) => {
     if (cmd === "get_agent_stage_delta") {
@@ -1192,13 +1199,13 @@ function paginatedSessionScript({ longReplies = false } = {}) {
           seen_seq: 358,
           is_unread: false,
         },
-        replace_from_turn_index: 117,
-        window_start_turn_index: 117,
+        replace_from_turn_index: ${history ? 25 : 117},
+        window_start_turn_index: ${history ? 25 : 117},
         changed_turns: ${JSON.stringify(turns)},
-        total_turn_count: 120,
+        total_turn_count: ${history ? 28 : 120},
         has_older_turns: true,
         has_older_history: true,
-        oldest_loaded_seq: 350,
+        oldest_loaded_seq: ${history ? 276 : 350},
         pending_permissions: [],
         pending_questions: [],
         pending_plan_approval: null,
@@ -1216,25 +1223,44 @@ function paginatedSessionScript({ longReplies = false } = {}) {
         aux_unchanged: false,
       };
     }
-    if (cmd === "get_agent_stage_turns_slice" || cmd === "load_older_agent_timeline") {
-      return cmd === "load_older_agent_timeline" ? true : [];
+    if (cmd === "get_agent_stage_turns_slice") {
+      window.historyRequests.push(args.startTurnIndex);
+      await new Promise(resolve => {
+        if (${delayHistory}) window.releaseHistory = resolve;
+        else setTimeout(resolve, 80);
+      });
+      return older.slice(args.startTurnIndex, args.startTurnIndex + args.count);
+    }
+    if (cmd === "load_older_agent_timeline") {
+      window.historyRequests.push("remote");
+      remotePage = ${history && !delayHistory};
+      return remotePage;
+    }
+    if (cmd === "search_messages_remote" && ${delayHistory}) {
+      return {
+        hits: args.query === "Paginated prompt turn 93" ? [{
+          host_id: "host_smoke_1", agent_id: "ag_smoke_1", seq: 279,
+          role: "user", snippet: args.query, is_unloaded: true,
+        }] : [],
+        remote_hosts_queried: 1, remote_hosts_failed: 0,
+      };
     }
     if (cmd === "get_agent_stage_prepend_delta") {
       return {
-        revision: 0,
+        revision: remotePage ? 5 : 0,
         host_id: args?.req?.host_id ?? "host-local",
         agent: null,
-        fallback_full: true,
-        replace_head_count: 0,
-        prepended_turns: [],
-        tail_replace_from_turn_index: 0,
+        fallback_full: !remotePage,
+        replace_head_count: remotePage ? 1 : 0,
+        prepended_turns: remotePage ? [${JSON.stringify(boundaryTurn)}] : [],
+        tail_replace_from_turn_index: remotePage ? 28 : 0,
         tail_changed_turns: [],
-        total_turn_count: 0,
+        total_turn_count: remotePage ? 28 : 0,
         window_start_turn_index: 0,
         has_older_turns: false,
         has_older_history: false,
-        oldest_loaded_seq: 0,
-        latest_seq: 0,
+        oldest_loaded_seq: remotePage ? 273 : 0,
+        latest_seq: remotePage ? 358 : 0,
         aux_revision: 1,
         aux_unchanged: true,
         pending_permissions: [],
@@ -1697,6 +1723,93 @@ async function runPass({ port, serverUrl, name, initScript, assertHealth, exerci
   }
 }
 
+async function runStageExercise(cdp, exercise) {
+  const result = await cdp.send("Runtime.evaluate", {
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(${exercise})()`,
+  });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+}
+
+async function exerciseStageHistory(cdp) {
+  await runStageExercise(cdp, async function () {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const rows = () => [...document.querySelectorAll('[data-orbit-turn-index]')];
+    const viewport = rows()[0].closest('[data-slot="scroll-area-viewport"]');
+    const promptY = idx => {
+      const row = rows().find(el => el.textContent.includes('Paginated prompt turn ' + idx));
+      return row && row.getBoundingClientRect().top + parseFloat(getComputedStyle(row).paddingTop);
+    };
+    const errors = [];
+    for (const [idx, requests] of [[117, [1]], [93, [1, 0]], [93, [1, 0, 'remote']]]) {
+      viewport.scrollTop = 0;
+      await new Promise(requestAnimationFrame);
+      const before = promptY(idx);
+      await wait(450);
+      const after = promptY(idx);
+      if (before == null || after == null || Math.abs(before - after) > 2 || viewport.scrollTop <= 0 ||
+          JSON.stringify(window.historyRequests) !== JSON.stringify(requests)) {
+        errors.push({ idx, before, after, top: viewport.scrollTop, requests: [...window.historyRequests] });
+      }
+    }
+    const list = rows();
+    const first = list.find(el => el.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top);
+    const next = list[list.indexOf(first) + 1];
+    first.style.minHeight = (first.getBoundingClientRect().height + 500) + 'px';
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    const overlap = first.getBoundingClientRect().bottom - next.getBoundingClientRect().top;
+    if (overlap > 1) errors.push({ overlap });
+    if (errors.length) throw new Error(`Stage history: ${JSON.stringify(errors)}`);
+  });
+}
+
+async function exerciseStageFindCancellation(cdp) {
+  await runStageExercise(cdp, async function () {
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const until = async (read, label) => {
+      const deadline = performance.now() + 3000;
+      while (performance.now() < deadline) {
+        const value = read();
+        if (value) return value;
+        await wait(20);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'f', code: 'KeyF', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+    const input = await until(() => document.querySelector('[data-orbit-stage-find] input'), 'stage find');
+    const setQuery = value => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    setQuery('Paginated prompt turn 93');
+    const release = await until(() => window.releaseHistory, 'older history request');
+    setQuery('Paginated prompt turn 119');
+    await wait(450);
+    const getRows = () => [...document.querySelectorAll('[data-orbit-turn-index]')];
+    const scroller = getRows()[0].closest('[data-slot="scroll-area-viewport"]');
+    const describe = () => ({
+      top: scroller.scrollTop,
+      rows: getRows().map(el => el.textContent.match(/Paginated prompt turn \d+/)?.[0]),
+    });
+    const before = describe();
+    release();
+    await wait(450);
+    const row = getRows().find(el =>
+      el.textContent.includes('Paginated prompt turn 119'));
+    const viewport = row?.closest('[data-slot="scroll-area-viewport"]');
+    const rowTop = row?.getBoundingClientRect().top;
+    if (!viewport || rowTop > viewport.getBoundingClientRect().bottom ||
+        row.getBoundingClientRect().bottom < viewport.getBoundingClientRect().top ||
+        window.historyRequests.length !== 1) {
+      throw new Error(`A stale search moved the viewport: ${JSON.stringify({ before, after: describe(), rowTop, requests: window.historyRequests })}`);
+    }
+  });
+}
+
 async function exerciseWorkspaceArchiveDialog(cdp) {
   async function evalVal(expr) {
     const res = await cdp.send("Runtime.evaluate", {
@@ -1899,6 +2012,24 @@ async function main() {
           }
           return errs;
         },
+      }),
+      await runPass({
+        port,
+        serverUrl,
+        name: "mocked-tauri-history-scroll",
+        initScript: paginatedSessionScript({ history: true }),
+        colorScheme: "light",
+        exercise: exerciseStageHistory,
+        assertHealth: () => [],
+      }),
+      await runPass({
+        port,
+        serverUrl,
+        name: "mocked-tauri-stage-find-cancellation",
+        initScript: paginatedSessionScript({ history: true, delayHistory: true }),
+        colorScheme: "light",
+        exercise: exerciseStageFindCancellation,
+        assertHealth: () => [],
       }),
       await runPass({
         port,

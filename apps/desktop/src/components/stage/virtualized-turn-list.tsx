@@ -73,7 +73,6 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   scrollRef,
   stickToBottomRef,
   holdActiveRef,
-  restoringPrependRef,
   virtualizerRef,
   holdViewport,
   onRequestRewind,
@@ -107,7 +106,6 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   scrollRef: React.RefObject<HTMLDivElement | null>;
   stickToBottomRef: React.RefObject<boolean>;
   holdActiveRef: React.RefObject<boolean>;
-  restoringPrependRef: React.RefObject<boolean>;
   virtualizerRef: React.MutableRefObject<ReactVirtualizer<HTMLDivElement, HTMLDivElement> | null>;
   holdViewport: ViewportAnchorHoldFn;
   onRequestRewind: (seq: number, promptText: string, badges: readonly PromptBadge[]) => void;
@@ -131,8 +129,7 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
     wasScrolling: false,
   });
   const localVirtualizerRef = useRef<ReactVirtualizer<HTMLDivElement, HTMLDivElement> | null>(null);
-  const [turnJump, setTurnJump] = useState<TurnJump | null>(null);
-  useImperativeHandle(jumpToTurnRef, () => setTurnJump, []);
+  const [turnJump, setTurnJump] = useState<(TurnJump & { key: string }) | null>(null);
 
   const dispatches = useDelegationDispatches(stageTurns, sessionSubagents, selectedHostId);
   const agentMeta = useTurnListAgentMeta(selectedHostId, selectedAgentId, isLatestTurnActive);
@@ -144,6 +141,10 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
 
   const turnsRef = useRef(stageTurns);
   turnsRef.current = stageTurns;
+  useImperativeHandle(jumpToTurnRef, () => (jump) => {
+    const target = turnsRef.current[jump.index];
+    if (target) setTurnJump({ ...jump, key: target.key });
+  }, []);
   const turnIndexByKeyRef = useRef<Map<string, number>>(new Map());
   useMemo(() => {
     const map = new Map<string, number>();
@@ -354,6 +355,15 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
   const defaultViewportHeight =
     typeof window !== "undefined" ? Math.max(400, window.innerHeight - 160) : 720;
 
+  const jumpIsValid = turnJump !== null && rows[turnJump.index]?.key === turnJump.key;
+  useLayoutEffect(() => {
+    // An in-progress scrollToIndex must not retarget a different turn after a prepend.
+    if (turnJump && !jumpIsValid) {
+      localVirtualizerRef.current?.cancelScroll();
+      setTurnJump(null);
+    }
+  }, [turnJump, jumpIsValid]);
+
   const { virtualizer } = useTurnListVirtualizer({
     scopeKey: selectedAgentId,
     cacheNamespace: selectedHostId,
@@ -365,23 +375,21 @@ export const VirtualizedTurnList = memo(function VirtualizedTurnList({
     stickToBottomRef,
     hasPendingJump,
     holdActiveRef,
-    restoringPrependRef,
     defaultViewportWidth,
     defaultViewportHeight,
     rangeExtractor,
     onChange: handleVirtualizerChange,
     // scrollToIndex aligns the padded border box. Advance its target to the
     // content edge (or half the inset for its center), even while remeasuring.
-    scrollPaddingStart: turnJump
+    scrollPaddingStart: jumpIsValid
       ? -(rows[turnJump.index]?.topGapPx ?? 0) / (turnJump.align === "center" ? 2 : 1)
       : 0,
     overscan: 0,
-    useAnimationFrameWithResizeObserver: true,
   });
 
   useLayoutEffect(() => {
-    if (turnJump) virtualizer.scrollToIndex(turnJump.index, turnJump);
-  }, [turnJump, virtualizer]);
+    if (jumpIsValid) virtualizer.scrollToIndex(turnJump.index, turnJump);
+  }, [turnJump, jumpIsValid, virtualizer]);
 
   localVirtualizerRef.current = virtualizer;
   virtualizerRef.current = virtualizer;

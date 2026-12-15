@@ -175,57 +175,35 @@ export function mergePrependedStageTurns(
 
   const prevStart = Math.max(0, Math.floor(prev.window_start_turn_index ?? 0));
   const curFirstKey = prev.turns[0]?.key ?? null;
-  if (
-    prevStart !== expectedWindowStart ||
-    (expectedFirstTurnKey !== null && curFirstKey !== expectedFirstTurnKey)
-  ) {
-    return {
-      applied: false,
-      prependedCount: 0,
-      turns: prev.turns,
-      window_start_turn_index: prevStart,
-      total_turn_count: prev.total_turn_count ?? prevStart + prev.turns.length,
-    };
+  const unchanged = {
+    applied: false,
+    prependedCount: 0,
+    turns: prev.turns,
+    window_start_turn_index: prevStart,
+    total_turn_count: prev.total_turn_count ?? prevStart + prev.turns.length,
+  };
+  if (prevStart !== expectedWindowStart || curFirstKey !== expectedFirstTurnKey) {
+    return unchanged;
   }
 
-  if (olderTurns.length === 0) {
-    return {
-      applied: false,
-      prependedCount: 0,
-      turns: prev.turns,
-      window_start_turn_index: prevStart,
-      total_turn_count: prev.total_turn_count ?? prevStart + prev.turns.length,
-    };
+  const nextWindowStart = olderTurns[0]?.turn_index ?? prevStart;
+  if (nextWindowStart < requestedStartTurnIndex || nextWindowStart >= prevStart) return unchanged;
+
+  // The delta reducer relies on this window representing one contiguous suffix.
+  const seenKeys = new Set(prev.turns.map((turn) => turn.key));
+  const prefix = olderTurns.slice(0, prevStart - nextWindowStart);
+  if (prefix.length !== prevStart - nextWindowStart) return unchanged;
+  for (const [index, turn] of prefix.entries()) {
+    if (seenKeys.has(turn.key) || turn.turn_index !== nextWindowStart + index) return unchanged;
+    seenKeys.add(turn.key);
   }
-
-  const existingKeys = new Set(prev.turns.map((t) => t.key));
-  const dedupedOlder = olderTurns.filter((t) => !existingKeys.has(t.key));
-  const requestedCount = Math.max(0, prevStart - Math.max(0, Math.floor(requestedStartTurnIndex)));
-  const safeReqStart = Math.max(0, Math.floor(requestedStartTurnIndex));
-  const nextWindowStart =
-    olderTurns.length >= requestedCount || safeReqStart === 0
-      ? safeReqStart
-      : Math.max(0, prevStart - dedupedOlder.length);
-
-  if (dedupedOlder.length === 0) {
-    return {
-      applied: nextWindowStart !== prevStart,
-      prependedCount: 0,
-      turns: prev.turns,
-      window_start_turn_index: nextWindowStart,
-      total_turn_count: Math.max(prev.total_turn_count ?? 0, nextWindowStart + prev.turns.length),
-    };
-  }
-
-  const mergedTurns = [...dedupedOlder, ...prev.turns];
-  const nextTotal = Math.max(prev.total_turn_count ?? 0, nextWindowStart + mergedTurns.length);
 
   return {
     applied: true,
-    prependedCount: dedupedOlder.length,
-    turns: mergedTurns,
+    prependedCount: prefix.length,
+    turns: [...prefix, ...prev.turns],
     window_start_turn_index: nextWindowStart,
-    total_turn_count: nextTotal,
+    total_turn_count: unchanged.total_turn_count,
   };
 }
 

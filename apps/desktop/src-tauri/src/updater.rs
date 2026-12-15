@@ -5756,8 +5756,8 @@ $outFile = [IO.Path]::GetTempFileName()
 $script:matchingCalls = 0
 function Start-Process {{
   param([string]$FilePath, [switch]$PassThru)
-  $arg = '/v:on /c "echo PS=[!PSModulePath!] PRESENT=[!ORBIT_ORIG_PSMODULEPATH_PRESENT!] ORIG=[!ORBIT_ORIG_PSMODULEPATH!]>"' + $outFile + '""'
-  $p = Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $arg -WindowStyle Hidden -PassThru
+  $arg = '/d /c "(if defined PSModulePath (echo PS=%PSModulePath%) else (echo PS=UNSET))&(if defined ORBIT_ORIG_PSMODULEPATH_PRESENT (echo PRESENT=%ORBIT_ORIG_PSMODULEPATH_PRESENT%) else (echo PRESENT=UNSET))&(if defined ORBIT_ORIG_PSMODULEPATH (echo ORIG=%ORBIT_ORIG_PSMODULEPATH%) else (echo ORIG=UNSET))"'
+  $p = Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $arg -RedirectStandardOutput $outFile -WindowStyle Hidden -PassThru
   $null = $p.WaitForExit(10000)
   return $p
 }}
@@ -5772,7 +5772,7 @@ try {{
   if (-not $ok) {{ throw 'Relaunch-OrbitDesktop unexpectedly returned $false' }}
   $coordAfter = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
   if ($coordAfter -ne $coordBefore) {{ throw "Coordinator PSModulePath drifted: '$coordAfter' vs '$coordBefore'" }}
-  $captured = ([IO.File]::ReadAllText($outFile)).Trim()
+  $captured = ((Get-Content -LiteralPath $outFile | ForEach-Object {{ $_.Trim() }}) -join '|')
   if ($captured -ne $env:ORBIT_TEST_EXPECTED_LINE) {{
     throw "Child env mismatch: got '$captured', expected '$($env:ORBIT_TEST_EXPECTED_LINE)'"
   }}
@@ -5791,7 +5791,7 @@ try {{
             let out1 = c1
                 .env(
                     "ORBIT_TEST_EXPECTED_LINE",
-                    r"PS=[D:\CustomUserModules;E:\TeamModules] PRESENT=[] ORIG=[]",
+                    r"PS=D:\CustomUserModules;E:\TeamModules|PRESENT=UNSET|ORIG=UNSET",
                 )
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
                 .output()
@@ -5806,7 +5806,10 @@ try {{
             let mut c2 = orbit_client_core::windows_acl::powershell5_command();
             apply_windows_coordinator_orig_ps_module_path(&mut c2, None);
             let out2 = c2
-                .env("ORBIT_TEST_EXPECTED_LINE", "PS=[] PRESENT=[] ORIG=[]")
+                .env(
+                    "ORBIT_TEST_EXPECTED_LINE",
+                    "PS=UNSET|PRESENT=UNSET|ORIG=UNSET",
+                )
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
                 .output()
                 .expect("run relaunch env test (absent)");

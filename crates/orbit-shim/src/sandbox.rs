@@ -654,7 +654,7 @@ impl SideSandboxSpec {
 #[derive(Default)]
 pub struct SideSandboxGuard {
     _profile: Option<tempfile::TempPath>,
-    _scratch_dir: Option<tempfile::TempDir>,
+    _scratch_dir: Option<SideScratchDir>,
 }
 
 /// Prepared launch command wrapped (when supported) in the `/btw` OS sandbox.
@@ -665,7 +665,7 @@ pub struct SideSandboxCommand {
     pub env: Vec<(String, String)>,
     pub remove: Vec<OsString>,
     pub profile: Option<tempfile::TempPath>,
-    pub scratch_dir: Option<tempfile::TempDir>,
+    pub scratch_dir: Option<SideScratchDir>,
 }
 
 impl SideSandboxCommand {
@@ -816,13 +816,57 @@ impl SideSandboxCommand {
     }
 }
 
-/// Remove stale `orbit-side-*` overlay scratch directories left behind by a previously crashed
-/// daemon (best-effort, non-fatal).
-pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
-    let base = orbit_home.join("btw-scratch");
-    let Ok(entries) = fs::read_dir(&base) else {
+/// A directory lock survives the entire overlay lifetime, including long idle sessions.
+pub struct SideScratchDir {
+    dir: tempfile::TempDir,
+    _lease: fs::File,
+}
+
+impl SideScratchDir {
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    fn new(dir: tempfile::TempDir) -> io::Result<Self> {
+        let lease = fs::File::open(dir.path())?;
+        lease.try_lock()?;
+        Ok(Self { dir, _lease: lease })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for SideScratchDir {
+    fn drop(&mut self) {
+        // TempDir removes the remaining tree before the lease field drops.
+        remove_overlay_work_leaves(self.path());
+    }
+}
+
+fn remove_overlay_work_leaves(path: &Path) {
+    // Overlayfs leaves empty mode-000 work directories. rmdir needs write access to
+    // their parent, not read access to the leaf. Never chmod or traverse a symlink.
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return;
+    }
+    for name in ["wk", "home_wk", "cwd_wk", "wt_wk"] {
+        let parent = path.join(name);
+        if parent.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir(parent.join("work"));
+        }
+    }
+}
+
+/// Reap abandoned overlays and report failures for the daemon's next retry.
+pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) -> io::Result<usize> {
+    let base = orbit_home.join("btw-scratch");
+    match base.symlink_metadata() {
+        Ok(meta) if !meta.is_dir() => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+        _ => {}
     };
+    let entries = fs::read_dir(&base)?;
+    let mut failures = 0;
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -830,7 +874,7 @@ pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
             .file_name()
             .to_str()
             .is_some_and(|n| n.starts_with("orbit-side-"));
-        if !name_ok || !path.is_dir() {
+        if !name_ok || !entry.file_type().is_ok_and(|f| f.is_dir()) {
             continue;
         }
         let is_stale = entry
@@ -840,13 +884,30 @@ pub fn prune_stale_side_scratch_dirs(orbit_home: &Path, max_age: Duration) {
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|age| age > max_age);
         if is_stale {
-            let _ = fs::remove_dir_all(&path);
+            let Ok(lease) = fs::File::open(&path) else {
+                continue;
+            };
+            match lease.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(_)) => {
+                    failures += 1;
+                    continue;
+                }
+            }
+            remove_overlay_work_leaves(&path);
+            if let Err(e) = fs::remove_dir_all(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                failures += 1;
+            }
         }
     }
+    Ok(failures)
 }
 
 #[cfg(target_os = "linux")]
-fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<tempfile::TempDir> {
+fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<SideScratchDir> {
     if let Some(base) = preferred_base
         && crate::ensure_private_dir(base).is_ok()
         && let Ok(dir) = tempfile::Builder::new()
@@ -858,7 +919,7 @@ fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<tempfile
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
         }
-        return Ok(dir);
+        return SideScratchDir::new(dir);
     }
     if Path::new("/var/tmp").is_dir()
         && let Ok(dir) = tempfile::Builder::new()
@@ -870,9 +931,9 @@ fn create_side_scratch_dir(preferred_base: Option<&Path>) -> io::Result<tempfile
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700));
         }
-        return Ok(dir);
+        return SideScratchDir::new(dir);
     }
-    tempfile::Builder::new().prefix("orbit-side-").tempdir()
+    SideScratchDir::new(tempfile::Builder::new().prefix("orbit-side-").tempdir()?)
 }
 
 fn populate_side_env_scrubbing(
@@ -1696,6 +1757,45 @@ fn side_sbpl(spec: &SideSandboxSpec, port: Option<u16>) -> io::Result<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_cleanup_reaps_unreadable_leaves_but_skips_live_and_symlinked_trees() -> io::Result<()>
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tempfile::tempdir()?;
+        let base = home.path().join("btw-scratch");
+        fs::create_dir(&base)?;
+        let live = SideScratchDir::new(
+            tempfile::Builder::new()
+                .prefix("orbit-side-")
+                .tempdir_in(&base)?,
+        )?;
+        let live_path = live.path().to_owned();
+        let stale = base.join("orbit-side-stale");
+        for dir in [&stale, &live_path] {
+            for name in ["wk", "home_wk", "cwd_wk", "wt_wk"] {
+                let leaf = dir.join(name).join("work");
+                fs::create_dir_all(&leaf)?;
+                fs::set_permissions(leaf, fs::Permissions::from_mode(0o000))?;
+            }
+        }
+        let outside = home.path().join("outside");
+        fs::create_dir_all(outside.join("work"))?;
+        symlink(&outside, base.join("orbit-side-link"))?;
+        fs::create_dir(base.join("orbit-side-inner"))?;
+        symlink(&outside, base.join("orbit-side-inner/wk"))?;
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(
+            prune_stale_side_scratch_dirs(home.path(), Duration::ZERO)?,
+            0
+        );
+        assert!(live_path.join("wk/work").exists());
+        assert!(outside.join("work").exists());
+        assert!(!stale.exists());
+        drop(live);
+        assert!(!live_path.exists());
+        Ok(())
+    }
     #[tokio::test]
     async fn native_backend_enforces_read_and_write_rules() -> io::Result<()> {
         let _guard = crate::tests::SHIM_TEST_LOCK.lock().await;

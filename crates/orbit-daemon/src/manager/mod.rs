@@ -505,6 +505,7 @@ pub struct AgentOrchestrator {
     /// Bounded concurrency limiter for background Turn-1 AI auto-naming & summary tasks
     /// so bursts of completing sessions never saturate local CPU or provider API rate limits.
     auto_name_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) organizer_provider_backoff: crate::workspace_organizer::OrganizerProviderBackoff,
     /// Deadlock-free bounded concurrency admission controller and launch-burst smoother for
     /// managed subagents.
     pub subagent_scheduler: Arc<subagent_scheduler::SubagentScheduler>,
@@ -1203,6 +1204,7 @@ impl AgentOrchestrator {
             notification_queued_at: RwLock::new(HashMap::new()),
             organizing_locks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             auto_name_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            organizer_provider_backoff: Default::default(),
             subagent_scheduler,
             conditional_timers: RwLock::new(None),
             message_delivery: RwLock::new(None),

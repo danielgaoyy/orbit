@@ -3039,7 +3039,14 @@ fn resolve_allowed_local_file_path_with_roots_and_scope(
             fs::canonicalize(root)
                 .ok()
                 .is_some_and(|canon_root| canon.starts_with(&canon_root))
-        })
+        }) || (allow_agent_log_roots
+            && canon.components().any(|c| c.as_os_str() == "account_slots")
+            && managed_attachment_root()
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(|home| {
+                    orbit_store::temp_refs::is_registered_agy_artifact(home, canon)
+                }))
     };
 
     let artifact_direct = (|| -> Option<PathBuf> {

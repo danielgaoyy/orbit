@@ -19,6 +19,69 @@ use crate::{OrbitStore, StoreError};
 
 pub use crate::permission_rules::canonicalize_clean;
 
+/// Shared read-only preview scope for AGY artifacts generated in isolated accounts.
+/// Match the canonical layout, never a symlink-resolved allowlist root supplied by a slot.
+pub fn is_registered_agy_artifact(orbit_home: &Path, canonical: &Path) -> bool {
+    use orbit_protocol::{AccountIsolationKind, ProviderAccountSlot, ProviderKind};
+    #[derive(serde::Deserialize)]
+    struct Accounts {
+        slots: Vec<ProviderAccountSlot>,
+    }
+
+    let Ok(home) = canonicalize_clean(orbit_home) else {
+        return false;
+    };
+    let Ok(path) = canonicalize_clean(canonical) else {
+        return false;
+    };
+    let root = home
+        .join("account_slots")
+        .join(ProviderKind::Antigravity.slug());
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    let Some(Component::Normal(id)) = parts.next() else {
+        return false;
+    };
+    let Some(slot_id) = id.to_str() else {
+        return false;
+    };
+    if !slot_id
+        .strip_prefix("slot_")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Ok(artifact) = parts
+        .as_path()
+        .strip_prefix(".gemini/antigravity-cli/brain")
+    else {
+        return false;
+    };
+    let mut components = artifact.components();
+    if components.next().is_none()
+        || components.next().is_none()
+        || artifact
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || !path.is_file()
+    {
+        return false;
+    }
+    std::fs::read(home.join("accounts.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Accounts>(&bytes).ok())
+        .is_some_and(|config| {
+            config.slots.iter().any(|s| {
+                s.provider == ProviderKind::Antigravity
+                    && s.slot_id == slot_id
+                    && s.isolation_kind == AccountIsolationKind::EnvDir
+                    && !s.is_system_default
+            })
+        })
+}
+
 const MAX_CANDIDATE_EVENT_ROWS: i64 = 256;
 const MAX_CANDIDATE_SIDE_QUESTION_ROWS: i64 = 128;
 
@@ -781,6 +844,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orbit_temp_refs_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir temp test dir");
         dir
+    }
+
+    #[test]
+    fn agy_slot_preview_is_scoped_to_registered_brain_artifacts() {
+        let home = make_temp_dir();
+        let cli = home.join("account_slots/antigravity/slot_1/.gemini/antigravity-cli");
+        let scratch = cli.join("brain/session/scratch");
+        std::fs::create_dir_all(&scratch).expect("scratch");
+        let image = scratch.join("output.png");
+        std::fs::write(&image, b"example").expect("image");
+        assert!(!is_registered_agy_artifact(&home, &image));
+        let config = home.join("accounts.json");
+        let data = serde_json::json!({"slots":[{"slot_id":"slot_1", "provider":ProviderKind::Antigravity,
+            "isolation_kind":"env_dir", "label":"AGY", "created_at":Utc::now()}]});
+        std::fs::write(&config, data.to_string()).expect("register");
+        assert!(is_registered_agy_artifact(&home, &image));
+        let other = cli.join("settings.json");
+        std::fs::write(&other, "{}").expect("other");
+        assert!(!is_registered_agy_artifact(&home, &other));
+        #[cfg(unix)]
+        {
+            let link = scratch.join("link.png");
+            std::os::unix::fs::symlink(&other, &link).expect("symlink");
+            assert!(!is_registered_agy_artifact(&home, &link));
+        }
+        std::fs::write(config, r#"{"slots":[]}"#).expect("unregister");
+        assert!(!is_registered_agy_artifact(&home, &image));
+        std::fs::remove_dir_all(home).expect("cleanup");
     }
 
     fn seed_agent(store: &OrbitStore, agent_id: &str, cwd: &Path) {

@@ -279,8 +279,9 @@ struct WatcherRegistryState {
     workspace_to_root: HashMap<String, (PathBuf, String)>,
     /// `canonical_root -> set of workspace_ids`
     root_to_workspaces: HashMap<PathBuf, HashSet<String>>,
-    /// Number of OS directory watches registered for each root (used for Linux per-root budget).
-    root_watched_dir_counts: HashMap<PathBuf, usize>,
+    /// Paths with registered watches, so repeated rename events and deleted subtrees don't
+    /// consume a Linux root's budget indefinitely.
+    root_watched_dirs: HashMap<PathBuf, HashSet<PathBuf>>,
     /// Roots that hit `MAX_WATCHED_DIRS_PER_ROOT` during initial or dynamic registration.
     root_truncated: HashSet<PathBuf>,
     /// Negative cache for roots that recently failed OS watch registration (e.g. `ENOSPC`).
@@ -297,7 +298,7 @@ impl WatcherRegistryState {
             root_watchers: HashMap::new(),
             workspace_to_root: HashMap::new(),
             root_to_workspaces: HashMap::new(),
-            root_watched_dir_counts: HashMap::new(),
+            root_watched_dirs: HashMap::new(),
             root_truncated: HashSet::new(),
             failed_roots: HashMap::new(),
             workspace_watch_gen: HashMap::new(),
@@ -511,10 +512,9 @@ impl WorkspaceWatcherManager {
         self.state
             .lock()
             .map(|g| {
-                g.root_watched_dir_counts
+                g.root_watched_dirs
                     .get(&canonical_root)
-                    .copied()
-                    .unwrap_or(0)
+                    .map_or(0, HashSet::len)
             })
             .unwrap_or(0)
     }
@@ -726,7 +726,7 @@ fn watch_workspace_inner(
         .root_watchers
         .insert(canonical_root.clone(), root_watcher);
     guard
-        .root_watched_dir_counts
+        .root_watched_dirs
         .insert(canonical_root.clone(), watched_dirs);
     if truncated {
         guard.root_truncated.insert(canonical_root.clone());
@@ -750,9 +750,9 @@ fn register_os_watches(
     canonical_root: &Path,
     _ws_id: &str,
     _max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
+) -> notify::Result<(HashSet<PathBuf>, bool)> {
     root_watcher.watch(canonical_root, RecursiveMode::Recursive)?;
-    Ok((1, false))
+    Ok((HashSet::from([canonical_root.to_owned()]), false))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -761,7 +761,7 @@ fn register_os_watches(
     canonical_root: &Path,
     ws_id: &str,
     max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
+) -> notify::Result<(HashSet<PathBuf>, bool)> {
     register_pruned_bfs_watches(root_watcher, canonical_root, ws_id, max_dirs_per_root)
 }
 
@@ -771,18 +771,18 @@ fn register_pruned_bfs_watches(
     canonical_root: &Path,
     ws_id: &str,
     max_dirs_per_root: usize,
-) -> notify::Result<(usize, bool)> {
+) -> notify::Result<(HashSet<PathBuf>, bool)> {
     use std::collections::VecDeque;
 
     let cap = max_dirs_per_root.max(1);
     let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
     queue.push_back((canonical_root.to_path_buf(), Vec::new()));
 
-    let mut watched_dirs = 0usize;
+    let mut watched_dirs = HashSet::new();
     let mut truncated = false;
 
     while let Some((dir, rel_comps)) = queue.pop_front() {
-        if watched_dirs >= cap {
+        if watched_dirs.len() >= cap {
             truncated = true;
             break;
         }
@@ -801,7 +801,7 @@ fn register_pruned_bfs_watches(
             );
             continue;
         }
-        watched_dirs += 1;
+        watched_dirs.insert(dir.clone());
 
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -831,7 +831,7 @@ fn register_pruned_bfs_watches(
         warn!(
             workspace_id = %ws_id,
             root = %canonical_root.display(),
-            watched_dirs = watched_dirs,
+            watched_dirs = watched_dirs.len(),
             cap = cap,
             "Workspace exceeded per-root directory watch cap; shallow directories are watched and deeper subtrees use on-demand refresh"
         );
@@ -886,24 +886,20 @@ fn attach_dynamic_subdir_watches(
 
     const MAX_DYNAMIC_DIRS_PER_EVENT: usize = 64;
 
-    // 1. Check remaining watch budget briefly under lock, then release BEFORE doing any filesystem I/O.
+    // 1. Check budget and deduplicate repeated create/rename notifications before scanning.
     let remaining_budget = {
         let Ok(mut guard) = state.lock() else {
             return Vec::new();
         };
-        if guard.root_truncated.contains(root) {
+        let Some(watched) = guard.root_watched_dirs.get(root) else {
+            return Vec::new();
+        };
+        if watched.contains(dir_path) {
             return Vec::new();
         }
-        let watched_count = guard
-            .root_watched_dir_counts
-            .get(root)
-            .copied()
-            .unwrap_or(0);
+        let watched_count = watched.len();
         if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
             guard.root_truncated.insert(root.to_path_buf());
-            return Vec::new();
-        }
-        if !guard.root_watchers.contains_key(root) {
             return Vec::new();
         }
         (MAX_WATCHED_DIRS_PER_ROOT - watched_count).min(MAX_DYNAMIC_DIRS_PER_EVENT)
@@ -916,10 +912,9 @@ fn attach_dynamic_subdir_watches(
     let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::new();
     queue.push_back((dir_path.to_path_buf(), rel_comps));
 
-    while let Some((dir, comps)) = queue.pop_front() {
-        if dirs_to_watch.len() >= remaining_budget {
-            break;
-        }
+    while dirs_to_watch.len() < remaining_budget
+        && let Some((dir, comps)) = queue.pop_front()
+    {
         dirs_to_watch.push(dir.clone());
 
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -958,27 +953,29 @@ fn attach_dynamic_subdir_watches(
     let Ok(mut guard) = state.lock() else {
         return discovered_files;
     };
-    if guard.root_truncated.contains(root) {
-        return discovered_files;
-    }
-    let mut watched_count = guard
-        .root_watched_dir_counts
-        .get(root)
-        .copied()
-        .unwrap_or(0);
-    let Some(watcher) = guard.root_watchers.get_mut(root) else {
+    let WatcherRegistryState {
+        root_watchers,
+        root_watched_dirs,
+        ..
+    } = &mut *guard;
+    let (Some(watcher), Some(watched)) =
+        (root_watchers.get_mut(root), root_watched_dirs.get_mut(root))
+    else {
         return discovered_files;
     };
 
-    let mut hit_limit = false;
+    let mut hit_limit = !queue.is_empty();
     for dir in dirs_to_watch {
-        if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
+        if watched.contains(&dir) {
+            continue;
+        }
+        if watched.len() >= MAX_WATCHED_DIRS_PER_ROOT {
             hit_limit = true;
             break;
         }
         match watcher.watch(&dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                watched_count += 1;
+                watched.insert(dir);
             }
             Err(err) if is_watch_limit_or_resource_error(&err) => {
                 warn!(
@@ -1014,10 +1011,20 @@ fn attach_dynamic_subdir_watches(
     if hit_limit {
         guard.root_truncated.insert(root.to_path_buf());
     }
-    guard
-        .root_watched_dir_counts
-        .insert(root.to_path_buf(), watched_count);
     discovered_files
+}
+
+// The inotify backend already retires its watches on delete or move-out. Mirror that state
+// without issuing a second unwatch, which would race the backend's own deletion handling.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn forget_watched_subtree(state: &Arc<Mutex<WatcherRegistryState>>, root: &Path, gone: &Path) {
+    if root != gone
+        && let Ok(mut guard) = state.lock()
+        && let Some(watched) = guard.root_watched_dirs.get_mut(root)
+        && watched.contains(gone)
+    {
+        watched.retain(|p| !p.starts_with(gone));
+    }
 }
 
 fn remove_workspace_from_root_locked(guard: &mut WatcherRegistryState, ws_id: &str, root: &Path) {
@@ -1031,7 +1038,7 @@ fn remove_workspace_from_root_locked(guard: &mut WatcherRegistryState, ws_id: &s
         guard.root_to_workspaces.remove(root);
         // Dropping the dedicated per-root watcher cleanly releases all OS watches for `root`.
         guard.root_watchers.remove(root);
-        guard.root_watched_dir_counts.remove(root);
+        guard.root_watched_dirs.remove(root);
         guard.root_truncated.remove(root);
     }
 }
@@ -1145,25 +1152,35 @@ fn ingest_raw_event(
         return;
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let is_dir_create = matches!(
-        ev.kind,
-        EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
-    );
-
     let now = Instant::now();
-    for raw_path in ev.paths {
+    for (index, raw_path) in ev.paths.into_iter().enumerate() {
         let clean_path = crate::platform::strip_windows_verbatim_prefix(&raw_path);
         for root in &roots {
             if !clean_path.starts_with(root) {
                 continue;
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            if is_dir_create {
-                for discovered in attach_dynamic_subdir_watches(state, root, &clean_path) {
-                    record_classified_path(pending, root, &discovered, now);
+            {
+                use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+                match ev.kind {
+                    EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                        forget_watched_subtree(state, root, &clean_path);
+                    }
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if index == 0 => {
+                        forget_watched_subtree(state, root, &clean_path);
+                    }
+                    EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both)) => {
+                        for discovered in attach_dynamic_subdir_watches(state, root, &clean_path) {
+                            record_classified_path(pending, root, &discovered, now);
+                        }
+                    }
+                    _ => {}
                 }
             }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let _ = index;
             record_classified_path(pending, root, &clean_path, now);
         }
     }
@@ -1662,5 +1679,64 @@ mod tests {
 
         mgr.unwatch_workspace("ws_enoent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn removed_subtrees_return_watch_budget() {
+        let dir = temp_watch_dir("retire_subtrees");
+        let manager = WorkspaceWatcherManager::with_debounce(Duration::from_millis(50), |_| {});
+        let gone = dir.join("old");
+        let kept = dir.join("old_still_here");
+        {
+            let mut state = manager.state.lock().expect("state");
+            state.root_watched_dirs.insert(
+                dir.clone(),
+                HashSet::from([dir.clone(), gone.clone(), gone.join("nested"), kept.clone()]),
+            );
+        }
+        forget_watched_subtree(&manager.state, &dir, &gone);
+        forget_watched_subtree(&manager.state, &dir, &gone);
+        let state = manager.state.lock().expect("state");
+        assert_eq!(
+            state.root_watched_dirs.get(&dir),
+            Some(&HashSet::from([dir.clone(), kept]))
+        );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_directory_rename_and_removal_do_not_leak_watch_budget() {
+        let dir = temp_watch_dir("linux_watch_budget");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        std::fs::create_dir_all(old.join("subdir")).expect("old tree");
+        let manager = WorkspaceWatcherManager::with_debounce(Duration::from_millis(25), |_| {});
+        assert!(manager.watch_workspace("test", &dir));
+        assert_eq!(manager.watched_dir_count(&dir), 3);
+        let root = crate::platform::canonicalize_clean(&dir).expect("root");
+        std::fs::rename(&old, &new).expect("rename");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if manager.state.lock().expect("state").root_watched_dirs[&root]
+                    == HashSet::from([root.clone(), root.join("new"), root.join("new/subdir")])
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("rename updates tracked paths");
+        std::fs::remove_dir_all(new).expect("remove tree");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.watched_dir_count(&dir) != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deletion restores capacity");
+        manager.unwatch_workspace("test");
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

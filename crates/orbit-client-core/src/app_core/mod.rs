@@ -2912,6 +2912,11 @@ impl OrbitAppCore {
         Some((maj, min, patch))
     }
 
+    fn daemon_release(&self, host_id: &str) -> Option<(u32, u32, u32)> {
+        let hosts = self.hosts.read().ok()?;
+        Self::parse_semver_triplet(hosts.get(host_id)?.daemon_version.as_deref()?)
+    }
+
     pub fn is_local_host(&self, host_id: &str) -> bool {
         self.hosts
             .read()

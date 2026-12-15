@@ -731,8 +731,13 @@ impl OrbitAppCore {
         host_id: &str,
         cwd: &str,
     ) -> Result<GitBranchListResult, String> {
-        match self
-            .git_collab_extract(
+        let legacy = self
+            .daemon_release(host_id)
+            .is_some_and(|v| v < (0, 15, 14));
+        let rpc_res = if legacy {
+            Err("Git branches require Orbit daemon 0.15.14 or newer".to_string())
+        } else {
+            self.git_collab_extract(
                 host_id,
                 cwd,
                 10,
@@ -744,10 +749,11 @@ impl OrbitAppCore {
                 },
             )
             .await
-        {
+        };
+        match rpc_res {
             Ok(res) => Ok(res),
             Err(err)
-                if is_legacy_daemon_rpc_error(&err)
+                if (legacy || is_legacy_daemon_rpc_error(&err))
                     && self.is_local_host(host_id)
                     && self.is_registered_local_cwd(host_id, cwd) =>
             {
@@ -773,8 +779,13 @@ impl OrbitAppCore {
         let cwd_wire = cwd.to_string();
         let branch_wire = branch.to_string();
         let start_point_wire = start_point.map(ToOwned::to_owned);
-        let rpc_res: Result<GitCheckoutBranchResult, String> = self
-            .send_rpc(
+        let legacy = self
+            .daemon_release(host_id)
+            .is_some_and(|v| v < (0, 15, 14));
+        let rpc_res: Result<GitCheckoutBranchResult, String> = if legacy {
+            Err("Git branches require Orbit daemon 0.15.14 or newer".to_string())
+        } else {
+            self.send_rpc(
                 host_id,
                 move |request_id| WireMessage::GitCheckoutBranch {
                     request_id,
@@ -786,12 +797,13 @@ impl OrbitAppCore {
                 "git_checkout_branch",
                 Duration::from_secs(20),
             )
-            .await;
+            .await
+        };
 
         let result = match rpc_res {
             Ok(res) => res,
             Err(err)
-                if is_legacy_daemon_rpc_error(&err)
+                if (legacy || is_legacy_daemon_rpc_error(&err))
                     && self.is_local_host(host_id)
                     && self.is_registered_local_cwd(host_id, cwd) =>
             {

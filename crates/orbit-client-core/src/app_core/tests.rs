@@ -16095,6 +16095,30 @@ fn setup_connected_git_test_core() -> (
     (core, host_id, rx)
 }
 
+#[test]
+fn mixed_version_hosts_skip_unsupported_or_crashing_rpcs() {
+    let (core, id, mut rx) = setup_connected_git_test_core();
+    core.runtime.block_on(async {
+        for version in ["0.15.11", "v0.15.14+build", "0.15.15"] {
+            core.hosts.write().expect("hosts").get_mut(&id).expect("host").daemon_version = Some(version.into());
+            if version == "0.15.11" {
+                let err = core.git_list_branches_on_host(&id, "/tmp").await.expect_err("remote legacy");
+                assert!(err.contains("0.15.14"));
+                assert!(rx.try_recv().is_err());
+            }
+            let req = core.get_session_telemetry_on_host(&id, "ag_test");
+            tokio::select! {
+                frame = rx.recv() => match frame {
+                    Some(crate::OutboundPayload::Wire(WireMessage::GetSessionUsage { .. })) => assert_ne!(version,"0.15.15"),
+                    Some(crate::OutboundPayload::Wire(WireMessage::GetSessionTelemetry { .. })) => assert_eq!(version,"0.15.15"),
+                    _ => panic!("unexpected outbound request"),
+                },
+                _ = req => panic!("request should be in flight"),
+            }
+        }
+    });
+}
+
 fn recv_git_diff_request(
     core: &OrbitAppCore,
     rx: &mut tokio::sync::mpsc::Receiver<crate::OutboundPayload>,

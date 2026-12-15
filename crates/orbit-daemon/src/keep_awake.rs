@@ -43,6 +43,43 @@ const RAPID_EXIT_FAILURE_WINDOW: Duration = Duration::from_secs(1);
 /// escalating to `SIGKILL`.
 const STDIN_EOF_REAP_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// `systemd-inhibit` starts cat only after logind grants the inhibitor.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn confirm_systemd_inhibitor(child: Child) -> std::io::Result<KeepAwakeGuard> {
+    use std::io::{Error, ErrorKind, Read, Write};
+
+    const PING: u8 = b'O';
+    let mut process = ProcessInhibitorHandle::new(child);
+    let stdin = process
+        .stdin
+        .as_mut()
+        .ok_or_else(|| Error::other("missing inhibitor stdin"))?;
+    let mut stdout = process
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::other("missing inhibitor stdout"))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("orbit-inhibitor-ready".into())
+        .spawn(move || {
+            let mut ack = [0];
+            let _ = tx.send(stdout.read_exact(&mut ack).map(|()| ack[0]));
+        })?;
+    let _ = stdin.write_all(&[PING]);
+    match rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(Ok(PING)) => Ok(KeepAwakeGuard::new(Box::new(process))),
+        Ok(_) => Err(Error::new(
+            ErrorKind::Unsupported,
+            "systemd-inhibit exited before logind confirmed the idle lock",
+        )),
+        Err(_) => Err(Error::new(
+            ErrorKind::Unsupported,
+            "systemd-inhibit did not confirm the idle lock",
+        )),
+    }
+}
+
 /// Returns `true` if the given agent lifecycle state requires keeping the host OS awake.
 /// Passive `AgentStatus::Waiting` states (waiting on a timer, background task, or subagent) do not
 /// hold an OS sleep inhibitor indefinitely; only actively executing states do.
@@ -322,12 +359,10 @@ impl SleepInhibitorBackend for OsSleepInhibitorBackend {
                     "cat",
                 ])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()?;
-            Ok(Some(KeepAwakeGuard::new(Box::new(
-                ProcessInhibitorHandle::new(child),
-            ))))
+            confirm_systemd_inhibitor(child).map(Some)
         }
         #[cfg(target_os = "windows")]
         {
@@ -533,6 +568,9 @@ impl KeepAwakeState {
                 }
                 Err(err) => {
                     inner.effective_backend = "noop".to_string();
+                    if err.kind() == std::io::ErrorKind::Unsupported {
+                        inner.backend_latched_unavailable = true;
+                    }
                     if !inner.logged_backend_error {
                         inner.logged_backend_error = true;
                         warn!(
@@ -791,7 +829,7 @@ impl KeepAwakeManager {
     /// Enable or disable keep-awake. Disabling immediately releases any held OS inhibitor
     /// without waiting for the idle grace window; enabling immediately acquires if work is busy.
     pub fn set_enabled(&self, enabled: bool) -> KeepAwakeStatus {
-        self.state.enabled.store(enabled, Ordering::Release);
+        let was_enabled = self.state.enabled.swap(enabled, Ordering::AcqRel);
         let (dead_guard, dropped_guard, should_acquire, status, maybe_emit) = {
             let mut inner = self.state.lock_inner();
             inner.release_gen = inner.release_gen.wrapping_add(1);
@@ -800,6 +838,10 @@ impl KeepAwakeManager {
             }
             let dead_guard = self.state.reconcile_guard_locked(&mut inner);
             if enabled {
+                if !was_enabled {
+                    inner.backend_latched_unavailable = false;
+                    inner.logged_backend_error = false;
+                }
                 let should_acquire = !inner.busy_keys.is_empty()
                     && inner.guard.is_none()
                     && !inner.backend_latched_unavailable
@@ -941,6 +983,22 @@ impl Drop for KeepAwakeManager {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_inhibitor_requires_confirmation_before_reporting_active() -> std::io::Result<()> {
+        let spawn = |bin| {
+            Command::new(bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+        };
+        let mut confirmed = confirm_systemd_inhibitor(spawn("/bin/cat")?)?;
+        assert!(confirmed.is_alive());
+        let failure = confirm_systemd_inhibitor(spawn("/usr/bin/false")?);
+        assert!(matches!(failure, Err(err) if err.kind() == std::io::ErrorKind::Unsupported));
+        Ok(())
+    }
 
     struct MockHandle {
         alive: Arc<AtomicBool>,

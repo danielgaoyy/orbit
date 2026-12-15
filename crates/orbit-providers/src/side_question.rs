@@ -248,11 +248,9 @@ pub async fn run_ephemeral_text_prompt(
         "Ephemeral text prompts",
     );
 
-    let result = tokio::time::timeout(Duration::from_secs(bounded_secs), fut)
-        .await
-        .map_err(|_| format!("Ephemeral prompt timed out after {bounded_secs}s"))?;
+    let result = tokio::time::timeout(Duration::from_secs(bounded_secs), fut).await;
     drain_task.abort();
-    result
+    result.map_err(|_| format!("Ephemeral prompt timed out after {bounded_secs}s"))?
 }
 
 /// Hardened subprocess specification for Guardian Tier-2 LLM risk classification.

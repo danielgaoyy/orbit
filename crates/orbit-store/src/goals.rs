@@ -185,6 +185,36 @@ impl OrbitStore {
         last_failure_hash: Option<&str>,
     ) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Self::write_goal_run(&conn, goal, last_failure_hash)
+    }
+
+    /// An evaluation may outlive an edit, pause or cancellation. Compare the full input
+    /// snapshot, since two progress updates can share the same millisecond timestamp.
+    pub fn commit_goal_evaluation(
+        &self,
+        before: &GoalRunRecord,
+        after: &GoalRunRecord,
+        last_failure_hash: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {GOAL_SELECT_COLS} FROM goal_runs WHERE goal_id = ?1");
+        let current = tx
+            .query_row(&sql, params![after.goal_id], map_goal_run_row)
+            .optional()?;
+        if !current.is_some_and(|(g, hash)| &g == before && hash.as_deref() == last_failure_hash) {
+            return Ok(false);
+        }
+        Self::write_goal_run(&tx, after, last_failure_hash)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn write_goal_run(
+        conn: &rusqlite::Connection,
+        goal: &GoalRunRecord,
+        last_failure_hash: Option<&str>,
+    ) -> Result<(), StoreError> {
         let criteria_json = serde_json::to_string(&goal.criteria)?;
         conn.execute(
             "INSERT INTO goal_runs (

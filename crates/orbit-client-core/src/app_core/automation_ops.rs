@@ -634,18 +634,39 @@ impl OrbitAppCore {
                 session_stats: Default::default(),
             });
         }
-        let snapshot: SessionTelemetrySnapshot = host_rpc!(
-            self,
-            host_id,
-            15,
-            "inspect session telemetry",
-            |request_id| {
-                WireMessage::GetSessionTelemetry {
-                    request_id,
+        // 0.15.14 recognizes the request but can abort on historical zero-TTFT samples.
+        let snapshot: SessionTelemetrySnapshot = if let Some(version) = self.daemon_release(host_id)
+            && version < (0, 15, 15)
+        {
+            let mut snapshot = self
+                .cached_session_telemetry(host_id, agent_id)
+                .unwrap_or_else(|| SessionTelemetrySnapshot {
                     agent_id: agent_id_owned.clone(),
-                }
+                    last_turn: None,
+                    session_usage: orbit_protocol::SessionUsage {
+                        agent_id: agent_id_owned,
+                        ..Default::default()
+                    },
+                    session_stats: Default::default(),
+                });
+            if version >= (0, 15, 0) {
+                snapshot.session_usage = self.get_session_usage(host_id, agent_id).await?;
             }
-        )?;
+            snapshot
+        } else {
+            host_rpc!(
+                self,
+                host_id,
+                15,
+                "inspect session telemetry",
+                |request_id| {
+                    WireMessage::GetSessionTelemetry {
+                        request_id,
+                        agent_id: agent_id_owned.clone(),
+                    }
+                }
+            )?
+        };
         if let Ok(mut hosts) = self.hosts.write()
             && let Some(host) = hosts.get_mut(host_id)
         {

@@ -65,7 +65,7 @@ Implemented across `crates/orbit-daemon/src/goals.rs`, `crates/orbit-protocol/sr
 
 - **Clean conversation UX**: `/goal <objective>` renders as a normal user bubble with a `/goal` badge while keeping `<GOAL_DIRECTIVE>` hidden for the model; autonomous follow-ups render as collapsed `Target` nodes.
 - **Recoverable `Paused` state machine**: Default `max_duration_secs = 0` (no forced 1-hour wall-clock kill; tracks `active_duration_secs`), default turn budget `25` (up to `200`). Exhausted budget, 3 consecutive verification failures, user interrupt, or `Error` transition to `GoalStatus::Paused`; resuming resets failures and extends budget.
-- **Dual-track completion gate**: Runs deterministic `verify_command` when configured, or falls back to an isolated zero-tool LLM evaluator (`HardenedCliGoalEvaluator` with random nonce anti-injection and strict `{ok, impossible, reason}` verdict). Supports live objective updates (`UpdateGoalRun`) and atomic replacement (`replace_existing`).
+- **Dual-track completion gate**: Runs deterministic `verify_command` when configured. Without a command, both explicit completion and automatic completion from checked criteria require approval from a hardened zero-tool evaluator. The evaluator can try another authenticated provider within the original deadline after a provider failure. Missing or invalid verification pauses the goal for recovery. Orbit discards verdicts if the goal changed while evaluation was in progress. Progress updates carry forward the elapsed active time.
 
 ---
 
@@ -84,6 +84,7 @@ Implemented in `crates/orbit-daemon/src/side_session.rs`, `side_context.rs`, `cr
   - **Antigravity / ACP**: Persistent sandboxed ACP stdio workers with `AcpCallbackHost::set_side_sandbox` (`fs.writeTextFile: false`).
   - **Pi**: `pi --mode rpc --no-session` under `SideSandboxCommand` (`bash` enabled only when kernel-enforced).
 - **Lifecycle & persistence**: Unified activity-aware `SideTurnClock` (`120 s` idle reset on deltas/tools/keepalives, `600 s` total ceiling; client watchdog `150 s` / `630 s`), non-deadlocking unsupported-request replies, SQLite `side_question_threads` / `side_question_entries` (7-day auto-prune, up to `MAX_WARM_SIDE_SESSIONS = 6` warm workers per parent via `thread_key`), zero-token pre-warming (`WarmSideSession`), PGID cancellation, and 1-click graduation (`PromoteSideQuestionToSession`).
+- **Linux overlay cleanup** removes empty kernel work directories before deleting temporary trees. Live overlays hold a directory lock. Orbit reaps abandoned scratch on daemon startup and hourly thereafter once it is older than one hour.
 
 ---
 

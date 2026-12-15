@@ -12,10 +12,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use orbit_protocol::{
-    AgentSummary, ProviderKind, WorkspaceClusterSuggestion, WorkspaceEventKind, WorkspaceIsolation,
+    AgentSummary, DEFAULT_ACCOUNT_SLOT_ID, ProviderKind, ProviderQuotaSnapshot, QuotaProbeStatus,
+    QuotaSignalKind, WorkspaceClusterSuggestion, WorkspaceEventKind, WorkspaceIsolation,
     WorkspaceOrganizeEvent, WorkspaceOrganizePhase, WorkspaceSummary, WorktreeCreateMode,
 };
 use orbit_providers::{
@@ -191,6 +193,118 @@ fn pick_organizer_providers(preferred: Option<ProviderKind>) -> Vec<ProviderKind
             find_provider_executable(kind).is_some() && (force_llm || !is_provider_overridden(kind))
         })
         .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct OrganizerProviderBackoff(Mutex<HashMap<ProviderKind, Instant>>);
+
+fn default_account_unavailable(
+    quota: &ProviderQuotaSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if quota
+        .account_slot_id
+        .as_deref()
+        .is_some_and(|s| s != DEFAULT_ACCOUNT_SLOT_ID)
+        || (now - quota.updated_at).num_seconds() > 300
+    {
+        return false;
+    }
+    quota.effective_status() == QuotaProbeStatus::Unauthenticated
+        || quota.windows.iter().any(|window| {
+            !window.unknown
+                && window.used_percent >= 100.0
+                && window.resets_at.is_none_or(|reset| reset > now)
+        })
+}
+
+impl OrganizerProviderBackoff {
+    async fn candidates(
+        mgr: &AgentOrchestrator,
+        preferred: Option<ProviderKind>,
+    ) -> Vec<ProviderKind> {
+        let candidates = pick_organizer_providers(preferred);
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let quotas = match mgr.account_slots().await {
+            Some(accounts) => accounts.cached_quotas().await,
+            None => Vec::new(),
+        };
+        let now = chrono::Utc::now();
+        candidates
+            .into_iter()
+            .filter(|provider| {
+                !quotas
+                    .iter()
+                    .any(|q| q.provider == *provider && default_account_unavailable(q, now))
+            })
+            .collect()
+    }
+
+    async fn prompt(
+        &self,
+        provider: ProviderKind,
+        cwd: &str,
+        prompt: &str,
+        per_attempt_secs: u64,
+        deadline: Instant,
+    ) -> Option<Result<String, String>> {
+        if self
+            .0
+            .lock()
+            .ok()?
+            .get(&provider)
+            .is_some_and(|until| *until > Instant::now())
+        {
+            return None;
+        }
+        let timeout =
+            per_attempt_secs.min(deadline.saturating_duration_since(Instant::now()).as_secs());
+        if timeout < 5 {
+            return None;
+        }
+        let mut result = run_ephemeral_text_prompt(
+            provider,
+            PathBuf::from(cwd),
+            None,
+            prompt.to_owned(),
+            timeout,
+        )
+        .await;
+        if let Ok(raw) = &result
+            && extract_json_object(raw).is_none()
+            && orbit_providers::is_assistant_quota_exhaustion_message(provider, raw).is_some()
+        {
+            result = Err(raw.clone());
+        }
+        if let Err(err) = &result {
+            let signal =
+                orbit_providers::classify_provider_quota_signal(provider, None, err, None, None);
+            let cooldown = match signal.kind {
+                QuotaSignalKind::EntitlementExhausted => signal
+                    .resets_at
+                    .map(|reset| (reset - chrono::Utc::now()).num_seconds().clamp(30, 3600) as u64)
+                    .unwrap_or(300),
+                QuotaSignalKind::AuthRequired => 60,
+                QuotaSignalKind::BurstBackoff => {
+                    signal.retry_after_secs.unwrap_or(30).clamp(5, 120)
+                }
+                _ if err.starts_with("Ephemeral prompt timed out") => 60,
+                _ => 0,
+            };
+            if cooldown > 0
+                && let Ok(mut backoff) = self.0.lock()
+            {
+                let until = Instant::now() + Duration::from_secs(cooldown);
+                backoff
+                    .entry(provider)
+                    .and_modify(|old| *old = (*old).max(until))
+                    .or_insert(until);
+            }
+        }
+        Some(result)
+    }
 }
 
 /// Extract the outermost balanced JSON object `{ ... }` from raw LLM output (handles prose or code fences).
@@ -844,7 +958,7 @@ async fn run_agent_summary_pipeline(
     let (mut desired_handle, mut desired_title, mut desired_summary) =
         derive_heuristic_identity(agent, snippet, allow_title);
 
-    let providers = pick_organizer_providers(Some(agent.provider));
+    let providers = OrganizerProviderBackoff::candidates(mgr, Some(agent.provider)).await;
     let mut providers_attempted = 0usize;
     let mut llm_succeeded = false;
     if !providers.is_empty() {
@@ -857,17 +971,23 @@ async fn run_agent_summary_pipeline(
         };
         if !throttle_llm || _llm_permit.is_some() {
             let prompt = build_summarize_prompt(agent, snippet);
-            for provider in providers.into_iter().take(2) {
+            let deadline = Instant::now() + Duration::from_secs(2 * LLM_SUMMARY_TIMEOUT_SECS + 1);
+            for provider in providers {
+                let Some(result) = mgr
+                    .organizer_provider_backoff
+                    .prompt(
+                        provider,
+                        &agent.cwd,
+                        &prompt,
+                        LLM_SUMMARY_TIMEOUT_SECS,
+                        deadline,
+                    )
+                    .await
+                else {
+                    continue;
+                };
                 providers_attempted += 1;
-                match run_ephemeral_text_prompt(
-                    provider,
-                    PathBuf::from(&agent.cwd),
-                    None,
-                    prompt.clone(),
-                    LLM_SUMMARY_TIMEOUT_SECS,
-                )
-                .await
-                {
+                match result {
                     Ok(raw) => {
                         if let Some(json_str) = extract_json_object(&raw)
                             && let Ok(parsed) = serde_json::from_str::<LlmSummaryPayload>(json_str)
@@ -1399,7 +1519,7 @@ async fn organize_project_workspaces_inner(
     let preferred_provider = targets_with_snippets.first().map(|(a, _)| a.provider);
     let mut decisions: Option<Vec<LlmOrganizeDecision>> = None;
 
-    let providers = pick_organizer_providers(preferred_provider);
+    let providers = OrganizerProviderBackoff::candidates(mgr, preferred_provider).await;
     if !providers.is_empty() {
         let prompt = build_organize_prompt(
             project_root,
@@ -1407,16 +1527,22 @@ async fn organize_project_workspaces_inner(
             &targets_with_snippets,
             auto_apply && target_agent_ids.len() == 1,
         );
-        for provider in providers.into_iter().take(2) {
-            match run_ephemeral_text_prompt(
-                provider,
-                PathBuf::from(project_root),
-                None,
-                prompt.clone(),
-                LLM_ORGANIZE_TIMEOUT_SECS,
-            )
-            .await
-            {
+        let deadline = Instant::now() + Duration::from_secs(2 * LLM_ORGANIZE_TIMEOUT_SECS + 1);
+        for provider in providers {
+            let Some(result) = mgr
+                .organizer_provider_backoff
+                .prompt(
+                    provider,
+                    project_root,
+                    &prompt,
+                    LLM_ORGANIZE_TIMEOUT_SECS,
+                    deadline,
+                )
+                .await
+            else {
+                continue;
+            };
+            match result {
                 Ok(raw) => {
                     if let Some(json_str) = extract_json_object(&raw)
                         && let Ok(parsed) = serde_json::from_str::<LlmOrganizePayload>(json_str)
@@ -1710,6 +1836,38 @@ async fn organize_project_workspaces_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn organizer_quota_uses_only_fresh_default_account_signals_and_future_resets() {
+        let now = chrono::Utc::now();
+        let mut quota = ProviderQuotaSnapshot {
+            provider: ProviderKind::Antigravity,
+            status: Some(QuotaProbeStatus::Ready),
+            account_slot_id: None,
+            account_label: None,
+            credits_remaining: None,
+            error: None,
+            windows: vec![orbit_protocol::QuotaWindow {
+                label: "rolling".into(),
+                used_percent: 100.0,
+                resets_at: Some(now + chrono::TimeDelta::minutes(15)),
+                unknown: false,
+            }],
+            updated_at: now,
+        };
+        assert!(default_account_unavailable(&quota, now));
+        quota.account_slot_id = Some("slot_1".into());
+        assert!(!default_account_unavailable(&quota, now));
+        quota.account_slot_id = Some(DEFAULT_ACCOUNT_SLOT_ID.into());
+        quota.windows[0].resets_at = Some(now);
+        assert!(!default_account_unavailable(&quota, now));
+        quota.status = Some(QuotaProbeStatus::Unauthenticated);
+        assert!(default_account_unavailable(&quota, now));
+        assert!(!default_account_unavailable(
+            &quota,
+            now + chrono::TimeDelta::minutes(6)
+        ));
+    }
 
     #[test]
     fn extracts_json_from_fenced_and_prose_responses() {

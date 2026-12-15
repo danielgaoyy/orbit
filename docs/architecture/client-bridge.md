@@ -86,6 +86,8 @@ Canonical DTOs live in `crates/orbit-client-core/src/contract.rs` (plus `sidebar
 
 ## 4. Cross-Client Parity & Shared Domain Primitives
 
+Native and browser clients check each connected host's advertised release before sending branch or session telemetry requests. Remote Git branch operations require daemon `0.15.14`. The native client can use local Git for a registered local workspace. Rich telemetry requires `0.15.15` because `0.15.14` can abort on a zero time-to-first-token sample. Daemons `0.15.0` through `0.15.14` use the session usage RPC instead.
+
 - **Unified Core Projections (`stage/`, `subagents.rs`, `composer.rs`, `personal_agent.rs`, `usage.rs`)**:
   - `orbit-client-core` precomputes `RichBlockView.content_hash`, `StageTurnView.{fold_hint, display_segments, has_visible_body, fork_up_to_seq, footer_reply_text, effective_work_duration_ms, trailing_activity_started_at_ms}`, `AgentCardView.{activity_state, foreground_phase, waiting_on, foreground_started_at_ms, is_foreground_running, is_background_waiting, supports_fast_mode}`, hidden wakeup filtering, stall thresholds (`30 s` soft / `90 s` hard / `10 s` streaming tail silence), `GOAL_SUCCEEDED_AUTO_DISMISS_MS = 4000`, `ContextOccupancyLevel`, and deterministic 24-animal subagent portraits (`avatar_slug`).
 - **Live Cross-Device Composer Drafts**: `WireMessage::{SyncComposerDraft, ListComposerDrafts, ComposerDraftUpdated, ComposerDraftsSnapshot}` (capped at `64 KiB`, sentinel scope `"__draft__"`) run through daemon's lock-minimal ephemeral `LiveComposerDraftStore` (512-scope LRU, zero SQLite I/O on keystrokes, zero self-echo) and client `ComposerDraftCoalescer` (80 ms normal / 250 ms paste / 0 ms clear or config change), emitting `CoreNotification::ComposerDraftChanged` only.

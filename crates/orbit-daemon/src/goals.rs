@@ -471,17 +471,31 @@ impl GoalCompletionEvaluator for HardenedCliGoalEvaluator {
                 req.transcript_evidence
             );
 
-            let raw = self
-                .backend
-                .complete(LlmBackendCall {
-                    requested_provider: None,
+            let mut providers = [ProviderKind::ClaudeCode, ProviderKind::Codex];
+            if req.agent_provider == Some(ProviderKind::Codex) {
+                providers.reverse();
+            }
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_millis(self.timeout_ms);
+            for provider in providers {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.as_millis() == 0 {
+                    break;
+                }
+                let call = self.backend.complete(LlmBackendCall {
+                    requested_provider: Some(provider),
                     agent_provider: req.agent_provider,
                     requested_model: None,
-                    prompt,
-                    timeout_ms: self.timeout_ms,
-                })
-                .await?;
-            parse_eval_verdict_json(&raw)
+                    prompt: prompt.clone(),
+                    timeout_ms: remaining.as_millis() as u64,
+                });
+                match tokio::time::timeout_at(deadline, call).await {
+                    Ok(Ok(raw)) => return parse_eval_verdict_json(&raw),
+                    Ok(Err(_)) => warn!(?provider, "Goal evaluator provider unavailable"),
+                    Err(_) => break,
+                }
+            }
+            Err("No hardened goal evaluator available within the deadline".into())
         })
     }
 }
@@ -793,6 +807,7 @@ impl GoalMonitorEngine {
         if let Ok(goals) = self.store.list_active_goal_runs() {
             for mut goal in goals {
                 if goal.status == GoalStatus::Verifying {
+                    accumulate_active_duration(&mut goal, now_ms);
                     goal.status = GoalStatus::Running;
                     goal.updated_at_ms = now_ms;
                     let hash = self
@@ -809,6 +824,7 @@ impl GoalMonitorEngine {
                         a.archived_at.is_some() || matches!(a.status, AgentStatus::Closed)
                     });
                     if agent_archived {
+                        accumulate_active_duration(&mut goal, now_ms);
                         goal.status = GoalStatus::Canceled;
                         goal.finished_at_ms = Some(now_ms);
                         goal.updated_at_ms = now_ms;
@@ -1579,7 +1595,15 @@ impl GoalMonitorEngine {
         if let Some(n) = note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             goal.last_verify_output = Some(truncate_chars(&n, 2000));
         }
-        goal.updated_at_ms = now_unix_ms();
+        // Keep the fractional slice on the clock across rapid progress reports.
+        let now_ms = now_unix_ms();
+        let remainder = if goal.status.is_active() {
+            now_ms.saturating_sub(goal.updated_at_ms) % 1000
+        } else {
+            0
+        };
+        accumulate_active_duration(&mut goal, now_ms);
+        goal.updated_at_ms = now_ms - remainder;
         self.store
             .upsert_goal_run(&goal, failure_hash.as_deref())
             .map_err(|e| format!("failed to persist goal progress: {e}"))?;
@@ -1629,10 +1653,29 @@ impl GoalMonitorEngine {
             return self.verify_goal_step(&goal.goal_id, true).await;
         }
 
-        // When no deterministic `verify_command` is set and an independent LLM evaluator is wired
-        // (Claude Code stop-check pattern), verify transcript evidence before approving completion.
-        let mut eval_note: Option<String> = None;
-        if let Some(evaluator) = self.current_evaluator() {
+        self.evaluate_completion(goal, failure_hash, summary, false)
+            .await
+    }
+
+    async fn evaluate_completion(
+        &self,
+        mut goal: GoalRunRecord,
+        failure_hash: Option<String>,
+        summary: Option<String>,
+        automatic: bool,
+    ) -> Result<GoalRunRecord, String> {
+        let before = goal.clone();
+        let persist = |next: &GoalRunRecord| -> Result<(), String> {
+            if !self
+                .store
+                .commit_goal_evaluation(&before, next, failure_hash.as_deref())
+                .map_err(|e| format!("failed to persist goal evaluation: {e}"))?
+            {
+                return Err("Goal changed during evaluation; stale verdict discarded".into());
+            }
+            Ok(())
+        };
+        let result = if let Some(evaluator) = self.current_evaluator() {
             let agent_provider = self
                 .store
                 .get_agent(&goal.agent_id)
@@ -1647,67 +1690,63 @@ impl GoalMonitorEngine {
                 summary: summary.clone(),
                 transcript_evidence,
             };
-            match evaluator.evaluate(eval_req).await {
-                Ok(verdict) if verdict.ok => {
-                    if !verdict.reason.trim().is_empty() {
-                        eval_note = Some(truncate_chars(&verdict.reason, 2000));
-                    }
-                }
-                Ok(verdict) if verdict.impossible => {
-                    let now_ms = now_unix_ms();
-                    let reason = truncate_chars(
-                        if verdict.reason.trim().is_empty() {
-                            "Independent evaluator determined this goal cannot be satisfied in the current session."
-                        } else {
-                            verdict.reason.as_str()
-                        },
-                        500,
-                    );
-                    accumulate_active_duration(&mut goal, now_ms);
-                    goal.status = GoalStatus::Paused;
-                    goal.paused_by_user = false;
-                    goal.pause_reason = Some(reason.clone());
-                    goal.last_verify_output = Some(reason.clone());
-                    goal.updated_at_ms = now_ms;
-                    self.store
-                        .upsert_goal_run(&goal, failure_hash.as_deref())
-                        .map_err(|e| format!("failed to persist paused goal: {e}"))?;
-                    self.release_goal_keep_awake(&goal.goal_id);
-                    self.emit_goal_event(&goal);
-                    self.append_goal_notice(
-                        &goal.agent_id,
-                        "warn",
-                        &format!("Goal paused: {reason}"),
-                    );
-                    return Ok(goal);
-                }
-                Ok(verdict) => {
-                    let reason = truncate_chars(
-                        if verdict.reason.trim().is_empty() {
-                            "Insufficient evidence in the transcript proving every requirement is satisfied."
-                        } else {
-                            verdict.reason.as_str()
-                        },
-                        1000,
-                    );
-                    let now_ms = now_unix_ms();
-                    accumulate_active_duration(&mut goal, now_ms);
-                    goal.last_verify_output = Some(format!("Completion check unmet: {reason}"));
-                    goal.updated_at_ms = now_ms;
-                    let _ = self.store.upsert_goal_run(&goal, failure_hash.as_deref());
-                    self.emit_goal_event(&goal);
-                    return Err(format!(
-                        "Goal completion check did not pass: {reason}. Gather authoritative evidence or complete the missing work, then call `orbit_goal(action=\"complete_goal\")` again."
-                    ));
-                }
-                Err(err) => {
-                    warn!(
-                        goal_id = %goal.goal_id,
-                        error = %err,
-                        "Independent goal evaluator unavailable or timed out; accepting completion"
-                    );
+            evaluator.evaluate(eval_req).await
+        } else {
+            Err("Evaluator not configured".into())
+        };
+        let verdict = match result {
+            Ok(v) if !(v.ok && v.impossible) && (!v.ok || !v.reason.trim().is_empty()) => v,
+            _ => {
+                warn!(goal_id = %goal.goal_id, "Independent goal verification unavailable; pausing");
+                GoalEvalVerdict {
+                    ok: false,
+                    impossible: true,
+                    reason: "Independent verification unavailable. Check evaluator login or configure a verification command, then resume.".into(),
                 }
             }
+        };
+        if !verdict.ok {
+            if verdict.impossible || automatic {
+                let now_ms = now_unix_ms();
+                let reason = truncate_chars(
+                    if verdict.reason.trim().is_empty() && !verdict.impossible {
+                        "Insufficient evidence to verify all criteria."
+                    } else if verdict.reason.trim().is_empty() {
+                        "Independent evaluator determined this goal cannot be satisfied in the current session."
+                    } else {
+                        verdict.reason.as_str()
+                    },
+                    500,
+                );
+                accumulate_active_duration(&mut goal, now_ms);
+                goal.status = GoalStatus::Paused;
+                goal.paused_by_user = false;
+                goal.pause_reason = Some(reason.clone());
+                goal.last_verify_output = Some(reason.clone());
+                goal.updated_at_ms = now_ms;
+                persist(&goal)?;
+                self.release_goal_keep_awake(&goal.goal_id);
+                self.emit_goal_event(&goal);
+                self.append_goal_notice(&goal.agent_id, "warn", &format!("Goal paused: {reason}"));
+                return Ok(goal);
+            }
+            let reason = truncate_chars(
+                if verdict.reason.trim().is_empty() {
+                    "Insufficient evidence in the transcript proving every requirement is satisfied."
+                } else {
+                    verdict.reason.as_str()
+                },
+                1000,
+            );
+            let now_ms = now_unix_ms();
+            accumulate_active_duration(&mut goal, now_ms);
+            goal.last_verify_output = Some(format!("Completion check unmet: {reason}"));
+            goal.updated_at_ms = now_ms;
+            persist(&goal)?;
+            self.emit_goal_event(&goal);
+            return Err(format!(
+                "Goal completion check did not pass: {reason}. Gather authoritative evidence or complete the missing work, then call `orbit_goal(action=\"complete_goal\")` again."
+            ));
         }
 
         let now_ms = now_unix_ms();
@@ -1715,17 +1754,16 @@ impl GoalMonitorEngine {
         for c in &mut goal.criteria {
             c.passed = true;
         }
-        if let Some(s) = summary.filter(|v| !v.trim().is_empty()).or(eval_note) {
-            goal.last_verify_output = Some(truncate_chars(&s, 2000));
-        }
+        let note = summary
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(verdict.reason);
+        goal.last_verify_output = Some(truncate_chars(&note, 2000));
         goal.status = GoalStatus::Succeeded;
         goal.paused_by_user = false;
         goal.pause_reason = None;
         goal.finished_at_ms = Some(now_ms);
         goal.updated_at_ms = now_ms;
-        self.store
-            .upsert_goal_run(&goal, failure_hash.as_deref())
-            .map_err(|e| format!("failed to persist completed goal: {e}"))?;
+        persist(&goal)?;
         self.release_goal_keep_awake(&goal.goal_id);
         self.emit_goal_event(&goal);
         self.append_goal_notice(
@@ -2055,26 +2093,10 @@ impl GoalMonitorEngine {
         let all_criteria_passed =
             !goal.criteria.is_empty() && goal.criteria.iter().all(|c| c.passed);
         if all_criteria_passed {
-            accumulate_active_duration(&mut goal, now_ms);
-            goal.status = GoalStatus::Succeeded;
-            goal.paused_by_user = false;
-            goal.pause_reason = None;
-            goal.finished_at_ms = Some(now_ms);
-            goal.updated_at_ms = now_ms;
-            self.store
-                .upsert_goal_run(&goal, prev_failure_hash.as_deref())
-                .map_err(|e| format!("failed to persist succeeded goal: {e}"))?;
-            self.release_goal_keep_awake(&goal.goal_id);
-            self.emit_goal_event(&goal);
-            self.append_goal_notice(
-                &goal.agent_id,
-                "info",
-                &format!(
-                    "Goal achieved ({}) — all criteria passed.",
-                    format_duration_human(goal.active_duration_secs)
-                ),
-            );
-            return Ok(goal);
+            let summary = goal.last_verify_output.clone();
+            return self
+                .evaluate_completion(goal, prev_failure_hash, summary, true)
+                .await;
         }
 
         accumulate_active_duration(&mut goal, now_ms);
@@ -2906,6 +2928,7 @@ impl GoalMonitorEngine {
         {
             self.abort_active_verification(&goal.goal_id).await;
             let now_ms = now_unix_ms();
+            accumulate_active_duration(&mut goal, now_ms);
             goal.status = GoalStatus::Canceled;
             goal.finished_at_ms = Some(now_ms);
             goal.updated_at_ms = now_ms;
@@ -4946,6 +4969,48 @@ mod tests {
         verdict: Result<GoalEvalVerdict, String>,
     }
 
+    #[tokio::test]
+    async fn evaluator_retries_transport_failure_but_never_rejudges_a_rejection() {
+        struct Backend(std::sync::Mutex<Vec<Option<ProviderKind>>>);
+        impl GuardianLlmBackend for Backend {
+            fn complete<'a>(
+                &'a self,
+                call: LlmBackendCall,
+            ) -> crate::guardian_llm::LlmBackendFuture<'a> {
+                self.0.lock().expect("calls").push(call.requested_provider);
+                Box::pin(async move {
+                    match call.requested_provider {
+                        Some(ProviderKind::ClaudeCode) => Err("Not logged in".into()),
+                        _ => Ok(r#"{"ok":false,"reason":"missing evidence"}"#.into()),
+                    }
+                })
+            }
+        }
+        let backend = Arc::new(Backend(Default::default()));
+        let evaluator = HardenedCliGoalEvaluator::with_backend(backend.clone(), 5000);
+        for agent_provider in [None, Some(ProviderKind::Codex)] {
+            let verdict = evaluator
+                .evaluate(GoalEvalRequest {
+                    agent_provider,
+                    objective: "test".into(),
+                    criteria: vec![],
+                    summary: None,
+                    transcript_evidence: String::new(),
+                })
+                .await
+                .expect("valid rejection");
+            assert!(!verdict.ok);
+        }
+        assert_eq!(
+            *backend.0.lock().expect("calls"),
+            [
+                Some(ProviderKind::ClaudeCode),
+                Some(ProviderKind::Codex),
+                Some(ProviderKind::Codex)
+            ]
+        );
+    }
+
     impl GoalCompletionEvaluator for MockGoalEvaluator {
         fn evaluate<'a>(
             &'a self,
@@ -5021,10 +5086,44 @@ mod tests {
                 passed: true,
             })
             .collect();
-        engine
+        let mut earlier = edited.clone();
+        earlier.updated_at_ms = now_unix_ms() - 2_983_700;
+        store
+            .upsert_goal_run(&earlier, None)
+            .expect("earlier progress");
+        let progressed = engine
             .update_goal_progress(Some("ag_v2"), None, None, all_patches, None)
             .await
             .expect("mark criteria passed");
+        assert!(progressed.active_duration_secs >= 2983);
+        assert!(
+            !store
+                .commit_goal_evaluation(&earlier, &earlier, None)
+                .expect("discard stale result")
+        );
+
+        engine.set_evaluator(Arc::new(MockGoalEvaluator {
+            verdict: Err("Not logged in".into()),
+        }));
+        for automatic in [true, false] {
+            let paused = if automatic {
+                engine.verify_goal_step(&g1.goal_id, false).await
+            } else {
+                engine
+                    .complete_goal(Some("ag_v2"), None, None, None, false)
+                    .await
+            }
+            .expect("unavailable pauses");
+            assert_eq!(paused.status, GoalStatus::Paused);
+            assert!(paused.finished_at_ms.is_none());
+            assert!(
+                paused
+                    .pause_reason
+                    .as_deref()
+                    .is_some_and(|s| s.contains("verification unavailable"))
+            );
+            engine.on_user_prompt_sent("ag_v2").await;
+        }
 
         engine.set_evaluator(Arc::new(MockGoalEvaluator {
             verdict: Ok(GoalEvalVerdict {

@@ -7,6 +7,7 @@ import type {
   SessionTelemetrySnapshot,
 } from "./orbit-ipc";
 import { WebProfileStore } from "./web-profile-store";
+import { compareSemver } from "./ipc/helpers";
 
 type Args = Record<string, unknown>;
 interface Profile {
@@ -267,6 +268,11 @@ export class WasmWebBackend implements OrbitTransportBackend {
       ...snap,
       host: this.hostCard(h),
     };
+  }
+
+  private daemonBefore(h: Host, release: string): boolean {
+    const version = h.model.card().daemon_version?.trim();
+    return !!version && /^v?\d+\.\d+\.\d+(?:[-+]|$)/i.test(version) && compareSemver(version, release) < 0;
   }
 
   private supportsRichSide(h: Host): boolean {
@@ -1468,6 +1474,17 @@ export class WasmWebBackend implements OrbitTransportBackend {
           return emptySnapshot;
         }
         try {
+          await this.connect(h);
+          if (this.daemonBefore(h, "0.15.15")) {
+            const snapshot = h.sessionTelemetry.get(agent) ?? emptySnapshot;
+            if (this.daemonBefore(h, "0.15.0")) return snapshot;
+            const { usage } = await this.rpc(h, "get_session_usage", { agent_id: agent }, 10000);
+            const sessionUsage = usage as SessionTelemetrySnapshot["session_usage"] | undefined;
+            if (sessionUsage?.agent_id !== agent) return snapshot;
+            const result = { ...snapshot, session_usage: sessionUsage };
+            h.sessionTelemetry.set(agent, result);
+            return result;
+          }
           const reply = await this.rpc(h, cmd, { agent_id: agent }, 10000);
           const tel = reply.telemetry as SessionTelemetrySnapshot | undefined;
           if (tel && tel.agent_id) {
@@ -1558,6 +1575,8 @@ export class WasmWebBackend implements OrbitTransportBackend {
         });
         return;
       case "git_list_branches": {
+        await this.connect(h);
+        if (this.daemonBefore(h, "0.15.14")) throw new Error("Git branches require Orbit daemon 0.15.14 or newer");
         const reply = await this.rpc(h, cmd, { cwd: String(a.cwd ?? "") });
         const payload = reply.payload as { data?: unknown } | undefined;
         return payload?.data ?? {
@@ -1568,6 +1587,8 @@ export class WasmWebBackend implements OrbitTransportBackend {
         };
       }
       case "git_checkout_branch": {
+        await this.connect(h);
+        if (this.daemonBefore(h, "0.15.14")) throw new Error("Git branches require Orbit daemon 0.15.14 or newer");
         const cwdStr = String(a.cwd ?? "");
         const reply = await this.rpc(
           h,

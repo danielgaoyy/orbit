@@ -208,13 +208,6 @@ impl SideSessionManager {
         side_mcp_tokens: crate::mcp::SideMcpTokenRegistry,
         orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     ) -> Arc<Self> {
-        let prune_home = home_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            orbit_shim::sandbox::prune_stale_side_scratch_dirs(
-                &prune_home,
-                Duration::from_secs(3600),
-            );
-        });
         let mgr = Arc::new(Self {
             home_dir,
             store,
@@ -233,11 +226,31 @@ impl SideSessionManager {
     }
 
     fn spawn_idle_reaper(mgr: Arc<Self>) {
+        let mgr = Arc::downgrade(&mgr);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut next_prune = tokio::time::Instant::now();
             loop {
                 interval.tick().await;
+                let Some(mgr) = mgr.upgrade() else { break };
+                if tokio::time::Instant::now() >= next_prune {
+                    let home = mgr.home_dir.clone();
+                    let hour = Duration::from_secs(3600);
+                    next_prune = tokio::time::Instant::now() + hour;
+                    tokio::task::spawn_blocking(move || {
+                        match orbit_shim::sandbox::prune_stale_side_scratch_dirs(&home, hour) {
+                            Ok(0) => {}
+                            Ok(failures) => tracing::warn!(
+                                failures,
+                                "Incomplete /btw scratch cleanup; will retry"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(%error, "Cannot scan /btw scratch directory")
+                            }
+                        }
+                    });
+                }
                 mgr.reap_idle_workers().await;
             }
         });

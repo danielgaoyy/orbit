@@ -1035,6 +1035,36 @@ fn managed_artifact_roots(extra_attachments_dir: Option<&Path>) -> Vec<PathBuf> 
     roots
 }
 
+async fn is_managed_artifact(canonical: &Path, attachments: Option<&Path>) -> bool {
+    for root in managed_artifact_roots(attachments) {
+        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
+            && canonical.starts_with(&canon_root)
+        {
+            return true;
+        }
+    }
+    if !canonical
+        .components()
+        .any(|c| c.as_os_str() == "account_slots")
+    {
+        return false;
+    }
+    let Some(home) = attachments
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| std::env::var_os("ORBIT_HOME").map(PathBuf::from))
+        .or_else(|| crate::platform::resolve_user_home_dir().map(|h| h.join(".orbit")))
+    else {
+        return false;
+    };
+    let path = canonical.to_owned();
+    tokio::task::spawn_blocking(move || {
+        orbit_store::temp_refs::is_registered_agy_artifact(&home, &path)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Resolve a path that points directly into an explicitly allowed read-only agent artifact/log
 /// root (such as `$ORBIT_HOME/attachments`, Antigravity brain task logs, or Claude Code task
 /// outputs) even when `cwd` is `"~"` or outside that root.
@@ -1064,14 +1094,9 @@ async fn resolve_managed_artifact_file_if_allowed(
     let canonical = crate::platform::canonicalize_clean_async(&candidate)
         .await
         .ok()?;
-    for root in managed_artifact_roots(extra_attachments_dir) {
-        if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-            && canonical.starts_with(&canon_root)
-        {
-            return Some(canonical);
-        }
-    }
-    None
+    is_managed_artifact(&canonical, extra_attachments_dir)
+        .await
+        .then_some(canonical)
 }
 
 async fn resolve_registered_root_file_if_allowed(
@@ -1300,12 +1325,8 @@ async fn resolve_contained_file_path_with_roots(
     }
 
     if allow_managed_artifacts {
-        for root in managed_artifact_roots(scope.extra_attachments_dir) {
-            if let Ok(canon_root) = crate::platform::canonicalize_clean_async(&root).await
-                && canonical.starts_with(&canon_root)
-            {
-                return Ok(canonical);
-            }
+        if is_managed_artifact(&canonical, scope.extra_attachments_dir).await {
+            return Ok(canonical);
         }
         if is_same_repo_worktree_file(&canonical_cwd, &canonical, worktree_roots, home.as_deref()) {
             return Ok(canonical);

@@ -70,6 +70,7 @@ Protocol types separate foreground execution from passive background waits:
 - **Zero-Base64 binary Range streaming**:
   - `WireMessage::ReadMediaRange` + `MediaBinaryFrame` (`DIRECT_BIN_MEDIA = 0x4D`, `E2EE_FRAME_MEDIA = 0x03`, 512 KiB default / 1 MiB max chunk, up to 2 GiB media files) stream images, video, audio, and PDFs directly without Base64 expansion.
   - `orbit-daemon` enforces `WorkspaceFileReadScope` authorization, temp-file ownership checks, 4 KiB magic-byte sniffing (rejecting non-media source files), and O(1) `stat` ETag validation.
+  - Daemon and local desktop previews recognize canonical Antigravity brain artifacts in registered `EnvDir` account slots. Unregistered slots and paths that resolve outside the artifact layout receive no extra read permission.
   - `orbit-client-core/src/media_server.rs` hosts a lazy loopback `127.0.0.1:0` HTTP/1.1 `206 Partial Content` server authenticated by a 256-bit per-launch token with a 32 MiB RAM + 256 MiB `0600` disk LRU cache, falling back transparently to `ReadWorkspaceFile` on older daemons.
 
 ---
@@ -88,6 +89,10 @@ Protocol types separate foreground execution from passive background waits:
 ---
 
 ## 6. Host Subsystems & Modular Core Baselines
+
+Linux file watchers track the registered directory paths under each workspace root. Removed subtrees return capacity to the root and duplicate rename notifications consume no extra watches. The per-root limit still bounds watches on large trees. Linux keep-awake reports active only after `systemd-inhibit` confirms the idle lock. Re-enabling the setting retries a helper that previously failed.
+
+Conversation summaries and workspace organization share per-provider backoff for the daemon's default accounts. The organizer skips fresh reports of exhausted quota or missing authentication and tries available providers within a shared request deadline before falling back to heuristics.
 
 ### Cross-Provider Project Memory (`crates/orbit-store/src/memory.rs`)
 

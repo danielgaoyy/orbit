@@ -178,7 +178,15 @@ private object LightboxChromeTokens {
 object OrbitPromptImageCache {
     private const val MAX_CACHE_KIB = 32 * 1024 // 32 MiB byte-budgeted bitmap cache (`P1-7`)
     private const val THUMB_DECODE_DIMENSION_PX = 256
+    private const val PREVIEW_DECODE_DIMENSION_PX = 1280
     private const val MAX_DECODE_DIMENSION_PX = 2048
+    private val LOOPBACK_MEDIA_URL_REGEX = Regex("^http://127\\.0\\.0\\.1:\\d+/m/", RegexOption.IGNORE_CASE)
+
+    internal fun appendLoopbackMediaVariantQuery(url: String, query: String): String {
+        if (!LOOPBACK_MEDIA_URL_REGEX.containsMatchIn(url)) return url
+        val separator = if (url.contains('?')) '&' else '?'
+        return "$url$separator$query"
+    }
 
     private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
@@ -210,10 +218,15 @@ object OrbitPromptImageCache {
         path: String,
         cwd: String = "",
         thumbnail: Boolean = false,
+        preview: Boolean = false,
     ): String {
         val cleanHost = hostId.trim()
         val cleanPath = path.trim()
-        val tier = if (thumbnail) "thumb" else "full"
+        val tier = when {
+            thumbnail -> "thumb"
+            preview -> "preview"
+            else -> "full"
+        }
         val normalizedCwd = normalizeCwdForKey(cleanPath, cwd)
         return if (normalizedCwd.isNotEmpty()) {
             "$cleanHost::$normalizedCwd::$cleanPath::$tier"
@@ -227,10 +240,11 @@ object OrbitPromptImageCache {
         path: String,
         cwd: String = "",
         thumbnail: Boolean = false,
+        preview: Boolean = false,
     ): OrbitPromptImageEntry? {
         if (hostId.isBlank() || path.isBlank()) return null
-        val primaryKey = buildKey(hostId, path, cwd, thumbnail = thumbnail)
-        val fallbackFullKey = if (thumbnail) buildKey(hostId, path, cwd, thumbnail = false) else null
+        val primaryKey = buildKey(hostId, path, cwd, thumbnail = thumbnail, preview = preview)
+        val fallbackFullKey = if (thumbnail || preview) buildKey(hostId, path, cwd, thumbnail = false, preview = false) else null
         return synchronized(lock) {
             cache.get(primaryKey) ?: fallbackFullKey?.let { cache.get(it) }
         }
@@ -280,7 +294,8 @@ object OrbitPromptImageCache {
         if (hostId.isBlank() || path.isBlank()) return
         synchronized(lock) {
             cache.remove(buildKey(hostId, path, cwd, thumbnail = true))
-            cache.remove(buildKey(hostId, path, cwd, thumbnail = false))
+            cache.remove(buildKey(hostId, path, cwd, preview = true))
+            cache.remove(buildKey(hostId, path, cwd, thumbnail = false, preview = false))
         }
     }
 
@@ -290,6 +305,7 @@ object OrbitPromptImageCache {
         cwd: String,
         path: String,
         thumbnail: Boolean = false,
+        preview: Boolean = false,
         forceRefresh: Boolean = false,
     ): OrbitPromptImageEntry {
         val cleanHost = hostId.trim()
@@ -302,11 +318,15 @@ object OrbitPromptImageCache {
         if (forceRefresh) {
             invalidate(cleanHost, cleanPath, cleanCwd)
         } else {
-            getCached(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail)?.let { return it }
+            getCached(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail, preview = preview)?.let { return it }
         }
 
-        val maxDim = if (thumbnail) THUMB_DECODE_DIMENSION_PX else MAX_DECODE_DIMENSION_PX
-        val key = buildKey(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail)
+        val maxDim = when {
+            thumbnail -> THUMB_DECODE_DIMENSION_PX
+            preview -> PREVIEW_DECODE_DIMENSION_PX
+            else -> MAX_DECODE_DIMENSION_PX
+        }
+        val key = buildKey(cleanHost, cleanPath, cleanCwd, thumbnail = thumbnail, preview = preview)
         val existing = inFlight[key]
         val deferred = if (existing != null) {
             existing
@@ -325,10 +345,15 @@ object OrbitPromptImageCache {
                         store.resolveMediaUrl(cleanHost, cleanCwd, cleanPath)?.url
                     }
                     if (!directUrl.isNullOrBlank()) {
+                        val requestUrl = when {
+                            thumbnail -> appendLoopbackMediaVariantQuery(directUrl, "preview=1&w=320&q=78")
+                            preview -> appendLoopbackMediaVariantQuery(directUrl, "preview=1&w=1280&q=82")
+                            else -> directUrl
+                        }
                         val directBytes = runCatching {
-                            val conn = (URL(directUrl).openConnection() as HttpURLConnection).apply {
+                            val conn = (URL(requestUrl).openConnection() as HttpURLConnection).apply {
                                 connectTimeout = 10_000
-                                readTimeout = 20_000
+                                readTimeout = 25_000
                                 requestMethod = "GET"
                             }
                             try {
@@ -1386,7 +1411,7 @@ fun OrbitInlineMediaBlock(
                 var imageEntry by remember(mediaCtx?.hostId, mediaCtx?.cwd, cleanUrl) {
                     mutableStateOf(
                         mediaCtx?.let {
-                            OrbitPromptImageCache.getCached(it.hostId, cleanUrl, it.cwd, thumbnail = false)
+                            OrbitPromptImageCache.getCached(it.hostId, cleanUrl, it.cwd, preview = true)
                         },
                     )
                 }
@@ -1398,7 +1423,7 @@ fun OrbitInlineMediaBlock(
                         hostId = ctx.hostId,
                         cwd = ctx.cwd,
                         path = cleanUrl,
-                        thumbnail = false,
+                        preview = true,
                     )
                 }
 
@@ -1492,13 +1517,18 @@ fun OrbitInlineMediaBlock(
                         .clickable(enabled = mediaCtx != null, role = Role.Button) {
                             val ctx = mediaCtx ?: return@clickable
                             haptics.perform(OrbitHapticTier.SELECTION)
-                            val streamUrl = if (
+                            val rawStreamUrl = if (
                                 cleanUrl.startsWith("http://", ignoreCase = true) ||
                                 cleanUrl.startsWith("https://", ignoreCase = true)
                             ) {
                                 cleanUrl
                             } else {
                                 ctx.store.resolveMediaUrl(ctx.hostId, ctx.cwd, cleanUrl)?.url
+                            }
+                            val streamUrl = if (rawStreamUrl != null && normalizedKind == OrbitNativeMediaKind.VIDEO) {
+                                OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                            } else {
+                                rawStreamUrl
                             }
                             if (!streamUrl.isNullOrBlank()) {
                                 ctx.onOpenMedia(

@@ -851,6 +851,11 @@ pub struct HostInfo {
     /// default mode. Older daemons omit this field (decoding as `false`).
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub supports_exact_create_mode: bool,
+    /// True when the daemon supports on-demand server-side media optimization (`ReadMediaPreview`),
+    /// active media stream cancellation (`CancelMediaStream`), and dedicated `orbit-media-lane`
+    /// streaming tunnels. Older daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_media_preview: bool,
 }
 
 /// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.

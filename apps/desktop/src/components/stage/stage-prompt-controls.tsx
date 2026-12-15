@@ -34,6 +34,7 @@ import {
   Maximize2,
   MessageSquareText,
   Music,
+  Play,
   Quote,
   Sparkles,
   SquareTerminal,
@@ -67,7 +68,12 @@ import { extractDirectAgentMessagePresentation } from "@/lib/agent-message-clean
 import { openOrbitLink, prefetchOrbitLink } from "@/lib/file-links";
 import { cancelHoverPrefetch, makePrefetchTriggerProps } from "@/lib/file-prefetch";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { detectRichMediaKind } from "@/lib/media-utils";
+import {
+  buildMediaVariantUrl,
+  detectRichMediaKind,
+  isLoopbackMediaUrl,
+} from "@/lib/media-utils";
+import { isLocalHostCard } from "@/lib/projects";
 import {
   type AgentCardView,
   type PromptBadge,
@@ -155,6 +161,11 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
   onPreviewImage: (img: PromptImagePreviewTarget) => void;
 }) {
   const { t } = useI18n();
+  const isLocalHost = useOrbitSelector((s) => {
+    const host = hostId ? s.hostDetails[hostId]?.host : null;
+    return host ? isLocalHostCard(host) : false;
+  });
+  const [thumbPreviewFallback, setThumbPreviewFallback] = useState(false);
   const recent = useMemo(
     () =>
       !badge.path
@@ -224,6 +235,15 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
   if (thumbState.status === "ready" && thumbState.url) {
     const imgUrl = thumbState.url;
     const imgPath = thumbState.resolvedPath ?? effectivePath;
+    const useRemoteThumb = Boolean(!isLocalHost && isLoopbackMediaUrl(imgUrl));
+    const chipThumbUrl =
+      useRemoteThumb && !thumbPreviewFallback
+        ? (buildMediaVariantUrl(imgUrl, { kind: "image-preview", maxEdge: 320, quality: 78 }) ??
+          imgUrl)
+        : imgUrl;
+    const lightboxPreviewUrl = useRemoteThumb
+      ? buildMediaVariantUrl(imgUrl, { kind: "image-preview", maxEdge: 1280, quality: 82 })
+      : null;
     return (
       <button
         type="button"
@@ -237,6 +257,7 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
               galleryIndex = gallery.length;
               gallery.push({
                 url: imgUrl,
+                previewUrl: lightboxPreviewUrl,
                 label: badge.label,
                 path: imgPath,
                 hostId,
@@ -257,6 +278,14 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
             if (siblingUrl) {
               gallery.push({
                 url: siblingUrl,
+                previewUrl:
+                  !isLocalHost && isLoopbackMediaUrl(siblingUrl)
+                    ? buildMediaVariantUrl(siblingUrl, {
+                        kind: "image-preview",
+                        maxEdge: 1280,
+                        quality: 82,
+                      })
+                    : null,
                 label: b.label,
                 path: cachedSibling?.status === "ready" ? cachedSibling.resolvedPath : siblingPath,
                 hostId,
@@ -266,6 +295,7 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
           }
           onPreviewImage({
             url: imgUrl,
+            previewUrl: lightboxPreviewUrl,
             label: badge.label,
             path: imgPath,
             hostId,
@@ -277,13 +307,17 @@ const PromptImageThumbnail = memo(function PromptImageThumbnail({
         className="group/img border-border-subtle bg-surface-recessed relative size-[56px] shrink-0 cursor-pointer overflow-hidden rounded-[12px] border shadow-sm transition-[border-color,box-shadow] duration-150 hover:border-border-strong"
       >
         <img
-          src={imgUrl}
+          src={chipThumbUrl}
           alt={badge.label}
           decoding="async"
           draggable={false}
-          onError={() =>
-            setThumbState({ status: "fallback", url: null, resolvedPath: imgPath })
-          }
+          onError={() => {
+            if (useRemoteThumb && !thumbPreviewFallback) {
+              setThumbPreviewFallback(true);
+            } else {
+              setThumbState({ status: "fallback", url: null, resolvedPath: imgPath });
+            }
+          }}
           className="size-full object-cover transition-transform duration-200 ease-[var(--ease-out-expo)] group-hover/img:scale-[1.03]"
         />
       </button>
@@ -311,11 +345,21 @@ const PromptVideoPreview = memo(function PromptVideoPreview({
   cwd: string;
 }) {
   const { t } = useI18n();
+  const isLocalHost = useOrbitSelector((s) => {
+    const host = hostId ? s.hostDetails[hostId]?.host : null;
+    return host ? isLocalHostCard(host) : false;
+  });
   const fileTarget = badge.path?.trim() || badge.label;
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [playingInline, setPlayingInline] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [streamFallback, setStreamFallback] = useState(false);
 
   useEffect(() => {
+    setPlayingInline(false);
+    setPosterFailed(false);
+    setStreamFallback(false);
     if (!hostId || !fileTarget) {
       setResolvedUrl(null);
       return;
@@ -368,16 +412,67 @@ const PromptVideoPreview = memo(function PromptVideoPreview({
   );
 
   if (resolvedUrl && !failed) {
+    const canUseRemotePreview = Boolean(!isLocalHost && isLoopbackMediaUrl(resolvedUrl));
+    const posterUrl =
+      canUseRemotePreview && !posterFailed
+        ? buildMediaVariantUrl(resolvedUrl, { kind: "video-poster", maxEdge: 640 })
+        : null;
+    const streamUrl =
+      canUseRemotePreview && !streamFallback
+        ? (buildMediaVariantUrl(resolvedUrl, { kind: "video-stream-preview" }) ?? resolvedUrl)
+        : resolvedUrl;
+    const showPosterCard = canUseRemotePreview && !playingInline;
     return (
       <div className="group/pvid bg-surface-recessed relative w-fit max-w-[360px] overflow-hidden rounded-xl ring-1 ring-black/10 ring-inset dark:ring-white/10">
-        <video
-          src={resolvedUrl}
-          controls
-          playsInline
-          preload="metadata"
-          onError={() => setFailed(true)}
-          className="block max-h-[220px] max-w-full bg-black object-contain"
-        />
+        {showPosterCard ? (
+          <button
+            type="button"
+            onClick={() => setPlayingInline(true)}
+            aria-label={`${t("media.playVideo")}: ${badge.label}`}
+            className="group/play relative flex min-h-[124px] min-w-[200px] max-w-full cursor-pointer items-center justify-center bg-neutral-950/92"
+          >
+            {posterUrl ? (
+              <img
+                src={posterUrl}
+                alt={badge.label}
+                loading="lazy"
+                decoding="async"
+                onError={() => setPosterFailed(true)}
+                className="block max-h-[220px] max-w-full object-contain"
+              />
+            ) : (
+              <div className="flex h-[136px] w-[240px] max-w-full flex-col items-center justify-end px-3 pb-2.5">
+                <span className="max-w-full truncate font-mono text-[11px] text-white/70">
+                  {badge.label}
+                </span>
+              </div>
+            )}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15 transition-colors duration-150 group-hover/play:bg-black/25"
+            >
+              <span className="flex size-10 items-center justify-center rounded-full bg-black/60 text-white shadow-md ring-1 ring-white/20 backdrop-blur-md transition-transform duration-150 ease-[var(--ease-out-expo)] group-hover/play:scale-105 motion-reduce:transition-none">
+                <Play className="ml-0.5 size-4 fill-current" />
+              </span>
+            </span>
+          </button>
+        ) : (
+          <video
+            src={streamUrl}
+            autoPlay={playingInline}
+            controls
+            playsInline
+            preload={playingInline ? "auto" : "metadata"}
+            onError={() => {
+              if (canUseRemotePreview && !streamFallback) {
+                setStreamFallback(true);
+              } else {
+                setFailed(true);
+              }
+            }}
+            className="block max-h-[220px] max-w-full bg-black object-contain"
+          />
+        )}
         <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-90 transition-opacity group-hover/pvid:opacity-100">
           <button
             type="button"
@@ -430,6 +525,7 @@ export const PromptImageLightbox = memo(function PromptImageLightbox({
     return [
       {
         url: target.url,
+        previewUrl: target.previewUrl ?? null,
         label: target.label,
         path: target.path,
         hostId: target.hostId,

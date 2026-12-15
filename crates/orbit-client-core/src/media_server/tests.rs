@@ -4,12 +4,18 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
+use orbit_protocol::MediaPreviewKind;
+
 use crate::app_core::OrbitAppCore;
 
 use super::MediaServerState;
-use super::cache::{ChunkCacheKey, ChunkLruCache};
-use super::http::{ByteRange, HttpMethod, parse_range_header, serve_memory_bytes};
-use super::remote::{RemoteMedia, STREAM_CHUNK_BYTES};
+use super::cache::{ChunkCacheKey, ChunkLruCache, compute_variant_cache_key};
+use super::http::{
+    ByteRange, HttpMethod, ParsedMediaQuery, parse_range_header, serve_memory_bytes,
+};
+use super::remote::{
+    RemoteMedia, RemoteMediaMode, STREAM_CHUNK_BYTES, detect_mp4_tail_moov_offset,
+};
 
 #[test]
 fn parse_range_header_handles_open_closed_suffix_and_invalid() {
@@ -108,14 +114,22 @@ fn chunk_lru_cache_tracks_hits_and_evicts_oldest_under_budget() {
 #[tokio::test]
 async fn remote_chunk_stream_reuses_buffers_in_file_order() {
     let core = OrbitAppCore::open_in_memory().expect("core");
-    let server = MediaServerState::new(None);
-    let remote = RemoteMedia::new(&server, &core, "offline", "/repo", "video.mp4");
+    let server = Arc::new(MediaServerState::new(None));
+    let remote = RemoteMedia::new(
+        &server,
+        &core,
+        "offline",
+        "/repo",
+        "video.mp4",
+        RemoteMediaMode::Original,
+        0,
+    );
     let stride = u64::from(STREAM_CHUNK_BYTES);
     let mut cached = Vec::new();
     for index in (0..6).rev() {
-        cached.push(remote.cache_probe("key", "etag", index * stride, vec![index as u8]));
+        cached.push(remote.cache_probe("key", "etag", index * stride, vec![index as u8], false));
     }
-    let prefetched = remote.cache_probe("key", "etag", stride, vec![42]);
+    let prefetched = remote.cache_probe("key", "etag", stride, vec![42], false);
     let prefetched_bytes = Arc::clone(&prefetched.bytes);
     let mut chunks = std::pin::pin!(remote.chunks("key", "etag", 0..=5, Some(prefetched)));
     for expected in cached.iter().rev() {
@@ -177,6 +191,7 @@ async fn serve_memory_bytes_sets_download_disposition_and_svg_sandbox_csp() {
             "image/svg+xml",
             "etag-1",
             Some("diagram.svg"),
+            false,
         )
         .await;
     });
@@ -193,4 +208,201 @@ async fn serve_memory_bytes_sets_download_disposition_and_svg_sandbox_csp() {
     assert!(text.contains(
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"
     ));
+}
+
+#[test]
+fn parsed_media_query_parses_preview_poster_stream_and_download_precedence() {
+    assert_eq!(
+        ParsedMediaQuery::parse(None),
+        ParsedMediaQuery {
+            force_download: false,
+            preview_kind: None,
+        }
+    );
+    assert_eq!(
+        ParsedMediaQuery::parse(Some("preview=1&w=1280&q=82")),
+        ParsedMediaQuery {
+            force_download: false,
+            preview_kind: Some(MediaPreviewKind::ImageThumbnail {
+                max_edge: 1280,
+                quality: 82,
+            }),
+        }
+    );
+    // Clamps out-of-range width and quality safely
+    assert_eq!(
+        ParsedMediaQuery::parse(Some("preview=1&w=99999&q=10")),
+        ParsedMediaQuery {
+            force_download: false,
+            preview_kind: Some(MediaPreviewKind::ImageThumbnail {
+                max_edge: 2560,
+                quality: 50,
+            }),
+        }
+    );
+    assert_eq!(
+        ParsedMediaQuery::parse(Some("poster=1&w=960")),
+        ParsedMediaQuery {
+            force_download: false,
+            preview_kind: Some(MediaPreviewKind::VideoPoster { max_edge: 960 }),
+        }
+    );
+    assert_eq!(
+        ParsedMediaQuery::parse(Some("stream=preview")),
+        ParsedMediaQuery {
+            force_download: false,
+            preview_kind: Some(MediaPreviewKind::VideoFastStream),
+        }
+    );
+    // download=1 always forces original full file
+    assert_eq!(
+        ParsedMediaQuery::parse(Some("preview=1&w=640&download=1")),
+        ParsedMediaQuery {
+            force_download: true,
+            preview_kind: None,
+        }
+    );
+}
+
+#[test]
+fn detect_mp4_tail_moov_offset_identifies_tail_vs_faststart_and_largesize() {
+    // Faststart MP4: ftyp -> moov -> mdat
+    let mut faststart = Vec::new();
+    faststart.extend_from_slice(&16u32.to_be_bytes());
+    faststart.extend_from_slice(b"ftypisom\0\0\0\0");
+    faststart.extend_from_slice(&16u32.to_be_bytes());
+    faststart.extend_from_slice(b"moov\0\0\0\0\0\0\0\0");
+    faststart.extend_from_slice(&1024u32.to_be_bytes());
+    faststart.extend_from_slice(b"mdat");
+    assert_eq!(detect_mp4_tail_moov_offset(&faststart, 1056), None);
+
+    // Non-faststart MP4: ftyp (16 bytes) -> mdat (10 MiB) -> moov at tail
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&16u32.to_be_bytes());
+    tail.extend_from_slice(b"ftypisom\0\0\0\0");
+    let mdat_size: u32 = 10 * 1024 * 1024;
+    tail.extend_from_slice(&mdat_size.to_be_bytes());
+    tail.extend_from_slice(b"mdat");
+    tail.resize(4096, 0);
+    let total_size = 16 + u64::from(mdat_size) + 8192;
+    assert_eq!(
+        detect_mp4_tail_moov_offset(&tail, total_size),
+        Some(16 + u64::from(mdat_size))
+    );
+
+    // 64-bit largesize mdat (>4 GiB)
+    let mut large = Vec::new();
+    large.extend_from_slice(&16u32.to_be_bytes());
+    large.extend_from_slice(b"ftypmp42\0\0\0\0");
+    large.extend_from_slice(&1u32.to_be_bytes()); // largesize marker
+    large.extend_from_slice(b"mdat");
+    let huge_mdat: u64 = 5_000_000_000;
+    large.extend_from_slice(&huge_mdat.to_be_bytes());
+    large.resize(4096, 0);
+    assert_eq!(
+        detect_mp4_tail_moov_offset(&large, 16 + huge_mdat + 65536),
+        Some(16 + huge_mdat)
+    );
+}
+
+#[tokio::test]
+async fn persistent_chunk_disk_cache_roundtrips_and_separates_variants() {
+    let dir = std::env::temp_dir().join(format!("orbit-chunk-cache-{}", Uuid::new_v4().simple()));
+    let server = Arc::new(MediaServerState::new(Some(dir.clone())));
+
+    let base_key = compute_variant_cache_key("h1", "/repo", "clip.mp4", "");
+    let preview_key = compute_variant_cache_key("h1", "/repo", "clip.mp4", "stream:preview");
+    assert_ne!(base_key, preview_key);
+
+    let key = ChunkCacheKey {
+        cache_key: preview_key.clone(),
+        etag: "etag-v1".to_string(),
+        chunk_idx: 3,
+    };
+    let payload = Arc::new(vec![0xABu8; 4096]);
+    server.persist_chunk_to_disk_async(key.clone(), Arc::clone(&payload));
+
+    // Wait briefly for the blocking disk write to finish
+    let mut loaded = None;
+    for _ in 0..40 {
+        if let Some(bytes) = server.read_disk_chunk(&key).await {
+            loaded = Some(bytes);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(loaded.as_deref().map(Vec::as_slice), Some(&payload[..]));
+
+    // Mismatched etag or chunk index must miss
+    let stale_key = ChunkCacheKey {
+        cache_key: preview_key,
+        etag: "etag-v2".to_string(),
+        chunk_idx: 3,
+    };
+    assert!(server.read_disk_chunk(&stale_key).await.is_none());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn loopback_media_http_supports_keep_alive_across_multiple_requests() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = std::env::temp_dir().join(format!("orbit-ka-media-{}", Uuid::new_v4().simple()));
+    tokio::fs::create_dir_all(&dir).await.expect("mkdir");
+    let img_path = dir.join("sample.png");
+    let body = b"\x89PNG\r\n\x1a\nkeep-alive-payload-123456";
+    tokio::fs::write(&img_path, body).await.expect("write png");
+
+    let core = OrbitAppCore::open_in_memory().expect("core");
+    core.insert_test_local_host("local-host");
+    let resolved = core
+        .resolve_media_url("local-host", dir.to_string_lossy().as_ref(), "sample.png")
+        .expect("resolve local media url");
+    let url = resolved.url;
+    let rest = url.strip_prefix("http://").expect("http url");
+    let (addr, path) = rest.split_once('/').expect("host/path");
+    let req_path = format!("/{path}");
+
+    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    for (idx, conn_hdr) in ["keep-alive", "close"].iter().enumerate() {
+        let req =
+            format!("GET {req_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: {conn_hdr}\r\n\r\n");
+        write_half
+            .write_all(req.as_bytes())
+            .await
+            .expect("write req");
+        write_half.flush().await.expect("flush req");
+
+        let mut status = String::new();
+        reader.read_line(&mut status).await.expect("status");
+        assert!(status.contains("200 OK"), "req {idx} status: {status}");
+
+        let mut content_len = 0usize;
+        let mut saw_conn = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("header");
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().expect("content-length");
+                } else if k.eq_ignore_ascii_case("connection") {
+                    saw_conn = v.trim().to_ascii_lowercase();
+                }
+            }
+        }
+        assert_eq!(content_len, body.len());
+        assert_eq!(saw_conn, *conn_hdr);
+        let mut got = vec![0u8; content_len];
+        reader.read_exact(&mut got).await.expect("read body");
+        assert_eq!(got.as_slice(), body);
+    }
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }

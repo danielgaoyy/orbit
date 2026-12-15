@@ -279,6 +279,14 @@ export struct OrbitMathBlockCard {
   }
 }
 
+function appendLoopbackMediaQuery(url: string, query: string): string {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/m\//i.test(url)) {
+    return url;
+  }
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}${query}`;
+}
+
 @ComponentV2
 export struct OrbitInlineMediaCard {
   @Param @Require block: OrbitRichBlockModel;
@@ -286,6 +294,7 @@ export struct OrbitInlineMediaCard {
   @Param cwd: string = '';
 
   @Local private resolvedUri: string = '';
+  @Local private previewFallback: boolean = false;
   @Local private imageFailed: boolean = false;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -335,6 +344,7 @@ export struct OrbitInlineMediaCard {
 
   private resolveMediaSource(): void {
     this.imageFailed = false;
+    this.previewFallback = false;
     const raw = this.block.mediaUrl.trim();
     if (raw.length === 0) {
       this.resolvedUri = '';
@@ -349,11 +359,25 @@ export struct OrbitInlineMediaCard {
     this.resolvedUri = resolved !== null ? resolved.url : '';
   }
 
+  private inlineImageUri(): string {
+    if (this.resolvedUri.length === 0 || this.previewFallback) {
+      return this.resolvedUri;
+    }
+    return appendLoopbackMediaQuery(this.resolvedUri, 'preview=1&w=1280&q=82');
+  }
+
+  private streamVideoUri(): string {
+    if (this.resolvedUri.length === 0) {
+      return '';
+    }
+    return appendLoopbackMediaQuery(this.resolvedUri, 'stream=preview');
+  }
+
   build() {
     Column({ space: 4 }) {
       if (this.normalizedKind() === 'image') {
         if (this.resolvedUri.length > 0 && !this.imageFailed) {
-          Image(this.resolvedUri)
+          Image(this.inlineImageUri())
             .width('100%')
             .constraintSize({ maxHeight: 300 })
             .objectFit(ImageFit.Contain)
@@ -361,7 +385,11 @@ export struct OrbitInlineMediaCard {
             .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             .backgroundColor(ORBIT_COLOR.code)
             .onError(() => {
-              this.imageFailed = true;
+              if (!this.previewFallback && this.inlineImageUri() !== this.resolvedUri) {
+                this.previewFallback = true;
+              } else {
+                this.imageFailed = true;
+              }
             })
             .onClick(() => {
               this.store.openImageViewerModal(this.resolvedUri, this.displayTitle());
@@ -454,7 +482,8 @@ export struct OrbitInlineMediaCard {
         .onClick(() => {
           const kind = this.normalizedKind();
           if ((kind === 'video' || kind === 'audio') && this.resolvedUri.length > 0) {
-            this.store.openMediaViewerModal(this.resolvedUri, this.displayTitle(), kind);
+            const mediaUri = kind === 'video' ? this.streamVideoUri() : this.resolvedUri;
+            this.store.openMediaViewerModal(mediaUri, this.displayTitle(), kind);
           } else {
             this.store.openSidePanelFileTab(this.effectiveHostId(), this.effectiveCwd(), this.block.mediaUrl, null, null, true);
           }

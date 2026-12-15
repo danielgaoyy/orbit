@@ -9951,11 +9951,17 @@ public final class OrbitIosStore: ObservableObject {
                 )
                 presentedDirectImageGallery = PromptImageGalleryPresentation(items: [item], initialIndex: 0)
                 return
-            } else if let streamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(
+            } else if let rawStreamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(
                 hostId: effectiveHost,
                 cwd: effectiveRoot,
                 path: resolved
             ) {
+                let streamUrl = mediaKind == .video
+                    ? OrbitPromptImageCache.loopbackMediaVariantUrl(
+                        rawStreamUrl,
+                        queryItems: [URLQueryItem(name: "stream", value: "preview")]
+                    )
+                    : rawStreamUrl
                 hapticLight()
                 presentedNativeMedia = OrbitNativeMediaPresentation(
                     kind: mediaKind,

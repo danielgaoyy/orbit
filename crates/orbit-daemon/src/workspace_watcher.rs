@@ -91,25 +91,121 @@ pub(crate) struct ClassifiedPathChange {
     pub is_skills_or_rules: bool,
 }
 
+/// Normalize a canonical workspace root into a registry lookup key.
+/// Strips Windows `\\?\` verbatim prefixes, normalizes `\` -> `/`, trims trailing slashes,
+/// and folds ASCII/Unicode case on Windows (preserving case on POSIX).
+pub(crate) fn normalize_watch_root_key(root: &Path, case_insensitive: bool) -> String {
+    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&root.to_string_lossy());
+    let mut key = stripped.replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
+        key.pop();
+    }
+    if case_insensitive {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+fn watch_root_key(root: &Path) -> String {
+    normalize_watch_root_key(root, cfg!(windows))
+}
+
+/// Split a normalized path string (`\` -> `/`, verbatim prefix stripped) into its prefix/root
+/// anchor plus non-empty relative path segments, rejecting `..` traversal components.
+fn split_normalized_path_segments(path: &Path) -> Option<Vec<String>> {
+    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&path.to_string_lossy());
+    let unified = stripped.replace('\\', "/");
+    let mut out = Vec::new();
+    // Preserve leading root/UNC/drive distinction so `/a/b` never matches `a/b` or `C:/a/b`.
+    if let Some(rest) = unified.strip_prefix("//") {
+        out.push("//".to_string());
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return None;
+            }
+            out.push(seg.to_string());
+        }
+    } else if let Some(rest) = unified.strip_prefix('/') {
+        out.push("/".to_string());
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return None;
+            }
+            out.push(seg.to_string());
+        }
+    } else {
+        for seg in unified.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return None;
+            }
+            out.push(seg.to_string());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Strip `root` from `raw_path`, comparing leading components case-insensitively when
+/// `case_insensitive` is true (Windows), while preserving the original casing of the returned
+/// relative path segments.
+pub(crate) fn strip_watched_prefix_components(
+    root: &Path,
+    raw_path: &Path,
+    case_insensitive: bool,
+) -> Option<Vec<String>> {
+    if !case_insensitive {
+        let rel = raw_path.strip_prefix(root).ok()?;
+        let mut comps: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(os) => {
+                    let s = os.to_string_lossy();
+                    if !s.is_empty() {
+                        comps.push(s.into_owned());
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        return Some(comps);
+    }
+    let root_segs = split_normalized_path_segments(root)?;
+    let raw_segs = split_normalized_path_segments(raw_path)?;
+    if raw_segs.len() < root_segs.len() {
+        return None;
+    }
+    for (r, p) in root_segs.iter().zip(raw_segs.iter()) {
+        if r.to_lowercase() != p.to_lowercase() {
+            return None;
+        }
+    }
+    Some(raw_segs[root_segs.len()..].to_vec())
+}
+
 /// Filter and classify a raw filesystem path relative to a watched canonical workspace root.
 ///
 /// Returns `None` for ignored build/VCS noise (`.git/objects`, `.git/logs`, `target/`,
 /// `node_modules/`, `dist/`, `.next/`, `build/`, editor swap/temp files).
 pub(crate) fn classify_watched_path(root: &Path, raw_path: &Path) -> Option<ClassifiedPathChange> {
-    let rel = raw_path.strip_prefix(root).ok()?;
-    let mut comps: Vec<String> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(os) => {
-                let s = os.to_string_lossy();
-                if !s.is_empty() {
-                    comps.push(s.into_owned());
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
+    classify_watched_path_with_case(root, raw_path, cfg!(windows))
+}
+
+pub(crate) fn classify_watched_path_with_case(
+    root: &Path,
+    raw_path: &Path,
+    case_insensitive: bool,
+) -> Option<ClassifiedPathChange> {
+    let comps = strip_watched_prefix_components(root, raw_path, case_insensitive)?;
     if comps.is_empty() {
         return None;
     }
@@ -270,31 +366,44 @@ fn collect_rel_components(root: &Path, path: &Path) -> Option<Vec<String>> {
     Some(comps)
 }
 
+enum RawWatchSignal {
+    Event(Event),
+    /// Emitted when `notify` reports a buffer overflow (`Flag::Rescan`) or OS watcher error
+    /// (e.g. Windows `ReadDirectoryChangesW` `ERROR_NOTIFY_ENUM_DIR`), requesting a clean
+    /// git + file-tree rescan for the affected root.
+    Rescan {
+        root_key: String,
+    },
+}
+
 struct WatcherRegistryState {
-    raw_tx: mpsc::Sender<Event>,
-    /// Dedicated OS watcher per canonical workspace root so failed registration or unwatch
-    /// cleanly drops every partial inotify/FSEvents watch for that root without leaking.
-    root_watchers: HashMap<PathBuf, RecommendedWatcher>,
-    /// `workspace_id -> (canonical_root, display_cwd)`
-    workspace_to_root: HashMap<String, (PathBuf, String)>,
-    /// `canonical_root -> set of workspace_ids`
-    root_to_workspaces: HashMap<PathBuf, HashSet<String>>,
+    raw_tx: mpsc::Sender<RawWatchSignal>,
+    /// Dedicated OS watcher per normalized root key so failed registration or unwatch
+    /// cleanly drops every partial inotify/FSEvents/ReadDirectoryChangesW watch without leaking.
+    root_watchers: HashMap<String, RecommendedWatcher>,
+    /// `root_key -> canonical_root` (original OS casing for display & downstream invalidation)
+    root_canonical_paths: HashMap<String, PathBuf>,
+    /// `workspace_id -> (root_key, display_cwd)`
+    workspace_to_root: HashMap<String, (String, String)>,
+    /// `root_key -> set of workspace_ids`
+    root_to_workspaces: HashMap<String, HashSet<String>>,
     /// Number of OS directory watches registered for each root (used for Linux per-root budget).
-    root_watched_dir_counts: HashMap<PathBuf, usize>,
+    root_watched_dir_counts: HashMap<String, usize>,
     /// Roots that hit `MAX_WATCHED_DIRS_PER_ROOT` during initial or dynamic registration.
-    root_truncated: HashSet<PathBuf>,
+    root_truncated: HashSet<String>,
     /// Negative cache for roots that recently failed OS watch registration (e.g. `ENOSPC`).
-    failed_roots: HashMap<PathBuf, Instant>,
+    failed_roots: HashMap<String, Instant>,
     /// Monotonic generation token per `workspace_id` for cancelling stale async registrations.
     workspace_watch_gen: HashMap<String, u64>,
     next_gen: AtomicU64,
 }
 
 impl WatcherRegistryState {
-    fn new(raw_tx: mpsc::Sender<Event>) -> Self {
+    fn new(raw_tx: mpsc::Sender<RawWatchSignal>) -> Self {
         Self {
             raw_tx,
             root_watchers: HashMap::new(),
+            root_canonical_paths: HashMap::new(),
             workspace_to_root: HashMap::new(),
             root_to_workspaces: HashMap::new(),
             root_watched_dir_counts: HashMap::new(),
@@ -379,7 +488,7 @@ impl WorkspaceWatcherManager {
     where
         F: Fn(WorkspaceWatchBatch) + Send + Sync + 'static,
     {
-        let (raw_tx, raw_rx) = mpsc::channel::<Event>(RAW_EVENT_CHANNEL_CAPACITY);
+        let (raw_tx, raw_rx) = mpsc::channel::<RawWatchSignal>(RAW_EVENT_CHANNEL_CAPACITY);
         let (watch_cmd_tx, watch_cmd_rx) =
             mpsc::channel::<WatchRegisterCommand>(WATCH_REGISTER_CHANNEL_CAPACITY);
         let state = Arc::new(Mutex::new(WatcherRegistryState::new(raw_tx)));
@@ -457,20 +566,29 @@ impl WorkspaceWatcherManager {
         )
     }
 
-    /// Stop watching `workspace_id`, releasing the underlying OS watch when no other active
-    /// workspace references the same canonical directory and cancelling any pending async watch.
+    /// Stop watching `workspace_id`, releasing the underlying OS watch promptly outside the lock
+    /// when no other active workspace references the same canonical directory and cancelling any
+    /// pending async watch.
     pub fn unwatch_workspace(&self, workspace_id: &str) {
         let ws_id = workspace_id.trim();
         if ws_id.is_empty() {
             return;
         }
-        let Ok(mut guard) = self.state.lock() else {
-            return;
+        let dropped_watcher = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            guard.workspace_watch_gen.remove(ws_id);
+            guard
+                .workspace_to_root
+                .remove(ws_id)
+                .and_then(|(root_key, _)| {
+                    remove_workspace_from_root_locked(&mut guard, ws_id, &root_key)
+                })
         };
-        guard.workspace_watch_gen.remove(ws_id);
-        if let Some((root, _)) = guard.workspace_to_root.remove(ws_id) {
-            remove_workspace_from_root_locked(&mut guard, ws_id, &root);
-        }
+        // Drop synchronously outside the registry mutex so Windows `ReadDirectoryChangesW`
+        // directory handles close promptly before worktree teardown begins.
+        drop(dropped_watcher);
     }
 
     /// Enqueue watch registration for all active (non-archived) workspaces without blocking startup.
@@ -508,14 +626,10 @@ impl WorkspaceWatcherManager {
         let Ok(canonical_root) = crate::platform::canonicalize_clean(cwd) else {
             return 0;
         };
+        let key = watch_root_key(&canonical_root);
         self.state
             .lock()
-            .map(|g| {
-                g.root_watched_dir_counts
-                    .get(&canonical_root)
-                    .copied()
-                    .unwrap_or(0)
-            })
+            .map(|g| g.root_watched_dir_counts.get(&key).copied().unwrap_or(0))
             .unwrap_or(0)
     }
 
@@ -524,9 +638,10 @@ impl WorkspaceWatcherManager {
         let Ok(canonical_root) = crate::platform::canonicalize_clean(cwd) else {
             return false;
         };
+        let key = watch_root_key(&canonical_root);
         self.state
             .lock()
-            .map(|g| g.root_truncated.contains(&canonical_root))
+            .map(|g| g.root_truncated.contains(&key))
             .unwrap_or(false)
     }
 }
@@ -579,8 +694,9 @@ fn watch_workspace_inner(
         return false;
     }
     let display_cwd = cwd.to_string_lossy().to_string();
+    let root_key = watch_root_key(&canonical_root);
 
-    let raw_tx = {
+    let (raw_tx, prev_watcher) = {
         let Ok(mut guard) = state.lock() else {
             return false;
         };
@@ -590,37 +706,42 @@ fn watch_workspace_inner(
             return false;
         }
 
+        let mut prev_watcher = None;
         // If this workspace was previously mapped to a different root, clean up the old mapping first.
-        if let Some((prev_root, prev_cwd)) = guard.workspace_to_root.get(ws_id).cloned() {
-            if prev_root == canonical_root {
+        if let Some((prev_root_key, prev_cwd)) = guard.workspace_to_root.get(ws_id).cloned() {
+            if prev_root_key == root_key {
                 if prev_cwd != display_cwd {
                     guard
                         .workspace_to_root
-                        .insert(ws_id.to_string(), (canonical_root, display_cwd));
+                        .insert(ws_id.to_string(), (root_key, display_cwd));
                 }
                 guard.clear_watch_gen_if_matches(ws_id, expected_gen);
                 return true;
             }
-            remove_workspace_from_root_locked(&mut guard, ws_id, &prev_root);
+            prev_watcher = remove_workspace_from_root_locked(&mut guard, ws_id, &prev_root_key);
         }
 
-        if guard.root_to_workspaces.contains_key(&canonical_root) {
+        if guard.root_to_workspaces.contains_key(&root_key) {
             guard
                 .workspace_to_root
-                .insert(ws_id.to_string(), (canonical_root.clone(), display_cwd));
+                .insert(ws_id.to_string(), (root_key.clone(), display_cwd));
             guard
                 .root_to_workspaces
-                .entry(canonical_root)
+                .entry(root_key)
                 .or_default()
                 .insert(ws_id.to_string());
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            drop(guard);
+            drop(prev_watcher);
             return true;
         }
 
         let now = Instant::now();
         guard.failed_roots.retain(|_, until| now < *until);
-        if guard.failed_roots.contains_key(&canonical_root) {
+        if guard.failed_roots.contains_key(&root_key) {
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            drop(guard);
+            drop(prev_watcher);
             return false;
         }
 
@@ -632,22 +753,38 @@ fn watch_workspace_inner(
                 "Reached maximum watched workspace root limit; skipping watch"
             );
             guard.clear_watch_gen_if_matches(ws_id, expected_gen);
+            drop(guard);
+            drop(prev_watcher);
             return false;
         }
 
-        guard.raw_tx.clone()
+        (guard.raw_tx.clone(), prev_watcher)
     };
+    drop(prev_watcher);
 
     let config = Config::default().with_follow_symlinks(false);
+    let root_key_cb = root_key.clone();
     let mut root_watcher = match RecommendedWatcher::new(
         move |res: notify::Result<Event>| match res {
             Ok(ev) => {
+                if ev.need_rescan() {
+                    let _ = raw_tx.try_send(RawWatchSignal::Rescan {
+                        root_key: root_key_cb.clone(),
+                    });
+                }
                 if is_interesting_event_kind(&ev.kind) && !ev.paths.is_empty() {
-                    let _ = raw_tx.try_send(ev);
+                    let _ = raw_tx.try_send(RawWatchSignal::Event(ev));
                 }
             }
             Err(err) => {
-                warn!(error = %err, "OS workspace file watcher reported error");
+                warn!(
+                    root = %root_key_cb,
+                    error = %err,
+                    "OS workspace file watcher reported error; scheduling git/files rescan"
+                );
+                let _ = raw_tx.try_send(RawWatchSignal::Rescan {
+                    root_key: root_key_cb.clone(),
+                });
             }
         },
         config,
@@ -663,7 +800,7 @@ fn watch_workspace_inner(
             if let Ok(mut guard) = state.lock() {
                 guard
                     .failed_roots
-                    .insert(canonical_root, Instant::now() + WATCH_FAILURE_COOLDOWN);
+                    .insert(root_key, Instant::now() + WATCH_FAILURE_COOLDOWN);
                 guard.clear_watch_gen_if_matches(ws_id, expected_gen);
             }
             return false;
@@ -686,7 +823,7 @@ fn watch_workspace_inner(
                 if let Ok(mut guard) = state.lock() {
                     guard
                         .failed_roots
-                        .insert(canonical_root, Instant::now() + WATCH_FAILURE_COOLDOWN);
+                        .insert(root_key, Instant::now() + WATCH_FAILURE_COOLDOWN);
                     guard.clear_watch_gen_if_matches(ws_id, expected_gen);
                 }
                 return false;
@@ -700,45 +837,49 @@ fn watch_workspace_inner(
     if let Some(exp) = expected_gen
         && guard.workspace_watch_gen.get(ws_id) != Some(&exp)
     {
+        drop(guard);
         drop(root_watcher);
         return false;
     }
     guard.clear_watch_gen_if_matches(ws_id, expected_gen);
 
-    if guard.root_to_workspaces.contains_key(&canonical_root) {
-        drop(root_watcher);
+    if guard.root_to_workspaces.contains_key(&root_key) {
         guard
             .workspace_to_root
-            .insert(ws_id.to_string(), (canonical_root.clone(), display_cwd));
+            .insert(ws_id.to_string(), (root_key.clone(), display_cwd));
         guard
             .root_to_workspaces
-            .entry(canonical_root)
+            .entry(root_key)
             .or_default()
             .insert(ws_id.to_string());
+        drop(guard);
+        drop(root_watcher);
         return true;
     }
     if guard.root_to_workspaces.len() >= MAX_WATCHED_ROOTS {
+        drop(guard);
         drop(root_watcher);
         return false;
     }
 
+    guard.root_watchers.insert(root_key.clone(), root_watcher);
     guard
-        .root_watchers
-        .insert(canonical_root.clone(), root_watcher);
+        .root_canonical_paths
+        .insert(root_key.clone(), canonical_root);
     guard
         .root_watched_dir_counts
-        .insert(canonical_root.clone(), watched_dirs);
+        .insert(root_key.clone(), watched_dirs);
     if truncated {
-        guard.root_truncated.insert(canonical_root.clone());
+        guard.root_truncated.insert(root_key.clone());
     } else {
-        guard.root_truncated.remove(&canonical_root);
+        guard.root_truncated.remove(&root_key);
     }
     guard
         .workspace_to_root
-        .insert(ws_id.to_string(), (canonical_root.clone(), display_cwd));
+        .insert(ws_id.to_string(), (root_key.clone(), display_cwd));
     guard
         .root_to_workspaces
-        .entry(canonical_root)
+        .entry(root_key)
         .or_default()
         .insert(ws_id.to_string());
     true
@@ -866,6 +1007,7 @@ fn is_transient_missing_watch_error(err: &notify::Error) -> bool {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn attach_dynamic_subdir_watches(
     state: &Arc<Mutex<WatcherRegistryState>>,
+    root_key: &str,
     root: &Path,
     dir_path: &Path,
 ) -> Vec<PathBuf> {
@@ -891,19 +1033,19 @@ fn attach_dynamic_subdir_watches(
         let Ok(mut guard) = state.lock() else {
             return Vec::new();
         };
-        if guard.root_truncated.contains(root) {
+        if guard.root_truncated.contains(root_key) {
             return Vec::new();
         }
         let watched_count = guard
             .root_watched_dir_counts
-            .get(root)
+            .get(root_key)
             .copied()
             .unwrap_or(0);
         if watched_count >= MAX_WATCHED_DIRS_PER_ROOT {
-            guard.root_truncated.insert(root.to_path_buf());
+            guard.root_truncated.insert(root_key.to_string());
             return Vec::new();
         }
-        if !guard.root_watchers.contains_key(root) {
+        if !guard.root_watchers.contains_key(root_key) {
             return Vec::new();
         }
         (MAX_WATCHED_DIRS_PER_ROOT - watched_count).min(MAX_DYNAMIC_DIRS_PER_EVENT)
@@ -958,15 +1100,15 @@ fn attach_dynamic_subdir_watches(
     let Ok(mut guard) = state.lock() else {
         return discovered_files;
     };
-    if guard.root_truncated.contains(root) {
+    if guard.root_truncated.contains(root_key) {
         return discovered_files;
     }
     let mut watched_count = guard
         .root_watched_dir_counts
-        .get(root)
+        .get(root_key)
         .copied()
         .unwrap_or(0);
-    let Some(watcher) = guard.root_watchers.get_mut(root) else {
+    let Some(watcher) = guard.root_watchers.get_mut(root_key) else {
         return discovered_files;
     };
 
@@ -1012,32 +1154,40 @@ fn attach_dynamic_subdir_watches(
     }
 
     if hit_limit {
-        guard.root_truncated.insert(root.to_path_buf());
+        guard.root_truncated.insert(root_key.to_string());
     }
     guard
         .root_watched_dir_counts
-        .insert(root.to_path_buf(), watched_count);
+        .insert(root_key.to_string(), watched_count);
     discovered_files
 }
 
-fn remove_workspace_from_root_locked(guard: &mut WatcherRegistryState, ws_id: &str, root: &Path) {
-    let should_unwatch = if let Some(set) = guard.root_to_workspaces.get_mut(root) {
+fn remove_workspace_from_root_locked(
+    guard: &mut WatcherRegistryState,
+    ws_id: &str,
+    root_key: &str,
+) -> Option<RecommendedWatcher> {
+    let should_unwatch = if let Some(set) = guard.root_to_workspaces.get_mut(root_key) {
         set.remove(ws_id);
         set.is_empty()
     } else {
         false
     };
     if should_unwatch {
-        guard.root_to_workspaces.remove(root);
-        // Dropping the dedicated per-root watcher cleanly releases all OS watches for `root`.
-        guard.root_watchers.remove(root);
-        guard.root_watched_dir_counts.remove(root);
-        guard.root_truncated.remove(root);
+        guard.root_to_workspaces.remove(root_key);
+        guard.root_canonical_paths.remove(root_key);
+        guard.root_watched_dir_counts.remove(root_key);
+        guard.root_truncated.remove(root_key);
+        // Return the per-root watcher so the caller drops it outside the lock and releases all OS
+        // handles immediately.
+        guard.root_watchers.remove(root_key)
+    } else {
+        None
     }
 }
 
 fn earliest_flush_deadline(
-    pending: &HashMap<PathBuf, PendingRootBatch>,
+    pending: &HashMap<String, PendingRootBatch>,
     debounce: Duration,
     max_batch_age: Duration,
 ) -> Option<Instant> {
@@ -1055,19 +1205,19 @@ fn earliest_flush_deadline(
 
 async fn run_debouncer_loop(
     state: Arc<Mutex<WatcherRegistryState>>,
-    mut raw_rx: mpsc::Receiver<Event>,
+    mut raw_rx: mpsc::Receiver<RawWatchSignal>,
     debounce: Duration,
     max_batch_age: Duration,
     on_change: WatchCallback,
 ) {
-    let mut pending: HashMap<PathBuf, PendingRootBatch> = HashMap::new();
+    let mut pending: HashMap<String, PendingRootBatch> = HashMap::new();
 
     loop {
         let Some(deadline) = earliest_flush_deadline(&pending, debounce, max_batch_age) else {
-            let Some(ev) = raw_rx.recv().await else {
+            let Some(sig) = raw_rx.recv().await else {
                 break;
             };
-            ingest_raw_event(&state, &mut pending, ev);
+            ingest_raw_signal(&state, &mut pending, sig);
             continue;
         };
 
@@ -1083,9 +1233,9 @@ async fn run_debouncer_loop(
             _ = tokio::time::sleep_until(sleep_deadline) => {
                 flush_pending_roots(&state, &mut pending, debounce, max_batch_age, &on_change);
             }
-            maybe_ev = raw_rx.recv() => {
-                match maybe_ev {
-                    Some(ev) => ingest_raw_event(&state, &mut pending, ev),
+            maybe_sig = raw_rx.recv() => {
+                match maybe_sig {
+                    Some(sig) => ingest_raw_signal(&state, &mut pending, sig),
                     None => {
                         flush_pending_roots(
                             &state,
@@ -1103,7 +1253,8 @@ async fn run_debouncer_loop(
 }
 
 fn record_classified_path(
-    pending: &mut HashMap<PathBuf, PendingRootBatch>,
+    pending: &mut HashMap<String, PendingRootBatch>,
+    root_key: &str,
     root: &Path,
     path: &Path,
     now: Instant,
@@ -1111,7 +1262,7 @@ fn record_classified_path(
     let Some(classified) = classify_watched_path(root, path) else {
         return;
     };
-    let entry = pending.entry(root.to_path_buf()).or_default();
+    let entry = pending.entry(root_key.to_string()).or_default();
     if entry.first_event_at.is_none() {
         entry.first_event_at = Some(now);
     }
@@ -1130,91 +1281,131 @@ fn record_classified_path(
     entry.last_event_at = Some(now);
 }
 
-fn ingest_raw_event(
-    state: &Arc<Mutex<WatcherRegistryState>>,
-    pending: &mut HashMap<PathBuf, PendingRootBatch>,
-    ev: Event,
+fn record_rescan_root(
+    pending: &mut HashMap<String, PendingRootBatch>,
+    root_key: &str,
+    now: Instant,
 ) {
-    let roots: Vec<PathBuf> = {
-        let Ok(guard) = state.lock() else {
-            return;
-        };
-        guard.root_to_workspaces.keys().cloned().collect()
-    };
-    if roots.is_empty() {
-        return;
+    let entry = pending.entry(root_key.to_string()).or_default();
+    if entry.first_event_at.is_none() {
+        entry.first_event_at = Some(now);
     }
+    if entry.changed_paths.len() < MAX_COALESCED_PATHS_PER_EVENT {
+        entry.changed_paths.insert(".".to_string());
+    }
+    entry.git_changed = true;
+    entry.skills_or_rules_changed = true;
+    entry.last_event_at = Some(now);
+}
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let is_dir_create = matches!(
-        ev.kind,
-        EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
-    );
-
+fn ingest_raw_signal(
+    state: &Arc<Mutex<WatcherRegistryState>>,
+    pending: &mut HashMap<String, PendingRootBatch>,
+    signal: RawWatchSignal,
+) {
     let now = Instant::now();
-    for raw_path in ev.paths {
-        let clean_path = crate::platform::strip_windows_verbatim_prefix(&raw_path);
-        for root in &roots {
-            if !clean_path.starts_with(root) {
-                continue;
+    match signal {
+        RawWatchSignal::Rescan { root_key } => {
+            let active = state
+                .lock()
+                .map(|g| g.root_to_workspaces.contains_key(&root_key))
+                .unwrap_or(false);
+            if active {
+                record_rescan_root(pending, &root_key, now);
             }
+        }
+        RawWatchSignal::Event(ev) => {
+            let roots: Vec<(String, PathBuf)> = {
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                guard
+                    .root_canonical_paths
+                    .iter()
+                    .filter(|(k, _)| guard.root_to_workspaces.contains_key(*k))
+                    .map(|(k, p)| (k.clone(), p.clone()))
+                    .collect()
+            };
+            if roots.is_empty() {
+                return;
+            }
+
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            if is_dir_create {
-                for discovered in attach_dynamic_subdir_watches(state, root, &clean_path) {
-                    record_classified_path(pending, root, &discovered, now);
+            let is_dir_create = matches!(
+                ev.kind,
+                EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            );
+
+            for raw_path in ev.paths {
+                let clean_path = crate::platform::strip_windows_verbatim_prefix(&raw_path);
+                for (root_key, root) in &roots {
+                    if strip_watched_prefix_components(root, &clean_path, cfg!(windows)).is_none() {
+                        continue;
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    if is_dir_create {
+                        for discovered in
+                            attach_dynamic_subdir_watches(state, root_key, root, &clean_path)
+                        {
+                            record_classified_path(pending, root_key, root, &discovered, now);
+                        }
+                    }
+                    record_classified_path(pending, root_key, root, &clean_path, now);
                 }
             }
-            record_classified_path(pending, root, &clean_path, now);
         }
     }
 }
 
 fn flush_pending_roots(
     state: &Arc<Mutex<WatcherRegistryState>>,
-    pending: &mut HashMap<PathBuf, PendingRootBatch>,
+    pending: &mut HashMap<String, PendingRootBatch>,
     debounce: Duration,
     max_batch_age: Duration,
     on_change: &WatchCallback,
 ) {
     let now = Instant::now();
-    let ready_roots: Vec<PathBuf> = pending
+    let ready_roots: Vec<String> = pending
         .iter()
-        .filter_map(|(root, batch)| {
+        .filter_map(|(root_key, batch)| {
             let last = batch.last_event_at?;
             let first = batch.first_event_at.unwrap_or(last);
             let settled = now.saturating_duration_since(last) >= debounce;
             let aged_out = now.saturating_duration_since(first) >= max_batch_age;
-            (settled || aged_out).then(|| root.clone())
+            (settled || aged_out).then(|| root_key.clone())
         })
         .collect();
     if ready_roots.is_empty() {
         return;
     }
 
-    for root in ready_roots {
-        let Some(batch) = pending.remove(&root) else {
+    for root_key in ready_roots {
+        let Some(batch) = pending.remove(&root_key) else {
             continue;
         };
-        emit_root_batch(state, &root, batch, on_change);
+        emit_root_batch(state, &root_key, batch, on_change);
     }
 }
 
 fn emit_root_batch(
     state: &Arc<Mutex<WatcherRegistryState>>,
-    root: &Path,
+    root_key: &str,
     batch: PendingRootBatch,
     on_change: &WatchCallback,
 ) {
     if batch.changed_paths.is_empty() && !batch.git_changed && !batch.skills_or_rules_changed {
         return;
     }
-    let targets: Vec<(String, String)> = {
+    let (canonical_root, targets): (PathBuf, Vec<(String, String)>) = {
         let Ok(guard) = state.lock() else {
             return;
         };
-        guard
+        let Some(canon) = guard.root_canonical_paths.get(root_key).cloned() else {
+            return;
+        };
+        let targets = guard
             .root_to_workspaces
-            .get(root)
+            .get(root_key)
             .map(|ws_ids| {
                 ws_ids
                     .iter()
@@ -1224,7 +1415,8 @@ fn emit_root_batch(
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (canon, targets)
     };
     let changed_paths: Vec<String> = batch.changed_paths.into_iter().collect();
     let revalidation_paths: Vec<String> = batch.revalidation_paths.into_iter().collect();
@@ -1232,7 +1424,7 @@ fn emit_root_batch(
         on_change(WorkspaceWatchBatch {
             workspace_id,
             cwd,
-            canonical_root: root.to_path_buf(),
+            canonical_root: canonical_root.clone(),
             changed_paths: changed_paths.clone(),
             revalidation_paths: if idx == 0 {
                 revalidation_paths.clone()
@@ -1279,10 +1471,12 @@ mod tests {
             tags: vec![],
         };
         engine.save(cwd, draft, None).await?;
+        let root_key = watch_root_key(&root);
         let mut test_state = WatcherRegistryState::new(mpsc::channel(1).0);
-        test_state.workspace_to_root = HashMap::from([("ws".into(), (root.clone(), cwd.into()))]);
-        test_state.root_to_workspaces =
-            HashMap::from([(root.clone(), HashSet::from(["ws".into()]))]);
+        test_state.root_canonical_paths = HashMap::from([(root_key.clone(), root.clone())]);
+        test_state.workspace_to_root =
+            HashMap::from([("ws".into(), (root_key.clone(), cwd.into()))]);
+        test_state.root_to_workspaces = HashMap::from([(root_key, HashSet::from(["ws".into()]))]);
         let state = Arc::new(Mutex::new(test_state));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let callback: WatchCallback = Arc::new(move |batch| {
@@ -1294,7 +1488,7 @@ mod tests {
         );
         event.paths.push(root.join("src/index.rs"));
         let mut pending = HashMap::new();
-        ingest_raw_event(&state, &mut pending, event);
+        ingest_raw_signal(&state, &mut pending, RawWatchSignal::Event(event));
         // Must stay debounced (not flushed synchronously before flush_pending_roots).
         assert!(rx.try_recv().is_err());
         flush_pending_roots(
@@ -1322,10 +1516,10 @@ mod tests {
             &path,
             std::fs::read_to_string(&path)?.replace("Keep the index local.", "Rebuild locally."),
         )?;
-        ingest_raw_event(
+        ingest_raw_signal(
             &state,
             &mut pending,
-            Event::new(EventKind::Any).add_path(path),
+            RawWatchSignal::Event(Event::new(EventKind::Any).add_path(path)),
         );
         flush_pending_roots(
             &state,
@@ -1470,11 +1664,11 @@ mod tests {
         // (1) ignored `target/` & `.git/objects` spam, AND
         // (2) continuous real edits in busy `ws_a`.
         raw_tx
-            .send(Event {
+            .send(RawWatchSignal::Event(Event {
                 kind: EventKind::Modify(notify::event::ModifyKind::Any),
                 paths: vec![root_b.join("src/quiet.rs")],
                 attrs: Default::default(),
-            })
+            }))
             .await
             .expect("send ws_b");
 
@@ -1483,7 +1677,7 @@ mod tests {
         let mut saw_a_at: Option<Duration> = None;
         for tick in 0..35u32 {
             raw_tx
-                .send(Event {
+                .send(RawWatchSignal::Event(Event {
                     kind: EventKind::Modify(notify::event::ModifyKind::Any),
                     paths: vec![
                         root_a.join("target/debug/out.o"),
@@ -1491,7 +1685,7 @@ mod tests {
                         root_a.join(format!("src/busy_{tick}.rs")),
                     ],
                     attrs: Default::default(),
-                })
+                }))
                 .await
                 .expect("send spam");
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1595,17 +1789,18 @@ mod tests {
 
         // 2. Cooldown negative cache prevents immediate re-scan of recently failed roots
         let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
+        let canon_key = watch_root_key(&canon);
         {
             let mut guard = mgr.state.lock().expect("state");
             guard
                 .failed_roots
-                .insert(canon.clone(), Instant::now() + WATCH_FAILURE_COOLDOWN);
+                .insert(canon_key.clone(), Instant::now() + WATCH_FAILURE_COOLDOWN);
         }
         assert!(!mgr.watch_workspace("ws_cooldown", &dir));
         assert_eq!(mgr.watched_root_count(), 0);
         {
             let mut guard = mgr.state.lock().expect("state");
-            guard.failed_roots.remove(&canon);
+            guard.failed_roots.remove(&canon_key);
         }
 
         // 3. `watch_workspace_async` returns immediately and `unwatch_workspace` cancels cleanly
@@ -1650,9 +1845,11 @@ mod tests {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
+            let canon_key = watch_root_key(&canon);
             let vanished_subdir = canon.join("ephemeral_tmp_dir_that_vanished");
             // Attaching a dynamic watch on an already-deleted subdirectory MUST NOT mark root_truncated.
-            let discovered = attach_dynamic_subdir_watches(&mgr.state, &canon, &vanished_subdir);
+            let discovered =
+                attach_dynamic_subdir_watches(&mgr.state, &canon_key, &canon, &vanished_subdir);
             assert!(discovered.is_empty());
             assert!(
                 !mgr.is_root_truncated(&dir),
@@ -1661,6 +1858,67 @@ mod tests {
         }
 
         mgr.unwatch_workspace("ws_enoent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_watcher_keys_and_prefix_stripping_are_case_insensitive_and_preserve_rel_case() {
+        assert_eq!(
+            normalize_watch_root_key(Path::new(r"\\?\C:\Users\Alice\Repo\"), true),
+            normalize_watch_root_key(Path::new(r"c:/users/alice/repo"), true)
+        );
+        // POSIX keeps case-sensitivity.
+        assert_ne!(
+            normalize_watch_root_key(Path::new("/Users/Alice/Repo"), false),
+            normalize_watch_root_key(Path::new("/users/alice/repo"), false)
+        );
+
+        let classified = classify_watched_path_with_case(
+            Path::new(r"C:\Users\Alice\Repo"),
+            Path::new(r"\\?\c:\users\alice\repo\src\MyModule.rs"),
+            true,
+        )
+        .expect("case-insensitive Windows prefix should match");
+        assert_eq!(classified.rel_path, "src/MyModule.rs");
+        assert!(!classified.is_git_state);
+
+        // Must not false-match sibling directory sharing a string prefix (`Repo2`).
+        assert!(
+            classify_watched_path_with_case(
+                Path::new(r"C:\Users\Alice\Repo"),
+                Path::new(r"C:\Users\Alice\Repo2\src\lib.rs"),
+                true,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_rescan_signal_emits_git_and_files_refresh_batch() {
+        let dir = temp_watch_dir("rescan_overflow");
+        let (tx, rx) = std_mpsc::channel::<WorkspaceWatchBatch>();
+        let mgr = WorkspaceWatcherManager::with_debounce(Duration::from_millis(40), move |batch| {
+            let _ = tx.send(batch);
+        });
+        assert!(mgr.watch_workspace("ws_rescan", &dir));
+        let canon = crate::platform::canonicalize_clean(&dir).unwrap_or_else(|_| dir.clone());
+        let root_key = watch_root_key(&canon);
+        let raw_tx = mgr.state.lock().expect("state").raw_tx.clone();
+        raw_tx
+            .send(RawWatchSignal::Rescan { root_key })
+            .await
+            .expect("send rescan");
+
+        let batch = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("join")
+            .expect("must receive rescan batch");
+        assert_eq!(batch.workspace_id, "ws_rescan");
+        assert!(batch.git_changed);
+        assert!(batch.skills_or_rules_changed);
+        assert!(batch.changed_paths.iter().any(|p| p == "."));
+
+        mgr.unwatch_workspace("ws_rescan");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

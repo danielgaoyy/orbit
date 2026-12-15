@@ -533,7 +533,7 @@ fn write_workspace_file_sync(
         .map_err(|e| format!("Failed flushing file to disk: {e}"))?;
     drop(tmp_file);
 
-    fs::rename(&tmp_path, &target)
+    crate::platform::atomic_replace_file(&tmp_path, &target)
         .map_err(|e| format!("Failed replacing target file atomically: {e}"))?;
     guard.disarm();
 
@@ -787,7 +787,7 @@ fn rename_workspace_entry_sync(
                 return Err(format!("Destination `{new_rel}` already exists"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                fs::rename(&old_target, &new_target)
+                crate::platform::atomic_replace_file(&old_target, &new_target)
                     .map_err(|re| format!("Failed renaming `{old_rel}` to `{new_rel}`: {re}"))?;
             }
             Err(e) => {
@@ -795,7 +795,7 @@ fn rename_workspace_entry_sync(
             }
         }
     } else {
-        fs::rename(&old_target, &new_target)
+        crate::platform::atomic_replace_file(&old_target, &new_target)
             .map_err(|e| format!("Failed renaming `{old_rel}` to `{new_rel}`: {e}"))?;
     }
 

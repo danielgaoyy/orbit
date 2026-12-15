@@ -1544,7 +1544,41 @@ fn copy_untracked_files_atomically_sync(
                     }
                     copied += 1;
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    let resolved =
+                        crate::fast_copy::resolve_symlink_target_safe(&src_abs, canon_source_root)?;
+                    if resolved.is_dir() {
+                        // Remap the target into `canon_target_root` when the symlink pointed
+                        // inside `canon_source_root` so the handoff copy stays self-contained;
+                        // never silently drop directory symlinks / NTFS junctions.
+                        let target_dir = resolved
+                            .strip_prefix(canon_source_root)
+                            .map(|rel| canon_target_root.join(rel))
+                            .unwrap_or_else(|_| resolved.clone());
+                        let linked = target_dir.is_dir()
+                            && crate::fast_copy::create_windows_dir_link(&target_dir, &dst_abs)
+                                .is_ok();
+                        if !linked {
+                            crate::fast_copy::copy_dir_standard(
+                                &resolved,
+                                &dst_abs,
+                                canon_source_root,
+                            )?;
+                        }
+                        if !existed_before {
+                            newly_written.push(dst_abs);
+                        }
+                        copied += 1;
+                    } else if src_abs.is_file() {
+                        copy_file_atomic_via_temp(canon_source_root, &src_abs, &dst_abs)?;
+                        if !existed_before {
+                            newly_written.push(dst_abs);
+                        }
+                        copied += 1;
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
                 {
                     if src_abs.is_file() {
                         copy_file_atomic_via_temp(canon_source_root, &src_abs, &dst_abs)?;
@@ -1575,7 +1609,16 @@ fn copy_untracked_files_atomically_sync(
 
     if let Err(err) = copy_result {
         for written in newly_written.into_iter().rev() {
-            let _ = std::fs::remove_file(&written);
+            if let Ok(meta) = std::fs::symlink_metadata(&written) {
+                if crate::platform::metadata_is_link_or_reparse_point(&meta) {
+                    let _ =
+                        std::fs::remove_dir(&written).or_else(|_| std::fs::remove_file(&written));
+                } else if meta.is_dir() {
+                    let _ = crate::platform::remove_dir_all_robust(&written);
+                } else {
+                    let _ = std::fs::remove_file(&written);
+                }
+            }
             let mut cur_parent = written.parent();
             while let Some(parent) = cur_parent {
                 if parent == canon_target_root || !parent.starts_with(canon_target_root) {

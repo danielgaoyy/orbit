@@ -137,6 +137,11 @@ impl AccountLoginManager {
         #[cfg(not(test))]
         let agy_override: Option<PathBuf> = None;
 
+        validate_windows_service_login_context(
+            crate::platform::is_windows_service_context(),
+            remote_mode,
+        )?;
+
         let (program, args, env_overrides, initial_needs_code) = match build_login_command(
             &slots_mgr,
             provider,
@@ -158,19 +163,20 @@ impl AccountLoginManager {
         let session_id = format!("alogin_{}", Uuid::new_v4().simple());
         let shim_dir = create_browser_interceptor_dir(&self.home_dir, &session_id)?;
 
-        let mut cmd = tokio::process::Command::new(&program);
+        let mut cmd = crate::platform::headless_tokio_command(&program);
         cmd.args(&args)
             .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::platform::configure_isolated_process_group(&mut cmd);
         orbit_providers::apply_cached_shell_env(&mut cmd);
 
         // Prepend browser-interceptor shim directory to PATH and set BROWSER so CLIs never open
         // a broken browser under an isolated HOME; instead they emit `ORBIT_AUTH_URL=<url>`.
         if let Some(ref dir) = shim_dir {
-            let helper = dir.join("orbit-open-url");
+            let helper = browser_interceptor_helper_path(dir);
             cmd.env("BROWSER", &helper);
             let existing_path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![dir.clone()];
@@ -204,6 +210,8 @@ impl AccountLoginManager {
                 anyhow::bail!("failed to launch {} login: {err}", provider.display_name());
             }
         };
+        let child_pid = child.id();
+        let mut child_job = crate::platform::assign_child_to_kill_on_close_job(&child);
 
         let mut child_stdin = child.stdin.take();
         let child_stdout = child.stdout.take();
@@ -293,7 +301,12 @@ impl AccountLoginManager {
                 tokio::select! {
                     biased;
                     _ = &mut cancel_rx => {
+                        drop(child_job.take());
+                        if let Some(pid) = child_pid {
+                            crate::platform::terminate_process_tree_async(pid).await;
+                        }
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         break Err("__cancelled__".to_string());
                     }
                     maybe_line = line_rx.recv() => {
@@ -334,11 +347,17 @@ impl AccountLoginManager {
                         }
                     }
                     _ = &mut timeout => {
+                        drop(child_job.take());
+                        if let Some(pid) = child_pid {
+                            crate::platform::terminate_process_tree_async(pid).await;
+                        }
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         break Err("Sign-in timed out after 5 minutes. Please try again.".to_string());
                     }
                 }
             };
+            drop(child_job.take());
 
             cleanup_shim_dir(shim_dir.as_deref());
 
@@ -806,16 +825,89 @@ fn build_login_command(
     }
 }
 
+/// Reject interactive local-browser sign-in when Orbit Daemon runs under a non-interactive
+/// Windows Service account (`NT AUTHORITY\LocalService`, `NetworkService`, `SYSTEM`), where
+/// Session 0 cannot launch a user desktop browser. Remote/device-code flows remain allowed.
+fn validate_windows_service_login_context(
+    is_service_context: bool,
+    remote_mode: bool,
+) -> anyhow::Result<()> {
+    if is_service_context && !remote_mode {
+        anyhow::bail!(
+            "Orbit Daemon is running in a non-interactive Windows Service session (LocalService/SYSTEM) and cannot open a local desktop browser. Retry with remote/device-code sign-in or run Orbit Daemon under your interactive user account (Task Scheduler)."
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a CLI binary (`gcloud`, etc.) using `PATHEXT`-aware lookup on Windows (finding
+/// `gcloud.cmd` / `gcloud.exe`) as well as standard `PATH` & Google Cloud SDK install locations.
 fn which_binary(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+    if let Some(found) = orbit_providers::find_executable(name) {
+        return Some(found);
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        for env_key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                dirs.push(
+                    PathBuf::from(base)
+                        .join("Google")
+                        .join("Cloud SDK")
+                        .join("google-cloud-sdk")
+                        .join("bin"),
+                );
+            }
+        }
+    }
+    which_binary_in_dirs(
+        name,
+        &dirs,
+        cfg!(windows),
+        std::env::var("PATHEXT").ok().as_deref(),
+    )
+}
+
+fn which_binary_in_dirs(
+    name: &str,
+    dirs: &[PathBuf],
+    windows: bool,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    for dir in dirs {
+        if windows {
+            for cand in crate::platform::windows_executable_candidates(dir, name, pathext) {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        } else {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None
 }
+
+fn browser_interceptor_helper_path(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        dir.join("orbit-open-url.cmd")
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("orbit-open-url")
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_BROWSER_INTERCEPTOR_CMD: &str = "@echo ORBIT_AUTH_URL=%~1 1>&2\r\n@exit /b 0\r\n";
 
 fn create_browser_interceptor_dir(
     home_dir: &Path,
@@ -837,7 +929,18 @@ fn create_browser_interceptor_dir(
         }
         Ok(Some(dir))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let dir = home_dir
+            .join("runtime")
+            .join(format!("login-shim-{session_id}"));
+        crate::platform::ensure_private_dir_hardened(&dir)?;
+        let helper = dir.join("orbit-open-url.cmd");
+        std::fs::write(&helper, WINDOWS_BROWSER_INTERCEPTOR_CMD)?;
+        crate::platform::harden_private_file_logged(&helper)?;
+        Ok(Some(dir))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (home_dir, session_id);
         Ok(None)
@@ -846,7 +949,7 @@ fn create_browser_interceptor_dir(
 
 fn cleanup_shim_dir(dir: Option<&Path>) {
     if let Some(d) = dir {
-        let _ = std::fs::remove_dir_all(d);
+        let _ = crate::platform::remove_dir_all_robust(d);
     }
 }
 
@@ -1089,6 +1192,37 @@ fi
                 .await
                 .is_none(),
             "duplicate fresh slot must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn which_binary_in_dirs_resolves_windows_gcloud_cmd_via_pathext() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gcloud_cmd = dir.path().join("gcloud.cmd");
+        std::fs::write(&gcloud_cmd, b"@echo off\r\n").expect("write gcloud.cmd");
+        // Extensionless POSIX shim next to gcloud.cmd: Windows PATHEXT must pick gcloud.cmd first.
+        std::fs::write(dir.path().join("gcloud"), b"#!/bin/sh\n").expect("write posix shim");
+
+        let found = which_binary_in_dirs(
+            "gcloud",
+            &[dir.path().to_path_buf()],
+            true,
+            Some(".COM;.EXE;.BAT;.CMD"),
+        );
+        assert_eq!(found, Some(gcloud_cmd));
+    }
+
+    #[test]
+    fn windows_service_context_blocks_local_browser_login_and_allows_remote_mode() {
+        assert!(validate_windows_service_login_context(true, false).is_err());
+        assert!(validate_windows_service_login_context(true, true).is_ok());
+        assert!(validate_windows_service_login_context(false, false).is_ok());
+        assert!(WINDOWS_BROWSER_INTERCEPTOR_CMD.contains("ORBIT_AUTH_URL=%~1 1>&2"));
+        assert_eq!(
+            parse_auth_url_from_line(
+                "ORBIT_AUTH_URL=https://accounts.google.com/o/oauth2/auth?x=1"
+            ),
+            Some("https://accounts.google.com/o/oauth2/auth?x=1".to_string())
         );
     }
 }

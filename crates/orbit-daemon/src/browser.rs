@@ -171,9 +171,17 @@ pub struct BrowserManager {
 }
 
 impl BrowserManager {
-    /// Initialize the browser manager, loading `$ORBIT_HOME/browser-policy.json` if present
-    /// and discovering a local Chromium-based browser binary.
+    /// Initialize the browser manager, loading `$ORBIT_HOME/browser-policy.json` if present,
+    /// sweeping stale `orbit-cdp-*` profile directories left behind by prior crashes, and
+    /// discovering a local Chromium-based browser binary.
     pub fn new(home_dir: PathBuf) -> Arc<Self> {
+        let swept = sweep_stale_profile_dirs(&home_dir);
+        if swept > 0 {
+            info!(
+                swept,
+                "Cleaned up stale browser CDP profile directories on startup"
+            );
+        }
         let policy = load_browser_policy(&home_dir);
         let chrome_binary = discover_chrome_binary();
         Arc::new(Self {
@@ -629,15 +637,20 @@ impl BrowserManager {
     }
 }
 
-/// Safe RAII guard owning the spawned browser child process and its isolated profile dir.
+/// Safe RAII guard owning the spawned browser child process, its Windows kill-on-close Job
+/// Object (if any), and its isolated profile dir.
 struct BrowserProcessHandle {
     child: Option<Child>,
     pid: Option<u32>,
+    job: Option<crate::platform::ProcessJobGuard>,
     user_data_dir: PathBuf,
 }
 
 impl BrowserProcessHandle {
     async fn terminate_and_cleanup(&mut self) {
+        // Drop the Windows KILL_ON_JOB_CLOSE Job Object first so the browser + all GPU/renderer
+        // subprocesses terminate atomically before profile deletion.
+        drop(self.job.take());
         if let Some(pid) = self.pid.take() {
             terminate_process_group_async(pid).await;
         }
@@ -655,6 +668,7 @@ impl BrowserProcessHandle {
 
 impl Drop for BrowserProcessHandle {
     fn drop(&mut self) {
+        drop(self.job.take());
         if let Some(pid) = self.pid.take() {
             terminate_process_group_sync(pid);
         }
@@ -709,6 +723,8 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
         }
         let _ = std::fs::set_permissions(&profiles_root, std::fs::Permissions::from_mode(0o700));
     }
+    #[cfg(windows)]
+    crate::platform::harden_private_dir_best_effort(&profiles_root);
 
     let user_data_dir = profiles_root.join(format!("orbit-cdp-{session_id}"));
     // `create_dir` fails atomically if the path already exists (including pre-planted symlinks).
@@ -717,7 +733,7 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
 
     let meta = std::fs::symlink_metadata(&user_data_dir)
         .map_err(|e| format!("failed to verify isolated browser profile dir: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::platform::metadata_is_link_or_reparse_point(&meta) || !meta.is_dir() {
         return Err("refusing symlink browser profile dir".to_string());
     }
 
@@ -727,25 +743,72 @@ fn create_isolated_profile_dir(home_dir: &Path, session_id: &str) -> Result<Path
         std::fs::set_permissions(&user_data_dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to chmod browser profile dir: {e}"))?;
     }
+    #[cfg(windows)]
+    crate::platform::harden_private_dir_logged(&user_data_dir)
+        .map_err(|e| format!("failed to harden browser profile dir ACL: {e}"))?;
 
     Ok(user_data_dir)
 }
 
 /// Remove a browser profile directory ONLY after verifying via `symlink_metadata` that it is a real
-/// non-symlink directory (prevents symlink traversal deletion).
+/// non-symlink directory (prevents symlink traversal deletion). Uses bounded exponential backoff
+/// retries on Windows to survive brief browser process handle release delays.
 fn remove_profile_dir_if_real(dir: &Path) -> Result<(), String> {
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("failed to stat browser profile dir: {e}")),
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if crate::platform::metadata_is_link_or_reparse_point(&meta) || !meta.is_dir() {
         return Err(format!(
             "refusing to delete symlink or non-directory path `{}`",
             dir.display()
         ));
     }
-    std::fs::remove_dir_all(dir).map_err(|e| format!("failed to remove browser profile dir: {e}"))
+    crate::platform::remove_dir_all_robust(dir)
+        .map_err(|e| format!("failed to remove browser profile dir: {e}"))
+}
+
+/// Sweep stale `orbit-cdp-*` directories left inside `$ORBIT_HOME/browser-profiles` from a
+/// prior crash or locked-file teardown race. Never follows symlinks or deletes non-prefixed dirs.
+fn sweep_stale_profile_dirs(home_dir: &Path) -> usize {
+    let profiles_root = home_dir.join(BROWSER_PROFILES_DIR);
+    let Ok(root_meta) = std::fs::symlink_metadata(&profiles_root) else {
+        return 0;
+    };
+    if crate::platform::metadata_is_link_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(&profiles_root) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("orbit-cdp-") {
+            continue;
+        }
+        let path = entry.path();
+        if remove_profile_dir_if_real(&path).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
+/// Parse Chrome/Edge's `<user_data_dir>/DevToolsActivePort` file (`<port>\n<ws_path>`) into a
+/// loopback CDP browser WebSocket URL (`ws://127.0.0.1:<port><ws_path>`).
+fn parse_devtools_active_port(contents: &str) -> Option<String> {
+    let mut lines = contents.lines().map(str::trim).filter(|l| !l.is_empty());
+    let port: u16 = lines.next()?.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let ws_path = lines.next()?;
+    if !ws_path.starts_with('/') || ws_path.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{ws_path}"))
 }
 
 struct SpawnedBrowser {
@@ -767,6 +830,7 @@ async fn spawn_isolated_browser(
         tokio::task::spawn_blocking(move || create_isolated_profile_dir(&home_owned, &sid_owned))
             .await
             .map_err(|e| format!("profile creation task failed: {e}"))??;
+    let clean_user_data_dir = crate::platform::strip_windows_verbatim_prefix(&user_data_dir);
 
     let mut cmd = Command::new(chrome_binary);
     // Scrub dangerous / Orbit-internal environment variables before spawning browser child.
@@ -779,7 +843,7 @@ async fn spawn_isolated_browser(
 
     cmd.arg("--remote-debugging-port=0")
         .arg("--remote-debugging-address=127.0.0.1")
-        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg(format!("--user-data-dir={}", clean_user_data_dir.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
@@ -788,6 +852,9 @@ async fn spawn_isolated_browser(
         .arg("--disable-default-apps")
         .arg("--mute-audio")
         .arg(format!("--window-size={viewport_width},{viewport_height}"));
+    // On Windows, GUI Chromium builds (headed Chrome/Edge) drop stderr unless explicitly asked.
+    #[cfg(windows)]
+    cmd.arg("--enable-logging=stderr");
     if headless {
         cmd.arg("--headless=new");
     }
@@ -822,12 +889,14 @@ async fn spawn_isolated_browser(
     };
 
     let pid = child.id();
+    let job = crate::platform::assign_child_to_kill_on_close_job(&child);
     let stderr = match child.stderr.take() {
         Some(s) => s,
         None => {
             let mut handle = BrowserProcessHandle {
                 child: Some(child),
                 pid,
+                job,
                 user_data_dir,
             };
             handle.terminate_and_cleanup().await;
@@ -835,22 +904,47 @@ async fn spawn_isolated_browser(
         }
     };
 
+    let active_port_path = user_data_dir.join("DevToolsActivePort");
+    let ws_result = tokio::time::timeout(CDP_STARTUP_TIMEOUT, async {
+        // Race stderr parsing against `<user_data_dir>/DevToolsActivePort` polling (essential for
+        // headed Chrome/Edge on Windows which may omit stderr output) and early child exit.
+        let stderr_fut = async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(ws_url) = extract_devtools_ws_url(&line) {
+                    return ws_url;
+                }
+            }
+            // Stderr closed without printing a URL (e.g. headed Windows GUI subsystem): stay
+            // pending so `DevToolsActivePort` polling or `child.wait()` decides the outcome.
+            std::future::pending::<String>().await
+        };
+        let port_file_fut = async move {
+            loop {
+                if let Ok(raw) = tokio::fs::read_to_string(&active_port_path).await
+                    && let Some(ws_url) = parse_devtools_active_port(&raw)
+                {
+                    return ws_url;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            url = stderr_fut => Ok(url),
+            url = port_file_fut => Ok(url),
+            _ = child.wait() => Err(
+                "browser exited before printing DevTools listening WebSocket URL".to_string()
+            ),
+        }
+    })
+    .await;
+
     let mut process = BrowserProcessHandle {
         child: Some(child),
         pid,
+        job,
         user_data_dir,
     };
-
-    let ws_result = tokio::time::timeout(CDP_STARTUP_TIMEOUT, async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if let Some(ws_url) = extract_devtools_ws_url(&line) {
-                return Ok(ws_url);
-            }
-        }
-        Err("browser exited before printing DevTools listening WebSocket URL".to_string())
-    })
-    .await;
 
     let devtools_browser_ws_url = match ws_result {
         Ok(Ok(url)) => {
@@ -3774,6 +3868,7 @@ pub fn discover_chrome_binary() -> Option<String> {
             if let Ok(base) = std::env::var(env_key) {
                 let root = PathBuf::from(base);
                 fixed_candidates.push(root.join("Google\\Chrome\\Application\\chrome.exe"));
+                fixed_candidates.push(root.join("Google\\Chrome SxS\\Application\\chrome.exe"));
                 fixed_candidates.push(root.join("Microsoft\\Edge\\Application\\msedge.exe"));
                 fixed_candidates
                     .push(root.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe"));
@@ -4199,7 +4294,7 @@ pub fn validate_upload_file_paths(
 
     let canon_roots: Vec<PathBuf> = allowed_roots
         .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter_map(|r| crate::platform::canonicalize_clean(r).ok())
         .filter(|r| r.is_dir())
         .collect();
     if canon_roots.is_empty() {
@@ -4209,12 +4304,10 @@ pub fn validate_upload_file_paths(
         );
     }
 
-    let canon_orbit_home = std::fs::canonicalize(orbit_home).ok();
+    let canon_orbit_home = crate::platform::canonicalize_clean(orbit_home).ok();
     let mut blocked_home_prefixes: Vec<PathBuf> = Vec::new();
-    if let Some(home_dir) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        && let Ok(canon_home) = std::fs::canonicalize(home_dir)
+    if let Some(home_dir) = crate::platform::resolve_user_home_dir()
+        && let Ok(canon_home) = crate::platform::canonicalize_clean(&home_dir)
     {
         for rel in [
             ".ssh",
@@ -4228,7 +4321,8 @@ pub fn validate_upload_file_paths(
             ".config/gh",
         ] {
             let candidate = canon_home.join(rel);
-            blocked_home_prefixes.push(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+            blocked_home_prefixes
+                .push(crate::platform::canonicalize_clean(&candidate).unwrap_or(candidate));
         }
     }
 
@@ -4272,7 +4366,7 @@ pub fn validate_upload_file_paths(
             }
         };
 
-        let canon_file = std::fs::canonicalize(&candidate).map_err(|e| {
+        let canon_file = crate::platform::canonicalize_clean(&candidate).map_err(|e| {
             format!("UploadFile refused path `{trimmed}`: cannot resolve canonical path ({e})")
         })?;
         let meta = std::fs::metadata(&canon_file)
@@ -6354,5 +6448,40 @@ mod tests {
 
         manager.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_devtools_active_port_parses_valid_and_rejects_malformed() {
+        assert_eq!(
+            parse_devtools_active_port("9222\r\n/devtools/browser/abc-123\r\n"),
+            Some("ws://127.0.0.1:9222/devtools/browser/abc-123".to_string())
+        );
+        assert_eq!(parse_devtools_active_port("0\n/devtools/browser/abc"), None);
+        assert_eq!(
+            parse_devtools_active_port("notaport\n/devtools/browser/abc"),
+            None
+        );
+        assert_eq!(parse_devtools_active_port("9222\nrelative/path"), None);
+        assert_eq!(parse_devtools_active_port("9222\n"), None);
+        assert_eq!(parse_devtools_active_port(""), None);
+    }
+
+    #[test]
+    fn sweep_stale_profile_dirs_removes_only_orbit_cdp_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profiles = dir.path().join(BROWSER_PROFILES_DIR);
+        let stale = profiles.join("orbit-cdp-old-session");
+        let other = profiles.join("user-custom-profile");
+        std::fs::create_dir_all(&stale).expect("mkdir stale");
+        std::fs::write(
+            stale.join("DevToolsActivePort"),
+            "9222\n/devtools/browser/x",
+        )
+        .expect("write");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+
+        assert_eq!(sweep_stale_profile_dirs(dir.path()), 1);
+        assert!(!stale.exists(), "stale orbit-cdp-* dir must be swept");
+        assert!(other.exists(), "non-prefixed dirs must not be touched");
     }
 }

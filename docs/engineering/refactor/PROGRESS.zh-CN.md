@@ -2298,3 +2298,16 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–350 | 测试注入旧记录及连接访问 |
 
 修改前两次独立断言均为预期 1、实际 0。修改后 `cargo test --locked -p orbit-store --lib -- --test-threads=4` 125 项全过，Store 全目标 Clippy 严格检查通过。重复取消返回 0，其他远端记录保留。未改表结构，旧库端到端验收待续。
+
+## 接手批次一百一十九 · 集中完成通知的持久化与解码
+
+把本机和远端的订阅、通知摘要、已送达权限标识与测试移入同一模块。全量恢复和按调用方读取共用八列查询和行映射，序列界限、时间和损坏 JSON 的回退行为一致。仍由原路径导出 `StoredFinishSubscription`，五个写入口沿用 Store 的写锁方法。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `d5654aa18ec9f2338c6dc9d8ad863e993fe11b7e` | 30–43、57–59、634–858、2734–2865 | 拆分前的声明、订阅操作和用例 |
+| `crates/orbit-store/src/orchestration.rs` | `b400a2e535ac74bd777eeb0dd7b56593586263c7` | 1–30 | 模块入口和类型导出 |
+| `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `cb4e4856ffd7d135a5475cfceae1e68abb44152f` | 1–377 | 共同映射、查询、写锁和迁入的两项测试 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 329–341 | 核对读池和写锁委托 |
+
+将两处 SELECT 展开并折叠空白后逐条对照旧 SQL，筛选和排序相同。列表查询各多一次短字符串格式化。Store 125 项全过，全目标 Clippy 严格检查通过。调用方存在性检查仍遍历全部匹配项，下一步对照 SQLite 指令数。

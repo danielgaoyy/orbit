@@ -212,12 +212,19 @@ impl OrbitStore {
     }
 
     pub fn has_active_heartbeats_for_agent(&self, agent_id: &str) -> Result<bool, StoreError> {
-        let active = self.list_schedules(false)?;
-        Ok(active.iter().any(|s| {
-            s.kind == ScheduleKind::Heartbeat
-                && s.status == ScheduleStatus::Active
-                && matches!(&s.target, ScheduleTarget::ExistingAgent { agent_id: aid } if aid == agent_id)
-        }))
+        let conn = self.read_conn()?;
+        // Match map_schedule_row's fallback for unknown status values in older databases.
+        let mut stmt = conn.prepare(
+            "SELECT target_json FROM schedules
+             WHERE kind = 'heartbeat' AND status NOT IN ('paused', 'completed')",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if targets_agent(&row.get::<_, String>(0)?, agent_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn insert_schedule_run(&self, run: &ScheduleRunRecord) -> Result<(), StoreError> {

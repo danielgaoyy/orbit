@@ -95,3 +95,36 @@ fn heartbeat_cleanup_rolls_back_all_deletes_on_error() -> Result<(), StoreError>
     assert_eq!(store.delete_heartbeats_for_agent("agent")?, ["new", "old"]);
     Ok(())
 }
+
+#[test]
+fn only_active_heartbeats_for_this_agent_prevent_idle_cleanup() -> Result<(), StoreError> {
+    let store = OrbitStore::open_in_memory()?;
+    let mut regular = heartbeat("regular", "agent");
+    regular.kind = ScheduleKind::Schedule;
+    let mut paused = heartbeat("paused", "agent");
+    paused.status = ScheduleStatus::Paused;
+    let mut done = heartbeat("done", "agent");
+    done.status = ScheduleStatus::Completed;
+    for schedule in [regular, paused, done, heartbeat("other", "agent-two")] {
+        store.upsert_schedule(&schedule)?;
+    }
+    assert!(!store.has_active_heartbeats_for_agent("agent")?);
+    assert!(store.has_active_heartbeats_for_agent("agent-two")?);
+    store.upsert_schedule(&heartbeat("legacy", "agent"))?;
+    store.execute_raw_sql_batch(
+        r#"UPDATE schedules SET status = 'legacy', target_json = '{ "agent_id": "agent", "type": "existing_agent" }'
+           WHERE schedule_id = 'legacy'"#,
+    )?;
+    assert_eq!(
+        store.get_schedule("legacy")?.expect("heartbeat").status,
+        ScheduleStatus::Active
+    );
+    assert!(store.has_active_heartbeats_for_agent("agent")?);
+    let mut removed = store.delete_heartbeats_for_agent("agent")?;
+    removed.sort();
+    assert_eq!(removed, ["done", "legacy", "paused"]);
+    assert!(!store.has_active_heartbeats_for_agent("agent")?);
+    assert!(store.has_active_heartbeats_for_agent("agent-two")?);
+    assert!(store.get_schedule("regular")?.is_some());
+    Ok(())
+}

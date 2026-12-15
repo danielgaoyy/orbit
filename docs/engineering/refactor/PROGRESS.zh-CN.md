@@ -2367,3 +2367,16 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4309–4369、4562–4603 | 归档与删除完成后的通知调用 |
 
 旧实现下 `heartbeat_cleanup_rolls_back_all_deletes_on_error` 预期余下 2 行，实际 1 行。修改后该例与其余 Store 测试共 129 项通过，全目标 Clippy 严格检查通过。一次清理占用写锁直到事务提交，避免并发修改目标后误删。原有上层尽力清理策略未动，整次归档与心跳清理仍是不同事务。
+
+## 接手批次一百二十四 · 空闲回收时按需读取心跳目标
+
+原实现为每个代理回读、排序并构造所有未完成的计划及其提示词。改为 SQLite 筛出可能活跃的心跳，逐行解码目标并在首次匹配时返回。沿用按类型解析，保留旧状态默认活跃的规则。未新增索引或列。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `ad8170eca96d27ffc9a0ea4123b8f4649a0a90af` | 214–221 | 原列表查询及判断 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `42a09594db96feb39e7ea84ff439c2c882617e5c` | 21–29、214–229 | 复用目标匹配和只读查询 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `eb00b6da0e26266180fecb9f8cef921679e4a0af` | 98–130 | 普通计划、其他代理、暂停、完成、旧状态和重排后的 JSON |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 60–85 | 心跳类型与状态非空约束 |
+
+固定样本先在旧实现通过，再在候选通过，Store 共 130 项和全目标 Clippy 严格检查通过。查询不再读取无关列，因此损坏的无关字段不会阻止本次判断。无匹配时仍需扫描计划表，性能收益另行测量。

@@ -583,3 +583,24 @@ PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生�
 - 两处迁移的函数体和注释逐行一致。主文件 3,724 → 3,253 行，新增子模块 480 行，两文件合计增加 9 行。
 - 四线程定向测试 13 项通过，涵盖自然退出排空、代际游标、重接、繁忙会话输入、流式合并和有积压时的回放。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
 - 冷重接的缺口处理、SQLite 快照和恢复仍待审阅。本批的发布包体积与实机能耗未测。
+
+## 接手批次二十一 · Daemon 启动快照
+
+将启动所需的 SQLite 快照和提示投递核对移到 `driver_supervisor/boot_snapshot.rs`。启动入口先探查 shim 并持久化事件缺口，再读取已确认的游标、核对待投递记录，最后恢复活动轮次和流式片段。快照继续在 Tokio 的阻塞池内读取。生成标识和已持久化游标由 SQLite 在同一事务中读取。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1591–3435 | 缺口验证与原子写入、旧版流式快照、发送回执、启动快照、从已确认游标恢复 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `be7742126e65a3a4d40a333658baea7ca402b9ae` | 77–114、477–585、2010–2592 | 快照结构、完整实现、调用与广播顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 72–88、452–535 | 模块导入、预检查和恢复的调用顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/boot_snapshot.rs` | `9bbebe04bc7042a2703c562dc58f0671e870f656` | 1–585 | 迁移后快照类型与完整加载方法 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 543–574、1460–1479 | SQLite 阻塞池与错误传播 |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 636–750、1260–1338、1421–1448、2100–2187、2535–2617 | 缺口事务、游标代际、兼容修复、历史流式片段 |
+| `crates/orbit-store/src/prompt_queue.rs` | `89005d82d4934d2b0ab3f4695803353da2482a73` | 492–532、864–903、1413–1450 | 待确认、已投递与延迟队列排序 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 24–70、1454–1498 | 回执快照、物理实例标识和保留容量 |
+| `crates/orbit-shim/src/client.rs` | `8fb6212ac7eb54471c16f47d35381804ff2e1c94` | 607–675 | 快照截断后的定向补查和旧版回退 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 22–57、1175–1295、2505–2620 | 从截断快照之外恢复已投递和延迟提示的测试 |
+
+- 原始 supervisor 审阅累计 3,724/3,724 行。本次主文件 3,253 → 2,677 行，新增快照模块 585 行，共增加 9 行。源码对照验证快照加载方法与调用代码一致，改动为模块导入、可见性和字段换行。
+- 依赖提交 `7fd32f4e` 的 daemon 库四线程全套测试为 657 通过、1 项交互式登录跳过。快照拆分后的 8 个定向回归全部通过，覆盖已投递及延迟提示、流式片段恢复、权限记录、旧版快照、回执溢出与发送中断。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
+- SQLite 恢复函数及迁移的整份源码尚待审阅。本批未测发布包体积、设备内存和能耗。

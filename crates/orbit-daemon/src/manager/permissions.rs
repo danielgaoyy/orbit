@@ -2986,7 +2986,7 @@ impl AgentOrchestrator {
                 && let Some(ref fp) = plan.plan_file_path
             {
                 let extra_plan_roots = self
-                    .extra_plan_roots_for_agent(agent.provider, agent.account_slot_id.as_deref())
+                    .extra_plan_roots_for_agent(agent.provider, agent.account_slot_id())
                     .await;
                 match orbit_providers::plan_approval::write_edited_plan_file_safe_with_extra_roots(
                     fp,
@@ -3606,7 +3606,7 @@ impl AgentOrchestrator {
             let aid_enr = agent_id.to_string();
             let cwd_enr = PathBuf::from(&ag.cwd);
             let extra_plan_roots = self
-                .extra_plan_roots_for_agent(ag.provider, ag.account_slot_id.as_deref())
+                .extra_plan_roots_for_agent(ag.provider, ag.account_slot_id())
                 .await;
             if let Ok(enriched) = self
                 .with_store(move |s| {

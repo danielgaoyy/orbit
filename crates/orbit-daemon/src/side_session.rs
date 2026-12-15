@@ -596,9 +596,8 @@ impl SideSessionManager {
                 return Ok(Arc::clone(existing));
             }
         }
-        let fresh = Arc::new(
-            SharedCodexSideServer::spawn_with_env(executable, cwd, _account_env).await?,
-        );
+        let fresh =
+            Arc::new(SharedCodexSideServer::spawn_with_env(executable, cwd, _account_env).await?);
         self.shared_codex
             .write()
             .await

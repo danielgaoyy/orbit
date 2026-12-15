@@ -343,7 +343,14 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
     let (h, s, r, j) = (&ctx.home_dir, ctx.server.as_str(), ctx.via_relay, ctx.json);
     match cli.command {
         Commands::Completions { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut std::io::stdout())
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut buf);
+            if let Err(err) = std::io::stdout().write_all(&buf)
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(err.into());
+            }
         }
         #[cfg(windows)]
         Commands::ServiceRun { role } => service::dispatch(

@@ -1507,8 +1507,10 @@ impl MediaServerState {
                                 && matches!(e.raw_os_error(), Some(5 | 32 | 33))
                                 && attempt + 1 < attempts;
                             if retryable {
-                                tokio::time::sleep(Duration::from_millis(25 * (attempt as u64 + 1)))
-                                    .await;
+                                tokio::time::sleep(Duration::from_millis(
+                                    25 * (attempt as u64 + 1),
+                                ))
+                                .await;
                                 continue;
                             }
                             renamed = Err(e);

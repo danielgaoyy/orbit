@@ -1818,15 +1818,141 @@ function Test-SupervisorTextMatchesHome([string]$ConfigText, [string]$TaskName) 
   return (-not [string]::IsNullOrWhiteSpace($DefaultOrbitHomeNorm)) -and ($NormalizedOrbitHome -eq $DefaultOrbitHomeNorm)
 }}
 
+function Split-OrbitWindowsCommandLine([string]$CommandLine) {{
+  $tokens = New-Object System.Collections.Generic.List[string]
+  if ([string]::IsNullOrWhiteSpace($CommandLine)) {{ return @() }}
+  $len = $CommandLine.Length
+  $i = 0
+  while ($i -lt $len) {{
+    while ($i -lt $len -and [char]::IsWhiteSpace($CommandLine[$i])) {{ $i++ }}
+    if ($i -ge $len) {{ break }}
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    while ($i -lt $len) {{
+      $c = $CommandLine[$i]
+      if (-not $inQuotes -and [char]::IsWhiteSpace($c)) {{ break }}
+      if ($c -eq '\') {{
+        $slashes = 0
+        while ($i -lt $len -and $CommandLine[$i] -eq '\') {{
+          $slashes++
+          $i++
+        }}
+        if ($i -lt $len -and $CommandLine[$i] -eq '"') {{
+          $half = [int][Math]::Floor($slashes / 2)
+          if ($half -gt 0) {{ [void]$sb.Append([char]'\', $half) }}
+          if (($slashes % 2) -eq 1) {{
+            [void]$sb.Append('"')
+          }} else {{
+            $inQuotes = -not $inQuotes
+          }}
+          $i++
+        }} else {{
+          [void]$sb.Append([char]'\', $slashes)
+        }}
+      }} elseif ($c -eq '"') {{
+        $inQuotes = -not $inQuotes
+        $i++
+      }} else {{
+        [void]$sb.Append($c)
+        $i++
+      }}
+    }}
+    $tokens.Add($sb.ToString())
+  }}
+  return @($tokens.ToArray())
+}}
+
+function Get-OrbitTokenBasenameLower([string]$Token) {{
+  if ([string]::IsNullOrWhiteSpace($Token)) {{ return '' }}
+  $trimmed = $Token.Trim().Trim('"')
+  $idx = $trimmed.LastIndexOfAny([char[]]@('\', '/'))
+  if ($idx -ge 0) {{ return $trimmed.Substring($idx + 1).ToLowerInvariant() }}
+  return $trimmed.ToLowerInvariant()
+}}
+
+function Test-OrbitDaemonExecutionCommand([string]$CommandLine) {{
+  $tokens = @(Split-OrbitWindowsCommandLine $CommandLine)
+  if ($tokens.Count -eq 0) {{ return $false }}
+  $i = 0
+  $firstBase = Get-OrbitTokenBasenameLower $tokens[0]
+  if ($firstBase -eq 'conhost.exe' -or $firstBase -eq 'conhost') {{
+    $i++
+    if ($i -ge $tokens.Count -or -not $tokens[$i].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) {{ return $false }}
+    $i++
+    if ($i -ge $tokens.Count) {{ return $false }}
+    $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+    if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') {{ return $false }}
+    $i++
+  }} elseif ($firstBase -eq 'orbit.exe' -or $firstBase -eq 'orbit') {{
+    $i++
+    if ($i -lt $tokens.Count -and $tokens[$i].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) {{
+      $i++
+      if ($i -ge $tokens.Count) {{ return $false }}
+      $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+      if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') {{ return $false }}
+      $i++
+    }}
+  }} elseif ($tokens[0].Equals('--headless', [StringComparison]::OrdinalIgnoreCase)) {{
+    $i++
+    if ($i -ge $tokens.Count) {{ return $false }}
+    $wrappedBase = Get-OrbitTokenBasenameLower $tokens[$i]
+    if ($wrappedBase -ne 'orbit.exe' -and $wrappedBase -ne 'orbit') {{ return $false }}
+    $i++
+  }}
+
+  $daemon = $false
+  $service = $false
+  while ($i -lt $tokens.Count) {{
+    $flag = $tokens[$i].ToLowerInvariant()
+    $i++
+    if ($flag -eq '--home' -or $flag -eq '--server' -or $flag -eq '--log-level') {{
+      if ($i -ge $tokens.Count) {{ return $false }}
+      $i++
+    }} elseif ($flag -eq '--json' -or $flag -eq '--via-relay' -or $flag -eq '-v' -or $flag -eq '--verbose') {{
+      continue
+    }} elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=') -or $flag.StartsWith('--log-level=')) {{
+      continue
+    }} elseif ($flag -eq 'service-run' -and -not $service -and -not $daemon) {{
+      $service = $true
+    }} elseif ($flag -eq 'daemon' -and -not $daemon) {{
+      $daemon = $true
+    }} elseif ($daemon -and -not $service -and ($flag -eq '--listen' -or $flag -eq '--serve-web' -or $flag -eq '--relay')) {{
+      if ($i -ge $tokens.Count) {{ return $false }}
+      $i++
+    }} elseif ($daemon -and -not $service -and ($flag.StartsWith('--listen=') -or $flag.StartsWith('--serve-web=') -or $flag.StartsWith('--relay='))) {{
+      continue
+    }} else {{
+      return $false
+    }}
+  }}
+  return $daemon
+}}
+
 function Test-SupervisorTextMatchesDaemonRole([string]$ConfigText) {{
   if ([string]::IsNullOrWhiteSpace($ConfigText)) {{ return $false }}
-  $decoded = $ConfigText.Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&')
-  if ($decoded -match '(?i)(?:^|\s)daemon\s+(?:up|down|status|restart|windows-lifecycle|install|uninstall|logs|stop|start|reload)\b') {{
-    return $false
+  $cmdMatch = [regex]::Match($ConfigText, '(?is)<Command>\s*([^<]*?)\s*</Command>')
+  $argsMatch = [regex]::Match($ConfigText, '(?is)<Arguments>\s*([^<]*?)\s*</Arguments>')
+  if ($cmdMatch.Success -or $argsMatch.Success) {{
+    $cmdText = if ($cmdMatch.Success) {{ $cmdMatch.Groups[1].Value.Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&').Replace('&lt;', '<').Replace('&gt;', '>').Trim() }} else {{ '' }}
+    $argsText = if ($argsMatch.Success) {{ $argsMatch.Groups[1].Value.Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&').Replace('&lt;', '<').Replace('&gt;', '>').Trim() }} else {{ '' }}
+    if (-not [string]::IsNullOrWhiteSpace($cmdText)) {{
+      $cmdBase = Get-OrbitTokenBasenameLower $cmdText
+      if ($cmdBase -eq 'conhost.exe' -or $cmdBase -eq 'conhost') {{
+        return Test-OrbitDaemonExecutionCommand $argsText
+      }}
+      $cleanCmd = $cmdText.Trim('"')
+      $combined = '"' + $cleanCmd + '"'
+      if (-not [string]::IsNullOrWhiteSpace($argsText)) {{ $combined = $combined + ' ' + $argsText }}
+      return Test-OrbitDaemonExecutionCommand $combined
+    }}
+    return Test-OrbitDaemonExecutionCommand $argsText
   }}
-  if ($decoded -match '(?i)(?:^|\s)service-run\s+daemon(?:\s|<|$)') {{ return $true }}
-  if ($decoded -match '(?i)(?:^|\s)service-run\s+(?!daemon(?:\s|<|$))\S+') {{ return $false }}
-  return ($decoded -match '(?i)(?:^|\s)daemon(?:\s|<|$)')
+  $binMatch = [regex]::Match($ConfigText, '(?im)^\s*BINARY_PATH_NAME\s*:\s*(.+)$')
+  if ($binMatch.Success) {{
+    return Test-OrbitDaemonExecutionCommand $binMatch.Groups[1].Value.Trim()
+  }}
+  $decoded = $ConfigText.Replace('&quot;', '"').Replace('&apos;', "'").Replace('&amp;', '&').Replace('&lt;', '<').Replace('&gt;', '>')
+  return Test-OrbitDaemonExecutionCommand $decoded
 }}
 
 function Test-TaskXmlMatchesCurrentSid([string]$XmlText, [string]$TaskName) {{
@@ -1945,18 +2071,21 @@ function Restore-RetiredSidecar {{
   }}
 }}
 
+function Get-MatchingDesktopProcesses {{
+  $expectedLaunchNorm = Normalize-OrbitPath $LaunchExe
+  return @(Get-CimInstance Win32_Process -Filter "Name = 'orbit-desktop.exe'" -ErrorAction SilentlyContinue | Where-Object {{
+    ([int]$_.ProcessId -ne $ParentPid) -and
+    (-not [string]::IsNullOrWhiteSpace([string]$_.ExecutablePath)) -and
+    ((Normalize-OrbitPath ([string]$_.ExecutablePath)) -eq $expectedLaunchNorm)
+  }})
+}}
+
 function Relaunch-OrbitDesktop {{
   if (-not (Test-Path -LiteralPath $LaunchExe)) {{
     Write-Warning ("Cannot relaunch Orbit Desktop: executable missing at $LaunchExe")
     return $false
   }}
-  $expectedLaunchNorm = Normalize-OrbitPath $LaunchExe
-  $alreadyRunning = @(Get-CimInstance Win32_Process -Filter "Name = 'orbit-desktop.exe'" -ErrorAction SilentlyContinue | Where-Object {{
-    ([int]$_.ProcessId -ne $ParentPid) -and
-    (-not [string]::IsNullOrWhiteSpace([string]$_.ExecutablePath)) -and
-    ((Normalize-OrbitPath ([string]$_.ExecutablePath)) -eq $expectedLaunchNorm)
-  }})
-  if ($alreadyRunning.Count -gt 0) {{
+  if (@(Get-MatchingDesktopProcesses).Count -gt 0) {{
     return $true
   }}
   try {{
@@ -1971,6 +2100,11 @@ function Relaunch-OrbitDesktop {{
       $launchCode = [int]$launched.ExitCode
       if ($launchCode -ne 0) {{
         Write-Warning ("Orbit Desktop exited immediately after relaunch with code $launchCode")
+        return $false
+      }}
+      $surviving = @(Get-MatchingDesktopProcesses | Where-Object {{ [int]$_.ProcessId -ne [int]$launched.Id }})
+      if ($surviving.Count -eq 0) {{
+        Write-Warning ("Orbit Desktop exited immediately after relaunch with code 0 and no live matching desktop instance remained at $LaunchExe")
         return $false
       }}
     }}
@@ -2170,7 +2304,7 @@ if ($exitCode -eq 0 -or $exitCode -eq 3010) {{
         $migrateCode = $LASTEXITCODE
         if ($migrateCode -ne 0) {{
           if ($migrateCode -eq 5) {{
-            $warn = "Administrator privileges are required to migrate the registered Orbit Windows service (orbit-daemon). Run 'orbit daemon up --service' from an elevated terminal."
+            $warn = "Administrator privileges are required to migrate the registered Orbit Windows service (orbit-daemon). Run `"$newSidecar`" --home `"$OrbitHome`" daemon windows-lifecycle migrate --install-dir `"$InstDir`" from an elevated Administrator terminal."
           }} else {{
             $warn = "windows-lifecycle migrate exited with code $migrateCode"
             if (-not [string]::IsNullOrWhiteSpace($migrateOut)) {{ $warn = "$warn ($migrateOut)" }}
@@ -3172,43 +3306,231 @@ pub fn parse_windows_dev_check_output(stdout: &str) -> Option<bool> {
     None
 }
 
-/// Verifies `config_text` runs the daemon execution role (NOT management subcommands like
-/// `daemon up/down/status/restart/windows-lifecycle` and NOT `service-run relay`).
+/// Evaluates whether a Windows relaunch leaves a live matching Desktop process able to
+/// run startup transaction verification. Even exit code `0` must fail unless another live
+/// matching Desktop instance actually took ownership (preventing stuck `verifying` states).
 #[cfg(any(target_os = "windows", test))]
-pub fn windows_supervisor_config_matches_daemon_role(config_text: &str) -> bool {
-    let unescaped = config_text
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&");
-    let tokens: Vec<String> = unescaped
-        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok == "service-run" {
-            return tokens.get(idx + 1).is_some_and(|next| next == "daemon");
+pub fn windows_relaunch_has_live_verifier(
+    launched_exited: bool,
+    exit_code: Option<i32>,
+    surviving_matching_processes: usize,
+) -> bool {
+    if !launched_exited {
+        return true;
+    }
+    exit_code == Some(0) && surviving_matching_processes > 0
+}
+
+/// Parses a Windows command line into tokens following Win32 `CommandLineToArgvW` quoting rules.
+#[cfg(any(target_os = "windows", test))]
+pub fn tokenize_windows_command_line(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
         }
-        if tok == "daemon" {
-            let is_management = tokens.get(idx + 1).is_some_and(|next| {
-                matches!(
-                    next.as_str(),
-                    "up" | "down"
-                        | "status"
-                        | "restart"
-                        | "windows-lifecycle"
-                        | "install"
-                        | "uninstall"
-                        | "logs"
-                        | "stop"
-                        | "start"
-                        | "reload"
-                )
-            });
-            return !is_management;
+        if i >= len {
+            break;
+        }
+        let mut token = String::new();
+        let mut in_quotes = false;
+        while i < len {
+            let c = chars[i];
+            if !in_quotes && c.is_whitespace() {
+                break;
+            }
+            if c == '\\' {
+                let mut slashes = 0usize;
+                while i < len && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < len && chars[i] == '"' {
+                    token.extend(std::iter::repeat_n('\\', slashes / 2));
+                    if slashes % 2 == 1 {
+                        token.push('"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                    i += 1;
+                } else {
+                    token.extend(std::iter::repeat_n('\\', slashes));
+                }
+            } else if c == '"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else {
+                token.push(c);
+                i += 1;
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_token_basename_lower(token: &str) -> String {
+    let trimmed = token.trim().trim_matches('"');
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_orbit_exe_token(token: &str) -> bool {
+    matches!(
+        windows_token_basename_lower(token).as_str(),
+        "orbit" | "orbit.exe"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_conhost_exe_token(token: &str) -> bool {
+    matches!(
+        windows_token_basename_lower(token).as_str(),
+        "conhost" | "conhost.exe"
+    )
+}
+
+/// Token-based CLI grammar matcher matching `crates/orbit-cli/src/service/windows.rs:daemon_execution`.
+/// Skips a leading `orbit`/`conhost` executable token and optional `--headless <orbit.exe>` wrapper,
+/// consumes recognized global options (`--home`, `--server`, `--log-level`, `--json`, `--via-relay`,
+/// `-v`, `--verbose`), requires exact `daemon` or `service-run daemon` execution role, allows
+/// daemon runtime options (`--listen`, `--serve-web`, `--relay`), and rejects ALL management verbs
+/// (`up`, `down`, `status`, `restart`, `windows-lifecycle`, etc.) regardless of intervening flags.
+#[cfg(any(target_os = "windows", test))]
+pub fn is_daemon_role_command_line(cmdline: &str) -> bool {
+    let tokens = tokenize_windows_command_line(cmdline);
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    if is_conhost_exe_token(&tokens[0]) {
+        idx += 1;
+        if !tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("--headless"))
+        {
+            return false;
+        }
+        idx += 1;
+        if !tokens.get(idx).is_some_and(|t| is_orbit_exe_token(t)) {
+            return false;
+        }
+        idx += 1;
+    } else if is_orbit_exe_token(&tokens[0]) {
+        idx += 1;
+        if tokens
+            .get(idx)
+            .is_some_and(|t| t.eq_ignore_ascii_case("--headless"))
+        {
+            idx += 1;
+            if !tokens.get(idx).is_some_and(|t| is_orbit_exe_token(t)) {
+                return false;
+            }
+            idx += 1;
+        }
+    } else if tokens[0].eq_ignore_ascii_case("--headless") {
+        idx += 1;
+        if !tokens.get(idx).is_some_and(|t| is_orbit_exe_token(t)) {
+            return false;
+        }
+        idx += 1;
+    }
+
+    let mut daemon = false;
+    let mut service = false;
+    let mut iter = tokens[idx..].iter();
+    while let Some(arg) = iter.next() {
+        let lower = arg.to_ascii_lowercase();
+        match lower.as_str() {
+            "--home" | "--server" | "--log-level" => {
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            "--json" | "--via-relay" | "-v" | "--verbose" => {}
+            _ if lower.starts_with("--home=")
+                || lower.starts_with("--server=")
+                || lower.starts_with("--log-level=") => {}
+            "service-run" if !service && !daemon => service = true,
+            "daemon" if !daemon => daemon = true,
+            "--listen" | "--serve-web" | "--relay" if daemon && !service => {
+                if iter.next().is_none() {
+                    return false;
+                }
+            }
+            _ if daemon
+                && !service
+                && (lower.starts_with("--listen=")
+                    || lower.starts_with("--serve-web=")
+                    || lower.starts_with("--relay=")) => {}
+            _ => return false,
         }
     }
-    false
+    daemon
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn unescape_xml_entities(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let start = lower.find(&open)? + open.len();
+    let end_rel = lower[start..].find(&close)?;
+    Some(unescape_xml_entities(xml[start..start + end_rel].trim()))
+}
+
+/// Verifies `config_text` (`sc.exe qc`, Task Scheduler XML, or a raw CLI command line) runs
+/// the exact daemon execution role (NOT management subcommands like `daemon --json status`
+/// or `daemon up/down/status/restart/windows-lifecycle`, and NOT `service-run relay`).
+#[cfg(any(target_os = "windows", test))]
+pub fn windows_supervisor_config_matches_daemon_role(config_text: &str) -> bool {
+    let xml_cmd = extract_xml_tag_value(config_text, "Command");
+    let xml_args = extract_xml_tag_value(config_text, "Arguments");
+    if xml_cmd.is_some() || xml_args.is_some() {
+        let cmd_str = xml_cmd.unwrap_or_default();
+        let args_str = xml_args.unwrap_or_default();
+        if !cmd_str.is_empty() {
+            if is_conhost_exe_token(&cmd_str) {
+                return is_daemon_role_command_line(&args_str);
+            }
+            let clean_cmd = cmd_str.trim().trim_matches('"');
+            let combined = if args_str.is_empty() {
+                format!("\"{clean_cmd}\"")
+            } else {
+                format!("\"{clean_cmd}\" {args_str}")
+            };
+            return is_daemon_role_command_line(&combined);
+        }
+        return is_daemon_role_command_line(&args_str);
+    }
+
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_uppercase().starts_with("BINARY_PATH_NAME")
+            && let Some((_, rest)) = trimmed.split_once(':')
+        {
+            return is_daemon_role_command_line(rest.trim());
+        }
+    }
+
+    is_daemon_role_command_line(&unescape_xml_entities(config_text))
 }
 
 /// Verifies Task Scheduler XML `<Principals>...<UserId>` matches `expected_sid` (case-insensitive).
@@ -4824,10 +5146,15 @@ mod tests {
         assert!(nsis_script.contains("Timed out waiting for Orbit Desktop"));
         assert!(nsis_script.contains("Test-InstalledSidecarValid"));
         assert!(nsis_script.contains("Restore-RetiredSidecar"));
+        assert!(nsis_script.contains("Get-MatchingDesktopProcesses"));
         assert!(nsis_script.contains("Relaunch-OrbitDesktop"));
         assert!(
             nsis_script
                 .contains("Get-CimInstance Win32_Process -Filter \"Name = 'orbit-desktop.exe'\"")
+        );
+        assert!(
+            nsis_script.contains("no live matching desktop instance remained"),
+            "Relaunch-OrbitDesktop must verify a live surviving matching Desktop instance even on immediate exit code 0"
         );
         assert!(!nsis_script.contains("Get-Process -Name 'orbit-desktop'"));
         assert!(nsis_script.contains("Start-Sleep -Milliseconds 500"));
@@ -4846,6 +5173,8 @@ mod tests {
             !nsis_script.contains("Test-Path -LiteralPath (Join-Path $OrbitHome 'daemon.pid')"),
             "updater must never treat bare daemon.pid file existence as an active supervisor"
         );
+        assert!(nsis_script.contains("Split-OrbitWindowsCommandLine"));
+        assert!(nsis_script.contains("Test-OrbitDaemonExecutionCommand"));
         assert!(nsis_script.contains("Test-SupervisorTextMatchesHome"));
         assert!(nsis_script.contains("Test-SupervisorTextMatchesDaemonRole"));
         assert!(nsis_script.contains("Test-TaskXmlMatchesCurrentSid"));
@@ -4863,6 +5192,17 @@ mod tests {
             )
         );
         assert!(nsis_script.contains("if ($migrateCode -eq 5)"));
+        assert!(
+            nsis_script.contains(
+                r#"Run `"$newSidecar`" --home `"$OrbitHome`" daemon windows-lifecycle migrate --install-dir `"$InstDir`" from an elevated Administrator terminal."#
+            ),
+            "SCM elevation warning must direct recovery through elevated windows-lifecycle migrate with exact --home and --install-dir"
+        );
+        assert!(
+            !nsis_script.contains("orbit daemon up --service")
+                && !nsis_script.contains("orbit daemon down"),
+            "SCM elevation recovery must never advise ordinary 'orbit daemon up --service' or 'orbit daemon down'"
+        );
         assert!(nsis_script.contains("$migrateCode = $LASTEXITCODE"));
         assert!(nsis_script.contains("$upCode = $LASTEXITCODE"));
         assert!(nsis_script.contains("--home $OrbitHome daemon up"));
@@ -5092,6 +5432,227 @@ mod tests {
             Some("Orbit-Daemon-S-1-5-21-9999-0123456789abcdef"),
             "S-1-5-21-1001"
         ));
+    }
+
+    #[test]
+    fn windows_relaunch_verification_requires_live_matching_instance() {
+        // Process still alive after 500 ms -> valid verifier.
+        assert!(windows_relaunch_has_live_verifier(false, None, 0));
+        // Immediate exit code 0 with NO surviving matching Desktop instance -> MUST fail!
+        assert!(
+            !windows_relaunch_has_live_verifier(true, Some(0), 0),
+            "immediate exit 0 with zero surviving matching Desktop processes must fail instead of stalling in verifying"
+        );
+        // Immediate exit code 0 when another live matching Desktop instance took ownership -> valid.
+        assert!(windows_relaunch_has_live_verifier(true, Some(0), 1));
+        // Immediate non-zero exit code -> always fails even if another process exists.
+        assert!(!windows_relaunch_has_live_verifier(true, Some(1), 0));
+        assert!(!windows_relaunch_has_live_verifier(true, Some(1), 1));
+        assert!(!windows_relaunch_has_live_verifier(true, None, 1));
+
+        // Verify the generated coordinator script invokes Get-MatchingDesktopProcesses after
+        // `$launched.HasExited` (even when `$launchCode -eq 0`) and returns `$false` when none survive.
+        let script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
+            parent_pid: 4242,
+            installer_path: Path::new(r"C:\Temp\setup.exe"),
+            install_kind: WindowsInstallKind::Nsis,
+            inst_dir: Path::new(r"C:\Users\Alice\AppData\Local\Orbit"),
+            launch_exe: Path::new(r"C:\Users\Alice\AppData\Local\Orbit\orbit-desktop.exe"),
+            orbit_home: Path::new(r"C:\Users\Alice\.orbit"),
+            staging_dir: Path::new(r"C:\Temp\staging"),
+            state_file: Path::new(r"C:\Users\Alice\.orbit\desktop-update-state.json"),
+            retired_sidecar: None,
+            from_version: "0.15.25",
+            target_version: "0.15.26",
+        });
+        let relaunch_pos = script
+            .find("function Relaunch-OrbitDesktop")
+            .expect("Relaunch-OrbitDesktop definition");
+        let relaunch_end = script[relaunch_pos..]
+            .find("function Cleanup-StagingDir")
+            .expect("end of Relaunch-OrbitDesktop");
+        let relaunch_body = &script[relaunch_pos..relaunch_pos + relaunch_end];
+        assert!(relaunch_body.contains("if ($launched.HasExited)"));
+        assert!(relaunch_body.contains("$surviving = @(Get-MatchingDesktopProcesses"));
+        assert!(relaunch_body.contains("if ($surviving.Count -eq 0)"));
+
+        // On Windows runners, execute the actual PowerShell Relaunch-OrbitDesktop logic with a
+        // process that exits immediately with code 0 and zero surviving matching desktop instances.
+        #[cfg(target_os = "windows")]
+        {
+            let helper_end = script
+                .find("function Cleanup-StagingDir")
+                .expect("helper functions boundary");
+            let helpers = &script[..helper_end];
+            let ps_test = format!(
+                r#"{helpers}
+$LaunchExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+function Start-Process {{
+  param([string]$FilePath, [switch]$PassThru)
+  return (Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList @('/c', 'exit', '0') -WindowStyle Hidden -PassThru)
+}}
+function Get-MatchingDesktopProcesses {{ return @() }}
+$ok = Relaunch-OrbitDesktop
+if ($ok) {{ throw 'Expected Relaunch-OrbitDesktop to return $false on immediate exit 0 with no surviving process' }}
+"#
+            );
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
+                .output()
+                .expect("run powershell.exe relaunch test");
+            assert!(
+                out.status.success(),
+                "PowerShell Relaunch-OrbitDesktop test failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_daemon_role_cli_grammar_rejects_intervening_global_flag_management_commands() {
+        // Positive fixtures: exact daemon / service-run daemon execution commands.
+        let positive_cmds = [
+            "orbit daemon",
+            r"orbit daemon --listen 127.0.0.1:6868",
+            r"orbit --home C:\x daemon --listen 127.0.0.1:6868",
+            r#"orbit --home "C:\Users\Alice\Orbit Home" --json -v daemon --listen=127.0.0.1:6868 --relay wss://r.example --serve-web "C:\Program Files\Orbit\web""#,
+            r#"orbit --headless "C:\bin\orbit.exe" daemon"#,
+            r#"conhost.exe --headless "C:\bin\orbit.exe" --home "C:\Users\Alice\.orbit" daemon"#,
+            r#"--headless "C:\bin\orbit.exe" --home "C:\Users\Alice\.orbit" daemon"#,
+            r#""C:\ProgramData\Orbit\bin\orbit.exe" --home "C:\Users\Alice\.orbit" service-run daemon"#,
+            r"orbit service-run daemon",
+            r"orbit --home C:\x service-run --json daemon",
+            r"orbit --log-level debug --via-relay daemon",
+            r"orbit --log-level=info --server=ws://127.0.0.1:6868 daemon --relay=wss://relay.example",
+        ];
+        for cmd in positive_cmds {
+            assert!(
+                is_daemon_role_command_line(cmd),
+                "expected daemon execution role TRUE for: {cmd}"
+            );
+            assert!(
+                windows_supervisor_config_matches_daemon_role(cmd),
+                "expected supervisor config TRUE for: {cmd}"
+            );
+        }
+
+        // Negative fixtures: management verbs with or without intervening global/daemon flags,
+        // bare `service-run`, `service-run relay`, other subcommands, dangling flags, wrong wrappers.
+        let negative_cmds = [
+            "orbit daemon --json status",
+            r"orbit --json daemon --home C:\a status",
+            r"orbit daemon --home C:\a --json up",
+            r"orbit daemon --listen 127.0.0.1:6868 up",
+            "orbit daemon --via-relay down",
+            r"orbit daemon --home=C:\a restart",
+            r"orbit daemon --json windows-lifecycle status --install-dir C:\Orbit",
+            "orbit daemon up",
+            "orbit daemon down",
+            "orbit daemon status",
+            "orbit service-run",
+            "orbit service-run relay",
+            "orbit service-run --json relay",
+            "orbit service-run daemon up",
+            "orbit service-run daemon --listen 127.0.0.1:6868",
+            r"orbit shim --socket C:\a\shims\p_0123456789abcdef.sock",
+            "orbit run daemon",
+            "orbit daemon --home",
+            "orbit daemon --listen",
+            "orbit daemon --unknown-flag",
+            r"cmd.exe /c orbit daemon",
+            r#"conhost.exe --headless "C:\Windows\System32\cmd.exe" daemon"#,
+            r#"--headless "C:\Windows\System32\cmd.exe" daemon"#,
+            "",
+        ];
+        for cmd in negative_cmds {
+            assert!(
+                !is_daemon_role_command_line(cmd),
+                "expected daemon execution role FALSE for: {cmd}"
+            );
+            assert!(
+                !windows_supervisor_config_matches_daemon_role(cmd),
+                "expected supervisor config FALSE for: {cmd}"
+            );
+        }
+
+        // Full Task Scheduler XML & `sc.exe qc` fixtures (positive and negative).
+        assert!(windows_supervisor_config_matches_daemon_role(
+            r#"<Task><Actions><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>--headless &quot;C:\Users\Alice\.local\bin\orbit.exe&quot; --home &quot;C:\Users\Alice\.orbit&quot; daemon</Arguments></Exec></Actions></Task>"#
+        ));
+        assert!(windows_supervisor_config_matches_daemon_role(
+            r#"<Task><Actions><Exec><Command>C:\Users\Alice\.local\bin\orbit.exe</Command><Arguments>--home &quot;C:\Users\Alice\.orbit&quot; daemon --listen 127.0.0.1:6868</Arguments></Exec></Actions></Task>"#
+        ));
+        assert!(!windows_supervisor_config_matches_daemon_role(
+            r#"<Task><Actions><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>--headless &quot;C:\Users\Alice\.local\bin\orbit.exe&quot; daemon --json status</Arguments></Exec></Actions></Task>"#
+        ));
+        assert!(!windows_supervisor_config_matches_daemon_role(
+            r#"<Task><Actions><Exec><Command>C:\Users\Alice\.local\bin\orbit.exe</Command><Arguments>--json daemon --home &quot;C:\a&quot; status</Arguments></Exec></Actions></Task>"#
+        ));
+        assert!(!windows_supervisor_config_matches_daemon_role(
+            "SERVICE_NAME: orbit-daemon\n        BINARY_PATH_NAME   : \"C:\\ProgramData\\Orbit\\bin\\orbit.exe\" daemon --json status\n"
+        ));
+        assert!(windows_supervisor_config_matches_daemon_role(
+            "SERVICE_NAME: orbit-daemon\n        BINARY_PATH_NAME   : \"C:\\ProgramData\\Orbit\\bin\\orbit.exe\" --home \"C:\\Users\\Alice\\.orbit\" service-run daemon\n"
+        ));
+
+        // On Windows runners, also execute the coordinator's PowerShell role matcher against the same fixtures.
+        #[cfg(target_os = "windows")]
+        {
+            let script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
+                parent_pid: 4242,
+                installer_path: Path::new(r"C:\Temp\setup.exe"),
+                install_kind: WindowsInstallKind::Nsis,
+                inst_dir: Path::new(r"C:\Users\Alice\AppData\Local\Orbit"),
+                launch_exe: Path::new(r"C:\Users\Alice\AppData\Local\Orbit\orbit-desktop.exe"),
+                orbit_home: Path::new(r"C:\Users\Alice\.orbit"),
+                staging_dir: Path::new(r"C:\Temp\staging"),
+                state_file: Path::new(r"C:\Users\Alice\.orbit\desktop-update-state.json"),
+                retired_sidecar: None,
+                from_version: "0.15.25",
+                target_version: "0.15.26",
+            });
+            let helper_end = script
+                .find("function Test-TaskXmlMatchesCurrentSid")
+                .expect("role matcher helper boundary");
+            let helpers = &script[..helper_end];
+            let ps_test = format!(
+                r#"{helpers}
+$positives = @(
+  'orbit daemon',
+  'orbit daemon --listen 127.0.0.1:6868',
+  'orbit --home C:\x daemon --listen 127.0.0.1:6868',
+  'orbit --headless "C:\bin\orbit.exe" daemon',
+  'orbit service-run daemon',
+  '<Task><Actions><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>--headless &quot;C:\bin\orbit.exe&quot; --home &quot;C:\a&quot; daemon</Arguments></Exec></Actions></Task>',
+  'BINARY_PATH_NAME : "C:\ProgramData\Orbit\bin\orbit.exe" --home "C:\a" service-run daemon'
+)
+foreach ($p in $positives) {{
+  if (-not (Test-SupervisorTextMatchesDaemonRole $p)) {{ throw "Expected TRUE for: $p" }}
+}}
+$negatives = @(
+  'orbit daemon --json status',
+  'orbit --json daemon --home C:\a status',
+  'orbit daemon --listen 127.0.0.1:6868 up',
+  'orbit service-run',
+  'orbit service-run relay',
+  'orbit daemon --json windows-lifecycle status',
+  '<Task><Actions><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>--headless &quot;C:\bin\orbit.exe&quot; daemon --json status</Arguments></Exec></Actions></Task>'
+)
+foreach ($n in $negatives) {{
+  if (Test-SupervisorTextMatchesDaemonRole $n) {{ throw "Expected FALSE for: $n" }}
+}}
+"#
+            );
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
+                .output()
+                .expect("run powershell.exe role matcher test");
+            assert!(
+                out.status.success(),
+                "PowerShell role matcher test failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

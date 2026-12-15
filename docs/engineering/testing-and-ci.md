@@ -80,12 +80,14 @@ Additional domain E2E suites:
 
 ### Desktop Headless Chrome CDP Smoke (`apps/desktop/scripts/smoke-render.mjs`)
 
-Serves production static bundles over localhost and drives headless Chrome via CDP, asserting zero console/page errors across 5 fixed scenarios:
+Serves production static bundles over localhost and drives headless Chrome via CDP, asserting zero console/page errors across these scenarios:
 1. `bare-browser-empty-host`
 2. `mocked-tauri-active-session`
 3. `mocked-tauri-paginated-large-session` (`total_turn_count: 120`, tail window `117..119`)
-4. `mocked-tauri-local-settings` (floating modal, keyboard search/reset, drawer dismissal, focus restore)
-5. `mocked-tauri-multi-host-settings` (host switching preserves section; MCP config stays host-scoped)
+4. `mocked-tauri-history-scroll` (anchors across local pages and remote boundary merges, one request per top scroll, no overlapping rows after a height change)
+5. `mocked-tauri-stage-find-cancellation` (an older page resolving after a query change preserves the current search target)
+6. `mocked-tauri-local-settings` (floating modal, keyboard search/reset, drawer dismissal, focus restore)
+7. `mocked-tauri-multi-host-settings` (host switching preserves section and MCP config stays host-scoped)
 
 ### iOS Chaos Perf & Ghosting UI Suite (`OrbitMobileChaosUITests`)
 

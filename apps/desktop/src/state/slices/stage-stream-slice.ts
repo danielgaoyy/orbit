@@ -158,7 +158,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
   const inFlightWorkspaceFiles = new Map<string, { promise: Promise<void>; force: boolean }>();
   const lastWorkspaceFilesFetchedAt = new Map<string, number>();
   const submittingComposerScopes = new Set<string>();
-  const loadingEarlierStageKeys = new Set<string>();
+  const earlierStageLoads = new Map<string, Promise<number>>();
   const inflightQueueOps = new Set<string>();
   const localQueuedDraftExtras = new Map<
     string,
@@ -435,94 +435,84 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     await task;
   }
 
-  return {
+  async function tryPullStagePrepend(
+    tlKey: string,
+    hostId: string,
+    agentId: string,
+    existing: WindowedAgentStageView,
+  ): Promise<boolean> {
+    const prevTurns = existing.turns;
+    const delta = await orbitIpc.getAgentStagePrependDelta({
+      host_id: hostId,
+      agent_id: agentId,
+      since_revision: existing.revision,
+      since_aux_revision: existing.aux_revision ?? null,
+      known_first_turn_key: prevTurns[0]?.key ?? "",
+      known_second_turn_key: prevTurns[1]?.key ?? "",
+      known_tail_turn_key: prevTurns[prevTurns.length - 1]?.key ?? "",
+      known_turn_count: prevTurns.length,
+      known_latest_seq: existing.latest_seq || null,
+      omit_session_diffs: true,
+    }).catch(() => null);
+    if (!delta || delta.fallback_full || delta.revision < existing.revision) return false;
 
+    setState((s) => {
+      const cur = s.stages[tlKey];
+      if (cur !== existing) return s;
+      const hasTurnChanges = delta.prepended_turns.length > 0 || delta.tail_changed_turns.length > 0;
+      if (!hasTurnChanges && delta.aux_unchanged && cur.revision === delta.revision &&
+          cur.latest_seq === delta.latest_seq && cur.has_older_history === delta.has_older_history &&
+          cur.oldest_loaded_seq === delta.oldest_loaded_seq) return s;
+
+      let turns = cur.turns;
+      if (hasTurnChanges) {
+        const tailFrom = delta.tail_changed_turns.length > 0
+          ? delta.tail_replace_from_turn_index
+          : delta.total_turn_count;
+        const retainedCount = Math.max(0, tailFrom - delta.prepended_turns.length);
+        const start = delta.replace_head_count;
+        const retained = cur.turns.slice(start, start + retainedCount).map((turn, index) => {
+          const turnIndex = delta.prepended_turns.length + index;
+          return turn.turn_index === turnIndex ? turn : { ...turn, turn_index: turnIndex };
+        });
+        turns = [...delta.prepended_turns, ...retained, ...delta.tail_changed_turns];
+      }
+      const auxUnchanged = delta.aux_unchanged;
+      const nextStage: WindowedAgentStageView = {
+        ...cur,
+        revision: delta.revision,
+        agent: delta.agent ?? cur.agent,
+        turns,
+        pending_permissions: auxUnchanged ? cur.pending_permissions : delta.pending_permissions,
+        pending_questions: auxUnchanged ? cur.pending_questions : delta.pending_questions,
+        pending_plan_approval: auxUnchanged ? cur.pending_plan_approval : (delta.pending_plan_approval ?? null),
+        session_turn_diffs: cur.session_turn_diffs,
+        insights: auxUnchanged ? cur.insights : delta.insights,
+        latest_seq: Math.max(delta.latest_seq, cur.latest_seq),
+        aux_revision: delta.aux_revision,
+        window_start_turn_index: delta.window_start_turn_index,
+        total_turn_count: delta.total_turn_count,
+        has_older_turns: delta.has_older_turns,
+        has_older_history: delta.has_older_history,
+        oldest_loaded_seq: delta.oldest_loaded_seq || cur.oldest_loaded_seq,
+        active_turn_key: delta.active_turn_key,
+      };
+      const stages = applyStageCacheUpdate(s, tlKey, nextStage);
+      return {
+        ...s,
+        stages,
+        stageRunningSubagentMeta: syncStageRunningSubagentMeta(
+          s.stageRunningSubagentMeta, stages, tlKey, nextStage, auxUnchanged,
+        ),
+      };
+    });
+    return true;
+  }
+
+  return {
 
     async pullStageDelta(hostId: string, agentId: string, forceFull = false): Promise<void> {
       const tlKey = `${hostId}::${agentId}`;
-      const existingBeforePull = getState().stages[tlKey];
-      const shouldTryPrepend =
-        !forceFull &&
-        loadingEarlierStageKeys.has(tlKey) &&
-        Boolean(existingBeforePull) &&
-        existingBeforePull.revision > 0 &&
-        (existingBeforePull.window_start_turn_index ?? 0) === 0 &&
-        existingBeforePull.turns.length > 0;
-      if (shouldTryPrepend && existingBeforePull) {
-        try {
-          const prevTurns = existingBeforePull.turns;
-          const prependDelta = await orbitIpc.getAgentStagePrependDelta({
-            host_id: hostId,
-            agent_id: agentId,
-            since_revision: existingBeforePull.revision,
-            since_aux_revision: existingBeforePull.aux_revision ?? null,
-            known_first_turn_key: prevTurns[0]?.key ?? "",
-            known_second_turn_key: prevTurns[1]?.key ?? "",
-            known_tail_turn_key: prevTurns[prevTurns.length - 1]?.key ?? "",
-            known_turn_count: prevTurns.length,
-            known_latest_seq: existingBeforePull.latest_seq || null,
-            omit_session_diffs: true,
-          });
-          if (!prependDelta.fallback_full && prependDelta.revision >= existingBeforePull.revision) {
-            setState((s) => {
-              const cur = s.stages[tlKey];
-              if (!cur || cur.revision > prependDelta.revision) return s;
-              const replaceHead = Math.min(prependDelta.replace_head_count, cur.turns.length);
-              const nextTurns = [
-                ...prependDelta.prepended_turns,
-                ...cur.turns.slice(replaceHead),
-              ];
-              if (prependDelta.tail_changed_turns.length > 0) {
-                const tailFrom = Math.min(
-                  prependDelta.tail_replace_from_turn_index,
-                  nextTurns.length,
-                );
-                nextTurns.splice(
-                  tailFrom,
-                  nextTurns.length - tailFrom,
-                  ...prependDelta.tail_changed_turns,
-                );
-              }
-              const auxUnchanged = Boolean(prependDelta.aux_unchanged);
-              const nextStage: WindowedAgentStageView = {
-                ...cur,
-                revision: prependDelta.revision,
-                agent: prependDelta.agent ?? cur.agent,
-                turns: nextTurns,
-                pending_permissions: auxUnchanged
-                  ? cur.pending_permissions
-                  : prependDelta.pending_permissions,
-                pending_questions: auxUnchanged
-                  ? cur.pending_questions
-                  : prependDelta.pending_questions,
-                pending_plan_approval: auxUnchanged
-                  ? cur.pending_plan_approval
-                  : (prependDelta.pending_plan_approval ?? null),
-                session_turn_diffs:
-                  auxUnchanged || prependDelta.session_turn_diffs.length === 0
-                    ? cur.session_turn_diffs
-                    : prependDelta.session_turn_diffs,
-                insights: auxUnchanged ? cur.insights : prependDelta.insights,
-                latest_seq: Math.max(prependDelta.latest_seq, cur.latest_seq),
-                aux_revision: prependDelta.aux_revision,
-                window_start_turn_index: prependDelta.window_start_turn_index,
-                total_turn_count: prependDelta.total_turn_count,
-                has_older_history: prependDelta.has_older_history,
-                oldest_loaded_seq: prependDelta.oldest_loaded_seq || cur.oldest_loaded_seq,
-                active_turn_key: prependDelta.active_turn_key ?? cur.active_turn_key,
-              };
-              return {
-                ...s,
-                stages: applyStageCacheUpdate(s, tlKey, nextStage),
-              };
-            });
-            return;
-          }
-        } catch {
-          // Fall through cleanly to regular stage delta on transient error.
-        }
-      }
-
       let gate = stagePullGates.get(tlKey);
       if (!gate) {
         gate = { inFlight: false, queued: false, forceFull: false };
@@ -543,6 +533,13 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           gate.forceFull = false;
 
           const existing = getState().stages[tlKey];
+          if (!nextForceFull && earlierStageLoads.has(tlKey) && existing && existing.revision > 0 &&
+              (existing.window_start_turn_index ?? 0) === 0 && existing.turns.length > 0 &&
+              await tryPullStagePrepend(tlKey, hostId, agentId, existing)) {
+            if (!gate.queued) break;
+            nextForceFull = gate.forceFull;
+            continue;
+          }
           const sinceRevision = nextForceFull || !existing ? 0 : existing.revision;
           const sinceAuxRevision =
             nextForceFull || !existing ? null : (existing.aux_revision ?? null);
@@ -693,29 +690,22 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async loadEarlierStageTurns(
+    loadEarlierStageTurns(
       hostId: string,
       agentId: string,
       targetTurnIndex?: number,
     ): Promise<number> {
       const tlKey = `${hostId}::${agentId}`;
-      if (loadingEarlierStageKeys.has(tlKey)) {
-        return 0;
-      }
+      const inFlight = earlierStageLoads.get(tlKey);
+      if (inFlight) return inFlight;
       const stage = getState().stages[tlKey];
-      const curStart = Math.max(0, Math.floor(stage?.window_start_turn_index ?? 0));
-      if (!stage) {
-        return 0;
-      }
+      if (!stage) return Promise.resolve(0);
+      const curStart = Math.max(0, Math.floor(stage.window_start_turn_index ?? 0));
 
-      if (curStart <= 0) {
-        if (!stage.has_older_history) {
-          return 0;
-        }
-        loadingEarlierStageKeys.add(tlKey);
-        try {
-          const prevOldest = stage.oldest_loaded_seq ?? 0;
-          const prevTurnCount = stage.turns.length;
+      const load = (async () => {
+        if (curStart === 0) {
+          if (!stage.has_older_history) return 0;
+          const prevOldest = stage.oldest_loaded_seq ?? stage.turns[0]?.anchor_seq ?? 0;
           const started = await orbitIpc.loadOlderAgentTimeline(hostId, agentId, 300);
           if (!started) {
             return 0;
@@ -728,39 +718,19 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             await ctx.actions.pullStageDelta(hostId, agentId);
             const refreshed = getState().stages[tlKey];
             if (!refreshed) return 0;
-            const addedTurns = Math.max(0, refreshed.turns.length - prevTurnCount);
-            if (
-              addedTurns > 0 ||
-              (refreshed.oldest_loaded_seq ?? prevOldest) < prevOldest ||
-              !refreshed.has_older_history
-            ) {
-              return Math.max(addedTurns, (refreshed.oldest_loaded_seq ?? prevOldest) < prevOldest ? 1 : 0);
-            }
-            await new Promise((r) => window.setTimeout(r, sleepMs));
+            const oldest = refreshed.oldest_loaded_seq ?? refreshed.turns[0]?.anchor_seq ?? 0;
+            // Streaming can append turns while the remote page is still pending.
+            if (oldest > 0 && oldest < prevOldest) return 1;
+            if (!refreshed.has_older_history) return 0;
+            await new Promise((resolve) => setTimeout(resolve, sleepMs));
             sleepMs = Math.min(120, Math.round(sleepMs * 1.35));
           }
           return 0;
-        } catch {
-          return 0;
-        } finally {
-          loadingEarlierStageKeys.delete(tlKey);
         }
-      }
 
-      const sliceReq = computeEarlierTurnSliceRequest(
-        curStart,
-        OLDER_STAGE_TURN_PAGE_SIZE,
-        targetTurnIndex,
-      );
-      if (!sliceReq) {
-        return 0;
-      }
-
-      const expectedWindowStart = curStart;
-      const expectedFirstTurnKey = stage.turns[0]?.key ?? null;
-      loadingEarlierStageKeys.add(tlKey);
-
-      try {
+        const sliceReq = computeEarlierTurnSliceRequest(curStart, OLDER_STAGE_TURN_PAGE_SIZE, targetTurnIndex);
+        if (!sliceReq) return 0;
+        const expectedFirstTurnKey = stage.turns[0]?.key ?? null;
         const olderTurns = await orbitIpc.getAgentStageTurnsSlice(
           hostId,
           agentId,
@@ -778,7 +748,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             prev,
             olderTurns,
             sliceReq.startTurnIndex,
-            expectedWindowStart,
+            curStart,
             expectedFirstTurnKey,
           );
           if (!prev || !merged.applied) {
@@ -790,6 +760,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             turns: merged.turns,
             window_start_turn_index: merged.window_start_turn_index,
             total_turn_count: merged.total_turn_count,
+            has_older_turns: merged.window_start_turn_index > 0 || Boolean(prev.has_older_history),
           };
           return {
             ...s,
@@ -797,11 +768,9 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
           };
         });
         return prependedCount;
-      } catch {
-        return 0;
-      } finally {
-        loadingEarlierStageKeys.delete(tlKey);
-      }
+      })().catch(() => 0).finally(() => earlierStageLoads.delete(tlKey));
+      earlierStageLoads.set(tlKey, load);
+      return load;
     },
 
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
+import { promoteDraftSidePanelScope } from "./side-panel-scope.ts";
 import type { OrbitStoreContext } from "./store-runtime.ts";
 import type { OrbitUiState } from "./store-types.ts";
 
@@ -29,7 +30,7 @@ after(async () => { await server?.close(); });
 const target = { hostId: "h1", agentId: "a1", cwd: "/repo ", threadKey: "t1" };
 const scope = "h1::a1::sq:t1";
 
-function setup() {
+function setup(onChange?: () => void) {
   const state = initialState({}, "system", "light", {
     composerDrafts: {}, slashDirectives: {}, inlineMentions: {}, contextItems: {},
     pastedAttachments: {}, diffQuotes: {}, sideQuestionDrafts: {},
@@ -53,7 +54,11 @@ function setup() {
   const ctx = {
     actions,
     getState: () => current,
-    setState: (update: (s: OrbitUiState) => OrbitUiState) => { current = update(current); },
+    setState: (update: (s: OrbitUiState) => OrbitUiState) => {
+      const prev = current;
+      current = update(current);
+      if (current !== prev) onChange?.();
+    },
     draftPersistence: { flushNow() {} },
     notifyToast() {},
   };
@@ -400,4 +405,50 @@ it("uses the same model options for prewarming and asking, preserving explicit d
   assert.equal(draft.acpAgentId, null);
   assert.equal(draft.fastMode, true);
   assert.equal(draft.effort, "high");
+});
+
+it("keeps the active stream through draft promotion and history insertion", async (t) => {
+  let changes = 0;
+  const store = setup(() => changes++);
+  const emit = mockStream(t);
+  const draft = "draft::h1::sq:t1";
+  await store.submitSideQuestion("draft", {
+    ...target, scopeKey: draft, workspaceCwd: "/repo", agentId: null, isDraftNewSession: true,
+  });
+  const [live] = store.getState().sideQuestionsByScope[draft];
+  const other = "h2::a1::sq:t1";
+  store.setState((s) => ({
+    ...s, sideQuestionsByScope: { [other]: [{ ...live }], ...s.sideQuestionsByScope },
+  }));
+  store.setState((s) => promoteDraftSidePanelScope(s, "h1", "a1"));
+  store.setState((s) => ({
+    ...s, sideQuestionsByScope: {
+      ...s.sideQuestionsByScope,
+      [scope]: [{ ...live, id: "prior", status: "done" }, ...s.sideQuestionsByScope[scope]],
+    },
+  }));
+  changes = 0;
+  emit({
+    kind: "session_meta", request_id: "req", scope_key: "agent:a1::t1", side_thread_id: "current",
+    entry_id: live.id, strategy: "context_snapshot", synced_parent_seq: 32,
+    parent_latest_seq: 33, cache_eligible: false, effective_provider: "pi",
+  });
+  assert.equal(store.getState().sideQuestionMetaByScope[other], undefined);
+  assert.equal(store.getState().sideQuestionMetaByScope[scope].syncedParentSeq, 32);
+  assert.equal(changes, 1);
+  emit({ kind: "delta", request_id: "req", text_delta: "new" });
+  assert.deepEqual(store.getState().sideQuestionsByScope[scope].map((e) => e.answer), ["", "new"]);
+  assert.equal(store.getState().sideQuestionsByScope[other][0].answer, "");
+});
+
+it("leaves store subscribers alone for duplicate write notices", async (t) => {
+  const store = setup();
+  const emit = mockStream(t);
+  await store.submit();
+  const notice = { tool_name: "edit", reason: "read only" };
+  emit({ kind: "write_blocked", request_id: "req", notice });
+  const state = store.getState();
+  assert.deepEqual(state.sideQuestionsByScope[scope][0].writeBlocks, [notice]);
+  emit({ kind: "write_blocked", request_id: "req", notice: { ...notice } });
+  assert.ok(store.getState() === state);
 });

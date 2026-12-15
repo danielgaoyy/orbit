@@ -1764,3 +1764,18 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/state/side-question.test.ts` | `45afdb3e09b7547da1b5503c2ce586f35b171a13` | 371–403 | 显式默认值、预热覆盖与草稿快照 |
 
 重构前后侧提问 18 项通过，Desktop TypeScript 通过。生产代码净少 66 行。模型菜单仍可显示服务端实际使用的模型。
+
+## 接手批次八十八 · 回答流跟随本地条目并减少历史扫描
+
+原来每次增量先扫描 ID 定位讨论，再扫描同一列表定位回答。草稿迁移时同 ID 的其他主机可能先匹配。改为校验最近索引对应的对象，位置变化才按引用重新查找。恢复历史和作用域迁移保留流式条目引用。会话元数据和回答一次发布，重复写入提示保持状态引用。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `3dbf6a45a772918ba9591fd5c7795ff040248ff1` | 885–944、1003–1120 | 两次扫描、双更新与事件结束 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `046998ad4a32747be53fd35136b5fccbd2c11bf4` | 885–940、1008–1036 | 定位、不可变列表与原子更新 |
+| `apps/desktop/src/state/side-question.test.ts` | `928d0f01e92693e08fa9d1658706ec689ad8ca16` | 5–7、33–62、410–454 | 真实草稿迁移、插入历史、同 ID 与无效通知 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` | 191–283、720–786 | 迁移保持对象引用 |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` | 472–491 | 相同状态跳过通知 |
+| `docs/engineering/refactor/evidence/side-question-stream.mjs` | `98464ad881446c2565cd9874f241ca73d731666d` | 1–92 | 两版真实状态模块、同一输入、计数与计时分开 |
+
+原用例向另一台主机回填会话信息且重复提示改变状态。修复后 TypeScript 和 20 项通过。Linux x86_64、Node 26.14.0，根目录执行 `taskset -c 6 node docs/engineering/refactor/evidence/side-question-stream.mjs > stream.csv`。对比 70903798，预热 10 组后交替 100 组，每组 1,000 个片段，历史 8、128、512 条时 p50 从 0.537、2.725、8.840 ms 变为 0.582、0.704、1.178 ms，512 条 p95 从 9.629 变为 1.861 ms。短历史中位数有回退。历史 ID 读取 1,024,000 次降为 0 次，仍有一次按引用重定位和每次列表浅拷贝。计时仅含状态回调，无渲染、IPC 及功耗。

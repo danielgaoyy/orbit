@@ -31,6 +31,7 @@ import type {
   SidePanelOpenSource,
   SideQuestionEntry,
   SideQuestionModelOverride,
+  SideQuestionScopeMeta,
 } from "../store-types";
 
 export function createSideQuestionSlice(ctx: OrbitStoreContext) {
@@ -895,38 +896,42 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       let parseTimer: ReturnType<typeof setTimeout> | null = null;
       let parseRevision = 0;
 
+      // History hydration and draft/optimistic promotion keep the live entry object.
+      // Track that object, since persisted IDs can repeat on a different host.
       let activeScope = scope;
-      const findEntryScopeKey = (
-        map: Readonly<Record<string, readonly SideQuestionEntry[]>>,
-      ): string | null => {
-        if (map[activeScope]?.some((item) => item.id === entryId)) {
-          return activeScope;
-        }
-        for (const [candidateScope, list] of Object.entries(map)) {
-          if (list.some((item) => item.id === entryId)) {
-            return candidateScope;
-          }
-        }
-        return null;
-      };
-
-      const patchEntry = (mutator: (entry: SideQuestionEntry) => SideQuestionEntry) => {
+      let activeEntry = newEntry;
+      let index = snap.sideQuestionsByScope[scope]?.length ?? 0;
+      const patchEntry = (
+        mutate: (entry: SideQuestionEntry) => SideQuestionEntry,
+        meta?: SideQuestionScopeMeta,
+      ) => {
         setState((s) => {
-          const targetScope = findEntryScopeKey(s.sideQuestionsByScope);
-          if (!targetScope) return s;
-          activeScope = targetScope;
-          const list = s.sideQuestionsByScope[targetScope];
-          if (!list) return s;
-          const idx = list.findIndex((item) => item.id === entryId);
-          if (idx < 0) return s;
-          const nextList = [...list];
-          nextList[idx] = mutator(nextList[idx]);
+          const entries = s.sideQuestionsByScope;
+          if (entries[activeScope]?.[index] !== activeEntry) {
+            index = entries[activeScope]?.indexOf(activeEntry) ?? -1;
+            if (index < 0) {
+              for (const candidate in entries) {
+                if (candidate === activeScope) continue;
+                index = entries[candidate].indexOf(activeEntry);
+                if (index >= 0) {
+                  activeScope = candidate;
+                  break;
+                }
+              }
+              if (index < 0) return s;
+            }
+          }
+          const next = mutate(activeEntry);
+          if (next === activeEntry && !meta) return s;
+          const list = entries[activeScope].slice();
+          activeEntry = next;
+          list[index] = next;
           return {
             ...s,
-            sideQuestionsByScope: {
-              ...s.sideQuestionsByScope,
-              [targetScope]: nextList,
-            },
+            sideQuestionsByScope: { ...entries, [activeScope]: list },
+            sideQuestionMetaByScope: meta
+              ? { ...s.sideQuestionMetaByScope, [activeScope]: meta }
+              : s.sideQuestionMetaByScope,
           };
         });
       };
@@ -1013,31 +1018,20 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
                   provider: ev.effective_provider,
                   acpAgentId: ev.effective_acp_agent_id ?? e.acpAgentId,
                   model: ev.effective_model ?? e.model,
-                }));
-                setState((s) => {
-                  const targetScope = findEntryScopeKey(s.sideQuestionsByScope);
-                  if (!targetScope) return s;
-                  activeScope = targetScope;
-                  return {
-                    ...s,
-                    sideQuestionMetaByScope: {
-                      ...s.sideQuestionMetaByScope,
-                      [targetScope]: {
-                        sideThreadId: ev.side_thread_id,
-                        strategy: ev.strategy,
-                        syncedParentSeq: ev.synced_parent_seq,
-                        parentLatestSeq: ev.parent_latest_seq,
-                        warm: true,
-                        cacheEligible: ev.cache_eligible,
-                        provider: ev.effective_provider,
-                        acpAgentId: ev.effective_acp_agent_id ?? null,
-                        model: ev.effective_model ?? null,
-                        effort,
-                        hydrated: true,
-                      },
-                    },
-                  };
+                }), {
+                  sideThreadId: ev.side_thread_id,
+                  strategy: ev.strategy,
+                  syncedParentSeq: ev.synced_parent_seq,
+                  parentLatestSeq: ev.parent_latest_seq,
+                  warm: true,
+                  cacheEligible: ev.cache_eligible,
+                  provider: ev.effective_provider,
+                  acpAgentId: ev.effective_acp_agent_id ?? null,
+                  model: ev.effective_model ?? null,
+                  effort,
+                  hydrated: true,
                 });
+                warmByScope.delete(activeScope);
                 break;
               }
               case "thinking_delta": {

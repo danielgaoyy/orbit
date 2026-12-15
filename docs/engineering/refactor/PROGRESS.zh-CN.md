@@ -130,3 +130,46 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 
 - 同一回归先在原代码下复现超时，修复后通过。管理器全套 123 项通过（528 项过滤）。Daemon 严格 Clippy、workspace 格式和 diff 空白检查通过。
 - `2d340502` 的 Rust workspace 四线程全量复验通过 1,825 项、失败 1 项、忽略 10 项。Daemon 649 项与 Provider 290 项通过。编排场景 11 在 B 主机已连接后未收到能力探测的成功响应。用同一编排测试二进制单独重跑通过。交接版本也出现过同一断言失败。能力探测走独立 RPC 并设 5 秒超时，仍需确认失败的具体原因。未将重跑替代全量结果。
+
+## 接手批次五 · 离线投递回放
+
+从投递模块抽出离线崩溃窗口回放和其私有分支枚举。将回放约束的注释移到对应方法。保留回放入口签名、取消辅助方法及事务和缓存更新的先后。原投递文件 4,440 → 3,600 行，回放模块 846 行，加上模块接线净增 7 行。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `18b6a0548c3be3f91d1904185fd24659fbb384cc` | 21–29、539–553、605–1420 | 枚举、注释和方法源区间，计入上一批覆盖 |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `7ef1b53ee9489d08b7198a0c2fb7076a6b6d5cff` | 1–22、523–586 | 两处迁出边界和辅助方法可见性 |
+| `crates/orbit-daemon/src/manager/prompt_recovery.rs` | `667cb5e92f3b230018b41633c072f1a00abb4ed4` | 1–846 | 新模块核对原行映射，方法体字节一致 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 69–79 | 注册模块 |
+
+- Rust workspace 严格 Clippy 和格式检查通过。四线程 workspace 执行 1,826 项通过、1 项失败、10 项忽略，其中 daemon 650 项、Core 388 项、Provider 290 项通过。编排场景 11 的远端能力发现断言失败，交接版本有同样失败记录。
+- 同一 daemon 二进制单跑四线程管理器 122 项通过、1 项失败。R24-01 在 A 回合观察到 D 的迟到帧，与交接版本错误一致。并行触发条件仍待定位。
+
+## 上游增量 · `48d635ae` 的提纲与 iOS 舞台
+
+以 `2d93ee05..48d635ae` 对照删除和加入的源码行。下表仅计变更区间，原有未读区间仍待逐行覆盖。`88103910` 合入，无冲突。
+
+| 文件 | 合入前 blob · 实读行 | 上游 blob · 实读行 |
+| --- | --- | --- |
+| `apps/desktop/src/components/composer/composer-plan-shelf-model.ts` | `0351186af8569645061b97d7746942346c5cf556` · 52、60、79–85、87、164、219–220、222–223、230–231、236–243 | `a4f12ac61d3259bcd58810c7e0592f56fc73ea4b` · 78–81、201、213–215、217、224–225、230–245 |
+| `apps/desktop/src/components/composer/composer-plan-shelf.test.ts` | `e26479976f3065427244527d51f736788f17b8b2` · 86–94、104–111、113–118、165、167–170、172–173、203、321–323、482、484、486 | `3d944ac69d3c1e4afc6b26a1cd7778ec48d23acc` · 86–89、92–103、111–118、166、168–171、173、203–207、323–351、354–356、515、517、519 |
+| `apps/desktop/src/components/composer/composer-plan-shelf.tsx` | `237741f3e0056d54af655e4e30989d990436372d` · 8、63–64、174–175、281、305 | `a10e44c1fdc0f9113363562b6b3b5cc7e35586a1` · 171–172 |
+| `apps/desktop/src/lib/i18n/locales/en.ts` | `fc577a941a31f08f479bbfc3a19658c2b813df59` · 500 | `cbcfb8108c3f15e97dbe12fd894be391350779c7` · — |
+| `apps/desktop/src/lib/i18n/locales/ja.ts` | `769300199e36f0cbc094faaf23c84aefe8cc86ee` · 501 | `4b52b543fa0836e6a10132008a1c5d0dfb3c125f` · — |
+| `apps/desktop/src/lib/i18n/locales/zh-CN.ts` | `894237f2c9f1850d0e02e7b82f1449a7d1f54ebb` · 493 | `9af55c163a900b098a9e5e789d808e8ac0eb9fa9` · — |
+| `apps/harmony/entry/src/main/ets/components/composer/OmniComposer.ets` | `97c63147a17a563970cff2421a8cdbbb47f1e8d3` · 2588、2591、2601、2786、2792、2796、2817 | `6b8c2b6216a9b9fc5b1b3e00fd2340f8407f6459` · 2588、2591–2592、2602、2787、2793、2797、2807、2819–2821 |
+| `apps/harmony/entry/src/main/ets/model/helpers/OrbitWorkspaceLogic.ets` | `c1b3eb71c2739423acc0559afab36b2c9692f446` · 920 | `42caa5077cb6f9c8d7e3ab245b9175a481bac0dc` · 920–922 |
+| `apps/harmony/entry/src/ohosTest/ets/test/OrbitPr2.test.ets` | `0116a539575743d75fc418d465a4c5f3927e1d26` · — | `e6ee47ac807a2ec283bc5abe649ca9dc2d850e65` · 4071、4074–4075 |
+| `apps/ios/Sources/Composer/OmniComposerView.swift` | `9e01719b61f323eb274eb0314508866ec2fe0016` · 243–253、257、440、450 | `ea18889ace55b1f95416f9b3a4845dcba7c7c565` · 243–250、254、437、447 |
+| `apps/ios/Sources/Stage/PlanReviewCardView.swift` | `b7c58a8d63ea33cf2c06f9e96c991314e8312e82` · 885、1003、1008、1022、1050、1057、1070、1075、1086、1093 | `1e4d6b29ab9be196438459580c248510c81201ab` · 885、1003、1008、1022、1050、1057、1059–1063、1075、1080–1082、1093、1100–1106 |
+| `apps/ios/Sources/Stage/StageRowViews.swift` | `a4d31517aa028d3cda679741a570f6d627a8ef5c` · 3337、3583、3586、3702、3801–3806、3809–3814 | `ede3dff9f7eceb6ceb4109a0e60e7e578b314db1` · 3337、3357、3425、3585、3588–3608、3724–3729、3779、3801–3802、3828–3829、3833、3836 |
+| `apps/ios/Sources/Stage/StreamStageView.swift` | `379426f36e8153a24e952d31ad317fd19af3f7cd` · 146、202、206、208、239–244、606–607、613、620、774、789、845、854、908–909、938–939、957–960、3156、3166、3208、3304–3305、3319、3337、3421、3442、3452、3460–3461、3470–3471、3473–3474、3611 | `074765fec4aafe495c467b4f13ff2a73b622eb28` · 26、33–38、43、154–155、211–219、223、225、248–253、258、263–266、628–635、641、648、802–806、818、822、824、828、879–895、897、906、960–969、998–1007、1025–1033、3229–3231、3241、3283–3284、3380–3381、3395–3396、3418、3498–3499、3520、3526、3530–3531、3533、3541–3545、3555–3563、3700–3708 |
+| `apps/ios/Sources/Store/OrbitIosLogic.swift` | `fed3738de72e0d79c0e106ae70c8c23a58beeb86` · 6626–6627 | `ee7a80111bedf4366dacf55432b1cee0968853fe` · 1411–1506、6722–6726 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `7215bc680dd802d847d3b9d6511c3d4d45fa48ce` · 1736、1836、4963 | `77bad1943c9bf90c3d5129052c30ccb27b8ea952` · 1736–1739、1839、4966–4969 |
+| `apps/ios/Sources/Theme/OrbitTheme.swift` | `4954176ceb2eb865ccc8c5c1cd3326de7f3b753c` · 1299、1311–1337、1351、1370–1396、1402、1407、1414–1437 | `525d90693c0445cffdd905ceef1989805bb3ec2b` · 1310–1324、1356–1370、1376–1377、1388–1400 |
+| `apps/ios/Tests/OrbitIosLogicTests.swift` | `dd4e1dbc961b585a29c2659e10f94200625755e2` · 3589 | `01dfb38dbe288de28a83520bb4593cc7a4cb1cf3` · 3589、3599–3619、3631、3649–3805、4175 |
+| `docs/design/desktop-design-system.md` | `bc16bf63c869379a9ac5f854b84dfceba0b3a00b` · 118 | `761cc7099e768279a533b6518b3513222e66f386` · 118 |
+
+- Node 22 Desktop TypeScript 检查、599 项单测和生产构建通过。Linux 的 Chrome CDP Smoke 7 项通过，各场景控制台错误为 0。
+- 用未修改的 `OrbitIosLogic.swift` 编译并运行两项上游新增或扩展用例，提纲退场及 Stage 活动与滚动逻辑均通过。环境为 Linux Swift 6.3。iOS 模拟器渲染和设备验收待做。
+- HarmonyOS 的源码 guard、d.ts 同步、DTO 及三语资源检查通过。Hypium 及实机交互待做。

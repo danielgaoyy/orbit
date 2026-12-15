@@ -70,6 +70,7 @@ mod lifecycle;
 mod permissions;
 mod prompt_context;
 mod prompt_delivery;
+mod prompt_recovery;
 mod slots;
 mod spill_journal;
 pub mod subagent_scheduler;

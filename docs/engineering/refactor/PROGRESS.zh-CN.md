@@ -2129,3 +2129,16 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/connected_hosts/link.rs` | `e02e0154803e52a1ca6f9e306a4dbffd952552bb` | 167–171、182–205、329–369 | 写端交接、事件顺序和最后登记的请求 |
 
 旧实现定向测试在接收端仍未关闭处失败。修复后 `cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 23 项通过，覆盖一次断线通知、主机和网格归属及重进连接中状态。跨主机编排和整仓验证待汇总。
+
+## 接手批次一百零八 · 分离对端传输和登记管理
+
+把拨号、SSH 转发资源、直连和中继收发集中到 `transport.rs`。保留会话使用的桥接入口和升级共用的对端连接函数。原文件 936–1475 行与迁移后 25–564 行逐行差异仅限三处内部可见性。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `6b8ecabb6edebbb88cce80056eeda5cfea88520e` | 8–49、936–943、996–1019、1112–1129、1256–1289、1313–1329、1397–1412 | 模块依赖、连接入口与两条传输的握手 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `bad4f2288dc34dc8564ce20fce1bfd6817ed27a8` | 1–42 | 保留公开路径，内部按职责分发 |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `959a00078fe69c79594c290b06f86066e8ee663e` | 1–32、83–117、201–223、315–432、484–503 | 资源归属、两类连接入口和帧收发 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 1704–1743 | PeerBridgeOpened 发送和 SSH 守卫保活 |
+
+定向 23 项通过。对端选择、超时参数与认证过程保持原样。后续核对两份 Hello 和直连解码逻辑，真实公网和 SSH 链路尚未作对照。

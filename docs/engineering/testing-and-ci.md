@@ -95,6 +95,8 @@ Serves production static bundles over localhost and drives headless Chrome via C
 5. `mocked-tauri-stage-find-cancellation` (an older page resolving after a query change preserves the current search target)
 6. `mocked-tauri-local-settings` (floating modal, keyboard search/reset, drawer dismissal, focus restore)
 7. `mocked-tauri-multi-host-settings` (host switching preserves section and MCP config stays host-scoped)
+8. `mocked-tauri-windows-shell` (Windows desktop shell in an emulated browser environment)
+9. `mocked-tauri-side-question-history` (restored tool steps show activity only while the answer is streaming)
 
 ### Web PWA Offline Launch Smoke (`apps/web/scripts/offline-smoke.mjs`)
 

@@ -13,6 +13,7 @@ import {
   applyOpenSidePanelTab,
   applyReopenClosedSidePanelTab,
   collectSideQuestionsForBaseScope,
+  dropSidePanelScopes,
   formatSideQuestionTabTitle,
   loadPersistedSidePanelSnapshots,
   normalizeSidePanelSplit,
@@ -2318,4 +2319,114 @@ it("blocks Markdown Run in Terminal while native stream is errored or fails befo
     controller.dispose();
     orbitIpc.writeTerminalInput = originalWrite;
   }
+});
+
+it("restores the oldest side question tab when leaving an uncached session at capacity", () => {
+  let state = makeBaseState();
+  const first = state.sidePanelScopeKey;
+  for (let i = 0; i <= SIDE_PANEL_MAX_SCOPES; i++) {
+    state = applyOpenSidePanelTab(state, {
+      id: sideQuestionTabId("t1"), kind: "side_question", title: "Question " + i,
+      hostId: "host-a", agentId: state.selectedAgentId, sideQuestionThreadKey: "t1",
+    });
+    if (i === SIDE_PANEL_MAX_SCOPES) break;
+    const agent = "ag-" + i;
+    state = switchSidePanelScope(state, "host-a::" + agent, { now: i + 1 });
+    state = { ...state, selectedAgentId: agent };
+  }
+
+  const restored = switchSidePanelScope(state, first, { now: 1000 });
+  assert.equal(restored.activeSidePanelTabId, sideQuestionTabId("t1"));
+  assert.equal(restored.sidePanelTabs[0].title, "Question 0");
+  assert.equal(Object.keys(restored.sidePanelByScope).length, SIDE_PANEL_MAX_SCOPES);
+  const saved = serializeSidePanelPersistence(restored, 1001).byScope;
+  assert.equal(Object.keys(saved).length, SIDE_PANEL_MAX_SCOPES);
+  assert.equal(saved["host-a::agent-a"].tabs[0].title, "Question 0");
+  assert.equal(saved["host-a::ag-0"], undefined);
+});
+
+it("remaps cross-host subagent IDs only on the host that confirmed the ID", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-b:opt_1", kind: "subagent", title: "Worker",
+    hostId: "host-b", parentHostId: "host-a", agentId: "opt_1",
+    parentAgentId: "opt_1", childAgentId: "opt_1",
+  };
+  const parent = "host-a::opt_1";
+  const live = makeBaseState({
+    selectedAgentId: "opt_1", sidePanelScopeKey: parent, sidePanelOpen: true,
+    sidePanelTabs: [child], activeSidePanelTabId: child.id,
+    sidePanelClosedTabs: [{ ...child, id: "tab:subagent:call:previous" }],
+  });
+  const cached = switchSidePanelScope(live, "host-b::agent-c");
+  const mapped = remapOptimisticSidePanelScopes(cached, "host-b", { opt_1: "remote" });
+  const restored = switchSidePanelScope(mapped, parent);
+  assert.equal(restored.activeSidePanelTabId, "tab:subagent:agent:host-b:remote");
+  for (const tab of [restored.sidePanelTabs[0], restored.sidePanelClosedTabs[0]]) {
+    assert.equal(sidePanelTabScopeKey(tab), parent);
+    assert.equal(tab.parentAgentId, "opt_1");
+    assert.equal(tab.childAgentId, "remote");
+  }
+
+  const local = remapOptimisticSidePanelScopes(live, "host-a", { opt_1: "local" });
+  assert.equal(local.sidePanelScopeKey, "host-a::local");
+  assert.equal(sidePanelTabScopeKey(local.sidePanelTabs[0]), "host-a::local");
+  assert.equal(local.sidePanelTabs[0].childAgentId, "opt_1");
+  assert.equal(local.activeSidePanelTabId, child.id);
+});
+
+it("prunes archived children from a saved split without disturbing the live session", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-a:child-a1", kind: "subagent", title: "Worker",
+    hostId: "host-a", parentHostId: "host-a", parentAgentId: "agent-a", childAgentId: "child-a1",
+  };
+  const question: SidePanelTab = {
+    id: sideQuestionTabId("t1"), kind: "side_question", title: "Question",
+    hostId: "host-a", agentId: "agent-a", sideQuestionThreadKey: "t1",
+  };
+  const cached = switchSidePanelScope(makeBaseState({
+    sidePanelOpen: true, sidePanelTabs: [question, child], activeSidePanelTabId: child.id,
+    sidePanelClosedTabs: [{ ...child, id: "tab:subagent:call:previous" }],
+    sidePanelUnseenTabIds: [child.id, question.id],
+    sidePanelSplit: { secondaryTabId: question.id, ratio: 0.4 },
+  }), "host-a::agent-b");
+
+  const archive = (state: OrbitUiState) =>
+    removeSubagentTabsFromScopes(state, "host-a", "agent-a", [{ childAgentId: "child-a1" }]);
+  const next = archive(cached);
+  const saved = next.sidePanelByScope["host-a::agent-a"];
+  assert.deepEqual(saved.tabs, [question]);
+  assert.deepEqual(saved.closedTabs, []);
+  assert.deepEqual(saved.unseenTabIds, [question.id]);
+  assert.equal(saved.activeTabId, question.id);
+  assert.equal(saved.split, null);
+  assert.equal(saved.open, true);
+  assert.equal(next.sidePanelTabs, cached.sidePanelTabs);
+  assert.equal(archive(next), next);
+  assert.deepEqual(dropSidePanelScopes(cached, new Set(["host-a::child-a1"])), next);
+  assert.equal(dropSidePanelScopes(cached, new Set(["host-b::child-a1"])), cached);
+});
+
+it("does not restore an empty panel after its last tab is archived while collapsed", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-a:child-a1", kind: "subagent", title: "Worker",
+    hostId: "host-a", parentHostId: "host-a", parentAgentId: "agent-a", childAgentId: "child-a1",
+  };
+  const compact = makeBaseState({
+    isCompactViewport: true, sidePanelOpen: false, sidePanelCollapsedByResize: true,
+    sidePanelTabs: [child], activeSidePanelTabId: child.id,
+  });
+  const remove = (state: OrbitUiState) => dropSidePanelScopes(state, new Set(["host-a::child-a1"]));
+  const empty = remove(compact);
+  assert.equal(serializeSidePanelPersistence(empty).byScope["host-a::agent-a"], undefined);
+  assert.equal(empty.sidePanelCollapsedByResize, false);
+  assert.equal(empty.sidePanelUserDismissed, false);
+
+  const question: SidePanelTab = {
+    id: sideQuestionTabId("t1"), kind: "side_question", title: "Question",
+    hostId: "host-a", agentId: "agent-a", sideQuestionThreadKey: "t1",
+  };
+  const remaining = remove({ ...compact, sidePanelTabs: [question, child] });
+  assert.equal(remaining.sidePanelCollapsedByResize, true);
+  assert.equal(remaining.activeSidePanelTabId, question.id);
+  assert.equal(serializeSidePanelPersistence(remaining).byScope["host-a::agent-a"].open, true);
 });

@@ -1595,3 +1595,394 @@ Linux x86_64、rustc 1.100.1、v0.15.29，分别执行 `cargo build --locked --r
 | `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 157–181 | 快照与持久化字段 |
 
 格式及差异检查通过，侧会话单元测试 6 项通过。工作区构建出的 side_turns 集成测试二进制核对包含新增断言后直接运行，1 项通过。完整工作区与平台 CI 待回收。
+
+## 接手批次七十七 · Desktop 与 Web 的侧提问状态入口
+
+Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 失败、10 忽略，严格 Clippy 与 doctor 通过。此前两项 E2E 本次也通过。客户端沿用既有 Store 分片，将工作区文件与侧提问分离，保留外部动作、状态键、订阅与进程间接口。workspace-slice.ts 从 3,980 行降至 2,789 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `fe88c029255cf3b7287ee1490a0655285b98df5f` | 1–267、2065–3150 | 侧提问目标、预热、提交、恢复、取消、重置与提升 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `fce7c548671ae8f2d4cd8e24aa43156895ce0c1a` | 1–1189 | 沿用原函数，逐段比对迁移内容和新入口 |
+| `apps/desktop/src/state/orbit-store.ts` | `310f28a15b09051679fd96c161fb265b9daad65c` | 30–49、1110–1177 | 动作组装 |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` | 39–46、1134–1140、1149–1155 | 注册分片 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` | 265–379、422–460 | 跨分片签名及上下文 |
+| `apps/desktop/src/state/store-slices.test.ts` | `88ff95e78bd425a7bbc77f90c3949b1c3a67bb99` | 320–384 | 原切分与导出约束 |
+| `apps/desktop/src/state/store-slices.test.ts` | `619ebf1a7c896e6709e03402972530c90f1005f8` | 321–327、356–362 | 新增分片检查 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 1–302 | 作用域、线程标识与迁移 |
+| `apps/desktop/src/state/store-helpers.ts` | `30d5836890f55235b7385dd1a2b4d5f8afff525f` | 136–156 | 主输入框和草稿键 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `d3fcb180c3d16651c4cf82b4d25352df22feb2b4` | 1119–1153、1823–1869、2399–2433 | 两种命令提交路径 |
+| `apps/desktop/src/components/composer/omni-composer.tsx` | `f9e9861fa0ae5a164fd27c68858eaacd058bb183` | 1007–1046 | 快捷提交和新线程 |
+| `apps/desktop/src/components/side-panel/side-panel-launchpad.tsx` | `b1010c747e7a5f0da259da3dec4ba9e0d4aa8439` | 416–451 | 面板快捷入口 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 298–569 | 选择器、预热、刷新、清除与提交 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e56caf5ba71913e41b42497a9ef97b4523841b3b` | 704–775 | 请求 ID 与回调通道 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2945–3062 | 条目、快照和事件类型 |
+| `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 320–442 | Rust 侧返回 ID 和独立事件循环 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 共享代码构建 |
+
+两端已构建基准版本。忽略多余空行后，移出函数与原文一致。Desktop TypeScript 和 Store、侧栏 38 项测试通过。取消与终态、缺失父摘要、过期异步回包待独立复现。
+
+## 接手批次七十八 · 主机摘要未就绪时保留侧提问的父会话
+
+已有目标会话的标签可以比主机摘要和 Stage 缓存更早打开。原先从摘要反取请求 ID，摘要缺失时向服务端发出草稿请求。现在明确沿用目标会话，只有草稿发送空父 ID。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `fce7c548671ae8f2d4cd8e24aa43156895ce0c1a` | 790–817、831–859、1033–1053 | 目标与摘要 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `9c8b48193e822648dc480a963b9fdae593e065ae` | 1033–1053 | 提交载荷 |
+| `apps/desktop/src/state/side-question.test.ts` | `0dd8023bcd6d82322219a2216f8d36fa804bd21c` | 1–77 | 独立 Store、模拟 IPC 与缺失摘要对照 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `b658d7fcea703c6439bdaf9b9bc447bcf827e1e4` | 1–100、114–154 | 既有 Vite 测试模式 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 3334–3414 | 转发指定的会话 ID |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `8156b3c113b15a14531159fac1513e9acdaf74f9` | 10198–10260 | 直接使用已选 ID，取消与注册顺序 |
+| `apps/android/app/src/main/java/dev/orbit/android/store/OrbitAndroidStore.kt` | `c39e6f847d3df7919485a861496226815de67f56` | 6281–6334 | 会话 ID、终态与取消 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitSideQuestionStore.ets` | `a6bb45fcab8a81adfd284fa1e4c2c3eec75f3a6e` | 1611–1669 | 异步 ID 与所属作用域 |
+
+修复前用例收到 null，期望 a1。修复后 TypeScript 与新用例通过，包括尾部空格目录、线程键和真正的草稿。未改移动端和协议。
+
+## 接手批次七十九 · 侧提问取消与结束顺序
+
+确认请求 ID 与流式回调相互独立。此前在确认前取消，确认后到达的内容仍把已取消回复改成完成。若先结束再确认，已完成条目又会注册。现在每个请求只登记一次取消动作。结束、取消、异常移除登记并使旧预览失效。刷新和手动取消复用中断逻辑，保留已经显示的部分回答。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `9c8b48193e822648dc480a963b9fdae593e065ae` | 29–36、550–603、621–699、963–1066、1135–1189 | 重置与取消重复，确认后删除标记过早 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `cc72f644fa385280dc750a45d63a68b7cfcca008` | 29–36、96–119、583–611、656–669、978–1048、1106–1158 | 统一释放与预览版本 |
+| `apps/desktop/src/state/side-question.test.ts` | `e45e7634ce9b4033cf1aa8cf31e50b3ad41967da` | 1–140 | 晚确认、晚事件、刷新与部分回答 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 263–301、911–949 | 标签目标和中断按钮 |
+
+原实现分别收到 done 与 req，期望 cancelled 与 null。修改后 Desktop TypeScript、侧提问 4 项通过。服务端历史回填和本地提交并发另验。
+
+## 接手批次八十 · 侧提问历史与前台回答并发
+
+历史查询按线程追踪当前读取，同目录重复请求共用一次查询。重置使旧请求失效，旧请求退出时无法删除新请求登记。合并历史时以服务端顺序为基础，保留读取期间新增或更新的回答、活跃流和已更新的会话进度。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `cc72f644fa385280dc750a45d63a68b7cfcca008` | 292–390、583–611 | 旧读取集合与无条件回填 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `88e6172ec46009734b5b6b38fa0ea2c54a225b5b` | 303–398、596–608 | 读取身份、合并规则与清空边界 |
+| `apps/desktop/src/state/side-question.test.ts` | `c6d6d6c69fb3f4bcf3058b850f3053799e17fa65` | 142–190 | 先清空再重开及先完成再回填 |
+| `apps/desktop/src/state/store-types.ts` | `1b751553fe068c0532fd4d5a3ac057b031ed5203` | 410–470 | 回答和元数据的可选字段 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 42–60、2158–2188 | Provider 与富文本片段 |
+
+修改前重新打开看到 cleared，另一用例丢失 current answer。修改后侧提问 6 项通过，保留旧 daemon 忽略线程键的兼容处理。独立预热的回包顺序仍需验证。
+
+## 接手批次八十一 · 侧栏模型选择跟随标签所在主机
+
+模型设置只传递标签作用域，旧预热解析器却取主窗口当前主机和目录。改为复用面板作用域解析，先处理调用方明确指定的目标，再从对应标签和会话补全。提交、预热、恢复和重置使用同一解析器。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `88e6172ec46009734b5b6b38fa0ea2c54a225b5b` | 25–99、774–859、1033–1053 | 作用域与独立提交解析 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `ac1e09dfddf2ee3766215b58d470a407fe4dfbd4` | 35–94、773–838、1013–1027 | 统一目标与草稿路径 |
+| `apps/desktop/src/state/side-question.test.ts` | `820d6b792d8e4bde33f18dc1d0efea9f253e0e8f` | 192–205 | 标签 h1 与选中 h2 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 303–416、515–577、1234–1282 | 草稿切换、根会话、标签绑定 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 1014–1117 | 模型选择与继承 |
+
+修改前测到发往 h2 的预热。修改后 7 项通过，确认实际 IPC 发往 h1/a1、线程 t1 并保留目录末尾空格。后续核对不同模型的异步返回顺序。
+
+## 接手批次八十二 · 侧提问预热只接受当前配置的回复
+
+同一讨论中快速切换模型时，较慢的旧预热会覆盖新模型，清空后也可能恢复旧状态。每个作用域保留最近一次请求，按目录和全部模型参数去重，限制为面板既有的 100 个作用域。收到实际会话信息或重置时撤销旧预热。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `ac1e09dfddf2ee3766215b58d470a407fe4dfbd4` | 35–37、399–484、599–664、1035–1040 | 按模型拼接键节流与无条件回填 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `f019f47f37bfd4d53f3f0f6925dfb431187d0c76` | 12–37、399–493、599–670、1041–1046 | 同一作用域的请求身份与失效点 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 13–16 | 沿用现有面板作用域上限 |
+| `apps/desktop/src/state/side-question.test.ts` | `43f9de274c320fdedebb049445cddc2541bf6fdd` | 207–244 | 旧模型晚到、配置变化、相同配置去重、清空后旧回复 |
+
+先复现旧模型 slow 覆盖 current 和清空后元数据复活，修复后 Desktop TypeScript、侧提问 9 项通过。仍需检查重置回执与新提问交错。
+
+## 接手批次八十三 · 隔离同一讨论的清空与后续操作
+
+旧重置回执可能删掉点击清空后新发的问题，并将其他主机同名标签重置。点击时同步更新对应作用域，远端重置按讨论串行。后续发送、恢复和预热等待同线程重置完成，再核对各自是否已取消。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `f019f47f37bfd4d53f3f0f6925dfb431187d0c76` | 599–671、806–810、1021–1039 | 先等待再清空与首轮判断 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `42dedc0eb065ae9e6c3808e75484a9e94d047d29` | 35–38、311–321、466–472、614–683、1033–1044 | 按作用域排序、取消和首轮发送 |
+| `apps/desktop/src/state/side-question.test.ts` | `d9c0b70c8d4736f54496c76f1d6cff5f37a02f19` | 246–288 | 连续清空、等待中的新问题与另一主机的同键标签 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 390–410、469–563 | 打开、发送、自动刷新和清空入口 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `8eec9b9b9559f74b7f6d9b127d3a45f002d0f459` | 76–102 | 远端取消与删除顺序 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e56caf5ba71913e41b42497a9ef97b4523841b3b` | 756–757 | 重置调用签名 |
+
+修改前新问题为 undefined，另一个标签标题变为 Side Question。修复后 TypeScript、侧提问 12 项通过，含第二次重置取消排队问题的用例。远端失败沿用原有本地清理策略。
+
+## 接手批次八十四 · 后台创建会话保留新的主窗口选择
+
+侧提问转为新会话时，创建和重载主机列表都可能晚于用户切换主机。仍刷新原主机、返回创建结果并反馈成败，只在主窗口选择未改变时自动打开。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `42dedc0eb065ae9e6c3808e75484a9e94d047d29` | 727–774 | 异步操作后无条件选中原主机 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c7ce42a1a84dc0aeccc6c23cc555f7e49429c962` | 727–776 | 创建和刷新后对比主窗口目标 |
+| `apps/desktop/src/state/side-question.test.ts` | `24fb2bdd58c89453fd0df2d2297c9735afe32880` | 290–306 | 切换主机及未切换两条路径 |
+| `apps/desktop/src/state/store-helpers.ts` | `30d5836890f55235b7385dd1a2b4d5f8afff525f` | 136–147 | 主窗口草稿与会话键 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `a732530773f92d53cb04a583f5888cbc039dff07` | 1130–1158 | 指定主机详情重载及全局概览 |
+
+复现切换后仍调用一次 selectAgent。修复后 TypeScript 和 13 项侧提问测试通过。旧版上下文等待期间的用户输入仍待核对。
+
+## 接手批次八十五 · 旧主机的上下文等待与新输入隔离
+
+旧主机需要客户端异步生成上下文。提交时先取走本轮输入并登记可取消的回答，再用提交快照中的最近四轮生成上下文。等待期间的清空可阻止发送，下一条草稿、附件和引用留在输入区。按完整讨论键更新标题。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c7ce42a1a84dc0aeccc6c23cc555f7e49429c962` | 810–931、1021–1041 | 旧版等待与延后清理输入 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `b3b5344a7502dd7de28c1cc0a8d2eaaabd9af66b` | 93–122、817–832、907–937、1031–1047 | 旧版上下文快照、清空与标题范围 |
+| `apps/desktop/src/state/side-question.test.ts` | `99cfbe1e2866202da50b3d9fe5fe1560197b8de4` | 308–355 | 保存新输入、等待时清空与跨主机标题 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2928–2944 | 附件、引用和拦截原因的数据形状 |
+
+原实现出现空草稿、取消后仍发送一次、其他主机标题变为 question。修改后 TypeScript、16 项侧提问测试通过。旧版上下文仍沿用 3,000 字符请求和原有问答截取上限。
+
+## 接手批次八十六 · 侧栏作用域保留完整 IPv6 主机名
+
+用已有的 IPv6 主机格式验证标签所属主机时，按首个双冒号切分会截断主机名，导致已存在会话跳过预热。普通会话在末端分隔生成的会话 ID，草稿继续按固定前缀解析，保持持久化格式。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 123–175、351–392、913–933、1447–1463 | 原分隔位置、标签校验、乐观 ID、重开 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` | 123–137 | 分离草稿前缀和会话后缀 |
+| `apps/desktop/src/state/side-question.test.ts` | `abc26069894ff7789b05d64ad9e35d44c50eb022` | 357–369 | IPv6 主机上已有会话和草稿的 IPC 目标 |
+| `apps/desktop/src/components/settings/settings-routes.ts` | `4edc2020a2a6429039419de535a548c6160b148d` | 92–102 | 设置页同类主机名处理 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 1540–1547、2544–2548 | 创建与派生会话 ID 形状 |
+
+原实现仅草稿命中，修复后两个请求均保留完整主机和线程。侧提问、侧栏与状态模块 55 项通过。持久化实机升级验证待办。
+
+## 接手批次八十七 · 合并提问和预热的模型解析
+
+将模型设置的优先顺序集中到同一函数，沿用预热显式参数、线程配置、父会话和草稿的次序。跨模块声明和实现复用目标类型，区分省略参数、显式 null 与 false。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `b3b5344a7502dd7de28c1cc0a8d2eaaabd9af66b` | 35–88、434–482、809–884 | 原预热与发送参数 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `3dbf6a45a772918ba9591fd5c7795ff040248ff1` | 25–116、350–355、453–465、620–622、784–788、819–828 | 统一模型解析与调用 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` | 1–51、287–368 | 重复定义的跨模块入参 |
+| `apps/desktop/src/state/store-runtime.ts` | `b0bfe77438584f2db7e4b760bf30079a669f386a` | 47–68、318–330、356–359 | 共享目标及发送参数类型 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `d3fcb180c3d16651c4cf82b4d25352df22feb2b4` | 1839–1857、2407–2428 | 两条 /btw 入口的草稿快照 |
+| `apps/desktop/src/state/store-types.ts` | `1b751553fe068c0532fd4d5a3ac057b031ed5203` | 434–455 | 可选模型和缓存字段 |
+| `apps/desktop/src/state/side-question.test.ts` | `45afdb3e09b7547da1b5503c2ce586f35b171a13` | 371–403 | 显式默认值、预热覆盖与草稿快照 |
+
+重构前后侧提问 18 项通过，Desktop TypeScript 通过。生产代码净少 66 行。模型菜单仍可显示服务端实际使用的模型。
+
+## 接手批次八十八 · 回答流跟随本地条目并减少历史扫描
+
+原来每次增量先扫描 ID 定位讨论，再扫描同一列表定位回答。草稿迁移时同 ID 的其他主机可能先匹配。改为校验最近索引对应的对象，位置变化才按引用重新查找。恢复历史和作用域迁移保留流式条目引用。会话元数据和回答一次发布，重复写入提示保持状态引用。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `3dbf6a45a772918ba9591fd5c7795ff040248ff1` | 885–944、1003–1120 | 两次扫描、双更新与事件结束 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `046998ad4a32747be53fd35136b5fccbd2c11bf4` | 885–940、1008–1036 | 定位、不可变列表与原子更新 |
+| `apps/desktop/src/state/side-question.test.ts` | `928d0f01e92693e08fa9d1658706ec689ad8ca16` | 5–7、33–62、410–454 | 真实草稿迁移、插入历史、同 ID 与无效通知 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` | 191–283、720–786 | 迁移保持对象引用 |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` | 472–491 | 相同状态跳过通知 |
+| `docs/engineering/refactor/evidence/side-question-stream.mjs` | `98464ad881446c2565cd9874f241ca73d731666d` | 1–92 | 两版真实状态模块、同一输入、计数与计时分开 |
+
+原用例向另一台主机回填会话信息且重复提示改变状态。修复后 TypeScript 和 20 项通过。Linux x86_64、Node 26.14.0，根目录执行 `taskset -c 6 node docs/engineering/refactor/evidence/side-question-stream.mjs > stream.csv`。对比 70903798，预热 10 组后交替 100 组，每组 1,000 个片段，历史 8、128、512 条时 p50 从 0.537、2.725、8.840 ms 变为 0.582、0.704、1.178 ms，512 条 p95 从 9.629 变为 1.861 ms。短历史中位数有回退。历史 ID 读取 1,024,000 次降为 0 次，仍有一次按引用重定位和每次列表浅拷贝。计时仅含状态回调，无渲染、IPC 及功耗。
+
+## 接手批次八十九 · 取消只作用于当前回答
+
+另一台主机返回相同条目 ID 的未完成历史时，停止该条目会误取消本机正在进行的请求。按本地回答对象登记取消操作，每次不可变更新转移登记，完成、报错、取消均清除。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `046998ad4a32747be53fd35136b5fccbd2c11bf4` | 39–42、157–171、394–398、965–988、1095–1113 | 原字符串索引的误命中 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c1e473029448cdce07d9cb2e4cb59ec35c78cf87` | 36–42、158–164、394–400、892–1119 | 保存中、事件更新和结束都检查活动对象 |
+| `apps/desktop/src/state/side-question.test.ts` | `7275b3857fed296ea9401cf98d0509adecd23808` | 456–476 | 从另一主机恢复相同 ID 后依次取消 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2954、2967 | 历史记录允许 streaming |
+
+原实现对无关主机调用了一次取消。修复后 TypeScript、21 项通过，含另一主机取消后本机继续接收并可自行取消。最终状态流性能需重测。
+
+## 接手批次九十 · 将单次回答的事件流从侧栏操作中分离
+
+把一次请求拥有的确认、取消、增量合并、工具步骤和 Markdown 预览移至独立文件。作用域、选择、输入、历史与本地重置仍由同一个状态模块持有。通过原有 IPC 类型约束请求和事件。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c1e473029448cdce07d9cb2e4cb59ec35c78cf87` | 199–212、892–1119 | 原单次请求生命周期和步骤合并 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `dddd85736b0d9820acf56fe2764eb5306746956f` | 36–43、877–906 | 向事件流传入已确定的目标与模型 |
+| `apps/desktop/src/state/side-question-stream.ts` | `97388d0dbc3ddd0e3d997dea03bf8567360419e2` | 1–248 | 条目位置、取消、预览、事件和确认 |
+| `apps/desktop/src/state/side-question.test.ts` | `f9ccfb03a738d9f3500db59953b0a608bf10823e` | 478–501 | 思考增量、步骤覆盖、原生块与用量 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2901–2926、3004–3059 | 步骤和流事件字段 |
+
+提取前后 22 项通过，TypeScript、Tauri 格式、IPC 守卫、文档索引与版本一致性通过。侧栏操作降至 906 行，事件处理 248 行。全量构建、视觉比较和最终回放另记。
+
+## 接手批次九十一 · Windows 上游与侧栏动作整合
+
+`70903798..175422c7` 的四个重叠文件包含跨主机开文件的归属、路径与列定位、平台样式、输入代际和终端接口。逐行检查这些改动后，将客户端提交移到含上游的 `71521241`，核对四个文件相对 `99f8575b` 增删行内容与上游完全相同。其余 Windows 改动仍按同步记录待审。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `310f28a15b09051679fd96c161fb265b9daad65c` · 22–24、43、201、207–215、1086–1088、1471 | `98298a5e03b2b5c5c7d997f1fb8b3860e23cd4ba` · 22、41、199、205、461–466、472–476、1084–1085、1089、1147–1148、1474 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` · 1253–1254 | `3a5cd06911bfb3d4ed6cc542629c468866fa58ac` · 1253–1255 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `fe88c029255cf3b7287ee1490a0655285b98df5f` · 921、1140 | `9ce3f2c27d64b2805df8e1d1ec2901d5d4d95f1a` · 1、902、923、943、946、958、988、1146 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` · 281 | `04dc9e2b0466bc1eb1d770b59ce54948e3c2decd` · 281、423–424 |
+
+同一组变更在客户端拆分后的位置。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` · 22–24、44、202、208–216、1087–1089、1474 | `156573fb01865f9b1a56007c779f05dad3420a24` · 22、42、200、206、462–467、473–477、1085–1086、1090、1149–1150、1477 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3fa87864bcd30aa00e2b0d0515f46fd71220e63a` · 1254–1255 | `59da403b45e5ffa4178c8fc1394f0dcd134ccbe4` · 1254–1256 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `7ceb39dcb33907f65c4808cc7515a4f73cbbf61c` · 796、1015 | `523cf12191ae192f420d931fa0ae5b40acbadbd7` · 1、777、798、818、821、833、863、1021 |
+| `apps/desktop/src/state/store-runtime.ts` | `b0bfe77438584f2db7e4b760bf30079a669f386a` · 303 | `8f7d3f885c12ebc185ffab94ab135ab77ed05ccf` · 303、414–415 |
+
+合并后 676 项 Desktop 测试有 1 项失败，Store 入口按原测试口径为 1,502 行，超过 1,500 行限制。侧栏作用域的 11 个纯转发符号改为从来源模块直接导出，仅本地读写快照保留导入。TypeScript 语法树比对全部 72 个具名转导出，集合不变。入口按相同口径降至 1,493 行（物理行 1,492）。未调整守卫阈值。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/orbit-store.ts` | `156573fb01865f9b1a56007c779f05dad3420a24` | 1–142、1075–1158、1420–1501 | 整合前的导入、导出、分片注册与外部订阅 |
+| `apps/desktop/src/state/orbit-store.ts` | `2019821ee8b6f59d5815a33981e65314ee842263` | 43–51、98–122 | 快照导入与公开重导出 |
+| `apps/desktop/src/state/store-slices.test.ts` | `619ebf1a7c896e6709e03402972530c90f1005f8` | 319–391 | 公共导出、分片和行数约束 |
+
+复验通过 TypeScript、676 项 Desktop 测试、生产构建、8 个 Chrome 冒烟场景（含模拟 Windows 外壳，控制台错误为零）、Web PWA 生产构建与在线及离线配对入口（缓存 102 项）、Desktop 和 Windows 守卫、移动端守卫、版本与文档索引、Tauri 格式。Linux 本机缺 GTK 与 WebKitGTK 开发包，原生 Tauri 构建、Clippy 与测试由平台 CI 另验。
+
+## 接手批次九十二 · 回答结束后停止工具步骤动画
+
+恢复含未收到最终步骤更新的历史记录时，展开已取消回答仍显示转圈。沿用回答本身的流式状态控制步骤高亮与图标，保留原始步骤、错误和受限提示。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 1–1117 | 累计通读，核对折叠与展开行、发送、附件、历史、菜单和提示 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `59a1fe862a6b38d9090d4d35841de61fb97d77e0` | 175–257 | 摘要与工具行共用回答状态 |
+| `apps/desktop/scripts/smoke-render.mjs` | `67cd1b168ae7453c6f6ddd0decf74fb548e2ed65` | 48–73、991–1012、1179–1187、1279–1428、1747–1789 | 启动脚本、页面驱动和场景注册 |
+| `apps/desktop/scripts/smoke-render.mjs` | `5c7ecb6aaa4cbc05e178f3c30376753375bc3927` | 991–1022、1331–1410、1453–1460、1798–1821 | 恢复四类回答并逐行检查展开内容 |
+| `apps/desktop/src/components/ui/trace.tsx` | `de62ddce276d51146505bf4c1607d0de7cbc93e4` | 20–45、103–153 | 状态样式与折叠组件 |
+| `apps/desktop/src/components/ui/orbit-spinner.tsx` | `2d0c7072bed32f1959c954d791b316b98c825585` | 1–45 | 图标与减弱动效 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `dddd85736b0d9820acf56fe2764eb5306746956f` | 174–208、310–385 | 历史记录与现有回答合并 |
+| `apps/desktop/src/lib/ipc/types.ts` | `7bd3864b52102c41ee4329a132f10994e14157d6` | 2903–2933、2954–2989 | 回答状态和工具步骤字段 |
+| `docs/README.md` | `e78fc635831eaacf52c0ee7cb2ff72997904a8b5` | 62 | 冒烟场景索引 |
+| `docs/engineering/testing-and-ci.md` | `d717e26c1c084e771570b3355ee9c4534a4a0fcf` | 86–102 | 补录模拟 Windows 外壳及历史恢复检查 |
+
+Chrome 修复前只有新增场景失败，报 `Unexpected step activity for cancelled answer`。修改后通过 9 项冒烟检查，控制台零错误。另以浅色及深色确认取消、完成、失败都没有运行标识，流式回答仍显示动画。TypeScript、676 项 Desktop 测试、生产构建、Web 在线离线启动、文档演示与 21 页站点构建通过。真实宿主原生渲染仍待验。
+
+## 侧边提问模块 · Linux 上的流式更新、体积和画面对照
+
+以下数据对应 `175422c7` 与 `370fc452` 的前端，两侧均为 v0.15.29。对照目录的 Daemon 改动不涉及前端。保留样本用于检查短历史的额外开销。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/side-question-stream.mjs` | `f94badfb921e048a4658311eedf549580f8b5aad` | 1–92 | 旧版与候选共享 Vite 运行环境及 IPC 替身，交替回放并校验文本、数量 |
+| `docs/engineering/refactor/evidence/frontend.py` | `17e5e78fcf7a3aa7680a5577ba29673c892eeee5` | 1–93 | 本次只调用 measure 统计两个 dist，侧栏画面另用 Chrome 冒烟夹具 |
+| `apps/desktop/scripts/build-docs-demo.mjs` | `fb975464277c10396c2722002996c30b420c980a` | 1–49 | 同一前端产出演示站点和模拟 IPC |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `a133caabf54dd4d6086dd252584622ff9d1518a5` | 678–776 | 产物和提问标签按所属主机与会话渲染的用例 |
+| `apps/desktop/src/state/orbit-store.ts` | `2019821ee8b6f59d5815a33981e65314ee842263` | 447–511 | 状态发布、输入代际、主题通知与缓存更新 |
+| `apps/desktop/src/state/store-topics.ts` | `64ade29ddbbc7d2b877d873bf90f78498f782447` | 420–522 | 主题分发与同步订阅接口 |
+| `apps/desktop/src/lib/ipc/client.ts` | `1192d0bc0e272d1f3d5c71cb02ed98d84512d136` | 750–824 | 侧边问答的流式订阅、预热、历史、重置及提升 |
+| `apps/desktop/src/state/store-types.ts` | `f7ccaa0830bbf4882ac12cc763a036c536544005` | 413–455 | 单条回答、作用域元数据与模型选项 |
+
+统计 `git diff --numstat 71521241..370fc452 -- apps/desktop/src` 的物理行，含注释和空行。排除 *.test.ts 后 7 个运行时文件 +1,198 / −1,252，净减 54 行。工作区操作 3,986 → 2,795 行，提问操作 906 行、流处理 248 行。合并目标与模型解析，取消的归属由本次回答对象确定。2 个测试文件净增 502 行，浏览器冒烟脚本增 57 行。无依赖、协议或生成物变动。
+
+在根目录运行 `taskset -c 6 node docs/engineering/refactor/evidence/side-question-stream.mjs`，Linux x86_64、Node 26.14.0，每组预热 10 次再交替采样 100 对，每次插入历史后追加 1,000 个字符增量。下表为整次回放的 p50 / p95 / p99（ns，升序取第 50、95、99 项）。[原始样本](evidence/side-question-stream-linux-x86_64.csv) 结构校验通过，共 300 对，另行统计 ID 属性读取次数。
+
+| 历史条数 | 旧版 | 候选 | 历史 ID 读取 |
+| ---: | ---: | ---: | ---: |
+| 8 | 508392 / 1364027 / 2099333 | 663508 / 1487918 / 6454242 | 16000 → 0 |
+| 128 | 2764802 / 4311975 / 4891192 | 791621 / 1555205 / 1971368 | 256000 → 0 |
+| 512 | 8804678 / 9426787 / 9939093 | 1342083 / 1912419 / 2107312 | 1024000 → 0 |
+
+8 条历史的中位时间增加约 0.155 ms，尾部波动更大。128 与 512 条分别下降约 71% 与 85%。插入历史后按引用重新定位一次，仍需复制数组并维护弱引用映射。测量覆盖状态更新，未覆盖生产订阅者、界面渲染、模型、网络、设备内存及功耗。
+
+生产构建逐文件按 gzip 9 级压缩，mtime 固定为 0。Desktop 入口及预加载 1,932,813 → 1,932,755 字节，gzip 577,016 → 577,068。全部 94 个 JS 文件 4,858,943 → 4,858,873，gzip 1,492,100 → 1,492,298。Web 入口及预加载 2,120,634 → 2,120,563，gzip 639,988 → 640,159。全部 95 个 JS 文件 5,051,736 → 5,051,653，gzip 1,557,631 → 1,557,886。WASM 均为 12,952,178 字节，SHA-256 均为 `3f2b7a519d304acee889ad09c9cdd4818a4d991c96aba214a90f34369dc24993`。
+
+Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 1797336000000，在 host_smoke_1 的 ag_smoke_1 恢复 t1。字体就绪并失焦 650 ms 后，将循环动画固定到 0 再等两帧。空白提问面板在浅色和深色主题都为 0 差异像素。展开四条带未结束工具的历史，浅色差 1,842、深色差 1,827 像素，检查差异裁图仅三个已结束回答的工具图标和文字高亮发生预期变化。原生桌面及移动端实机仍待验收。
+
+## 接手批次九十三 · 恢复缓存中最久未用的侧栏
+
+已有 100 个会话快照时，离开第 101 个会话会先写回并淘汰最老的快照。此时切回该会话会丢失侧边提问标签。先取得要恢复的快照，再保存当前状态并按原规则裁剪。同一会话显式丢弃时保持清空。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 417–514、578–912、934–1233、1283–1446、1464–1761 | 原始基线剩余的持久化、切换、映射、移除、关闭与恢复逻辑 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `59da403b45e5ffa4178c8fc1394f0dcd134ccbe4` | 125–170、339–390、570–653 | 作用域归属、快照有效性与写入顺序 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `346adb6ad20a1e2ce58c71d37f55ef626a640d15` | 625–652、1236–1275 | 先取得会话快照，复核持久化与标签处理 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `a133caabf54dd4d6086dd252584622ff9d1518a5` | 1–227、276–337、448–525、778–821 | 切换、恢复、缓存上限与真实 store 操作 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `23fde8da8b56f91bac8d5b65f9e53a23d68e4b1c` | 2323–2345 | 101 个会话回切，校验活动标签与序列化结果 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 1602–1620、1711–1737、3520–3550 | 选择主机和会话时切换侧栏的调用位置 |
+
+侧栏与提问测试首次运行同时遇到 Vite 文件监听资源不足。重跑 64/65，旧逻辑下目标标签为 null。修改后 65/65，快照上限仍为 100。跨主机临时 ID 映射另查，整套验证随模块执行。
+
+## 接手批次九十四 · 跨主机子会话的临时 ID
+
+两台主机可以使用相同的临时 ID。子会话所在主机确认 ID 时，原逻辑同时修改父会话 ID，恢复时标签被归属校验丢弃。分开判断父会话主机与目标主机，保留旧数据缺少主机字段时的处理。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `346adb6ad20a1e2ce58c71d37f55ef626a640d15` | 145–166、352–390、790–967 | 恢复校验、临时 ID 替换与缓存键、活动项、未读项联动 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `bfff25cbe318f6318b07d3a5189c927a4697fd5a` | 810–843、945–969 | 按归属分别更新父子与同伴字段 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `523cf12191ae192f420d931fa0ae5b40acbadbd7` | 1955–2036、2395–2432 | 核对子会话和同伴标签构造时的主机及 ID 来源 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `1888c686bdf5e83e79f2311b353ff8ca7c3dacc7` | 2347–2374 | 同 ID 两地确认，切回父会话并复核已关闭标签 |
+
+旧版 65/66，远端确认后切回父会话的活动标签为 null。修改后 66/66，Desktop TypeScript 和 git diff --check 通过。无协议或持久化格式调整，实际多机窗口交互仍待对照。
+
+## 接手批次九十五 · 统一归档和删除后的侧栏清理
+
+归档子会话和删除线程共用标签、分屏、已关闭及未读项的清理逻辑。存储快照与当前面板分别只有一个写回处。单个父会话继续直接查找，遍历删除仅在快照有变时复制缓存。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `bfff25cbe318f6318b07d3a5189c927a4697fd5a` | 401–514、654–716、971–1231 | 活动项、侧栏让位、缓存与两个移除路径 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3842bc38ceded04ae91122e67831bce16088d7c0` | 971–1160 | 无变化返回原状态，共享存储与当前面板的清理步骤 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `806ecbba6b1ae00847ebebc4eecc3ac8d88f24ff` | 16、2377–2407 | 已缓存分屏的活动项、未读、已关闭、重复清理及不同主机 |
+| `apps/desktop/src/state/store-types.ts` | `f7ccaa0830bbf4882ac12cc763a036c536544005` | 338–378 | 标签及快照字段的可选性 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 432–468、1024–1044、2760–2795、3182–3247 | 本地及远端归档、批量删除、窄窗口恢复入口 |
+
+增加分屏回归后，重构前后均 67/67 通过。运行时 +67 / −138，测试 +33，无依赖变更。窗口缩小时移除最后一个标签的恢复标记留给独立复现。
+
+## 接手批次九十六 · 窄窗口归档最后一个标签后的恢复
+
+窄窗口自动折叠后，序列化与重新放宽窗口都会读取折叠标记。移除最后一个标签时一并清除此标记，仍有标签时保留。同步更正上批测试 import 的行号。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3842bc38ceded04ae91122e67831bce16088d7c0` | 448–481、1041–1073、1548–1617 | 当前面板状态、写入快照及空快照判定 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `9fdf58a7b379816b7bc2992648c60f76b174fda5` | 1062–1067 | 移除最后一个标签才清除折叠标记 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 3196–3247 | 从紧凑布局恢复时依赖折叠标记和用户主动关闭状态 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `523cf12191ae192f420d931fa0ae5b40acbadbd7` | 515–541 | 对照手动关闭最后一个标签时的行为 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `71ed13d7e4d6dc5b37abc1b53ebcc7317811fa47` | 2409–2432 | 空标签集合和保留提问标签两种状态 |
+
+旧实现保存了 open 为 true、tabs 为空的快照，测试 67/68。修改后 68/68，TypeScript 通过，用户主动关闭标记保持原值。待验证生产构建与浏览器场景。
+
+## 接手批次九十七 · 侧栏会话与提问的合并验证
+
+`111e24ce` 合入 `e40622fe` 的 v0.15.30，无冲突。逐项核对发布说明及版本变动。与本分支重合的浏览器脚本仅更新三个模拟版本值。下表为合入前后实际读取的增删行。
+
+| 文件 | 原 Blob 和实读行 | 新 Blob 和实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `1608998bd7936940fef429e5a2136b653b4da4d2` · — | `c7e1686647366596768968e08eb2231db834f72d` · 13–28 |
+| `Cargo.lock` | `109e4a5b684c0af05d17555665fe8852354e8e73` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `30ad1194db0b0607e7bfb666ef183dede8188d5e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `f99c07baacb6517199e3f5e0407a4d90922f913c` · 24 | `7f72656eb4fed4f153028185eee29136e42762a7` · 24 |
+| `apps/android/app/build.gradle.kts` | `5484584de86f913a0c29476746145b40c9238519` · 49–50 | `9febde68028ce9a3119ec1c0670a887dcfd0129c` · 49–50 |
+| `apps/desktop/package-lock.json` | `233fbfe49415ee8e79600e7cffd9cfad92a64e42` · 3、9 | `0ebd20c7a6918068fc3e35fd0ada206f3ace8326` · 3、9 |
+| `apps/desktop/package.json` | `c32d98efb0e28cb9afbb1612771e6ca69c76fb0f` · 4 | `9e51f4dc4620e980b5b1812679f00c439057e884` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `5c7ecb6aaa4cbc05e178f3c30376753375bc3927` · 60、223、225 | `08d9747c00fb9624bf441f19364ea512f6469674` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `cbab5b5d48d8b5fa84f0322241bd72d04e4637ab` · 3890、3922、3943、3979、3991、4012、4029、4047 | `37bbebda9e68bd3aca0e3b832df5e768bfddad81` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `c36cb3dfe1082ec4efa82aa3c03752e188ee89fb` · 3 | `af082595871f4aae1dd94a169e5ef40d96860715` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `394091549e318da331c019ce8b285874ae46dc97` · 4 | `79af7e2f479327abf9294865744723f4ad31fc7b` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `b29602b8186bac32ccef7f77b64823b314cc0911` · 51 | `daf473995fcdf8287d8e4753b1993d9b6b885f4d` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `1192d0bc0e272d1f3d5c71cb02ed98d84512d136` · 840 | `43a6cc52a1611a3803e94e13b41edeedcc804f00` · 840 |
+| `apps/docs/package-lock.json` | `995a86463275320c8da0354e821e95b01561178e` · 3、9 | `876326bd3ff8313e6a36b9efbe4b5b98a1316e1b` · 3、9 |
+| `apps/docs/package.json` | `76ff151d25c4eca7c8d7383444186b1ddb78bc44` · 4 | `a232a5a5afda433007c514be22df7d622f96e380` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `74af7c0c964d5f0c4a6e4827636b5e4ea2f2615e` · 3 | `1d5b2924aa8b16bdbfab35b22bd18292f69c4965` · 3 |
+| `apps/harmony/AppScope/app.json5` | `da901f37732201850d8968118a66914bef8eb5b4` · 5–6 | `8c4ec7a2a752564c5b57c2dca5dd1c85da74f401` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `8156b3c113b15a14531159fac1513e9acdaf74f9` · 10562 | `d2e9c6d528bdce1c2a93b2997ad1dbbf16583bde` · 10562 |
+| `apps/ios/project.yml` | `7b232bd243b9aa1e778d7b35c86f3096dc9a29f0` · 13–14 | `e9ffcf10869dfdeb9943479917a78411ff6436c0` · 13–14 |
+
+回看固定基线的侧栏测试。以 git show 的原始字节核实 `e40622fe` 的前 1,685 行与 `d5fd60e9` 完全相同，合并前两批在 `a133caab` 已读的相同区间。新增的 636 行不计入原始覆盖。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `b658d7fcea703c6439bdaf9b9bc447bcf827e1e4` | 101–113、155–1685 | 回切、缓存、折叠、草稿、未保存文件、跨主机链接及同一父会话下多提问隔离 |
+
+同为 v0.15.30，在独立目录构建 `e40622fe` 和 `111e24ce`。按批次九十二的口径复核。Desktop 运行时 7 文件 +1,276 / −1,397，净减 121 行。3 个测试文件 +614 / −1，冒烟脚本 +57。版本同步以外的依赖、协议、存储格式无变化。批次九十二中的 `370fc452` 为重放提交前的本地引用，性能脚本通过上游 `175422c7` 读取旧版工作区操作。
+
+| 构建输出 | 原始字节 | 逐文件 gzip 9 级合计字节 |
+| --- | ---: | ---: |
+| Desktop 入口和预加载 3 项 | 1,932,813 → 1,931,550 | 577,001 → 576,900 |
+| Desktop 全部 94 个 JS | 4,858,943 → 4,857,668 | 1,492,218 → 1,492,097 |
+| Web 入口和预加载 3 项 | 2,120,634 → 2,119,360 | 639,988 → 639,957 |
+| Web 全部 95 个 JS | 5,051,736 → 5,050,450 | 1,557,614 → 1,557,499 |
+
+WASM 都为 12,955,321 字节，SHA-256 `99975116ff713afac88ddeb5174f742acb3f883d4f8546249d2671d98398f3a7`。两个主题的空提问面板截图各 0 像素差。展开历史后浅色差 1,842 像素、深色差 1,832 像素，检查差异区域为结束后工具状态图标和文字高亮，深色另有少量标题边缘差异。4 条记录中仅流式记录的工具仍显示进行中。
+
+Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控制台错误）、Web 构建与在线离线配对界面（102 个缓存资源）、真实 Desktop demo 与 docs 21 页构建通过。文档索引、16 文件版本、Desktop / Windows / Mobile guard、Tauri fmt 通过。Vite 仍报告大分块，wasm-bindgen 提示缺少 target_features。Linux 缺少 GTK3 和 WebKitGTK，原生 Tauri Clippy 和测试由 CI 验证。模拟 IPC 不涵盖实机多机交互和能耗。

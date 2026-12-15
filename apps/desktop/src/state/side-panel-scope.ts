@@ -124,7 +124,8 @@ export function parseSidePanelScopeKey(
   scopeKey: SidePanelScopeKey | null | undefined,
 ): ParsedSidePanelScopeKey | null {
   if (!scopeKey || typeof scopeKey !== "string") return null;
-  const sepIdx = scopeKey.indexOf("::");
+  // A host ID can contain IPv6 separators. Drafts have a fixed prefix, sessions end in the agent ID.
+  const sepIdx = scopeKey.startsWith("draft::") ? "draft".length : scopeKey.lastIndexOf("::");
   if (sepIdx <= 0) return null;
   const prefix = scopeKey.slice(0, sepIdx);
   const suffix = scopeKey.slice(sepIdx + 2);
@@ -621,6 +622,8 @@ export function switchSidePanelScope(
     };
   }
 
+  // Saving an uncached session can evict the very snapshot we are opening.
+  const incoming = nextKey && nextKey !== currentKey ? s.sidePanelByScope[nextKey] : undefined;
   let nextByScope = s.sidePanelByScope;
   if (currentKey) {
     const currentIsArchived = Boolean(s.archivedThreads[currentKey]);
@@ -645,7 +648,6 @@ export function switchSidePanelScope(
     }
   }
 
-  const incoming = nextKey ? nextByScope[nextKey] : undefined;
   return loadSnapshotIntoLive(s, nextKey, incoming, nextByScope, true);
 }
 
@@ -806,12 +808,14 @@ export function remapOptimisticSidePanelScopes(
   };
 
   const remapTab = (tab: SidePanelTab): SidePanelTab => {
-    const tabHost = tab.parentHostId ?? tab.hostId;
-    if (tabHost && tabHost !== hostId && tab.hostId !== hostId) return tab;
-    const nextAgentId = resolveId(tab.agentId);
-    const nextParentId = resolveId(tab.parentAgentId);
-    const nextChildId = tab.hostId === hostId ? resolveId(tab.childAgentId) : tab.childAgentId;
-    const nextPeerId = tab.hostId === hostId ? resolveId(tab.peerAgentId) : tab.peerAgentId;
+    const ownerHost = tab.parentHostId ?? tab.hostId;
+    const remapOwner = !ownerHost || ownerHost === hostId;
+    const remapTarget = tab.hostId === hostId;
+    if (!remapOwner && !remapTarget) return tab;
+    const nextAgentId = remapOwner ? resolveId(tab.agentId) : tab.agentId;
+    const nextParentId = remapOwner ? resolveId(tab.parentAgentId) : tab.parentAgentId;
+    const nextChildId = remapTarget ? resolveId(tab.childAgentId) : tab.childAgentId;
+    const nextPeerId = remapTarget ? resolveId(tab.peerAgentId) : tab.peerAgentId;
     if (
       nextAgentId === tab.agentId &&
       nextParentId === tab.parentAgentId &&
@@ -971,8 +975,7 @@ function pruneTabsFromList(
   closedTabs: readonly SidePanelTab[],
   unseenTabIds: readonly string[],
   shouldRemove: (tab: SidePanelTab) => boolean,
-): {
-  changed: boolean;
+): null | {
   tabs: SidePanelTab[];
   activeTabId: string | null;
   split: SidePanelSplitState | null;
@@ -995,17 +998,7 @@ function pruneTabsFromList(
   const remainingClosed = closedTabs.filter((t) => !shouldRemove(t));
   const tabsRemoved = remaining.length !== tabs.length;
   const closedRemoved = remainingClosed.length !== closedTabs.length;
-  if (!tabsRemoved && !closedRemoved) {
-    return {
-      changed: false,
-      tabs: tabs as SidePanelTab[],
-      activeTabId,
-      split,
-      closedTabs: closedTabs as SidePanelTab[],
-      unseenTabIds: unseenTabIds as string[],
-      closedAllTabs: false,
-    };
-  }
+  if (!tabsRemoved && !closedRemoved) return null;
   const nextActive = tabsRemoved
     ? normalizeActiveTabId(
         remaining,
@@ -1017,13 +1010,66 @@ function pruneTabsFromList(
   const remainingIds = new Set(remaining.map((t) => t.id));
   const nextUnseen = unseenTabIds.filter((id) => remainingIds.has(id));
   return {
-    changed: true,
     tabs: remaining.length > 0 ? remaining : EMPTY_SIDE_PANEL_TABS,
     activeTabId: nextActive,
     split: nextSplit,
     closedTabs: remainingClosed.length > 0 ? remainingClosed : EMPTY_SIDE_PANEL_TABS,
     unseenTabIds: nextUnseen.length > 0 ? nextUnseen : EMPTY_SIDE_PANEL_UNSEEN_IDS,
     closedAllTabs: tabsRemoved && remaining.length === 0,
+  };
+}
+
+function pruneStoredPanel(
+  snap: SidePanelSnapshot,
+  shouldRemove: (tab: SidePanelTab) => boolean,
+): SidePanelSnapshot | null {
+  const pruned = pruneTabsFromList(
+    snap.tabs,
+    snap.activeTabId,
+    snap.split,
+    snap.closedTabs,
+    snap.unseenTabIds ?? EMPTY_SIDE_PANEL_UNSEEN_IDS,
+    shouldRemove,
+  );
+  if (!pruned) return snap;
+
+  const { closedAllTabs, ...tabs } = pruned;
+  const next = { ...snap, ...tabs, open: snap.open && !closedAllTabs };
+  return isEmptyDefaultSnapshot(next) ? null : next;
+}
+
+function pruneLivePanel(
+  s: OrbitUiState,
+  byScope: OrbitUiState["sidePanelByScope"],
+  shouldRemove: (tab: SidePanelTab) => boolean,
+): OrbitUiState {
+  const pruned = pruneTabsFromList(
+    s.sidePanelTabs,
+    s.activeSidePanelTabId,
+    s.sidePanelSplit,
+    s.sidePanelClosedTabs,
+    s.sidePanelUnseenTabIds,
+    shouldRemove,
+  );
+  if (!pruned) {
+    return byScope === s.sidePanelByScope
+      ? s
+      : { ...s, sidePanelByScope: byScope, terminalFocused: s.sidePanelOpen && s.terminalFocused };
+  }
+
+  const nextOpen = s.sidePanelOpen && !pruned.closedAllTabs;
+  return {
+    ...s,
+    sidePanelByScope: byScope,
+    sidePanelOpen: nextOpen,
+    sidePanelCollapsedByResize: s.sidePanelCollapsedByResize && !pruned.closedAllTabs,
+    sidePanelTabs: pruned.tabs,
+    activeSidePanelTabId: pruned.activeTabId,
+    sidePanelSplit: pruned.split,
+    sidePanelClosedTabs: pruned.closedTabs,
+    sidePanelUnseenTabIds: pruned.unseenTabIds,
+    ...(pruned.closedAllTabs ? resolveSidebarYieldForSidePanel(s, false) : {}),
+    terminalFocused: nextOpen && s.terminalFocused,
   };
 }
 
@@ -1060,74 +1106,15 @@ export function dropSidePanelScopes(
     return false;
   };
 
-  let byScopeChanged = false;
-  const nextByScope: Record<SidePanelScopeKey, SidePanelSnapshot> = {};
+  let nextByScope = s.sidePanelByScope;
   for (const [scopeKey, snap] of Object.entries(s.sidePanelByScope)) {
-    if (removedThreadKeys.has(scopeKey)) {
-      byScopeChanged = true;
-      continue;
-    }
-    const pruned = pruneTabsFromList(
-      snap.tabs,
-      snap.activeTabId,
-      snap.split,
-      snap.closedTabs,
-      snap.unseenTabIds ?? EMPTY_SIDE_PANEL_UNSEEN_IDS,
-      tabReferencesRemovedAgent,
-    );
-    if (pruned.changed) {
-      byScopeChanged = true;
-      const nextSnap: SidePanelSnapshot = {
-        ...snap,
-        open: pruned.closedAllTabs ? false : snap.open,
-        tabs: pruned.tabs,
-        activeTabId: pruned.activeTabId,
-        split: pruned.split,
-        closedTabs: pruned.closedTabs,
-        unseenTabIds: pruned.unseenTabIds,
-      };
-      if (!isEmptyDefaultSnapshot(nextSnap)) {
-        nextByScope[scopeKey] = nextSnap;
-      }
-    } else {
-      nextByScope[scopeKey] = snap;
-    }
+    const next = removedThreadKeys.has(scopeKey) ? null : pruneStoredPanel(snap, tabReferencesRemovedAgent);
+    if (next === snap) continue;
+    if (nextByScope === s.sidePanelByScope) nextByScope = { ...s.sidePanelByScope };
+    if (next) nextByScope[scopeKey] = next;
+    else delete nextByScope[scopeKey];
   }
-
-  const livePruned = pruneTabsFromList(
-    s.sidePanelTabs,
-    s.activeSidePanelTabId,
-    s.sidePanelSplit,
-    s.sidePanelClosedTabs,
-    s.sidePanelUnseenTabIds,
-    tabReferencesRemovedAgent,
-  );
-
-  if (!byScopeChanged && !livePruned.changed) {
-    return s;
-  }
-
-  const nextOpen = livePruned.closedAllTabs ? false : s.sidePanelOpen;
-  const sidebarPatch = livePruned.closedAllTabs
-    ? resolveSidebarYieldForSidePanel(s, false)
-    : {
-        sidebarOpen: s.sidebarOpen,
-        sidebarAutoYieldedForSidePanel: s.sidebarAutoYieldedForSidePanel,
-      };
-
-  return {
-    ...s,
-    sidePanelByScope: byScopeChanged ? nextByScope : s.sidePanelByScope,
-    sidePanelOpen: nextOpen,
-    sidePanelTabs: livePruned.changed ? livePruned.tabs : s.sidePanelTabs,
-    activeSidePanelTabId: livePruned.changed ? livePruned.activeTabId : s.activeSidePanelTabId,
-    sidePanelSplit: livePruned.changed ? livePruned.split : s.sidePanelSplit,
-    sidePanelClosedTabs: livePruned.changed ? livePruned.closedTabs : s.sidePanelClosedTabs,
-    sidePanelUnseenTabIds: livePruned.changed ? livePruned.unseenTabIds : s.sidePanelUnseenTabIds,
-    sidebarOpen: sidebarPatch.sidebarOpen,
-    sidebarAutoYieldedForSidePanel: sidebarPatch.sidebarAutoYieldedForSidePanel,
-    terminalFocused: nextOpen ? s.terminalFocused : false,
-  };
+  return pruneLivePanel(s, nextByScope, tabReferencesRemovedAgent);
 }
 
 /**
@@ -1163,67 +1150,14 @@ export function removeSubagentTabsFromScopes(
   let nextByScope = s.sidePanelByScope;
   const storedParent = s.sidePanelByScope[parentScopeKey];
   if (storedParent) {
-    const pruned = pruneTabsFromList(
-      storedParent.tabs,
-      storedParent.activeTabId,
-      storedParent.split,
-      storedParent.closedTabs,
-      storedParent.unseenTabIds ?? EMPTY_SIDE_PANEL_UNSEEN_IDS,
-      matchesTarget,
-    );
-    if (pruned.changed) {
+    const next = pruneStoredPanel(storedParent, matchesTarget);
+    if (next !== storedParent) {
       nextByScope = { ...s.sidePanelByScope };
-      const nextSnap: SidePanelSnapshot = {
-        ...storedParent,
-        open: pruned.closedAllTabs ? false : storedParent.open,
-        tabs: pruned.tabs,
-        activeTabId: pruned.activeTabId,
-        split: pruned.split,
-        closedTabs: pruned.closedTabs,
-        unseenTabIds: pruned.unseenTabIds,
-      };
-      if (isEmptyDefaultSnapshot(nextSnap)) {
-        delete nextByScope[parentScopeKey];
-      } else {
-        nextByScope[parentScopeKey] = nextSnap;
-      }
+      if (next) nextByScope[parentScopeKey] = next;
+      else delete nextByScope[parentScopeKey];
     }
   }
-
-  const livePruned = pruneTabsFromList(
-    s.sidePanelTabs,
-    s.activeSidePanelTabId,
-    s.sidePanelSplit,
-    s.sidePanelClosedTabs,
-    s.sidePanelUnseenTabIds,
-    matchesTarget,
-  );
-
-  if (nextByScope === s.sidePanelByScope && !livePruned.changed) {
-    return s;
-  }
-
-  const nextOpen = livePruned.closedAllTabs ? false : s.sidePanelOpen;
-  const sidebarPatch = livePruned.closedAllTabs
-    ? resolveSidebarYieldForSidePanel(s, false)
-    : {
-        sidebarOpen: s.sidebarOpen,
-        sidebarAutoYieldedForSidePanel: s.sidebarAutoYieldedForSidePanel,
-      };
-
-  return {
-    ...s,
-    sidePanelByScope: nextByScope,
-    sidePanelOpen: nextOpen,
-    sidePanelTabs: livePruned.changed ? livePruned.tabs : s.sidePanelTabs,
-    activeSidePanelTabId: livePruned.changed ? livePruned.activeTabId : s.activeSidePanelTabId,
-    sidePanelSplit: livePruned.changed ? livePruned.split : s.sidePanelSplit,
-    sidePanelClosedTabs: livePruned.changed ? livePruned.closedTabs : s.sidePanelClosedTabs,
-    sidePanelUnseenTabIds: livePruned.changed ? livePruned.unseenTabIds : s.sidePanelUnseenTabIds,
-    sidebarOpen: sidebarPatch.sidebarOpen,
-    sidebarAutoYieldedForSidePanel: sidebarPatch.sidebarAutoYieldedForSidePanel,
-    terminalFocused: nextOpen ? s.terminalFocused : false,
-  };
+  return pruneLivePanel(s, nextByScope, matchesTarget);
 }
 
 /**

@@ -21,7 +21,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,29 +32,31 @@ use orbit_protocol::{
     SideQuestionWriteBlockNotice,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::acp_callbacks::{AcpCallbackHost, AcpCallbackOutcome, JSONRPC_PERMISSION_DENIED};
 use crate::acp_providers::acp_spawn_args;
-use crate::driver::{
-    configure_isolated_process_group, spawn_or_sync_terminate_live_pgid,
-    terminate_live_pgid_escalating,
-};
+use crate::driver::{spawn_or_sync_terminate_live_pgid, terminate_live_pgid_escalating};
 use crate::side_question::validate_cli_model_name;
 
 mod clock;
+mod process;
 mod steps;
 
 use clock::SideTurnClock;
 pub use clock::{DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SideTurnTimeouts};
+use process::{
+    SideStdoutLineAction, SpawnedSideChild, build_wrapped_side_command,
+    configure_side_command_stdio, parse_side_stdout_next, spawn_bounded_stderr_drain,
+    write_ndjson_line,
+};
 pub use steps::classify_side_step;
 use steps::upsert_side_step;
 
-const MAX_STDERR_BYTES: usize = 24 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -352,63 +353,6 @@ pub async fn spawn_warm_side_session(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Secret env stripping & bounded stderr drain
-// (Process-group isolation & `pitfall_07` termination live in `crate::driver` + `orbit_shim::process`)
-// ---------------------------------------------------------------------------
-
-fn strip_orbit_secret_env(cmd: &mut Command, keep_mcp_token: bool) {
-    for key in [
-        "ORBIT_PAIRING_SECRET",
-        "ORBIT_RELAY_TOKEN",
-        "ORBIT_HOOK_ORIGIN_TOKEN",
-    ] {
-        cmd.env_remove(key);
-    }
-    if !keep_mcp_token {
-        cmd.env_remove("ORBIT_MCP_TOKEN");
-    }
-}
-
-fn spawn_bounded_stderr_drain(
-    stderr: Option<tokio::process::ChildStderr>,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let Some(mut pipe) = stderr else {
-            return String::new();
-        };
-        let mut captured = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match pipe.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let rem = MAX_STDERR_BYTES.saturating_sub(captured.len());
-                    if rem > 0 {
-                        captured.extend_from_slice(&buf[..n.min(rem)]);
-                    }
-                }
-            }
-        }
-        String::from_utf8_lossy(&captured).trim().to_string()
-    })
-}
-
-async fn write_ndjson_line(stdin: &mut ChildStdin, payload: &str) -> Result<(), String> {
-    stdin
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing side session stdin: {e}"))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("Failed writing side session newline: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing side session stdin: {e}"))
-}
-
 fn detect_image_mime(path: &Path) -> Option<&'static str> {
     let ext = path
         .extension()
@@ -570,155 +514,6 @@ pub fn build_acp_side_unsupported_request_reply(req_id: &Value, method: &str) ->
     })
 }
 
-enum SideStdoutLineAction {
-    Json(Value),
-    Skip,
-    Finish(Result<SideTurnOutcome, String>),
-}
-
-fn parse_side_stdout_next(
-    next: std::io::Result<Option<String>>,
-    cancelled: bool,
-    accumulated: &str,
-    usage: Option<SideQuestionUsage>,
-    worker_label: &str,
-) -> SideStdoutLineAction {
-    let line = match next {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            return SideStdoutLineAction::Finish(if cancelled {
-                Ok(SideTurnOutcome {
-                    full_text: accumulated.to_string(),
-                    cancelled: true,
-                    usage,
-                })
-            } else {
-                Err(format!("{worker_label} side worker exited unexpectedly"))
-            });
-        }
-        Err(e) => {
-            return SideStdoutLineAction::Finish(Err(format!(
-                "{worker_label} side worker stdout error: {e}"
-            )));
-        }
-    };
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return SideStdoutLineAction::Skip;
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => SideStdoutLineAction::Json(v),
-        Err(_) => SideStdoutLineAction::Skip,
-    }
-}
-
-struct SpawnedSideChild {
-    child: Child,
-    stdin: ChildStdin,
-    stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    stderr_task: tokio::task::JoinHandle<String>,
-    pgid: Option<u32>,
-}
-
-impl SpawnedSideChild {
-    fn spawn(mut cmd: Command, label: &str) -> Result<Self, String> {
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn warm {label} side worker: {e}"))?;
-        let pgid = child.id();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("{label} side worker stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("{label} side worker stdout unavailable"))?;
-        let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
-        Ok(Self {
-            child,
-            stdin,
-            stdout_lines: BufReader::new(stdout).lines(),
-            stderr_task,
-            pgid,
-        })
-    }
-
-    async fn teardown(
-        mut self,
-        alive_bg: &AtomicBool,
-        live_pgid_bg: &AtomicU32,
-        sandbox_guard: Option<orbit_shim::sandbox::SideSandboxGuard>,
-    ) {
-        alive_bg.store(false, Ordering::Release);
-        let _ = orbit_shim::process::terminate_child_process_group(&mut self.child, None).await;
-        live_pgid_bg.store(0, Ordering::Release);
-        self.stderr_task.abort();
-        drop(sandbox_guard);
-    }
-}
-
-fn configure_side_command_stdio(cmd: &mut Command, cwd: &Path) {
-    cmd.current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    configure_isolated_process_group(cmd);
-    crate::shell_snapshot::apply_cached_shell_env(cmd);
-    strip_orbit_secret_env(cmd, false);
-}
-
-/// Prepare a warm side worker `Command`, optionally wrapped in Orbit's OS-level `/btw` sandbox.
-///
-/// Always strips `ORBIT_MCP_TOKEN` and other Orbit secrets (scoped `/btw` tokens travel strictly
-/// inside the `0600` per-worker MCP config file) and calls `plan.apply_env` AFTER
-/// `apply_cached_shell_env` so scrubbed keys can never be re-injected.
-fn build_wrapped_side_command(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
-    side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
-    forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
-) -> Result<
-    (
-        Command,
-        orbit_shim::sandbox::SideSandboxTier,
-        Option<orbit_shim::sandbox::SideSandboxGuard>,
-    ),
-    String,
-> {
-    if let Some(spec) = side_sandbox {
-        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
-        let plan = match forced_tier {
-            Some(tier) => orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
-                executable.as_os_str(),
-                os_args,
-                spec,
-                tier,
-            ),
-            None => orbit_shim::sandbox::SideSandboxCommand::prepare(
-                executable.as_os_str(),
-                os_args,
-                spec,
-            ),
-        }
-        .map_err(|e| format!("Failed to prepare /btw OS sandbox: {e}"))?;
-        let tier = plan.tier;
-        let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
-        cmd.args(&plan.args);
-        configure_side_command_stdio(&mut cmd, cwd);
-        plan.apply_env(&mut cmd);
-        Ok((cmd, tier, Some(plan.into_guard())))
-    } else {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(args);
-        configure_side_command_stdio(&mut cmd, cwd);
-        Ok((cmd, orbit_shim::sandbox::SideSandboxTier::None, None))
-    }
-}
-
 fn build_claude_side_worker_args_with_mcp(
     cfg: &WarmSideLaunchConfig,
     use_native_fork: bool,
@@ -761,7 +556,7 @@ async fn boot_claude_side_process(
 
     let args =
         build_claude_side_worker_args_with_mcp(cfg, use_native_fork, mcp_override.as_deref())?;
-    let (cmd, _tier, sandbox_guard) = build_wrapped_side_command(
+    let (cmd, sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &args,
         &cfg.cwd,
@@ -1424,16 +1219,8 @@ pub fn build_codex_ephemeral_start_params(
 impl SharedCodexSideServer {
     pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
         let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(["app-server", "--stdio"])
-            .current_dir(cwd)
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        configure_isolated_process_group(&mut cmd);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-        strip_orbit_secret_env(&mut cmd, false);
+        cmd.args(["app-server", "--stdio"]);
+        configure_side_command_stdio(&mut cmd, cwd);
 
         let mut child = cmd
             .spawn()
@@ -2093,7 +1880,7 @@ async fn spawn_acp_warm_side_session(
 
     let spawn_args = acp_side_spawn_args(&cfg);
     let target_tier = cfg.side_sandbox.as_ref().map(|_| cfg.side_sandbox_tier);
-    let (cmd, _acp_tier, acp_sandbox_guard) = build_wrapped_side_command(
+    let (cmd, acp_sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &spawn_args,
         &cfg.cwd,
@@ -2853,7 +2640,7 @@ async fn spawn_pi_warm_side_session(
         pi_args.push("--model".to_string());
         pi_args.push(validated);
     }
-    let (cmd, _pi_tier, pi_sandbox_guard) = build_wrapped_side_command(
+    let (cmd, pi_sandbox_guard) = build_wrapped_side_command(
         &cfg.executable,
         &pi_args,
         &cfg.cwd,

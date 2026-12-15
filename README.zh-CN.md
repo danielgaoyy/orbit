@@ -61,13 +61,19 @@ Orbit **不**把你绑定在单一模型厂商，也不只是给本地终端套�
 ### 1. 安装 Orbit
 
 - **桌面端与移动端安装包**：前往 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 或 [下载页](https://danielgaoyy.github.io/orbit/zh-cn/download/) 下载 macOS（`.dmg`）、Linux（`.deb`）、Windows（`.msi` / `.exe`）、Android（`.apk`）与 HarmonyOS（`.hap`）。
-- **宿主 CLI / Daemon / Relay（macOS & Linux）**：
+- **宿主 CLI / Daemon / Relay（macOS、Linux 与 Windows Git Bash）**：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 ```
 
-- **Windows CLI**：从 [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) 下载 `orbit-windows-x86_64.exe`（核对 `SHA256SUMS.txt`），加入 `PATH` 后运行 `orbit daemon up`（或 `orbit daemon up --service` 安装为 Windows SCM 服务）。
+- **宿主 CLI / Daemon / Relay（Windows PowerShell 5.1 / 7+）**：
+
+```powershell
+irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
+```
+
+  自动识别 `x64` / `arm64`、校验 `SHA256SUMS.txt`、将 `orbit.exe` 安装到 `%USERPROFILE%\.local\bin` 并写入用户 `PATH`（升级时会安全重命名正在运行的 `orbit.exe` 以保留活跃会话）。宿主数据位于 `%USERPROFILE%\.orbit`，Desktop NSIS/MSI 升级与卸载均不会删除该目录。
 
 > Fork 或企业内网可通过 `ORBIT_GITHUB_REPO=owner/repo` 覆盖发布源。
 
@@ -132,12 +138,12 @@ flowchart TB
 
 | 平台 | 支持基线 | 技术栈与桥接方式 | 目录 |
 | --- | --- | --- | --- |
-| **Desktop** | macOS（Apple Silicon）、Linux（`x64`/`arm64`）、Windows（`x64`） | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **Desktop** | macOS（Apple Silicon）、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`） | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
 | **Web PWA** | 主流桌面与移动浏览器 | React 19 + `orbit-client-wasm`（浏览器内 `Noise_NKpsk0` E2EE） | [`apps/web`](apps/web) |
 | **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+（`API 29–36`） | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
 | **HarmonyOS** | HarmonyOS `7.0+`（`API 26`） | Stage 模型 + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
-| **Host CLI** | macOS、Linux（`x64`/`arm64`）、Windows（`x64`） | 单一静态 Rust 二进制（`daemon` / `shim` / `relay` / CLI） | [`crates/orbit-cli`](crates/orbit-cli) |
+| **Host CLI** | macOS、Linux（`x64`/`arm64`）、Windows（`x64`/`arm64`） | 单一静态 Rust 二进制（`daemon` / `shim` / `relay` / CLI） | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 

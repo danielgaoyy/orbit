@@ -1,6 +1,6 @@
 # Release Signing & Distribution Guide
 
-Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
+Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, Windows, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
 
 ---
 
@@ -111,3 +111,45 @@ java -jar "$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar" s
   -inFile Orbit-HarmonyOS.hap -outFile Orbit-HarmonyOS-signed.hap -signCode 1
 hdc install Orbit-HarmonyOS-signed.hap
 ```
+
+---
+
+## 4. Windows Authenticode & Azure Trusted Signing
+
+The `build-windows-cli` and `build-windows-desktop` jobs in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrate optional Authenticode code signing and RFC 3161 timestamping for both `x64` (`x86_64-pc-windows-msvc`) and `arm64` (`aarch64-pc-windows-msvc`) artifacts via [`scripts/windows-sign.ps1`](../../scripts/windows-sign.ps1) and Tauri v2's `bundle.windows.signCommand`.
+
+When enabled, CI signs and verifies (`signtool verify /pa /v` + `Get-AuthenticodeSignature` timestamp validation):
+- Standalone CLI binaries: `orbit-windows-x86_64.exe`, `orbit-windows-aarch64.exe`
+- Desktop executables & sidecars: `orbit-desktop.exe`, bundled `orbit.exe` sidecar, NSIS uninstaller
+- Desktop installers: `Orbit-Windows-x64-setup.exe`, `Orbit-Windows-arm64-setup.exe`, `Orbit-Windows-x64.msi`, `Orbit-Windows-arm64.msi`
+
+### Option A — Azure Trusted Signing (Recommended)
+
+Azure Trusted Signing eliminates SmartScreen reputation cold-start warnings without exporting a static `.pfx` private key:
+
+```bash
+gh secret set AZURE_TENANT_ID --repo <OWNER>/orbit --body "<TENANT_ID>"
+gh secret set AZURE_CLIENT_ID --repo <OWNER>/orbit --body "<CLIENT_ID>"
+gh secret set AZURE_CLIENT_SECRET --repo <OWNER>/orbit --body "<CLIENT_SECRET>"
+gh secret set AZURE_TRUSTED_SIGNING_ENDPOINT --repo <OWNER>/orbit --body "https://<REGION>.codesigning.azure.net/"
+gh secret set AZURE_TRUSTED_SIGNING_ACCOUNT --repo <OWNER>/orbit --body "<ACCOUNT_NAME>"
+gh secret set AZURE_TRUSTED_SIGNING_PROFILE --repo <OWNER>/orbit --body "<PROFILE_NAME>"
+
+# Optional RFC 3161 timestamp override (defaults to http://timestamp.acs.microsoft.com)
+gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit --body "http://timestamp.acs.microsoft.com"
+```
+
+### Option B — OV / EV Code-Signing Certificate (`.pfx`)
+
+```bash
+base64 -i OrbitCodeSigning.pfx | tr -d '\n' | gh secret set WINDOWS_CERTIFICATE_BASE64 --repo <OWNER>/orbit
+gh secret set WINDOWS_CERTIFICATE_PASSWORD --repo <OWNER>/orbit --body "<PFX_PASSWORD>"
+
+# Optional RFC 3161 timestamp override (defaults to http://timestamp.digicert.com)
+gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit --body "http://timestamp.digicert.com"
+```
+
+### Credential Hygiene & SmartScreen Fallback
+
+- **Zero `argv` secret exposure**: `scripts/windows-sign.ps1` imports `.pfx` bytes directly into `CurrentUser\My` via the in-process .NET `X509Certificate2Collection` API, signs by `/sha1` thumbprint, and removes the certificate in the `if: always()` cleanup step. Azure Trusted Signing reads service-principal variables via `EnvironmentCredential`.
+- **Unsigned fallback**: When neither secret set is configured, `release.yml` publishes unsigned Windows artifacts and automatically appends a **Windows SmartScreen Note** to the GitHub Release body instructing users to verify `SHA256SUMS.txt` (`Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256`) before clicking **More info → Run anyway**, or to install the CLI via `irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex`.

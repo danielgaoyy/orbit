@@ -32,18 +32,66 @@ struct DirectoryBrowserSheet: View {
         return listing?.currentPath ?? "~"
     }
 
+    private static func stripWindowsVerbatimPrefix(_ path: String) -> String {
+        let uncPrefix = "\\\\?\\unc\\"
+        if path.count >= uncPrefix.count,
+           path.prefix(uncPrefix.count).lowercased() == uncPrefix {
+            return "\\\\" + String(path.dropFirst(uncPrefix.count))
+        }
+        if path.hasPrefix("\\\\?\\") {
+            return String(path.dropFirst(4))
+        }
+        return path
+    }
+
+    private static func isWorktreePath(_ path: String) -> Bool {
+        OrbitPathLogic.normalizePath(path).lowercased().contains("/worktrees/")
+    }
+
+    private static func isWindowsDrivePath(_ path: String) -> Bool {
+        let chars = Array(path)
+        guard chars.count >= 2, chars[0].isLetter, chars[1] == ":" else { return false }
+        return chars.count == 2 || chars[2] == "\\" || chars[2] == "/"
+    }
+
+    private static func isUncPath(_ path: String) -> Bool {
+        path.hasPrefix("\\\\") || path.hasPrefix("//")
+    }
+
     private func resolveCurrentPath(listing: FfiDirectoryListing?) -> String {
         let raw = listing?.currentPath ?? resolveInitialTargetCwd(listing: listing)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.stripWindowsVerbatimPrefix(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         return trimmed.isEmpty ? "~" : trimmed
     }
 
     private func resolveFolderName(for path: String) -> String {
-        if path == "~" || path == "/" {
-            return path
+        let clean = Self.stripWindowsVerbatimPrefix(
+            path.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if clean == "~" || clean == "/" || clean == "\\" {
+            return clean
         }
-        let name = OrbitFormatters.shortPath(path)
-        return name.isEmpty ? path : name
+        let chars = Array(clean)
+        if chars.count == 2, chars[0].isLetter, chars[1] == ":" {
+            return "\(clean)\\"
+        }
+        if chars.count == 3, chars[0].isLetter, chars[1] == ":", (chars[2] == "\\" || chars[2] == "/") {
+            return clean
+        }
+        if Self.isUncPath(clean) {
+            let parts = String(clean.dropFirst(2))
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            if parts.count == 2 {
+                let sep = clean.hasPrefix("\\\\") ? "\\" : "/"
+                return "\(sep)\(sep)\(parts[0])\(sep)\(parts[1])"
+            }
+        }
+        let name = OrbitFormatters.shortPath(clean)
+        return name.isEmpty ? clean : name
     }
 
     private func computeFilteredEntries(
@@ -62,7 +110,7 @@ struct DirectoryBrowserSheet: View {
         filter: String
     ) -> [FfiDiscoveredProject] {
         let repos = (detail?.discoveredProjects ?? []).filter {
-            !$0.path.contains("/worktrees/")
+            !Self.isWorktreePath($0.path)
         }
         guard !filter.isEmpty else { return repos }
         return repos.filter {
@@ -88,19 +136,84 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func computeBreadcrumbSegments(for path: String) -> [BreadcrumbSegment] {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.stripWindowsVerbatimPrefix(
+            path.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
         if trimmed.isEmpty || trimmed == "~" {
             return [BreadcrumbSegment(id: "root_~", label: "~", targetPath: "~", isEllipsis: false)]
         }
-        if trimmed == "/" {
+        if trimmed == "/" || trimmed == "\\" {
             return [BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false)]
         }
 
-        let isAbsolute = trimmed.hasPrefix("/")
-        let parts = trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
         var segments: [BreadcrumbSegment] = []
 
-        if isAbsolute {
+        if Self.isWindowsDrivePath(trimmed) {
+            let chars = Array(trimmed)
+            let drivePrefix = String(chars[0...1])
+            let sep = trimmed.count == 2 || trimmed.contains("\\") ? "\\" : "/"
+            let driveRoot = "\(drivePrefix)\(sep)"
+            segments.append(BreadcrumbSegment(
+                id: "drive_\(driveRoot)",
+                label: driveRoot,
+                targetPath: driveRoot,
+                isEllipsis: false
+            ))
+            let rest = chars.count > 2 ? String(chars.dropFirst(2)) : ""
+            let parts = rest
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            var running = drivePrefix
+            for (idx, part) in parts.enumerated() {
+                running += "\(sep)\(part)"
+                segments.append(BreadcrumbSegment(
+                    id: "seg_\(idx)_\(running)",
+                    label: part,
+                    targetPath: running,
+                    isEllipsis: false
+                ))
+            }
+        } else if Self.isUncPath(trimmed) {
+            let sep = trimmed.hasPrefix("\\\\") ? "\\" : "/"
+            let parts = String(trimmed.dropFirst(2))
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            if parts.count >= 2 {
+                let shareRoot = "\(sep)\(sep)\(parts[0])\(sep)\(parts[1])"
+                segments.append(BreadcrumbSegment(
+                    id: "unc_\(shareRoot)",
+                    label: shareRoot,
+                    targetPath: shareRoot,
+                    isEllipsis: false
+                ))
+                var running = shareRoot
+                for (idx, part) in parts.dropFirst(2).enumerated() {
+                    running += "\(sep)\(part)"
+                    segments.append(BreadcrumbSegment(
+                        id: "seg_\(idx)_\(running)",
+                        label: part,
+                        targetPath: running,
+                        isEllipsis: false
+                    ))
+                }
+            } else if let host = parts.first {
+                let hostRoot = "\(sep)\(sep)\(host)"
+                segments.append(BreadcrumbSegment(
+                    id: "unc_\(hostRoot)",
+                    label: hostRoot,
+                    targetPath: hostRoot,
+                    isEllipsis: false
+                ))
+            } else {
+                segments.append(BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false))
+            }
+        } else if trimmed.hasPrefix("/") {
+            let parts = trimmed
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
             // Auto-collapse /Users/<name> or /home/<name> into clean ~ root (H-40)
             if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
                 let homePath = "/\(parts[0])/\(parts[1])"
@@ -119,9 +232,14 @@ struct DirectoryBrowserSheet: View {
                 }
             }
         } else {
+            let sep = trimmed.contains("\\") ? "\\" : "/"
+            let parts = trimmed
+                .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
             var running = ""
             for (idx, part) in parts.enumerated() {
-                running = idx == 0 ? part : "\(running)/\(part)"
+                running = idx == 0 ? part : "\(running)\(sep)\(part)"
                 segments.append(BreadcrumbSegment(id: "rel_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
             }
         }
@@ -360,37 +478,39 @@ struct DirectoryBrowserSheet: View {
     }
 
     private static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
-        let normReq = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normResp = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normReq = stripWindowsVerbatimPrefix(requested.trimmingCharacters(in: .whitespacesAndNewlines))
+        let normResp = stripWindowsVerbatimPrefix(resolved.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !normResp.isEmpty else { return false }
-        if normReq.isEmpty || normReq == "~" || normReq == "~/" {
+        if normReq.isEmpty || normReq == "~" || normReq == "~/" || normReq == "~\\" {
             return true
         }
         if OrbitPathLogic.areCanonicalPathsEqual(normReq, normResp) {
             return true
         }
-        let cleanReq = normReq.hasSuffix("/") && normReq.count > 1 ? String(normReq.dropLast()) : normReq
-        let cleanResp = normResp.hasSuffix("/") && normResp.count > 1 ? String(normResp.dropLast()) : normResp
-        if cleanReq == cleanResp {
+        let canonReq = OrbitPathLogic.normalizePath(normReq)
+        let canonResp = OrbitPathLogic.normalizePath(normResp)
+        if (isWindowsDrivePath(normReq) || isUncPath(normReq) || isWindowsDrivePath(normResp) || isUncPath(normResp)),
+           !canonReq.isEmpty,
+           canonReq.lowercased() == canonResp.lowercased() {
             return true
         }
-        if cleanReq.hasPrefix("~/") {
-            let suffix = String(cleanReq.dropFirst(1))
-            if cleanResp.hasSuffix(suffix) {
+        if canonReq.hasPrefix("~/") {
+            let suffix = String(canonReq.dropFirst(1))
+            if canonResp.lowercased().hasSuffix(suffix.lowercased()) {
                 return true
             }
         }
-        if cleanReq.hasPrefix("/") {
-            let standardizedReq = (cleanReq as NSString).standardizingPath
-            if standardizedReq == cleanResp || OrbitPathLogic.areCanonicalPathsEqual(standardizedReq, cleanResp) {
+        if canonReq.hasPrefix("/") {
+            let standardizedReq = (canonReq as NSString).standardizingPath
+            if standardizedReq == canonResp || OrbitPathLogic.areCanonicalPathsEqual(standardizedReq, canonResp) {
                 return true
             }
         }
         // `orbit-daemon` canonicalizes existing directories (resolving symlinks such as
         // `/tmp` -> `/private/tmp` or symlinked workspaces) and only falls back to the
         // remote home directory when the requested directory does not exist.
-        let respCompact = OrbitFormatters.compactPath(cleanResp)
-        let respLooksLikeHome = respCompact == "~" || cleanResp == "/root"
+        let respCompact = OrbitFormatters.compactPath(canonResp)
+        let respLooksLikeHome = respCompact == "~" || canonResp == "/root"
         return !respLooksLikeHome
     }
 

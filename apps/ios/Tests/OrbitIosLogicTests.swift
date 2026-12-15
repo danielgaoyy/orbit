@@ -3887,6 +3887,189 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(queried.filteredIds, ["h1::a2"])
         try checkEqual(queried.sections.map(\.bucket), [.thisWeek])
     }
+
+    func testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter() throws {
+        // Mirror of `DirectoryBrowserSheet` Windows + POSIX breadcrumb and worktree logic
+        // (verified against `OrbitPathLogic` for verbatim, drive, UNC, and mixed-slash paths).
+        struct Segment: Equatable {
+            let label: String
+            let targetPath: String
+            let isEllipsis: Bool
+        }
+
+        func stripVerbatim(_ path: String) -> String {
+            let uncPrefix = "\\\\?\\unc\\"
+            if path.count >= uncPrefix.count,
+               path.prefix(uncPrefix.count).lowercased() == uncPrefix {
+                return "\\\\" + String(path.dropFirst(uncPrefix.count))
+            }
+            if path.hasPrefix("\\\\?\\") {
+                return String(path.dropFirst(4))
+            }
+            return path
+        }
+
+        func isWorktree(_ path: String) -> Bool {
+            OrbitPathLogic.normalizePath(path).lowercased().contains("/worktrees/")
+        }
+
+        func breadcrumbs(for raw: String) -> [Segment] {
+            let trimmed = stripVerbatim(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+            if trimmed.isEmpty || trimmed == "~" {
+                return [Segment(label: "~", targetPath: "~", isEllipsis: false)]
+            }
+            if trimmed == "/" || trimmed == "\\" {
+                return [Segment(label: "/", targetPath: "/", isEllipsis: false)]
+            }
+
+            var segments: [Segment] = []
+            let chars = Array(trimmed)
+            let isDrive = chars.count >= 2 && chars[0].isLetter && chars[1] == ":"
+                && (chars.count == 2 || chars[2] == "\\" || chars[2] == "/")
+
+            if isDrive {
+                let drivePrefix = String(chars[0...1])
+                let sep = trimmed.count == 2 || trimmed.contains("\\") ? "\\" : "/"
+                let driveRoot = "\(drivePrefix)\(sep)"
+                segments.append(Segment(label: driveRoot, targetPath: driveRoot, isEllipsis: false))
+                let rest = chars.count > 2 ? String(chars.dropFirst(2)) : ""
+                let parts = rest.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init).filter { !$0.isEmpty }
+                var running = drivePrefix
+                for part in parts {
+                    running += "\(sep)\(part)"
+                    segments.append(Segment(label: part, targetPath: running, isEllipsis: false))
+                }
+            } else if trimmed.hasPrefix("\\\\") || trimmed.hasPrefix("//") {
+                let sep = trimmed.hasPrefix("\\\\") ? "\\" : "/"
+                let parts = String(trimmed.dropFirst(2))
+                    .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+                    .map(String.init)
+                    .filter { !$0.isEmpty }
+                if parts.count >= 2 {
+                    let shareRoot = "\(sep)\(sep)\(parts[0])\(sep)\(parts[1])"
+                    segments.append(Segment(label: shareRoot, targetPath: shareRoot, isEllipsis: false))
+                    var running = shareRoot
+                    for part in parts.dropFirst(2) {
+                        running += "\(sep)\(part)"
+                        segments.append(Segment(label: part, targetPath: running, isEllipsis: false))
+                    }
+                } else if let host = parts.first {
+                    let hostRoot = "\(sep)\(sep)\(host)"
+                    segments.append(Segment(label: hostRoot, targetPath: hostRoot, isEllipsis: false))
+                } else {
+                    segments.append(Segment(label: "/", targetPath: "/", isEllipsis: false))
+                }
+            } else if trimmed.hasPrefix("/") {
+                let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init).filter { !$0.isEmpty }
+                if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
+                    let homePath = "/\(parts[0])/\(parts[1])"
+                    segments.append(Segment(label: "~", targetPath: homePath, isEllipsis: false))
+                    var running = homePath
+                    for part in parts.dropFirst(2) {
+                        running += "/\(part)"
+                        segments.append(Segment(label: part, targetPath: running, isEllipsis: false))
+                    }
+                } else {
+                    segments.append(Segment(label: "/", targetPath: "/", isEllipsis: false))
+                    var running = ""
+                    for part in parts {
+                        running += "/\(part)"
+                        segments.append(Segment(label: part, targetPath: running, isEllipsis: false))
+                    }
+                }
+            } else {
+                let sep = trimmed.contains("\\") ? "\\" : "/"
+                let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init).filter { !$0.isEmpty }
+                var running = ""
+                for (idx, part) in parts.enumerated() {
+                    running = idx == 0 ? part : "\(running)\(sep)\(part)"
+                    segments.append(Segment(label: part, targetPath: running, isEllipsis: false))
+                }
+            }
+
+            if segments.count > 4 {
+                return [
+                    segments[0],
+                    Segment(label: "…", targetPath: "", isEllipsis: true),
+                    segments[segments.count - 2],
+                    segments[segments.count - 1],
+                ]
+            }
+            return segments
+        }
+
+        // 1. OrbitPathLogic Windows drive, verbatim & UNC canonicalization
+        try checkEqual(OrbitPathLogic.normalizePath("C:\\"), "C:/")
+        try checkEqual(OrbitPathLogic.normalizePath("C:/"), "C:/")
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\C:\\Users\\alice\\orbit\\"), "C:/Users/alice/orbit")
+        try checkEqual(OrbitPathLogic.normalizePath("\\\\?\\UNC\\filesrv\\share\\repos\\orbit\\"), "//filesrv/share/repos/orbit")
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("C:\\Users\\alice\\orbit", "C:/Users/alice/orbit/"))
+        try checkTrue(OrbitPathLogic.areCanonicalPathsEqual("\\\\?\\C:\\Users\\alice\\orbit", "C:\\Users\\alice\\orbit"))
+        try checkEqual(OrbitPathLogic.compactPath("C:\\Users\\alice\\orbit"), "~/orbit")
+
+        // 2. Drive roots (`C:\`, `C:/`, `C:`)
+        try checkEqual(breadcrumbs(for: "C:\\"), [Segment(label: "C:\\", targetPath: "C:\\", isEllipsis: false)])
+        try checkEqual(breadcrumbs(for: "C:/"), [Segment(label: "C:/", targetPath: "C:/", isEllipsis: false)])
+        try checkEqual(breadcrumbs(for: "C:"), [Segment(label: "C:\\", targetPath: "C:\\", isEllipsis: false)])
+
+        // 3. Nested Windows drive paths (backslash, forward slash, verbatim & mixed slashes + ellipsis)
+        try checkEqual(
+            breadcrumbs(for: "\\\\?\\C:\\Users\\alice\\orbit"),
+            [
+                Segment(label: "C:\\", targetPath: "C:\\", isEllipsis: false),
+                Segment(label: "Users", targetPath: "C:\\Users", isEllipsis: false),
+                Segment(label: "alice", targetPath: "C:\\Users\\alice", isEllipsis: false),
+                Segment(label: "orbit", targetPath: "C:\\Users\\alice\\orbit", isEllipsis: false),
+            ]
+        )
+        try checkEqual(
+            breadcrumbs(for: "C:/Users/alice/orbit"),
+            [
+                Segment(label: "C:/", targetPath: "C:/", isEllipsis: false),
+                Segment(label: "Users", targetPath: "C:/Users", isEllipsis: false),
+                Segment(label: "alice", targetPath: "C:/Users/alice", isEllipsis: false),
+                Segment(label: "orbit", targetPath: "C:/Users/alice/orbit", isEllipsis: false),
+            ]
+        )
+        try checkEqual(
+            breadcrumbs(for: "C:\\Users/alice\\work\\orbit\\apps"),
+            [
+                Segment(label: "C:\\", targetPath: "C:\\", isEllipsis: false),
+                Segment(label: "…", targetPath: "", isEllipsis: true),
+                Segment(label: "orbit", targetPath: "C:\\Users\\alice\\work\\orbit", isEllipsis: false),
+                Segment(label: "apps", targetPath: "C:\\Users\\alice\\work\\orbit\\apps", isEllipsis: false),
+            ]
+        )
+
+        // 4. UNC share roots (`\\server\share`, `\\?\UNC\...`, and `//server/share`)
+        try checkEqual(
+            breadcrumbs(for: "\\\\filesrv\\share"),
+            [Segment(label: "\\\\filesrv\\share", targetPath: "\\\\filesrv\\share", isEllipsis: false)]
+        )
+        try checkEqual(
+            breadcrumbs(for: "\\\\?\\UNC\\filesrv\\share\\repos\\orbit"),
+            [
+                Segment(label: "\\\\filesrv\\share", targetPath: "\\\\filesrv\\share", isEllipsis: false),
+                Segment(label: "repos", targetPath: "\\\\filesrv\\share\\repos", isEllipsis: false),
+                Segment(label: "orbit", targetPath: "\\\\filesrv\\share\\repos\\orbit", isEllipsis: false),
+            ]
+        )
+        try checkEqual(
+            breadcrumbs(for: "//filesrv/share/repos"),
+            [
+                Segment(label: "//filesrv/share", targetPath: "//filesrv/share", isEllipsis: false),
+                Segment(label: "repos", targetPath: "//filesrv/share/repos", isEllipsis: false),
+            ]
+        )
+
+        // 5. Worktree exclusion covers both POSIX `/worktrees/` and Windows `\worktrees\`
+        try checkTrue(isWorktree("C:\\Users\\alice\\.orbit\\worktrees\\feat-win"))
+        try checkTrue(isWorktree("\\\\?\\C:\\Users\\alice\\.orbit\\WORKTREES\\feat-win"))
+        try checkTrue(isWorktree("\\\\filesrv\\share\\.orbit\\worktrees\\wt1"))
+        try checkTrue(isWorktree("/Users/alice/.orbit/worktrees/wt2"))
+        try checkFalse(isWorktree("C:\\Users\\alice\\repos\\orbit"))
+        try checkFalse(isWorktree("\\\\filesrv\\share\\repos\\orbit"))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -3995,6 +4178,7 @@ enum OrbitLogicCliMain {
             ("testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped", suite.testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped),
             ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
             ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
+            ("testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter", suite.testWindowsDirectoryBrowserPathBreadcrumbsAndWorktreeFilter),
         ]
 
         var passed = 0

@@ -37,7 +37,62 @@ jobs:
           shared-key: "orbit-rust-e2e"
           save-if: false
       - name: Run 4-process cross-environment stress suite (42 sessions, CAS storm, SIGTERM hot-restart)
-        run: TMPDIR=/tmp cargo test -p orbit-cli --test e2e_stress_cross_env -- --nocapture
+        # The suite is `#[ignore]`-gated so it never runs in PR CI; `--ignored` is required here,
+        # otherwise the nightly job silently executes 0 tests.
+        run: TMPDIR=/tmp cargo test -p orbit-cli --test e2e_stress_cross_env -- --ignored --nocapture
+
+  windows-nightly-full:
+    name: Nightly Windows Workspace & Tauri Desktop Tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Exclude build paths from Windows Defender real-time scanning
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Configure lld-link on Windows if preinstalled
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\lld-link.exe") {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "orbit-rust-windows-desktop"
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          save-if: false
+      - name: Full workspace tests on Windows (unit + integration + all cross-platform E2E)
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --workspace -- --test-threads=4 --skip live_devbox_ssh_one_click_e2e
+      - name: Tauri Windows crate clippy & tests
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          mkdir -p apps/desktop/dist
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Desktop frontend tests & Windows static guards on native Windows Node
+        shell: bash
+        run: |
+          node scripts/check-desktop-guards.mjs
+          node scripts/check-windows-guards.mjs
+          cd apps/desktop
+          npm ci --prefer-offline
+          npm test
 
   supply-chain-audit:
     name: Supply-Chain Audit (cargo-deny & npm audit)

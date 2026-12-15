@@ -61,13 +61,19 @@ Orbit does **not** lock you into one LLM vendor or wrap a single local terminal 
 ### 1. Install Orbit
 
 - **Desktop & Mobile Apps**: Download prebuilt installers for macOS (`.dmg`), Linux (`.deb`), Windows (`.msi` / `.exe`), Android (`.apk`), and HarmonyOS (`.hap`) from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases) or the [Download page](https://danielgaoyy.github.io/orbit/download/).
-- **Host CLI / Daemon / Relay (macOS & Linux)**:
+- **Host CLI / Daemon / Relay (macOS, Linux & Windows Git Bash)**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh
 ```
 
-- **Windows CLI**: Download `orbit-windows-x86_64.exe` from [GitHub Releases](https://github.com/danielgaoyy/orbit/releases), verify against `SHA256SUMS.txt`, add it to `PATH`, and run `orbit daemon up` (or `orbit daemon up --service` for Windows SCM).
+- **Host CLI / Daemon / Relay (Windows PowerShell 5.1 / 7+)**:
+
+```powershell
+irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex
+```
+
+  Installs `orbit.exe` (`x64` or `arm64`, SHA-256 verified) to `%USERPROFILE%\.local\bin`, updates your User `PATH`, and safely renames aside any running `orbit.exe` during upgrades. Orbit stores host state in `%USERPROFILE%\.orbit` (preserved across Desktop NSIS/MSI upgrades and uninstalls).
 
 > Forks and organizations can override the release repository via `ORBIT_GITHUB_REPO=owner/repo`.
 
@@ -132,12 +138,12 @@ All connection pooling, encryption, SQLite WAL caching, Markdown/GFM parsing, sy
 
 | Platform | Target Baseline | Stack & Bridge | Directory |
 | --- | --- | --- | --- |
-| **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
+| **Desktop** | macOS (Apple Silicon), Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Tauri v2 + React 19 + Base UI + CodeMirror 6 + xterm.js WebGL | [`apps/desktop`](apps/desktop) |
 | **Web PWA** | Modern desktop & mobile browsers | React 19 + `orbit-client-wasm` (`Noise_NKpsk0` in WASM) | [`apps/web`](apps/web) |
 | **iOS** | iOS `16.4+` | Swift + SwiftUI + Live Activity · Mozilla UniFFI | [`apps/ios`](apps/ios) |
 | **Android** | Android 10+ (`API 29–36`) | Kotlin 2.1 + Jetpack Compose Material 3 · Mozilla UniFFI | [`apps/android`](apps/android) |
 | **HarmonyOS** | HarmonyOS `7.0+` (`API 26`) | Stage Model + ArkTS + ArkUI V2 · `ohos-rs` N-API | [`apps/harmony`](apps/harmony) |
-| **Host CLI** | macOS, Linux (`x64`/`arm64`), Windows (`x64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |
+| **Host CLI** | macOS, Linux (`x64`/`arm64`), Windows (`x64`/`arm64`) | Single static Rust binary (`daemon` / `shim` / `relay` / CLI) | [`crates/orbit-cli`](crates/orbit-cli) |
 
 ---
 

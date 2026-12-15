@@ -4,6 +4,10 @@
 # Subcommands:
 #   cli-linux <binary> <expected_version> [--skip-exec]
 #   cli-native <binary> <expected_version>
+#   cli-windows <binary.exe> <x64|arm64> <expected_version>
+#   pe-arch <binary.exe> <x64|arm64>
+#   windows-installer <nsis-setup.exe> <msi-package.msi>
+#   install-ps1 <script.ps1> [script2.ps1 ...]
 #   elf-16k <shared_lib.so>
 #   deb <package.deb>
 #   apk <package.apk> <expected_abi>
@@ -74,6 +78,190 @@ case "$cmd" in
       echo "[verify-release-artifacts] Native CLI smoke PASS: $bin"
     ;;
 
+  pe-arch)
+    bin="${1:?missing PE binary path}"
+    expected_arch="${2:?missing expected arch (x64|arm64)}"
+    [ -f "$bin" ] || fail "PE binary not found: $bin"
+    python3 - "$bin" "$expected_arch" <<'PY'
+import os, struct, sys
+
+bin_path, expected_arch = sys.argv[1], sys.argv[2].lower()
+expected_machine = {"x64": 0x8664, "x86_64": 0x8664, "arm64": 0xAA64, "aarch64": 0xAA64}.get(expected_arch)
+if expected_machine is None:
+    print(f"[verify-release-artifacts] ERROR: unsupported Windows arch '{expected_arch}'", file=sys.stderr)
+    sys.exit(1)
+
+size = os.path.getsize(bin_path)
+if size < 64:
+    print(f"[verify-release-artifacts] ERROR: {bin_path} is too small ({size} bytes)", file=sys.stderr)
+    sys.exit(1)
+
+with open(bin_path, "rb") as fh:
+    header = fh.read(64)
+    if header[:2] != b"MZ":
+        print(f"[verify-release-artifacts] ERROR: {bin_path} does not start with MZ PE header", file=sys.stderr)
+        sys.exit(1)
+    pe_offset = struct.unpack_from("<I", header, 0x3C)[0]
+    fh.seek(pe_offset)
+    pe_sig = fh.read(4)
+    if pe_sig != b"PE\x00\x00":
+        print(f"[verify-release-artifacts] ERROR: {bin_path} missing PE signature at offset {pe_offset}", file=sys.stderr)
+        sys.exit(1)
+    machine = struct.unpack("<H", fh.read(2))[0]
+
+if machine != expected_machine:
+    print(
+        f"[verify-release-artifacts] ERROR: PE machine mismatch for {bin_path}: "
+        f"expected 0x{expected_machine:04X} ({expected_arch}), got 0x{machine:04X}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"[verify-release-artifacts] PE machine check PASS (0x{machine:04X} / {expected_arch}, {size} bytes): {bin_path}")
+PY
+    ;;
+
+  cli-windows)
+    bin="${1:?missing Windows CLI binary path}"
+    arch="${2:?missing arch (x64|arm64)}"
+    expected="$(normalize_ver "${3:?missing expected version}")"
+
+    [ -f "$bin" ] || fail "Windows CLI binary not found: $bin"
+    bash "$0" pe-arch "$bin" "$arch"
+
+    host_arch="$(uname -m | tr '[:upper:]' '[:lower:]')"
+    can_exec=0
+    case "$arch" in
+      x64|x86_64)
+        case "$host_arch" in
+          x86_64|amd64|aarch64|arm64) can_exec=1 ;;
+        esac
+        ;;
+      arm64|aarch64)
+        case "$host_arch" in
+          aarch64|arm64) can_exec=1 ;;
+        esac
+        ;;
+    esac
+
+    if [ "$can_exec" = "1" ]; then
+      bash "$0" cli-native "$bin" "$expected"
+    else
+      echo "[verify-release-artifacts] Cross-compiled Windows ${arch} CLI PE check PASS (execution skipped on ${host_arch} runner): $bin"
+    fi
+    ;;
+
+  windows-installer)
+    nsis_path="${1:?missing NSIS setup.exe path}"
+    msi_path="${2:?missing MSI path}"
+
+    [ -f "$nsis_path" ] || fail "NSIS installer not found: $nsis_path"
+    [ -f "$msi_path" ] || fail "MSI installer not found: $msi_path"
+
+    python3 - "$nsis_path" "$msi_path" <<'PY'
+import os, struct, sys
+
+nsis_path, msi_path = sys.argv[1], sys.argv[2]
+
+nsis_size = os.path.getsize(nsis_path)
+if nsis_size < 1_000_000:
+    print(f"[verify-release-artifacts] ERROR: NSIS installer unexpectedly small ({nsis_size} bytes): {nsis_path}", file=sys.stderr)
+    sys.exit(1)
+with open(nsis_path, "rb") as fh:
+    head = fh.read(64)
+    if head[:2] != b"MZ":
+        print(f"[verify-release-artifacts] ERROR: NSIS installer missing MZ PE header: {nsis_path}", file=sys.stderr)
+        sys.exit(1)
+    pe_offset = struct.unpack_from("<I", head, 0x3C)[0]
+    fh.seek(pe_offset)
+    if fh.read(4) != b"PE\x00\x00":
+        print(f"[verify-release-artifacts] ERROR: NSIS installer missing PE signature: {nsis_path}", file=sys.stderr)
+        sys.exit(1)
+
+msi_size = os.path.getsize(msi_path)
+if msi_size < 1_000_000:
+    print(f"[verify-release-artifacts] ERROR: MSI installer unexpectedly small ({msi_size} bytes): {msi_path}", file=sys.stderr)
+    sys.exit(1)
+with open(msi_path, "rb") as fh:
+    ole_magic = fh.read(8)
+    if ole_magic != b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1":
+        print(f"[verify-release-artifacts] ERROR: MSI installer missing OLE2 CFBF header: {msi_path}", file=sys.stderr)
+        sys.exit(1)
+
+print(f"[verify-release-artifacts] Windows installers PASS (NSIS={nsis_size} bytes, MSI={msi_size} bytes)")
+PY
+    ;;
+
+  install-ps1)
+    [ "$#" -ge 1 ] || fail "Missing PowerShell script path(s)"
+    for ps_file in "$@"; do
+      [ -f "$ps_file" ] || fail "PowerShell script not found: $ps_file"
+    done
+
+    if command -v pwsh >/dev/null 2>&1; then
+      printf '%s\n' "$@" | pwsh -NoProfile -NonInteractive -Command '
+        $failed = $false
+        $files = @($input | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        foreach ($f in $files) {
+          $tokens = $null
+          $errors = $null
+          $resolved = (Resolve-Path -LiteralPath $f).Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($resolved, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            foreach ($err in $errors) {
+              Write-Error "[verify-release-artifacts] PowerShell parse error in ${f}: $($err.ToString())"
+            }
+            $failed = $true
+          }
+          else {
+            Write-Host "[verify-release-artifacts] PowerShell AST parse PASS: $f"
+          }
+        }
+        if ($failed) { exit 1 }
+      '
+    fi
+
+    python3 - "$@" <<'PY'
+import re, sys
+
+errors = []
+for ps_file in sys.argv[1:]:
+    with open(ps_file, "rb") as fh:
+        raw = fh.read()
+    if not raw.strip():
+        errors.append(f"{ps_file}: file is empty")
+        continue
+    if b"\x00" in raw:
+        errors.append(f"{ps_file}: contains NUL bytes")
+        continue
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{ps_file}: invalid UTF-8 ({exc})")
+        continue
+
+    # deploy/install.ps1 must stay compatible with Windows PowerShell 5.1 and safe under `irm | iex`.
+    if ps_file.replace("\\", "/").endswith("deploy/install.ps1"):
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if re.search(r"(^|\s)exit\s+\d+", stripped):
+                errors.append(f"{ps_file}:{lineno}: avoid 'exit' in install.ps1 (closes user shell during 'irm | iex')")
+            if re.search(r"\s&&\s|\s\|\|\s", stripped):
+                errors.append(f"{ps_file}:{lineno}: avoid PowerShell 7-only '&&'/'||' operators in install.ps1 (breaks PowerShell 5.1)")
+            if "??" in stripped and not stripped.startswith('"') and not stripped.startswith("'"):
+                errors.append(f"{ps_file}:{lineno}: avoid PowerShell 7-only '??' operator in install.ps1 (breaks PowerShell 5.1)")
+
+if errors:
+    for err in errors:
+        print(f"[verify-release-artifacts] ERROR: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"[verify-release-artifacts] PowerShell static checks PASS ({len(sys.argv) - 1} file(s))")
+PY
+    ;;
+
   elf-16k)
     so_path="${1:?missing .so path}"
     [ -f "$so_path" ] || fail "Shared library not found: $so_path"
@@ -134,6 +322,6 @@ PY
     ;;
 
   *)
-    fail "Unknown subcommand '$cmd'. Expected: cli-linux | cli-native | elf-16k | deb | apk | hap"
+    fail "Unknown subcommand '$cmd'. Expected: cli-linux | cli-native | cli-windows | pe-arch | windows-installer | install-ps1 | elf-16k | deb | apk | hap"
     ;;
 esac

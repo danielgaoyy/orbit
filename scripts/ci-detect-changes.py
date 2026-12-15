@@ -37,6 +37,8 @@ VERSION_BUMP_FILES = {
 SENSITIVE_VERSION_FILES = {
     "Cargo.toml",
     "apps/desktop/src-tauri/Cargo.toml",
+    # Also carries Windows NSIS/MSI bundle config: only pure `"version"` edits may skip Windows CI.
+    "apps/desktop/src-tauri/tauri.conf.json",
     "apps/desktop/src/components/settings/general-section.tsx",
     "apps/desktop/src/lib/ipc/client.ts",
     "apps/desktop/scripts/smoke-render.mjs",
@@ -45,11 +47,32 @@ SENSITIVE_VERSION_FILES = {
 }
 
 VERSION_LINE_RE = re.compile(
-    r'(version\s*=\s*"\d+\.\d+\.\d+"|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
+    r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
     r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
     r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
     r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
+
+# Release-coupled Windows packaging / installer / signing files. Editing any of these must
+# always run the native Windows CI job (and the macOS Tauri job where Tauri config is shared),
+# because they otherwise only execute for real inside `release.yml` on tag pushes.
+WINDOWS_RELEASE_COUPLED_FILES = {
+    ".github/workflows/release.yml",
+    "apps/desktop/src-tauri/tauri.conf.json",
+    "scripts/verify-release-artifacts.sh",
+    "scripts/windows-sign.ps1",
+    "scripts/windows-release-smoke.ps1",
+    "scripts/check-windows-guards.mjs",
+    "deploy/install.ps1",
+    "apps/desktop/package.json",
+    "apps/desktop/package-lock.json",
+}
+WINDOWS_RELEASE_COUPLED_PREFIXES = ("apps/desktop/src-tauri/windows/",)
+
+TAURI_RELEASE_COUPLED_FILES = {
+    ".github/workflows/release.yml",
+    "apps/desktop/src-tauri/tauri.conf.json",
+}
 
 
 def run_cmd(args: list[str]) -> str:
@@ -276,12 +299,12 @@ def main() -> int:
                     "crates/orbit-providers/",
                     "crates/orbit-store/",
                 ),
-                {"Cargo.toml", "Cargo.lock"},
+                {"Cargo.toml", "Cargo.lock"} | TAURI_RELEASE_COUPLED_FILES,
             )
             windows_rust = ci_touched or matches_any(
                 files,
-                ("crates/", "apps/desktop/src-tauri/"),
-                {"Cargo.toml", "Cargo.lock"},
+                ("crates/", "apps/desktop/src-tauri/") + WINDOWS_RELEASE_COUPLED_PREFIXES,
+                {"Cargo.toml", "Cargo.lock"} | WINDOWS_RELEASE_COUPLED_FILES,
             )
             ios = ci_touched or matches_any(
                 files,

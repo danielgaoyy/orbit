@@ -397,3 +397,86 @@ Actor 继续负责重接、RPC 编号预留、写入和异常回退。启动参�
 | 4096 / 4096 | 25925.259 / 26936.569 / 27572.502 | 3159.401 / 3629.617 / 3860.708 |
 
 冻结文本基线按路径与 blob 去重后已核 35,259 / 1,400,817 行，1,696 份中 12 份完整、87 份部分。后续继续逐个核对跨 Provider 的开放片段与平台链路。
+
+## 第三个合入里程碑与接手批次十三 · 子代理完成状态
+
+PR #266 的 10 项已运行检查通过，两项 iOS 和一项 Android 按变更范围跳过。合入点 `0bffb107` 与被测 `89d2226d` 共享代码树。该里程碑本机四线程 workspace 复跑 1,832 通过、1 失败、10 忽略。编排场景 17 首次失败，单测复跑六次后仍需解释第一次失败。
+
+在同一模拟 Provider 上为首轮启动和远端读取之间加入可控延时。观察者在序号 2 读到启动 Idle，在后续时间线看到失败轮次已结束的回复和序号 5 的 Error，旧实现误发 finished。修复会在时间线出现更新的非 Idle 状态时推迟完成判断。原有队列门槛、历史补查范围及无基线同级订阅行为保留。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1dd0e81d3a1afdbd3b37273e8adff28cc799a0a9` | 1–1095、1611–1844、2709–2849 | 注册与恢复、本机和远端观察、通知和完成判断 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `694b108fb1fb70483df20a1ad18960d86d8147f7` | 1–25、163–519、523–711 | 等待观察路径、本机和远端数据读取 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 1937–1990 | 首轮发送与启动窗口 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `956dfe7c15bec8838860cc21c69e2712366f82c0` | 2810–2917 | 本机内联等待、跨主机失败与恢复 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `3aad214e085c04e0f088ab473f5e029889bd8df8` | 393–411、919–966、1687–1841、2709–2932 | Idle 快照与时间线状态顺序、回归 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `0a60cd9d2412ff5bd96e20f97bed8d5e5ef81a1e` | 588–665 | barrier 共用时间线判定 |
+
+- 回归先在旧判定失败，修复后 32 项 daemon 定向测试通过。使用同一组临时延时重放场景 17，先收到一次 errored，重发后收到一次 finished。诊断延时和输出仅用于对照。本机四线程编排套件 19 项通过，Pitfall 23 项和 Workspace Sync 8 项通过。严格 workspace Clippy 通过。
+- 涉及本机完成观察、Fleet 远端观察与等待工具。仍需核对剩余通知正文、重试与各平台展示。完整验证状态见本里程碑 PR。
+
+## 接手批次十四 · 本机订阅观察
+
+核对批次十三的最终记录。四线程 `cargo test --workspace --no-fail-fast -- --test-threads=4` 在 `b818e2c3` 的产品代码上 1,834 通过、0 失败、10 忽略。PR #266 的合入记录共 9 项成功、3 项跳过，修正上一批将平台检查多计一项的记录。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1dd0e81d3a1afdbd3b37273e8adff28cc799a0a9` | 1–2849 | 恢复与订阅、检查点、投递和测试。迁移段与改前逐行对照 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `694b108fb1fb70483df20a1ad18960d86d8147f7` | 1–997 | 同步等待、权限重试、终态与超时回退 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `3aad214e085c04e0f088ab473f5e029889bd8df8` | 1–2932 | 按调用顺序核对三个入口，补齐通知正文与全部测试 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `0a60cd9d2412ff5bd96e20f97bed8d5e5ef81a1e` | 1–991 | 等待目标、消息回执、补查与通知抑制 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `324bff7d52fe3895b2efb738041a950338ccaed3` | 29–48、481–626 | 统一观察，保留消息到达顺序 |
+
+- `observe_local_child` 统一启动快照、广播和落后补查。先订阅后读库，继续在启动恢复时清理未投递的遗留订阅，补查只标记等待审批的活动状态。保留观察者自己的活动标记、接收通道和基线。投递确认与广播仍由同一个 select 接收。
+- 文件 2,932 → 2,781 行，运行时净减 151 行。单测 9 项、编排 19 项、Pitfall 23 项、工作区同步 8 项通过，严格 workspace Clippy、格式、doctor、Desktop/Mobile guard 通过。无依赖、协议或存储变更。远端完成时重复查询和共享时间线条件留待下一批。
+
+## 接手批次十五 · 远端完成通知
+
+从 `d4ddc5dc` 沿接收者、权限检查点、通知入队、投递确认和订阅清理逐项核对。远端事件仍先匹配 Mesh、主机和子代理。活跃状态、审批和仍有待完成工作的 Idle 不取时间线。原先先取证再组装正文的分支在一次成功判定中请求两次相同的 200 条尾窗。现共用一份快照，避免正文读到下一轮。原来只需状态的分支在尾窗缺失时仍可发出无正文通知。订阅有基线且需要时间线证据时继续等待。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `324bff7d52fe3895b2efb738041a950338ccaed3` | 1–2781 | 上批入口、远端观察、存储和通知的完整调用顺序 |
+| `crates/orbit-daemon/src/messaging.rs` | `6117991a5b93ac65bf9101bea22fe4028afaa169` | 1–680 | 信封编解码、按接收者聚合计时、混合行为分批、回执与测试 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1efbb176a7ce79823934f7ed8b45e3064589f007` | 1–1559 | 本机与远端共用投递和清理，保留不同的来源、消息 ID 前缀和查询 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `cc9b87ff0adf3750f90d26c2497e0d2fecdc870e` | 1–1152 | 迁移旧测试并覆盖无尾窗、历史回复、归档优先与状态回退 |
+
+- 生产段（不含测试声明）1,691 → 1,557 行。原 9 项内联测试去缩进并按同版 rustfmt 排版后与迁移段一致，另加 1 项。代码与测试合计 2,781 → 2,711 行。无协议、存储、依赖变化。日志共用投递文案，远端记录保留主机字段。
+- 10 项订阅测试通过。四线程全量中的编排 19 项、Pitfall 23 项、Relay 11 项通过。严格 workspace Clippy、格式、文档、版本、Desktop 与 Mobile guard 通过。全量最终结果另记。无基线且已观察到运行的远端订阅仍沿用旧的 Idle 快照优先级，需独立复核。同步等待的终态正文只读 60 条并排除流式回复，暂不合并这两种查询。
+
+## 前端构建与视觉对照 · Linux x86_64
+
+比较 `d5fd60e9` 与 `d4ddc5dc` 两棵独立工作树，包含期间上游的版本、历史翻页与计划栏改动。Node 22.22.0、Vite 7.3.8、Chrome for Testing 159.0.8154.59。在各树的 `apps/desktop`、`apps/web` 依次执行 `npm ci` 和 `npm run build`，Web 使用独立的 `CARGO_TARGET_DIR`。配置 `CHROME_BIN` 后运行 `python3 docs/engineering/refactor/evidence/frontend.py <基线树> <候选树> <新输出目录>`。各文件独立 gzip -9 后求和。入口统计 index.html 引用的三个 JS 文件，实际首屏请求还取决于动态加载。
+
+| 资产 | 原始字节（前 → 后） | gzip 字节（前 → 后） |
+| --- | ---: | ---: |
+| Desktop 入口与预加载 | 1,892,154 → 1,892,211 | 565,766 → 565,902 |
+| Desktop 全部 JS（94 份） | 4,814,993 → 4,814,992 | 1,478,055 → 1,478,253 |
+| Web 入口与预加载 | 2,081,748 → 2,081,805 | 628,906 → 629,124 |
+| Web 全部 JS（含 SW，95 份） | 5,009,560 → 5,009,559 | 1,543,673 → 1,543,969 |
+| Web WASM | 12,926,489 → 12,923,100 | 3,512,324 → 3,512,224 |
+
+- WASM 减少 3,389 原始字节、100 压缩字节。Desktop / Web 的全量 JS 压缩后各增 198 / 296 字节。两树构建均报告 Vite 大块警告和 wasm-bindgen 缺少 target_features 的提示。尚未定位每项体积差异的独立贡献。
+- Desktop 复用多主机 Personal Agent、Briefing 和计划栏场景，统一脚本中的版本标签和时钟。首次复拍一致，另一次的加载指示器在 22 × 22 范围内有 163–187 个变化像素。将循环动画停在第 0 帧，无区域遮罩。连续两组各自比较基线、候选、候选复拍，主题和内容检查通过，2880 × 1800 PNG 逐字节相同。深色 SHA-256 为 `2341d4f48f0a1219c612bb7d59663a17a3c1794a35089225f7f531cab12afe56`，浅色为 `3ba444b4f94c82f3f9deb4fed03ce4a5228b250ab311df8845710041d84f5543`。覆盖 Linux Chrome 的单一模拟场景，仍待真实连接、动效、原生窗口和移动端对照。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 工具链版本、WASM release、TS 与 Vite |
+| `apps/web/vite.config.ts` | `e50896318db1f66094e8b30bf154c50b64de79d8` | 1–69 | 与 Desktop 共用打包配置、预缓存资源和版本 |
+| `apps/desktop/scripts/capture-showcase-screenshots.mjs` | `5fce74fb765d00c06cf1e0fa02e3b26de9c9850b` | 1–115、1599–1617、2196–2632 | 主题、时间、浏览器控制、场景校验、产物落点和清理 |
+| `docs/engineering/refactor/evidence/frontend.py` | `183617eef6e5f8e4646e6b35f3a2488913fd6890` | 1–90 | 比较两个构建，固定相同输入和循环动画采样时间 |
+
+## 接手批次十六 · 远端已活动订阅的过期 Idle
+
+批次十五 `89f26282` 的四线程 workspace 全量结束，1,835 通过、0 失败、10 忽略。另用实际 SQLite 时间线构造无基线、已观察到 Running 的远端轮询，Idle 摘要后紧跟更新的 Error。旧判定返回 `Some("finished")`，应等待下一次摘要。投递后订阅就会清除，父代理会漏掉该次失败。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1efbb176a7ce79823934f7ed8b45e3064589f007` | 625–692、1358–1433 | 已活动远端订阅与最新状态的优先级 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `cc9b87ff0adf3750f90d26c2497e0d2fecdc870e` | 1086–1152 | 缺少时间线、单独状态与归档回退 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `aa65227d2a967d8df5b2e403349f3a4e2c513856` | 625–692、1358–1432 | 新状态先于活动标志判断 |
+| `crates/orbit-daemon/src/finish_subscriptions/tests.rs` | `d138fd991a5c14b2c7e9ebf05b31252b1baada3a` | 1086–1176 | 加入更新错误、下一次摘要和原有降级分支的对照 |
+
+- 对照测试先失败，修复后 10 项订阅测试和 19 项编排 E2E 通过，含跨主机失败恢复场景 17。严格 workspace Clippy、doctor 通过。仅在有更新的非 Idle 状态时等待再次轮询，保留缺少时间线时按已观察活动完成的行为。生产代码净减 1 行，测试净增 24 行。未改变消息格式和查询次数。
+- 本里程碑暂计基线 1,696 个文本文件中 17 个完整、88 个部分，40,665 / 1,400,817 行。同步等待重复条件、实际浏览器离线打开和平台验收待续。

@@ -13,6 +13,7 @@ import {
   applyOpenSidePanelTab,
   applyReopenClosedSidePanelTab,
   collectSideQuestionsForBaseScope,
+  dropSidePanelScopes,
   formatSideQuestionTabTitle,
   loadPersistedSidePanelSnapshots,
   normalizeSidePanelSplit,
@@ -2371,4 +2372,36 @@ it("remaps cross-host subagent IDs only on the host that confirmed the ID", () =
   assert.equal(sidePanelTabScopeKey(local.sidePanelTabs[0]), "host-a::local");
   assert.equal(local.sidePanelTabs[0].childAgentId, "opt_1");
   assert.equal(local.activeSidePanelTabId, child.id);
+});
+
+it("prunes archived children from a saved split without disturbing the live session", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-a:child-a1", kind: "subagent", title: "Worker",
+    hostId: "host-a", parentHostId: "host-a", parentAgentId: "agent-a", childAgentId: "child-a1",
+  };
+  const question: SidePanelTab = {
+    id: sideQuestionTabId("t1"), kind: "side_question", title: "Question",
+    hostId: "host-a", agentId: "agent-a", sideQuestionThreadKey: "t1",
+  };
+  const cached = switchSidePanelScope(makeBaseState({
+    sidePanelOpen: true, sidePanelTabs: [question, child], activeSidePanelTabId: child.id,
+    sidePanelClosedTabs: [{ ...child, id: "tab:subagent:call:previous" }],
+    sidePanelUnseenTabIds: [child.id, question.id],
+    sidePanelSplit: { secondaryTabId: question.id, ratio: 0.4 },
+  }), "host-a::agent-b");
+
+  const archive = (state: OrbitUiState) =>
+    removeSubagentTabsFromScopes(state, "host-a", "agent-a", [{ childAgentId: "child-a1" }]);
+  const next = archive(cached);
+  const saved = next.sidePanelByScope["host-a::agent-a"];
+  assert.deepEqual(saved.tabs, [question]);
+  assert.deepEqual(saved.closedTabs, []);
+  assert.deepEqual(saved.unseenTabIds, [question.id]);
+  assert.equal(saved.activeTabId, question.id);
+  assert.equal(saved.split, null);
+  assert.equal(saved.open, true);
+  assert.equal(next.sidePanelTabs, cached.sidePanelTabs);
+  assert.equal(archive(next), next);
+  assert.deepEqual(dropSidePanelScopes(cached, new Set(["host-a::child-a1"])), next);
+  assert.equal(dropSidePanelScopes(cached, new Set(["host-b::child-a1"])), cached);
 });

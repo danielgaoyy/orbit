@@ -1914,3 +1914,17 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 | `apps/desktop/src/state/side-panel-scope.test.ts` | `1888c686bdf5e83e79f2311b353ff8ca7c3dacc7` | 2347–2374 | 同 ID 两地确认，切回父会话并复核已关闭标签 |
 
 旧版 65/66，远端确认后切回父会话的活动标签为 null。修改后 66/66，Desktop TypeScript 和 git diff --check 通过。无协议或持久化格式调整，实际多机窗口交互仍待对照。
+
+## 接手批次九十五 · 统一归档和删除后的侧栏清理
+
+归档子会话和删除线程共用标签、分屏、已关闭及未读项的清理逻辑。存储快照与当前面板分别只有一个写回处。单个父会话继续直接查找，遍历删除仅在快照有变时复制缓存。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `bfff25cbe318f6318b07d3a5189c927a4697fd5a` | 401–514、654–716、971–1231 | 活动项、侧栏让位、缓存与两个移除路径 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3842bc38ceded04ae91122e67831bce16088d7c0` | 971–1160 | 无变化返回原状态，共享存储与当前面板的清理步骤 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `806ecbba6b1ae00847ebebc4eecc3ac8d88f24ff` | 18、2377–2407 | 已缓存分屏的活动项、未读、已关闭、重复清理及不同主机 |
+| `apps/desktop/src/state/store-types.ts` | `f7ccaa0830bbf4882ac12cc763a036c536544005` | 338–378 | 标签及快照字段的可选性 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 432–468、1024–1044、2760–2795、3182–3247 | 本地及远端归档、批量删除、窄窗口恢复入口 |
+
+增加分屏回归后，重构前后均 67/67 通过。运行时 +67 / −138，测试 +33，无依赖变更。窗口缩小时移除最后一个标签的恢复标记留给独立复现。

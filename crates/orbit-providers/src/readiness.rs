@@ -936,7 +936,9 @@ pub fn authorize_session_env(
         ProviderKind::OpenCode | ProviderKind::Goose | ProviderKind::Pi | ProviderKind::Cline
     );
     let selected = if multi {
-        match model.filter(|m| !m.trim().is_empty()) {
+        match model.map(str::trim).filter(|m| {
+            !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.eq_ignore_ascii_case("auto")
+        }) {
             Some(m) => match model_auth_key(m) {
                 Some("GEMINI_API_KEY") if kind == ProviderKind::Goose => Some("GOOGLE_API_KEY"),
                 Some(key) => Some(key),
@@ -1513,6 +1515,37 @@ fn unicode_wrapper_prefixes() {
             let line = format!("{}{c} abc", "x".repeat(i));
             assert_eq!(parse_windows_batch_pi_override(&line), None);
             assert_eq!(parse_powershell_pi_override(&line), None);
+        }
+    }
+}
+
+#[test]
+fn default_models_require_one_unambiguous_nonisolated_key() {
+    for kind in [
+        ProviderKind::Pi,
+        ProviderKind::OpenCode,
+        ProviderKind::Goose,
+        ProviderKind::Cline,
+    ] {
+        for model in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("DEFAULT"),
+            Some(" AuTo "),
+        ] {
+            for (isolated, multiple) in [(false, false), (false, true), (true, false)] {
+                let mut env = std::collections::HashMap::new();
+                authorize_session_env(kind, model, isolated, &mut env, |key| {
+                    (key == "OPENAI_API_KEY" || (multiple && key == "ANTHROPIC_API_KEY"))
+                        .then(|| "test".into())
+                });
+                if isolated || multiple {
+                    assert!(env.is_empty());
+                } else {
+                    assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some("test"));
+                }
+            }
         }
     }
 }

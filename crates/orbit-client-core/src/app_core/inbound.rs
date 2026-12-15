@@ -97,6 +97,13 @@ impl OrbitAppCore {
         expected_gen: Option<u64>,
         msg: WireMessage,
     ) {
+        // The session RPC mux has already delivered private home probes to the waiter.
+        if matches!(&msg, WireMessage::DirectoryEntriesResponse {request_id, ..}
+            | WireMessage::RpcError {request_id: Some(request_id), ..}
+            if is_home_probe(request_id))
+        {
+            return;
+        }
         let mut notify_fleet = false;
         let mut notify_host = false;
         let mut notify_timeline_agents: Vec<String> = Vec::new();

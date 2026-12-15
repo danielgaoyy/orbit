@@ -61,14 +61,27 @@ pub fn list_directory_entries(
         crate::platform::canonicalize_clean(&home).unwrap_or(home)
     };
 
+    directory_entries(&canonical)
+}
+
+pub(crate) type DirectoryPage = (String, Option<String>, Vec<DirectoryEntry>);
+
+pub(crate) fn home_directory_entries(home: Option<PathBuf>) -> Option<DirectoryPage> {
+    let home = home.filter(|p| p.is_absolute() && p.is_dir())?;
+    let canonical = crate::platform::canonicalize_clean(&home).ok()?;
+    canonical.to_str()?;
+    Some(directory_entries(&canonical))
+}
+
+fn directory_entries(canonical: &Path) -> DirectoryPage {
     let current_path = canonical.to_string_lossy().to_string();
     let parent_path = canonical
         .parent()
-        .filter(|p| !p.as_os_str().is_empty() && *p != canonical.as_path())
+        .filter(|p| !p.as_os_str().is_empty() && *p != canonical)
         .map(|p| p.to_string_lossy().to_string());
 
     let mut entries = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&canonical) {
+    if let Ok(rd) = std::fs::read_dir(canonical) {
         for item in rd.flatten() {
             let path = item.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {

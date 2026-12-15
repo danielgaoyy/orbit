@@ -2,6 +2,21 @@
 
 use super::*;
 
+// Tag private home probes in the opaque request ID so a delayed broadcast
+// remains private even after the RPC waiter times out or is cancelled.
+const HOME_PROBE_TAG: u32 = u32::from_be_bytes(*b"HOME");
+
+pub(super) fn home_probe_id() -> Uuid {
+    let random = Uuid::new_v4();
+    let (_, b, c, d) = random.as_fields();
+    let id = Uuid::from_fields(HOME_PROBE_TAG, b, c, d);
+    uuid::Builder::from_custom_bytes(id.into_bytes()).into_uuid()
+}
+
+pub(super) fn is_home_probe(id: &Uuid) -> bool {
+    id.get_version() == Some(uuid::Version::Custom) && id.as_fields().0 == HOME_PROBE_TAG
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CachedMeshToken {
     pub(super) token_id: String,

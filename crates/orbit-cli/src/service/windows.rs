@@ -346,10 +346,16 @@ fn legacy_task(xml_text: &str, installer: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownOutcome {
+    Accepted,
+    UnsupportedLegacyRoute,
+}
+
 fn shutdown_exchange(
     home: &std::path::Path,
     verify: impl FnOnce(&std::path::Path, &std::net::TcpStream) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<ShutdownOutcome> {
     use std::{
         fs,
         io::{ErrorKind, Write},
@@ -377,7 +383,10 @@ fn shutdown_exchange(
         "POST /internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{prefix}{value}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     )?;
     match response_headers(&mut io)?.0 {
-        200 | 204 => Ok(()),
+        200 | 204 => Ok(ShutdownOutcome::Accepted),
+        // v0.15.26 has healthz but no shutdown route. Only classify the POST
+        // on the same host- and PID-verified connection as a legacy response.
+        404 => Ok(ShutdownOutcome::UnsupportedLegacyRoute),
         _ => Err(denied.into()),
     }
 }
@@ -934,16 +943,17 @@ Probe $cmd $sid $local scm-migrate
         if recorded.is_some_and(|ts| ts != start) {
             return false;
         }
+        let mut legacy = false;
         if expected == ["orbit", "daemon"] {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            if shutdown_exchange(home, |h, stream| {
+            legacy = match shutdown_exchange(home, |h, stream| {
                 verify_listener(h, stream, (pid, recorded), start)
-            })
-            .is_err()
-            {
-                return false;
-            }
-            while std::time::Instant::now() < deadline {
+            }) {
+                Ok(ShutdownOutcome::Accepted) => false,
+                Ok(ShutdownOutcome::UnsupportedLegacyRoute) => true,
+                Err(_) => return false,
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !legacy && std::time::Instant::now() < deadline {
                 let released = match fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -960,10 +970,10 @@ Probe $cmd $sid $local scm-migrate
         }
         // A numeric record is never evidence of creation time. Require fresh
         // listener ownership and host identity even after authenticated shutdown.
-        if recorded.is_none()
+        if (legacy || recorded.is_none())
             && (expected != ["orbit", "daemon"]
                 || verified_connection(home, |h, stream| {
-                    verify_listener(h, stream, (pid, None), start)
+                    verify_listener(h, stream, (pid, recorded), start)
                 })
                 .is_err())
         {
@@ -1664,6 +1674,15 @@ mod tests {
             expected,
             home.path()
         ));
+        let mut management = args.to_vec();
+        management.extend(["--json".into(), "status".into()]);
+        assert!(!matches_command(
+            "orbit.exe",
+            &management,
+            &[],
+            expected,
+            home.path()
+        ));
         service.push("up".into());
         assert!(!matches_command(
             "orbit.exe",
@@ -1706,6 +1725,10 @@ mod tests {
             (true, true, true, 204, true),
             (true, true, false, 204, true),
             (true, true, false, 401, true),
+            (true, true, false, 403, true),
+            (true, true, false, 404, true),
+            (true, true, false, 500, true),
+            (true, true, false, 0, true),
             (true, true, false, 200, false),
         ] {
             if !token {
@@ -1753,6 +1776,15 @@ mod tests {
                 assert!(post.starts_with("POST /internal/shutdown HTTP/1.1"));
                 assert_eq!(post.contains("Authorization: Bearer test-token"), token);
                 assert_eq!(post.contains("X-Orbit-Pairing-Secret: test-secret"), !token);
+                if status == 0 {
+                    return Ok(());
+                }
+                if status == 404 {
+                    return write!(
+                        io.get_mut(),
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                    );
+                }
                 write!(io.get_mut(), "HTTP/1.1 {status} Result\r\n\r\n")
             });
             let verify = |_: &std::path::Path, _: &std::net::TcpStream| {
@@ -1763,12 +1795,16 @@ mod tests {
                 }
             };
             let result = if read_only {
-                verified_connection(home.path(), verify).map(drop)
+                verified_connection(home.path(), verify).map(|_| ShutdownOutcome::Accepted)
             } else {
                 shutdown_exchange(home.path(), verify)
             };
             server.join().expect("server")?;
-            assert_eq!(result.is_ok(), valid && owned && status != 401);
+            match (valid && owned, status) {
+                (true, 404) => assert_eq!(result?, ShutdownOutcome::UnsupportedLegacyRoute),
+                (true, 200 | 204) => assert_eq!(result?, ShutdownOutcome::Accepted),
+                _ => assert!(result.is_err()),
+            }
         }
         Ok(())
     }

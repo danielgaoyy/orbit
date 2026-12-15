@@ -76,6 +76,8 @@ jobs:
           save-if: false
       - name: Build apps/web WASM bundle
         run: node apps/web/scripts/build.mjs
+      - name: Verify Web PWA launches from its offline cache
+        run: npm run test:offline --prefix apps/web
 
   ios-chaos-perf-ui:
     name: Nightly iOS Chaos Perf & Ghosting UI Suite (Strict Gates)

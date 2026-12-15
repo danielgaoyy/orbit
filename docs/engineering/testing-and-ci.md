@@ -33,7 +33,7 @@ This document describes Orbit's local verification suite, end-to-end regression 
 - **Parallel build + unified release gate**: `release.yml` runs the same static/version (`--tag` assertion)/unit/4-shard E2E gates in parallel with platform builds, gated by `publish-github-release` `needs:`.
 - **Lean release profile & cache hygiene**: `[profile.release]` uses `opt-level = 2`, `lto = false`, `codegen-units = 16`, `strip = "symbols"`, `panic = "abort"`. `Swatinem/rust-cache@v2` writes strictly on `refs/heads/main` (never `refs/tags/v*`), keeping total repository cache under the 10 GiB eviction threshold. Maintainers can pre-warm release caches via `gh workflow run release.yml --ref main -f warm_caches_only=true`.
 - **Pre-upload artifact smoke (`scripts/verify-release-artifacts.sh`)**: Verifies zero dynamic `NEEDED` libraries on Linux musl CLI + `--version`/`doctor` execution across OSes, 16 KB ELF page alignment on Android/HarmonyOS `.so` libraries, `.deb`/`.apk`/`.hap` payload integrity, and Mach-O verification before TestFlight upload.
-- **Nightly (`nightly.yml`)**: Runs 4-process chaos stress tests (`e2e_stress_cross_env`), `cargo-deny` + `npm audit`, standalone `apps/web` WASM build, iOS `OrbitMobileChaosUITests` (`TEST_RUNNER_ORBIT_STRICT_GATES=1`), and stale cache cleanup.
+- **Nightly (`nightly.yml`)**: Runs 4-process chaos stress tests (`e2e_stress_cross_env`), `cargo-deny` + `npm audit`, standalone `apps/web` WASM build and offline browser smoke, iOS `OrbitMobileChaosUITests` (`TEST_RUNNER_ORBIT_STRICT_GATES=1`), and stale cache cleanup.
 
 ---
 
@@ -88,6 +88,10 @@ Serves production static bundles over localhost and drives headless Chrome via C
 5. `mocked-tauri-stage-find-cancellation` (an older page resolving after a query change preserves the current search target)
 6. `mocked-tauri-local-settings` (floating modal, keyboard search/reset, drawer dismissal, focus restore)
 7. `mocked-tauri-multi-host-settings` (host switching preserves section and MCP config stays host-scoped)
+
+### Web PWA Offline Launch Smoke (`apps/web/scripts/offline-smoke.mjs`)
+
+Run `npm run build` and then `npm run test:offline` from `apps/web`. The smoke test serves the production bundle, launches Chrome through the shared desktop CDP helpers, waits for the service worker to cache the release assets, shuts down the server, and reloads the pairing screen with browser networking disabled. It checks that the page remains controlled by the worker, the pairing and QR inputs render, and the cached WASM SHA-256 matches the online load. The nightly standalone Web WASM job runs this check after its build.
 
 ### iOS Chaos Perf & Ghosting UI Suite (`OrbitMobileChaosUITests`)
 

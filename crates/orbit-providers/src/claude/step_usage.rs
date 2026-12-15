@@ -43,10 +43,15 @@ impl ClaudeStepUsage {
         Some(self.totals)
     }
 
-    pub(super) fn reset(&mut self) -> ClaudeUsageQuad {
+    pub(super) fn step_count(&self) -> u32 {
+        self.steps.len().min(u32::MAX as usize) as u32
+    }
+
+    pub(super) fn reset(&mut self) -> (ClaudeUsageQuad, u32) {
+        let count = self.step_count();
         self.steps.clear();
         self.anonymous_seq = 0;
-        std::mem::take(&mut self.totals)
+        (std::mem::take(&mut self.totals), count)
     }
 }
 
@@ -117,7 +122,9 @@ mod tests {
             Some((250, 155, 2_300, 100))
         );
         assert_eq!(steps.record(&step1_a), None);
-        assert_eq!(fields(steps.reset()), (250, 155, 2_300, 100));
+        let (reset_totals, reset_steps) = steps.reset();
+        assert_eq!(fields(reset_totals), (250, 155, 2_300, 100));
+        assert_eq!(reset_steps, 2);
         assert_eq!(steps.record(&step2).map(fields), Some((50, 60, 1_300, 0)));
     }
 }

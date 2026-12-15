@@ -246,6 +246,11 @@ pub struct TurnTelemetry {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// Strictly matched-scope output tokens generated during `active_generation_ms` (zero when
+    /// no valid live streaming window was observed, preventing billable multi-step totals from
+    /// inflating TPS).
+    #[serde(default)]
+    pub timed_output_tokens: u64,
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
@@ -436,6 +441,7 @@ mod tests {
                 ttft_samples: 6,
                 input_tokens: 14_000,
                 output_tokens: 288,
+                timed_output_tokens: 288,
                 cache_read_tokens: 11_000,
                 cache_write_tokens: 500,
                 estimated_cost_usd: 0.042,

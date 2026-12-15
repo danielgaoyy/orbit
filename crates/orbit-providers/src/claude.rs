@@ -2910,6 +2910,9 @@ impl ClaudeActorState {
                     output_tokens: totals.output,
                     cache_read_tokens: totals.cache_read,
                     cache_write_tokens: totals.cache_write,
+                    last_call_prompt_tokens: self.last_call_prompt_tokens,
+                    inference_steps: (self.turn_step_usage.step_count() > 0)
+                        .then_some(self.turn_step_usage.step_count()),
                     reported_cost_usd: None,
                     model: progress_model,
                 })
@@ -3332,7 +3335,7 @@ impl ClaudeActorState {
         }
         let single_call_prompt = self.last_call_prompt_tokens.take();
         let turn_root_model = self.root_turn_model.take();
-        let step_usage_sum = self.turn_step_usage.reset();
+        let (step_usage_sum, claude_step_count) = self.turn_step_usage.reset();
         if self.core.active_turn_is_historical_recovery {
             self.result_usage_tracker.observe_historical_result(val);
         } else {
@@ -3353,6 +3356,7 @@ impl ClaudeActorState {
                         cache_write_tokens: primary.quad.cache_write,
                         last_call_prompt_tokens: single_call_prompt,
                         context_window_tokens: primary.context_window,
+                        inference_steps: (claude_step_count > 0).then_some(claude_step_count),
                         reported_cost_usd: primary.reported_cost_usd,
                         model: primary.model,
                     })

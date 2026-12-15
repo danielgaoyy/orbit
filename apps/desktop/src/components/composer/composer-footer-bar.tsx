@@ -11,6 +11,7 @@ export interface ComposerFooterBarProps {
   variant: "docked" | "hero";
   densityTier: FooterDensityTier;
   effectiveProvider: ProviderKind;
+  effectiveModel?: string | null;
   selectedHostId: string;
   selectedAgentId: string | null;
   isPersonalAgentSession: boolean;
@@ -28,6 +29,7 @@ export const ComposerFooterBar = memo(function ComposerFooterBar({
   variant,
   densityTier,
   effectiveProvider,
+  effectiveModel = null,
   selectedHostId,
   selectedAgentId,
   isPersonalAgentSession,
@@ -163,6 +165,7 @@ export const ComposerFooterBar = memo(function ComposerFooterBar({
               hostId={selectedHostId}
               agentId={selectedAgentId}
               provider={effectiveProvider}
+              model={effectiveModel}
               compact={isCompact}
               open={activePanel === "quota"}
               onOpenChange={handleQuotaOpenChange}

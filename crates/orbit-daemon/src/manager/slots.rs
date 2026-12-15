@@ -317,6 +317,7 @@ pub(super) struct AgentSlotState {
     pub(super) telemetry: TurnTelemetryTracker,
     /// Cached per-session aggregate usage & runtime timing totals updated whenever turn usage settles.
     pub(super) cached_telemetry_totals: Option<orbit_store::SessionTelemetryTotals>,
+    pub(super) telemetry_totals_rev: u64,
     pub(super) telemetry_totals_hydrated: bool,
     pub(super) telemetry_totals_hydrating: bool,
     /// Cached `(provider_slug, model)` metadata for live mid-turn cost estimation without disk I/O.

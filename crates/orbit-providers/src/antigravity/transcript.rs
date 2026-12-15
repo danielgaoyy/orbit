@@ -3191,6 +3191,7 @@ pub(super) struct AgyTurnUsageAccumulator {
     pub(super) cache_read_tokens: u64,
     pub(super) cache_write_tokens: u64,
     pub(super) last_call_prompt_tokens: Option<u64>,
+    pub(super) inference_steps: u32,
     pub(super) model: Option<String>,
 }
 
@@ -3748,6 +3749,9 @@ impl AgyTranscriptMonitor {
                     output_tokens: self.pending_usage.output_tokens,
                     cache_read_tokens: self.pending_usage.cache_read_tokens,
                     cache_write_tokens: self.pending_usage.cache_write_tokens,
+                    last_call_prompt_tokens: self.pending_usage.last_call_prompt_tokens,
+                    inference_steps: (self.pending_usage.inference_steps > 0)
+                        .then_some(self.pending_usage.inference_steps),
                     reported_cost_usd: None,
                     model,
                 })
@@ -3774,6 +3778,7 @@ impl AgyTranscriptMonitor {
             cache_write_tokens: usage.cache_write_tokens,
             last_call_prompt_tokens: usage.last_call_prompt_tokens,
             context_window_tokens,
+            inference_steps: (usage.inference_steps > 0).then_some(usage.inference_steps),
             reported_cost_usd: None,
             model,
         })
@@ -4693,6 +4698,8 @@ impl AgyTranscriptMonitor {
                         .pending_usage
                         .cache_write_tokens
                         .saturating_add(cache_write);
+                    self.pending_usage.inference_steps =
+                        self.pending_usage.inference_steps.saturating_add(1);
                     let call_prompt = in_toks
                         .saturating_add(cache_read)
                         .saturating_add(cache_write);

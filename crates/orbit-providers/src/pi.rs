@@ -806,6 +806,8 @@ impl PiTurnUsageAccumulator {
             output_tokens: self.output_tokens,
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
+            last_call_prompt_tokens: self.last_call_prompt_tokens,
+            inference_steps: (self.total_steps > 0).then_some(self.total_steps),
             reported_cost_usd: self.reported_cost_usd(),
             model: self.model.clone(),
         })
@@ -821,6 +823,7 @@ impl PiTurnUsageAccumulator {
                 cache_write_tokens: self.cache_write_tokens,
                 last_call_prompt_tokens: self.last_call_prompt_tokens,
                 context_window_tokens: None,
+                inference_steps: (self.total_steps > 0).then_some(self.total_steps),
                 reported_cost_usd,
                 model: self.model,
             }
@@ -4860,6 +4863,8 @@ done
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                last_call_prompt_tokens,
+                inference_steps,
                 reported_cost_usd,
                 model,
             } => {
@@ -4867,6 +4872,8 @@ done
                 assert_eq!(output_tokens, 200);
                 assert_eq!(cache_read_tokens, 24_400);
                 assert_eq!(cache_write_tokens, 300);
+                assert_eq!(last_call_prompt_tokens, Some(12_500));
+                assert_eq!(inference_steps, Some(2));
                 assert!((reported_cost_usd.expect("official cost") - 0.026).abs() < 1e-9);
                 assert_eq!(model.as_deref(), Some("claude-opus-4-6"));
             }

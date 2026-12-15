@@ -521,7 +521,7 @@ export const OmniComposer = memo(function OmniComposer({
     !isDraft && activeAgentProvider ? activeAgentProvider : draftProvider;
   const effectiveModelRaw: string | null =
     !isDraft && activeAgentProvider ? activeAgentModel : (draftModels[effectiveProvider] ?? null);
-  const { fastModeSupported, fastModeActive } = useMemo(() => {
+  const { effectiveModelId, fastModeSupported, fastModeActive } = useMemo(() => {
     const cat = getCatalogForProvider(
       providerCatalogs as ProviderModelCatalog[],
       effectiveProvider,
@@ -531,7 +531,11 @@ export const OmniComposer = memo(function OmniComposer({
     const active = Boolean(
       supported && (!isDraft && hasCurrentAgent ? activeAgentFastMode : draftFastMode),
     );
-    return { fastModeSupported: supported, fastModeActive: active };
+    return {
+      effectiveModelId: spec?.id ?? effectiveModelRaw ?? null,
+      fastModeSupported: supported,
+      fastModeActive: active,
+    };
   }, [
     providerCatalogs,
     effectiveProvider,
@@ -2387,6 +2391,7 @@ export const OmniComposer = memo(function OmniComposer({
             variant={variant}
             densityTier={resolveFooterDensityTier(composerWidthPx)}
             effectiveProvider={effectiveProvider}
+            effectiveModel={effectiveModelId}
             selectedHostId={selectedHostId ?? ""}
             selectedAgentId={isDraft ? null : selectedAgentId}
             isPersonalAgentSession={isPersonalAgentSession}

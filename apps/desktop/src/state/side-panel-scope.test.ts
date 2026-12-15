@@ -1751,7 +1751,7 @@ it("preserves pending and detached slots when native attachment runs out of slot
       } },
     } });
     const slice = createTerminalSlice({
-      detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => 1, isDisposed: () => false,
+      detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => 1, getTerminalInputEpoch: () => 1, isDisposed: () => false,
       setState(update: (s: OrbitUiState) => OrbitUiState) { Object.assign(state, update(state)); },
       notifyToast(message: string) { toasts.push(message); },
       actions: { openTerminalTab() { assert.fail("opened unattached terminal"); } },
@@ -1965,5 +1965,113 @@ it("persists both Windows shortcut assignments together or neither", async () =>
     assert.deepEqual(patches, [{ custom_keybindings: expected }]);
   } finally {
     orbitIpc.updateUiPreferences = original;
+  }
+});
+
+for (const change of ["A → B", "A → B → A", "workspace", "terminal", "active key", "dispose"]) {
+  it(`ignores successful native slot allocation after ${change}`, async () => {
+    const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const state = makeBaseState({ sidePanelOpen: false });
+    const detachedTerminalIds = new Set(["host-a::other"]);
+    let scope = 0;
+    let owner = 0;
+    let disposed = false;
+    let resolveSlot!: (slot: number) => void;
+    const calls: string[] = [];
+    try {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: {
+        __TAURI_INTERNALS__: { invoke(command: string) {
+          calls.push(command);
+          return new Promise<number>(resolve => { resolveSlot = resolve; });
+        } },
+      } });
+      const slice = createTerminalSlice({
+        detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => scope,
+        getTerminalInputEpoch: () => owner, isDisposed: () => disposed,
+        setState() { assert.fail("stale tab mutation"); },
+        notifyToast() { assert.fail("stale toast"); },
+        actions: { openTerminalTab() { assert.fail("stale panel mutation"); } },
+      });
+      const pending = slice.attachExistingTerminal("host-a", "other", "/", "sh");
+      assert.deepEqual(calls, ["ensure_terminal_slot"]);
+      if (change.startsWith("A")) {
+        state.selectedHostId = "host-b";
+        scope++;
+        owner++;
+        if (change.endsWith("A")) {
+          state.selectedHostId = "host-a";
+          scope++;
+          owner++;
+        }
+      } else if (change === "workspace") scope++;
+      else if (change === "terminal") owner++;
+      else if (change === "active key") state.activeTerminalTabKey = "new";
+      else disposed = true;
+      const key = state.activeTerminalTabKey;
+      resolveSlot(3);
+      await pending;
+      assert.deepEqual([...detachedTerminalIds], ["host-a::other"]);
+      assert.equal(state.activeTerminalTabKey, key);
+      assert.equal(state.sidePanelOpen, false);
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "window", previous);
+      else Reflect.deleteProperty(globalThis, "window");
+    }
+  });
+}
+
+it("switches hosts only for explicit reattachment to an existing fleet host", async () => {
+  const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const state = makeBaseState();
+  state.fleet.hosts = [state.hostDetails["host-b"].host];
+  const detachedTerminalIds = new Set(["host-b::other"]);
+  const slice = createTerminalSlice({
+    detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => 1,
+    getTerminalInputEpoch: () => 1, isDisposed: () => false,
+    setState(update: (s: OrbitUiState) => OrbitUiState) { Object.assign(state, update(state)); },
+    actions: {
+      selectHost(id: string) { state.selectedHostId = id; },
+      closeSettings() {},
+      openTerminalTab() { state.sidePanelOpen = true; },
+    },
+  });
+  await slice.attachExistingTerminal("host-b", "other", "/", "sh", 3);
+  await slice.reattachTerminalFromDetachedWindow("missing", "other", "/", "sh", 3);
+  assert.equal(state.selectedHostId, "host-a");
+  assert.ok(detachedTerminalIds.has("host-b::other"));
+  await slice.reattachTerminalFromDetachedWindow("host-b", "other", "/", "sh", 3);
+  assert.equal(state.selectedHostId, "host-b");
+  assert.equal(state.activeTerminalTabKey, "host-b::slot-3");
+  assert.equal(detachedTerminalIds.size, 0);
+  assert.equal(state.sidePanelOpen, true);
+});
+
+it("keeps terminal surfaces intact and reports native handoff failures in the originating window", async () => {
+  const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const { openDetachedTerminalWindow, reattachDetachedTerminal } = orbitIpc;
+  const tab = { key: "a", hostId: "host-a", terminalId: "a", slot: 1, title: "sh", cwd: "/" };
+  const state = makeBaseState({ activeTerminalTabKey: "a", terminalTabs: [tab] });
+  const detachedTerminalIds = new Set(["host-a::other"]);
+  const toasts: string[] = [];
+  const slice = createTerminalSlice({
+    detachedTerminalIds, getState: () => state, getInputScopeEpoch: () => 1, isDisposed: () => false,
+    setState() { assert.fail("mutated terminal state"); },
+    notifyToast(message: string) { toasts.push(message); },
+  });
+  try {
+    orbitIpc.openDetachedTerminalWindow = async () => { throw Error("no available terminal slot"); };
+    orbitIpc.reattachDetachedTerminal = async () => { throw Error("event delivery failed"); };
+    await slice.detachTerminalTab("a", "a");
+    assert.match(toasts[0], /Could not open terminal in a separate window.*no available terminal slot/);
+    const banner = await slice.requestTerminalReattach("host-a", "other", "sh", "/");
+    assert.match(banner, /Could not return terminal to the main window.*event delivery failed/);
+    assert.equal(toasts.length, 1);
+    assert.deepEqual([...detachedTerminalIds], ["host-a::other"]);
+    assert.deepEqual(state.terminalTabs, [tab]);
+    assert.equal(state.activeTerminalTabKey, "a");
+  } finally {
+    Object.assign(orbitIpc, { openDetachedTerminalWindow, reattachDetachedTerminal });
   }
 });

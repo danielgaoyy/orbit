@@ -121,7 +121,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
   const pendingCommands = new Map<string, PendingTerminalCommand>();
 
-  return {
+  const slice = {
 
 
     openTerminalTab(opts?: {
@@ -356,6 +356,45 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
     },
 
 
+    async detachTerminalTab(key: string, terminalId: string): Promise<void> {
+      const target = getState().terminalTabs.find(tab => tab.key === key && tab.terminalId === terminalId);
+      if (!target || ctx.isDisposed() || target.hostId !== getState().selectedHostId) return;
+      const epoch = ctx.getInputScopeEpoch();
+      let label: string | null;
+      try {
+        label = await orbitIpc.openDetachedTerminalWindow(target.hostId, terminalId, target.title, target.cwd);
+      } catch (error) {
+        if (!ctx.isDisposed() && epoch === ctx.getInputScopeEpoch()) {
+          notifyToast(translateGlobal("terminal.detachFailed", { error: String(error) }));
+        }
+        return;
+      }
+      if (label && !ctx.isDisposed()) await slice.closeTerminalTab(key, false, terminalId);
+    },
+
+    async requestTerminalReattach(hostId: string, terminalId: string, title: string, cwd?: string): Promise<string | null> {
+      try {
+        await orbitIpc.reattachDetachedTerminal(hostId, terminalId, title, cwd);
+        return null;
+      } catch (error) {
+        return translateGlobal("terminal.reattachFailed", { error: String(error) });
+      }
+    },
+
+    async reattachTerminalFromDetachedWindow(
+      hostId: string, terminalId: string, cwd: string, title: string, slot?: number | null,
+    ): Promise<void> {
+      if (ctx.isDisposed() || !getState().fleet.hosts.some(host => host.host_id === hostId)) return;
+      if (getState().selectedHostId !== hostId) ctx.actions.selectHost(hostId);
+      const snap = getState();
+      if (ctx.isDisposed() || snap.selectedHostId !== hostId) return;
+      const meta = snap.hostDetails[hostId]?.terminals.find(term => term.terminal_id === terminalId);
+      ctx.actions.closeSettings();
+      await slice.attachExistingTerminal(
+        hostId, terminalId, cwd || meta?.cwd || snap.selectedWorkspaceCwd || "~", title || meta?.title || "shell", slot,
+      );
+    },
+
     async attachExistingTerminal(
       hostId: string,
       terminalId: string,
@@ -364,6 +403,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       preferredSlot?: number | null,
       source: SidePanelOpenSource = "user",
     ): Promise<void> {
+      if (ctx.isDisposed() || getState().selectedHostId !== hostId) return;
       const detachedKey = `${hostId}::${terminalId}`;
       const existing = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
@@ -377,16 +417,25 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
       // Only native allocation knows about pending creations and detached windows.
       const native = isTauriRuntime();
+      const epoch = ctx.getInputScopeEpoch();
+      const terminalEpoch = ctx.getTerminalInputEpoch();
+      const activeKey = getState().activeTerminalTabKey;
+      const stillOwned = () => {
+        const snap = getState();
+        return !ctx.isDisposed() && snap.selectedHostId === hostId &&
+          epoch === ctx.getInputScopeEpoch() && terminalEpoch === ctx.getTerminalInputEpoch() &&
+          activeKey === snap.activeTerminalTabKey &&
+          (!snap.fleetHydrated || snap.fleet.hosts.some(host => host.host_id === hostId));
+      };
       let coreSlot: number | null;
       if (native) {
-        const epoch = ctx.getInputScopeEpoch();
         try {
           coreSlot = await orbitIpc.ensureTerminalSlot(hostId, terminalId);
           if (!coreSlot || !Number.isInteger(coreSlot) || coreSlot < 1 || coreSlot > 255) {
             throw new Error("Invalid terminal slot");
           }
         } catch (error) {
-          if (!ctx.isDisposed() && epoch === ctx.getInputScopeEpoch()) {
+          if (stillOwned()) {
             notifyToast(translateGlobal("terminal.attachFailed", { error: String(error) }));
           }
           return;
@@ -397,6 +446,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
           : await orbitIpc.ensureTerminalSlot(hostId, terminalId).catch(() => null);
       }
 
+      if (!stillOwned()) return;
       detachedTerminalIds.delete(detachedKey);
       // Re-check after async IPC in case a concurrent HostChanged event already inserted this tab
       const existingAfterResolve = getState().terminalTabs.find(
@@ -571,4 +621,5 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       }
     },
   };
+  return slice;
 }

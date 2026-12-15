@@ -1,5 +1,5 @@
 import { isTextInputEvent } from "@/lib/input-guards";
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { CornerDownLeft } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SimpleTooltip } from "@/components/ui/overlays";
@@ -97,8 +97,9 @@ export function DetachedTerminalWindow({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isMac]);
 
-  const handleReattach = () => {
-    void orbitIpc.reattachDetachedTerminal(hostId, terminalId, title, cwd);
+  const [reattachError, setReattachError] = useState<string | null>(null);
+  const handleReattach = async () => {
+    setReattachError(await orbitActions.requestTerminalReattach(hostId, terminalId, title, cwd));
   };
 
   return (
@@ -163,6 +164,11 @@ export function DetachedTerminalWindow({
           </button>
         </SimpleTooltip>
       </header>
+      {reattachError && (
+        <div role="alert" className="text-signal-danger max-h-24 shrink-0 overflow-auto px-3 py-2 text-[13px] break-words">
+          {reattachError}
+        </div>
+      )}
 
       <div className="relative min-h-0 flex-1">
         <Suspense

@@ -205,20 +205,8 @@ function MainDesktopApp() {
     let unlisten: (() => void) | null = null;
     void orbitIpc
       .onReattachTerminal(({ host_id, terminal_id, title, cwd, slot }) => {
-        if (!host_id || !terminal_id) return;
-        const snap = orbitActions.getSnapshot();
-        const detail = snap.hostDetails[host_id];
-        const termMeta = detail?.terminals.find((t) => t.terminal_id === terminal_id);
-        const resolvedCwd = cwd || termMeta?.cwd || snap.selectedWorkspaceCwd || "~";
-        const resolvedTitle = title || termMeta?.title || "shell";
-        orbitActions.closeSettings();
-        void orbitActions.attachExistingTerminal(
-          host_id,
-          terminal_id,
-          resolvedCwd,
-          resolvedTitle,
-          slot ?? null,
-        );
+        if (!active || !host_id || !terminal_id) return;
+        void orbitActions.reattachTerminalFromDetachedWindow(host_id, terminal_id, cwd, title, slot);
       })
       .then((fn) => {
         if (!active) {

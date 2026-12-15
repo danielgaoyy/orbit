@@ -77,6 +77,8 @@ export const ja: MessageDictionary = {
   "shell.cliAdded": "{path} にインストールし、{dir} を PATH に追加しました。",
   "shell.cliReady": "{path} にインストールしました。{dir} はすでに PATH に含まれています。",
   "shell.cliRestart": "新しいターミナルで orbit を使用してください。",
+  "terminal.detachFailed": "ターミナルを別ウィンドウで開けませんでした。{error}",
+  "terminal.reattachFailed": "ターミナルをメインウィンドウに戻せませんでした。{error}",
   "terminal.attachFailed": "ターミナルに接続できませんでした。 {error}",
   "terminal.deliveryFailed": "ターミナルへの入力に失敗しました。{error}",
   "shell.install": "orbit CLI を PATH に追加",

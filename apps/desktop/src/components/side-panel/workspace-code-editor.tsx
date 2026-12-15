@@ -1,3 +1,4 @@
+import { hasBlockingDialogOverlay } from "@/lib/input-guards";
 import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
@@ -703,6 +704,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "Mod-s",
           preventDefault: true,
           run: () => {
+            if (hasBlockingDialogOverlay()) return true;
             const p = propsRef.current;
             if (!p.saving) {
               void p.onSave(false);
@@ -714,6 +716,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "Mod-k",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             handlersRef.current.openInlineAiEdit(view);
             return true;
           },
@@ -722,6 +725,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "Mod-h",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             handlersRef.current.openFindAndReplace(view);
             return true;
           },
@@ -730,6 +734,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "Mod-.",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             void handlersRef.current.triggerCodeActionsAtCursor(view);
             return true;
           },
@@ -738,6 +743,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "F12",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             const p = propsRef.current;
             if (!p.onGotoDefinition) return false;
             const pos = offsetToLineCol(
@@ -752,6 +758,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "Shift-F12",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             void handlersRef.current.triggerFindReferences(view);
             return true;
           },
@@ -760,6 +767,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           key: "F2",
           preventDefault: true,
           run: (view) => {
+            if (hasBlockingDialogOverlay()) return true;
             handlersRef.current.openInlineRename(view);
             return true;
           },

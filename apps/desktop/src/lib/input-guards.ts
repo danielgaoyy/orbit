@@ -17,3 +17,8 @@ export function ownsTextEditing(target: EventTarget | null) {
   return Boolean(el?.isContentEditable || el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" ||
     el?.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""], .cm-editor, .xterm'));
 }
+
+export function hasBlockingDialogOverlay() {
+  return typeof document !== "undefined" &&
+    !!document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="dialog-content"]');
+}

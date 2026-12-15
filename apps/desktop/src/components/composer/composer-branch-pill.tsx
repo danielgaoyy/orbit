@@ -359,7 +359,7 @@ export const ComposerBranchPill = memo(function ComposerBranchPill({
         )}
 
         {/* Minimalist scrollable local branch list */}
-        <div className="max-h-[220px] overflow-y-auto p-1">
+        <div className="max-h-[220px] orbit-native-scroll overflow-y-auto p-1">
           <div className="text-ink-faint flex items-center justify-between gap-2 px-2 py-1 text-[10.5px] font-medium">
             <span>{t("composer.branchSectionLocal")}</span>
             {branchData?.detached_head && (

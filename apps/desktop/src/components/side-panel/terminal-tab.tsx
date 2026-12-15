@@ -396,7 +396,7 @@ export const TerminalTab = memo(function TerminalTab({
                     slot={tab.slot}
                     active={isPaneVisible}
                     focused={isFocusedPane}
-                    visible={visible && hostTabs.length > 0}
+                    visible={visible && isPaneVisible}
                     paneTitle={`${tab.title} · ${shortDir(tab.cwd)}`}
                     isSplit={isInActiveSplit}
                     onPaneFocus={() => {

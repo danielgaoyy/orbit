@@ -407,26 +407,35 @@ function physicalChord(chord: string, mac: boolean) {
   return mac ? chord : chord.replace(/^(?:Mod\+)?Ctrl\+/, "Mod+");
 }
 
+export function isReservedPlatformShortcut(chord: string, isMac = isMacDesktop()) {
+  const norm = normalizeChord(chord);
+  if (!norm || isMac) return false;
+  const key = physicalChord(norm, isMac);
+  return /^(?:.*\+)?F(?:5|7|11)$/.test(key) ||
+    ["Mod+R", "Mod+U", "Mod+P", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key);
+}
+
 export function isOsReservedChord(chord: string, mac = isMacDesktop()): boolean {
   const norm = normalizeChord(chord);
   if (!norm) return false;
   const key = physicalChord(norm, mac);
-  if (/^(?:.*\+)?F(?:5|7|11)$/.test(key)) return true;
+  if (isReservedPlatformShortcut(key, mac)) return true;
   if (/^Mod\+[1-9]$/.test(key) ||
       ["Mod+Shift+D", "Mod+Alt+D", "Mod+Enter", "Shift+Enter", "Mod+Shift+Enter"].includes(key)) return true;
   return OS_RESERVED_CHORDS.has(key) || (!mac &&
-    ["Mod+Shift+C", "Mod+Shift+V", "Mod+Shift+K", "Mod+R", "Mod+U", "Alt+ArrowLeft", "Alt+ArrowRight"].includes(key));
+    ["Mod+Shift+C", "Mod+Shift+V", "Mod+Shift+K"].includes(key));
 }
 
 export function sanitizeCustomKeybindings(
   raw: unknown,
+  isMac = isMacDesktop(),
 ): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!(key in SHORTCUT_ACTION_MAP) || typeof val !== "string") continue;
     const norm = normalizeChord(val);
-    if (!norm || isOsReservedChord(norm)) continue;
+    if (!norm || isOsReservedChord(norm, isMac)) continue;
     const def = SHORTCUT_ACTION_MAP[key as ShortcutActionId];
     if (norm !== def.defaultChord) {
       out[key] = norm;

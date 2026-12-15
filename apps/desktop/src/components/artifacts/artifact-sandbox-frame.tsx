@@ -411,7 +411,7 @@ export const ArtifactSandboxFrame = memo(function ArtifactSandboxFrame({
             </div>
           </div>
           {hasToolArgs && (
-            <pre className="border-border/70 bg-background/80 text-foreground/85 m-0 max-h-28 overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11px] leading-snug whitespace-pre-wrap break-all select-text">
+            <pre className="border-border/70 bg-background/80 text-foreground/85 m-0 max-h-28 orbit-native-scroll overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11px] leading-snug whitespace-pre-wrap break-all select-text">
               {pendingToolCall.argsPreview}
             </pre>
           )}
@@ -514,7 +514,7 @@ export const ArtifactSandboxFrame = memo(function ArtifactSandboxFrame({
       )}
 
       {/* Strictly Sandboxed iframe (`allow-scripts` ONLY — never `allow-same-origin`) */}
-      <div className="min-h-0 flex-1 overflow-auto bg-white dark:bg-[#0f1115]">
+      <div className="min-h-0 flex-1 orbit-native-scroll overflow-auto bg-white dark:bg-[#0f1115]">
         <iframe
           ref={iframeRef}
           key={`${artifactId}::v${version}`}

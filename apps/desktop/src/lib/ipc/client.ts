@@ -128,6 +128,16 @@ const runIdeMigration = async (
   return Array.isArray(res) ? (res as T.ExternalIdeMigrationItem[]) : [];
 };
 
+export interface InstallCliResult {
+  status?: "installed_and_added_to_path" | "already_on_path" | "installed_manual_path_required";
+  installed_path: string;
+  bin_dir: string;
+  already_on_path?: boolean;
+  added_to_path?: boolean;
+  restart_shell_required?: boolean;
+  message?: string;
+}
+
 export interface DesktopShellPrefs {
   close_to_tray: boolean;
   launch_at_login: boolean;
@@ -151,9 +161,9 @@ let mockFullscreen = false;
 
 export const orbitIpc = {
   revealMainWindow: (): Promise<void> => invokeTauriOrFallback("reveal_main_window", () => undefined),
-  installCliToPath: (): Promise<string> => invokeTauriOrFallback("install_cli_to_path", () => {
+  installCliToPath: (): Promise<InstallCliResult | string> => invokeTauriOrFallback<InstallCliResult | string>("install_cli_to_path", () => {
     mockShell.cli_on_path = true;
-    return "orbit";
+    return { status: "already_on_path", installed_path: "~/.local/bin/orbit", bin_dir: "~/.local/bin" };
   }),
   getDesktopShellPrefs: (): Promise<DesktopShellPrefs> =>
     invokeTauriOrFallback("get_desktop_shell_prefs", () => ({ ...mockShell })),

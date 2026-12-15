@@ -170,6 +170,7 @@ export function createOsc133Tracker(opts?: {
   const maxBlocks = Math.max(1, opts?.maxBlocks ?? MAX_OSC133_BLOCKS);
   const now = opts?.now ?? (() => Date.now());
   let blocks: Osc133CommandBlock[] = [];
+  let pendingExpired = false;
   let pendingPromptRow: number | null = null;
   let pendingCmdRow: number | null = null;
   let pendingCmdCol: number | null = null;
@@ -205,7 +206,10 @@ export function createOsc133Tracker(opts?: {
   const refresh = () => {
     if (promptMarker) pendingPromptRow = promptMarker.line;
     if (commandMarker) pendingCmdRow = commandMarker.line;
-    if (pendingPromptRow === -1 || pendingCmdRow === -1) resetPending();
+    if (pendingPromptRow === -1 || pendingCmdRow === -1) {
+      pendingExpired = true;
+      resetPending();
+    }
     if (!anchors.size) return;
     let changed = false;
     const refreshed = blocks.flatMap(block => {
@@ -262,6 +266,7 @@ export function createOsc133Tracker(opts?: {
       const col = Math.max(0, Math.floor(cursor.col));
 
       if (ev.kind === "A") {
+        pendingExpired = false;
         let changed = false;
         // If the previous command never emitted `133;D` before the next prompt, close it cleanly.
         if (activeBlock && activeBlock.finishedAt === null) {
@@ -280,6 +285,7 @@ export function createOsc133Tracker(opts?: {
         return changed ? blocks : null;
       }
 
+      if (pendingExpired) return null;
       if (ev.kind === "B") {
         if (pendingPromptRow === null) {
           pendingPromptRow = row;
@@ -289,11 +295,6 @@ export function createOsc133Tracker(opts?: {
         commandMarker = opts?.registerMarker?.(row);
         pendingCmdRow = row;
         pendingCmdCol = col;
-        return null;
-      }
-
-      if (pendingPromptRow === -1 || pendingCmdRow === -1) {
-        resetPending();
         return null;
       }
 
@@ -377,6 +378,7 @@ export function createOsc133Tracker(opts?: {
     reset(): void {
       anchors.forEach((_, id) => release(id));
       blocks = [];
+      pendingExpired = false;
       resetPending();
       activeBlock = null;
     },

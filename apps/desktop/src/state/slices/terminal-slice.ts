@@ -1,5 +1,7 @@
-import { canOfferDestination, matchesDestination } from "../../lib/terminal-destination.ts";
-import { pasteForReview } from "../../lib/terminal-paste.ts";
+import { isBareHomeDir } from "@/lib/projects";
+import { normalizeCommandLines, safeSingleCommand } from "@/lib/markdown-helpers";
+import { canOfferDestination, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
+import { pasteForReview, queueTerminalWrite } from "../../lib/terminal-paste.ts";
 import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
@@ -12,6 +14,7 @@ import {
 } from "../store-helpers";
 import type { OrbitStoreContext } from "../store-runtime";
 import type {
+  OrbitUiState,
   SidePanelOpenSource,
   TerminalSplitDirection,
   TerminalSplitGroup,
@@ -67,6 +70,29 @@ function pruneSplitsForClosedTab(
   return next;
 }
 
+export function terminalOwnerChanged(prev: OrbitUiState, next: OrbitUiState) {
+  if (prev.activeTerminalTabKey !== next.activeTerminalTabKey ||
+      prev.activeSidePanelTabId !== next.activeSidePanelTabId || prev.sidePanelOpen !== next.sidePanelOpen) return true;
+  if (prev.terminalTabs === next.terminalTabs) return false;
+  const active = (s: OrbitUiState) => s.terminalTabs.find(tab => tab.key === s.activeTerminalTabKey);
+  return active(prev)?.terminalId !== active(next)?.terminalId;
+}
+
+function terminalHome(snap: OrbitUiState, hostId: string) {
+  const detail = snap.hostDetails[hostId];
+  const card = snap.fleet.hosts.find(host => host.host_id === hostId);
+  const home = detail?.home_dir ?? detail?.homeDir ?? detail?.host.home_dir ?? detail?.host.homeDir ??
+    card?.home_dir ?? card?.homeDir;
+  if (home) return home;
+  // Older hosts can hide the Personal Agent's home workspace from the sidebar.
+  // Never substitute a project, drive root, or an ambiguous user's directory.
+  const candidates = new Set([
+    ...(snap.sidebarView?.projects ?? []).filter(p => p.host_id === hostId && p.is_home_workspace).map(p => p.primary_cwd),
+    ...(detail?.workspaces ?? []).filter(w => !w.is_worktree && !w.archived_at && isBareHomeDir(w.cwd)).map(w => w.cwd),
+  ].filter(path => !/^(?:~|[a-z]:)?[\\/]*$/i.test(path)));
+  return candidates.size === 1 ? candidates.values().next().value : undefined;
+}
+
 export function createTerminalSlice(ctx: OrbitStoreContext) {
   const {
     detachedTerminalIds,
@@ -87,15 +113,21 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
     };
     if (!valid()) return false;
     try {
-      if (execute) await orbitIpc.writeTerminalInput(host, id, text + "\r");
-      else if (!await pasteForReview(host, id, text, valid)) {
+      if (execute) {
+        const accepted = await queueTerminalWrite(host, id, async () => {
+          if (!valid() || !safeSingleCommand(text)) return false;
+          await orbitIpc.writeTerminalInput(host, id, text + "\r");
+          return true;
+        });
+        if (!accepted) return false;
+      } else if (!await pasteForReview(host, id, text, valid)) {
         if (valid()) notifyToast(translateGlobal("terminal.pasteUnavailable"));
         return false;
       }
       if (valid()) notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));
       return true;
     } catch (error) {
-      if (valid()) notifyToast(String(error));
+      if (valid()) notifyToast(translateGlobal("terminal.deliveryFailed", { error: String(error) }));
       return false;
     }
   }
@@ -207,13 +239,15 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       command: string,
       opts?: { execute?: boolean; hostId?: string; cwd?: string },
     ): Promise<boolean> {
-      const payload = command.replace(/\r\n/g, "\n").trim();
+      const payload = normalizeCommandLines(command).trim();
       const snap = getState();
       const hostId = opts?.hostId ?? snap.selectedHostId;
       if (!payload || !hostId || hostId !== snap.selectedHostId) return false;
       const execute = opts?.execute ?? true;
       const epoch = ctx.getInputScopeEpoch();
-      const expectedCwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
+      if (execute && !safeSingleCommand(command)) return false;
+      const cwd = opts?.cwd || snap.selectedWorkspaceCwd || "~";
+      const expectedCwd = cwd.startsWith("~") ? resolveTerminalCwd(cwd, terminalHome(snap, hostId)) : cwd;
       const active = snap.terminalTabs.find(tab => tab.key === snap.activeTerminalTabKey);
       ctx.actions.openTerminalTab({ spawnIfEmpty: false });
       if (active?.terminalId && matchesDestination(active, hostId, active.terminalId, expectedCwd)) {
@@ -296,7 +330,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
       const snap = getState();
       const tab = snap.terminalTabs.find(t => t.key === tabKey && t.terminalId === terminalId);
-      if (!tab || !terminalId) return;
+      if (!tab || !terminalId || tab.hostId !== hostId) return;
       for (const [requestId, cmd] of pendingCommands) {
         if (ctx.getInputScopeEpoch() !== cmd.epoch || snap.selectedHostId !== cmd.hostId || now - cmd.requestedAtMs > PENDING_CMD_TTL_MS) {
           pendingCommands.delete(requestId);

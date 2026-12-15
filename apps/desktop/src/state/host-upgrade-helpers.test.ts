@@ -132,3 +132,19 @@ it("shows localized Windows installer text at the coordinator's 95% done event",
     assert.equal(status(0.95, false), status(0.8, true));
   }
 });
+
+it("rejects cached reconnects but accepts a matching post-dispatch revision without observing downtime", async () => {
+  for (const missed of [true, false]) {
+    let polls = 0;
+    const result = await pollHostReconnectedVersion({
+      fromVersion: "2.0.0", fromRevision: 5, targetVersion: "2.0.0", compareSemver,
+      triggerReconnect: async () => {}, sleep: async () => {}, maxAttempts: 2,
+      readHostSnapshot: async () => {
+        polls++;
+        return { online: missed || polls > 1, revision: missed ? 4 + polls : 5, version: "2.0.0" };
+      },
+    });
+    assert.equal(result.online, missed);
+    assert.equal(polls, 2);
+  }
+});

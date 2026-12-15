@@ -1,4 +1,10 @@
-import { hostPathKey } from "./host-path.ts";
+import { hostPathKey, isAbsoluteHostPath, slashPath } from "./host-path.ts";
+
+export function resolveTerminalCwd(cwd: string, home?: string | null) {
+  if (!/^~(?:[\\/]|$)/.test(cwd) || !home || !isAbsoluteHostPath(home)) return cwd;
+  const suffix = slashPath(cwd).slice(2);
+  return suffix ? slashPath(home).replace(/\/$/, "") + "/" + suffix : home;
+}
 
 type Destination = { hostId: string; terminalId: string | null; cwd: string };
 

@@ -1035,7 +1035,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         const reqId = await orbitIpc.askSideQuestion(
           {
             hostId,
-            agentId: currentAgent?.agent_id ?? null,
+            agentId: isDraft ? null : targetAgentId,
             cwd,
             threadKey,
             provider,

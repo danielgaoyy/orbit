@@ -1621,3 +1621,20 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 共享代码构建 |
 
 两端已构建基准版本。忽略多余空行后，移出函数与原文一致。Desktop TypeScript 和 Store、侧栏 38 项测试通过。取消与终态、缺失父摘要、过期异步回包待独立复现。
+
+## 接手批次七十八 · 主机摘要未就绪时保留侧提问的父会话
+
+已有目标会话的标签可以比主机摘要和 Stage 缓存更早打开。原先从摘要反取请求 ID，摘要缺失时向服务端发出草稿请求。现在明确沿用目标会话，只有草稿发送空父 ID。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `fce7c548671ae8f2d4cd8e24aa43156895ce0c1a` | 790–817、831–859、1033–1053 | 目标与摘要 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `9c8b48193e822648dc480a963b9fdae593e065ae` | 1033–1053 | 提交载荷 |
+| `apps/desktop/src/state/side-question.test.ts` | `0dd8023bcd6d82322219a2216f8d36fa804bd21c` | 1–77 | 独立 Store、模拟 IPC 与缺失摘要对照 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `b658d7fcea703c6439bdaf9b9bc447bcf827e1e4` | 1–100、114–154 | 既有 Vite 测试模式 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 3334–3414 | 转发指定的会话 ID |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `8156b3c113b15a14531159fac1513e9acdaf74f9` | 10198–10260 | 直接使用已选 ID，取消与注册顺序 |
+| `apps/android/app/src/main/java/dev/orbit/android/store/OrbitAndroidStore.kt` | `c39e6f847d3df7919485a861496226815de67f56` | 6281–6334 | 会话 ID、终态与取消 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitSideQuestionStore.ets` | `a6bb45fcab8a81adfd284fa1e4c2c3eec75f3a6e` | 1611–1669 | 异步 ID 与所属作用域 |
+
+修复前用例收到 null，期望 a1。修复后 TypeScript 与新用例通过，包括尾部空格目录、线程键和真正的草稿。未改移动端和协议。

@@ -367,3 +367,37 @@ it("prewarms the complete IPv6 host ID for both sessions and drafts", async (t) 
   assert.deepEqual(warm.mock.calls.map(({ arguments: [p] }) => [p.hostId, p.agentId, p.threadKey]),
     [[hostId, "a1", "t1"], [hostId, null, "t1"]]);
 });
+
+it("uses the same model options for prewarming and asking, preserving explicit defaults", async (t) => {
+  const store = setup();
+  store.setState((s) => ({
+    ...s, draftAcpAgentId: "inherited", draftModels: { ...s.draftModels, acp: "inherited" },
+    draftFastMode: true, draftEffort: "high",
+  }));
+  const warm = t.mock.method(orbitIpc, "warmSideSession");
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+  store.setSideQuestionModelOverride({ provider: "acp", model: null, acpAgentId: "custom", fastMode: false }, scope);
+  await store.submit();
+  for (const request of [warm.mock.calls[0].arguments[0], ask.mock.calls[0].arguments[0]]) {
+    assert.equal(request.provider, "acp");
+    assert.equal(request.model, null);
+    assert.equal(request.acpAgentId, "custom");
+    assert.equal(request.effort, null);
+    assert.equal(request.fastMode, false);
+  }
+  await store.warmSideQuestionSession(scope, { ...target, acpAgentId: null, model: "specific", fastMode: null });
+  const [custom] = warm.mock.calls[1].arguments;
+  assert.equal(custom.model, "specific");
+  assert.equal(custom.acpAgentId, null);
+  assert.equal(custom.fastMode, null);
+
+  await store.submitSideQuestion("from composer", {
+    ...target, isDraftNewSession: true, agentId: null, workspaceCwd: "/draft",
+    draftProvider: "acp", draftModels: { acp: "captured" }, draftAcpAgentId: null,
+  });
+  const [draft] = ask.mock.calls[1].arguments;
+  assert.equal(draft.model, "captured");
+  assert.equal(draft.acpAgentId, null);
+  assert.equal(draft.fastMode, true);
+  assert.equal(draft.effort, "high");
+});

@@ -44,6 +44,28 @@ import type {
   WindowedAgentStageView,
 } from "./store-types";
 
+export interface SideQuestionTarget {
+  hostId: string;
+  agentId: string | null;
+  cwd: string;
+  threadKey?: string | null;
+}
+
+export type SideQuestionWarmTarget = SideQuestionTarget & Partial<SideQuestionModelOverride>;
+
+export interface SideQuestionSubmission {
+  hostId: string;
+  scopeKey?: string;
+  threadKey?: string | null;
+  isDraftNewSession: boolean;
+  agentId: string | null;
+  workspaceCwd: string;
+  draftProvider?: ProviderKind;
+  draftAcpAgentId?: string | null;
+  draftModels?: Partial<Record<ProviderKind, string | null>>;
+  forceFreshFork?: boolean;
+}
+
 /**
  * Compile-time checked subset of `orbitActions` invoked across slice boundaries.
  * Decouples individual domain slices from `orbit-store.ts` with zero circular imports.
@@ -295,36 +317,16 @@ export interface OrbitCrossSliceActions {
   }): { tabId: string; threadKey: string | null; scopeKey: string };
   hydrateSideQuestionThread(
     scopeOverride?: string,
-    targetOverride?: {
-      hostId: string;
-      agentId: string | null;
-      cwd: string;
-      threadKey?: string | null;
-    },
+    targetOverride?: SideQuestionTarget,
   ): Promise<void>;
   warmSideQuestionSession(
     scopeOverride?: string,
-    targetOverride?: {
-      hostId: string;
-      agentId: string | null;
-      cwd: string;
-      threadKey?: string | null;
-      provider?: ProviderKind;
-      acpAgentId?: string | null;
-      model?: string | null;
-      effort?: ReasoningEffort | null;
-      fastMode?: boolean | null;
-    },
+    targetOverride?: SideQuestionWarmTarget,
   ): Promise<void>;
   resetSideQuestionThread(
     clearHistory: boolean,
     scopeOverride?: string,
-    targetOverride?: {
-      hostId: string;
-      agentId: string | null;
-      cwd: string;
-      threadKey?: string | null;
-    },
+    targetOverride?: SideQuestionTarget,
   ): Promise<void>;
   promoteSideQuestionToSession(opts?: {
     scopeOverride?: string;
@@ -353,18 +355,7 @@ export interface OrbitCrossSliceActions {
   ): void;
   submitSideQuestion(
     rawQuestion?: string,
-    targetOverride?: {
-      hostId: string;
-      scopeKey?: string;
-      threadKey?: string | null;
-      isDraftNewSession: boolean;
-      agentId: string | null;
-      workspaceCwd: string;
-      draftProvider?: ProviderKind;
-      draftAcpAgentId?: string | null;
-      draftModels?: Partial<Record<ProviderKind, string | null>>;
-      forceFreshFork?: boolean;
-    },
+    targetOverride?: SideQuestionSubmission,
   ): Promise<void>;
   openProviderSubagentTimeline(
     hostId: string,

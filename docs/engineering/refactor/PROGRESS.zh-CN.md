@@ -1748,3 +1748,19 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 1540–1547、2544–2548 | 创建与派生会话 ID 形状 |
 
 原实现仅草稿命中，修复后两个请求均保留完整主机和线程。侧提问、侧栏与状态模块 55 项通过。持久化实机升级验证待办。
+
+## 接手批次八十七 · 合并提问和预热的模型解析
+
+将模型设置的优先顺序集中到同一函数，沿用预热显式参数、线程配置、父会话和草稿的次序。跨模块声明和实现复用目标类型，区分省略参数、显式 null 与 false。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `b3b5344a7502dd7de28c1cc0a8d2eaaabd9af66b` | 35–88、434–482、809–884 | 原预热与发送参数 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `3dbf6a45a772918ba9591fd5c7795ff040248ff1` | 25–116、350–355、453–465、620–622、784–788、819–828 | 统一模型解析与调用 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` | 1–51、287–368 | 重复定义的跨模块入参 |
+| `apps/desktop/src/state/store-runtime.ts` | `b0bfe77438584f2db7e4b760bf30079a669f386a` | 47–68、318–330、356–359 | 共享目标及发送参数类型 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `d3fcb180c3d16651c4cf82b4d25352df22feb2b4` | 1839–1857、2407–2428 | 两条 /btw 入口的草稿快照 |
+| `apps/desktop/src/state/store-types.ts` | `1b751553fe068c0532fd4d5a3ac057b031ed5203` | 434–455 | 可选模型和缓存字段 |
+| `apps/desktop/src/state/side-question.test.ts` | `45afdb3e09b7547da1b5503c2ce586f35b171a13` | 371–403 | 显式默认值、预热覆盖与草稿快照 |
+
+重构前后侧提问 18 项通过，Desktop TypeScript 通过。生产代码净少 66 行。模型菜单仍可显示服务端实际使用的模型。

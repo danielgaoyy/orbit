@@ -2,8 +2,6 @@ import { t } from "@/lib/i18n";
 import {
   formatProviderLabel,
   orbitIpc,
-  type ProviderKind,
-  type ReasoningEffort,
   type SideQuestionAttachment,
   type SideQuestionEntryView,
   type SideQuestionQuote,
@@ -22,7 +20,12 @@ import {
   sideQuestionTabStateKey,
 } from "../side-panel-scope";
 import { composerScopeKey, sideQuestionScopeKey } from "../store-helpers";
-import type { OrbitStoreContext } from "../store-runtime";
+import type {
+  OrbitStoreContext,
+  SideQuestionSubmission,
+  SideQuestionTarget,
+  SideQuestionWarmTarget,
+} from "../store-runtime";
 import type {
   OrbitUiState,
   SidePanelOpenSource,
@@ -39,13 +42,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
 
   function resolveSideTarget(
     scopeOverride?: string,
-    targetOverride?: {
-      hostId?: string;
-      agentId?: string | null;
-      cwd?: string;
-      isDraftNewSession?: boolean;
-      threadKey?: string | null;
-    },
+    targetOverride?: Partial<SideQuestionTarget> & { isDraftNewSession?: boolean },
   ) {
     const snap = getState();
     const parsedOverride = scopeOverride ? parseSideQuestionStateScopeKey(scopeOverride) : null;
@@ -88,6 +85,33 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       ? snap.fleet.hosts.find((h) => h.host_id === hostId) ?? detail?.host ?? null
       : null;
     return { snap, hostId, isDraft, agentId, cwd, baseScope, threadKey, scope, detail, currentAgent, hostCard };
+  }
+
+  function resolveSideModel(
+    { snap, scope, currentAgent }: ReturnType<typeof resolveSideTarget>,
+    options: { warm?: SideQuestionWarmTarget; submission?: SideQuestionSubmission },
+  ) {
+    const { warm, submission } = options;
+    const override = snap.sideQuestionModelOverrideByScope[scope];
+    const provider = warm?.provider ?? override?.provider ?? currentAgent?.provider ??
+      submission?.draftProvider ?? snap.draftProvider;
+    const draftAcp = submission?.draftAcpAgentId === undefined
+      ? snap.draftAcpAgentId
+      : submission.draftAcpAgentId;
+    const defaults = override ?? {
+      acpAgentId: currentAgent?.acp_agent_id ?? draftAcp,
+      model: currentAgent?.model ?? (submission?.draftModels ?? snap.draftModels)[provider],
+      effort: currentAgent?.effort ?? snap.draftEffort,
+      fastMode: currentAgent?.fast_mode ?? snap.draftFastMode,
+    };
+    // null explicitly requests the provider default. Only undefined inherits.
+    const {
+      acpAgentId = defaults.acpAgentId ?? null,
+      model = defaults.model ?? null,
+      effort = defaults.effort ?? null,
+      fastMode = defaults.fastMode ?? null,
+    } = warm ?? {};
+    return { provider, acpAgentId, model, effort, fastMode };
   }
 
   // Legacy hosts need a client-side snapshot of the turns preceding this question.
@@ -325,12 +349,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
 
     async hydrateSideQuestionThread(
       scopeOverride?: string,
-      targetOverride?: {
-        hostId: string;
-        agentId: string | null;
-        cwd: string;
-        threadKey?: string | null;
-      },
+      targetOverride?: SideQuestionTarget,
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       if (!resolved.hostId || !resolved.hostCard?.supports_rich_side_sessions) return;
@@ -433,54 +452,15 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
 
     async warmSideQuestionSession(
       scopeOverride?: string,
-      targetOverride?: {
-        hostId: string;
-        agentId: string | null;
-        cwd: string;
-        threadKey?: string | null;
-        provider?: ProviderKind;
-        acpAgentId?: string | null;
-        model?: string | null;
-        effort?: ReasoningEffort | null;
-        fastMode?: boolean | null;
-      },
+      targetOverride?: SideQuestionWarmTarget,
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       if (!resolved.hostId || !resolved.hostCard?.supports_rich_side_sessions) return;
       const conn = resolved.hostCard.connection_state;
       if (conn !== "online_direct" && conn !== "online_relay") return;
 
-      const override = resolved.snap.sideQuestionModelOverrideByScope[resolved.scope] ?? null;
-      const provider =
-        targetOverride?.provider ??
-        override?.provider ??
-        resolved.currentAgent?.provider ??
-        resolved.snap.draftProvider;
-      const acpAgentId =
-        targetOverride?.acpAgentId !== undefined
-          ? targetOverride.acpAgentId
-          : override
-            ? (override.acpAgentId ?? null)
-            : (resolved.currentAgent?.acp_agent_id ?? resolved.snap.draftAcpAgentId ?? null);
-      const model =
-        targetOverride?.model !== undefined
-          ? targetOverride.model
-          : override
-            ? override.model
-            : (resolved.currentAgent?.model ?? resolved.snap.draftModels[provider] ?? null);
-      const effort =
-        targetOverride?.effort !== undefined
-          ? targetOverride.effort
-          : override
-            ? (override.effort ?? null)
-            : (resolved.currentAgent?.effort ?? resolved.snap.draftEffort ?? null);
-      const fastMode =
-        targetOverride?.fastMode !== undefined
-          ? targetOverride.fastMode
-          : override
-            ? (override.fastMode ?? null)
-            : (resolved.currentAgent?.fast_mode ?? resolved.snap.draftFastMode ?? null);
-
+      const { provider, acpAgentId, model, effort, fastMode } =
+        resolveSideModel(resolved, { warm: targetOverride });
       const { scope, cwd } = resolved;
       const key = JSON.stringify([cwd, provider, acpAgentId, model, effort, fastMode]);
       const at = Date.now();
@@ -637,12 +617,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     async resetSideQuestionThread(
       clearHistory: boolean,
       scopeOverride?: string,
-      targetOverride?: {
-        hostId: string;
-        agentId: string | null;
-        cwd: string;
-        threadKey?: string | null;
-      },
+      targetOverride?: SideQuestionTarget,
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       const scope = resolved.scope;
@@ -808,18 +783,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
 
     async submitSideQuestion(
       rawQuestion?: string,
-      targetOverride?: {
-        hostId: string;
-        scopeKey?: string;
-        threadKey?: string | null;
-        isDraftNewSession: boolean;
-        agentId: string | null;
-        workspaceCwd: string;
-        draftProvider?: ProviderKind;
-        draftAcpAgentId?: string | null;
-        draftModels?: Partial<Record<ProviderKind, string | null>>;
-        forceFreshFork?: boolean;
-      },
+      targetOverride?: SideQuestionSubmission,
     ): Promise<void> {
       const resolved = resolveSideTarget(targetOverride?.scopeKey, targetOverride && {
         hostId: targetOverride.hostId,
@@ -853,31 +817,10 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         targetOverride?.forceFreshFork ?? Boolean(threadKey && isFirstTurnInThread);
 
       const supportsRichSide = Boolean(resolved.hostCard?.supports_rich_side_sessions);
-      const modelOverride = snap.sideQuestionModelOverrideByScope[scope] ?? null;
-      const provider =
-        modelOverride?.provider ??
-        currentAgent?.provider ??
-        targetOverride?.draftProvider ??
-        snap.draftProvider;
-      const draftModels = targetOverride?.draftModels ?? snap.draftModels;
-      const draftAcpAgentId =
-        targetOverride?.draftAcpAgentId !== undefined
-          ? targetOverride.draftAcpAgentId
-          : snap.draftAcpAgentId;
-      const acpAgentId = modelOverride
-        ? (modelOverride.acpAgentId ?? null)
-        : (currentAgent?.acp_agent_id ?? draftAcpAgentId ?? null);
-      const model = modelOverride
-        ? modelOverride.model
-        : (currentAgent?.model ?? draftModels[provider] ?? null);
-      const effort = modelOverride
-        ? (modelOverride.effort ?? null)
-        : (currentAgent?.effort ?? snap.draftEffort ?? null);
-      const fastMode = modelOverride
-        ? (modelOverride.fastMode ?? null)
-        : (currentAgent?.fast_mode ?? snap.draftFastMode ?? null);
+      const { provider, acpAgentId, model, effort, fastMode } =
+        resolveSideModel(resolved, { submission: targetOverride });
       const providerLabel =
-        !modelOverride && currentAgent?.provider_label
+        !snap.sideQuestionModelOverrideByScope[scope] && currentAgent?.provider_label
           ? currentAgent.provider_label
           : provider === "acp"
             ? (acpAgentId ?? formatProviderLabel("acp"))

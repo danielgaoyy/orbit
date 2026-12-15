@@ -2094,3 +2094,15 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/connected_hosts/link.rs` | `aa538eb39d245bfde4c3534b4bc25ed73e2fcfc4` | 229–237、248–307 | 队列占满下的回复和断开、正常心跳与写端关闭回归 |
 
 新用例修复前 1 秒超时，修复后 `connected_hosts::` 四线程 20 项通过，`git diff --check` 通过。生产路径净增 2 行，测试 +60 行。未在实机测量弱网下的心跳和重连。
+
+## 接手批次一百零五 · 关闭管理器后停止后台重连
+
+以无可用端点的主机进入重试退避，丢弃最后一个外部管理器引用。旧版弱引用仍能升级，连接任务一直保留管理器及存储。后台任务改用 Weak 引用，在更新状态或首次确认主机时临时取得所有者。拨号、在线等待及退避期间只持有任务需要的数据。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `aa538eb39d245bfde4c3534b4bc25ed73e2fcfc4` | 18–57、78–85、106–119、154–185 | 连接循环和状态更新的引用期限 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `16a8f29f8a74b2f223af193ff038e45b3ab34d4a` | 3、29–58、90–100、121–134、169–205 | 连接任务弱引用及短时访问 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `7390d54b72a4e13414f7a86e1db6f18f5a11f16a` | 148–205 | 共用主机记录，在第一次连接失败进入退避时检查管理器释放 |
+
+新用例原先在弱引用升级断言失败，修改后 `connected_hosts::` 四线程 21 项通过，`git diff --check` 通过。运行时净增 20 行，测试净增 29 行。管理器释放不等价于进程驻留内存测量。

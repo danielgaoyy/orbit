@@ -1,6 +1,6 @@
 //! Persistent peer connections, status updates and inbound events.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -30,20 +30,32 @@ impl ConnectedHostsManager {
             abort_handle: None,
         };
         if row.enabled {
-            let this = Arc::clone(self);
-            let task = tokio::spawn(this.run_host_connection_loop(row, pending_rpcs));
+            let connection = LinkTask {
+                manager: Arc::downgrade(self),
+                self_host_id: self.self_host_id.clone(),
+                remote_events_tx: self.remote_events_tx.clone(),
+                pending_rpcs,
+            };
+            let task = tokio::spawn(connection.run(row));
             link.status = ConnectedHostStatus::Connecting;
             link.abort_handle = Some(task.abort_handle());
         }
         // Publish the replacement before the new task can report a state change.
         links.insert(registration_id, link);
     }
+}
 
-    async fn run_host_connection_loop(
-        self: Arc<Self>,
-        mut row: StoredConnectedHost,
-        pending_rpcs: Arc<PendingRpcs>,
-    ) {
+// The manager owns the task's abort handle. Do not retain it while dialing,
+// waiting for traffic or backing off between attempts.
+struct LinkTask {
+    manager: Weak<ConnectedHostsManager>,
+    self_host_id: String,
+    remote_events_tx: broadcast::Sender<RemoteHostEvent>,
+    pending_rpcs: Arc<PendingRpcs>,
+}
+
+impl LinkTask {
+    async fn run(self, mut row: StoredConnectedHost) {
         let mut backoff_secs = 1u64;
         loop {
             self.set_link_state(
@@ -78,7 +90,10 @@ impl ConnectedHostsManager {
                     }
                     if row.host_id.is_none() {
                         row.host_id = Some(host_info.host_id.clone());
-                        let _ = self
+                        let Some(manager) = self.manager.upgrade() else {
+                            return;
+                        };
+                        let _ = manager
                             .store
                             .pin_connected_host_id(&row.registration_id, &host_info.host_id);
                     }
@@ -106,13 +121,13 @@ impl ConnectedHostsManager {
                         &remote_host_id,
                         &tx,
                         rx,
-                        &pending_rpcs,
+                        &self.pending_rpcs,
                         &self.remote_events_tx,
                     )
                     .await;
 
                     // Drain failed RPC waiters on disconnect
-                    pending_rpcs.clear();
+                    self.pending_rpcs.clear();
                     let _ = self
                         .remote_events_tx
                         .send(RemoteHostEvent::HostDisconnected {
@@ -154,8 +169,11 @@ impl ConnectedHostsManager {
         remote_info: Option<HostInfo>,
         tx: Option<mpsc::Sender<WireMessage>>,
     ) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
         {
-            let mut links = self.links.write().await;
+            let mut links = manager.links.write().await;
             if let Some(link) = links.get_mut(registration_id) {
                 link.status = status;
                 link.last_error = last_error;
@@ -166,7 +184,7 @@ impl ConnectedHostsManager {
                 link.tx = tx;
             }
         }
-        if let Ok(Some(mut row)) = self.store.get_connected_host(registration_id) {
+        if let Ok(Some(mut row)) = manager.store.get_connected_host(registration_id) {
             if let Some(ref info) = remote_info {
                 let next_hostname = Some(info.hostname.clone()).filter(|s| !s.is_empty());
                 if row.cached_hostname != next_hostname
@@ -174,12 +192,14 @@ impl ConnectedHostsManager {
                 {
                     row.cached_hostname = next_hostname;
                     row.cached_providers = info.available_providers.clone();
-                    let _ = self.store.upsert_connected_host(&row);
+                    let _ = manager.store.upsert_connected_host(&row);
                 }
             }
-            let links = self.links.read().await;
+            let links = manager.links.read().await;
             let summary = build_summary(&row, links.get(registration_id));
-            let _ = self.status_updates_tx.send((row.mesh_id.clone(), summary));
+            let _ = manager
+                .status_updates_tx
+                .send((row.mesh_id.clone(), summary));
         }
     }
 }

@@ -146,31 +146,60 @@ async fn closing_the_writer_or_timing_out_a_reply_releases_the_waiter() {
     assert_eq!(pending.len(), 0);
 }
 
+fn saved_peer() -> StoredConnectedHost {
+    let now = Utc::now();
+    StoredConnectedHost {
+        registration_id: "registration".into(),
+        mesh_id: "mesh".into(),
+        host_id: Some("peer".into()),
+        label: "Peer".into(),
+        daemon_pubkey_b64: "pk_peer".into(),
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        pairing_secret: String::new(),
+        token_id: None,
+        ssh_alias: None,
+        remote_daemon_port: None,
+        cached_hostname: None,
+        cached_providers: Vec::new(),
+        updated_at_ms: 100,
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn reconnect_backoff_releases_the_manager_after_shutdown() {
+    let (_dir, manager, _rx) = online_peer().await;
+    manager
+        .store
+        .upsert_connected_host(&saved_peer())
+        .expect("persist");
+    let mut statuses = manager.status_updates_tx.subscribe();
+    manager.start_all().await;
+    // The test peer has no endpoints. Wait for the first failed attempt.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok((_, peer)) = statuses.recv().await {
+            if peer.status == ConnectedHostStatus::Error {
+                return;
+            }
+        }
+        panic!("no status update");
+    })
+    .await
+    .expect("enter backoff");
+    let owner = Arc::downgrade(&manager);
+    drop(manager);
+    assert!(owner.upgrade().is_none(), "retry task retained the manager");
+}
+
 #[tokio::test]
 async fn disabling_a_link_fails_sent_and_queued_calls_without_waiting_for_timeout() {
     let (_dir, manager, mut rx) = online_peer().await;
-    let now = Utc::now();
     manager
         .store
-        .upsert_connected_host(&StoredConnectedHost {
-            registration_id: "registration".into(),
-            mesh_id: "mesh".into(),
-            host_id: Some("peer".into()),
-            label: "Peer".into(),
-            daemon_pubkey_b64: "pk_peer".into(),
-            direct_endpoints: Vec::new(),
-            relay_url: None,
-            pairing_secret: String::new(),
-            token_id: None,
-            ssh_alias: None,
-            remote_daemon_port: None,
-            cached_hostname: None,
-            cached_providers: Vec::new(),
-            updated_at_ms: 100,
-            enabled: true,
-            created_at: now,
-            updated_at: now,
-        })
+        .upsert_connected_host(&saved_peer())
         .expect("persist peer");
     let id = Uuid::new_v4();
     let mut sent = Box::pin(list_models(&manager, id, Duration::from_secs(30)));

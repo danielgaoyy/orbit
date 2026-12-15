@@ -2242,3 +2242,17 @@ Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、
 | `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 1–68 | 原模块与公开类型的导出范围 |
 
 `cmp` 核对移动前后 220 行一致。`cargo test --locked -p orbit-store --lib -- --test-threads=4` 的 124 项全部通过，含旧表冷升级、重复打开和主机登记保存。编排其他读写和上层 E2E 待续。
+
+## 接手批次一百一十五 · 网格登记与删除记录归到同一模块
+
+主机登记、删除时间和网格令牌共用网格作用域，连同各自行映射移入 mesh.rs。现有调用继续从 crate 根或 orchestration 使用相同公开类型。保留按注册 ID 更新、按网格隔离和删除时间取最大值的查询，原跨表流程测试整体移入 mesh/tests.rs。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 38–114、1464–1910、2803–2854、3270–3486 | 基线表记录、主机和网格操作、解析及生命周期用例 |
+| `crates/orbit-store/src/orchestration.rs` | `805ffacb7a297efe56ecf2f7cc4a720839d291b8` | 42–118、1247–1713、2607–2657、3074–3338 | 含新增缓存更新和回归的迁移前区段 |
+| `crates/orbit-store/src/orchestration.rs` | `36eace31eec9e6e494afcdff7ebcb26fef8c282f` | 1–30 | 模块入口和类型再导出 |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `59ac664a0711ab6137dca6bd4ef43c36d15afe8c` | 1–613 | 类型、方法、行映射和模块连接 |
+| `crates/orbit-store/src/orchestration/mesh/tests.rs` | `5916103a33ab06542bc9d6b260fc24dc6d2997d3` | 1–268 | 缓存竞争和作用域、删除时间及计划作用域往返 |
+
+Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测试仅去掉一层缩进。Store 124 项全部通过。五条主机查询和四条令牌查询中的重复列清单待收敛。

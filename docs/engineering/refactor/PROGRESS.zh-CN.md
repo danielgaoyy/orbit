@@ -1257,3 +1257,14 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session/claude.rs` | `0c0bfa79cc1d57300d358385d1005d62a0442fbb` | 1–30 | 拆分后的模块依赖与可见性 |
 
 原始 `side_session.rs` 全 3,930 行已逐段读完。四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过，含原有 Claude 进度与静默超时的子进程测试。
+
+## 接手批次六十二 · ACP 侧会话
+
+把 ACP 启动、能力探测、fork 与新建会话、NDJSON 回包和权限逻辑归到 `side_session/acp.rs`。Antigravity 启动锁随 ACP 握手移入，覆盖同一段启动流程。保留权限映射和不支持的 RPC 的公开路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/side_session.rs` | `a9fb18155c6daf0d1f7042a89935c6a5e98b354b` | 2286–3050、3446–3482 | ACP 从能力探测到回包，以及权限映射断言 |
+| `crates/orbit-providers/src/side_session/acp.rs` | `255700de708aa981c49e79c37b79d6ada22c104b` | 1–32、806–851 | 迁移后依赖、回包末尾和测试 |
+
+四线程侧会话测试 15 项和 Provider 全目标严格 Clippy 通过。

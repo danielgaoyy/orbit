@@ -1392,3 +1392,23 @@ Daemon 的 `side_` 筛选 13 项通过，全目标严格 Clippy 通过。新增�
 | `crates/orbit-daemon/src/side_context.rs` | `8cd5591dc9266d252c0cf806ecb58e58f8e1f7e2` | 563–644 | 仅新工作进程使用历史问答 |
 
 Store 122 项、Daemon 的 `side_` 14 项、两包全目标严格 Clippy 通过。Linux x86_64 Rust 1.100.1 release 单核内存 SQLite 对照，采用 Store 读写测试夹具，每条包含 4,096 字节回答、1,024 字节思考和一条读取步骤。各预热 10 次，交替先后顺序各 100 次，按升序第 50、95、99 个样本报告纳秒。完整读取加克隆与只读 ID 在 1 条时为 30,035 / 34,569 / 222,910 → 3,807 / 4,051 / 11,454。8 条时为 64,314 / 114,089 / 689,643 → 3,903 / 6,301 / 8,316。64 条时为 346,450 / 940,943 / 1,108,360 → 5,788 / 10,065 / 15,920。只测 Store 读取和取得结果，不含进程、模型响应和网络。原始数据与复算程序保存在本机 `/tmp/slim-orbit-evidence/daemon-side-metrics/`。
+
+## 接手批次七十二 · 断开连接时注销进行中的追问
+
+用隔离的模拟 Pi 子进程收到部分文本后销毁请求，旧实现仍能通过同一 ID 取消工作进程。取消登记现在由运行中的请求持有，在完成、出错或被丢弃时同步清理。显式取消消费同一登记，重复取消不会再次向进程发信号。移除 RPC 退出后异步发送取消的任务。登记表的同步锁只保护短操作，不跨等待点。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `340ce3e0be74cdf15048e2add579ce21041058a0` | 127、157、283–292、552–580 | 原先只在正常等到结果后移除登记 |
+| `crates/orbit-daemon/src/side_session.rs` | `c7a4c9742023b7d075535482baa8d15860bd3c20` | 121–161、185–191、313–323、584–611 | 登记、身份校验、显式取消与退出清理 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 941–1027 | 原先独立的断线取消任务 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `f2ccc5b38bb801802688d2cfb66ffea5857dd511` | 941–995、997–1048 | 保活、事件和终止消息 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `f084fede80096f2199de47eddb663432968f8ce5` | 1110–1143、1539–1588 | 编排器初始化和可执行文件选择 |
+| `crates/orbit-daemon/src/manager/permissions.rs` | `cf42926c2d4b821212f8da94ef81ccbda8136f11` | 42–83 | 同步退出清理模式 |
+| `crates/orbit-daemon/src/hooks.rs` | `c897c62cf9c2b9914926909f19220851e01bdda9` | 54–101 | 登记表清理模式 |
+| `crates/orbit-daemon/src/goals.rs` | `c39776e73e32bab8e9c651095bd440b2267d4ff9` | 618–670 | 任务退出的清理顺序 |
+| `crates/orbit-providers/src/side_session/pi.rs` | `5b837b6cae58448218cf41df9ced213162a4294b` | 1–66、77–117、124–162、266–342 | Pi 收发、取消与复用夹具 |
+| `crates/orbit-providers/src/lib.rs` | `403a198dd33f82d0e48a03cab56db31f3983a281` | 435–466 | 测试进程内可执行文件覆盖 |
+| `crates/orbit-daemon/tests/side_turns.rs` | `4e68282a2e6114c27ddb90e0c574614c1a4ff08c` | 1–148 | 首段文本后丢弃请求、显式取消、重复取消和同线程复用 |
+
+Linux 上修复前失败于 `dropped turn is still registered`。修复后 `cargo test --locked -p orbit-daemon --test side_turns` 和严格 Clippy 通过。测试验证服务端请求、事件及子进程交互，未模拟整条网络连接或真机断网。

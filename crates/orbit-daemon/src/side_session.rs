@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -124,10 +124,41 @@ pub struct SideSessionManager {
     spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     shared_codex: RwLock<Option<Arc<SharedCodexSideServer>>>,
     shared_codex_init: AsyncMutex<()>,
-    in_flight: AsyncMutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
+    in_flight: Mutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
+}
+
+/// End the registration before the next question can acquire this worker's turn lock.
+/// Dropping the RPC also drops the running future, so cleanup must not require another poll.
+struct InFlightTurn<'a> {
+    manager: &'a SideSessionManager,
+    request_id: Uuid,
+    handle: &'a Arc<WarmSideSessionHandle>,
+    completed: bool,
+}
+
+impl Drop for InFlightTurn<'_> {
+    fn drop(&mut self) {
+        let mut active = self.manager.active_turns();
+        if active
+            .get(&self.request_id)
+            .is_some_and(|h| Arc::ptr_eq(h, self.handle))
+        {
+            active.remove(&self.request_id);
+            drop(active);
+            if !self.completed {
+                self.handle.cancel_active();
+            }
+        }
+    }
 }
 
 impl SideSessionManager {
+    fn active_turns(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<WarmSideSessionHandle>>> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn new(
         home_dir: PathBuf,
         store: Arc<OrbitStore>,
@@ -154,7 +185,7 @@ impl SideSessionManager {
             spawn_locks: AsyncMutex::new(HashMap::new()),
             shared_codex: RwLock::new(None),
             shared_codex_init: AsyncMutex::new(()),
-            in_flight: AsyncMutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
         });
         Self::spawn_idle_reaper(Arc::downgrade(&mgr));
         mgr
@@ -281,8 +312,9 @@ impl SideSessionManager {
 
     /// Real end-to-end cancellation of an active `/btw` turn (stops upstream provider immediately).
     pub async fn cancel_request(&self, target_request_id: Uuid) -> bool {
-        let handle = self.in_flight.lock().await.get(&target_request_id).cloned();
-        if let Some(h) = handle {
+        // Consume the registration so a subsequent disconnect cannot cancel the next turn.
+        let mut active = self.active_turns();
+        if let Some(h) = active.remove(&target_request_id) {
             h.cancel_active();
             true
         } else {
@@ -549,14 +581,16 @@ impl SideSessionManager {
             .map(|a| crate::expand_host_path(&a.path))
             .collect();
 
-        // Register in-flight request handle so `CancelSideQuestion` can interrupt immediately.
-        self.in_flight
-            .lock()
-            .await
-            .insert(params.request_id, Arc::clone(&handle));
-
         let (turn_ev_tx, turn_ev_rx) = mpsc::unbounded_channel();
         let run = async {
+            self.active_turns()
+                .insert(params.request_id, Arc::clone(&handle));
+            let mut active = InFlightTurn {
+                manager: self,
+                request_id: params.request_id,
+                handle: &handle,
+                completed: false,
+            };
             let turn_res = handle
                 .run_turn(
                     WarmSideTurnRequest {
@@ -573,7 +607,7 @@ impl SideSessionManager {
                 )
                 .await;
 
-            self.in_flight.lock().await.remove(&params.request_id);
+            active.completed = true;
             turn_res
         };
         // The worker runs on its own task. Drain the event channel before finalizing history.

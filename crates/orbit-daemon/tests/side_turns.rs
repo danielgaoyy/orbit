@@ -1,0 +1,148 @@
+//! Keep the process-wide Pi executable override isolated from other daemon tests.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use orbit_daemon::hooks::HooksEngine;
+use orbit_daemon::keep_awake::KeepAwakeManager;
+use orbit_daemon::manager::AgentOrchestrator;
+use orbit_daemon::side_session::{DaemonAskSideQuestionParams, SideSessionManager};
+use orbit_daemon::workspace_runtime::WorkspaceScriptRegistry;
+use orbit_protocol::{OrchestrationConfig, ProviderKind, SideQuestionEventPayload};
+use orbit_store::OrbitStore;
+use tokio::sync::{RwLock, mpsc};
+use uuid::Uuid;
+
+#[tokio::test]
+async fn dropping_a_streaming_turn_unregisters_it_before_the_worker_is_reused() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let home = tempfile::tempdir().expect("home");
+    let executable = dir.path().join("mock-pi");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"abort"'*) printf '%s\n' '{"type":"agent_end"}' ;;
+    *'follow-up'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}' '{"type":"agent_end"}' ;;
+    *) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}' ;;
+  esac
+done
+"#,
+    )
+    .expect("mock Pi");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("executable");
+    orbit_providers::set_provider_executable_override(ProviderKind::Pi, executable);
+
+    let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+    let port = Arc::new(RwLock::new(0));
+    let config = Arc::new(RwLock::new(OrchestrationConfig::default()));
+    let home_path = home.path().to_path_buf();
+    let orchestrator = AgentOrchestrator::new(
+        home_path.clone(),
+        "host-test".into(),
+        "test".into(),
+        port.clone(),
+        config.clone(),
+        store.clone(),
+        WorkspaceScriptRegistry::new(),
+        Arc::new(KeepAwakeManager::new(false)),
+        Arc::new(RwLock::new(None)),
+        HooksEngine::new(home_path.clone()),
+    )
+    .await;
+    let manager = SideSessionManager::new(
+        home_path,
+        store,
+        orchestrator,
+        port,
+        Default::default(),
+        config,
+    );
+    let params = DaemonAskSideQuestionParams {
+        request_id: Uuid::new_v4(),
+        agent_id: None,
+        cwd: dir.path().to_string_lossy().into_owned(),
+        thread_key: Some("thread".into()),
+        provider: ProviderKind::Pi,
+        acp_agent_id: None,
+        model: None,
+        effort: None,
+        fast_mode: None,
+        question: "first".into(),
+        attachments: Vec::new(),
+        quotes: Vec::new(),
+        force_fresh_fork: false,
+        entry_id: None,
+    };
+    let mut thread_id = String::new();
+    for explicit in [false, true] {
+        let params = DaemonAskSideQuestionParams {
+            request_id: Uuid::new_v4(),
+            ..params.clone()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut ask = Box::pin(manager.ask_side_question(params.clone(), tx));
+        let id = tokio::select! {
+            result = &mut ask => panic!("turn ended before disconnect: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("no partial response"),
+            id = async {
+                while let Some((_, id, _, event)) = rx.recv().await {
+                    if let SideQuestionEventPayload::TextDelta { text_delta } = event {
+                        assert_eq!(text_delta, "partial");
+                        return id;
+                    }
+                }
+                panic!("event stream closed");
+            } => id,
+        };
+        if explicit {
+            assert_eq!(thread_id, id);
+            assert!(manager.cancel_request(params.request_id).await);
+            assert!(!manager.cancel_request(params.request_id).await);
+            let cancelled = tokio::time::timeout(Duration::from_secs(10), &mut ask)
+                .await
+                .expect("cancel completed")
+                .expect("cancelled turn");
+            assert!(cancelled.cancelled);
+            assert_eq!(cancelled.full_text, "partial");
+        } else {
+            thread_id = id;
+        }
+        drop(ask);
+        assert!(
+            !manager.cancel_request(params.request_id).await,
+            "dropped turn is still registered"
+        );
+    }
+    let next = DaemonAskSideQuestionParams {
+        request_id: Uuid::new_v4(),
+        question: "follow-up".into(),
+        ..params
+    };
+    let (tx, mut events) = mpsc::channel(8);
+    let outcome =
+        tokio::time::timeout(Duration::from_secs(10), manager.ask_side_question(next, tx))
+            .await
+            .expect("worker accepted next turn")
+            .expect("follow-up");
+    assert_eq!(outcome.side_thread_id, thread_id);
+    assert_eq!(outcome.full_text, "done");
+    assert!(!outcome.cancelled);
+    assert!(matches!(
+        events.recv().await,
+        Some((
+            _,
+            _,
+            _,
+            SideQuestionEventPayload::SessionMeta {
+                warm_reused: true,
+                ..
+            }
+        ))
+    ));
+    manager.shutdown_all().await;
+}

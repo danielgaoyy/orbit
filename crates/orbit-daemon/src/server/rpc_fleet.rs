@@ -940,21 +940,6 @@ async fn handle_wire_rpc_fleet_inner(
         }
         WireMessage::AskSideQuestion(boxed) => {
             let r = *boxed;
-            struct CancelSideOnDrop {
-                side_sessions: Arc<crate::side_session::SideSessionManager>,
-                request_id: Uuid,
-                completed: bool,
-            }
-            impl Drop for CancelSideOnDrop {
-                fn drop(&mut self) {
-                    if !self.completed {
-                        let (mgr, rid) = (Arc::clone(&self.side_sessions), self.request_id);
-                        tokio::spawn(async move {
-                            let _ = mgr.cancel_request(rid).await;
-                        });
-                    }
-                }
-            }
             let (forward_tx, zstd, keep_awake, side_sessions) = (
                 ctx.out_tx.clone(),
                 ctx.zstd,
@@ -964,11 +949,6 @@ async fn handle_wire_rpc_fleet_inner(
             let (request_id, rich_events) = (r.request_id, r.rich_events);
             ctx.spawn_wire(async move {
                 let _lease = keep_awake.acquire_lease(format!("side_question:{request_id}"));
-                let mut cancel_guard = CancelSideOnDrop {
-                    side_sessions: Arc::clone(&side_sessions),
-                    request_id,
-                    completed: false,
-                };
                 let (ev_tx, mut ev_rx) = mpsc::channel(256);
                 let forward_task = tokio::spawn(async move {
                     while let Some((scope_key, side_thread_id, eid, event)) = ev_rx.recv().await {
@@ -1022,7 +1002,6 @@ async fn handle_wire_rpc_fleet_inner(
                         ev_tx,
                     )
                     .await;
-                cancel_guard.completed = true;
                 std::mem::forget(forward_abort);
                 let _ = forward_task.await;
                 if rich_events {

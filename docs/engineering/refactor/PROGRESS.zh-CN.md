@@ -843,3 +843,14 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-providers/src/codex/launch.rs` | `dbf029d8cc00ed7437460fff1c3aee7ce22fcc50` | 264–495 | 比对迁移后的返回值、回退顺序及模型映射 |
 
 驱动入口由 8,560 行降至 8,361 行，生产源码合计增加 37 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，涵盖恢复时的显式模型、RPC 编号持久化失败和重接时的片段隔离。
+
+## 接手批次三十七 · Codex 账号身份与配额
+
+将只读账号识别和配额探测迁至 `codex/account.rs`。账号身份读取沿用 API key 和登录令牌的判定，配额探测沿用现有请求、槽位标签和时间窗口解析。默认目录仍由启动模块解析，Daemon 调用继续通过原公开入口。迁移后的定义逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `f94e1aacd5192b03f3cf63f8637943d9ef9c0702` | 3551–3822、4047–4051 | 账号文件、登录状态与配额窗口的各分支 |
+| `crates/orbit-providers/src/codex/account.rs` | `f6336975f534db59e74a1e6ffdd5d44628420d12` | 1–288 | 迁移对照与依赖范围 |
+
+驱动入口由 8,361 行降至 8,086 行，生产源码合计增加 13 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。现场配额接口本批未调用。

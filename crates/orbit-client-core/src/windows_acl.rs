@@ -36,7 +36,7 @@ pub fn user_sid() -> io::Result<String> {
     Ok(sid.to_owned())
 }
 
-fn reject_links(path: &Path) -> io::Result<()> {
+pub fn reject_links(path: &Path) -> io::Result<()> {
     for p in path
         .ancestors()
         .collect::<Vec<_>>()
@@ -56,6 +56,16 @@ fn reject_links(path: &Path) -> io::Result<()> {
 }
 
 pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
+    if !matches!(
+        service,
+        "" | "orbit-daemon"
+            | "orbit-relay"
+            | "revoke-orbit-daemon"
+            | "revoke-orbit-relay"
+            | "registered-orbit-daemon"
+    ) {
+        return Err(io::Error::other("invalid Orbit service role"));
+    }
     let path = std::path::absolute(path)?;
     reject_links(&path)?;
     let meta = path.symlink_metadata()?;
@@ -102,11 +112,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("missing parent"))?;
     reject_links(path)?;
     fs::create_dir_all(parent)?;
-    restrict_path(parent, true, "")?;
+    restrict_path(parent, true, "registered-orbit-daemon")?;
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
-        restrict_file(&tmp, false)?;
+        restrict_path(&tmp, false, "registered-orbit-daemon")?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -135,11 +145,15 @@ mod tests {
                 .output()?;
             assert!(grant.status.success());
             restrict_file(&path, true)?;
-            restrict_file(&path, false)?;
             let check = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
                 .env("ORBIT_TEST_PATH",&path)
                 .args(["-NoProfile","-Command","$d=(Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).Sddl; if (!$d.Contains('S-1-5-80-193592288-') -or $d.Contains(';;;WD)')) { exit 1 }"]).output()?;
             assert!(check.status.success());
+            restrict_file(&path, false)?;
+            let revoked=system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+                .env("ORBIT_TEST_PATH",&path)
+                .args(["-NoProfile","-Command","if ((Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).Sddl.Contains('S-1-5-80-')) { exit 1 }"]).output()?;
+            assert!(revoked.status.success());
             write_private(&path, b"private")?;
             assert_eq!(fs::read(&path)?, b"private");
             let acl = system_tool("icacls.exe").arg(path).output()?;

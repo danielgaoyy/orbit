@@ -207,7 +207,7 @@ pub async fn cmd_daemon(
         Some(DaemonAction::WindowsLifecycle {
             action,
             install_dir,
-        }) => crate::service::lifecycle(&action, install_dir.as_deref())?,
+        }) => crate::service::lifecycle(&action, &home_dir, install_dir.as_deref())?,
         None => {
             let persisted = DaemonPersistedConfig::load(&home_dir);
             let effective_listen = listen

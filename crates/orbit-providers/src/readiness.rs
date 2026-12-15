@@ -158,17 +158,7 @@ fn probe_claude_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::ClaudeCode)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -243,7 +233,7 @@ fn probe_codex_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(env_lookup, &["OPENAI_API_KEY", "CODEX_API_KEY"]) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Codex)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -277,15 +267,7 @@ fn probe_antigravity_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "ANTIGRAVITY_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Antigravity)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -358,15 +340,7 @@ fn probe_gemini_cli_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_GENAI_USE_VERTEXAI",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::GeminiCli)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -391,7 +365,7 @@ fn probe_cursor_agent_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(env_lookup, &["CURSOR_API_KEY"]) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::CursorAgent)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -416,16 +390,7 @@ fn probe_opencode_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "OPENCODE_API_KEY",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::OpenCode)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -460,10 +425,7 @@ fn probe_copilot_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Copilot)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -504,33 +466,25 @@ fn probe_provider_auth_status(
         ProviderKind::OpenCode => probe_opencode_auth(home, env_lookup),
         ProviderKind::Copilot => probe_copilot_auth(home, env_lookup),
         ProviderKind::Goose => {
-            if has_non_empty_env(
-                env_lookup,
-                &[
-                    "ANTHROPIC_API_KEY",
-                    "OPENAI_API_KEY",
-                    "GOOGLE_API_KEY",
-                    "OPENROUTER_API_KEY",
-                ],
-            ) || home.is_some_and(|h| {
-                file_is_non_empty(&h.join(".config").join("goose").join("config.yaml"))
-            }) {
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Goose))
+                || home.is_some_and(|h| {
+                    file_is_non_empty(&h.join(".config").join("goose").join("config.yaml"))
+                })
+            {
                 ProviderAuthStatus::Authenticated
             } else {
                 ProviderAuthStatus::Unknown
             }
         }
         ProviderKind::Pi => {
-            if has_non_empty_env(
-                env_lookup,
-                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
-            ) || env_lookup("PI_CODING_AGENT_DIR")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .is_some_and(|dir| {
-                    read_json_capped(&dir.join("auth.json"))
-                        .is_some_and(|d| json_object_non_empty(&d))
-                })
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Pi))
+                || env_lookup("PI_CODING_AGENT_DIR")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .is_some_and(|dir| {
+                        read_json_capped(&dir.join("auth.json"))
+                            .is_some_and(|d| json_object_non_empty(&d))
+                    })
                 || home.is_some_and(|h| {
                     read_json_capped(&h.join(".pi").join("agent").join("auth.json"))
                         .is_some_and(|d| json_object_non_empty(&d))
@@ -542,7 +496,7 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Kimi => {
-            if has_non_empty_env(env_lookup, &["KIMI_API_KEY", "MOONSHOT_API_KEY"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Kimi))
                 || home.is_some_and(|h| {
                     file_is_non_empty(&h.join(".kimi").join("config.toml"))
                         || read_json_capped(&h.join(".kimi").join("credentials.json"))
@@ -555,19 +509,18 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Cline => {
-            if has_non_empty_env(
-                env_lookup,
-                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
-            ) || home.is_some_and(|h| {
-                file_is_non_empty(&h.join(".cline").join("data").join("globalState.json"))
-            }) {
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Cline))
+                || home.is_some_and(|h| {
+                    file_is_non_empty(&h.join(".cline").join("data").join("globalState.json"))
+                })
+            {
                 ProviderAuthStatus::Authenticated
             } else {
                 ProviderAuthStatus::Unknown
             }
         }
         ProviderKind::MistralVibe => {
-            if has_non_empty_env(env_lookup, &["MISTRAL_API_KEY"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::MistralVibe))
                 || home.is_some_and(|h| {
                     file_is_non_empty(&h.join(".vibe").join("config.toml"))
                         || file_is_non_empty(
@@ -581,7 +534,7 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Augment => {
-            if has_non_empty_env(env_lookup, &["AUGMENT_API_TOKEN", "AUGMENT_SESSION_AUTH"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Augment))
                 || home.is_some_and(|h| {
                     read_json_capped(&h.join(".augment").join("session.json"))
                         .is_some_and(|d| json_object_non_empty(&d))
@@ -846,6 +799,96 @@ pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
 #[cfg(test)]
 fn resolve_exec_in_dirs(kind: ProviderKind, dirs: &[PathBuf]) -> Option<PathBuf> {
     resolve_provider_executable_in(kind, None, dirs)
+}
+
+fn auth_keys(kind: ProviderKind) -> &'static [&'static str] {
+    match kind {
+        ProviderKind::ClaudeCode => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ],
+        ProviderKind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        ProviderKind::Antigravity => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTIGRAVITY_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+        ],
+        ProviderKind::GeminiCli => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+        ],
+        ProviderKind::CursorAgent => &["CURSOR_API_KEY"],
+        ProviderKind::OpenCode => &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+        ],
+        ProviderKind::Copilot => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+        ProviderKind::Goose => &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+        ],
+        ProviderKind::Pi => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        ProviderKind::Kimi => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        ProviderKind::Cline => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        ProviderKind::MistralVibe => &["MISTRAL_API_KEY"],
+        ProviderKind::Augment => &["AUGMENT_API_TOKEN", "AUGMENT_SESSION_AUTH"],
+        ProviderKind::Acp => &[],
+    }
+}
+
+/// Isolated slots supply their own overrides. Never fall back to the user's default key.
+pub fn authorize_session_env(
+    kind: ProviderKind,
+    isolated: bool,
+    target: &mut std::collections::HashMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) {
+    let keys = auth_keys(kind);
+    if !isolated {
+        for &key in keys {
+            if let Some(value) = lookup(key).filter(|s| !s.trim().is_empty()) {
+                target.insert(key.into(), value);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn launch_matches_readiness_for_every_provider() {
+    for &kind in ProviderKind::all() {
+        for &key in auth_keys(kind) {
+            let lookup = |k: &str| (k == key).then(|| "default".to_string());
+            assert_eq!(
+                probe_provider_auth_status(kind, None, &lookup),
+                ProviderAuthStatus::Authenticated
+            );
+            let mut target = std::collections::HashMap::new();
+            authorize_session_env(kind, false, &mut target, lookup);
+            assert_eq!(target.get(key).map(String::as_str), Some("default"));
+            target.clear();
+            authorize_session_env(kind, true, &mut target, lookup);
+            assert!(target.is_empty());
+            target.insert(key.into(), "slot".into());
+            authorize_session_env(kind, true, &mut target, lookup);
+            assert_eq!(target.get(key).map(String::as_str), Some("slot"));
+        }
+        let mut target = std::collections::HashMap::new();
+        authorize_session_env(kind, false, &mut target, |_| Some("credential".into()));
+        assert_eq!(target.len(), usize::from(!auth_keys(kind).is_empty()));
+    }
 }
 
 #[cfg(test)]

@@ -11,25 +11,40 @@ $local = $me -eq 'S-1-5-19'
 # Stable NT SERVICE SIDs (SHA1 of uppercase UTF-16 service name, as in sc showsid).
 $daemon = 'S-1-5-80-193592288-2875899419-1040574037-731920331-2216513003'
 $relay = 'S-1-5-80-1308913816-1658725882-3234027781-3888551443-82362252'
-$rules = $acl.GetAccessRules($true,$true,$sid)
-$ids = @($rules | ForEach-Object { $_.IdentityReference.Value })
 $full = @('S-1-5-18','S-1-5-32-544')
-if (!$local) { $full += $me }
-if ($owner -match '^S-1-(5-21|12-1)-') { $full += $owner }
 $modify = @()
-if ($ids -contains $daemon -or $env:ORBIT_ACL_SERVICE -eq 'orbit-daemon') { $modify += $daemon }
-if ($ids -contains $relay -or $env:ORBIT_ACL_SERVICE -eq 'orbit-relay') { $modify += $relay }
-if ($local) {
-    if (!$modify.Count) { throw 'Missing Orbit service grant' }
-    # A protected home created while elevated may be owned by Administrators.
-    # A service-created child may be owned by LocalService. Both retain the
-    # designated interactive full-control grant from the installer.
-    if ($owner -in @($me,'S-1-5-32-544','S-1-5-18')) {
-        $interactive = @($ids | Where-Object { $_ -match '^S-1-(5-21|12-1)-' } | Select-Object -Unique)
-        if ($interactive.Count -ne 1) { throw 'Ambiguous interactive Orbit owner' }
-        $full += $interactive
+$role = $env:ORBIT_ACL_SERVICE
+$reclaim = $false
+if (!$local -and ($role -like 'registered-*' -or $role -like 'revoke-*' -or $owner -eq 'S-1-5-19')) {
+    # Trust only the elevated installer's explicit registration, never existing file ACEs.
+    $serviceName = $role -replace '^(registered-|revoke-)',''
+    if ($serviceName -notin @('orbit-daemon','orbit-relay')) { throw 'Unexpected private service owner' }
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\'+$serviceName
+    $registration = if (Test-Path -LiteralPath $key) { Get-ItemProperty -LiteralPath $key }
+    $root = $registration.OrbitHome
+    $inScope = $root -and $registration.OrbitOwnerSid -eq $me -and
+        ($p -eq $root -or $p.StartsWith(($root+'\'),[StringComparison]::OrdinalIgnoreCase))
+    if ($serviceName -eq 'orbit-relay') {
+        $inScope = $inScope -and ($p -eq ($root+'\relay.json') -or $p.StartsWith(($root+'\relay.json.tmp.'),[StringComparison]::OrdinalIgnoreCase))
     }
+    if ($owner -eq 'S-1-5-19' -and $inScope) { $reclaim = $true }
+    if ($role -like 'revoke-*' -or !$inScope) { $role = '' } else { $role = $serviceName }
 }
+if ($local) {
+    # A service cannot choose its identity from the object's existing DACL.
+    $groups = [Security.Principal.WindowsIdentity]::GetCurrent().Groups.Value
+    if ($groups -contains $daemon) { $role = 'orbit-daemon' }
+    elseif ($groups -contains $relay) { $role = 'orbit-relay' }
+    else { throw 'No authenticated Orbit service SID' }
+    $expected = (Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\'+$role) -Name OrbitOwnerSid).OrbitOwnerSid
+    if ($expected -notmatch '^S-1-(5-21|12-1)-[0-9-]+$') { throw 'Missing installed owner SID' }
+    $full += $expected
+} else { $full += $me }
+if ($role -eq 'orbit-daemon') { $modify += $daemon }
+elseif ($role -eq 'orbit-relay') { $modify += $relay }
+elseif ($role) { throw 'Unexpected service role' }
+if ($reclaim) { $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($me)) }
+if (!$reclaim -and $owner -notin $full -and !($local -and $owner -eq $me)) { throw 'Unexpected foreign Orbit owner' }
 $full = @($full | Select-Object -Unique)
 $flags = if ($item.PSIsContainer) { 'ContainerInherit,ObjectInherit' } else { 'None' }
 function Test-Private($descriptor) {
@@ -53,7 +68,7 @@ if ($local) {
     if (!(Test-Private $acl)) { throw 'Invalid service ACL. Reinstall the Orbit service as Administrator.' }
     exit 0
 }
-if ($acl.AreAccessRulesProtected -and (Test-Private $acl)) { exit 0 }
+if (!$reclaim -and $acl.AreAccessRulesProtected -and (Test-Private $acl)) { exit 0 }
 $acl.SetAccessRuleProtection($true,$false)
 foreach ($rule in $acl.GetAccessRules($true,$false,$sid)) { $acl.RemoveAccessRuleSpecific($rule) }
 foreach ($id in ($full + $modify)) {
@@ -63,4 +78,4 @@ foreach ($id in ($full + $modify)) {
 }
 Set-Acl -LiteralPath $p -AclObject $acl
 $verified = Get-Acl -LiteralPath $p
-if (!$verified.AreAccessRulesProtected -or !(Test-Private $verified)) { throw 'ACL verification failed' }
+if ($verified.GetOwner($sid).Value -notin $full -or !$verified.AreAccessRulesProtected -or !(Test-Private $verified)) { throw 'ACL verification failed' }

@@ -7,6 +7,7 @@ mod subagents;
 #[cfg(test)]
 mod tests;
 mod transcript;
+pub use transcript::install_log_opener;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;

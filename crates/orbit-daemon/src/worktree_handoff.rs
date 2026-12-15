@@ -1575,7 +1575,7 @@ fn copy_untracked_files_atomically_sync(
                             && crate::fast_copy::create_windows_dir_link(&target_dir, &dst_abs)
                                 .is_ok();
                         if !linked {
-                            crate::fast_copy::copy_dir_standard(
+                            crate::fast_copy::materialize_directory(
                                 &resolved,
                                 &dst_abs,
                                 canon_source_root,
@@ -1624,23 +1624,24 @@ fn copy_untracked_files_atomically_sync(
 
     if let Err(err) = copy_result {
         for written in newly_written.into_iter().rev() {
-            if let Ok(meta) = std::fs::symlink_metadata(&written) {
-                if crate::platform::metadata_is_link_or_reparse_point(&meta) {
-                    let _ =
-                        std::fs::remove_dir(&written).or_else(|_| std::fs::remove_file(&written));
-                } else if meta.is_dir() {
-                    let _ = crate::platform::remove_dir_all_robust(&written);
-                } else {
-                    let _ = std::fs::remove_file(&written);
-                }
-            }
+            remove_handoff_entry(&written, true)
+                .with_context(|| format!("rollback failed after {err}"))?;
             let mut cur_parent = written.parent();
             while let Some(parent) = cur_parent {
                 if parent == canon_target_root || !parent.starts_with(canon_target_root) {
                     break;
                 }
-                if std::fs::remove_dir(parent).is_err() {
-                    break;
+                match std::fs::remove_dir(parent) {
+                    Ok(()) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
                 cur_parent = parent.parent();
             }
@@ -1818,30 +1819,32 @@ async fn reset_source_uncommitted_changes(
                 continue;
             }
             let abs = canon_root.join(&rel);
-            let Ok(meta) = std::fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if meta.file_type().is_dir()
-                && !crate::platform::metadata_is_link_or_reparse_point(&meta)
-            {
-                continue;
-            }
-            let _ = std::fs::remove_file(&abs);
+            remove_handoff_entry(&abs, false)?;
             // Prune now-empty parent directories strictly inside repo root
             let mut cur_parent = abs.parent();
             while let Some(parent) = cur_parent {
                 if parent == canon_root || !parent.starts_with(&canon_root) {
                     break;
                 }
-                if std::fs::remove_dir(parent).is_err() {
-                    break;
+                match std::fs::remove_dir(parent) {
+                    Ok(()) => (),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(e),
                 }
                 cur_parent = parent.parent();
             }
         }
+        Ok::<_, std::io::Error>(())
     })
     .await
-    .context("cleanup task failed")?;
+    .context("cleanup task failed")??;
 
     Ok(())
 }
@@ -2349,6 +2352,43 @@ pub async fn execute_worktree_handoff_paths(
         conflict_files,
         summary,
     })
+}
+
+fn remove_handoff_entry(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if crate::platform::metadata_is_link_or_reparse_point(&meta) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x10 != 0 {
+                return std::fs::remove_dir(path);
+            }
+        }
+        return std::fs::remove_file(path);
+    }
+    if meta.is_dir() {
+        if recursive {
+            crate::platform::remove_dir_all_robust(path)?;
+        }
+        return Ok(());
+    }
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_reset_preserves_target() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("target");
+    std::fs::create_dir(&target)?;
+    let link = root.path().join("link");
+    junction::create(&target, &link)?;
+    remove_handoff_entry(&link, false)?;
+    assert!(target.is_dir() && link.symlink_metadata().is_err());
+    Ok(())
 }
 
 #[cfg(test)]

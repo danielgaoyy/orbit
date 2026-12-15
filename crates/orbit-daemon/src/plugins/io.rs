@@ -112,6 +112,38 @@ pub(super) fn read_relative(root: &Dir, name: &str, cap: usize) -> Result<Vec<u8
     for part in parts {
         dir = dir.open_dir_nofollow(part)?;
     }
+    let file = open_regular(&dir, std::ffi::OsStr::new(file_name))?;
+    let meta = file.metadata()?;
+    ensure!(meta.len() <= cap as u64, "expected a bounded regular file");
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= cap, "file exceeds byte limit");
+    Ok(bytes)
+}
+
+pub(crate) fn open_log(root: &Path, relative: &Path) -> Option<std::fs::File> {
+    let mut dir = open_root(root).ok()?;
+    let mut parts = relative.components();
+    let std::path::Component::Normal(name) = parts.next_back()? else {
+        return None;
+    };
+    for part in parts {
+        let std::path::Component::Normal(component) = part else {
+            return None;
+        };
+        dir = dir.open_dir_nofollow(component).ok()?;
+        #[cfg(windows)]
+        {
+            use cap_std::fs::MetadataExt;
+            if dir.dir_metadata().ok()?.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
+    open_regular(&dir, name).ok()
+}
+
+fn open_regular(dir: &Dir, file_name: &std::ffi::OsStr) -> Result<std::fs::File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -120,15 +152,35 @@ pub(super) fn read_relative(root: &Dir, name: &str, cap: usize) -> Result<Vec<u8
         rustix::fs::OFlags::NONBLOCK.bits() as i32,
     );
     let file = dir.open_with(file_name, &options)?;
+    let file = file.into_std();
     let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= cap as u64,
-        "expected a bounded regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= cap, "file exceeds byte limit");
-    Ok(bytes)
+    ensure!(meta.is_file(), "expected regular file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "reparse file");
+    }
+    Ok(file)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn log_opener_rejects_substituted_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    std::fs::create_dir(root.join("real"))?;
+    std::fs::write(root.join("real/a.log"), "ok")?;
+    #[cfg(windows)]
+    junction::create(root.join("real"), root.join("link"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("real", root.join("link"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("real/a.log", root.join("a.log"))?;
+    assert!(open_log(&root, Path::new("real/a.log")).is_some());
+    assert!(open_log(&root, Path::new("link/a.log")).is_none());
+    #[cfg(unix)]
+    assert!(open_log(&root, Path::new("a.log")).is_none());
+    Ok(())
 }
 
 pub(super) async fn https_get(raw: &str, domains: &[String], cap: usize) -> Result<Vec<u8>> {

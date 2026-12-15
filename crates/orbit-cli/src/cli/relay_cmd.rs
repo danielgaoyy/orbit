@@ -755,7 +755,7 @@ fn start_cloudflare_tunnel_service(
         }
     }
 
-    stop_pid_file_process(&pid_path);
+    stop_pid_file_process(&pid_path)?;
 
     let out_file = std::fs::File::options()
         .create(true)

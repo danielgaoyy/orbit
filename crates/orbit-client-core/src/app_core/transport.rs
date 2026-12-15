@@ -238,6 +238,7 @@ impl OrbitAppCore {
             h.connect_started_at = Some(std::time::Instant::now());
             h.reconnect_scheduled = false;
             h.profile.state = initial_connecting_state(&h.profile);
+            h.daemon_version = None;
             h.last_error = None;
             h.session = None;
             h.supports_safe_queue_flush = false;
@@ -354,6 +355,10 @@ impl OrbitAppCore {
                 && h.connect_attempt_gen == attempt_gen
                 && h.session_gen == dial_gen
                 && h.connecting_in_flight
+                && !matches!(
+                    next_state,
+                    HostConnectionState::OnlineDirect | HostConnectionState::OnlineRelay
+                )
                 && h.profile.state != next_state
             {
                 h.profile.state = next_state;
@@ -514,6 +519,10 @@ impl OrbitAppCore {
                     h.reconnect_scheduled = false;
                     h.reconnect_attempt = 0;
                     h.ssh_heal_attempted = false;
+                    // Publish this generation's version under the same lock as online state.
+                    h.daemon_version = welcome_host
+                        .as_ref()
+                        .map(|host| host.daemon_version.clone());
                     h.profile.state = handle.mode;
                     if let Ok(mut routes) = self.last_route_was_relay.write() {
                         routes.insert(

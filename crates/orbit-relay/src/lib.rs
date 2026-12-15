@@ -163,8 +163,12 @@ impl RelayPersistedConfig {
                 "refusing to overwrite corrupt relay.json loaded in fail-closed state",
             ));
         }
+        #[cfg(windows)]
+        relay_acl(home_dir, "registered-orbit-daemon", true)?;
         std::fs::create_dir_all(home_dir)?;
         let path = home_dir.join("relay.json");
+        #[cfg(windows)]
+        let role = "registered-orbit-relay";
         let tmp_path = home_dir.join(format!(
             "relay.json.tmp.{}.{}",
             std::process::id(),
@@ -182,6 +186,8 @@ impl RelayPersistedConfig {
                 opts.mode(0o600);
             }
             let mut file = opts.open(&tmp_path)?;
+            #[cfg(windows)]
+            relay_acl(&tmp_path, role, false)?;
             file.write_all(raw.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -191,6 +197,8 @@ impl RelayPersistedConfig {
                 std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
             }
             std::fs::rename(&tmp_path, &path)?;
+            #[cfg(windows)]
+            relay_acl(&path, role, false)?;
             Ok(())
         })();
 
@@ -1132,6 +1140,65 @@ fn rand_hex_256() -> String {
         out.push(HEX_LUT[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(windows)]
+fn relay_acl(path: &Path, role: &str, directory: bool) -> std::io::Result<()> {
+    use std::{
+        io,
+        os::windows::{fs::MetadataExt, process::CommandExt},
+    };
+    let path = std::path::absolute(path)?;
+    for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match part.symlink_metadata() {
+            Err(e) if directory && e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(part)?
+            }
+            result => {
+                result?;
+            }
+        }
+        if part.symlink_metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("unsafe relay path"));
+        }
+    }
+    let system =
+        std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+    let out = std::process::Command::new(
+        Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    )
+    .creation_flags(0x08000000)
+    .env("ORBIT_ACL_PATH", path)
+    .env("ORBIT_ACL_SERVICE", role)
+    .args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        include_str!("../../orbit-shim/src/private_acl.ps1"),
+    ])
+    .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn relay_save_protects_parent_and_replacement() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(rand_hex_256());
+    for _ in 0..2 {
+        RelayPersistedConfig::default().save(&dir)?;
+        for path in [&dir, &dir.join("relay.json")] {
+            let out = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .output()?;
+            assert!(out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("(I)"));
+        }
+    }
+    std::fs::remove_dir_all(dir)
 }
 
 #[cfg(test)]

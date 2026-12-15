@@ -117,10 +117,6 @@ pub(crate) async fn run_pty_shim(
     cmd.args(&spec.args);
     cmd.cwd(&spec.cwd);
     #[cfg(windows)]
-    if spec
-        .sandbox
-        .as_ref()
-        .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off)
     {
         for (k, _) in std::env::vars_os() {
             if crate::sandbox::sensitive_env(&k.to_string_lossy()) {

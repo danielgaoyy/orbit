@@ -291,6 +291,12 @@ impl SandboxCommand {
             #[cfg(windows)]
             scratch: None,
         };
+        #[cfg(windows)]
+        cmd.remove.extend(
+            env::vars_os()
+                .map(|(k, _)| k)
+                .filter(|k| sensitive_env(&k.to_string_lossy())),
+        );
         let Some(policy) = policy.filter(|p| p.mode != SandboxMode::Off) else {
             return Ok(cmd);
         };
@@ -365,11 +371,6 @@ impl SandboxCommand {
                 cmd.env.push((key.into(), value.into()));
             }
             cmd.scratch = Some(scratch);
-            cmd.remove.extend(
-                env::vars_os()
-                    .map(|(k, _)| k)
-                    .filter(|k| sensitive_env(&k.to_string_lossy())),
-            );
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         return Err(invalid("unsupported sandbox backend"));
@@ -383,7 +384,7 @@ impl SandboxCommand {
     }
     pub fn apply_env(&self, cmd: &mut Command) {
         #[cfg(windows)]
-        if self.env.iter().any(|(k, _)| k == "TEMP") {
+        {
             let keys: Vec<_> = cmd
                 .as_std()
                 .get_envs()
@@ -403,7 +404,21 @@ impl SandboxCommand {
 #[cfg(any(windows, test))]
 pub fn host_secret(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
-    key.starts_with("ORBIT_") && key != "ORBIT_MCP_TOKEN" && sensitive_env(&key)
+    key.starts_with("ORBIT_")
+        && !matches!(key.as_str(), "ORBIT_MCP_TOKEN" | "ORBIT_SERVER")
+        && sensitive_env(&key)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn trusted_session_value(key: &str, value: &str) -> bool {
+    if key.eq_ignore_ascii_case("ORBIT_SERVER") {
+        return value
+            .strip_prefix("ws://127.0.0.1:")
+            .and_then(|v| v.strip_suffix("/ws"))
+            .and_then(|v| v.parse::<u16>().ok())
+            .is_some_and(|port| port > 0);
+    }
+    !host_secret(key)
 }
 
 #[cfg(any(windows, test))]
@@ -418,7 +433,20 @@ pub fn sensitive_env(key: &str) -> bool {
     if k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
         return false;
     }
-    if k == "ORBIT_HOST_KEYPAIR" {
+    if matches!(
+        k.as_str(),
+        "ORBIT_HOST_KEYPAIR"
+            | "ORBIT_RELAY_URL"
+            | "ORBIT_SERVER"
+            | "CLAUDE_CODE_USE_BEDROCK"
+            | "CLAUDE_CODE_USE_VERTEX"
+            | "CLAUDE_CODE_USE_FOUNDRY"
+            | "AUGMENT_SESSION_AUTH"
+            | "AGY_ADC_AUTH"
+            | "GOOGLE_CLOUD_PROJECT"
+            | "GOOGLE_GENAI_USE_VERTEXAI"
+            | "ORBIT_INTERNAL_BROWSER_INTERCEPT"
+    ) {
         return true;
     }
     [

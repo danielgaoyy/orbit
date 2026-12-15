@@ -183,7 +183,11 @@ impl OrbitAppCore {
                         refresh_mesh_labels = true;
                     }
                     state.profile.hostname = host.hostname;
+                    // Every Welcome is fresh evidence, including same-version restarts.
                     state.daemon_version = Some(host.daemon_version);
+                    if let Some(session) = &state.session {
+                        state.profile.state = session.mode;
+                    }
                     state.daemon_protocol_version = Some(host.protocol_version);
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;

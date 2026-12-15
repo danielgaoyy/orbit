@@ -515,6 +515,7 @@ impl DaemonRuntime {
     /// and tests). Call [`DaemonRuntime::activate_server`] after binding the TCP listener to start
     /// shim recovery, connected hosts, finish subscriptions, scheduler, and idle cleanup.
     pub async fn bootstrap(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
         ensure_private_dir(home_dir)?;
         ensure_private_dir(&home_dir.join("shims"))?;
         ensure_private_dir(&home_dir.join("runtime"))?;
@@ -720,7 +721,7 @@ impl DaemonRuntime {
             orchestrator.clone(),
             connected_hosts.clone(),
         );
-        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir);
+        let account_slots = crate::account_slots::AccountSlotsManager::open(home_dir)?;
         let account_login = crate::account_login::AccountLoginManager::new(home_dir);
         let task_router = crate::task_router::TaskRouterManager::open(home_dir);
         orchestrator

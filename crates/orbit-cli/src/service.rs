@@ -449,7 +449,7 @@ pub async fn install_supervised(
 }
 
 /// Stop a background `daemon` or `relay` service if running.
-pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
+pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
     #[cfg(windows)]
     {
         windows::native::stop(role, home_dir)
@@ -460,7 +460,7 @@ pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
     }
 }
 #[cfg(not(windows))]
-fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
+fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
     let use_os_supervisor = is_default_orbit_home(home_dir);
     if use_os_supervisor && cfg!(target_os = "linux") && has_user_systemd() {
         let unit = format!("{}.service", role.unit_name());
@@ -479,8 +479,7 @@ fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
             .arg(&plist)
             .status();
     }
-    stop_pid_file_process(&role.pid_file(home_dir));
-    Ok(())
+    stop_pid_file_process(&role.pid_file(home_dir))
 }
 
 fn resolve_self_exe() -> anyhow::Result<PathBuf> {
@@ -895,7 +894,7 @@ fn start_detached_pid_service(
     path_env: &str,
 ) -> anyhow::Result<()> {
     let pid_file = role.pid_file(home_dir);
-    stop_pid_file_process(&pid_file);
+    stop_pid_file_process(&pid_file)?;
 
     let log_path = role.log_file(home_dir);
     let out_file = File::options().create(true).append(true).open(&log_path)?;
@@ -1089,17 +1088,30 @@ pub(crate) fn write_pid(path: &Path, pid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn stop_pid_file_process(pid_file: &Path) {
-    if let Ok(raw) = fs::read_to_string(pid_file) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopOutcome {
+    Stopped,
+    AlreadyStopped,
+}
+
+pub(crate) fn stop_pid_file_process(pid_file: &Path) -> anyhow::Result<StopOutcome> {
+    let mut outcome = StopOutcome::AlreadyStopped;
+    let record = match fs::read_to_string(pid_file) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(raw) = record {
         let needles: &[&str] = match pid_file.file_name().and_then(|n| n.to_str()) {
             Some("cloudflared-tunnel.pid") => &["cloudflared", "tunnel"],
             Some("daemon.pid") => &["orbit", "daemon"],
             Some("relay.pid") => &["orbit", "relay"],
-            _ => return,
+            _ => anyhow::bail!("unknown supervisor PID file"),
         };
         if let Some((pid_num, _start)) = parse_pid(&raw)
             && pid_matches_command(pid_num, needles)
         {
+            outcome = StopOutcome::Stopped;
             #[cfg(unix)]
             {
                 let pid_str = pid_num.to_string();
@@ -1135,15 +1147,59 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) {
             }
             #[cfg(windows)]
             {
-                if !windows::native::stop_verified(pid_file, pid_num, _start, needles) {
-                    return;
-                }
+                anyhow::ensure!(
+                    windows::native::stop_verified(pid_file, pid_num, _start, needles),
+                    "cannot verify or stop PID {pid_num}. Stop the matching process as its owner or Administrator and retry"
+                );
+            }
+        } else {
+            #[cfg(windows)]
+            if let Some((pid, _)) = parse_pid(&raw) {
+                anyhow::ensure!(
+                    orbit_shim::windows_pid_confirmed_absent(pid),
+                    "PID {pid} is still running with unverified identity. Check the requested home before retrying"
+                );
             }
         }
+        #[cfg(windows)]
+        verify_lock_released(pid_file)?;
         if fs::read_to_string(pid_file).ok().as_ref() == Some(&raw) {
-            let _ = fs::remove_file(pid_file);
+            fs::remove_file(pid_file)?;
         }
     }
+    #[cfg(windows)]
+    verify_lock_released(pid_file)?;
+    Ok(outcome)
+}
+
+#[cfg(any(test, windows))]
+fn verify_lock_released(pid_file: &Path) -> anyhow::Result<()> {
+    if pid_file.file_name().is_some_and(|v| v == "daemon.pid") {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pid_file.with_extension("lock"))
+        {
+            Ok(lock) => anyhow::ensure!(
+                lock.try_lock().is_ok(),
+                "daemon lock is held. Stop the matching daemon as its owner and retry"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_daemon_lock_blocks_supervisor_removal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pid = dir.path().join("daemon.pid");
+    let lock = fs::File::create(pid.with_extension("lock"))?;
+    lock.lock()?;
+    assert!(verify_lock_released(&pid).is_err());
+    drop(lock);
+    verify_lock_released(&pid)
 }
 
 fn replace_executable_safely(tmp: &Path, dst: &Path) -> std::io::Result<()> {

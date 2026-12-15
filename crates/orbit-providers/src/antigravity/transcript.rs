@@ -3046,6 +3046,35 @@ pub(super) fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
     read_log_tail_under(path, max_chars, &[])
 }
 
+// The daemon owns cap-std and supplies its descriptor-relative opener at bootstrap.
+// Embedded consumers without an opener fail closed.
+type LogOpener = fn(&Path, &Path) -> Option<std::fs::File>;
+static LOG_OPENER: std::sync::OnceLock<LogOpener> = std::sync::OnceLock::new();
+pub fn install_log_opener(opener: LogOpener) {
+    let _ = LOG_OPENER.set(opener);
+}
+
+#[cfg(test)]
+pub(super) fn pin_test_log(path: &Path) -> std::io::Result<()> {
+    // Unit fixtures inject an already-open descriptor. The production capability
+    // implementation is exercised in orbit-daemon's plugin IO tests.
+    thread_local! {
+        static FIXTURE:std::cell::RefCell<Option<(PathBuf,std::fs::File)>>=const{std::cell::RefCell::new(None)};
+    }
+    let file = std::fs::File::open(path)?;
+    FIXTURE.set(Some((path.to_owned(), file)));
+    install_log_opener(|root, relative| {
+        FIXTURE.with_borrow(|entry| {
+            let (path, file) = entry.as_ref()?;
+            if root.join(relative) != *path {
+                return None;
+            }
+            file.try_clone().ok()
+        })
+    });
+    Ok(())
+}
+
 fn read_log_tail_under(path: &Path, max_chars: usize, extra_roots: &[PathBuf]) -> Option<String> {
     let decoded_storage: Option<PathBuf> = path
         .to_str()
@@ -3080,15 +3109,7 @@ fn read_log_tail_under(path: &Path, max_chars: usize, extra_roots: &[PathBuf]) -
         .iter()
         .chain(extra_roots)
         .find(|r| r.is_absolute() && r.parent().is_some() && effective_path.starts_with(r))?;
-    orbit_shim::reject_if_symlink(root).ok()?;
-    #[cfg(unix)]
-    if root != &std::env::temp_dir() {
-        for ancestor in root.ancestors() {
-            orbit_shim::reject_if_symlink(ancestor).ok()?;
-        }
-    }
     let relative = effective_path.strip_prefix(root).ok()?;
-    let mut current = root.clone();
     for part in relative.components() {
         let std::path::Component::Normal(name) = part else {
             return None;
@@ -3096,19 +3117,8 @@ fn read_log_tail_under(path: &Path, max_chars: usize, extra_roots: &[PathBuf]) -
         if name.to_str()?.contains(':') {
             return None;
         }
-        current.push(name);
-        orbit_shim::reject_if_symlink(&current).ok()?;
     }
-    let meta = current.symlink_metadata().ok()?;
-    if !meta.is_file()
-        || !current
-            .canonicalize()
-            .ok()?
-            .starts_with(root.canonicalize().ok()?)
-    {
-        return None;
-    }
-    let mut file = std::fs::File::open(&current).ok()?;
+    let mut file = LOG_OPENER.get()?(root, relative)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -5840,6 +5850,7 @@ fn log_auto_tail_is_bounded_and_local() -> std::io::Result<()> {
     f.seek(std::io::SeekFrom::Start(8 * 1024 * 1024))?;
     f.write_all(b"finished")?;
     drop(f);
+    pin_test_log(&file)?;
     assert!(read_log_tail(&file, 8).is_some_and(|s| s.ends_with("finished")));
     #[cfg(unix)]
     {

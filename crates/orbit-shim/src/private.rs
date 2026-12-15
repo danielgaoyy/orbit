@@ -137,7 +137,7 @@ fn apply_private_acl(path: &Path) -> io::Result<()> {
                 "ORBIT_ACL_PATH",
                 strip_windows_verbatim_prefix(&std::path::absolute(path)?),
             )
-            .env_remove("ORBIT_ACL_SERVICE")
+            .env("ORBIT_ACL_SERVICE", "registered-orbit-daemon")
             .args([
                 "-NoProfile",
                 "-NonInteractive",

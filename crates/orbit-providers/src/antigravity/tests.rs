@@ -964,6 +964,7 @@ fn transcript_monitor_handles_checkpoint_compaction_in_progress_thinking_and_und
     // Second poll must NOT double-trigger the same undelivered file
     assert!(monitor.poll_undelivered_cancellations(&tracker).is_empty());
 
+    super::transcript::pin_test_log(&log_file).expect("pin log");
     let heal = PendingSelfHeal {
         task_id: cancels[0].task_id.clone(),
         reason: cancels[0].reason.clone(),
@@ -17118,6 +17119,7 @@ Task logs are available at: file:///C:/Users/Alice%20Smith/task-77.log\r\n";
     };
     assert!(encoded_uri.starts_with("file://"));
     assert!(encoded_uri.contains("%20"));
+    super::transcript::pin_test_log(&log_file).expect("pin log");
     let tail = read_log_tail(Path::new(&encoded_uri), 200).expect("read log tail via file:// URI");
     assert_eq!(tail, "step 1 ok\nstep 2 done");
 

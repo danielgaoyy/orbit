@@ -104,7 +104,8 @@ pub async fn run_shim_with_bridge(
         })
         .collect::<Result<_, _>>()?;
     #[cfg(windows)]
-    spec.env.retain(|key, _| !sandbox::host_secret(key));
+    spec.env
+        .retain(|key, value| sandbox::trusted_session_value(key, value));
     #[cfg(windows)]
     if spec
         .sandbox

@@ -79,8 +79,6 @@ struct AgentIdArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    #[command(hide = true)]
-    InternalOpenUrl { url: String },
     /// Generate shell completions on stdout.
     Completions {
         #[arg(value_enum)]
@@ -265,6 +263,16 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::var_os("ORBIT_INTERNAL_BROWSER_INTERCEPT").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        let url = std::env::args_os()
+            .nth(1)
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| anyhow::anyhow!("missing browser URL"))?;
+        anyhow::ensure!(std::env::args_os().nth(2).is_none(), "expected one URL");
+        return emit_auth_url(&url, std::io::stderr().lock());
+    }
     #[cfg(windows)]
     {
         let handle = std::thread::Builder::new()
@@ -326,10 +334,7 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let init_log = !matches!(
         cli.command,
-        Commands::InternalOpenUrl { .. }
-            | Commands::Completions { .. }
-            | Commands::Mcp(_)
-            | Commands::InternalPreToolUse { .. }
+        Commands::Completions { .. } | Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
     );
     #[cfg(target_os = "linux")]
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
@@ -347,7 +352,6 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let (h, s, r, j) = (&ctx.home_dir, ctx.server.as_str(), ctx.via_relay, ctx.json);
     match cli.command {
-        Commands::InternalOpenUrl { url } => emit_auth_url(&url, std::io::stderr().lock())?,
         Commands::Completions { shell } => {
             use std::io::Write as _;
             let mut buf = Vec::new();
@@ -498,7 +502,7 @@ fn emit_auth_url(url: &str, mut out: impl std::io::Write) -> anyhow::Result<()> 
 
 #[test]
 fn oauth_url_is_data() -> anyhow::Result<()> {
-    let url = "https://example.org/login?client_id=x&state=abc&scope=read%20write&redirect_uri=http://127.0.0.1:8080/cb";
+    let url = "https://example.org/login?client_id=x&state=abc!^ xy&scope=read%20write&redirect_uri=http://127.0.0.1:8080/cb";
     let mut bytes = Vec::new();
     emit_auth_url(url, &mut bytes)?;
     assert_eq!(String::from_utf8(bytes)?, format!("ORBIT_AUTH_URL={url}\n"));

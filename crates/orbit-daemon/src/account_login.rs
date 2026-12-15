@@ -175,14 +175,15 @@ impl AccountLoginManager {
 
         // Prepend browser-interceptor shim directory to PATH and set BROWSER so CLIs never open
         // a broken browser under an isolated HOME; instead they emit `ORBIT_AUTH_URL=<url>`.
+        #[cfg(windows)]
+        cmd.env(
+            "BROWSER",
+            crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
+        )
+        .env("ORBIT_INTERNAL_BROWSER_INTERCEPT", "1");
+        #[cfg(unix)]
         if let Some(ref dir) = shim_dir {
-            let helper = browser_interceptor_helper_path(dir);
-            cmd.env("BROWSER", &helper);
-            #[cfg(windows)]
-            cmd.env(
-                "ORBIT_BROWSER_EXE",
-                crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
-            );
+            cmd.env("BROWSER", dir.join("orbit-open-url"));
             let existing_path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![dir.clone()];
             paths.extend(std::env::split_paths(&existing_path));
@@ -900,20 +901,6 @@ fn which_binary_in_dirs(
     None
 }
 
-fn browser_interceptor_helper_path(dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        dir.join("orbit-open-url.cmd")
-    }
-    #[cfg(not(windows))]
-    {
-        dir.join("orbit-open-url")
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_BROWSER_INTERCEPTOR_CMD: &str = "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"U=%~1\"\r\nsetlocal EnableDelayedExpansion\r\n\"!ORBIT_BROWSER_EXE!\" internal-open-url \"!U!\"\r\n";
-
 fn create_browser_interceptor_dir(
     home_dir: &Path,
     session_id: &str,
@@ -934,18 +921,7 @@ fn create_browser_interceptor_dir(
         }
         Ok(Some(dir))
     }
-    #[cfg(windows)]
-    {
-        let dir = home_dir
-            .join("runtime")
-            .join(format!("login-shim-{session_id}"));
-        crate::platform::ensure_private_dir_hardened(&dir)?;
-        let helper = dir.join("orbit-open-url.cmd");
-        std::fs::write(&helper, WINDOWS_BROWSER_INTERCEPTOR_CMD)?;
-        crate::platform::harden_private_file_logged(&helper)?;
-        Ok(Some(dir))
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = (home_dir, session_id);
         Ok(None)
@@ -1222,7 +1198,12 @@ fi
         assert!(validate_windows_service_login_context(true, false).is_err());
         assert!(validate_windows_service_login_context(true, true).is_ok());
         assert!(validate_windows_service_login_context(false, false).is_ok());
-        assert!(WINDOWS_BROWSER_INTERCEPTOR_CMD.contains(r#"internal-open-url "!U!""#));
+        #[cfg(windows)]
+        assert!(
+            create_browser_interceptor_dir(Path::new("."), "test")
+                .expect("native")
+                .is_none()
+        );
         assert_eq!(
             parse_auth_url_from_line(
                 "ORBIT_AUTH_URL=https://accounts.google.com/o/oauth2/auth?x=1"
@@ -1237,7 +1218,7 @@ fi
 #[ignore = "requires installed agy and interactive Google OAuth in a local browser"]
 async fn interactive_agy_second_account_login() {
     let root = tempfile::tempdir().expect("test home");
-    let slots = AccountSlotsManager::open(root.path());
+    let slots = AccountSlotsManager::open(root.path()).expect("test accounts");
     let manager = AccountLoginManager::new(root.path());
     let (tx, _) = broadcast::channel(32);
     let provider = ProviderKind::Antigravity;

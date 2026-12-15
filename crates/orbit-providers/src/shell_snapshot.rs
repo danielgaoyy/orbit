@@ -1122,6 +1122,10 @@ pub fn apply_shell_env_to_std_command(
     }
 
     for (key, value) in snapshot {
+        #[cfg(windows)]
+        if orbit_shim::sandbox::sensitive_env(key) {
+            continue;
+        }
         if key == "PATH" {
             continue;
         }
@@ -1167,6 +1171,10 @@ pub fn merge_shell_env_into_map(
     }
 
     for (key, value) in snapshot {
+        #[cfg(windows)]
+        if orbit_shim::sandbox::sensitive_env(key) {
+            continue;
+        }
         if key == "PATH" || target.contains_key(key) {
             continue;
         }

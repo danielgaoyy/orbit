@@ -910,6 +910,35 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(any(test, windows))]
+pub(crate) fn materialize_directory(src: &Path, dst: &Path, root: &Path) -> anyhow::Result<()> {
+    let parent = dst.parent().context("missing copy parent")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".orbit-copy-")
+        .tempdir_in(parent)?;
+    if let Err(err) = copy_dir_standard(src, stage.path(), root) {
+        stage.close().context("failed to clean partial directory")?;
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(stage.path(), dst) {
+        stage
+            .close()
+            .context("failed to remove unpromoted directory")?;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_materialization_leaves_no_directory() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"data")?;
+    assert!(materialize_directory(&file, &dir.path().join("dst"), dir.path()).is_err());
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

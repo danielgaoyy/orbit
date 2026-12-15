@@ -4381,6 +4381,19 @@ sys.stdout.flush()
 
 #[test]
 fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
+    use crate::sandbox::trusted_session_value;
+    assert!(trusted_session_value(
+        "ORBIT_SERVER",
+        "ws://127.0.0.1:6868/ws"
+    ));
+    assert!(!trusted_session_value(
+        "orbit_server",
+        "ws://user:password@127.0.0.1:6868/ws"
+    ));
+    assert!(!trusted_session_value(
+        "ORBIT_RELAY_URL",
+        "wss://example.com?token=x"
+    ));
     for key in [
         "anthropic_api_key",
         "OPENAI_API_KEY",
@@ -4420,6 +4433,8 @@ fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
     for key in [
         "GITHUB_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
+        "ORBIT_RELAY_URL",
+        "ORBIT_SERVER",
         "SSH_AUTH_SOCK",
         "ORBIT_PAIRING_SECRET",
     ] {
@@ -4538,5 +4553,60 @@ fn pid_sidecar_is_replaceable_and_legacy_records_are_readable() -> std::io::Resu
     assert_eq!(record.shim_pid, std::process::id());
     #[cfg(windows)]
     assert!(std::fs::read_to_string(pid_file_path(&socket))?.contains("shim_start_time"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn credentials_scrubbed_in_every_sandbox_mode() -> std::io::Result<()> {
+    use orbit_protocol::{SandboxMode, SandboxPolicy};
+    for mode in [
+        SandboxMode::Off,
+        SandboxMode::WorkspaceWrite,
+        SandboxMode::StrictReadOnly,
+    ] {
+        let policy = SandboxPolicy {
+            mode,
+            ..Default::default()
+        };
+        let plan = crate::sandbox::SandboxCommand::prepare(
+            "orbit.exe".as_ref(),
+            vec![],
+            &std::env::current_dir()?,
+            Some(&policy),
+            None,
+        )?;
+        let mut cmd = tokio::process::Command::new("orbit.exe");
+        let keys = [
+            "ORBIT_SERVER",
+            "ORBIT_RELAY_URL",
+            "ORBIT_PAIRING_SECRET",
+            "ORBIT_MCP_TOKEN",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ];
+        for key in keys {
+            cmd.env(key, "host");
+        }
+        plan.apply_env(&mut cmd);
+        cmd.env("ORBIT_SERVER", "ws://127.0.0.1:6868/ws")
+            .env("OPENAI_API_KEY", "slot");
+        for key in keys {
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v)
+                .and_then(|v| v.to_str());
+            assert_eq!(
+                value,
+                match key {
+                    "ORBIT_SERVER" => Some("ws://127.0.0.1:6868/ws"),
+                    "OPENAI_API_KEY" => Some("slot"),
+                    _ => None,
+                }
+            );
+        }
+    }
     Ok(())
 }

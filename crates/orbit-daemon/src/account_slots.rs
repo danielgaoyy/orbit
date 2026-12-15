@@ -206,9 +206,9 @@ pub struct AccountSlotsManager {
 }
 
 impl AccountSlotsManager {
-    pub fn open(home_dir: &Path) -> Arc<Self> {
-        let loaded = load_accounts_file(home_dir).unwrap_or_default();
-        Arc::new(Self {
+    pub fn open(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
+        let loaded = load_accounts_file(home_dir)?;
+        Ok(Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
@@ -220,12 +220,12 @@ impl AccountSlotsManager {
             last_known_quotas: Arc::new(RwLock::new(Vec::new())),
             #[cfg(test)]
             agy_exe_override: None,
-        })
+        }))
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn open_with_agy_override(home_dir: &Path, agy_exe: PathBuf) -> Arc<Self> {
-        let loaded = load_accounts_file(home_dir).unwrap_or_default();
+        let loaded = load_accounts_file(home_dir).expect("test accounts");
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
@@ -1861,11 +1861,28 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn load_accounts_file(home_dir: &Path) -> Option<PersistedAccountsFile> {
+fn load_accounts_file(home_dir: &Path) -> anyhow::Result<PersistedAccountsFile> {
     let path = home_dir.join(ACCOUNTS_CONFIG_FILE);
-    crate::platform::harden_private_file(&path).ok()?;
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PersistedAccountsFile>(&raw).ok()
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        result => anyhow::ensure!(result?.is_file(), "expected regular accounts file"),
+    }
+    crate::platform::harden_private_file(&path)?;
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+#[test]
+fn corrupt_store_blocks_mutations() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    AccountSlotsManager::open(dir.path())?;
+    let path = dir.path().join(ACCOUNTS_CONFIG_FILE);
+    std::fs::write(&path, b"{")?;
+    assert!(AccountSlotsManager::open(dir.path()).is_err());
+    assert_eq!(std::fs::read(&path)?, b"{");
+    std::fs::remove_file(&path)?;
+    std::fs::create_dir(path)?;
+    assert!(AccountSlotsManager::open(dir.path()).is_err());
+    Ok(())
 }
 
 fn save_accounts_file_atomic(home_dir: &Path, data: &PersistedAccountsFile) -> std::io::Result<()> {
@@ -1883,7 +1900,7 @@ mod tests {
     #[tokio::test]
     async fn monotonic_slot_ids_never_reuse_deleted_slot_and_enforce_three_slot_cap() {
         let dir = std::env::temp_dir().join(format!("orbit_acc_slots_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
 
         let (s1, _, _) = mgr
             .create_slot(ProviderKind::Codex, "A".into(), None)
@@ -2005,7 +2022,7 @@ mod tests {
     async fn failover_coordinator_handles_s1_through_s5_cleanly() {
         let dir =
             std::env::temp_dir().join(format!("orbit_failover_fsm_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         mgr.create_slot(ProviderKind::Codex, "Main".into(), None)
             .await
             .expect("s1");
@@ -2239,7 +2256,7 @@ mod tests {
     async fn quota_signal_emits_all_exhausted_without_extra_slots_and_detects_external_relogin() {
         let dir =
             std::env::temp_dir().join(format!("orbit_relogin_fsm_{}", Uuid::new_v4().simple()));
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
 
         let exhausted = QuotaSignal {
             kind: QuotaSignalKind::EntitlementExhausted,
@@ -2307,7 +2324,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot, _, _) = mgr
             .create_slot(ProviderKind::Codex, "Work".into(), None)
             .await
@@ -2348,7 +2365,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot, _, _) = mgr
             .create_slot(ProviderKind::Antigravity, "Spare".into(), None)
             .await
@@ -2423,7 +2440,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let mgr = AccountSlotsManager::open(&dir);
+        let mgr = AccountSlotsManager::open(&dir).expect("test accounts");
         let (slot1, _, _) = mgr
             .create_slot(ProviderKind::Codex, "Primary".into(), None)
             .await

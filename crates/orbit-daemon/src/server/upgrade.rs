@@ -294,12 +294,16 @@ pub(crate) fn daemon_release_asset_name() -> anyhow::Result<&'static str> {
 
 #[cfg(any(windows, test))]
 fn check_service_upgrade(service: bool, exe: &Path, program_data: &Path) -> anyhow::Result<()> {
-    let machine = program_data.join("Orbit").join("bin");
+    fn normalize(path: &Path) -> String {
+        let path = path.to_string_lossy().replace('\\', "/");
+        path.trim_start_matches("//?/").to_lowercase()
+    }
+    let machine = normalize(&program_data.join("Orbit").join("bin"));
     anyhow::ensure!(
         !service
-            && !exe
-                .parent()
-                .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(machine.as_os_str())),
+            && !normalize(exe)
+                .rsplit_once('/')
+                .is_some_and(|(parent, _)| parent == machine),
         "SCM self-upgrade requires elevation. Run `orbit upgrade` as Administrator."
     );
     Ok(())
@@ -307,6 +311,14 @@ fn check_service_upgrade(service: bool, exe: &Path, program_data: &Path) -> anyh
 
 #[test]
 fn machine_upgrade_requires_administrator() {
+    assert!(
+        check_service_upgrade(
+            false,
+            Path::new(r"\\?\C:\PROGRAMDATA/Orbit\bin/orbit.exe"),
+            Path::new("c:/ProgramData")
+        )
+        .is_err()
+    );
     let root = Path::new("ProgramData");
     assert!(check_service_upgrade(true, Path::new("orbit.exe"), root).is_err());
     assert!(check_service_upgrade(false, &root.join("Orbit/bin/orbit.exe"), root).is_err());

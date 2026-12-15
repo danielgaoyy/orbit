@@ -78,6 +78,7 @@ fn failure_args(role: ServiceRole) -> [&'static str; 6] {
 fn matches_identity(
     exe: &str,
     args: &[std::ffi::OsString],
+    environment: &[std::ffi::OsString],
     start: u64,
     recorded: Option<u64>,
     expected: &[&str],
@@ -128,6 +129,14 @@ fn matches_identity(
             return false;
         }
     }
+    // Clap falls back to the target process's ORBIT_HOME when argv omitted --home.
+    let actual_home = actual_home.or_else(|| {
+        environment.iter().find_map(|entry| {
+            let (name, value) = entry.to_str()?.split_once('=')?;
+            name.eq_ignore_ascii_case("ORBIT_HOME")
+                .then(|| std::path::Path::new(value))
+        })
+    });
     start != 0
         && recorded == Some(start)
         && (*name != "orbit"
@@ -154,6 +163,54 @@ fn matches_identity(
 
 const TASK_PREFIX: &str = "Orbit-Daemon-";
 const LEGACY_TASK: &str = "OrbitDaemon";
+
+fn independent_runtime(source: &std::path::Path, target: &std::path::Path) -> bool {
+    let normalize = |p: &std::path::Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .to_lowercase()
+    };
+    normalize(source)
+        .rsplit_once('/')
+        .is_some_and(|(parent, _)| !normalize(target).starts_with(&format!("{parent}/")))
+}
+
+fn packaged_runtime(exe: &std::path::Path) -> bool {
+    exe.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("orbit.exe"))
+        && exe.parent().is_some_and(|parent| {
+            ["orbit-desktop.exe", "uninstall.exe"]
+                .iter()
+                .any(|name| parent.join(name).is_file())
+        })
+}
+
+#[test]
+fn detects_custom_package() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let custom = std::path::Path::new(r"D:\Apps\CustomOrbit\orbit.exe");
+    assert!(!independent_runtime(
+        custom,
+        std::path::Path::new("d:/apps/customorbit/bin/orbit.exe")
+    ));
+    assert!(independent_runtime(
+        custom,
+        std::path::Path::new("C:/ProgramData/Orbit/bin/orbit.exe")
+    ));
+    let parent = dir.path().join("Apps/CustomOrbit");
+    std::fs::create_dir_all(&parent)?;
+    let exe = parent.join("orbit.exe");
+    std::fs::write(&exe, b"")?;
+    assert!(!packaged_runtime(&exe));
+    for name in ["orbit-desktop.exe", "uninstall.exe"] {
+        let path = parent.join(name);
+        std::fs::write(&path, b"")?;
+        assert!(packaged_runtime(&exe));
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
 
 fn supervisor_task(name: &str, sid: &str) -> bool {
     if name.eq_ignore_ascii_case(LEGACY_TASK) {
@@ -363,7 +420,58 @@ pub(super) mod native {
         }
         format!("{TASK_PREFIX}{sid}-{short}")
     }
-    pub fn lifecycle(action: &str, install: Option<&Path>) -> anyhow::Result<()> {
+    fn lifecycle_command(mode: &str, role: ServiceRole, home: &Path, exe: &Path) -> Command {
+        let mut cmd = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"));
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("lifecycle.ps1"),
+        ])
+        .env("ORBIT_ACTION", mode)
+        .env("ORBIT_SCM", role.unit_name())
+        .env("ORBIT_ROLE", role.subcommand_arg())
+        .env("ORBIT_REQUEST_HOME", home)
+        .env("ORBIT_INSTALL", exe);
+        cmd
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Registration {
+        Absent,
+        Match,
+        Conflict,
+    }
+    fn registration(role: ServiceRole, home: &Path, exe: &Path) -> anyhow::Result<Registration> {
+        let output = lifecycle_command("inspect", role, home, exe).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "SCM discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        match std::str::from_utf8(&output.stdout)?.trim() {
+            "absent" => Ok(Registration::Absent),
+            "match" => Ok(Registration::Match),
+            "conflict" => Ok(Registration::Conflict),
+            _ => anyhow::bail!("invalid SCM discovery result"),
+        }
+    }
+    fn require_registration(role: ServiceRole, home: &Path, exe: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            registration(role, home, exe)? == Registration::Match,
+            "SCM executable, owner, role or home differs. Inspect {} before retrying",
+            role.unit_name()
+        );
+        Ok(())
+    }
+
+    pub fn lifecycle(action: &str, home: &Path, install: Option<&Path>) -> anyhow::Result<()> {
+        let home = if home.try_exists()? {
+            canonical_windows_path(home)?
+        } else {
+            std::path::absolute(home)?
+        };
+        let role = ServiceRole::Daemon;
         use std::io::Write;
         let is_dev_check = action == "dev-check";
         if !is_dev_check {
@@ -378,7 +486,7 @@ pub(super) mod native {
             let install =
                 install.ok_or_else(|| anyhow::anyhow!("--install-dir is required for {action}"))?;
             anyhow::ensure!(install.is_absolute(), "expected absolute install directory");
-            orbit_shim::strip_windows_verbatim_prefix(install).join("orbit.exe")
+            canonical_windows_path(install)?.join("orbit.exe")
         };
         let stable = if is_dev_check {
             PathBuf::new()
@@ -387,11 +495,9 @@ pub(super) mod native {
                 .ok_or_else(|| anyhow::anyhow!("missing profile"))?
                 .join(".local/bin/orbit.exe")
         };
-        let script = include_str!("lifecycle.ps1");
+
         let invoke = |mode: &str, name: &str, xml: &str| -> anyhow::Result<Vec<u8>> {
-            let mut child = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .env("ORBIT_ACTION", mode)
+            let mut child = lifecycle_command(mode, role, &home, &exe)
                 .env("ORBIT_TASK", name)
                 .env("ORBIT_PREFIX", TASK_PREFIX)
                 .env("ORBIT_LEGACY", LEGACY_TASK)
@@ -421,6 +527,28 @@ pub(super) mod native {
             return Ok(());
         }
         let sid = sid()?;
+        if registration(role, &home, &exe)? == Registration::Match {
+            require_admin()?;
+            if action == "migrate" {
+                anyhow::ensure!(
+                    independent_runtime(&exe, &machine_path()?),
+                    "SCM runtime must be outside the installer directory"
+                );
+                let machine = machine_runtime(&exe)?;
+                install_service_access(role, &home)?;
+                require_registration(role, &home, &exe)?;
+                run(lifecycle_command("scm-migrate", role, &home, &exe)
+                    .env("ORBIT_STABLE", &machine))?;
+                require_registration(role, &home, &machine)?;
+                fs::write(marker(&home, role), "scm")?;
+            } else {
+                remove_service(role, &home, &exe)?;
+                let file = marker(&home, role);
+                if fs::read_to_string(&file).is_ok_and(|v| v == "scm") {
+                    fs::remove_file(file)?;
+                }
+            }
+        }
         let tasks: Vec<[String; 3]> = serde_json::from_slice(&invoke("list", "", "")?)?;
         let mut staged = false;
         for [name, principal, xml] in tasks {
@@ -432,13 +560,153 @@ pub(super) mod native {
             }
             if action == "migrate" && !staged {
                 anyhow::ensure!(
-                    !stable.as_os_str().eq_ignore_ascii_case(exe.as_os_str()),
+                    independent_runtime(&exe, &stable),
                     "install directory is the user runtime"
                 );
                 orbit_client_core::desktop_ops::stage_runtime(&exe, &stable)?;
                 staged = true;
             }
+            if action == "uninstall-cleanup" {
+                super::super::stop_pid_file_process(&role.pid_file(&home))?;
+            }
             invoke(action, &name, &xml)?;
+            if action == "uninstall-cleanup" && name == task_name(&sid, &home) {
+                let file = marker(&home, role);
+                if fs::read_to_string(&file).is_ok_and(|v| v == "task") {
+                    fs::remove_file(file)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_home_and_role_scope() -> anyhow::Result<()> {
+        let parser = include_str!("lifecycle.ps1")
+            .split_once("$service = Get-CimInstance")
+            .ok_or_else(|| anyhow::anyhow!("missing parser"))?
+            .0;
+        let script = format!(
+            r#"{parser}
+$env:ORBIT_REQUEST_HOME='D:\Orbit Home'
+$env:ORBIT_ROLE='daemon'
+if (!(Same-Home '--home "D:/Orbit Home" service-run daemon' $true)) {{throw 'explicit service home'}}
+if (!(Same-Home 'daemon --home="D:\Orbit Home"' $false)) {{throw 'explicit task home'}}
+if (Same-Home '--home D:\Other service-run daemon' $true) {{throw 'foreign home'}}
+if (Same-Home 'daemon' $false) {{throw 'default task leaked'}}
+if (Same-Home '--home "D:\Orbit Home" service-run relay' $true) {{throw 'wrong role'}}
+$env:ORBIT_REQUEST_HOME=Join-Path $env:USERPROFILE '.orbit'
+if (!(Same-Home 'service-run daemon' $true)) {{throw 'default service'}}
+if (!(Same-Home 'daemon' $false)) {{throw 'default task'}}
+"#
+        );
+        run(
+            headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ]),
+        )
+    }
+
+    #[test]
+    fn scm_migration_requires_matching_registration_and_preserves_args() -> anyhow::Result<()> {
+        let script = include_str!("lifecycle.ps1");
+        let (_, body) = script
+            .split_once("function Normal")
+            .ok_or_else(|| anyhow::anyhow!("missing lifecycle parser"))?;
+        let (discovery, _) = body
+            .split_once("$scheduler =")
+            .ok_or_else(|| anyhow::anyhow!("missing SCM discovery"))?;
+        // Inject CIM objects without registering or modifying an actual service.
+        let probe=[
+            r#"
+$ErrorActionPreference='Stop'
+$env:ORBIT_ROLE='daemon'
+$env:ORBIT_SCM='orbit-daemon'
+$env:ORBIT_REQUEST_HOME='D:\My home'
+$env:ORBIT_INSTALL='D:\My app\orbit.exe'
+$env:ORBIT_STABLE='C:\ProgramData\Orbit\bin\orbit.exe'
+$sid='S-1-5-21-100'
+function Get-CimInstance($Filter){[pscustomobject]@{PathName=$line; StartName=$principal}}
+function Get-ItemProperty($LiteralPath){[pscustomobject]@{OrbitOwnerSid=$owner}}
+function Invoke-CimMethod($InputObject,$MethodName,$Arguments){
+    if ($Arguments.PathName -cne ('"'+$env:ORBIT_STABLE+'" --home "D:\My home" service-run daemon --json')) {throw 'lost args'}
+    [pscustomobject]@{ReturnValue=0}
+}
+function Probe($line,$owner,$principal,$mode) {
+function Normal"#,
+            &discovery.replace("exit 0","return"),
+            r#"
+}
+$cmd='"D:\My app\orbit.exe" --home "D:\My home" service-run daemon --json'
+$local='NT AUTHORITY\LocalService'
+if ((Probe $cmd $sid $local inspect) -ne 'match'){throw 'expected match'}
+if ((Probe $cmd 'S-1-5-21-099' $local inspect) -ne 'conflict'){throw 'foreign owner'}
+if ((Probe $cmd $sid 'S-1-5-21-099' inspect) -ne 'conflict'){throw 'foreign principal'}
+foreach($bad in @($cmd.Replace('daemon','relay'),$cmd.Replace('My home','Other home'),$cmd.Replace('My app','Other app'))){
+ if ((Probe $bad $sid $local inspect) -ne 'conflict'){throw 'foreign service'}
+}
+Probe $cmd $sid $local scm-migrate
+'Mocked SCM role, owner, principal, home, executable and migration arguments passed'
+"#,
+        ].concat();
+        run(
+            headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &probe,
+            ]),
+        )
+    }
+
+    #[test]
+    fn service_acl_is_role_scoped_and_recursive() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = canonical_windows_path(dir.path())?;
+        let shims = home.join("shims");
+        fs::create_dir(&shims)?;
+        let endpoint = shims.join("pty.sock");
+        let relay = home.join("relay.json");
+        for path in [&endpoint, &relay] {
+            fs::write(path, b"test")?;
+            orbit_client_core::windows_acl::restrict_file(path, false)?;
+        }
+        let check = |path: &Path, id: &str, wanted: bool| -> anyhow::Result<()> {
+            run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .env("CHECK_PATH",path).env("CHECK_ID",id).env("WANTED",if wanted{"yes"}else{"no"})
+                .args(["-NoProfile","-NonInteractive","-Command","if ((Get-Acl -LiteralPath $env:CHECK_PATH).Sddl.Contains($env:CHECK_ID) -ne ($env:WANTED -eq 'yes')) {throw 'service grant mismatch'}"]))
+        };
+        service_resources(ServiceRole::Relay, &home, true)?;
+        check(&home, "S-1-5-80-1308913816-", false)?;
+        check(&relay, "S-1-5-80-1308913816-", true)?;
+        service_resources(ServiceRole::Daemon, &home, true)?;
+        check(&endpoint, "S-1-5-80-193592288-", true)?;
+        service_resources(ServiceRole::Daemon, &home, false)?;
+        check(&endpoint, "S-1-5-80-193592288-", false)?;
+        service_resources(ServiceRole::Relay, &home, false)?;
+        check(&relay, "S-1-5-80-1308913816-", false)
+    }
+
+    #[test]
+    fn elevated_runtime_removes_unrelated_explicit_grants() -> anyhow::Result<()> {
+        if require_admin().is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let bin = canonical_windows_path(dir.path())?.join("bin");
+        fs::create_dir(&bin)?;
+        let exe = bin.join("orbit.exe");
+        fs::write(&exe, b"test")?;
+        for path in [&bin, &exe] {
+            run(headless_cmd(tool("icacls.exe"))
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:F"]))?;
+            secure_machine(path)?;
+            run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).env("CHECK_PATH",path)
+                .args(["-NoProfile","-NonInteractive","-Command","$acl=Get-Acl -LiteralPath $env:CHECK_PATH; if ($acl.Sddl.Contains(';;;WD)') -or !$acl.AreAccessRulesProtected -or $acl.Access.Count -ne 3) {throw 'unexpected machine ACL'}"]))?;
         }
         Ok(())
     }
@@ -454,6 +722,7 @@ pub(super) mod native {
             true,
             ProcessRefreshKind::nothing()
                 .with_cmd(UpdateKind::Always)
+                .with_environ(UpdateKind::Always)
                 .with_exe(UpdateKind::Always),
         );
         Some(system)
@@ -504,10 +773,11 @@ pub(super) mod native {
             .and_then(Path::file_name)
             .and_then(|v| v.to_str())
             .ok_or(denied)?;
-        // Numeric-only records permit discovery for graceful shutdown only.
+        // A legacy record still needs the exact listener, command and home.
         if !matches_identity(
             exe,
             p.cmd(),
+            p.environ(),
             p.start_time(),
             recorded.or(Some(p.start_time())),
             &["orbit", "daemon"],
@@ -556,22 +826,25 @@ pub(super) mod native {
                     Ok(lock) => lock.try_lock().is_ok(),
                     Err(e) => e.kind() == std::io::ErrorKind::NotFound,
                 };
-                if released && process_start(pid) != Some(start) {
+                if released && orbit_shim::windows_pid_confirmed_absent(pid) {
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if recorded.is_none() {
+        // Legacy PID files may use the initial snapshot only after authenticated
+        // shutdown was attempted. Require a second matching start time, role and home.
+        if recorded.is_none() && expected != ["orbit", "daemon"] {
             return false;
         }
+        let recorded = recorded.or(Some(start));
         // Pin the process handle and recheck creation time before terminating. Never end
         // the scheduler job or a process tree, which could include live shims.
         let Some(system) = snapshot(pid) else {
             return false;
         };
         let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else {
-            return true;
+            return orbit_shim::windows_pid_confirmed_absent(pid);
         };
         let Some(exe) = process
             .exe()
@@ -583,6 +856,7 @@ pub(super) mod native {
         if !matches_identity(
             exe,
             process.cmd(),
+            process.environ(),
             process.start_time(),
             recorded,
             expected,
@@ -590,33 +864,87 @@ pub(super) mod native {
         ) {
             return false;
         }
-        run(headless_cmd(tool("taskkill.exe")).args(["/PID", &pid.to_string(), "/F"])).is_ok()
+        // Force handle acquisition before checking creation time so PID reuse cannot
+        // redirect termination between the check and Kill.
+        if run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .env("ORBIT_STOP_PID",pid.to_string()).env("ORBIT_STOP_START",start.to_string())
+            .args(["-NoProfile","-NonInteractive","-Command",r#"
+                $ErrorActionPreference='Stop'
+                $process=[Diagnostics.Process]::GetProcessById([int]$env:ORBIT_STOP_PID)
+                $null=$process.Handle
+                if ([DateTimeOffset]::new($process.StartTime).ToUnixTimeSeconds() -ne [long]$env:ORBIT_STOP_START) { throw 'PID changed' }
+                $process.Kill()
+                if (!$process.WaitForExit(5000)) { throw 'Process did not exit' }
+            "#])).is_err() {
+            return false;
+        }
+        for _ in 0..50 {
+            if orbit_shim::windows_pid_confirmed_absent(pid)
+                && super::super::verify_lock_released(file).is_ok()
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    fn machine_path() -> anyhow::Result<PathBuf> {
+        let base = PathBuf::from(
+            std::env::var_os("ProgramData")
+                .ok_or_else(|| anyhow::anyhow!("missing ProgramData"))?,
+        );
+        anyhow::ensure!(base.is_absolute(), "expected absolute ProgramData");
+        Ok(base.join("Orbit").join("bin").join("orbit.exe"))
+    }
+
+    fn require_admin() -> anyhow::Result<()> {
+        run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
+            "if (!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Orbit as Administrator to manage the SCM service' }"]))
+    }
+
+    fn secure_machine(path: &Path) -> anyhow::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        for p in path.ancestors() {
+            anyhow::ensure!(
+                p.symlink_metadata()?.file_attributes() & 0x400 == 0,
+                "runtime reparse point: {}",
+                p.display()
+            );
+        }
+        run(headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .env("ORBIT_MACHINE_PATH", path)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("machine_acl.ps1"),
+            ]))
     }
 
     fn machine_runtime(source: &Path) -> anyhow::Result<PathBuf> {
-        let root = PathBuf::from(
-            std::env::var_os("ProgramData")
-                .ok_or_else(|| anyhow::anyhow!("missing ProgramData"))?,
-        )
-        .join("Orbit");
-        let bin = root.join("bin");
-        for dir in [&root, &bin] {
-            fs::create_dir_all(dir)?;
-            use std::os::windows::fs::MetadataExt;
-            anyhow::ensure!(
-                dir.symlink_metadata()?.file_attributes() & 0x400 == 0,
-                "refusing runtime reparse point"
-            );
-            run(headless_cmd(tool("icacls.exe")).arg(dir).args([
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-                "*S-1-5-19:(OI)(CI)RX",
-            ]))?;
+        require_admin()?;
+        let target = machine_path()?;
+        let bin = target
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing runtime bin"))?;
+        let root = bin
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("missing runtime root"))?;
+        for dir in [root, bin] {
+            orbit_client_core::windows_acl::reject_links(dir)?;
+            if !dir.try_exists()? {
+                fs::create_dir(dir)?;
+            }
+            secure_machine(dir)?;
         }
-        let target = bin.join("orbit.exe");
+        orbit_client_core::windows_acl::reject_links(&target)?;
+        anyhow::ensure!(
+            !packaged_runtime(source) || independent_runtime(source, &target),
+            "installer overlaps machine runtime"
+        );
         orbit_client_core::desktop_ops::stage_runtime(source, &target)?;
+        secure_machine(&target)?;
         Ok(target)
     }
 
@@ -641,7 +969,7 @@ pub(super) mod native {
             String::from_utf8_lossy(bytes).into_owned()
         };
         let mut legacy = false;
-        let mut bundled = false;
+        let mut bundled = packaged_runtime(exe);
         for key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(root) = std::env::var_os(key) {
                 let installer = PathBuf::from(root).join("Orbit").join("orbit.exe");
@@ -655,7 +983,11 @@ pub(super) mod native {
         let stable = super::super::resolve_user_home()
             .ok_or_else(|| anyhow::anyhow!("missing user profile"))?
             .join(".local/bin/orbit.exe");
-        if !stable.is_file() || stable.is_symlink() {
+        anyhow::ensure!(
+            !bundled || independent_runtime(exe, &stable),
+            "installer overlaps independent user runtime"
+        );
+        if bundled || !stable.is_file() || stable.is_symlink() {
             orbit_client_core::desktop_ops::stage_runtime(exe, &stable)?;
         }
         if legacy {
@@ -672,73 +1004,52 @@ pub(super) mod native {
     ) -> anyhow::Result<String> {
         let home = canonical_windows_path(home)?;
         let marker = marker(&home, role);
-        let is_scm = role == ServiceRole::Relay
-            || service
-            || fs::read_to_string(&marker).is_ok_and(|s| s == "scm");
+        let current = registration(role, &home, &machine_path()?)?;
+        let marked = fs::read_to_string(&marker).is_ok_and(|s| s == "scm");
+        if marked && current != Registration::Match {
+            super::super::verify_lock_released(&role.pid_file(&home))?;
+            service_resources(role, &home, false)?;
+            fs::remove_file(&marker)?;
+        }
+        let is_scm = role == ServiceRole::Relay || service || current == Registration::Match;
         if is_scm {
             eprintln!(
                 "Windows LocalService is intended for headless or relay hosts. It does not inherit your interactive provider PATH or OAuth credentials."
             );
+            anyhow::ensure!(
+                current != Registration::Conflict,
+                "conflicting SCM registration. Check owner, home, role and executable before retrying"
+            );
             let exe = machine_runtime(exe)?;
             let sc = tool("sc.exe");
             let name = role.unit_name();
-            let exists = headless_cmd(&sc)
-                .args(["query", name])
-                .output()?
-                .status
-                .success();
+            let exists = current == Registration::Match;
             if exists {
-                stop_scm(role)?;
+                stop_scm(role, &home, &exe)?;
             }
-            super::super::stop_pid_file_process(&role.pid_file(&home));
+            super::super::stop_pid_file_process(&role.pid_file(&home))?;
             if fs::read_to_string(&marker).is_ok_and(|v| v == "task") {
                 let tname = task_name(&sid()?, &home);
                 let sch = tool("schtasks.exe");
                 run(headless_cmd(sch).args(["/Delete", "/F", "/TN", &tname]))?;
             }
+            anyhow::ensure!(
+                registration(role, &home, &exe)? == current,
+                "SCM registration changed during installation"
+            );
             run(headless_cmd(&sc).args(service_args(
                 role,
                 &exe.to_string_lossy(),
                 &home.to_string_lossy(),
                 exists,
             )))?;
-            run(headless_cmd(&sc).args(["sidtype", name, "unrestricted"]))?;
-            // Upgrade already-protected children as well as newly inherited ACLs.
-            orbit_client_core::windows_acl::restrict_path(&home, true, name)?;
-            if role == ServiceRole::Daemon {
-                for entry in fs::read_dir(&home)? {
-                    let path = entry?.path();
-                    let file = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default();
-                    if matches!(
-                        file,
-                        "shims" | "runtime" | "browser-profiles" | "account_slots"
-                    ) {
-                        orbit_client_core::windows_acl::restrict_path(&path, true, name)?;
-                    } else if matches!(
-                        file,
-                        "host-keypair.json"
-                            | "mcp-token"
-                            | "pairing-secret"
-                            | "accounts.json"
-                            | "daemon.lock"
-                            | "config.json"
-                    ) || ["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
-                        file.strip_suffix(suffix).is_some_and(|db| {
-                            db.ends_with(".db")
-                                || db.ends_with(".sqlite")
-                                || db.ends_with(".sqlite3")
-                        })
-                    }) {
-                        orbit_client_core::windows_acl::restrict_path(&path, false, name)?;
-                    }
-                }
-            }
+            install_service_access(role, &home)?;
+            secure_machine(&exe)?;
+            require_registration(role, &home, &exe)?;
             run(headless_cmd(&sc).args(failure_args(role)))?;
             run(headless_cmd(&sc).args(["failureflag", name, "1"]))?;
             fs::write(marker, "scm")?;
+            require_registration(role, &home, &exe)?;
             run(headless_cmd(&sc).args(["start", name]))?;
             Ok(format!("Windows SCM ({name})"))
         } else {
@@ -746,7 +1057,7 @@ pub(super) mod native {
             let name = task_name(&sid, &home);
             let sch = tool("schtasks.exe");
             let exe = migrate_legacy_install_dir_tasks(exe, &name)?;
-            super::super::stop_pid_file_process(&role.pid_file(&home));
+            super::super::stop_pid_file_process(&role.pid_file(&home))?;
             let task = task_xml(&exe.to_string_lossy(), &home.to_string_lossy(), &sid);
             let bytes: Vec<u8> = std::iter::once(0xfeff)
                 .chain(task.encode_utf16())
@@ -764,7 +1075,103 @@ pub(super) mod native {
             Ok(format!("Task Scheduler ({name})"))
         }
     }
-    fn stop_scm(role: ServiceRole) -> anyhow::Result<()> {
+    fn install_service_access(role: ServiceRole, home: &Path) -> anyhow::Result<()> {
+        let name = role.unit_name();
+        run(headless_cmd(tool("sc.exe")).args(["sidtype", name, "unrestricted"]))?;
+        run(headless_cmd(tool("reg.exe")).args([
+            "add",
+            &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"),
+            "/v",
+            "OrbitOwnerSid",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &sid()?,
+            "/f",
+        ]))?;
+        run(headless_cmd(tool("reg.exe")).args([
+            "add",
+            &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"),
+            "/v",
+            "OrbitHome",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &home.to_string_lossy(),
+            "/f",
+        ]))?;
+        service_resources(role, home, true)
+    }
+
+    fn service_resources(role: ServiceRole, home: &Path, grant: bool) -> anyhow::Result<()> {
+        use orbit_client_core::windows_acl::restrict_path;
+        let name = if grant {
+            role.unit_name()
+        } else {
+            match role {
+                ServiceRole::Daemon => "revoke-orbit-daemon",
+                ServiceRole::Relay => "revoke-orbit-relay",
+            }
+        };
+        if role == ServiceRole::Relay {
+            // Strip any legacy inheritable relay grant while retaining an explicitly
+            // registered daemon for this home.
+            restrict_path(home, true, "registered-orbit-daemon")?;
+            let config = home.join("relay.json");
+            if config.try_exists()? {
+                restrict_path(&config, false, name)?;
+            }
+            return Ok(());
+        }
+        restrict_path(home, true, name)?;
+        let mut dirs = vec![home.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let file = path
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or_default();
+                if dir == home
+                    && !matches!(
+                        file,
+                        "shims"
+                            | "runtime"
+                            | "logs"
+                            | "browser-profiles"
+                            | "account_slots"
+                            | "host-keypair.json"
+                            | "mcp-token"
+                            | "pairing-secret"
+                            | "accounts.json"
+                            | "daemon.lock"
+                            | "daemon.pid"
+                            | "daemon.json"
+                            | "config.json"
+                    )
+                    && !["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
+                        file.strip_suffix(suffix).is_some_and(|db| {
+                            db.ends_with(".db")
+                                || db.ends_with(".sqlite")
+                                || db.ends_with(".sqlite3")
+                        })
+                    })
+                {
+                    continue;
+                }
+                orbit_client_core::windows_acl::reject_links(&path)?;
+                let is_dir = path.symlink_metadata()?.is_dir();
+                restrict_path(&path, is_dir, name)?;
+                if is_dir {
+                    dirs.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_scm(role: ServiceRole, home: &Path, exe: &Path) -> anyhow::Result<()> {
+        require_registration(role, home, exe)?;
         use windows_service::{
             service::ServiceAccess,
             service_manager::{ServiceManager, ServiceManagerAccess},
@@ -774,7 +1181,8 @@ pub(super) mod native {
             role.unit_name(),
             ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
         )?;
-        let state = service.query_status()?.current_state;
+        let status = service.query_status()?;
+        let state = status.current_state;
         if state == ServiceState::Stopped {
             return Ok(());
         }
@@ -782,35 +1190,55 @@ pub(super) mod native {
             service.stop()?;
         }
         for _ in 0..100 {
-            if service.query_status()?.current_state == ServiceState::Stopped {
+            if service.query_status()?.current_state == ServiceState::Stopped
+                && status
+                    .process_id
+                    .is_none_or(|pid| pid == 0 || orbit_shim::windows_pid_confirmed_absent(pid))
+            {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
         }
         anyhow::bail!("Windows service stop timed out")
     }
-    pub fn stop(role: ServiceRole, home: &Path) -> anyhow::Result<()> {
+    fn remove_service(role: ServiceRole, home: &Path, exe: &Path) -> anyhow::Result<()> {
+        stop_scm(role, home, exe)?;
+        super::super::stop_pid_file_process(&role.pid_file(home))?;
+        require_registration(role, home, exe)?;
+        service_resources(role, home, false)?;
+        require_registration(role, home, exe)?;
+        run(headless_cmd(tool("sc.exe")).args(["delete", role.unit_name()]))
+    }
+    pub fn stop(role: ServiceRole, home: &Path) -> anyhow::Result<super::super::StopOutcome> {
+        use super::super::StopOutcome;
         let home = canonical_windows_path(home)?;
         let file = marker(&home, role);
         match fs::read_to_string(&file) {
             Ok(v) if v == "scm" => {
-                stop_scm(role)?;
-                run(headless_cmd(tool("sc.exe")).args(["delete", role.unit_name()]))?;
+                let exe = machine_path()?;
+                if registration(role, &home, &exe)? != Registration::Match {
+                    super::super::verify_lock_released(&role.pid_file(&home))?;
+                    service_resources(role, &home, false)?;
+                    fs::remove_file(file)?;
+                    anyhow::bail!(
+                        "stale SCM marker removed. Service identity does not match this home and was left untouched"
+                    );
+                }
+                remove_service(role, &home, &exe)?;
             }
             Ok(v) if v == "task" => {
                 let task = task_name(&sid()?, &home);
                 let sch = tool("schtasks.exe");
-                super::super::stop_pid_file_process(&role.pid_file(&home));
+                super::super::stop_pid_file_process(&role.pid_file(&home))?;
                 run(headless_cmd(sch).args(["/Delete", "/F", "/TN", &task]))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                super::super::stop_pid_file_process(&role.pid_file(&home));
-                return Ok(());
+                return super::super::stop_pid_file_process(&role.pid_file(&home));
             }
             _ => anyhow::bail!("unrecognized Windows supervisor"),
         }
         fs::remove_file(file)?;
-        Ok(())
+        Ok(StopOutcome::Stopped)
     }
     pub fn dispatch(role: ServiceRole, home: PathBuf) -> anyhow::Result<()> {
         START
@@ -937,15 +1365,37 @@ mod tests {
         assert!(matches_identity(
             "ORBIT.EXE",
             &args,
+            &[],
             123,
             Some(123),
             expected,
             home.path()
         ));
+        let implicit = ["orbit.exe".into(), "daemon".into()];
+        let environment = [format!("orbit_home={}", home.path().display()).into()];
+        assert!(matches_identity(
+            "orbit.exe",
+            &implicit,
+            &environment,
+            123,
+            Some(123),
+            expected,
+            home.path()
+        ));
+        assert!(!matches_identity(
+            "orbit.exe",
+            &implicit,
+            &environment,
+            123,
+            Some(123),
+            expected,
+            other.path()
+        ));
         for recorded in [None, Some(0), Some(122)] {
             assert!(!matches_identity(
                 "orbit.exe",
                 &args,
+                &[],
                 123,
                 recorded,
                 expected,
@@ -955,6 +1405,7 @@ mod tests {
         assert!(!matches_identity(
             "orbit.exe",
             &args,
+            &[],
             123,
             Some(123),
             expected,
@@ -963,6 +1414,7 @@ mod tests {
         assert!(!matches_identity(
             "orbit.exe",
             &args,
+            &[],
             0,
             Some(0),
             expected,
@@ -971,6 +1423,7 @@ mod tests {
         assert!(!matches_identity(
             "other.exe",
             &args,
+            &[],
             123,
             Some(123),
             expected,
@@ -982,6 +1435,7 @@ mod tests {
             assert!(!matches_identity(
                 "orbit.exe",
                 &wrong,
+                &[],
                 123,
                 Some(123),
                 expected,

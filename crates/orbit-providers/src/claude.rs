@@ -47,7 +47,7 @@ use launch::{ClaudeSessionStartMode, spawn_claude_shim_and_init};
 pub use launch::{
     reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files, spawn_claude_session,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use permissions::handle_claude_control_request;
 use permissions::handle_claude_control_request_with_extra_roots;
 use step_usage::ClaudeStepUsage;

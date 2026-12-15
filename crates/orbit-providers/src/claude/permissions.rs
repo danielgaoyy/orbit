@@ -275,7 +275,7 @@ impl ClaudeActorState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_claude_control_request(
     val: &Value,

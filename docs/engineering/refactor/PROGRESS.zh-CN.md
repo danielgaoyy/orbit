@@ -1595,3 +1595,29 @@ Linux x86_64、rustc 1.100.1、v0.15.29，分别执行 `cargo build --locked --r
 | `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 157–181 | 快照与持久化字段 |
 
 格式及差异检查通过，侧会话单元测试 6 项通过。工作区构建出的 side_turns 集成测试二进制核对包含新增断言后直接运行，1 项通过。完整工作区与平台 CI 待回收。
+
+## 接手批次七十七 · Desktop 与 Web 的侧提问状态入口
+
+Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 失败、10 忽略，严格 Clippy 与 doctor 通过。此前两项 E2E 本次也通过。客户端沿用既有 Store 分片，将工作区文件与侧提问分离，保留外部动作、状态键、订阅与进程间接口。workspace-slice.ts 从 3,980 行降至 2,789 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `fe88c029255cf3b7287ee1490a0655285b98df5f` | 1–267、2065–3150 | 侧提问目标、预热、提交、恢复、取消、重置与提升 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `fce7c548671ae8f2d4cd8e24aa43156895ce0c1a` | 1–1189 | 沿用原函数，逐段比对迁移内容和新入口 |
+| `apps/desktop/src/state/orbit-store.ts` | `310f28a15b09051679fd96c161fb265b9daad65c` | 30–49、1110–1177 | 动作组装 |
+| `apps/desktop/src/state/orbit-store.ts` | `fa1916fc705a99c09c1317bf13da2965b7d17499` | 39–46、1134–1140、1149–1155 | 注册分片 |
+| `apps/desktop/src/state/store-runtime.ts` | `1d20c23d9a31ae7ea3f9f0a59f5d11ee74f03835` | 265–379、422–460 | 跨分片签名及上下文 |
+| `apps/desktop/src/state/store-slices.test.ts` | `88ff95e78bd425a7bbc77f90c3949b1c3a67bb99` | 320–384 | 原切分与导出约束 |
+| `apps/desktop/src/state/store-slices.test.ts` | `619ebf1a7c896e6709e03402972530c90f1005f8` | 321–327、356–362 | 新增分片检查 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3ce335cf0e5e2440eb20bf32932b03470cb12778` | 1–302 | 作用域、线程标识与迁移 |
+| `apps/desktop/src/state/store-helpers.ts` | `30d5836890f55235b7385dd1a2b4d5f8afff525f` | 136–156 | 主输入框和草稿键 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `d3fcb180c3d16651c4cf82b4d25352df22feb2b4` | 1119–1153、1823–1869、2399–2433 | 两种命令提交路径 |
+| `apps/desktop/src/components/composer/omni-composer.tsx` | `f9e9861fa0ae5a164fd27c68858eaacd058bb183` | 1007–1046 | 快捷提交和新线程 |
+| `apps/desktop/src/components/side-panel/side-panel-launchpad.tsx` | `b1010c747e7a5f0da259da3dec4ba9e0d4aa8439` | 416–451 | 面板快捷入口 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 298–569 | 选择器、预热、刷新、清除与提交 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e56caf5ba71913e41b42497a9ef97b4523841b3b` | 704–775 | 请求 ID 与回调通道 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2945–3062 | 条目、快照和事件类型 |
+| `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 320–442 | Rust 侧返回 ID 和独立事件循环 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 共享代码构建 |
+
+两端已构建基准版本。忽略多余空行后，移出函数与原文一致。Desktop TypeScript 和 Store、侧栏 38 项测试通过。取消与终态、缺失父摘要、过期异步回包待独立复现。

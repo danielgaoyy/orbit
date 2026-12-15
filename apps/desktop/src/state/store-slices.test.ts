@@ -321,7 +321,7 @@ describe("Modular store slices & stage extraction contract (B2-07)", () => {
   const stateDir = path.dirname(fileURLToPath(import.meta.url));
   const stageDir = path.resolve(stateDir, "..", "components", "stage");
 
-  it("preserves all backwards-compatible public exports on orbit-store.ts and wires all 7 domain slices", () => {
+  it("preserves all backwards-compatible public exports on orbit-store.ts and wires all 8 domain slices", () => {
     const storeSource = readFileSync(path.join(stateDir, "orbit-store.ts"), "utf8");
     const storeLines = storeSource.split("\n").length;
     assert.ok(
@@ -356,6 +356,7 @@ describe("Modular store slices & stage extraction contract (B2-07)", () => {
       "updater-slice.ts",
       "stage-stream-slice.ts",
       "workspace-slice.ts",
+      "side-question-slice.ts",
       "terminal-slice.ts",
       "automations-slice.ts",
       "preferences-slice.ts",

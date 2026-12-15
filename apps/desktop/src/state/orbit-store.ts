@@ -37,6 +37,7 @@ import {
 import { createAutomationsSlice } from "./slices/automations-slice";
 import { createFleetSlice } from "./slices/fleet-slice";
 import { createPreferencesSlice } from "./slices/preferences-slice";
+import { createSideQuestionSlice } from "./slices/side-question-slice";
 import { createStageStreamSlice } from "./slices/stage-stream-slice";
 import { createTerminalSlice, terminalOwnerChanged } from "./slices/terminal-slice";
 import { createUpdaterSlice } from "./slices/updater-slice";
@@ -1134,6 +1135,7 @@ const storeContext: OrbitStoreContext = {
 const fleetSlice = createFleetSlice(storeContext);
 const updaterSlice = createUpdaterSlice(storeContext);
 const stageStreamSlice = createStageStreamSlice(storeContext);
+const sideQuestionSlice = createSideQuestionSlice(storeContext);
 const workspaceSlice = createWorkspaceSlice(storeContext);
 const terminalSlice = createTerminalSlice(storeContext);
 const automationsSlice = createAutomationsSlice(storeContext);
@@ -1150,6 +1152,7 @@ export const orbitActions = {
   ...updaterSlice,
   ...stageStreamSlice,
   ...workspaceSlice,
+  ...sideQuestionSlice,
   ...terminalSlice,
   ...automationsSlice,
   ...preferencesSlice,

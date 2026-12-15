@@ -136,7 +136,7 @@ pub fn ensure_terminal_slot(
 }
 
 async fn write_terminal_input_impl(
-    core: &Arc<orbit_client_core::OrbitAppCore>,
+    core: &Arc<orbit_client_core::app_core::OrbitAppCore>,
     host_id: &str,
     terminal_id: &str,
     data: &str,
@@ -483,8 +483,8 @@ mod tests {
 
     #[test]
     fn write_terminal_input_rejects_unattached_or_unknown_host() {
-        let core =
-            orbit_client_core::OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let core = orbit_client_core::app_core::OrbitAppCore::open_in_memory_with_discovery(false)
+            .expect("core");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -407,9 +407,7 @@ async fn resolve_host_home_dir_impl(
     if trimmed_host.is_empty() {
         return Err("host_id is required".into());
     }
-    core.list_directory_confirmed(trimmed_host, None)
-        .await
-        .map(|v| v.current_path)
+    core.resolve_host_home_dir(trimmed_host).await
 }
 
 #[tauri::command]

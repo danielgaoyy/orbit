@@ -760,7 +760,9 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         });
         await ctx.actions.reloadHostDetail(resolved.hostId, true);
         const promotedAgentId = result.agent.agent_id;
-        ctx.actions.selectAgent(resolved.hostId, promotedAgentId);
+        if (composerScopeKey(getState()) === composerScopeKey(resolved.snap)) {
+          ctx.actions.selectAgent(resolved.hostId, promotedAgentId);
+        }
         notifyToast(
           opts?.worktree
             ? t("sideQuestion.promotedWorktreeToast")

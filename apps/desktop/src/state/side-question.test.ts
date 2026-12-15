@@ -286,3 +286,21 @@ it("cancels a queued turn and skips obsolete warming on a second reset", async (
   assert.equal(ask.mock.callCount(), 0);
   assert.equal(store.getState().sideQuestionsByScope[scope], undefined);
 });
+
+it("refreshes the promoted host without taking focus back from a new selection", async (t) => {
+  const store = setup();
+  const select = t.mock.fn();
+  const reload = t.mock.fn(async () => {});
+  Object.assign(store.actions, { selectAgent: select, reloadHostDetail: reload });
+  t.mock.method(orbitIpc, "promoteSideQuestionToSession", async () => ({ agent: { agent_id: "new" } }));
+  const opts = { ...target, scopeOverride: scope };
+  const pending = store.promoteSideQuestionToSession(opts);
+  store.setState((s) => ({ ...s, selectedHostId: "h2", selectedAgentId: "a2" }));
+  assert.equal(await pending, "new");
+  assert.deepEqual(reload.mock.calls[0].arguments, ["h1", true]);
+  assert.equal(select.mock.callCount(), 0);
+
+  store.setState((s) => ({ ...s, selectedHostId: "h1", selectedAgentId: "a1" }));
+  assert.equal(await store.promoteSideQuestionToSession(opts), "new");
+  assert.deepEqual(select.mock.calls[0].arguments, ["h1", "new"]);
+});

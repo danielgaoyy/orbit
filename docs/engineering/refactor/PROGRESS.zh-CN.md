@@ -1707,3 +1707,17 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/lib/ipc/client.ts` | `e56caf5ba71913e41b42497a9ef97b4523841b3b` | 756–757 | 重置调用签名 |
 
 修改前新问题为 undefined，另一个标签标题变为 Side Question。修复后 TypeScript、侧提问 12 项通过，含第二次重置取消排队问题的用例。远端失败沿用原有本地清理策略。
+
+## 接手批次八十四 · 后台创建会话保留新的主窗口选择
+
+侧提问转为新会话时，创建和重载主机列表都可能晚于用户切换主机。仍刷新原主机、返回创建结果并反馈成败，只在主窗口选择未改变时自动打开。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `42dedc0eb065ae9e6c3808e75484a9e94d047d29` | 727–774 | 异步操作后无条件选中原主机 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c7ce42a1a84dc0aeccc6c23cc555f7e49429c962` | 727–776 | 创建和刷新后对比主窗口目标 |
+| `apps/desktop/src/state/side-question.test.ts` | `24fb2bdd58c89453fd0df2d2297c9735afe32880` | 290–306 | 切换主机及未切换两条路径 |
+| `apps/desktop/src/state/store-helpers.ts` | `30d5836890f55235b7385dd1a2b4d5f8afff525f` | 136–147 | 主窗口草稿与会话键 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `a732530773f92d53cb04a583f5888cbc039dff07` | 1130–1158 | 指定主机详情重载及全局概览 |
+
+复现切换后仍调用一次 selectAgent。修复后 TypeScript 和 13 项侧提问测试通过。旧版上下文等待期间的用户输入仍待核对。

@@ -621,6 +621,19 @@ impl OrbitStore {
         agent_id: &str,
         events: &[TimelineEvent],
     ) -> Result<(), StoreError> {
+        self.replace_replica_timeline_with_cursor_for_host(host_id, agent_id, events, None, None)
+    }
+
+    /// Replace replica events, search entries, and cursor metadata in one transaction.
+    /// The cursor defaults to the last replaced sequence and the history flag defaults to false.
+    pub fn replace_replica_timeline_with_cursor_for_host(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        events: &[TimelineEvent],
+        contiguous_seq: Option<u64>,
+        has_older: Option<bool>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.write_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resolved_host = search::resolve_replica_host_id(&tx, host_id, agent_id);
@@ -678,13 +691,13 @@ impl OrbitStore {
                 max_seq = ev.seq;
             }
         }
-        if max_seq > 0 {
-            let max_seq_i64 = i64::try_from(max_seq)
+        if max_seq > 0 || contiguous_seq.is_some() || has_older.is_some() {
+            let cursor = i64::try_from(contiguous_seq.unwrap_or(max_seq))
                 .map_err(|_| StoreError::InvalidArgument("contiguous_seq exceeds i64".into()))?;
             tx.execute(
                 "INSERT INTO client_replica_cursors (host_id, agent_id, contiguous_seq, has_older)
-                 VALUES (?1, ?2, ?3, 0)",
-                params![resolved_host, agent_id, max_seq_i64],
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![resolved_host, agent_id, cursor, has_older.unwrap_or(false)],
             )?;
         }
         tx.commit()?;

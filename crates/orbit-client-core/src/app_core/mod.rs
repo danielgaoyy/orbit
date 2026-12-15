@@ -141,6 +141,7 @@ mod state;
 mod terminals;
 #[cfg(test)]
 mod tests;
+mod timeline_sync;
 mod transcript_export;
 mod transport;
 mod workspace_ops;

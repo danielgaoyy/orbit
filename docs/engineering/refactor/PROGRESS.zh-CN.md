@@ -2156,3 +2156,17 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 3997–4067 | JSON、Zstd 和中继编解码契约 |
 
 连接模块 25 项通过，新增 2 项检查缺省、空白、具名网格的两种编码往返及直连解码范围。跨主机与中继端到端复验待汇总。
+
+## 接手批次一百一十 · 请求登记、握手等待和超时归入 RPC 模块
+
+调用入口与等待表放在一起。用显式的在线、仍在连接和失败路径替换嵌套 Result，保留先订阅、再持读锁查找和登记、离锁后等待的次序。握手仍最多占用总时限一半且不超过三秒，通知落后和到期后都重新查表。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `bad4f2288dc34dc8564ce20fce1bfd6817ed27a8` | 769–849、851–886 | 原请求路径、计时及失败文案 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `123453476fc141a13c765c1dd380bd4fda92dbe4` | 763–776 | 登记和摘要边界 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `d174359d27deeaf105c76abb6b1fa9a457c47782` | 1–68 | 原等待表的清理和复用 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–14、73–171 | 统一请求入口与时间预算 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `73437e125c60d3a026077e1998e434f9c362e713` | 233–283 | 同名主机在另一网格上线和同网格其他主机上线均不抢发 |
+
+26 项定向通过。新用例在发布通知前先将连接表置为就绪，逐次检查无关通知未导致入队，匹配的通知只发出目标请求。`origin/main` 仍为 `87a2cdbc`。整仓和端到端复验待汇总。

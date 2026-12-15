@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::Utc;
 use orbit_crypto::PairingOffer;
@@ -765,122 +764,6 @@ impl ConnectedHostsManager {
             .find(|l| l.mesh_id == eff_mesh && l.host_id.as_deref() == Some(target_host_id))
             .and_then(|l| l.remote_info.as_ref())
             .is_some_and(|info| info.supports_exact_create_mode)
-    }
-
-    /// Legacy unscoped RPC helper (fails closed if multiple independent meshes exist).
-    pub async fn send_rpc(
-        &self,
-        target_host_id: &str,
-        request_id: Uuid,
-        msg: WireMessage,
-        timeout: Duration,
-    ) -> anyhow::Result<WireMessage> {
-        let mesh_id = self.resolve_effective_mesh_id(None)?;
-        self.send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
-            .await
-    }
-
-    /// Send a single-hop correlated RPC to a connected remote Daemon inside `mesh_id` and await its
-    /// reply, briefly waiting if the link is still completing its initial handshake (`Connecting`).
-    pub async fn send_rpc_in_mesh(
-        &self,
-        mesh_id: &str,
-        target_host_id: &str,
-        request_id: Uuid,
-        msg: WireMessage,
-        timeout: Duration,
-    ) -> anyhow::Result<WireMessage> {
-        let eff_mesh = normalize_mesh_id_or_default(Some(mesh_id));
-        let started = tokio::time::Instant::now();
-        let wait_budget = timeout.min(Duration::from_secs(6)) / 2;
-        let wait_deadline = started + wait_budget;
-
-        let (tx, mut rpc) = loop {
-            let mut status_rx = self.status_updates_tx.subscribe();
-            let state = {
-                let links = self.links.read().await;
-                let found = links.values().find(|l| {
-                    l.mesh_id == eff_mesh && l.host_id.as_deref() == Some(target_host_id)
-                });
-                match found {
-                    None => Err(anyhow::anyhow!(
-                        "connected host `{target_host_id}` is not registered in mesh `{eff_mesh}`"
-                    )),
-                    Some(link) if link.status == ConnectedHostStatus::Online => {
-                        if let Some(tx) = link.tx.clone() {
-                            // Register under the read lock so replacement cannot miss this call.
-                            Ok(Ok((tx, link.pending_rpcs.register(request_id)?)))
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "connected host `{target_host_id}` transport unavailable"
-                            ))
-                        }
-                    }
-                    Some(link) if link.status == ConnectedHostStatus::Connecting => {
-                        Ok(Err(link.last_error.clone()))
-                    }
-                    Some(link) => Err(anyhow::anyhow!(
-                        "connected host `{target_host_id}` is not online (status: {:?}{})",
-                        link.status,
-                        link.last_error
-                            .as_deref()
-                            .map(|e| format!(", {e}"))
-                            .unwrap_or_default()
-                    )),
-                }
-            };
-
-            match state? {
-                Ok(ready) => break ready,
-                Err(last_err) => {
-                    let now = tokio::time::Instant::now();
-                    if now >= wait_deadline || wait_budget.is_zero() {
-                        anyhow::bail!(
-                            "connected host `{target_host_id}` is not online (status: Connecting{})",
-                            last_err
-                                .as_deref()
-                                .map(|e| format!(", {e}"))
-                                .unwrap_or_default()
-                        );
-                    }
-                    let wait_for = wait_deadline.saturating_duration_since(now);
-                    let _ = tokio::time::timeout(wait_for, async {
-                        while let Ok((ev_mesh, summary)) = status_rx.recv().await {
-                            if ev_mesh == eff_mesh
-                                && summary.host_id.as_deref() == Some(target_host_id)
-                                && summary.status != ConnectedHostStatus::Connecting
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
-                }
-            }
-        };
-
-        let remaining_timeout = timeout.saturating_sub(started.elapsed());
-        if remaining_timeout.is_zero() {
-            anyhow::bail!("RPC to connected host `{target_host_id}` timed out before send");
-        }
-
-        // A busy writer must not extend the budget already spent waiting for the link.
-        tokio::time::timeout(remaining_timeout, async {
-            // A disabled or replaced link can still have a full writer queue.
-            let reply = tokio::select! {
-                biased;
-                reply = &mut rpc.reply => reply,
-                sent = tx.send(msg) => {
-                    sent.map_err(|_| anyhow::anyhow!("failed to send RPC to host `{target_host_id}`: link closed"))?;
-                    (&mut rpc.reply).await
-                }
-            };
-            reply.map_err(|_| {
-                anyhow::anyhow!("connected host `{target_host_id}` disconnected before replying")
-            })
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("RPC to connected host `{target_host_id}` timed out"))?
     }
 }
 

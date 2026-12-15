@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 pub(super) async fn online_peer() -> (
@@ -226,4 +228,56 @@ async fn disabling_a_link_fails_sent_and_queued_calls_without_waiting_for_timeou
         matches!(rx.try_recv(), Ok(WireMessage::ListModels { request_id }) if request_id == id)
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn connecting_rpc_only_wakes_for_its_mesh_and_host() {
+    let (_dir, manager, mut rx) = online_peer().await;
+    manager
+        .links
+        .write()
+        .await
+        .get_mut("registration")
+        .expect("link")
+        .status = ConnectedHostStatus::Connecting;
+    let id = Uuid::new_v4();
+    let mut rpc = Box::pin(list_models(&manager, id, Duration::from_secs(30)));
+    assert!(futures_util::poll!(&mut rpc).is_pending());
+    assert!(rx.try_recv().is_err());
+
+    // Make the link ready before publishing. Any spurious wakeup would now send the RPC.
+    let (summary, pending) = {
+        let mut links = manager.links.write().await;
+        let link = links.get_mut("registration").expect("link");
+        link.status = ConnectedHostStatus::Online;
+        (
+            build_summary(&saved_peer(), Some(link)),
+            Arc::clone(&link.pending_rpcs),
+        )
+    };
+    let mut other = summary.clone();
+    other.host_id = Some("other".into());
+    for event in [
+        ("elsewhere".into(), summary.clone()),
+        ("mesh".into(), other),
+    ] {
+        manager.status_updates_tx.send(event).expect("subscriber");
+        assert!(futures_util::poll!(&mut rpc).is_pending());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(pending.len(), 0);
+    }
+    manager
+        .status_updates_tx
+        .send(("mesh".into(), summary))
+        .expect("subscriber");
+    assert!(futures_util::poll!(&mut rpc).is_pending());
+    assert!(
+        matches!(rx.try_recv(), Ok(WireMessage::ListModels { request_id }) if request_id == id)
+    );
+    pending
+        .take(id)
+        .expect("waiter")
+        .send(WireMessage::Pong { ts_ms: 21 })
+        .expect("reply");
+    assert!(matches!(rpc.await, Ok(WireMessage::Pong { ts_ms: 21 })));
 }

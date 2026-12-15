@@ -1,0 +1,339 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::MediaServerState;
+
+const MAX_CACHEABLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const DISK_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+const CHUNK_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const META_CACHE_TTL: Duration = Duration::from_secs(15);
+const META_CACHE_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct DiskCacheMeta {
+    pub(super) mime_type: String,
+    pub(super) etag: String,
+    pub(super) size_bytes: u64,
+    cached_at_ms: i64,
+}
+
+#[derive(Clone)]
+pub(super) struct RemoteMediaMeta {
+    pub(super) mime_type: String,
+    pub(super) etag: String,
+    pub(super) total_size: u64,
+    pub(super) cached_at: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteMediaMetaCache {
+    entries: HashMap<String, RemoteMediaMeta>,
+    order: VecDeque<String>,
+}
+
+impl RemoteMediaMetaCache {
+    pub(super) fn get_fresh(&self, key: &str) -> Option<RemoteMediaMeta> {
+        let entry = self.entries.get(key)?;
+        if entry.cached_at.elapsed() <= META_CACHE_TTL {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn insert(&mut self, key: String, meta: RemoteMediaMeta) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
+        self.entries.insert(key.clone(), meta);
+        self.order.push_back(key);
+        while self.entries.len() > META_CACHE_MAX_ENTRIES {
+            if let Some(evict) = self.order.pop_front() {
+                self.entries.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+pub(super) struct ChunkCacheKey {
+    pub(super) cache_key: String,
+    pub(super) etag: String,
+    pub(super) chunk_idx: u64,
+}
+
+pub(super) struct ChunkLruCache {
+    entries: HashMap<ChunkCacheKey, Arc<Vec<u8>>>,
+    order: VecDeque<ChunkCacheKey>,
+    total_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl Default for ChunkLruCache {
+    fn default() -> Self {
+        Self::with_budget(CHUNK_CACHE_BUDGET_BYTES)
+    }
+}
+
+impl ChunkLruCache {
+    pub(super) fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            budget_bytes,
+        }
+    }
+
+    pub(super) fn get(&mut self, key: &ChunkCacheKey) -> Option<Arc<Vec<u8>>> {
+        let val = self.entries.get(key)?.clone();
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+        Some(val)
+    }
+
+    pub(super) fn insert(&mut self, key: ChunkCacheKey, bytes: Arc<Vec<u8>>) {
+        if bytes.is_empty() || bytes.len() > self.budget_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.order.retain(|k| k != &key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.entries.insert(key.clone(), bytes);
+        self.order.push_back(key);
+        while self.total_bytes > self.budget_bytes {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InMemoryMediaCache {
+    entries: HashMap<String, Arc<CachedMediaBlob>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+pub(super) struct CachedMediaBlob {
+    pub(super) mime_type: String,
+    pub(super) etag: String,
+    pub(super) bytes: Vec<u8>,
+}
+
+const MEM_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const MEM_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+impl InMemoryMediaCache {
+    pub(super) fn get(&self, key: &str) -> Option<Arc<CachedMediaBlob>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, blob: Arc<CachedMediaBlob>) {
+        if blob.bytes.len() > MEM_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            self.order.retain(|k| k != &key);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(blob.bytes.len());
+        self.entries.insert(key.clone(), blob);
+        self.order.push_back(key);
+        while self.total_bytes > MEM_CACHE_BUDGET_BYTES {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+    }
+}
+
+impl MediaServerState {
+    pub(super) fn can_cache_complete_media(&self, size: u64) -> bool {
+        size <= MEM_CACHE_MAX_ENTRY_BYTES as u64
+            || (size <= MAX_CACHEABLE_FILE_BYTES && self.cache_dir.is_some())
+    }
+
+    pub(super) fn cache_complete_media(
+        self: &Arc<Self>,
+        key: String,
+        mime_type: String,
+        etag: String,
+        bytes: Vec<u8>,
+    ) {
+        if !self.can_cache_complete_media(bytes.len() as u64) {
+            return;
+        }
+        let blob = Arc::new(CachedMediaBlob {
+            mime_type,
+            etag,
+            bytes,
+        });
+        if let Ok(mut cache) = self.mem_cache.lock() {
+            cache.insert(key.clone(), Arc::clone(&blob));
+        }
+        if self.cache_dir.is_some() {
+            let server = Arc::clone(self);
+            tokio::task::spawn_blocking(move || server.write_disk_cache_sync(&key, &blob));
+        }
+    }
+
+    fn disk_cache_paths(&self, cache_key: &str) -> Option<(PathBuf, PathBuf)> {
+        let dir = self.cache_dir.as_ref()?;
+        Some((
+            dir.join(format!("{cache_key}.bin")),
+            dir.join(format!("{cache_key}.meta")),
+        ))
+    }
+
+    pub(super) async fn read_disk_cache_meta(
+        &self,
+        cache_key: &str,
+    ) -> Option<(PathBuf, DiskCacheMeta)> {
+        let (bin_path, meta_path) = self.disk_cache_paths(cache_key)?;
+        let meta_bytes = tokio::fs::read(&meta_path).await.ok()?;
+        let meta: DiskCacheMeta = serde_json::from_slice(&meta_bytes).ok()?;
+        let fs_meta = tokio::fs::metadata(&bin_path).await.ok()?;
+        if fs_meta.len() != meta.size_bytes {
+            return None;
+        }
+        Some((bin_path, meta))
+    }
+
+    fn write_disk_cache_sync(&self, cache_key: &str, blob: &CachedMediaBlob) {
+        let Some(dir) = self.cache_dir.as_ref() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let Some((bin_path, meta_path)) = self.disk_cache_paths(cache_key) else {
+            return;
+        };
+        let suffix = Uuid::new_v4().simple().to_string();
+        let tmp_bin = dir.join(format!(".{cache_key}.{suffix}.bin.tmp"));
+        let tmp_meta = dir.join(format!(".{cache_key}.{suffix}.meta.tmp"));
+        if std::fs::write(&tmp_bin, &blob.bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o600));
+        }
+        let meta = DiskCacheMeta {
+            mime_type: blob.mime_type.clone(),
+            etag: blob.etag.clone(),
+            size_bytes: blob.bytes.len() as u64,
+            cached_at_ms: unix_ms_now(),
+        };
+        let Ok(meta_json) = serde_json::to_vec(&meta) else {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return;
+        };
+        if std::fs::write(&tmp_meta, &meta_json).is_err() {
+            let _ = std::fs::remove_file(&tmp_bin);
+            let _ = std::fs::remove_file(&tmp_meta);
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_meta, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp_bin, &bin_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_bin);
+            let _ = std::fs::remove_file(&tmp_meta);
+            return;
+        }
+        if std::fs::rename(&tmp_meta, &meta_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_meta);
+            return;
+        }
+        evict_disk_cache_if_needed(dir);
+    }
+}
+
+pub(super) fn compute_cache_key(host_id: &str, cwd: &str, path: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(host_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(cwd.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(path.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn evict_disk_cache_if_needed(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            total = total.saturating_add(len);
+            files.push((path, len, modified));
+        }
+    }
+    if total <= DISK_CACHE_BUDGET_BYTES {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (bin_path, len, _) in files {
+        if total <= (DISK_CACHE_BUDGET_BYTES * 3) / 4 {
+            break;
+        }
+        let _ = std::fs::remove_file(&bin_path);
+        let meta_path = bin_path.with_extension("meta");
+        let _ = std::fs::remove_file(meta_path);
+        total = total.saturating_sub(len);
+    }
+}
+
+fn unix_ms_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

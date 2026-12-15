@@ -1,319 +1,11 @@
-//! Authoritative inbound wire & binary terminal frame processing.
+//! Authoritative inbound wire message processing.
 
+use super::git_review::responses::GitInboundEffects;
+use super::preview_tunnel::enqueue_client_preview_tunnel_data;
+use super::rpc_mux::try_resolve_simple_rpc;
 use super::*;
 
-pub(super) fn enqueue_client_preview_tunnel_data(
-    active_tunnels: &mut HashMap<Uuid, PreviewTunnelSink>,
-    tunnel_id: Uuid,
-    payload_b64: &str,
-) -> Result<(), &'static str> {
-    use base64::Engine as _;
-
-    if !active_tunnels.contains_key(&tunnel_id) {
-        return Ok(());
-    }
-    let fail = |tunnels: &mut HashMap<Uuid, PreviewTunnelSink>, reason: &'static str| {
-        if let Some(removed) = tunnels.remove(&tunnel_id) {
-            let _ = removed.cancel_tx.send(true);
-        }
-        Err(reason)
-    };
-
-    if payload_b64.is_empty() {
-        return fail(active_tunnels, "empty preview tunnel frame");
-    }
-    if payload_b64.len() > (MAX_PREVIEW_TUNNEL_INBOUND_FRAME_BYTES / 3 + 2) * 4 {
-        return fail(active_tunnels, "preview tunnel frame exceeds size limit");
-    }
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload_b64) else {
-        return fail(active_tunnels, "invalid preview tunnel base64 payload");
-    };
-    let len = bytes.len();
-    if len == 0 {
-        return fail(active_tunnels, "empty preview tunnel frame");
-    }
-    if len > MAX_PREVIEW_TUNNEL_INBOUND_FRAME_BYTES {
-        return fail(active_tunnels, "preview tunnel frame exceeds size limit");
-    }
-
-    let send_err = {
-        let Some(sink) = active_tunnels.get(&tunnel_id) else {
-            return Ok(());
-        };
-        let reserved = {
-            let mut cur = sink.queued_bytes.load(std::sync::atomic::Ordering::Acquire);
-            loop {
-                let Some(next) = cur
-                    .checked_add(len)
-                    .filter(|n| *n <= MAX_PREVIEW_TUNNEL_QUEUED_BYTES)
-                else {
-                    break false;
-                };
-                match sink.queued_bytes.compare_exchange_weak(
-                    cur,
-                    next,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                ) {
-                    Ok(_) => break true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
-        if !reserved {
-            Some("preview tunnel byte buffer overflow")
-        } else {
-            let chunk = ClientQueuedPreviewBytes {
-                data: bytes,
-                len,
-                queued_bytes: Arc::clone(&sink.queued_bytes),
-            };
-            match sink.tx.try_send(chunk) {
-                Ok(()) => None,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    Some("preview tunnel frame queue overflow")
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    Some("preview tunnel closed")
-                }
-            }
-        }
-    };
-
-    if let Some(reason) = send_err {
-        return fail(active_tunnels, reason);
-    }
-    Ok(())
-}
-
-pub(super) fn cleanup_failed_preview_tunnel_open(
-    core: &Arc<OrbitAppCore>,
-    host_id: &str,
-    request_id: Uuid,
-    tunnel_id: Uuid,
-) {
-    if let Ok(mut guard) = core.hosts.write()
-        && let Some(h) = guard.get_mut(host_id)
-    {
-        h.pending_rpcs.remove(&request_id);
-        h.active_preview_tunnels.remove(&tunnel_id);
-    }
-}
-
-pub(super) async fn await_preview_tunnel_open_ack(
-    core: &Arc<OrbitAppCore>,
-    host_id: &str,
-    session: &HostSessionHandle,
-    request_id: Uuid,
-    tunnel_id: Uuid,
-    ack_rx: tokio::sync::oneshot::Receiver<Result<u16, String>>,
-    timeout: Duration,
-) -> Result<u16, String> {
-    match tokio::time::timeout(timeout, ack_rx).await {
-        Ok(Ok(Ok(port))) => Ok(port),
-        Ok(Ok(Err(err))) => {
-            cleanup_failed_preview_tunnel_open(core, host_id, request_id, tunnel_id);
-            Err(err)
-        }
-        Ok(Err(_)) => {
-            cleanup_failed_preview_tunnel_open(core, host_id, request_id, tunnel_id);
-            let _ = session
-                .send_wire(WireMessage::PreviewTunnelClose {
-                    tunnel_id,
-                    reason: Some("open_abandoned".to_string()),
-                })
-                .await;
-            Err("Host disconnected while opening remote preview service tunnel".to_string())
-        }
-        Err(_) => {
-            cleanup_failed_preview_tunnel_open(core, host_id, request_id, tunnel_id);
-            let _ = session
-                .send_wire(WireMessage::PreviewTunnelClose {
-                    tunnel_id,
-                    reason: Some("open_timeout".to_string()),
-                })
-                .await;
-            Err("Timed out verifying remote preview service tunnel".to_string())
-        }
-    }
-}
-
-pub(super) async fn wait_client_tunnel_cancelled(
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) {
-    if *cancel_rx.borrow() {
-        return;
-    }
-    while cancel_rx.changed().await.is_ok() {
-        if *cancel_rx.borrow() {
-            return;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn pump_remote_preview_connection(
-    core: Arc<OrbitAppCore>,
-    host_id: String,
-    session_gen: u64,
-    session: HostSessionHandle,
-    request_id: Uuid,
-    tunnel_id: Uuid,
-    target_port: u16,
-    proxy_host: Option<String>,
-    connections: Arc<std::sync::Mutex<PreviewListenerConnections>>,
-    stream: tokio::net::TcpStream,
-) {
-    use base64::Engine as _;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-    let (down_tx, mut down_rx) =
-        tokio::sync::mpsc::channel::<ClientQueuedPreviewBytes>(MAX_PREVIEW_TUNNEL_QUEUED_FRAMES);
-    let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-
-    let registered = match core.hosts.write() {
-        Ok(mut guard) => match guard.get_mut(&host_id) {
-            Some(h) if h.session.is_some() && h.session_gen == session_gen => {
-                h.pending_rpcs.insert_typed(request_id, ack_tx);
-                h.active_preview_tunnels.insert(
-                    tunnel_id,
-                    PreviewTunnelSink {
-                        tx: down_tx,
-                        queued_bytes: Arc::clone(&queued_bytes),
-                        cancel_tx,
-                    },
-                );
-                true
-            }
-            _ => false,
-        },
-        Err(_) => false,
-    };
-    if !registered {
-        if let Ok(mut guard) = connections.lock() {
-            guard.conns.remove(&tunnel_id);
-        }
-        return;
-    }
-
-    if session
-        .send_wire(WireMessage::PreviewTunnelOpen {
-            request_id,
-            tunnel_id,
-            target_port,
-            proxy_host,
-        })
-        .await
-        .is_err()
-    {
-        cleanup_failed_preview_tunnel_open(&core, &host_id, request_id, tunnel_id);
-        if let Ok(mut guard) = connections.lock() {
-            guard.conns.remove(&tunnel_id);
-        }
-        return;
-    }
-
-    if await_preview_tunnel_open_ack(
-        &core,
-        &host_id,
-        &session,
-        request_id,
-        tunnel_id,
-        ack_rx,
-        PREVIEW_TUNNEL_OPEN_TIMEOUT,
-    )
-    .await
-    .is_err()
-    {
-        if let Ok(mut guard) = connections.lock() {
-            guard.conns.remove(&tunnel_id);
-        }
-        return;
-    }
-
-    let (mut tcp_reader, mut tcp_writer) = stream.into_split();
-
-    let mut write_task = tokio::spawn(async move {
-        while let Some(chunk) = down_rx.recv().await {
-            if tcp_writer.write_all(&chunk.data).await.is_err() {
-                return Err(());
-            }
-            drop(chunk);
-        }
-        let _ = tcp_writer.shutdown().await;
-        Ok::<(), ()>(())
-    });
-    let _write_guard = AbortPreviewTaskOnDrop(write_task.abort_handle());
-
-    let read_session = session.clone();
-    let mut read_task = tokio::spawn(async move {
-        let mut read_buf = vec![0u8; 32 * 1024];
-        loop {
-            match tcp_reader.read(&mut read_buf).await {
-                Ok(0) => return Ok::<(), ()>(()),
-                Ok(n) => {
-                    let payload_b64 =
-                        base64::engine::general_purpose::STANDARD.encode(&read_buf[..n]);
-                    if read_session
-                        .send_wire(WireMessage::PreviewTunnelData {
-                            tunnel_id,
-                            payload_b64,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Err(());
-                    }
-                }
-                Err(_) => return Err(()),
-            }
-        }
-    });
-    let _read_guard = AbortPreviewTaskOnDrop(read_task.abort_handle());
-
-    let mut read_done = false;
-    let cancelled_by_overflow = loop {
-        tokio::select! {
-            write_res = &mut write_task => {
-                let _ = write_res;
-                break false;
-            }
-            read_res = &mut read_task, if !read_done => {
-                read_done = true;
-                if !matches!(read_res, Ok(Ok(()))) {
-                    break false;
-                }
-            }
-            _ = wait_client_tunnel_cancelled(&mut cancel_rx) => {
-                break true;
-            }
-        }
-    };
-
-    drop(_write_guard);
-    drop(_read_guard);
-
-    if let Ok(mut guard) = core.hosts.write()
-        && let Some(h) = guard.get_mut(&host_id)
-    {
-        h.active_preview_tunnels.remove(&tunnel_id);
-    }
-    if let Ok(mut guard) = connections.lock() {
-        guard.conns.remove(&tunnel_id);
-    }
-    if !cancelled_by_overflow {
-        let _ = session
-            .send_wire(WireMessage::PreviewTunnelClose {
-                tunnel_id,
-                reason: None,
-            })
-            .await;
-    }
-}
-
-pub(super) fn upsert_conditional_timer_record(
+fn upsert_conditional_timer_record(
     timers: &mut Vec<ConditionalTimerRecord>,
     timer: ConditionalTimerRecord,
 ) {
@@ -346,221 +38,50 @@ pub(super) fn upsert_conditional_timer_record(
     });
 }
 
-macro_rules! resolve_rpc_match {
-    (
-        $state:expr, $msg:expr,
-        $( $var:ident { $req_id:ident, $($field:ident),* $(,)? $(..)? } => $val:expr ),* $(,)?
-    ) => {
-        match $msg {
-            $(
-                WireMessage::$var { request_id: $req_id, $($field,)* .. } => {
-                    $state.pending_rpcs.resolve_with($req_id, || $val);
-                    return None;
-                }
-            )*
-            other => Some(other),
-        }
-    };
-}
-
-fn try_resolve_simple_rpc(
-    host_id: &str,
+/// Reconcile one summary under the host lock. Return whether its cached timeline
+/// was invalidated. Replica writes and subscriptions run after the lock is released.
+fn reconcile_summary_timeline(
     state: &mut HostMemoryState,
-    msg: WireMessage,
-) -> Option<WireMessage> {
-    if let WireMessage::WorkspaceFileContentResponse(resp) = msg {
-        let orbit_protocol::WorkspaceFileContentResponsePayload {
-            request_id,
-            resolved_path,
-            content_kind,
-            mime_type,
-            content,
-            size_bytes,
-            truncated,
-            etag,
-            mtime_unix_ms,
-            writable,
-            line_ending,
-            offset_bytes,
-            next_offset_bytes,
-            etag_mismatch,
-            ..
-        } = *resp;
-        state
-            .pending_rpcs
-            .resolve_with(request_id, || RawFileReadResponse {
-                resolved_path,
-                content_kind,
-                mime_type,
-                content,
-                size_bytes,
-                truncated,
-                etag,
-                mtime_unix_ms,
-                writable,
-                line_ending,
-                offset_bytes,
-                next_offset_bytes,
-                etag_mismatch,
-            });
-        return None;
+    agent: &mut AgentSummary,
+    prev_epoch: Option<u64>,
+    initial_hydration: bool,
+    stale_replica_agents: &mut Vec<(String, bool)>,
+    gap_watchdog_agents: &mut Vec<String>,
+) -> bool {
+    let id = &agent.agent_id;
+    let local_max_seq = state
+        .timelines
+        .get(id)
+        .map_or(0, |timeline| timeline.max_seq);
+    let epoch_advanced = prev_epoch.is_some_and(|epoch| agent.timeline_epoch > epoch);
+    // Once hydrated, a same-epoch summary can lag behind live events.
+    let seq_regressed =
+        (initial_hydration || prev_epoch.is_none()) && agent.latest_seq < local_max_seq;
+    if epoch_advanced || seq_regressed {
+        state.stash_epoch_outline_fallback(id, agent.latest_seq);
+        let had_mem = state.timelines.remove(id).is_some();
+        state.caught_up_agents.remove(id);
+        state.timeline_has_older.remove(id);
+        state.timeline_loading_older.remove(id);
+        state.pending_tail_catchups.remove(id);
+        state.mark_stage_dirty(id, 0, true);
+        state.rewound_agents.insert(id.clone());
+        stale_replica_agents.push((id.clone(), had_mem));
+        return true;
     }
-    resolve_rpc_match!(
-        state,
-        msg,
-        WorktreeHandoffPreviewResult { request_id, preview } => *preview,
-        AcpAgentProbeResult { request_id, result } => *result,
-        ExternalMcpServersSnapshot { request_id, servers } => servers,
-        ExternalMcpProbeResponse { request_id, result, .. } => *result,
-        McpResourceResponse { request_id, content, .. } => *content,
-        ArtifactMcpToolResponse { request_id, outcome, .. } => outcome,
-        GitCollabResponse { request_id, payload, .. } => *payload,
-        SearchMessagesResult { request_id, hits } => hits,
-        WorkspaceSymbolsResponse { request_id, symbols, truncated, .. } => (symbols, truncated),
-        LspServersSnapshot { request_id, servers, .. } => servers,
-        LspSymbolsResponse { request_id, symbols, .. } => symbols,
-        LspDiagnosticsResponse { request_id, diagnostics, .. } => diagnostics,
-        LspLocationsResponse { request_id, locations, .. } => locations,
-        LspHoverResponse { request_id, hover, .. } => hover,
-        LspReferencesResponse { request_id, references, .. } => references,
-        LspCompletionResponse { request_id, items, .. } => items,
-        LspCodeActionResponse { request_id, actions, .. } => actions,
-        LspWorkspaceEditResponse { request_id, result, .. } => result,
-        UsageInsightsResponse { request_id, snapshot } => *snapshot,
-        TaskRouteResolved { request_id, decision } => *decision,
-        ContextOccupancyResponse { request_id, breakdown } => breakdown,
-        SessionTelemetryResponse { request_id, telemetry } => *telemetry,
-        ControlOperationStatus { request_id, status } => status,
-        HookTestResultResponse { request_id, record } => *record,
-        EventTriggerTestResponse { request_id, delivery } => *delivery,
-        FimConfigState { request_id, config } => config,
-        PrPatrolCompleted { request_id, report } => *report,
-        PermissionRulesSnapshot { request_id, rules } => rules,
-        PermissionRuleUpdated { request_id, rule } => rule,
-        PermissionRuleDeleted { request_id, deleted, .. } => deleted,
-        PersonalRouterStatusSnapshot { request_id, status } => *status,
-        RouterCapabilitiesResponse { request_id, capabilities } => *capabilities,
-        FleetRouterHostsSnapshot { request_id, hosts } => hosts,
-        HermesBridgeConfigResponse { request_id, bundle } => *bundle,
-        BrowserSessionUpdated { request_id, session } => *session,
-        PreviewTunnelOpened { request_id, target_port, .. } => target_port,
-        ManagedSkillContentResponse { request_id, skill_id, content, etag } => {
-            ManagedSkillContentView { skill_id, content, etag }
-        },
-        WorkspaceFileWritten { request_id, cwd, path, etag, size_bytes, mtime_unix_ms, conflict } => {
-            WorkspaceFileWriteResultView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                path,
-                etag,
-                size_bytes,
-                mtime_unix_ms,
-                conflict: conflict.map(|c| *c),
-            }
-        },
-        WorkspaceEntryMutated { request_id, cwd, path, new_path, action } => {
-            WorkspaceEntryMutationResultView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                path,
-                new_path,
-                action,
-            }
-        },
-        InstructionFilesSnapshot { request_id, cwd, files, total_tokens, merged_preview } => {
-            InstructionFilesSnapshotView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                files,
-                total_tokens,
-                merged_preview,
-            }
-        },
-        InstructionFileContentResponse { request_id, cwd, path, content, etag, exists } => {
-            InstructionFileContentView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                path,
-                content,
-                etag,
-                exists,
-            }
-        },
-        InstructionFileSavedResponse { request_id, cwd, path, etag, size_bytes, approx_tokens } => {
-            InstructionFileSavedView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                path,
-                etag,
-                size_bytes,
-                approx_tokens,
-            }
-        },
-        MatchedPathRulesResponse { request_id, cwd, matched, injected_markdown, total_tokens } => {
-            MatchedPathRulesView {
-                host_id: state.profile.host_id.clone(),
-                cwd,
-                matched,
-                injected_markdown,
-                total_tokens,
-            }
-        },
-        LifecycleHooksSnapshot { request_id, hooks, recent_executions, project_hooks_trusted } => {
-            LifecycleHooksSnapshotView { hooks, recent_executions, project_hooks_trusted }
-        },
-        EventTriggersSnapshot { request_id, triggers, recent_deliveries, base_webhook_url } => {
-            EventTriggersSnapshotView { triggers, recent_deliveries, base_webhook_url }
-        },
-        InlineEditPrediction { request_id, completion, latency_ms, source } => {
-            InlineEditResult { request_id, completion, latency_ms, source }
-        },
-        GuardianConfigSnapshot { request_id, config, recent_audits } => {
-            GuardianConfigSnapshotView { config, recent_audits }
-        },
-        PermissionsBatchResolved { request_id, resolved_count, skipped_count, skipped_reasons } => {
-            ResolvePermissionsBatchResult { resolved_count, skipped_count, skipped_reasons }
-        },
-        ImChannelsSnapshot { request_id, channels, bindings, base_webhook_url } => {
-            ImChannelsSnapshotView { channels, bindings, base_webhook_url }
-        },
-        ImChannelTestResponse { request_id, ok, detail } => {
-            ImChannelTestResultView { ok, detail }
-        },
-        PushDevicesSnapshot { request_id, devices, preferences } => {
-            PushDevicesSnapshotView { devices, preferences }
-        },
-        PushTestResponse { request_id, attempted, delivered, detail } => {
-            PushTestResultView { attempted, delivered, detail }
-        },
-        BrowserSessionsSnapshot { request_id, sessions, policy, chrome_binary } => {
-            BrowserSessionsSnapshotView {
-                host_id: host_id.to_string(),
-                sessions,
-                policy,
-                chrome_binary,
-            }
-        },
-        BrowserActionResponse {
-            request_id,
-            session,
-            elements,
-            screenshot_base64,
-            text_excerpt,
-            captcha_detected,
-            picked_element,
-        } => BrowserActionResponseView {
-            host_id: host_id.to_string(),
-            session: *session,
-            elements,
-            screenshot_base64,
-            text_excerpt,
-            captcha_detected,
-            picked_element: picked_element.map(|p| *p),
-        },
-        AttachmentStaged { request_id, completed, path, filename, size_bytes, .. } => {
-            AttachmentStageAck { completed, path, filename, size_bytes }
-        },
-    )
+    if let Some(epoch) = prev_epoch {
+        agent.timeline_epoch = agent.timeline_epoch.max(epoch);
+    }
+    agent.latest_seq = agent.latest_seq.max(local_max_seq);
+    if agent.latest_seq > local_max_seq
+        && state.session.is_some()
+        && state.is_timeline_subscribed(id)
+        && !state.pending_tail_catchups.contains(id)
+        && state.pending_gap_resubscribe.insert(id.clone())
+    {
+        gap_watchdog_agents.push(id.clone());
+    }
+    false
 }
 
 impl OrbitAppCore {
@@ -587,12 +108,7 @@ impl OrbitAppCore {
                 notify_timeline_agents.push(ag_id);
             }
         };
-        let mut notify_git_cwds: Vec<String> = Vec::new();
-        let mut push_notify_git_cwd = |git_cwd: String| {
-            if !git_cwd.is_empty() && !notify_git_cwds.iter().any(|existing| existing == &git_cwd) {
-                notify_git_cwds.push(git_cwd);
-            }
-        };
+        let mut git_effects = GitInboundEffects::default();
         let mut notify_composer_draft_scopes: Vec<String> = Vec::new();
         let mut push_notify_composer_draft = |scope: String| {
             if !scope.is_empty()
@@ -603,8 +119,6 @@ impl OrbitAppCore {
                 notify_composer_draft_scopes.push(scope);
             }
         };
-        let mut git_diffs_to_redispatch: Vec<(String, Option<String>, bool)> = Vec::new();
-        let mut git_statuses_to_redispatch: Vec<String> = Vec::new();
         let mut auto_subscribe_agent: Option<String> = None;
         let mut continue_catchup: Option<(String, u64)> = None;
         let mut gap_watchdog_agents: Vec<String> = Vec::new();
@@ -655,7 +169,12 @@ impl OrbitAppCore {
             {
                 return;
             }
-            let Some(msg) = try_resolve_simple_rpc(host_id, state, msg) else {
+            let Some(msg) = try_resolve_simple_rpc(
+                host_id,
+                &state.profile.host_id,
+                &mut state.pending_rpcs,
+                msg,
+            ) else {
                 return;
             };
             match msg {
@@ -782,7 +301,7 @@ impl OrbitAppCore {
                     skills_or_rules_changed,
                     ..
                 } => {
-                    push_notify_git_cwd(cwd);
+                    git_effects.notify(cwd);
                     if skills_or_rules_changed {
                         notify_host = true;
                     }
@@ -823,16 +342,13 @@ impl OrbitAppCore {
                 }
                 WireMessage::AgentsSnapshot { agents, .. } => {
                     // Keep any 0ms optimistic `opt_*` sessions while refreshing server-confirmed ones
-                    let prev_agents: HashMap<
-                        String,
-                        (u64, u64, Option<chrono::DateTime<chrono::Utc>>),
-                    > = state
+                    let prev_agents: HashMap<_, _> = state
                         .agents
                         .iter()
-                        .map(|(k, v)| {
+                        .map(|(id, agent)| {
                             (
-                                k.clone(),
-                                (v.timeline_epoch, v.latest_seq, v.last_human_prompt_at),
+                                id.clone(),
+                                (agent.timeline_epoch, agent.last_human_prompt_at),
                             )
                         })
                         .collect();
@@ -854,50 +370,22 @@ impl OrbitAppCore {
                             }
                         }
                         let prev = prev_agents.get(&ag_id).copied();
-                        if let Some((_, _, prev_human_ts)) = prev {
+                        if let Some((_, prev_human_ts)) = prev {
                             a.last_human_prompt_at =
                                 merge_monotonic_opt_utc(prev_human_ts, a.last_human_prompt_at);
                         }
-                        let local_max_seq = state
-                            .timelines
-                            .get(&ag_id)
-                            .and_then(|evs| evs.iter().map(|e| e.seq).max())
-                            .unwrap_or(0);
-                        let epoch_advanced = prev.is_some_and(|(ep, _, _)| a.timeline_epoch > ep);
-                        let seq_regressed = (is_initial_hydration || prev.is_none())
-                            && local_max_seq > 0
-                            && a.latest_seq < local_max_seq;
-                        if epoch_advanced || seq_regressed {
-                            state.stash_epoch_outline_fallback(&ag_id, a.latest_seq);
-                            let had_mem = state.timelines.remove(&ag_id).is_some();
-                            state.caught_up_agents.remove(&ag_id);
-                            state.timeline_has_older.remove(&ag_id);
-                            state.timeline_loading_older.remove(&ag_id);
-                            state.pending_tail_catchups.remove(&ag_id);
-                            state.mark_stage_dirty(&ag_id, 0, true);
-                            state.rewound_agents.insert(ag_id.clone());
-                            stale_replica_agents.push((ag_id.clone(), had_mem));
+                        if reconcile_summary_timeline(
+                            state,
+                            &mut a,
+                            prev.map(|(epoch, _)| epoch),
+                            is_initial_hydration,
+                            &mut stale_replica_agents,
+                            &mut gap_watchdog_agents,
+                        ) {
                             push_notify_timeline(ag_id.clone());
-                        } else {
-                            if let Some((prev_ep, _, _)) = prev
-                                && a.timeline_epoch < prev_ep
-                            {
-                                a.timeline_epoch = prev_ep;
-                            }
-                            if local_max_seq > a.latest_seq {
-                                a.latest_seq = local_max_seq;
-                            } else if a.latest_seq > local_max_seq
-                                && state.session.is_some()
-                                && state.is_timeline_subscribed(&ag_id)
-                                && !state.pending_tail_catchups.contains(&ag_id)
-                                && state.pending_gap_resubscribe.insert(ag_id.clone())
-                            {
-                                gap_watchdog_agents.push(ag_id.clone());
-                            }
-                            if state.stage_cache.contains_key(&ag_id) {
-                                state.mark_stage_meta_dirty(&ag_id);
-                                push_notify_timeline(ag_id.clone());
-                            }
+                        } else if state.stage_cache.contains_key(&ag_id) {
+                            state.mark_stage_meta_dirty(&ag_id);
+                            push_notify_timeline(ag_id.clone());
                         }
                         if is_initial_hydration && a.latest_seq > 0 {
                             let seed_seq = if a.read_seq == 0 && a.attention == AttentionState::None
@@ -1160,45 +648,19 @@ impl OrbitAppCore {
                             || prev.attention != agent.attention
                             || prev_pending != next_pending
                     });
-                    let local_max_seq = state
-                        .timelines
-                        .get(&ag_id)
-                        .and_then(|evs| evs.iter().map(|e| e.seq).max())
-                        .unwrap_or(0);
-                    let epoch_advanced = prev_epoch.is_some_and(|ep| agent.timeline_epoch > ep);
-                    let seq_regressed = prev_epoch.is_none()
-                        && local_max_seq > 0
-                        && agent.latest_seq < local_max_seq;
-                    if epoch_advanced || seq_regressed {
-                        state.stash_epoch_outline_fallback(&ag_id, agent.latest_seq);
-                        let had_mem = state.timelines.remove(&ag_id).is_some();
-                        state.caught_up_agents.remove(&ag_id);
-                        state.timeline_has_older.remove(&ag_id);
-                        state.timeline_loading_older.remove(&ag_id);
-                        state.pending_tail_catchups.remove(&ag_id);
-                        state.mark_stage_dirty(&ag_id, 0, true);
-                        state.rewound_agents.insert(ag_id.clone());
-                        stale_replica_agents.push((ag_id.clone(), had_mem));
-                    } else {
-                        if let Some(prev_ep) = prev_epoch
-                            && agent.timeline_epoch < prev_ep
-                        {
-                            agent.timeline_epoch = prev_ep;
-                        }
-                        if local_max_seq > agent.latest_seq {
-                            agent.latest_seq = local_max_seq;
-                        } else if agent.latest_seq > local_max_seq
-                            && state.session.is_some()
-                            && state.is_timeline_subscribed(&ag_id)
-                            && !state.pending_tail_catchups.contains(&ag_id)
-                            && state.pending_gap_resubscribe.insert(ag_id.clone())
-                        {
-                            gap_watchdog_agents.push(ag_id.clone());
-                        }
-                        let router_role_changed = prev_summary
-                            .map_or(agent.is_personal_router(), |prev| {
-                                prev.is_personal_router() != agent.is_personal_router()
-                            });
+                    let router_role_changed = prev_summary
+                        .map_or(agent.is_personal_router(), |prev| {
+                            prev.is_personal_router() != agent.is_personal_router()
+                        });
+                    let timeline_reset = reconcile_summary_timeline(
+                        state,
+                        &mut agent,
+                        prev_epoch,
+                        false,
+                        &mut stale_replica_agents,
+                        &mut gap_watchdog_agents,
+                    );
+                    if !timeline_reset {
                         if router_role_changed {
                             state.mark_stage_dirty(&ag_id, 0, true);
                         } else if !stage_fields_unchanged {
@@ -1248,7 +710,7 @@ impl OrbitAppCore {
                         notify_fleet = true;
                         notify_host = true;
                     }
-                    if epoch_advanced || seq_regressed || !stage_fields_unchanged {
+                    if timeline_reset || !stage_fields_unchanged {
                         push_notify_timeline(ag_id);
                     }
                 }
@@ -2125,361 +1587,7 @@ impl OrbitAppCore {
                     push_notify_timeline(agent_id);
                 }
                 WireMessage::GitStatusResponse { request_id, status } => {
-                    let cwd = status.cwd.clone();
-                    let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
-                    let git_cwd_key = state.canonical_git_cwd(&cwd);
-                    // R20-P1-3 / R22-P1-1: Validate dispatch sequence against the highest
-                    // already-accepted status/mutation sequence AND directory identity watermark
-                    // for `git_cwd_key` BEFORE mutating any state, root, prefix, or notification.
-                    // Untracked responses allocate a fresh higher sequence.
-                    let (effective_status_seq, req_origin_identity_epoch) =
-                        if let Some((_req_cwd, _raw_cwd, dispatch_seq, origin_epoch)) =
-                            state.pending_git_status_requests.remove(&request_id)
-                        {
-                            (dispatch_seq, Some(origin_epoch))
-                        } else {
-                            state.next_git_status_req_seq =
-                                state.next_git_status_req_seq.saturating_add(1);
-                            (state.next_git_status_req_seq, None)
-                        };
-                    let prev_accepted_seq = state
-                        .git_status_seq_by_cwd
-                        .get(&git_cwd_key)
-                        .copied()
-                        .unwrap_or(0);
-                    if effective_status_seq < prev_accepted_seq {
-                        // Out-of-order stale `GitStatusResponse` dispatched before an already
-                        // accepted status or mutation snapshot: drop with ZERO side effects.
-                    } else {
-                        let prev_root = state.git_repo_root_by_cwd.get(&git_cwd_key).cloned();
-                        let prev_prefix = state.git_repo_prefix_by_cwd.get(&git_cwd_key).cloned();
-                        let prev_was_non_git = state
-                            .git_statuses
-                            .get(&git_cwd_key)
-                            .is_some_and(|s| !s.is_git_repo);
-                        let new_root = if status.is_git_repo {
-                            status.repo_root.clone().or_else(|| {
-                                derive_git_repo_root(&git_cwd_key, status.repo_prefix.as_deref())
-                            })
-                        } else {
-                            None
-                        };
-                        let new_prefix = if status.is_git_repo {
-                            status.repo_prefix.as_deref().map(normalize_git_rel_path)
-                        } else {
-                            None
-                        };
-                        // R19-P1-1 / R20-P1-1 / R20-P1-2: Full physical directory identity is
-                        // `(repo_root, repo_prefix)`. Any change in worktree root, within-worktree
-                        // subdir prefix (`one` -> `two`), or non-git -> git transition bumps
-                        // `cwd_identity_epoch` and invalidates old diffs & in-flight UUIDs.
-                        let root_changed = match (&prev_root, &new_root) {
-                            (Some(old), Some(new)) => old != new,
-                            (Some(_), None) => true,
-                            _ => false,
-                        };
-                        let prefix_changed = match (&prev_prefix, &new_prefix) {
-                            (Some(old), Some(new)) => old != new,
-                            (Some(_), None) if !status.is_git_repo => true,
-                            _ => false,
-                        };
-                        let became_git_repo = prev_was_non_git && status.is_git_repo;
-                        let identity_changed = root_changed || prefix_changed || became_git_repo;
-
-                        let current_identity_epoch = state
-                            .git_cwd_identity_epoch
-                            .get(&git_cwd_key)
-                            .copied()
-                            .unwrap_or(0);
-                        let identity_status_wm = state
-                            .git_cwd_identity_status_watermark
-                            .get(&git_cwd_key)
-                            .copied()
-                            .unwrap_or(0);
-                        let dispatched_before_current_identity = effective_status_seq
-                            <= identity_status_wm
-                            || req_origin_identity_epoch
-                                .is_some_and(|orig_epoch| orig_epoch < current_identity_epoch);
-
-                        if identity_changed && dispatched_before_current_identity {
-                            // R22-P1-1: Status query dispatched BEFORE the current directory
-                            // identity was established returned a conflicting `(repo_root,
-                            // repo_prefix)` (e.g. sampled A before symlink switched A -> B,
-                            // arriving after B's diff already established B). NEVER rebind back
-                            // to A or evict B's confirmed diffs; ensure ONE fresh verification
-                            // `GetGitStatus` (`dispatch_seq > identity_status_wm`) is in flight
-                            // to verify the directory's current target.
-                            let has_verification_in_flight = state
-                                .pending_git_status_requests
-                                .values()
-                                .any(|(req_norm_cwd, _, req_seq, orig_epoch)| {
-                                    req_norm_cwd == &git_cwd_key
-                                        && *req_seq > identity_status_wm
-                                        && *orig_epoch >= current_identity_epoch
-                                });
-                            if !has_verification_in_flight {
-                                git_statuses_to_redispatch.push(cwd);
-                            }
-                        } else {
-                            let completed_mutation_reverify = state
-                                .git_pending_mutation_reverify_by_cwd
-                                .get(&git_cwd_key)
-                                .is_some_and(|&reverify_wm| effective_status_seq > reverify_wm);
-                            if completed_mutation_reverify {
-                                state
-                                    .git_pending_mutation_reverify_by_cwd
-                                    .remove(&git_cwd_key);
-                            }
-
-                            if identity_changed {
-                                state
-                                    .git_pending_mutation_reverify_by_cwd
-                                    .remove(&git_cwd_key);
-                                state.bump_git_cwd_identity_epoch(&git_cwd_key);
-                                state
-                                    .git_cwd_identity_status_watermark
-                                    .insert(git_cwd_key.clone(), effective_status_seq);
-                                state
-                                    .git_cwd_identity_established_status_seq
-                                    .insert(git_cwd_key.clone(), effective_status_seq);
-                                state.next_git_diff_req_seq =
-                                    state.next_git_diff_req_seq.saturating_add(1);
-                                let root_change_watermark = state.next_git_diff_req_seq;
-                                state
-                                    .git_cwd_identity_watermark
-                                    .insert(git_cwd_key.clone(), root_change_watermark);
-                                state
-                                    .git_cwd_root_set_seq
-                                    .insert(git_cwd_key.clone(), root_change_watermark);
-                                for ((stored_cwd, _, _), latest_seq) in
-                                    state.latest_dispatched_git_diff_req_seq.iter_mut()
-                                {
-                                    if stored_cwd == &git_cwd_key
-                                        && *latest_seq < root_change_watermark
-                                    {
-                                        *latest_seq = root_change_watermark;
-                                    }
-                                }
-                                state
-                                    .git_diffs
-                                    .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
-                                let mut drained_reqs: Vec<PendingGitDiffRequest> = Vec::new();
-                                state.pending_git_diff_requests.retain(|_, req| {
-                                    if req.norm_cwd == git_cwd_key {
-                                        drained_reqs.push(req.clone());
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                                if status.is_git_repo && !status.files.is_empty() {
-                                    let remaining: Vec<RemainingGitStatusPath> = status
-                                        .files
-                                        .iter()
-                                        .map(|f| RemainingGitStatusPath {
-                                            norm_path: normalize_git_rel_path(&f.path),
-                                            staged: f.staged,
-                                            is_dir_summary: f.path.ends_with('/'),
-                                        })
-                                        .collect();
-                                    let new_prefix_ref = status.repo_prefix.as_deref();
-                                    let mut seen_rebind: HashSet<(Option<String>, bool)> =
-                                        HashSet::new();
-                                    for req in drained_reqs {
-                                        let still_present = match req.path.as_deref() {
-                                            None => {
-                                                remaining.iter().any(|e| e.staged == req.staged)
-                                            }
-                                            Some(req_path) => {
-                                                if new_prefix_ref.is_some() {
-                                                    git_status_paths_match_request(
-                                                        req_path,
-                                                        new_prefix_ref,
-                                                        req.staged,
-                                                        &remaining,
-                                                    )
-                                                } else {
-                                                    remaining.iter().any(|e| e.staged == req.staged)
-                                                }
-                                            }
-                                        };
-                                        if still_present
-                                            && seen_rebind.insert((req.path.clone(), req.staged))
-                                        {
-                                            git_diffs_to_redispatch.push((
-                                                req.raw_cwd,
-                                                req.path,
-                                                req.staged,
-                                            ));
-                                        }
-                                    }
-                                }
-                            } else if completed_mutation_reverify {
-                                // R22-P1-2: Post-mutation re-verification completed! Now that we
-                                // hold the authoritative post-completion snapshot, advance diff
-                                // watermarks, evict pre-reverify cached diffs for `git_cwd_key`,
-                                // and re-dispatch any invalidated in-flight diff requests still
-                                // matching the authoritative status.
-                                state.next_git_diff_req_seq =
-                                    state.next_git_diff_req_seq.saturating_add(1);
-                                let reverify_diff_wm = state.next_git_diff_req_seq;
-                                if let Some(ref root) = new_root {
-                                    state
-                                        .latest_mutation_watermark_by_repo_root
-                                        .entry(root.clone())
-                                        .and_modify(|wm| {
-                                            if *wm < reverify_diff_wm {
-                                                *wm = reverify_diff_wm;
-                                            }
-                                        })
-                                        .or_insert(reverify_diff_wm);
-                                }
-                                for ((stored_cwd, _, _), latest_seq) in
-                                    state.latest_dispatched_git_diff_req_seq.iter_mut()
-                                {
-                                    if stored_cwd == &git_cwd_key && *latest_seq < reverify_diff_wm
-                                    {
-                                        *latest_seq = reverify_diff_wm;
-                                    }
-                                }
-                                state
-                                    .git_diffs
-                                    .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
-                                let mut drained_reqs: Vec<PendingGitDiffRequest> = Vec::new();
-                                state.pending_git_diff_requests.retain(|_, req| {
-                                    if req.norm_cwd == git_cwd_key && req.req_seq < reverify_diff_wm
-                                    {
-                                        drained_reqs.push(req.clone());
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                                if status.is_git_repo && !status.files.is_empty() {
-                                    let remaining: Vec<RemainingGitStatusPath> = status
-                                        .files
-                                        .iter()
-                                        .map(|f| RemainingGitStatusPath {
-                                            norm_path: normalize_git_rel_path(&f.path),
-                                            staged: f.staged,
-                                            is_dir_summary: f.path.ends_with('/'),
-                                        })
-                                        .collect();
-                                    let new_prefix_ref = status.repo_prefix.as_deref();
-                                    let mut seen_reverify: HashSet<(Option<String>, bool)> =
-                                        HashSet::new();
-                                    for req in drained_reqs {
-                                        let still_present = match req.path.as_deref() {
-                                            None => {
-                                                remaining.iter().any(|e| e.staged == req.staged)
-                                            }
-                                            Some(req_path) => {
-                                                if new_prefix_ref.is_some() {
-                                                    git_status_paths_match_request(
-                                                        req_path,
-                                                        new_prefix_ref,
-                                                        req.staged,
-                                                        &remaining,
-                                                    )
-                                                } else {
-                                                    remaining.iter().any(|e| e.staged == req.staged)
-                                                }
-                                            }
-                                        };
-                                        if still_present
-                                            && seen_reverify.insert((req.path.clone(), req.staged))
-                                        {
-                                            git_diffs_to_redispatch.push((
-                                                req.raw_cwd,
-                                                req.path,
-                                                req.staged,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-
-                            if status.is_git_repo {
-                                if let Some(ref repo_root) = new_root {
-                                    state
-                                        .git_repo_root_by_cwd
-                                        .insert(git_cwd_key.clone(), repo_root.clone());
-                                    if prev_root.is_none() {
-                                        state.git_cwd_root_set_seq.insert(
-                                            git_cwd_key.clone(),
-                                            state.next_git_diff_req_seq,
-                                        );
-                                        state
-                                            .git_cwd_identity_established_status_seq
-                                            .insert(git_cwd_key.clone(), effective_status_seq);
-                                    }
-                                } else {
-                                    state.git_repo_root_by_cwd.remove(&git_cwd_key);
-                                }
-                                if let Some(ref prefix) = new_prefix {
-                                    state
-                                        .git_repo_prefix_by_cwd
-                                        .insert(git_cwd_key.clone(), prefix.clone());
-                                } else {
-                                    state.git_repo_prefix_by_cwd.remove(&git_cwd_key);
-                                }
-                            } else {
-                                state.git_repo_root_by_cwd.remove(&git_cwd_key);
-                                state.git_repo_prefix_by_cwd.remove(&git_cwd_key);
-                            }
-
-                            // R22-P1-2: Record that a valid status snapshot was accepted while
-                            // a potentially overlapping mutation on the same worktree was in
-                            // flight, so a delayed mutation ack can coalesce ONE post-completion
-                            // verification `GetGitStatus` even after this read has finished.
-                            for pending_mut in state.pending_git_mutations.values_mut() {
-                                let may_overlap_worktree = git_cwd_key
-                                    == pending_mut.origin_norm_cwd
-                                    || pending_mut
-                                        .origin_repo_root
-                                        .as_deref()
-                                        .is_some_and(|mr| new_root.as_deref() == Some(mr))
-                                    || pending_mut.origin_repo_root.is_none();
-                                if may_overlap_worktree {
-                                    pending_mut
-                                        .accepted_overlapping_status_cwds
-                                        .entry(git_cwd_key.clone())
-                                        .or_insert_with(|| cwd.clone());
-                                }
-                            }
-
-                            state
-                                .git_status_seq_by_cwd
-                                .insert(git_cwd_key.clone(), effective_status_seq);
-                            state.bump_git_status_revision(&git_cwd_key);
-                            if status.is_git_repo
-                                && let Some(ref repo_root) = new_root
-                            {
-                                let should_update_wt = state
-                                    .latest_git_status_by_repo_root
-                                    .get(repo_root)
-                                    .is_none_or(|(prev_seq, _)| effective_status_seq >= *prev_seq);
-                                if should_update_wt {
-                                    state.latest_git_status_by_repo_root.insert(
-                                        repo_root.clone(),
-                                        (effective_status_seq, *status.clone()),
-                                    );
-                                }
-                            }
-
-                            state.git_repos_by_cwd.insert(
-                                norm_cwd.clone(),
-                                GitReposInspectionView {
-                                    path: norm_cwd,
-                                    is_git_repo: status.is_git_repo,
-                                    git_branch: status.branch.clone(),
-                                    nested_git_repos: status.nested_git_repos.clone(),
-                                },
-                            );
-                            state.git_statuses.insert(git_cwd_key, *status);
-                            push_notify_git_cwd(cwd);
-                        }
-                    }
+                    git_effects.apply_status(state, request_id, *status);
                 }
                 WireMessage::GitReposResponse {
                     request_id,
@@ -2601,337 +1709,7 @@ impl OrbitAppCore {
                     repo_prefix,
                     ..
                 } => {
-                    if let Some(req) = state.pending_git_diff_requests.remove(&request_id) {
-                        // R19-P1-2: Keep response `repo_root` / `repo_prefix` strictly local until
-                        // ALL validity checks (identity watermark, slot sequence watermark, and
-                        // pre-switch guard) pass! Expired or superseded replies MUST NEVER
-                        // overwrite `git_repo_root_by_cwd` or `git_repo_prefix_by_cwd`.
-                        let resp_root_local = repo_root.clone().or_else(|| {
-                            derive_git_repo_root(&req.norm_cwd, repo_prefix.as_deref())
-                        });
-                        let resp_prefix_local = repo_prefix.as_deref().map(normalize_git_rel_path);
-
-                        let slot_key = (req.norm_cwd.clone(), req.path.clone(), req.staged);
-                        let latest_dispatched = state
-                            .latest_dispatched_git_diff_req_seq
-                            .get(&slot_key)
-                            .copied()
-                            .unwrap_or(0);
-                        let cwd_identity_wm = state
-                            .git_cwd_identity_watermark
-                            .get(&req.norm_cwd)
-                            .copied()
-                            .unwrap_or(0);
-                        let cwd_root_set_seq = state
-                            .git_cwd_root_set_seq
-                            .get(&req.norm_cwd)
-                            .copied()
-                            .unwrap_or(0);
-                        let existing_cwd_root =
-                            state.git_repo_root_by_cwd.get(&req.norm_cwd).cloned();
-                        let existing_cwd_prefix =
-                            state.git_repo_prefix_by_cwd.get(&req.norm_cwd).cloned();
-
-                        let identity_mismatch =
-                            existing_cwd_root.as_deref().is_some_and(|cur| {
-                                resp_root_local.as_deref().is_some_and(|resp| resp != cur)
-                            }) || existing_cwd_prefix.as_deref().is_some_and(|cur_p| {
-                                resp_prefix_local
-                                    .as_deref()
-                                    .is_some_and(|resp_p| resp_p != cur_p)
-                            });
-                        let cwd_established_status_seq = state
-                            .git_cwd_identity_established_status_seq
-                            .get(&req.norm_cwd)
-                            .copied()
-                            .unwrap_or(0);
-                        let stale_pre_switch_reply = identity_mismatch
-                            && req.req_seq <= cwd_root_set_seq
-                            && (cwd_established_status_seq == 0
-                                || req.status_seq_at_dispatch < cwd_established_status_seq);
-                        if req.req_seq < cwd_identity_wm
-                            || req.req_seq < latest_dispatched
-                            || stale_pre_switch_reply
-                        {
-                            // Stale/superseded/pre-switch reply: drop with ZERO map/status/cache
-                            // mutations. If a pre-switch reply was the last in-flight request for
-                            // this slot, notify `cwd` so visible UI observes `diff_in_flight=false`.
-                            if stale_pre_switch_reply
-                                && !state.has_live_git_diff_in_flight(&slot_key)
-                            {
-                                push_notify_git_cwd(req.raw_cwd);
-                            }
-                        } else {
-                            let resolved_root = resp_root_local
-                                .clone()
-                                .or_else(|| existing_cwd_root.clone());
-                            let worktree_watermark = resolved_root
-                                .as_deref()
-                                .and_then(|root| {
-                                    state
-                                        .latest_mutation_watermark_by_repo_root
-                                        .get(root)
-                                        .copied()
-                                })
-                                .unwrap_or(0);
-
-                            if req.req_seq < worktree_watermark {
-                                // Cold-start subdir/symlink received a pre-mutation reply for a
-                                // physical worktree that already mutated!
-                                // 1. Record identity ONLY if this cwd had no known identity yet
-                                //    (R19-P1-2 / R20-P1-2: never overwrite a newer root/prefix).
-                                if existing_cwd_root.is_none() && existing_cwd_prefix.is_none() {
-                                    if let Some(ref root) = resolved_root {
-                                        state
-                                            .git_repo_root_by_cwd
-                                            .insert(req.norm_cwd.clone(), root.clone());
-                                    }
-                                    if let Some(ref p) = resp_prefix_local {
-                                        state
-                                            .git_repo_prefix_by_cwd
-                                            .insert(req.norm_cwd.clone(), p.clone());
-                                    }
-                                }
-                                let slot_wm = state
-                                    .latest_dispatched_git_diff_req_seq
-                                    .entry(slot_key.clone())
-                                    .or_insert(0);
-                                if *slot_wm < worktree_watermark {
-                                    *slot_wm = worktree_watermark;
-                                }
-
-                                // 2. R19-P1-3 / R20-P1-3: Compare unified monotonic `status_seq` so
-                                //    a cold stale reply NEVER rolls back a newer status snapshot!
-                                let cwd_status_seq = state
-                                    .git_status_seq_by_cwd
-                                    .get(&req.norm_cwd)
-                                    .copied()
-                                    .unwrap_or(0);
-                                let wt_status_opt = resolved_root.as_deref().and_then(|r| {
-                                    state.latest_git_status_by_repo_root.get(r).cloned()
-                                });
-                                let resolved_prefix = resp_prefix_local
-                                    .or_else(|| {
-                                        state.git_repo_prefix_by_cwd.get(&req.norm_cwd).cloned()
-                                    })
-                                    .or_else(|| {
-                                        resolved_root.as_deref().and_then(|r| {
-                                            derive_repo_prefix_from_root(&req.norm_cwd, r)
-                                        })
-                                    });
-                                let authoritative_status: Option<GitStatusSnapshot> =
-                                    match wt_status_opt {
-                                        Some((wt_seq, mut wt_status))
-                                            if wt_seq > cwd_status_seq =>
-                                        {
-                                            wt_status.cwd = req.raw_cwd.clone();
-                                            wt_status.repo_prefix = resolved_prefix.clone();
-                                            wt_status.repo_root = resolved_root.clone();
-                                            state
-                                                .git_status_seq_by_cwd
-                                                .insert(req.norm_cwd.clone(), wt_seq);
-                                            state.bump_git_status_revision(&req.norm_cwd);
-                                            state
-                                                .git_statuses
-                                                .insert(req.norm_cwd.clone(), wt_status.clone());
-                                            Some(wt_status)
-                                        }
-                                        _ => state.git_statuses.get(&req.norm_cwd).cloned(),
-                                    };
-
-                                let mut should_redispatch = true;
-                                if let Some(ref eff_status) = authoritative_status {
-                                    let remaining: Vec<RemainingGitStatusPath> = eff_status
-                                        .files
-                                        .iter()
-                                        .map(|f| RemainingGitStatusPath {
-                                            norm_path: normalize_git_rel_path(&f.path),
-                                            staged: f.staged,
-                                            is_dir_summary: f.path.ends_with('/'),
-                                        })
-                                        .collect();
-                                    let eff_prefix = eff_status
-                                        .repo_prefix
-                                        .as_deref()
-                                        .or(resolved_prefix.as_deref());
-                                    should_redispatch = match req.path.as_deref() {
-                                        None => remaining.iter().any(|e| e.staged == req.staged),
-                                        Some(req_path) => {
-                                            if remaining.is_empty() {
-                                                false
-                                            } else if eff_prefix.is_some() {
-                                                git_status_paths_match_request(
-                                                    req_path, eff_prefix, req.staged, &remaining,
-                                                )
-                                            } else {
-                                                remaining.iter().any(|e| e.staged == req.staged)
-                                            }
-                                        }
-                                    };
-                                }
-
-                                // 3. R19-N1: Skip recovery re-dispatch if this slot ALREADY has
-                                //    a live in-flight request OR already confirmed a recovery
-                                //    diff with `source_req_seq >= worktree_watermark`!
-                                let already_recovered =
-                                    state.has_live_git_diff_in_flight(&slot_key)
-                                        || state.git_diffs.get(&slot_key).is_some_and(|d| {
-                                            d.source_req_seq >= worktree_watermark
-                                        });
-                                if should_redispatch && !already_recovered {
-                                    git_diffs_to_redispatch.push((
-                                        req.raw_cwd.clone(),
-                                        req.path.clone(),
-                                        req.staged,
-                                    ));
-                                }
-                                push_notify_git_cwd(req.raw_cwd);
-                            } else {
-                                // Valid, authoritative post-watermark reply!
-                                let first_diff_identity = !identity_mismatch
-                                    && existing_cwd_root.is_none()
-                                    && existing_cwd_prefix.is_none()
-                                    && (resp_root_local.is_some() || resp_prefix_local.is_some());
-                                if identity_mismatch {
-                                    state.bump_git_cwd_identity_epoch(&req.norm_cwd);
-                                    state.git_diffs.retain(|(stored_cwd, _, _), _| {
-                                        stored_cwd != &req.norm_cwd
-                                    });
-                                    // R21-P1-1 / R22-P1-1: Immediately evict the old identity's
-                                    // cached status when a diff reply reveals a directory/repo
-                                    // switch before the new identity's `GitStatusResponse` arrives,
-                                    // anchor the status identity watermark at
-                                    // `next_git_status_req_seq`, and automatically dispatch ONE
-                                    // verification `GetGitStatus` for `raw_cwd` so visible Review
-                                    // tabs converge without waiting for a manual refresh!
-                                    state.git_statuses.remove(&req.norm_cwd);
-                                    state.git_status_identity_epoch_by_cwd.remove(&req.norm_cwd);
-                                    state
-                                        .git_pending_mutation_reverify_by_cwd
-                                        .remove(&req.norm_cwd);
-                                    let identity_status_wm = state.next_git_status_req_seq;
-                                    state
-                                        .git_cwd_identity_status_watermark
-                                        .insert(req.norm_cwd.clone(), identity_status_wm);
-                                    state
-                                        .git_cwd_identity_established_status_seq
-                                        .insert(req.norm_cwd.clone(), 0);
-                                    let current_identity_epoch = state
-                                        .git_cwd_identity_epoch
-                                        .get(&req.norm_cwd)
-                                        .copied()
-                                        .unwrap_or(0);
-                                    let has_verification_in_flight = state
-                                        .pending_git_status_requests
-                                        .values()
-                                        .any(|(req_norm_cwd, _, req_seq, orig_epoch)| {
-                                            req_norm_cwd == &req.norm_cwd
-                                                && *req_seq > identity_status_wm
-                                                && *orig_epoch >= current_identity_epoch
-                                        });
-                                    if !has_verification_in_flight {
-                                        git_statuses_to_redispatch.push(req.raw_cwd.clone());
-                                    }
-                                    state
-                                        .git_cwd_identity_watermark
-                                        .entry(req.norm_cwd.clone())
-                                        .and_modify(|wm| {
-                                            if *wm < req.req_seq {
-                                                *wm = req.req_seq;
-                                            }
-                                        })
-                                        .or_insert(req.req_seq);
-                                    state
-                                        .git_cwd_root_set_seq
-                                        .entry(req.norm_cwd.clone())
-                                        .and_modify(|seq| {
-                                            if *seq < state.next_git_diff_req_seq {
-                                                *seq = state.next_git_diff_req_seq;
-                                            }
-                                        })
-                                        .or_insert(state.next_git_diff_req_seq);
-                                } else if first_diff_identity {
-                                    // R22-P1-1 (cold start): First valid diff establishes physical
-                                    // identity `(repo_root, repo_prefix)` for a previously cold cwd.
-                                    // Advance `cwd_identity_epoch` and anchor the status identity
-                                    // watermark at `next_git_status_req_seq` so any earlier in-flight
-                                    // `GetGitStatus` that sampled a conflicting repo (e.g. A before
-                                    // symlink flip A -> B) is caught by the conflict guard instead of
-                                    // reverting B back to A (while a matching cold status for B is
-                                    // still adopted smoothly with 0 extra queries!). If no status
-                                    // query is in flight yet and `git_statuses` is empty, dispatch
-                                    // ONE verification `GetGitStatus` automatically.
-                                    state.bump_git_cwd_identity_epoch(&req.norm_cwd);
-                                    let identity_status_wm = state.next_git_status_req_seq;
-                                    state
-                                        .git_cwd_identity_status_watermark
-                                        .insert(req.norm_cwd.clone(), identity_status_wm);
-                                    state
-                                        .git_cwd_identity_established_status_seq
-                                        .insert(req.norm_cwd.clone(), 0);
-                                    state
-                                        .git_cwd_root_set_seq
-                                        .entry(req.norm_cwd.clone())
-                                        .and_modify(|seq| {
-                                            if *seq < state.next_git_diff_req_seq {
-                                                *seq = state.next_git_diff_req_seq;
-                                            }
-                                        })
-                                        .or_insert(state.next_git_diff_req_seq);
-                                    let has_any_status_in_flight =
-                                        state.pending_git_status_requests.values().any(
-                                            |(req_norm_cwd, _, _, _)| req_norm_cwd == &req.norm_cwd,
-                                        );
-                                    if !has_any_status_in_flight
-                                        && !state.git_statuses.contains_key(&req.norm_cwd)
-                                    {
-                                        git_statuses_to_redispatch.push(req.raw_cwd.clone());
-                                    }
-                                }
-                                if let Some(ref root) = resp_root_local {
-                                    state
-                                        .git_repo_root_by_cwd
-                                        .insert(req.norm_cwd.clone(), root.clone());
-                                    state
-                                        .git_cwd_root_set_seq
-                                        .entry(req.norm_cwd.clone())
-                                        .and_modify(|seq| {
-                                            if *seq < req.req_seq {
-                                                *seq = req.req_seq;
-                                            }
-                                        })
-                                        .or_insert(req.req_seq);
-                                }
-                                if let Some(ref p) = resp_prefix_local {
-                                    state
-                                        .git_repo_prefix_by_cwd
-                                        .insert(req.norm_cwd.clone(), p.clone());
-                                    state
-                                        .git_cwd_root_set_seq
-                                        .entry(req.norm_cwd.clone())
-                                        .and_modify(|seq| {
-                                            if *seq < req.req_seq {
-                                                *seq = req.req_seq;
-                                            }
-                                        })
-                                        .or_insert(req.req_seq);
-                                }
-                                state.git_diff_revision_counter =
-                                    state.git_diff_revision_counter.saturating_add(1);
-                                let diff_revision = state.git_diff_revision_counter;
-                                state.git_diffs.insert(
-                                    slot_key,
-                                    StoredGitDiff {
-                                        raw_cwd: req.raw_cwd.clone(),
-                                        unified_diff,
-                                        diff_revision,
-                                        source_req_seq: req.req_seq,
-                                    },
-                                );
-                                push_notify_git_cwd(req.raw_cwd);
-                            }
-                        }
-                    }
+                    git_effects.apply_diff(state, request_id, unified_diff, repo_root, repo_prefix);
                 }
                 WireMessage::GitMutationResult {
                     request_id,
@@ -2939,627 +1717,7 @@ impl OrbitAppCore {
                     result,
                     status,
                 } => {
-                    let git_cwd_key = state.canonical_git_cwd(&cwd);
-                    let mut pending_mut = state.pending_git_mutations.remove(&request_id);
-                    let origin_repo_root = pending_mut
-                        .as_ref()
-                        .and_then(|m| m.origin_repo_root.clone());
-                    let origin_identity_epoch =
-                        pending_mut.as_ref().map(|m| m.origin_identity_epoch);
-                    let mutation_dispatch_seq = pending_mut.as_ref().map(|m| m.dispatch_seq);
-                    let accepted_during_flight_cwds: HashMap<String, String> = pending_mut
-                        .as_mut()
-                        .map(|m| std::mem::take(&mut m.accepted_overlapping_status_cwds))
-                        .unwrap_or_default();
-                    // R21-P1-2: Allocate a fresh completion sequence strictly GREATER than every
-                    // previously dispatched `GetGitStatus` `dispatch_seq` so the post-write
-                    // snapshot supersedes any overlapping read that may have sampled pre-write
-                    // state (whether that read arrives before OR after this mutation result!).
-                    state.next_git_status_req_seq = state.next_git_status_req_seq.saturating_add(1);
-                    let mutation_status_seq = state.next_git_status_req_seq;
-
-                    let repo_prefix: Option<String> = status
-                        .as_ref()
-                        .and_then(|snap| snap.repo_prefix.as_deref().map(normalize_git_rel_path));
-                    let current_cwd_root = state.git_repo_root_by_cwd.get(&git_cwd_key).cloned();
-                    let current_cwd_prefix =
-                        state.git_repo_prefix_by_cwd.get(&git_cwd_key).cloned();
-                    let current_cwd_epoch = state
-                        .git_cwd_identity_epoch
-                        .get(&git_cwd_key)
-                        .copied()
-                        .unwrap_or(0);
-
-                    // R20-P1-4: Identify the mutation's ACTUAL physical worktree root (from the
-                    // mutation's own `status.repo_root`, falling back to `origin_repo_root`, then
-                    // legacy `derive_git_repo_root` only if untracked). Check whether `git_cwd_key`
-                    // has since been rebound to a DIFFERENT physical worktree (e.g. symlink A -> B).
-                    let status_reported_root = status.as_ref().and_then(|snap| {
-                        if snap.is_git_repo {
-                            snap.repo_root.clone()
-                        } else {
-                            None
-                        }
-                    });
-                    let mutation_repo_root: Option<String> = status_reported_root
-                        .or_else(|| origin_repo_root.clone())
-                        .or_else(|| {
-                            status.as_ref().and_then(|snap| {
-                                if snap.is_git_repo {
-                                    derive_git_repo_root(&git_cwd_key, snap.repo_prefix.as_deref())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .or_else(|| current_cwd_root.clone());
-
-                    let root_diverged = match (&current_cwd_root, &mutation_repo_root) {
-                        (Some(cur), Some(mut_root)) => cur != mut_root,
-                        (None, Some(_)) => {
-                            origin_identity_epoch.is_some_and(|orig| current_cwd_epoch != orig)
-                        }
-                        _ => false,
-                    };
-                    let origin_root_diverged = match (&current_cwd_root, &origin_repo_root) {
-                        (Some(cur), Some(orig)) => cur != orig,
-                        _ => false,
-                    };
-                    let rebound_to_other_worktree = root_diverged || origin_root_diverged;
-
-                    // Same-worktree subdir rebind (e.g. `one/` -> `two/` inside same `repo_root`):
-                    // do NOT overwrite `git_repo_prefix_by_cwd[git_cwd_key]` back to `one/`.
-                    let same_worktree_prefix_rebound = !rebound_to_other_worktree
-                        && origin_identity_epoch.is_some_and(|orig| current_cwd_epoch != orig)
-                        && current_cwd_prefix.is_some()
-                        && repo_prefix.is_some()
-                        && current_cwd_prefix != repo_prefix;
-
-                    if !rebound_to_other_worktree {
-                        if let Some(ref root) = mutation_repo_root {
-                            state
-                                .git_repo_root_by_cwd
-                                .insert(git_cwd_key.clone(), root.clone());
-                        }
-                        if !same_worktree_prefix_rebound && let Some(ref p) = repo_prefix {
-                            state
-                                .git_repo_prefix_by_cwd
-                                .insert(git_cwd_key.clone(), p.clone());
-                        }
-                    }
-
-                    // Helper matching ONLY cwds that belong to the mutation's physical worktree.
-                    // When `rebound_to_other_worktree` is true, `git_cwd_key` (now pointing to B)
-                    // is strictly EXCLUDED; only remaining cwds mapped to A are invalidated!
-                    let cwd_in_mutated_worktree = |candidate_cwd: &str,
-                                                   repo_root_map: &HashMap<String, String>|
-                     -> bool {
-                        if rebound_to_other_worktree {
-                            candidate_cwd != git_cwd_key
-                                && mutation_repo_root.as_deref().is_some_and(|mr| {
-                                    repo_root_map.get(candidate_cwd).map(String::as_str) == Some(mr)
-                                })
-                        } else {
-                            cwds_share_git_worktree(
-                                &git_cwd_key,
-                                candidate_cwd,
-                                repo_root_map,
-                                mutation_repo_root.as_deref(),
-                            )
-                        }
-                    };
-
-                    // Detect overlapping status reads BEFORE mutating `git_diffs`, `git_statuses`,
-                    // or `latest_git_status_by_repo_root` (R21-P1-2 / R22-P1-2):
-                    //   (a) in-flight `pending_git_status_requests` (`req_seq < mutation_status_seq`),
-                    //       kept intact so late pre-write replies are rejected on arrival;
-                    //   (b) already-returned reads accepted while this mutation was in flight OR
-                    //       with accepted seq `> mutation_dispatch_seq`.
-                    // Whenever an overlapping read has ALREADY been accepted (`has_accepted_overlapping_read`),
-                    // we CANNOT prove whether `mutation.status` or the already-accepted snapshot
-                    // sampled later on the daemon—so settle the write as "re-verification pending",
-                    // PRESERVE last-confirmed `git_statuses`, `git_diffs`, and `diff_revision`
-                    // continuously across the re-verify wait window, raise `git_status_seq_by_cwd`
-                    // to `mutation_status_seq` (rejecting any late pre-write in-flight reads), and
-                    // coalesce strictly ONE post-completion `GetGitStatus` per affected cwd!
-                    let prev_worktree_accepted_status_seq = mutation_repo_root
-                        .as_deref()
-                        .and_then(|root| {
-                            state
-                                .latest_git_status_by_repo_root
-                                .get(root)
-                                .map(|(seq, _)| *seq)
-                        })
-                        .unwrap_or(0);
-                    let mut overlapping_status_cwds: HashMap<String, String> = HashMap::new();
-                    for (req_norm_cwd, req_raw_cwd, req_seq, _) in
-                        state.pending_git_status_requests.values()
-                    {
-                        if *req_seq < mutation_status_seq
-                            && cwd_in_mutated_worktree(req_norm_cwd, &state.git_repo_root_by_cwd)
-                        {
-                            overlapping_status_cwds
-                                .entry(req_norm_cwd.clone())
-                                .or_insert_with(|| req_raw_cwd.clone());
-                        }
-                    }
-                    let mut has_accepted_overlapping_read = mutation_dispatch_seq
-                        .is_some_and(|disp_seq| prev_worktree_accepted_status_seq > disp_seq);
-                    for (acc_norm_cwd, acc_raw_cwd) in accepted_during_flight_cwds {
-                        if cwd_in_mutated_worktree(&acc_norm_cwd, &state.git_repo_root_by_cwd) {
-                            has_accepted_overlapping_read = true;
-                            overlapping_status_cwds
-                                .entry(acc_norm_cwd)
-                                .or_insert(acc_raw_cwd);
-                        }
-                    }
-                    if let Some(disp_seq) = mutation_dispatch_seq {
-                        if !rebound_to_other_worktree
-                            && state
-                                .git_status_seq_by_cwd
-                                .get(&git_cwd_key)
-                                .copied()
-                                .unwrap_or(0)
-                                > disp_seq
-                        {
-                            has_accepted_overlapping_read = true;
-                            overlapping_status_cwds
-                                .entry(git_cwd_key.clone())
-                                .or_insert_with(|| cwd.clone());
-                        }
-                        for (cand_norm_cwd, cand_seq) in &state.git_status_seq_by_cwd {
-                            if *cand_seq > disp_seq
-                                && cwd_in_mutated_worktree(
-                                    cand_norm_cwd,
-                                    &state.git_repo_root_by_cwd,
-                                )
-                            {
-                                has_accepted_overlapping_read = true;
-                                if cand_norm_cwd == &git_cwd_key {
-                                    if !rebound_to_other_worktree {
-                                        overlapping_status_cwds
-                                            .entry(git_cwd_key.clone())
-                                            .or_insert_with(|| cwd.clone());
-                                    }
-                                } else if let Some(raw) = state
-                                    .git_statuses
-                                    .get(cand_norm_cwd)
-                                    .map(|s| s.cwd.clone())
-                                    .or_else(|| {
-                                        state.git_diffs.iter().find_map(|((c, _, _), d)| {
-                                            (c == cand_norm_cwd).then(|| d.raw_cwd.clone())
-                                        })
-                                    })
-                                {
-                                    overlapping_status_cwds
-                                        .entry(cand_norm_cwd.clone())
-                                        .or_insert(raw);
-                                }
-                            }
-                        }
-                    }
-                    if (!overlapping_status_cwds.is_empty() || has_accepted_overlapping_read)
-                        && !rebound_to_other_worktree
-                    {
-                        overlapping_status_cwds
-                            .entry(git_cwd_key.clone())
-                            .or_insert_with(|| cwd.clone());
-                    }
-
-                    if has_accepted_overlapping_read {
-                        // Collect all cwds in the mutated worktree that hold cached state so every
-                        // affected view enters re-verification together without losing its last
-                        // confirmed status, diff body, or `diff_revision`.
-                        for (existing_norm_cwd, existing_snap) in &state.git_statuses {
-                            if existing_norm_cwd != &git_cwd_key
-                                && cwd_in_mutated_worktree(
-                                    existing_norm_cwd,
-                                    &state.git_repo_root_by_cwd,
-                                )
-                            {
-                                overlapping_status_cwds
-                                    .entry(existing_norm_cwd.clone())
-                                    .or_insert_with(|| existing_snap.cwd.clone());
-                            }
-                        }
-                        for ((stored_cwd, _, _), stored_diff) in &state.git_diffs {
-                            if stored_cwd != &git_cwd_key
-                                && cwd_in_mutated_worktree(stored_cwd, &state.git_repo_root_by_cwd)
-                            {
-                                overlapping_status_cwds
-                                    .entry(stored_cwd.clone())
-                                    .or_insert_with(|| stored_diff.raw_cwd.clone());
-                            }
-                        }
-                        for req in state.pending_git_diff_requests.values() {
-                            if req.norm_cwd != git_cwd_key
-                                && cwd_in_mutated_worktree(
-                                    &req.norm_cwd,
-                                    &state.git_repo_root_by_cwd,
-                                )
-                            {
-                                overlapping_status_cwds
-                                    .entry(req.norm_cwd.clone())
-                                    .or_insert_with(|| req.raw_cwd.clone());
-                            }
-                        }
-                        if let Some(ref root) = mutation_repo_root
-                            && let Some((prev_seq, _)) =
-                                state.latest_git_status_by_repo_root.get_mut(root)
-                            && *prev_seq < mutation_status_seq
-                        {
-                            *prev_seq = mutation_status_seq;
-                        }
-                        let mut reverify_sorted: Vec<(String, String)> =
-                            overlapping_status_cwds.into_iter().collect();
-                        reverify_sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                        for (rev_norm_cwd, rev_raw_cwd) in reverify_sorted {
-                            state
-                                .git_status_seq_by_cwd
-                                .entry(rev_norm_cwd.clone())
-                                .and_modify(|s| {
-                                    if *s < mutation_status_seq {
-                                        *s = mutation_status_seq;
-                                    }
-                                })
-                                .or_insert(mutation_status_seq);
-                            state
-                                .git_pending_mutation_reverify_by_cwd
-                                .insert(rev_norm_cwd, mutation_status_seq);
-                            git_statuses_to_redispatch.push(rev_raw_cwd.clone());
-                            push_notify_git_cwd(rev_raw_cwd);
-                        }
-                        if let Some(pending) = pending_mut {
-                            let _ = pending.tx.send(Ok(GitMutationAck {
-                                outcome: *result,
-                                status_refreshed: true,
-                                origin_cwd_rebound: rebound_to_other_worktree,
-                                reverify_pending: true,
-                            }));
-                        }
-                    } else {
-                        let mut affected_sibling_raw_cwds: HashMap<String, String> = HashMap::new();
-
-                        // 1. Synchronously invalidate ALL pre-mutation in-flight diff requests across
-                        //    the mutation's physical Git worktree and raise watermarks.
-                        let mut invalidated_reqs: Vec<PendingGitDiffRequest> = Vec::new();
-                        state.pending_git_diff_requests.retain(|_, req| {
-                            if cwd_in_mutated_worktree(&req.norm_cwd, &state.git_repo_root_by_cwd) {
-                                if req.norm_cwd != git_cwd_key {
-                                    affected_sibling_raw_cwds
-                                        .entry(req.norm_cwd.clone())
-                                        .or_insert_with(|| req.raw_cwd.clone());
-                                }
-                                invalidated_reqs.push(req.clone());
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        state.next_git_diff_req_seq = state.next_git_diff_req_seq.saturating_add(1);
-                        let mutation_watermark = state.next_git_diff_req_seq;
-                        if !rebound_to_other_worktree {
-                            if current_cwd_root.as_deref().is_some_and(|old| {
-                                mutation_repo_root.as_deref().is_some_and(|new| old != new)
-                            }) {
-                                state
-                                    .git_cwd_identity_watermark
-                                    .insert(git_cwd_key.clone(), mutation_watermark);
-                            }
-                            if mutation_repo_root.is_some() {
-                                state
-                                    .git_cwd_root_set_seq
-                                    .insert(git_cwd_key.clone(), mutation_watermark);
-                            }
-                        }
-                        if let Some(ref root) = mutation_repo_root {
-                            state
-                                .latest_mutation_watermark_by_repo_root
-                                .entry(root.clone())
-                                .and_modify(|wm| {
-                                    if *wm < mutation_watermark {
-                                        *wm = mutation_watermark;
-                                    }
-                                })
-                                .or_insert(mutation_watermark);
-                            if let Some(status_snap) = status.as_ref() {
-                                let should_update_wt = state
-                                    .latest_git_status_by_repo_root
-                                    .get(root)
-                                    .is_none_or(|(prev_seq, _)| mutation_status_seq >= *prev_seq);
-                                if should_update_wt {
-                                    state.latest_git_status_by_repo_root.insert(
-                                        root.clone(),
-                                        (mutation_status_seq, *status_snap.clone()),
-                                    );
-                                }
-                            }
-                        }
-                        for ((stored_cwd, _, _), latest_seq) in
-                            state.latest_dispatched_git_diff_req_seq.iter_mut()
-                        {
-                            if cwd_in_mutated_worktree(stored_cwd, &state.git_repo_root_by_cwd)
-                                && *latest_seq < mutation_watermark
-                            {
-                                *latest_seq = mutation_watermark;
-                            }
-                        }
-
-                        // 2. Unconditionally evict ALL cached `git_diffs` belonging to the mutation's
-                        //    physical Git worktree (never touching a rebound `git_cwd_key` pointing to B).
-                        let mut any_diff_evicted = false;
-                        state.git_diffs.retain(|(stored_cwd, _, _), stored_diff| {
-                            if cwd_in_mutated_worktree(stored_cwd, &state.git_repo_root_by_cwd) {
-                                any_diff_evicted = true;
-                                if stored_cwd != &git_cwd_key {
-                                    affected_sibling_raw_cwds
-                                        .entry(stored_cwd.clone())
-                                        .or_insert_with(|| stored_diff.raw_cwd.clone());
-                                }
-                                false
-                            } else {
-                                true
-                            }
-                        });
-
-                        // 3. Re-dispatch invalidated in-flight requests across BOTH `Some(path)` AND
-                        //    `None` (whole-repo) scopes using each cwd's latest effective status.
-                        let remaining_paths_opt: Option<Vec<RemainingGitStatusPath>> =
-                            status.as_ref().map(|snap| {
-                                snap.files
-                                    .iter()
-                                    .map(|f| RemainingGitStatusPath {
-                                        norm_path: normalize_git_rel_path(&f.path),
-                                        staged: f.staged,
-                                        is_dir_summary: f.path.ends_with('/'),
-                                    })
-                                    .collect()
-                            });
-
-                        let mut seen_redispatch: HashSet<(String, Option<String>, bool)> =
-                            HashSet::new();
-                        for req in invalidated_reqs {
-                            let req_cwd_has_newer_status = state
-                                .git_status_seq_by_cwd
-                                .get(&req.norm_cwd)
-                                .copied()
-                                .unwrap_or(0)
-                                > mutation_status_seq;
-                            let req_entries_owned: Option<Vec<RemainingGitStatusPath>> =
-                                if req_cwd_has_newer_status {
-                                    state.git_statuses.get(&req.norm_cwd).map(|snap| {
-                                        snap.files
-                                            .iter()
-                                            .map(|f| RemainingGitStatusPath {
-                                                norm_path: normalize_git_rel_path(&f.path),
-                                                staged: f.staged,
-                                                is_dir_summary: f.path.ends_with('/'),
-                                            })
-                                            .collect()
-                                    })
-                                } else {
-                                    None
-                                };
-                            let effective_entries =
-                                req_entries_owned.as_ref().or(remaining_paths_opt.as_ref());
-
-                            let still_present = match effective_entries {
-                                Some(entries) => {
-                                    if entries.is_empty() {
-                                        false
-                                    } else {
-                                        match req.path.as_deref() {
-                                            None => entries.iter().any(|e| e.staged == req.staged),
-                                            Some(req_path) => {
-                                                let req_prefix_opt: Option<String> = if req.norm_cwd
-                                                    == git_cwd_key
-                                                    && !same_worktree_prefix_rebound
-                                                {
-                                                    repo_prefix.clone().or_else(|| {
-                                                        state
-                                                            .git_repo_prefix_by_cwd
-                                                            .get(&req.norm_cwd)
-                                                            .cloned()
-                                                    })
-                                                } else {
-                                                    state
-                                                        .git_repo_prefix_by_cwd
-                                                        .get(&req.norm_cwd)
-                                                        .cloned()
-                                                        .or_else(|| {
-                                                            mutation_repo_root.as_deref().and_then(
-                                                                |root| {
-                                                                    derive_repo_prefix_from_root(
-                                                                        &req.norm_cwd,
-                                                                        root,
-                                                                    )
-                                                                },
-                                                            )
-                                                        })
-                                                };
-                                                match req_prefix_opt {
-                                                    Some(ref p) => git_status_paths_match_request(
-                                                        req_path,
-                                                        Some(p.as_str()),
-                                                        req.staged,
-                                                        entries,
-                                                    ),
-                                                    None => entries
-                                                        .iter()
-                                                        .any(|e| e.staged == req.staged),
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None => true,
-                            };
-                            if still_present
-                                && seen_redispatch.insert((
-                                    req.norm_cwd.clone(),
-                                    req.path.clone(),
-                                    req.staged,
-                                ))
-                            {
-                                git_diffs_to_redispatch.push((req.raw_cwd, req.path, req.staged));
-                            }
-                        }
-
-                        // 4. Refresh `git_statuses` for `git_cwd_key` (ONLY if NOT rebound away!)
-                        //    AND every sibling `cwd` still in the mutation's physical worktree,
-                        //    honoring completion sequence `mutation_status_seq` and coalescing ONE
-                        //    fresh post-completion `GetGitStatus` for any still-in-flight
-                        //    overlapping reads (keeping old UUIDs intact so late pre-write replies
-                        //    are rejected on arrival).
-                        let status_refreshed = if let Some(mut status_snap) = status {
-                            for (existing_norm_cwd, existing_snap) in &state.git_statuses {
-                                if existing_norm_cwd != &git_cwd_key
-                                    && cwd_in_mutated_worktree(
-                                        existing_norm_cwd,
-                                        &state.git_repo_root_by_cwd,
-                                    )
-                                {
-                                    affected_sibling_raw_cwds
-                                        .entry(existing_norm_cwd.clone())
-                                        .or_insert_with(|| existing_snap.cwd.clone());
-                                }
-                            }
-                            let mut siblings_sorted: Vec<(String, String)> =
-                                affected_sibling_raw_cwds.into_iter().collect();
-                            siblings_sorted.sort_by(|a, b| a.0.cmp(&b.0));
-
-                            for (sib_norm_cwd, sib_raw_cwd) in siblings_sorted {
-                                let prev_sib_seq = state
-                                    .git_status_seq_by_cwd
-                                    .get(&sib_norm_cwd)
-                                    .copied()
-                                    .unwrap_or(0);
-                                if mutation_status_seq >= prev_sib_seq {
-                                    state
-                                        .git_pending_mutation_reverify_by_cwd
-                                        .remove(&sib_norm_cwd);
-                                    let mut sib_snap = status_snap.clone();
-                                    sib_snap.cwd = sib_raw_cwd.clone();
-                                    sib_snap.repo_prefix = state
-                                        .git_repo_prefix_by_cwd
-                                        .get(&sib_norm_cwd)
-                                        .cloned()
-                                        .or_else(|| {
-                                            mutation_repo_root.as_deref().and_then(|root| {
-                                                derive_repo_prefix_from_root(&sib_norm_cwd, root)
-                                            })
-                                        });
-                                    sib_snap.repo_root = mutation_repo_root.clone();
-                                    if let Some(ref root) = mutation_repo_root {
-                                        state
-                                            .git_repo_root_by_cwd
-                                            .entry(sib_norm_cwd.clone())
-                                            .or_insert_with(|| root.clone());
-                                    }
-                                    state
-                                        .git_status_seq_by_cwd
-                                        .insert(sib_norm_cwd.clone(), mutation_status_seq);
-                                    state.bump_git_status_revision(&sib_norm_cwd);
-                                    state.git_statuses.insert(sib_norm_cwd, *sib_snap);
-                                }
-                                push_notify_git_cwd(sib_raw_cwd);
-                            }
-
-                            let mut cwd_status_adopted = false;
-                            if !rebound_to_other_worktree {
-                                let prev_cwd_seq = state
-                                    .git_status_seq_by_cwd
-                                    .get(&git_cwd_key)
-                                    .copied()
-                                    .unwrap_or(0);
-                                if mutation_status_seq >= prev_cwd_seq {
-                                    state
-                                        .git_pending_mutation_reverify_by_cwd
-                                        .remove(&git_cwd_key);
-                                    if same_worktree_prefix_rebound {
-                                        status_snap.repo_prefix = current_cwd_prefix.clone();
-                                    }
-                                    let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
-                                    state.git_repos_by_cwd.insert(
-                                        norm_cwd.clone(),
-                                        GitReposInspectionView {
-                                            path: norm_cwd,
-                                            is_git_repo: status_snap.is_git_repo,
-                                            git_branch: status_snap.branch.clone(),
-                                            nested_git_repos: status_snap.nested_git_repos.clone(),
-                                        },
-                                    );
-                                    state
-                                        .git_status_seq_by_cwd
-                                        .insert(git_cwd_key.clone(), mutation_status_seq);
-                                    state.bump_git_status_revision(&git_cwd_key);
-                                    state.git_statuses.insert(git_cwd_key.clone(), *status_snap);
-                                    cwd_status_adopted = true;
-                                }
-                                push_notify_git_cwd(cwd);
-                            }
-                            let mut overlap_sorted: Vec<(String, String)> =
-                                overlapping_status_cwds.into_iter().collect();
-                            overlap_sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (_, overlap_raw_cwd) in overlap_sorted {
-                                git_statuses_to_redispatch.push(overlap_raw_cwd);
-                            }
-                            if rebound_to_other_worktree {
-                                true
-                            } else {
-                                cwd_status_adopted
-                            }
-                        } else {
-                            // Even when a legacy mutation returns `status: None`, advance status seq
-                            // watermark so pre-write overlapping `GetGitStatus` replies are rejected.
-                            if !rebound_to_other_worktree {
-                                state
-                                    .git_status_seq_by_cwd
-                                    .entry(git_cwd_key.clone())
-                                    .and_modify(|s| {
-                                        if *s < mutation_status_seq {
-                                            *s = mutation_status_seq;
-                                        }
-                                    })
-                                    .or_insert(mutation_status_seq);
-                                if any_diff_evicted {
-                                    push_notify_git_cwd(cwd);
-                                }
-                            }
-                            let mut siblings_sorted: Vec<(String, String)> =
-                                affected_sibling_raw_cwds.into_iter().collect();
-                            siblings_sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (sib_norm_cwd, sib_raw_cwd) in siblings_sorted {
-                                state
-                                    .git_status_seq_by_cwd
-                                    .entry(sib_norm_cwd)
-                                    .and_modify(|s| {
-                                        if *s < mutation_status_seq {
-                                            *s = mutation_status_seq;
-                                        }
-                                    })
-                                    .or_insert(mutation_status_seq);
-                                push_notify_git_cwd(sib_raw_cwd);
-                            }
-                            let mut overlap_sorted: Vec<(String, String)> =
-                                overlapping_status_cwds.into_iter().collect();
-                            overlap_sorted.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (overlap_norm_cwd, overlap_raw_cwd) in overlap_sorted {
-                                if overlap_norm_cwd != git_cwd_key {
-                                    git_statuses_to_redispatch.push(overlap_raw_cwd);
-                                }
-                            }
-                            false
-                        };
-                        if let Some(pending) = pending_mut {
-                            let _ = pending.tx.send(Ok(GitMutationAck {
-                                outcome: *result,
-                                status_refreshed,
-                                origin_cwd_rebound: rebound_to_other_worktree,
-                                reverify_pending: false,
-                            }));
-                        }
-                    }
+                    git_effects.apply_mutation(state, request_id, cwd, *result, status.map(|s| *s));
                 }
                 WireMessage::GitBranchCheckedOut {
                     request_id,
@@ -3567,71 +1725,13 @@ impl OrbitAppCore {
                     result,
                     status,
                 } => {
-                    let branch_name = result.branch.clone();
-                    let branch_opt = (!branch_name.is_empty()).then_some(branch_name);
-                    let git_cwd_key = state.canonical_git_cwd(&cwd);
-                    let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
-
-                    let effective_branch = if let Some(status_snap) = status {
-                        let resolved_branch = status_snap.branch.clone().or(branch_opt);
-                        state.next_git_status_req_seq =
-                            state.next_git_status_req_seq.saturating_add(1);
-                        let status_seq = state.next_git_status_req_seq;
-                        state
-                            .git_status_seq_by_cwd
-                            .insert(git_cwd_key.clone(), status_seq);
-                        state.bump_git_status_revision(&git_cwd_key);
-                        state
-                            .git_diffs
-                            .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
-                        state.git_repos_by_cwd.insert(
-                            norm_cwd.clone(),
-                            GitReposInspectionView {
-                                path: norm_cwd.clone(),
-                                is_git_repo: status_snap.is_git_repo,
-                                git_branch: status_snap.branch.clone(),
-                                nested_git_repos: status_snap.nested_git_repos.clone(),
-                            },
-                        );
-                        state.git_statuses.insert(git_cwd_key.clone(), *status_snap);
-                        resolved_branch
-                    } else {
-                        state.bump_git_status_revision(&git_cwd_key);
-                        state
-                            .git_diffs
-                            .retain(|(stored_cwd, _, _), _| stored_cwd != &git_cwd_key);
-                        if let Some(entry) = state.git_repos_by_cwd.get_mut(&norm_cwd) {
-                            entry.git_branch = branch_opt.clone();
-                        }
-                        if let Some(existing_status) = state.git_statuses.get_mut(&git_cwd_key)
-                            && branch_opt.is_some()
-                        {
-                            existing_status.branch = branch_opt.clone();
-                        }
-                        branch_opt
-                    };
-
-                    for ws in &mut state.workspaces {
-                        if crate::sidebar::normalize_project_path(&ws.cwd) == norm_cwd
-                            && ws.archived_at.is_none()
-                        {
-                            ws.git_branch = effective_branch.clone();
-                        }
-                    }
-                    for dp in &mut state.discovered_projects {
-                        if crate::sidebar::normalize_project_path(&dp.path) == norm_cwd {
-                            dp.git_branch = effective_branch.clone();
-                        }
-                    }
-
-                    push_notify_git_cwd(cwd);
+                    git_effects.apply_checkout(state, request_id, cwd, *result, status.map(|s| *s));
                     notify_host = true;
                     notify_fleet = true;
-                    state.pending_rpcs.resolve_with(request_id, || *result);
                 }
                 WireMessage::WorkspaceFilesResponse { cwd, files, .. } => {
                     state.workspace_files.insert(cwd.clone(), files);
-                    push_notify_git_cwd(cwd);
+                    git_effects.notify(cwd);
                 }
                 WireMessage::PathRulesSnapshot {
                     request_id,
@@ -4295,7 +2395,7 @@ impl OrbitAppCore {
                                         && *orig_epoch >= cur_epoch
                                 });
                             if !has_verification_in_flight {
-                                git_statuses_to_redispatch.push(failed_raw_cwd.clone());
+                                git_effects.statuses.push(failed_raw_cwd.clone());
                             }
                         }
                         // R22-P1-2: If a post-mutation re-verification `GetGitStatus` failed and
@@ -4316,7 +2416,7 @@ impl OrbitAppCore {
                                 state
                                     .git_pending_mutation_reverify_by_cwd
                                     .remove(&failed_norm_cwd);
-                                push_notify_git_cwd(failed_raw_cwd);
+                                git_effects.notify(failed_raw_cwd);
                             }
                         }
                     }
@@ -4359,7 +2459,7 @@ impl OrbitAppCore {
                                 .last_git_diff_error_revision
                                 .insert(slot_key, (err_rev, error_status_rev));
                         }
-                        push_notify_git_cwd(failed_diff_req.raw_cwd);
+                        git_effects.notify(failed_diff_req.raw_cwd);
                     }
                     if let Some(req_id) = request_id
                         && let Some((failed_slot, failed_gen)) =
@@ -4941,19 +3041,7 @@ impl OrbitAppCore {
                 agent_id,
             });
         }
-        for (req_cwd, req_path, req_staged) in git_diffs_to_redispatch {
-            self.fetch_git_diff(host_id, &req_cwd, req_path.as_deref(), req_staged);
-        }
-        for req_cwd in git_statuses_to_redispatch {
-            self.fetch_git_status(host_id, &req_cwd);
-        }
-        for cwd in notify_git_cwds {
-            self.emit(|revision| CoreNotification::GitChanged {
-                revision,
-                host_id: host_id.to_string(),
-                cwd,
-            });
-        }
+        git_effects.dispatch(self, host_id);
         for scope_key in notify_composer_draft_scopes {
             self.emit(|revision| CoreNotification::ComposerDraftChanged {
                 revision,
@@ -4961,110 +3049,6 @@ impl OrbitAppCore {
                 scope_key,
             });
         }
-    }
-
-    pub(super) fn dispatch_terminal_binary_bytes(
-        &self,
-        host_id: &str,
-        slot: u8,
-        resolved_terminal_id: Option<&str>,
-        data: &[u8],
-        make_resync: impl Fn() -> Vec<u8>,
-    ) {
-        if data.is_empty() {
-            return;
-        }
-        if let Ok(mut subs) = self.terminal_binary_subscribers.lock() {
-            subs.retain(|sub| {
-                if sub.queue.is_closed() {
-                    return false;
-                }
-                if matches_terminal_binary_subscriber(sub, host_id, slot, resolved_terminal_id) {
-                    sub.queue.push_with_resync(data, &make_resync)
-                } else {
-                    true
-                }
-            });
-        }
-    }
-
-    pub(super) fn handle_inbound_terminal(&self, host_id: &str, frame: TerminalBinaryFrame) {
-        let mut raw_out: Option<(u8, Vec<u8>)> = None;
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(state) = guard.get_mut(host_id)
-        {
-            match frame {
-                TerminalBinaryFrame::Output { slot, data } => {
-                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, false);
-                }
-                TerminalBinaryFrame::Snapshot { slot, data } => {
-                    raw_out = self.apply_terminal_frame(host_id, state, slot, data, true);
-                }
-                TerminalBinaryFrame::Resize { slot, cols, rows } => {
-                    let slot = slot.max(1);
-                    if state.suppressed_legacy_temp_slots.contains_key(&slot) {
-                        return;
-                    }
-                    state.emulator_slot_mut(slot).resize(cols, rows);
-                }
-                TerminalBinaryFrame::Input { .. } => {}
-            }
-        }
-
-        if let Some((slot, raw_bytes)) = raw_out {
-            self.emit(|revision| CoreNotification::TerminalChanged {
-                revision,
-                host_id: host_id.to_string(),
-                slot,
-                raw_bytes,
-            });
-        }
-    }
-
-    fn apply_terminal_frame(
-        &self,
-        host_id: &str,
-        state: &mut HostMemoryState,
-        slot: u8,
-        data: Vec<u8>,
-        is_snapshot: bool,
-    ) -> Option<(u8, Vec<u8>)> {
-        let slot = slot.max(1);
-        if state.suppressed_legacy_temp_slots.contains_key(&slot)
-            || (!is_snapshot && state.rebinding_drop_slots.contains_key(&slot))
-        {
-            return None;
-        }
-        let emu = state.emulator_slot_mut(slot);
-        if is_snapshot {
-            emu.clear();
-        }
-        emu.process(&data);
-        let resync_fn = || {
-            state
-                .terminal_emulators
-                .get(&slot)
-                .map(TerminalGridEmulator::render_resync_bytes)
-                .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec())
-        };
-        let resolved_tid = state.slot_terminal_ids.get(&slot).cloned();
-        let hist = if let Some(ref tid) = resolved_tid {
-            state.terminal_raw_history.entry(tid.clone()).or_default()
-        } else {
-            state.pending_slot_raw_history.entry(slot).or_default()
-        };
-        if is_snapshot {
-            hist.clear();
-        }
-        append_terminal_history_or_resync(hist, &data, MAX_TERMINAL_RAW_HISTORY_BYTES, resync_fn);
-        self.dispatch_terminal_binary_bytes(
-            host_id,
-            slot,
-            resolved_tid.as_deref(),
-            &data,
-            resync_fn,
-        );
-        Some((slot, data))
     }
 }
 

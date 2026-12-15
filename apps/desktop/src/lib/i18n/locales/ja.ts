@@ -511,7 +511,6 @@ export const ja: MessageDictionary = {
   "plan.pending": "未着手",
   "plan.running": "進行中",
   "plan.awaitingDecision": "確認待ち",
-  "plan.paused": "一時停止中",
   "plan.completed": "完了",
   "plan.skipped": "スキップ",
   "plan.failed": "失敗",

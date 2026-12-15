@@ -510,7 +510,6 @@ export const en = {
   "plan.pending": "pending",
   "plan.running": "in progress",
   "plan.awaitingDecision": "awaiting input",
-  "plan.paused": "paused",
   "plan.completed": "completed",
   "plan.skipped": "skipped",
   "plan.failed": "failed",

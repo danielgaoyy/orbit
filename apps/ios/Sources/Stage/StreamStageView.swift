@@ -23,9 +23,16 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         let initialRowY: CGFloat
     }
 
+    /// Excluded from reading-anchor capture during history prepends (never anchor on sentinels or wave).
     private static let nonContentRowIds: Set<String> = [
         "bottom_anchor",
         "stage_activity_wave",
+        "top_anchor",
+    ]
+
+    /// Pure structural sentinels excluded from valid rendered-tail checks (`stage_activity_wave` IS a valid rendered tail).
+    private static let sentinelRowIds: Set<String> = [
+        "bottom_anchor",
         "top_anchor",
     ]
 
@@ -33,6 +40,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         let materialiseTail: () -> Void
         let startUptime: TimeInterval
         var deadlineUptime: TimeInterval
+        var animatedUntilUptime: TimeInterval = 0
         var quietFrameCount: Int = 0
         var lastMaterialiseUptime: TimeInterval = 0
         var lastContentHeight: CGFloat
@@ -143,7 +151,8 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
     private var prependDisplayLink: CADisplayLink?
     private var bottomFollowTask: Task<Void, Never>?
     private var bottomFollowRetryTask: Task<Void, Never>?
-    private var pendingBottomFollow: ((Bool) -> Void)?
+    private var bottomFollowGeneration: UInt64 = 0
+    private var pendingBottomFollow: ((Bool, UInt64) -> Void)?
     private var animateBottomFollow = false
     private var lastOffsetChangeWasDownward = false
     private var lastBoundsHeight: CGFloat = 0
@@ -199,13 +208,21 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         cancelBottomFollow()
     }
 
-    func scheduleBottomFollowRetry(delayNanoseconds: UInt64 = 120_000_000, action: @escaping @MainActor () -> Void) {
+    var currentBottomFollowGeneration: UInt64 {
+        bottomFollowGeneration
+    }
+
+    func scheduleBottomFollowRetry(
+        generation: UInt64,
+        delayNanoseconds: UInt64 = 120_000_000,
+        action: @escaping @MainActor (UInt64) -> Void
+    ) {
         bottomFollowRetryTask?.cancel()
         bottomFollowRetryTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(nanoseconds: delayNanoseconds) } catch { return }
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.bottomFollowGeneration == generation else { return }
             self.bottomFollowRetryTask = nil
-            action()
+            action(generation)
         }
     }
 
@@ -228,20 +245,25 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 lastObservedOffsetY = sv.contentOffset.y
                 isRestoringAnchor = false
             }
-            activeBottomSeek = ActiveBottomSeek(
-                materialiseTail: materialiseTail,
-                startUptime: now,
-                deadlineUptime: now + 1.25,
-                quietFrameCount: 0,
-                lastMaterialiseUptime: now,
-                lastContentHeight: sv.contentSize.height
-            )
-            materialiseTail()
             let maxY = maxBottomOffsetY(in: sv)
             let remaining = maxY - sv.contentOffset.y
             // Only animate directly when already within ~1.5 screens where LazyVStack heights are near-real;
             // for longer jumps, drive convergence frame-by-frame as tail rows materialize so we never undershoot.
-            if animated && remaining > 0 && remaining <= max(sv.bounds.height * 1.5, 900) && hasVisibleMountedRow {
+            let shouldUseUIKitAnimation =
+                animated && remaining > 0 && remaining <= max(sv.bounds.height * 1.5, 900) && hasVisibleTailContent
+            activeBottomSeek = ActiveBottomSeek(
+                materialiseTail: materialiseTail,
+                startUptime: now,
+                deadlineUptime: now + 1.25,
+                animatedUntilUptime: shouldUseUIKitAnimation ? now + 0.30 : 0,
+                quietFrameCount: 0,
+                lastMaterialiseUptime: now,
+                lastContentHeight: sv.contentSize.height
+            )
+            if !hasVisibleTailContent {
+                materialiseTail()
+            }
+            if shouldUseUIKitAnimation {
                 isRestoringAnchor = true
                 lastObservedOffsetY = maxY
                 sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: maxY), animated: true)
@@ -603,21 +625,27 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         let contentGrew = abs(sv.contentSize.height - state.lastContentHeight) > 0.5
         state.lastContentHeight = sv.contentSize.height
 
-        let needsMaterialise = !hasVisibleMountedRow || contentGrew
-        if needsMaterialise && (now - state.lastMaterialiseUptime >= 0.05 || !hasVisibleMountedRow) {
+        // Let an active UIKit animated jump finish uninterrupted unless content grew or tail is missing.
+        if now < state.animatedUntilUptime && !contentGrew && hasVisibleTailContent {
+            activeBottomSeek = state
+            return
+        }
+
+        let needsMaterialise = !hasVisibleTailContent || contentGrew
+        if needsMaterialise && (now - state.lastMaterialiseUptime >= 0.05 || !hasVisibleTailContent) {
             state.materialiseTail()
             state.lastMaterialiseUptime = now
         }
 
         let moved = applyAnchorOffset(targetY, in: sv)
-        if moved || contentGrew || !hasVisibleMountedRow || !isAlreadyFlushAtBottom {
+        if moved || contentGrew || !hasVisibleTailContent || !isAlreadyFlushAtBottom {
             state.quietFrameCount = 0
         } else {
             state.quietFrameCount += 1
         }
         activeBottomSeek = state
 
-        if (state.quietFrameCount >= 3 && hasVisibleMountedRow && isAlreadyFlushAtBottom) || now >= state.deadlineUptime {
+        if (state.quietFrameCount >= 3 && hasVisibleTailContent && isAlreadyFlushAtBottom) || now >= state.deadlineUptime {
             let finalY = maxBottomOffsetY(in: sv)
             applyAnchorOffset(finalY, in: sv)
             cancelBottomSeek()
@@ -771,7 +799,11 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
 
     /// Coalesce sequence, row identity, and layout changes into one trailing follow.
     /// Updating the action while queued lets a continuous stream still follow periodically.
-    func scheduleBottomFollow(animated: Bool, initial: Bool, action: @escaping (Bool) -> Void) {
+    func scheduleBottomFollow(animated: Bool, initial: Bool, action: @escaping (Bool, UInt64) -> Void) {
+        bottomFollowRetryTask?.cancel()
+        bottomFollowRetryTask = nil
+        bottomFollowGeneration &+= 1
+        let generation = bottomFollowGeneration
         pendingBottomFollow = action
         animateBottomFollow = animateBottomFollow || animated
         guard bottomFollowTask == nil else { return }
@@ -783,14 +815,17 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             guard let self else { return }
             let action = self.pendingBottomFollow
             let animated = self.animateBottomFollow
+            let activeGeneration = self.bottomFollowGeneration
             self.bottomFollowTask = nil
             self.pendingBottomFollow = nil
             self.animateBottomFollow = false
-            action?(animated)
+            action?(animated, activeGeneration)
         }
+        _ = generation
     }
 
     func cancelBottomFollow() {
+        bottomFollowGeneration &+= 1
         bottomFollowTask?.cancel()
         bottomFollowTask = nil
         bottomFollowRetryTask?.cancel()
@@ -841,8 +876,25 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         return false
     }
 
+    /// True when either a real transcript row OR the mounted `stage_activity_wave` tail view is visible
+    /// inside the viewport bounds (keeps empty sentinels excluded while preventing false un-flushed loops
+    /// when a tall keyboard/decision dock leaves the activity wave as the sole visible tail).
+    var hasVisibleTailContent: Bool {
+        guard let sv = scrollView, sv.bounds.height > 0 else { return false }
+        let top = sv.contentOffset.y + sv.adjustedContentInset.top
+        let bottom = sv.contentOffset.y + sv.bounds.height - sv.adjustedContentInset.bottom
+        for (rowId, ref) in rowViews {
+            guard !Self.sentinelRowIds.contains(rowId),
+                  let view = ref.view, let frame = rowFrame(view, in: sv) else { continue }
+            if frame.maxY > top + 0.5 && frame.minY < bottom - 0.5 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True when the attached UIScrollView is already resting flush at its bottom extent
-    /// (clamped for short conversations) AND has visible materialized row content.
+    /// (clamped for short conversations) AND has visible materialized tail content.
     var isAlreadyFlushAtBottom: Bool {
         guard let sv = scrollView else { return false }
         return OrbitStageDisclosureScrollLogic.isFlushAtBottom(
@@ -851,7 +903,7 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
             topInset: Double(sv.adjustedContentInset.top),
             bottomInset: Double(sv.adjustedContentInset.bottom),
             offsetY: Double(sv.contentOffset.y),
-            hasVisibleMountedRow: hasVisibleMountedRow
+            hasVisibleMountedRow: hasVisibleTailContent
         )
     }
 
@@ -905,8 +957,16 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
         }
         lastOffsetSampleUptime = now
 
-        let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating || interactionActive
-        if #unavailable(iOS 18.0) { markInteraction(interacting, activelyDragging: sv.isDragging || sv.isTracking) }
+        let isIOS18OrNewer: Bool
+        if #available(iOS 18.0, *) { isIOS18OrNewer = true } else { isIOS18OrNewer = false }
+        let interacting = OrbitStageDisclosureScrollLogic.resolveInteractionState(
+            isIOS18OrNewer: isIOS18OrNewer,
+            uikitDragging: sv.isDragging,
+            uikitTracking: sv.isTracking,
+            uikitDecelerating: sv.isDecelerating,
+            swiftUIPhaseInteracting: interactionActive
+        )
+        if !isIOS18OrNewer { markInteraction(interacting, activelyDragging: sv.isDragging || sv.isTracking) }
         if movedDown && deferredPrefetchPending {
             let offsetFromTop = currentY + sv.adjustedContentInset.top
             if offsetFromTop > sv.bounds.height {
@@ -935,8 +995,16 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                 let movedUp = self.prefetchCheckQueued
                 self.prefetchCheckQueued = false
                 guard let sv = self.scrollView else { return }
-                let interacting = sv.isDragging || sv.isTracking || sv.isDecelerating || self.interactionActive
-                if #unavailable(iOS 18.0), self.interactionActive != interacting {
+                let isIOS18OrNewer: Bool
+                if #available(iOS 18.0, *) { isIOS18OrNewer = true } else { isIOS18OrNewer = false }
+                let interacting = OrbitStageDisclosureScrollLogic.resolveInteractionState(
+                    isIOS18OrNewer: isIOS18OrNewer,
+                    uikitDragging: sv.isDragging,
+                    uikitTracking: sv.isTracking,
+                    uikitDecelerating: sv.isDecelerating,
+                    swiftUIPhaseInteracting: self.interactionActive
+                )
+                if !isIOS18OrNewer, self.interactionActive != interacting {
                     self.markInteraction(interacting, activelyDragging: sv.isDragging || sv.isTracking)
                 }
                 let isSuppressed = self.isBottomFollowSuppressedForDisclosure
@@ -954,10 +1022,15 @@ final class StageScrollAnchorController: NSObject, ObservableObject {
                     ? remaining <= Self.nearBottomExitThreshold
                     : remaining <= Self.nearBottomEnterThreshold
                 // Do not falsely flip `nearBottom = false` (which pops Jump-to-Bottom + veil over the bottom
-                // status wave) when programmatic streaming content growth or bottom seek is actively running.
-                let nearBottom = (!rawNearBottom && (self.activeBottomSeek != nil || (self.lastReportedNearBottom && self.bottomFollowTask != nil)) && !interacting && !movedUp)
-                    ? true
-                    : rawNearBottom
+                // status wave) when programmatic streaming content growth, pending retry, or bottom seek is active.
+                let nearBottom = OrbitStageDisclosureScrollLogic.effectiveNearBottom(
+                    rawNearBottom: rawNearBottom,
+                    wasNearBottom: self.lastReportedNearBottom,
+                    isBottomSeekActive: self.activeBottomSeek != nil,
+                    hasPendingBottomFollow: self.hasPendingBottomFollow,
+                    isInteracting: interacting,
+                    movedUp: movedUp
+                )
                 let shouldReleasePin = movedUp || OrbitStageDisclosureScrollLogic.shouldReleaseBottomPin(
                     isSuppressedForExpansion: isSuppressed && self.suppressBottomFollowIsExpansion,
                     isNearBottom: nearBottom
@@ -3153,7 +3226,9 @@ private struct StageTurnStreamView: View {
                 }
                 .onChange(of: outerGeo.size.height) { [previousHeight = outerGeo.size.height] height in
                     if height < previousHeight {
-                        scheduleBottomFollow(proxy: proxy, animated: true)
+                        // Keep automatic viewport shrink compensation non-animated so it stays locked 1:1
+                        // instead of competing with delayed follow retries.
+                        scheduleBottomFollow(proxy: proxy, animated: false)
                     }
                     scrollController.checkViewportAfterLayout()
                 }
@@ -3163,7 +3238,7 @@ private struct StageTurnStreamView: View {
                         oldDockHeight: previousHeight,
                         newDockHeight: height
                     ) {
-                        scheduleBottomFollow(proxy: proxy, animated: previousHeight > 0)
+                        scheduleBottomFollow(proxy: proxy, animated: false)
                     }
                     scrollController.checkViewportAfterLayout()
                 }
@@ -3205,7 +3280,8 @@ private struct StageTurnStreamView: View {
                     wasPinnedToBottom = true
                     isBottomAnchorMounted = true
                     scrollController.startJumpToBottom(animated: !reduceMotion) {
-                        if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                        if !scrollController.hasVisibleTailContent,
+                           let lastRowId = stageState.cachedFlattenedRows.last?.id {
                             proxy.scrollTo(lastRowId, anchor: .bottom)
                         }
                         proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -3301,8 +3377,8 @@ private struct StageTurnStreamView: View {
                         }
                     }
                 }
-                // Pure iOS-native Liquid Glass Jump-to-Bottom circular button (padded outside transition
-                // so it pops softly in place instead of flying 220pt up across the composer dock).
+                // Pure iOS-native Liquid Glass Jump-to-Bottom circular button (animation kept inside
+                // bottom padding so dock height changes reposition immediately instead of flying vertically).
                 .overlay(alignment: .bottom) {
                     ZStack {
                         if shouldShowJumpToBottom {
@@ -3316,7 +3392,8 @@ private struct StageTurnStreamView: View {
                                 wasPinnedToBottom = true
                                 isBottomAnchorMounted = true
                                 scrollController.startJumpToBottom(animated: !reduceMotion) {
-                                    if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                                    if !scrollController.hasVisibleTailContent,
+                                       let lastRowId = stageState.cachedFlattenedRows.last?.id {
                                         proxy.scrollTo(lastRowId, anchor: .bottom)
                                     }
                                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -3334,11 +3411,11 @@ private struct StageTurnStreamView: View {
                             )
                         }
                     }
-                    .padding(.bottom, fabBottomPadding)
                     .animation(
                         OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion),
                         value: shouldShowJumpToBottom
                     )
+                    .padding(.bottom, fabBottomPadding)
                 }
             }
             .id(sessionKey)
@@ -3418,7 +3495,8 @@ private struct StageTurnStreamView: View {
         isBottomAnchorMounted = shouldPin
         if shouldPin {
             scrollController.startJumpToBottom(animated: false) {
-                if let lastRowId = stageState.cachedFlattenedRows.last?.id {
+                if !scrollController.hasVisibleTailContent,
+                   let lastRowId = stageState.cachedFlattenedRows.last?.id {
                     proxy.scrollTo(lastRowId, anchor: .bottom)
                 }
                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -3439,17 +3517,20 @@ private struct StageTurnStreamView: View {
             guard let scrollController, wasPinnedToBottom.wrappedValue,
                   !getKeepStageScrolledToTop(), !isAutoPrefetchInFlight.wrappedValue else { return }
             let scope = getCurrentSession()
-            scrollController.scheduleBottomFollow(animated: animated, initial: initial) { [weak scrollController] animate in
+            scrollController.scheduleBottomFollow(animated: animated, initial: initial) { [weak scrollController] animate, generation in
                 guard let scrollController, getCurrentSession() == scope,
                       wasPinnedToBottom.wrappedValue, !getKeepStageScrolledToTop(),
                       !isAutoPrefetchInFlight.wrappedValue, !stageState.isLoadingOlderTurns,
                       !getIsShowingGlobalOverview(), !isModalActiveCheck(), !scrollController.isUserScrollInteracting,
                       !scrollController.isBottomFollowSuppressedForDisclosure,
+                      !scrollController.isBottomSeekActive,
                       (animate || !scrollController.isUserJumpToBottomInFlight),
                       !scrollController.isAlreadyFlushAtBottom
                 else { return }
+                // Automatic bottom follow stays non-animated so it never conflicts with follow-up geometry
+                // retries; explicit animated scrolls remain gated by `animate`.
                 withAnimation(animate && !reduceMotion ? OrbitMotion.overlay : nil) {
-                    if !scrollController.hasVisibleMountedRow,
+                    if !scrollController.hasVisibleTailContent,
                        let lastRowId = stageState.cachedFlattenedRows.last?.id {
                         proxy.scrollTo(lastRowId, anchor: .bottom)
                     }
@@ -3457,8 +3538,11 @@ private struct StageTurnStreamView: View {
                 }
                 // Secondary safety check when initial LazyVStack layout lands in estimated space
                 // OR when a tall streaming tail grows after the first scroll pass.
-                if (initial && !scrollController.hasVisibleMountedRow) || !scrollController.isAlreadyFlushAtBottom {
-                    scrollController.scheduleBottomFollowRetry(delayNanoseconds: 120_000_000) { [weak scrollController] in
+                if (initial && !scrollController.hasVisibleTailContent) || !scrollController.isAlreadyFlushAtBottom {
+                    scrollController.scheduleBottomFollowRetry(
+                        generation: generation,
+                        delayNanoseconds: animate ? 220_000_000 : 120_000_000
+                    ) { [weak scrollController] retryGeneration in
                         guard let scrollController,
                               getCurrentSession() == scope,
                               wasPinnedToBottom.wrappedValue,
@@ -3467,11 +3551,16 @@ private struct StageTurnStreamView: View {
                               !stageState.isLoadingOlderTurns,
                               !getIsShowingGlobalOverview(),
                               !isModalActiveCheck(),
-                              !scrollController.isBottomSeekActive,
-                              !scrollController.isUserScrollInteracting,
                               !scrollController.isBottomFollowSuppressedForDisclosure,
-                              !scrollController.hasVisibleMountedRow || !scrollController.isAlreadyFlushAtBottom else { return }
-                        if !scrollController.hasVisibleMountedRow,
+                              OrbitStageDisclosureScrollLogic.isValidFollowRetry(
+                                  scheduledGeneration: retryGeneration,
+                                  currentGeneration: scrollController.currentBottomFollowGeneration,
+                                  isBottomSeekActive: scrollController.isBottomSeekActive,
+                                  isUserInteracting: scrollController.isUserScrollInteracting,
+                                  hasVisibleTailContent: scrollController.hasVisibleTailContent,
+                                  isFlushAtBottom: scrollController.isAlreadyFlushAtBottom
+                              ) else { return }
+                        if !scrollController.hasVisibleTailContent,
                            let lastRowId = stageState.cachedFlattenedRows.last?.id {
                             proxy.scrollTo(lastRowId, anchor: .bottom)
                         }
@@ -3608,7 +3697,15 @@ private struct StageFlattenedRowsList: View, Equatable {
                 .equatable()
                 .id("stage_activity_wave")
                 .background(StageRowPositionMarker(rowId: "stage_activity_wave", controller: scrollController).equatable())
-                .transition(.opacity)
+                .transaction { $0.animation = nil }
+            } else if isActiveAgentTurnBusy {
+                // Reserve calm tail space while foreground execution suppresses non-blocking wave,
+                // matching Desktop `StageActivityWave` (`32px`) so foreground -> idle/timer transitions
+                // do not jump `bottom_anchor` vertically.
+                Color.clear
+                    .frame(height: 36)
+                    .id("stage_activity_wave_placeholder")
+                    .accessibilityHidden(true)
             }
 
             Color.clear

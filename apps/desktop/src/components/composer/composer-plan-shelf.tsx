@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronDown,
   Circle,
-  CirclePause,
   Clock,
   ListTodo,
   Minus,
@@ -60,8 +59,6 @@ function StepIcon({ state }: { state: PlanRowState }) {
       return <OrbitSpinner size={12} className="size-[12px] text-ink-primary motion-reduce:animate-none" />;
     case "waiting":
       return <Clock className="size-[12.5px] stroke-[1.8] text-ink-tertiary" />;
-    case "paused":
-      return <CirclePause className="size-[13px] text-ink-muted" />;
     case "completed":
       return (
         <span className="flex size-[14px] items-center justify-center rounded-full bg-signal-success/14 text-signal-success">
@@ -171,8 +168,8 @@ function VisiblePlanShelf({
   const statusLabel =
     headline && headline.state === "waiting"
       ? t("plan.awaitingDecision")
-      : headline && (headline.state === "failed" || headline.state === "paused")
-        ? t(`plan.${headline.state}`)
+      : headline && headline.state === "failed"
+        ? t("plan.failed")
         : null;
   const isActivelyRunning = headline?.state === "running";
 
@@ -278,7 +275,6 @@ function VisiblePlanShelf({
                   const rowStatusLabel =
                     state === "waiting" ? t("plan.awaitingDecision") : t(`plan.${state}`);
                   const showInlineStatus =
-                    state === "paused" ||
                     state === "waiting" ||
                     state === "skipped" ||
                     state === "failed";
@@ -302,7 +298,6 @@ function VisiblePlanShelf({
                             "text-ink-muted line-through decoration-ink-faint/60",
                           state === "pending" && "text-ink-secondary",
                           state === "waiting" && "text-ink-secondary",
-                          state === "paused" && "text-ink-secondary",
                         )}
                       >
                         {title}

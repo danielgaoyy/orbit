@@ -1733,7 +1733,10 @@ public final class OrbitIosStore: ObservableObject {
         // Prefer whichever card carries a strictly newer `latestSeq`; on ties prefer `detailCard`
         // so `HostChanged` transitions (`Running -> Idle / waiting`) reflect immediately.
         if let stageCard, let detailCard {
-            return stageCard.latestSeq > detailCard.latestSeq ? stageCard : detailCard
+            return OrbitStageDisclosureScrollLogic.shouldPreferStageCard(
+                stageLatestSeq: stageCard.latestSeq,
+                detailLatestSeq: detailCard.latestSeq
+            ) ? stageCard : detailCard
         }
         return detailCard ?? stageCard
     }
@@ -1833,7 +1836,7 @@ public final class OrbitIosStore: ObservableObject {
         guard let sessionKey = activePlanSessionKey else { return }
         let eval = activePlanShelfEvaluation()
         guard eval.total > 0 else { return }
-        if (!eval.allSettled || isActiveAgentTurnBusy) && !eval.isFromPreviousTurn {
+        if isActiveAgentTurnBusy && !eval.isFromPreviousTurn {
             observedLivePlanSessions.insert(sessionKey)
         }
     }
@@ -4960,7 +4963,10 @@ public final class OrbitIosStore: ObservableObject {
         let reuseAux = canIncremental && delta.auxUnchanged && delta.auxRevision == stageState.auxRevision
         let projectionAgent: FfiAgentCard? = {
             if let sa = stage.agent, let aa = activeAgent {
-                return sa.latestSeq >= aa.latestSeq ? sa : aa
+                return OrbitStageDisclosureScrollLogic.shouldPreferStageCard(
+                    stageLatestSeq: sa.latestSeq,
+                    detailLatestSeq: aa.latestSeq
+                ) ? sa : aa
             }
             return stage.agent ?? activeAgent
         }()
@@ -10547,7 +10553,7 @@ public final class OrbitIosStore: ObservableObject {
     // MARK: - Fleet Daemon Version & One-Click Over-the-Wire Update
 
     public var appShortVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.15.25"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.15.26"
     }
 
     public func isHostProtocolBehind(_ host: FfiHostCard) -> Bool {

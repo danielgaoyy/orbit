@@ -40,6 +40,85 @@ pub struct ReviewPrArgs {
     pub post: bool,
 }
 
+#[cfg(windows)]
+fn windows_diagnostics<'a>(
+    home: &Path,
+    providers: impl Iterator<Item = (&'a str, &'a Path)>,
+) -> serde_json::Value {
+    use std::os::windows::process::CommandExt;
+    fn registry(key: &str, value: &str) -> Option<String> {
+        let mut cmd = std::process::Command::new(
+            PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/reg.exe"),
+        );
+        cmd.creation_flags(0x0800_0000).args(["query", key]);
+        if value.is_empty() {
+            cmd.arg("/s");
+        } else {
+            cmd.args(["/v", value]);
+        }
+        let out = cmd.output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    let build = registry(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .and_then(|s| s.split_whitespace().last()?.parse::<u32>().ok());
+    let long_paths = registry(
+        r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
+        "LongPathsEnabled",
+    )
+    .map(|s| s.trim_end().ends_with("0x1"));
+    let webview = ["HKCU", "HKLM"].iter().any(|root| {
+        [r"SOFTWARE", r"SOFTWARE\WOW6432Node"].iter().any(|base| {
+            registry(&format!(r"{root}\{base}\Microsoft\EdgeUpdate\Clients"), "")
+                .is_some_and(|s| s.to_ascii_lowercase().contains("webview2"))
+        })
+    });
+    let supervisor = match std::fs::read_to_string(home.join("orbit-daemon.supervisor")).as_deref()
+    {
+        Ok("task") => "Task Scheduler (interactive)",
+        Ok("scm") => "SCM (LocalService)",
+        _ => "No recognized supervisor marker",
+    };
+    let cli = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("orbit.exe"))
+            .find(|f| f.is_file())
+    });
+    let checks: serde_json::Map<String, serde_json::Value> = providers
+        .map(|(name, path)| {
+            use std::io::Read;
+            let ext = path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            let mut magic = [0; 2];
+            let readable = std::fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok();
+            let valid = readable
+                && match ext.as_str() {
+                    "exe" | "com" => magic == *b"MZ",
+                    "cmd" | "bat" => {
+                        std::env::var_os("ComSpec").is_some_and(|p| Path::new(&p).is_file())
+                    }
+                    _ => false,
+                };
+            (name.to_owned(), valid.into())
+        })
+        .collect();
+    serde_json::json!({
+        "supervisor":supervisor,"orbit_on_path":cli,"conpty_supported_by_build":build.map(|v|v>=17763),
+        "webview2_registered":webview,"long_paths_enabled":long_paths,
+        "provider_executable_format":checks,
+        "sandbox":"Process isolation alone does not enforce filesystem or network restrictions. Check kernel_enforced for each sandbox."
+    })
+}
+
 pub async fn cmd_doctor(
     home_dir: &Path,
     bundle: Option<PathBuf>,
@@ -131,6 +210,13 @@ pub async fn cmd_doctor(
     let providers = discover_installed_providers();
     let ssh_hosts = discover_ssh_hosts();
 
+    #[cfg(windows)]
+    let windows = windows_diagnostics(
+        home_dir,
+        providers
+            .iter()
+            .map(|p| (p.kind.display_name(), p.executable_path.as_path())),
+    );
     let host_id = identity.as_ref().map(|(hid, _)| hid.as_str());
     let public_key = identity.as_ref().map(|(_, pk)| pk.as_str());
 
@@ -189,6 +275,12 @@ pub async fn cmd_doctor(
             "providers": providers_json,
             "ssh_hosts": ssh_json,
         });
+        #[cfg(windows)]
+        let payload = {
+            let mut report = payload;
+            report["windows"] = windows;
+            report
+        };
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
@@ -249,6 +341,11 @@ pub async fn cmd_doctor(
         side_probe.backend, side_probe.tier, side_probe.kernel_enforced
     );
 
+    #[cfg(windows)]
+    println!(
+        "\nWindows diagnostics\n{}",
+        serde_json::to_string_pretty(&windows)?
+    );
     println!("\nDiscovered Coding Agent CLIs:");
     if providers.is_empty() {
         println!("  (none detected in PATH / ~/.local/bin)");
@@ -372,6 +469,25 @@ pub async fn cmd_review_pr(ctx: &crate::cli::CliCtx, args: ReviewPrArgs) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_doctor_checks_marker_and_rejects_broken_provider() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let fake = home.path().join("fake.exe");
+        std::fs::write(&fake, "not executable")?;
+        for (marker, label) in [("scm", "SCM"), ("task", "Task Scheduler")] {
+            std::fs::write(home.path().join("orbit-daemon.supervisor"), marker)?;
+            let report = windows_diagnostics(home.path(), [("fake", fake.as_path())].into_iter());
+            assert!(
+                report["supervisor"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(label))
+            );
+            assert_eq!(report["provider_executable_format"]["fake"], false);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn doctor_on_empty_home_is_fast_and_creates_no_files() {

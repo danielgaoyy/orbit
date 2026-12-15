@@ -87,17 +87,19 @@ pub fn normalize_relay_input(raw: Option<&str>) -> Option<String> {
 
 /// Resolve the real user home directory across macOS, Linux, Windows, and Xcode iOS Simulator (`SIMULATOR_HOST_HOME`).
 pub fn resolve_user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(home.into());
+    }
     if let Ok(sim_home) = std::env::var("SIMULATOR_HOST_HOME")
         && !sim_home.trim().is_empty()
     {
         return Some(PathBuf::from(sim_home));
     }
-    let raw = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    if raw.is_empty() {
-        return None;
-    }
+    let raw = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|v| !v.is_empty())?;
     if let Some((prefix, _)) = raw.split_once("/Library/Containers/")
         && !prefix.is_empty()
     {
@@ -356,6 +358,80 @@ fn read_local_daemon_port(orbit_dir: &Path) -> u16 {
         .unwrap_or(6868)
 }
 
+/// Move a running Windows image aside without interrupting processes using it.
+#[cfg(any(windows, test))]
+pub fn stage_runtime(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(target.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    if !target.is_symlink()
+        && target.is_file()
+        && target.canonicalize()? == source.canonicalize()?
+    {
+        return Ok(());
+    }
+    let tmp = target.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let old = target.with_extension(format!("exe.old.{}", std::process::id()));
+    let result = (|| {
+        let mut output = fs::File::create_new(&tmp)?;
+        std::io::copy(&mut fs::File::open(source)?, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        let existing = target.is_symlink() || target.exists();
+        if existing {
+            fs::rename(target, &old)?;
+        }
+        if let Err(e) = fs::rename(&tmp, target) {
+            if existing {
+                let _ = fs::rename(&old, target);
+            }
+            return Err(e);
+        }
+        if existing {
+            let _ = fs::remove_file(old);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn daemon_binary(
+    home: &Path,
+    local: Option<&Path>,
+    sidecar: Option<PathBuf>,
+    suffix: &str,
+) -> Option<PathBuf> {
+    let name = format!("orbit{suffix}");
+    let stable = home.join(".local/bin").join(&name);
+    let mut candidates = vec![stable.clone()];
+    if suffix == ".exe"
+        && let Some(root) = local
+    {
+        candidates.push(root.join("OrbitRuntime/current").join(&name));
+    }
+    candidates.push(home.join(".cargo/bin").join(&name));
+    if suffix.is_empty() {
+        candidates.extend([
+            PathBuf::from("/usr/local/bin/orbit"),
+            PathBuf::from("/opt/homebrew/bin/orbit"),
+        ]);
+    }
+    if let Some(bin) = candidates
+        .into_iter()
+        .find(|p| p.is_file() && (suffix.is_empty() || !p.is_symlink()))
+    {
+        return Some(bin);
+    }
+    let bundled = sidecar.filter(|p| p.is_file())?;
+    #[cfg(any(windows, test))]
+    if suffix == ".exe" {
+        stage_runtime(&bundled, &stable).ok()?;
+        return Some(stable);
+    }
+    Some(bundled)
+}
+
 /// Explicitly ensure and obtain the local Orbit Daemon pairing URI on Desktop (or Xcode iOS Simulator).
 pub fn discover_local_daemon_pairing_uri() -> Option<String> {
     let is_desktop = cfg!(any(
@@ -369,23 +445,13 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
         return None;
     }
     let home = resolve_user_home()?;
-    let mut candidates = vec![
-        home.join(".local/bin/orbit"),
-        home.join(".cargo/bin/orbit"),
-        home.join(".cargo/bin/orbit.exe"),
-        PathBuf::from("/usr/local/bin/orbit"),
-        PathBuf::from("/opt/homebrew/bin/orbit"),
-    ];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sidecar_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
-        let sidecar = dir.join(sidecar_name);
-        if sidecar != exe {
-            candidates.push(sidecar);
-        }
-    }
-    if is_desktop && let Some(orbit_bin) = candidates.into_iter().find(|p| p.is_file()) {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let sidecar = std::env::current_exe().ok().and_then(|exe| {
+        let path = exe.parent()?.join(format!("orbit{suffix}"));
+        (path != exe).then_some(path)
+    });
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    if is_desktop && let Some(orbit_bin) = daemon_binary(&home, local.as_deref(), sidecar, suffix) {
         let status_out = headless_cmd(&orbit_bin)
             .args(["daemon", "status"])
             .output()
@@ -688,6 +754,44 @@ fn simple_glob(pat: &str, text: &str) -> bool {
     pat == text
 }
 
+fn check_remote_shell(output: &str) -> Result<(), String> {
+    if output.lines().any(|l| {
+        l.split_whitespace()
+            .any(|v| v.eq_ignore_ascii_case("Windows_NT"))
+    }) {
+        return Err("Windows SSH host detected. Install or upgrade Orbit on the host in PowerShell, run orbit daemon up and orbit pair, then import the pairing URI. Configure orbit relay up locally for relay access.".into());
+    }
+    Ok(())
+}
+
+/// cmd expands %OS%, PowerShell expands $env:OS. POSIX shells print neither value.
+pub fn require_posix_ssh_host(alias: &str) -> Result<(), String> {
+    if alias.starts_with('-') || alias.trim().is_empty() {
+        return Err("Invalid SSH host".into());
+    }
+    let out = build_ssh_command()
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=12",
+            "--",
+            alias,
+            "echo %OS% $env:OS",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "SSH shell probe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    check_remote_shell(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Zero-form 1-click SSH Host Connection with Native Multi-User Isolation:
 /// Connects to `alias`, installs/upgrades `orbit` if missing or `< 0.2.3`,
 /// ensures this Unix user's own isolated `orbit daemon` is running on a conflict-free port,
@@ -696,6 +800,7 @@ pub fn bootstrap_ssh_host_and_pair(
     alias: &str,
     explicit_port: Option<u16>,
 ) -> Result<String, String> {
+    require_posix_ssh_host(alias)?;
     let repo = orbit_protocol::configured_github_repo();
     let port_flag = explicit_port
         .map(|p| format!(" --port {p}"))
@@ -768,6 +873,7 @@ pub fn upgrade_remote_daemon_over_ssh(
     alias: &str,
     explicit_port: Option<u16>,
 ) -> Result<(String, Option<String>), String> {
+    require_posix_ssh_host(alias)?;
     let repo = orbit_protocol::configured_github_repo();
     let remote_script = build_ssh_remote_upgrade_script(&repo, explicit_port);
 
@@ -976,6 +1082,7 @@ pub fn provision_ssh_tunnel_relay_with_home(
     allowed_pubkeys: &[String],
     tag_owner: &str,
 ) -> Result<String, String> {
+    require_posix_ssh_host(alias)?;
     use std::io::Write as _;
 
     let tunnel_key = load_or_create_ssh_tunnel_key(home_dir)?;
@@ -1176,8 +1283,6 @@ pub fn provision_cloudflare_tunnel_relay_with_home(
 ) -> Result<String, String> {
     use std::io::Write as _;
 
-    let fleet_token = load_or_create_fleet_relay_token(home_dir)?;
-
     let mut unique_keys: Vec<String> = allowed_pubkeys
         .iter()
         .map(|k| k.replace('\'', "").trim().to_string())
@@ -1215,6 +1320,8 @@ pub fn provision_cloudflare_tunnel_relay_with_home(
         );
     }
 
+    require_posix_ssh_host(alias)?;
+    let fleet_token = load_or_create_fleet_relay_token(home_dir)?;
     let tunnel_env_setup = if let (Some(host), Some(tok)) = (&clean_hostname, &clean_tunnel_token) {
         format!(
             "mkdir -p \"$HOME/.orbit\" && chmod 700 \"$HOME/.orbit\"\n\
@@ -1412,13 +1519,47 @@ enum ResolvedEditorBinary {
 }
 
 fn resolve_binary_on_path(bin: &str) -> Option<ResolvedEditorBinary> {
+    #[cfg(windows)]
+    {
+        // Antigravity is a VS Code compatible fallback when Code itself is absent.
+        let installs: &[&str] = match bin {
+            "code" => &[r"Microsoft VS Code\Code.exe"],
+            "cursor" => &[r"cursor\Cursor.exe"],
+            "zed" => &[r"Zed\Zed.exe"],
+            "antigravity" => &[
+                r"Antigravity\Antigravity.exe",
+                r"Google Antigravity\Antigravity.exe",
+            ],
+            _ => &[],
+        };
+        for root in [
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs")),
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for name in installs {
+                let path = root.join(name);
+                if path.is_file() {
+                    return Some(ResolvedEditorBinary::Direct(path));
+                }
+            }
+        }
+    }
     let path_os = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    for dir in std::env::split_paths(&path_os).filter(|d| d.is_absolute()) {
+        let exe = dir.join(format!("{bin}.exe"));
+        if exe.is_file() {
+            return Some(ResolvedEditorBinary::Direct(exe));
+        }
+    }
     for dir in std::env::split_paths(&path_os) {
         #[cfg(target_os = "windows")]
         {
-            let exe = dir.join(format!("{bin}.exe"));
-            if exe.is_file() {
-                return Some(ResolvedEditorBinary::Direct(exe));
+            if !dir.is_absolute() {
+                continue;
             }
             for ext in ["cmd", "bat"] {
                 let script = dir.join(format!("{bin}.{ext}"));
@@ -1461,17 +1602,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let resolved = resolve_binary_on_path(bin)?;
+    let resolved = resolve_binary_on_path(bin).or_else(|| {
+        if cfg!(windows) && bin == "code" {
+            resolve_binary_on_path("antigravity")
+        } else {
+            None
+        }
+    })?;
     let mut cmd = match resolved {
-        ResolvedEditorBinary::Direct(path) => headless_cmd(path),
+        ResolvedEditorBinary::Direct(path) => {
+            let mut c = headless_cmd(path);
+            c.args(args);
+            c
+        }
         #[cfg(target_os = "windows")]
         ResolvedEditorBinary::CmdScript(script) => {
-            let mut c = headless_cmd("cmd");
-            c.arg("/C").arg(script);
+            use std::os::windows::process::CommandExt;
+            let mut c = headless_cmd("cmd.exe");
+            c.args(["/D", "/V:OFF", "/S", "/C"]);
+            // Expand only generated variable references, never interpolate user data into cmd syntax.
+            let mut line = String::from("\"");
+            for (n, value) in std::iter::once(script.into_os_string())
+                .chain(args.into_iter().map(|a| a.as_ref().to_owned()))
+                .enumerate()
+            {
+                if value.to_string_lossy().contains(['"', '\r', '\n']) {
+                    return Some(Err("Invalid editor argument".into()));
+                }
+                let key = format!("ORBIT_EDITOR_ARG_{n}");
+                c.env(&key, value);
+                if n > 0 {
+                    line.push(' ')
+                }
+                line.push_str(&format!("\"%{key}%\""));
+            }
+            line.push('"');
+            c.raw_arg(line);
             c
         }
     };
-    cmd.args(args);
     Some(
         cmd.spawn()
             .map(|_| ())
@@ -1498,6 +1667,7 @@ pub fn detect_installed_editors() -> Vec<ExternalEditorInfo> {
     let vscode_installed =
         binary_exists_on_path("code") || macos_app_exists("Visual Studio Code.app");
 
+    let antigravity = cfg!(windows) && !vscode_installed && binary_exists_on_path("antigravity");
     let file_manager_label = if cfg!(target_os = "macos") {
         "Finder"
     } else if cfg!(target_os = "windows") {
@@ -1519,8 +1689,13 @@ pub fn detect_installed_editors() -> Vec<ExternalEditorInfo> {
         },
         ExternalEditorInfo {
             kind: ExternalEditorKind::VsCode,
-            label: "VS Code".into(),
-            installed: vscode_installed,
+            label: if antigravity {
+                "Antigravity"
+            } else {
+                "VS Code"
+            }
+            .into(),
+            installed: vscode_installed || antigravity,
         },
         ExternalEditorInfo {
             kind: ExternalEditorKind::Terminal,
@@ -1562,13 +1737,31 @@ pub fn build_remote_editor_uri(
     }
 }
 
+#[cfg(any(windows, test))]
+fn shell_path(path: &str) -> String {
+    let path = path.replace('/', r"\");
+    if let Some(unc) = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
 fn expand_local_tilde(cwd: &str) -> PathBuf {
+    #[cfg(windows)]
+    let normalized = shell_path(cwd);
+    #[cfg(windows)]
+    let cwd = normalized.as_str();
     if cwd == "~"
         && let Some(home) = resolve_user_home()
     {
         return home;
     }
-    if let Some(rest) = cwd.strip_prefix("~/")
+    if let Some(rest) = cwd
+        .strip_prefix("~/")
+        .or_else(|| cwd.strip_prefix(r"~\").filter(|_| cfg!(windows)))
         && let Some(home) = resolve_user_home()
     {
         return home.join(rest);
@@ -1728,33 +1921,13 @@ pub fn pick_local_directory(initial_dir: Option<&str>) -> Result<Option<String>,
 
     #[cfg(target_os = "windows")]
     {
-        let init_line = start_dir
-            .as_ref()
-            .map(|d| {
-                let escaped = d.to_string_lossy().replace('\'', "''");
-                format!("$d.SelectedPath = '{escaped}'; ")
-            })
-            .unwrap_or_default();
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = 'Select Project Folder'; \
-             {init_line}\
-             if ($d.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($d.SelectedPath) }}"
-        );
-        let out = headless_cmd("powershell")
-            .args(["-NoProfile", "-Sta", "-Command", &script])
-            .output()
-            .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
+        let mut dialog = rfd::FileDialog::new().set_title("Select Project Folder");
+        if let Some(dir) = start_dir {
+            dialog = dialog.set_directory(dir);
         }
-        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed))
-        }
+        Ok(dialog
+            .pick_folder()
+            .map(|p| shell_path(&p.to_string_lossy())))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -1762,6 +1935,67 @@ pub fn pick_local_directory(initial_dir: Option<&str>) -> Result<Option<String>,
         let _ = start_dir;
         Err("Native folder picker is not supported on this platform".into())
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_filename(name: &str) -> String {
+    let clean = name
+        .trim_end_matches([' ', '.'])
+        .replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        format!("_{clean}")
+    } else {
+        clean
+    }
+}
+
+#[cfg(any(windows, test))]
+fn numbered_save_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..=10000 {
+        let candidate = path.with_file_name(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.with_file_name(format!("{stem}-{}{ext}", uuid::Uuid::new_v4()))
+}
+
+#[cfg(windows)]
+fn available_save_path(path: PathBuf) -> PathBuf {
+    use std::os::windows::fs::OpenOptionsExt;
+    if path.is_file()
+        && fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .is_err()
+    {
+        return numbered_save_path(&path);
+    }
+    path
 }
 
 /// Extract a safe basename for native OS save dialogs, blocking path traversal (`..`, `/`, `\`),
@@ -1772,6 +2006,8 @@ fn sanitize_save_dialog_filename(raw: &str) -> String {
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
         .collect();
+    #[cfg(windows)]
+    let cleaned = windows_filename(cleaned.trim_start_matches(['-', '.']).trim());
     let trimmed = cleaned.trim_start_matches(['-', '.']).trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "orbit-conversation.md".to_string()
@@ -1780,9 +2016,12 @@ fn sanitize_save_dialog_filename(raw: &str) -> String {
     }
 }
 
-/// Open the native OS save-file sheet (`NSSavePanel` via `osascript` on macOS, `zenity`/`kdialog`
-/// on Linux, `SaveFileDialog` on Windows). Returns `Ok(None)` cleanly when the user cancels.
+/// Resolve the user-configured Downloads folder, falling back to the user profile.
 pub fn resolve_user_downloads_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(downloads) = dirs::download_dir() {
+        return Some(downloads);
+    }
     let home = resolve_user_home()?;
     let downloads = home.join("Downloads");
     if downloads.is_dir() {
@@ -1792,6 +2031,7 @@ pub fn resolve_user_downloads_dir() -> Option<PathBuf> {
     }
 }
 
+/// Open the native save dialog. Cancellation returns Ok(None).
 pub fn pick_local_save_file(
     default_filename: &str,
     extension: &str,
@@ -1962,43 +2202,19 @@ pub fn pick_local_save_file_with_title(
 
     #[cfg(target_os = "windows")]
     {
-        let filter = if clean_ext.is_empty() {
-            "All files (*.*)|*.*".to_string()
-        } else {
-            format!(
-                "{} (*.{clean_ext})|*.{clean_ext}|All files (*.*)|*.*",
-                clean_ext.to_ascii_uppercase()
-            )
-        };
-        const SCRIPT: &str = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$d = New-Object System.Windows.Forms.SaveFileDialog
-$d.Title = $env:ORBIT_SAVE_TITLE
-$d.FileName = $env:ORBIT_SAVE_NAME
-$d.Filter = $env:ORBIT_SAVE_FILTER
-if ($env:ORBIT_SAVE_DIR) { $d.InitialDirectory = $env:ORBIT_SAVE_DIR }
-if ($d.ShowDialog() -eq 'OK') { [Console]::Out.WriteLine($d.FileName) }
-"#;
-        let mut cmd = headless_cmd("powershell");
-        cmd.args(["-NoProfile", "-Sta", "-Command", SCRIPT])
-            .env("ORBIT_SAVE_TITLE", &clean_title)
-            .env("ORBIT_SAVE_NAME", &effective_name)
-            .env("ORBIT_SAVE_FILTER", &filter);
-        if let Some(ref dir) = start_dir {
-            cmd.env("ORBIT_SAVE_DIR", dir);
-        } else {
-            cmd.env_remove("ORBIT_SAVE_DIR");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(clean_title)
+            .set_file_name(effective_name);
+        if let Some(dir) = start_dir {
+            dialog = dialog.set_directory(dir);
         }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to open Windows save dialog: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
+        if !clean_ext.is_empty() {
+            dialog = dialog.add_filter(clean_ext.to_ascii_uppercase(), &[clean_ext]);
         }
-        let trimmed = String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        Ok((!trimmed.is_empty()).then_some(trimmed))
+        dialog = dialog.add_filter("All files", &["*"]);
+        Ok(dialog
+            .save_file()
+            .map(|p| available_save_path(p).to_string_lossy().into_owned()))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -2087,7 +2303,27 @@ pub fn open_in_external_editor(
                         .map_err(|e| format!("failed to open Terminal: {e}"))?;
                     return Ok(());
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                {
+                    if remote.starts_with('-')
+                        || !remote
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "@._-:[]".contains(c))
+                    {
+                        return Err("Invalid SSH target".into());
+                    }
+                    return Command::new("wt.exe")
+                        .args(["new-tab", "--", "ssh", remote])
+                        .spawn()
+                        .or_else(|_| {
+                            headless_cmd("cmd.exe")
+                                .args(["/D", "/C", "start", "ssh", remote])
+                                .spawn()
+                        })
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
                 return Err(
                     "Use the built-in Orbit PTY drawer (`Ctrl+J`) for remote shell access".into(),
                 );
@@ -2175,10 +2411,35 @@ pub fn open_in_external_editor(
             }
             #[cfg(target_os = "windows")]
             {
-                headless_cmd("cmd")
-                    .args(["/C", "start", "cmd"])
-                    .current_dir(&local_path)
+                use std::os::windows::process::CommandExt;
+                let dir = if local_path.is_file() {
+                    local_path.parent().unwrap_or(&local_path)
+                } else {
+                    &local_path
+                };
+                Command::new("wt.exe")
+                    .arg("-d")
+                    .arg(dir)
                     .spawn()
+                    .or_else(|_| {
+                        Command::new("pwsh.exe")
+                            .args(["-NoExit", "-WorkingDirectory"])
+                            .arg(dir)
+                            .creation_flags(0x10)
+                            .spawn()
+                    })
+                    .or_else(|_| {
+                        Command::new("powershell.exe")
+                            .current_dir(dir)
+                            .creation_flags(0x10)
+                            .spawn()
+                    })
+                    .or_else(|_| {
+                        Command::new("cmd.exe")
+                            .current_dir(dir)
+                            .creation_flags(0x10)
+                            .spawn()
+                    })
                     .map_err(|e| format!("failed to launch terminal: {e}"))?;
                 Ok(())
             }
@@ -2207,8 +2468,15 @@ pub fn open_in_external_editor(
             }
             #[cfg(target_os = "windows")]
             {
-                Command::new("explorer")
-                    .arg(&local_path)
+                let path = shell_path(&local_path.to_string_lossy());
+                let mut explorer = Command::new("explorer.exe");
+                if local_path.is_file() {
+                    use std::os::windows::process::CommandExt;
+                    explorer.raw_arg(format!(r#"/select,"{path}""#));
+                } else {
+                    explorer.arg(path);
+                }
+                explorer
                     .spawn()
                     .map_err(|e| format!("failed to open Explorer: {e}"))?;
                 Ok(())
@@ -3855,12 +4123,8 @@ pub fn open_local_file_externally(cwd: Option<&str>, raw_path: &str) -> Result<(
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("rundll32")
-            .arg("url.dll,FileProtocolHandler")
-            .arg(&canonical)
-            .spawn()
-            .map_err(|e| format!("Failed to open file externally: {e}"))?;
-        Ok(())
+        open::that_detached(shell_path(&canonical.to_string_lossy()))
+            .map_err(|e| format!("Failed to open file externally: {e}"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -3906,11 +4170,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", validated])
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
-        Ok(())
+        open::that_detached(validated).map_err(|e| format!("Failed to open browser: {e}"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -4300,6 +4560,74 @@ mod tests {
         );
         assert_eq!(normalize_picked_posix_path("/\n"), Some("/".into()));
         assert_eq!(normalize_picked_posix_path("   "), None);
+    }
+
+    #[test]
+    fn windows_daemon_never_launches_the_bundled_image() -> std::io::Result<()> {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let bundled = home.join("Orbit/orbit.exe");
+        let stable = home.join(".local/bin/orbit.exe");
+        let runtime = home.join("OrbitRuntime/current/orbit.exe");
+        fs::create_dir_all(home.join("Orbit"))?;
+        fs::write(&bundled, "bundled")?;
+        let discover = || daemon_binary(&home, Some(&home), Some(bundled.clone()), ".exe");
+        assert_eq!(discover().as_ref(), Some(&stable));
+        assert_eq!(fs::read(&stable)?, b"bundled");
+        fs::create_dir_all(home.join("OrbitRuntime/current"))?;
+        fs::write(&runtime, "runtime")?;
+        fs::write(&stable, "independent")?;
+        assert_eq!(discover().as_ref(), Some(&stable));
+        assert_eq!(fs::read(&stable)?, b"independent");
+        stage_runtime(&runtime, &stable)?;
+        assert_eq!(fs::read(&stable)?, b"runtime");
+        fs::remove_file(&stable)?;
+        assert_eq!(discover().as_ref(), Some(&runtime));
+        fs::remove_dir_all(home)
+    }
+
+    #[test]
+    fn windows_shell_paths_downloads_and_remote_probes() -> std::io::Result<()> {
+        assert_eq!(shell_path(r"\\?\UNC\host\share/中文"), r"\\host\share\中文");
+        assert_eq!(shell_path(r"\\?\C:\My Files/foo"), r"C:\My Files\foo");
+        assert_eq!(windows_filename("Con.txt. "), "_Con.txt");
+        assert_eq!(windows_filename("nul"), "_nul");
+        #[cfg(windows)]
+        assert_eq!(sanitize_save_dialog_filename("--CON.txt."), "_CON.txt");
+        assert_eq!(windows_filename("file<>:|?*"), "file______");
+        assert!(check_remote_shell("Windows_NT $env:OS\r\n").is_err());
+        assert!(check_remote_shell("%OS%\r\nWindows_NT\r\n").is_err());
+        assert!(check_remote_shell("%OS% :OS\n").is_ok());
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&home)?;
+        fs::write(home.join("a (1).txt"), "busy")?;
+        assert_eq!(
+            numbered_save_path(&home.join("a.txt")),
+            home.join("a (2).txt")
+        );
+        fs::remove_dir_all(home)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_file_dialog_conflicts_and_tilde_paths() -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = resolve_user_home().expect("Windows profile");
+        assert_eq!(expand_local_tilde(r"~\中文/test"), home.join(r"中文\test"));
+        let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&folder)?;
+        let file = folder.join("file.txt");
+        let busy = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&file)?;
+        assert_eq!(
+            available_save_path(file.clone()),
+            folder.join("file (1).txt")
+        );
+        drop(busy);
+        assert_eq!(available_save_path(file.clone()), file);
+        fs::remove_dir_all(folder)
     }
 
     #[test]

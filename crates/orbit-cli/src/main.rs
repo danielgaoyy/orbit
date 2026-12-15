@@ -37,10 +37,21 @@ use crate::orchestration_cli::{
 };
 use crate::service::self_upgrade_cli;
 
+#[cfg(windows)]
+const HELP_EXAMPLES: &str = "Examples (PowerShell)
+  orbit daemon up
+  orbit completions powershell | Out-String | Invoke-Expression";
+#[cfg(not(windows))]
+const HELP_EXAMPLES: &str = "Examples
+  orbit daemon up
+  orbit completions bash > orbit.bash
+  orbit completions zsh > _orbit";
+
 #[derive(Parser)]
 #[command(
     name = "orbit",
     version,
+    after_help = HELP_EXAMPLES,
     about = "Ultra-fast Multi-Host AI Coding Agent Orchestrator (13 Native Coding Agents)"
 )]
 struct Cli {
@@ -68,6 +79,11 @@ struct AgentIdArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Generate shell completions on stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     ServiceRun {
@@ -308,7 +324,7 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let init_log = !matches!(
         cli.command,
-        Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
+        Commands::Completions { .. } | Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
     );
     #[cfg(target_os = "linux")]
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
@@ -326,6 +342,9 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let (h, s, r, j) = (&ctx.home_dir, ctx.server.as_str(), ctx.via_relay, ctx.json);
     match cli.command {
+        Commands::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut std::io::stdout())
+        }
         #[cfg(windows)]
         Commands::ServiceRun { role } => service::dispatch(
             if role == "relay" {
@@ -407,6 +426,19 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completions_cover_desktop_shells() {
+        for name in ["powershell", "bash", "zsh", "fish"] {
+            let cli = Cli::try_parse_from(["orbit", "completions", name]).expect("valid shell");
+            let Commands::Completions { shell } = cli.command else {
+                panic!("wrong command")
+            };
+            let mut bytes = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut bytes);
+            assert!(String::from_utf8_lossy(&bytes).contains("daemon"));
+        }
+    }
 
     #[test]
     fn cli_parses_run_send_pair_and_shim_flags() {

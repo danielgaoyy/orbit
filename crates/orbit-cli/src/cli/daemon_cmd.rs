@@ -61,7 +61,7 @@ pub struct UpgradeArgs {
 pub enum DaemonAction {
     /// Install & start (or restart) `orbit daemon` in the background (systemd / launchd / daemon).
     Up {
-        /// Install under Windows Service Control Manager.
+        /// Run as LocalService for headless hosts. User provider PATH and OAuth are unavailable.
         #[arg(long)]
         service: bool,
         /// Explicit TCP port to bind the local daemon (fails if occupied by another process).
@@ -190,6 +190,10 @@ pub async fn cmd_daemon(
             "--serve-web is only supported when running `orbit daemon` in the foreground"
         );
     }
+    #[cfg(windows)]
+    if matches!(&action, None | Some(DaemonAction::Up { .. })) {
+        secure_identity(&home_dir)?;
+    }
     match action {
         None => {
             let persisted = DaemonPersistedConfig::load(&home_dir);
@@ -198,6 +202,8 @@ pub async fn cmd_daemon(
                 .unwrap_or_else(default_daemon_listen);
             let effective_relay = relay.or(persisted.relay_url);
             let home_for_cleanup = home_dir.clone();
+            #[cfg(windows)]
+            let ready_home = home_dir.clone();
             run_daemon_until_with_web(
                 DaemonConfig {
                     home_dir,
@@ -206,7 +212,23 @@ pub async fn cmd_daemon(
                 },
                 exporter,
                 serve_web.map(web_assets::router).transpose()?,
-                orbit_daemon::wait_daemon_shutdown_signal(),
+                async move {
+                    // First polled after the daemon owns its lock and has written the legacy PID.
+                    #[cfg(windows)]
+                    {
+                        if let Err(err) = crate::service::write_pid(
+                            &ready_home.join("daemon.pid"),
+                            std::process::id(),
+                        ) {
+                            tracing::warn!(%err,"failed to stamp daemon PID");
+                        }
+                        if let Err(err) = secure_identity(&ready_home) {
+                            tracing::error!(%err,"failed to protect daemon credentials");
+                            return;
+                        }
+                    }
+                    orbit_daemon::wait_daemon_shutdown_signal().await;
+                },
             )
             .await?;
             cleanup_live_addr_files(&home_for_cleanup);
@@ -220,6 +242,8 @@ pub async fn cmd_daemon(
             let runtime = DaemonRuntime::bootstrap(&home_dir).await?;
             let expected_host_id = runtime.host_info.host_id.clone();
             drop(runtime);
+            #[cfg(windows)]
+            secure_identity(&home_dir)?;
 
             let mut persisted = DaemonPersistedConfig::load(&home_dir);
             let live_addr = orbit_daemon::read_live_daemon_addr(&home_dir);
@@ -629,6 +653,9 @@ fn load_or_create_host_keypair_lightweight(home_dir: &Path) -> anyhow::Result<Ho
     let keypair_path = home_dir.join("host-keypair.json");
     let generated = HostIdentityKeypair::generate()?;
     let raw = serde_json::to_string_pretty(&generated)?;
+    #[cfg(windows)]
+    orbit_client_core::windows_acl::write_private(&keypair_path, raw.as_bytes())?;
+    #[cfg(not(windows))]
     std::fs::write(&keypair_path, raw)?;
     #[cfg(unix)]
     {
@@ -638,7 +665,17 @@ fn load_or_create_host_keypair_lightweight(home_dir: &Path) -> anyhow::Result<Ho
     Ok(generated)
 }
 
+#[cfg(windows)]
+fn secure_identity(home: &Path) -> anyhow::Result<()> {
+    let scm =
+        std::fs::read_to_string(home.join("orbit-daemon.supervisor")).is_ok_and(|v| v == "scm");
+    orbit_client_core::windows_acl::secure_identity(home, scm)?;
+    Ok(())
+}
+
 pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    secure_identity(home_dir)?;
     let PairArgs {
         port: port_override,
         endpoints: explicit_endpoints,
@@ -681,6 +718,8 @@ pub async fn cmd_pair(home_dir: &Path, args: PairArgs, json_mode: bool) -> anyho
     };
 
     let persisted = DaemonPersistedConfig::load(home_dir);
+    #[cfg(windows)]
+    secure_identity(home_dir)?;
     let configured_listen = persisted.listen_addr.unwrap_or_else(default_daemon_listen);
     let live_addr = orbit_daemon::read_live_daemon_addr(home_dir);
     let fallback_addr = match port_override {

@@ -240,21 +240,18 @@ struct OmniComposerView: View {
     }
 
     private var autocompleteMaxHeight: CGFloat {
-        let cap = autocompleteHeightLimit > 0
-            ? autocompleteHeightLimit
-            : (verticalSizeClass == .compact ? 88 : 116)
-        let panelCap = cap - autocompleteTopPadding
-        if verticalSizeClass == .compact {
-            return min(88, panelCap)
-        }
-        if composer.text.contains("\n") || composer.text.utf16.count > 85 {
-            return min(116, panelCap)
-        }
-        return min(176, panelCap)
+        CGFloat(
+            OrbitStageDisclosureScrollLogic.resolveAutocompleteMaxHeight(
+                budgetLimit: Double(autocompleteHeightLimit),
+                isCompact: verticalSizeClass == .compact,
+                isMultilineOrLong: composer.text.contains("\n") || composer.text.utf16.count > 85,
+                topPadding: Double(autocompleteTopPadding)
+            )
+        )
     }
 
     private var autocompleteTopPadding: CGFloat {
-        autocompleteHeightLimit > 0 ? min(OrbitSpacing.sm, autocompleteHeightLimit / 2) : OrbitSpacing.sm
+        autocompleteHeightLimit > 0 ? min(OrbitSpacing.sm, autocompleteHeightLimit / 2) : 0
     }
 
     private var isAutocompleteVisible: Bool {
@@ -437,7 +434,7 @@ struct OmniComposerView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             Group {
-                if let slashMatch = cachedSlashTrigger {
+                if autocompleteMaxHeight > 0, let slashMatch = cachedSlashTrigger {
                     ComposerSlashCommandPanel(
                         commands: slashMatch.commands,
                         maxHeight: autocompleteMaxHeight,
@@ -447,7 +444,7 @@ struct OmniComposerView: View {
                     }
                     .padding(.top, autocompleteTopPadding)
                     .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                } else if let mentionMatch = cachedMentionTrigger {
+                } else if autocompleteMaxHeight > 0, let mentionMatch = cachedMentionTrigger {
                     ComposerMentionPanel(
                         candidates: mentionMatch.candidates,
                         maxHeight: autocompleteMaxHeight,

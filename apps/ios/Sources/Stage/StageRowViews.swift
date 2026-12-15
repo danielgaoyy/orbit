@@ -3334,7 +3334,7 @@ struct StageActivityWaveView: View, Equatable {
 
         wrappedAccessibilityText
             .multilineTextAlignment(.leading)
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
             .orbitStatusPulse(isActive: warningParts.isEmpty && !normalParts.isEmpty)
             .padding(.vertical, 6)
@@ -3354,6 +3354,7 @@ struct StageActivityWaveView: View, Equatable {
             }
         }
         .padding(.top, 6)
+        .transaction { $0.animation = nil }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibleLabelText)
         .accessibilityAddTraits(isInteractive && onTap != nil ? .isButton : .updatesFrequently)
@@ -3421,6 +3422,7 @@ struct StageScopedConversationView: View {
     @State private var cachedActions: StageTurnActions? = nil
     @State private var cachedActionsScopeKey: String = ""
     @State private var initialScrollTask: Task<Void, Never>? = nil
+    @State private var coalescedFollowTask: Task<Void, Never>? = nil
 
     private let bottomAnchorId = "scoped_stage_bottom_anchor"
 
@@ -3580,10 +3582,30 @@ struct StageScopedConversationView: View {
         initialScrollTask?.cancel()
         initialScrollTask = Task { @MainActor in
             await Task.yield()
-            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging else { return }
+            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting else { return }
             proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             try? await Task.sleep(nanoseconds: 80_000_000)
-            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging else { return }
+            guard !Task.isCancelled, wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting else { return }
+            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+        }
+    }
+
+    @MainActor
+    private func scheduleCoalescedScopedFollow(proxy: ScrollViewProxy) {
+        let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+            nowUptime: ProcessInfo.processInfo.systemUptime,
+            suppressUntilUptime: suppressAutoFollowUntilUptime
+        )
+        guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !isSuppressed else { return }
+        coalescedFollowTask?.cancel()
+        coalescedFollowTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 48_000_000)
+            guard !Task.isCancelled else { return }
+            let stillSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
+                nowUptime: ProcessInfo.processInfo.systemUptime,
+                suppressUntilUptime: suppressAutoFollowUntilUptime
+            )
+            guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !stillSuppressed else { return }
             proxy.scrollTo(bottomAnchorId, anchor: .bottom)
         }
     }
@@ -3699,7 +3721,12 @@ struct StageScopedConversationView: View {
                             )
                             .equatable()
                             .id("scoped_stage_activity_wave")
-                            .transition(.opacity)
+                            .transaction { $0.animation = nil }
+                        } else if isLatestTurnActive {
+                            Color.clear
+                                .frame(height: 36)
+                                .id("scoped_stage_activity_wave_placeholder")
+                                .accessibilityHidden(true)
                         }
 
                         Color.clear
@@ -3749,6 +3776,7 @@ struct StageScopedConversationView: View {
                             if value.translation.height > 12 {
                                 wasPinnedToBottom = false
                                 initialScrollTask?.cancel()
+                                coalescedFollowTask?.cancel()
                             }
                         }
                         .onEnded { _ in
@@ -3770,6 +3798,8 @@ struct StageScopedConversationView: View {
                 .onDisappear {
                     initialScrollTask?.cancel()
                     initialScrollTask = nil
+                    coalescedFollowTask?.cancel()
+                    coalescedFollowTask = nil
                 }
                 .onChange(of: currentProjection) { nextProjection in
                     syncProjectionIfNeeded(using: nextProjection)
@@ -3795,23 +3825,15 @@ struct StageScopedConversationView: View {
                     suppressAutoFollowIsExpansion = false
                     wasPinnedToBottom = true
                     isBottomAnchorVisible = true
+                    coalescedFollowTask?.cancel()
+                    coalescedFollowTask = nil
                     scheduleInitialScroll(proxy: proxy)
                 }
                 .onChange(of: contentRevisionToken) { _ in
-                    let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
-                        nowUptime: ProcessInfo.processInfo.systemUptime,
-                        suppressUntilUptime: suppressAutoFollowUntilUptime
-                    )
-                    guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !isSuppressed else { return }
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    scheduleCoalescedScopedFollow(proxy: proxy)
                 }
                 .onChange(of: activityWave) { _ in
-                    let isSuppressed = OrbitStageDisclosureScrollLogic.shouldSuppressBottomFollow(
-                        nowUptime: ProcessInfo.processInfo.systemUptime,
-                        suppressUntilUptime: suppressAutoFollowUntilUptime
-                    )
-                    guard wasPinnedToBottom, !isUserDragging, !isScrollPhaseInteracting, !isSuppressed else { return }
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    scheduleCoalescedScopedFollow(proxy: proxy)
                 }
                 .overlay(alignment: .bottom) {
                     let showJumpButton = !isBottomAnchorVisible && !rows.isEmpty

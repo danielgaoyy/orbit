@@ -1408,6 +1408,102 @@ public enum OrbitStageDisclosureScrollLogic {
         }
         return reqHost == activeHostId && reqAgent == activeAgentId
     }
+
+    /// Smooth cosine-wave opacity curve for `TimelineView`-driven status shimmer (`maxOpacity ↔ minOpacity`).
+    /// Drives opacity directly without a SwiftUI `.repeatForever` animation transaction, preventing
+    /// `LazyVStack` layout/position updates from being captured into an infinite bounce.
+    public static func pulseOpacity(
+        at timeInterval: Double,
+        halfPeriod: Double,
+        minOpacity: Double,
+        maxOpacity: Double
+    ) -> Double {
+        guard halfPeriod > 0, timeInterval.isFinite else { return maxOpacity }
+        let t = 0.5 - 0.5 * cos(timeInterval * Double.pi / halfPeriod)
+        return maxOpacity - (maxOpacity - minOpacity) * t
+    }
+
+    /// Resolves authoritative user-scroll interaction without latching `interactionActive` on pre-iOS 18,
+    /// where no SwiftUI `onScrollPhaseChange` callback exists to clear a previously OR'd flag.
+    public static func resolveInteractionState(
+        isIOS18OrNewer: Bool,
+        uikitDragging: Bool,
+        uikitTracking: Bool,
+        uikitDecelerating: Bool,
+        swiftUIPhaseInteracting: Bool
+    ) -> Bool {
+        let uikitInteracting = uikitDragging || uikitTracking || uikitDecelerating
+        if isIOS18OrNewer {
+            return uikitInteracting || swiftUIPhaseInteracting
+        }
+        return uikitInteracting
+    }
+
+    /// True only when a scheduled bottom-follow retry still owns the active generation and will not
+    /// fight an in-flight animated seek, user interaction, or already-flush viewport.
+    public static func isValidFollowRetry(
+        scheduledGeneration: UInt64,
+        currentGeneration: UInt64,
+        isBottomSeekActive: Bool,
+        isUserInteracting: Bool,
+        hasVisibleTailContent: Bool,
+        isFlushAtBottom: Bool
+    ) -> Bool {
+        guard scheduledGeneration == currentGeneration,
+              !isBottomSeekActive,
+              !isUserInteracting else {
+            return false
+        }
+        return !hasVisibleTailContent || !isFlushAtBottom
+    }
+
+    /// Preserves `nearBottom = true` across programmatic streaming growth while any bottom seek or
+    /// pending bottom-follow (including its retry task) is in flight, preventing Jump-to-Bottom flicker.
+    public static func effectiveNearBottom(
+        rawNearBottom: Bool,
+        wasNearBottom: Bool,
+        isBottomSeekActive: Bool,
+        hasPendingBottomFollow: Bool,
+        isInteracting: Bool,
+        movedUp: Bool
+    ) -> Bool {
+        if !rawNearBottom
+            && (isBottomSeekActive || (wasNearBottom && hasPendingBottomFollow))
+            && !isInteracting
+            && !movedUp {
+            return true
+        }
+        return rawNearBottom
+    }
+
+    /// Deterministic card precedence shared by `activeAgent` and stage delta projection:
+    /// strictly newer `stageSeq` wins; on equal `latestSeq`, `detailCard` wins so `HostChanged`
+    /// transitions (`Running -> Idle / waiting`) reflect identically in rows and `StageActivityWave`.
+    public static func shouldPreferStageCard(stageLatestSeq: UInt64, detailLatestSeq: UInt64) -> Bool {
+        stageLatestSeq > detailLatestSeq
+    }
+
+    /// Resolves composer autocomplete panel max height while honoring explicit zero budgets
+    /// (preventing an unavailable budget from falling back to an 88–116pt panel).
+    public static func resolveAutocompleteMaxHeight(
+        budgetLimit: Double?,
+        isCompact: Bool,
+        isMultilineOrLong: Bool,
+        topPadding: Double
+    ) -> Double {
+        if let limit = budgetLimit {
+            guard limit > 0 else { return 0 }
+            let panelCap = max(0, limit - topPadding)
+            if isCompact { return min(88, panelCap) }
+            if isMultilineOrLong { return min(116, panelCap) }
+            return min(176, panelCap)
+        }
+        let defaultCap: Double = isCompact ? 88 : 116
+        let panelCap = max(0, defaultCap - topPadding)
+        if isCompact { return min(88, panelCap) }
+        if isMultilineOrLong { return min(116, panelCap) }
+        return min(176, panelCap)
+    }
 }
 
 public enum OrbitBoardLogic {
@@ -6623,8 +6719,11 @@ public enum OrbitPlanShelfLogic {
         }
         let canDismiss = allSettled || !isTurnBusy || isFromPreviousTurn
         let versionKey = keyParts.joined(separator: "|")
-        let retiredByNextTurn = allSettled && isFromPreviousTurn
-        let historicalColdHidden = allSettled && !isTurnBusy && !observedLiveInSession
+        // Match Antigravity's per-request checklist lifecycle: any previous-turn plan
+        // (settled or unfinished) retires on the next turn, and cold-opening an already
+        // stopped historical session stays hidden until observed live.
+        let retiredByNextTurn = isFromPreviousTurn
+        let historicalColdHidden = !isTurnBusy && !observedLiveInSession
         let keptDismissed =
             (dismissedVersionKey?.isEmpty == false)
             && dismissedVersionKey == versionKey

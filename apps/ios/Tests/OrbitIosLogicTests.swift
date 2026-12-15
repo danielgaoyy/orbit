@@ -3586,7 +3586,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         )
         try checkTrue(settledIdle.visible)
 
-        // Cold-opened historical settled session stays hidden when not observed live
+        // Cold-opened historical stopped session stays hidden (settled OR unfinished) when not observed live
         let historicalCold = OrbitPlanShelfLogic.evaluate(
             steps: settled,
             latestTurnAnchorSeq: 10,
@@ -3595,6 +3595,27 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             observedLiveInSession: false
         )
         try checkFalse(historicalCold.visible)
+
+        let historicalColdUnfinished = OrbitPlanShelfLogic.evaluate(
+            steps: active,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: false,
+            dismissedVersionKey: nil,
+            observedLiveInSession: false
+        )
+        try checkFalse(historicalColdUnfinished.visible)
+
+        // Live-observed unfinished plan stays calmly visible (non-running, dismissible) when current turn stops
+        let liveStoppedUnfinished = OrbitPlanShelfLogic.evaluate(
+            steps: active,
+            latestTurnAnchorSeq: 10,
+            isTurnBusy: false,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkTrue(liveStoppedUnfinished.visible)
+        try checkFalse(liveStoppedUnfinished.hasRunning)
+        try checkTrue(liveStoppedUnfinished.canDismiss)
 
         // Manual dismiss hides matching version
         let dismissedEval = OrbitPlanShelfLogic.evaluate(
@@ -3607,6 +3628,7 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkFalse(dismissedEval.visible)
 
         // Sending next turn (optimistic anchorSeq == 0, then committed anchorSeq == 20) retires immediately
+        // for both settled AND unfinished previous-turn plans (Antigravity per-request lifecycle)
         let nextTurnOptimistic = OrbitPlanShelfLogic.evaluate(
             steps: settled,
             latestTurnAnchorSeq: 0,
@@ -3624,6 +3646,163 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
             observedLiveInSession: true
         )
         try checkFalse(nextTurnCommitted.visible)
+
+        let nextTurnUnfinishedOptimistic = OrbitPlanShelfLogic.evaluate(
+            steps: active,
+            latestTurnAnchorSeq: 0,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkFalse(nextTurnUnfinishedOptimistic.visible)
+
+        let nextTurnUnfinishedCommitted = OrbitPlanShelfLogic.evaluate(
+            steps: active,
+            latestTurnAnchorSeq: 20,
+            isTurnBusy: false,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkFalse(nextTurnUnfinishedCommitted.visible)
+
+        // Incremental update in the new turn advances latestSeq into the new turn and revives cleanly
+        let revivedInNextTurn = OrbitPlanShelfLogic.evaluate(
+            steps: [OrbitPlanShelfStepInput(id: "1", status: .inProgress, updatedSeq: 22)],
+            latestTurnAnchorSeq: 20,
+            isTurnBusy: true,
+            dismissedVersionKey: nil,
+            observedLiveInSession: true
+        )
+        try checkTrue(revivedInNextTurn.visible)
+        try checkTrue(revivedInNextTurn.hasRunning)
+    }
+
+    func testIosStatusStabilityPulseCurveInteractionRetryAndPrecedence() throws {
+        // 1. TimelineView pulse opacity curve oscillates smoothly without SwiftUI .repeatForever animation
+        let atStart = OrbitStageDisclosureScrollLogic.pulseOpacity(at: 0.0, halfPeriod: 0.9, minOpacity: 0.48, maxOpacity: 0.92)
+        let atHalf = OrbitStageDisclosureScrollLogic.pulseOpacity(at: 0.9, halfPeriod: 0.9, minOpacity: 0.48, maxOpacity: 0.92)
+        let atFull = OrbitStageDisclosureScrollLogic.pulseOpacity(at: 1.8, halfPeriod: 0.9, minOpacity: 0.48, maxOpacity: 0.92)
+        let atNaN = OrbitStageDisclosureScrollLogic.pulseOpacity(at: .nan, halfPeriod: 0.9, minOpacity: 0.48, maxOpacity: 0.92)
+        try checkTrue(abs(atStart - 0.92) < 0.001)
+        try checkTrue(abs(atHalf - 0.48) < 0.001)
+        try checkTrue(abs(atFull - 0.92) < 0.001)
+        try checkTrue(abs(atNaN - 0.92) < 0.001)
+
+        // 2. Pre-iOS 18 interaction clears cleanly once UIKit drag/deceleration ends (no permanent latch)
+        try checkFalse(
+            OrbitStageDisclosureScrollLogic.resolveInteractionState(
+                isIOS18OrNewer: false,
+                uikitDragging: false,
+                uikitTracking: false,
+                uikitDecelerating: false,
+                swiftUIPhaseInteracting: true
+            )
+        )
+        try checkTrue(
+            OrbitStageDisclosureScrollLogic.resolveInteractionState(
+                isIOS18OrNewer: false,
+                uikitDragging: false,
+                uikitTracking: false,
+                uikitDecelerating: true,
+                swiftUIPhaseInteracting: false
+            )
+        )
+        try checkTrue(
+            OrbitStageDisclosureScrollLogic.resolveInteractionState(
+                isIOS18OrNewer: true,
+                uikitDragging: false,
+                uikitTracking: false,
+                uikitDecelerating: false,
+                swiftUIPhaseInteracting: true
+            )
+        )
+
+        // 3. Stale bottom-follow retries are rejected once a newer generation or animated seek takes ownership
+        try checkFalse(
+            OrbitStageDisclosureScrollLogic.isValidFollowRetry(
+                scheduledGeneration: 1,
+                currentGeneration: 2,
+                isBottomSeekActive: false,
+                isUserInteracting: false,
+                hasVisibleTailContent: true,
+                isFlushAtBottom: false
+            )
+        )
+        try checkFalse(
+            OrbitStageDisclosureScrollLogic.isValidFollowRetry(
+                scheduledGeneration: 2,
+                currentGeneration: 2,
+                isBottomSeekActive: true,
+                isUserInteracting: false,
+                hasVisibleTailContent: true,
+                isFlushAtBottom: false
+            )
+        )
+        try checkTrue(
+            OrbitStageDisclosureScrollLogic.isValidFollowRetry(
+                scheduledGeneration: 2,
+                currentGeneration: 2,
+                isBottomSeekActive: false,
+                isUserInteracting: false,
+                hasVisibleTailContent: true,
+                isFlushAtBottom: false
+            )
+        )
+        try checkFalse(
+            OrbitStageDisclosureScrollLogic.isValidFollowRetry(
+                scheduledGeneration: 2,
+                currentGeneration: 2,
+                isBottomSeekActive: false,
+                isUserInteracting: false,
+                hasVisibleTailContent: true,
+                isFlushAtBottom: true
+            )
+        )
+
+        // 4. Pending retry preserves nearBottom so Jump-to-Bottom + veil never flicker over the wave
+        try checkTrue(
+            OrbitStageDisclosureScrollLogic.effectiveNearBottom(
+                rawNearBottom: false,
+                wasNearBottom: true,
+                isBottomSeekActive: false,
+                hasPendingBottomFollow: true,
+                isInteracting: false,
+                movedUp: false
+            )
+        )
+        try checkFalse(
+            OrbitStageDisclosureScrollLogic.effectiveNearBottom(
+                rawNearBottom: false,
+                wasNearBottom: true,
+                isBottomSeekActive: false,
+                hasPendingBottomFollow: true,
+                isInteracting: true,
+                movedUp: true
+            )
+        )
+
+        // 5. Equal-sequence card resolution consistently prefers detail card in both activeAgent and projection
+        try checkFalse(OrbitStageDisclosureScrollLogic.shouldPreferStageCard(stageLatestSeq: 100, detailLatestSeq: 100))
+        try checkTrue(OrbitStageDisclosureScrollLogic.shouldPreferStageCard(stageLatestSeq: 101, detailLatestSeq: 100))
+
+        // 6. Explicit zero autocomplete budget never falls back to an 88–116pt panel
+        try checkEqual(
+            OrbitStageDisclosureScrollLogic.resolveAutocompleteMaxHeight(
+                budgetLimit: 0,
+                isCompact: false,
+                isMultilineOrLong: false,
+                topPadding: 0
+            ),
+            0
+        )
+        try checkTrue(
+            OrbitStageDisclosureScrollLogic.resolveAutocompleteMaxHeight(
+                budgetLimit: 96,
+                isCompact: false,
+                isMultilineOrLong: false,
+                topPadding: 8
+            ) == 88
+        )
     }
 
     func testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend() throws {
@@ -3993,6 +4172,7 @@ enum OrbitLogicCliMain {
             ("testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus", suite.testWorkspaceNavigationSignalPriorityTitlesAndAdjacentFocus),
             ("testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState", suite.testComposerShouldSubmitOnReturnKeyHonorsPreferenceAndImeState),
             ("testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped", suite.testPlanShelfSchemeALifecycleRetiresOnNextTurnAndCountsSkipped),
+            ("testIosStatusStabilityPulseCurveInteractionRetryAndPrecedence", suite.testIosStatusStabilityPulseCurveInteractionRetryAndPrecedence),
             ("testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend", suite.testUsageQuotasLogicDeterministicMultiAccountOrderAndCompactSpend),
             ("testArchivedSessionsLogicTimeBucketsAndScopedFiltering", suite.testArchivedSessionsLogicTimeBucketsAndScopedFiltering),
         ]

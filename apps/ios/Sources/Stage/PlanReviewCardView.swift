@@ -882,7 +882,7 @@ struct SessionPlanShelfView: View {
             let active = steps.first(where: { $0.status == .inProgress })
             let headerTitle = eval.allSettled
                 ? OrbitL10n.tr("Completed")
-                : (active?.activeForm ?? active?.title ?? OrbitL10n.tr("Session Plan"))
+                : ((eval.hasRunning ? active?.activeForm : nil) ?? active?.title ?? OrbitL10n.tr("Session Plan"))
             let stepsBudget = min(172, viewportCap - shelfHeaderHeight - OrbitSpacing.xs - 1)
             let canExpandSteps = stepsBudget > 0
 
@@ -1000,12 +1000,12 @@ struct SessionPlanShelfView: View {
                             VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
                                 ForEach(steps, id: \.id) { step in
                                     HStack(alignment: .top, spacing: OrbitSpacing.sm) {
-                                        stepStatusIcon(step.status)
+                                        stepStatusIcon(step.status, isActivelyRunning: eval.hasRunning)
                                             .frame(width: 16, height: 16)
                                             .accessibilityHidden(true)
 
                                         Text(step.title)
-                                            .font(OrbitTypography.meta(step.status == .inProgress ? .semibold : .regular))
+                                            .font(OrbitTypography.meta(step.status == .inProgress && eval.hasRunning ? .semibold : .regular))
                                             .foregroundStyle(
                                                 (step.status == .completed || step.status == .skipped)
                                                     ? palette.fgMuted
@@ -1019,7 +1019,7 @@ struct SessionPlanShelfView: View {
                                     }
                                     .padding(.vertical, 2)
                                     .accessibilityElement(children: .combine)
-                                    .accessibilityLabel("\(step.title), \(stepStatusLabel(step.status))")
+                                    .accessibilityLabel("\(step.title), \(stepStatusLabel(step.status, isActivelyRunning: eval.hasRunning))")
                                 }
                             }
                             .padding(.horizontal, OrbitSpacing.md)
@@ -1047,15 +1047,20 @@ struct SessionPlanShelfView: View {
             .padding(.top, OrbitSpacing.xs)
             .onAppear {
                 store.markActivePlanObservedLiveIfNeeded()
-                if eval.allSettled {
+                if eval.allSettled || !store.isActiveAgentTurnBusy {
                     isExpanded = false
                 }
             }
             .onChange(of: eval.versionKey) { _ in
                 store.markActivePlanObservedLiveIfNeeded()
             }
-            .onChange(of: store.isActiveAgentTurnBusy) { _ in
+            .onChange(of: store.isActiveAgentTurnBusy) { busy in
                 store.markActivePlanObservedLiveIfNeeded()
+                if !busy {
+                    withAnimation(OrbitMotion.resolve(OrbitMotion.ui, reduceMotion: reduceMotion)) {
+                        isExpanded = false
+                    }
+                }
             }
             .onChange(of: eval.allSettled) { settled in
                 if settled {
@@ -1067,12 +1072,14 @@ struct SessionPlanShelfView: View {
         }
     }
 
-    private func stepStatusLabel(_ status: SessionPlanStepStatus) -> String {
+    private func stepStatusLabel(_ status: SessionPlanStepStatus, isActivelyRunning: Bool) -> String {
         switch status {
         case .completed:
             return OrbitL10n.tr("Completed")
         case .inProgress:
-            return OrbitL10n.tr("In Progress")
+            return isActivelyRunning
+                ? OrbitL10n.tr("In Progress")
+                : OrbitL10n.tr("plan.stepPending", defaultValue: "Pending")
         case .failed:
             return OrbitL10n.tr("Failed")
         case .skipped:
@@ -1083,14 +1090,20 @@ struct SessionPlanShelfView: View {
     }
 
     @ViewBuilder
-    private func stepStatusIcon(_ status: SessionPlanStepStatus) -> some View {
+    private func stepStatusIcon(_ status: SessionPlanStepStatus, isActivelyRunning: Bool) -> some View {
         switch status {
         case .completed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.direct)
         case .inProgress:
-            OrbitSpinnerRingView(color: palette.fgPrimary, size: 11)
+            if isActivelyRunning {
+                OrbitSpinnerRingView(color: palette.fgPrimary, size: 11)
+            } else {
+                Image(systemName: "circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.fgFaint)
+            }
         case .failed:
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: 12))

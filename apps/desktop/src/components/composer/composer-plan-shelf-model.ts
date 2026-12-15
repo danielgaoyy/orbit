@@ -49,7 +49,6 @@ export type PlanRowState =
   | "pending"
   | "running"
   | "waiting"
-  | "paused"
   | "completed"
   | "skipped"
   | "failed";
@@ -57,7 +56,6 @@ export type PlanRowState =
 export const traceStatus = {
   pending: "pending",
   waiting: "pending",
-  paused: "pending",
   running: "running",
   failed: "error",
   completed: undefined,
@@ -76,15 +74,11 @@ export function presentPlanStep(
       state = "running";
     } else if (mode === "awaiting_decision" && !isFromPreviousTurn) {
       state = "waiting";
-    } else if (mode === "timer_waiting" && !isFromPreviousTurn) {
-      // Pure conditional timer wait (no foreground turn, active subagents, or background tasks):
-      // keep the step calm without spinning as "running" or falsely marking "(paused)".
-      state = "pending";
-    } else if (mode !== "stopped" && isFromPreviousTurn) {
-      // Carried-over step during an active continuation turn stays neutral (neither spinning nor "(paused)").
-      state = "pending";
     } else {
-      state = "paused";
+      // Idle/stopped turn, pure timer wait, or previous-turn carryover:
+      // keep the step calm and static (no spinner, no synthetic "(paused)" label),
+      // matching Antigravity's native 5-status update_steps checklist semantics.
+      state = "pending";
     }
   } else {
     state = step.status;
@@ -161,7 +155,6 @@ export function describePlan(
     rows.find((row) => row.state === "running") ??
     rows.find((row) => row.state === "waiting") ??
     failed ??
-    rows.find((row) => row.state === "paused") ??
     (inProgressCarryIdx >= 0 ? rows[inProgressCarryIdx] : undefined) ??
     rows.find((row) => row.state === "pending");
   const allSettled = done === rows.length;
@@ -205,6 +198,7 @@ export function reconcilePlanShelf(
   sourceTurn: number | null,
 ): PlanShelfPreference | null {
   if (!plan) return null;
+  const shouldAutoCollapse = plan.allSettled || plan.activityMode === "stopped";
   // Snapshot providers may reuse explicit IDs across plans. Treat either a different
   // title/id signature, a new turn's whole snapshot, or a reopened plan whose latestSeq
   // advanced after settling as a brand-new plan.
@@ -216,31 +210,39 @@ export function reconcilePlanShelf(
       ((sourceTurn !== null && sourceTurn !== previous.sourceTurn) ||
         (previous.dismissed && plan.latestSeq > previous.latestSeq)));
   if (replaced) {
-    // Opening a historical/reloaded session whose plan is ALREADY 100% settled
-    // (or left settled in an earlier turn) should not haunt the composer.
+    // Match Antigravity's per-request checklist lifecycle: any plan from an earlier turn
+    // retires immediately, and cold-opening an already-stopped historical session stays
+    // hidden regardless of whether the model marked every step completed before stopping.
     const startHidden =
-      plan.allSettled &&
-      (plan.isFromPreviousTurn || (!previous && plan.activityMode === "stopped"));
+      plan.isFromPreviousTurn || (!previous && plan.activityMode === "stopped");
     return {
       signature: plan.signature,
       version: plan.version,
       firstSeq: plan.firstSeq,
       latestSeq: plan.latestSeq,
       sourceTurn,
-      open: !plan.allSettled,
-      autoCollapsed: plan.allSettled,
+      open: !shouldAutoCollapse,
+      autoCollapsed: shouldAutoCollapse,
       dismissed: startHidden,
     };
   }
   let open = previous.open;
-  if (plan.allSettled && !previous.autoCollapsed) open = false;
-  if (!plan.allSettled && previous.autoCollapsed) open = true;
-  const autoCollapsed = plan.allSettled;
-  // If a newer turn started without updating a previously settled plan, retire it immediately.
-  const retiredByNextTurn = plan.allSettled && plan.isFromPreviousTurn;
-  // A settled plan that was already dismissed (manually closed or hidden on fresh mount) must never
-  // resurrect if `isForegroundRunning` flips true before the next turn's timeline arrives
-  // (e.g. `HostChanged` preceding `TimelineChanged` on prompt submit).
+  let autoCollapsed = previous.autoCollapsed;
+  if (shouldAutoCollapse && !previous.autoCollapsed) {
+    if (previous.open) {
+      open = false;
+      autoCollapsed = true;
+    }
+  } else if (!shouldAutoCollapse && previous.autoCollapsed) {
+    open = true;
+    autoCollapsed = false;
+  }
+  // Any previous-turn plan retires as soon as a newer turn starts (Antigravity per-request
+  // semantics). If the new turn calls a plan tool (including incremental TaskUpdate),
+  // latestSeq advances into the new turn and isFromPreviousTurn becomes false so it reappears.
+  const retiredByNextTurn = plan.isFromPreviousTurn;
+  // A dismissed plan stays hidden unless it receives a newer snapshot/update or resumes
+  // active execution on the same turn (`canDismiss` flips false while `!allSettled`).
   const keepDismissed =
     previous.dismissed &&
     previous.version === plan.version &&

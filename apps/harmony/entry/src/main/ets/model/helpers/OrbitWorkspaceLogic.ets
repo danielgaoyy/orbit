@@ -917,7 +917,9 @@ export function evaluatePlanShelfState(
     (latestTurnAnchorSeq === 0 ? latestSeq > 0 : latestSeq < latestTurnAnchorSeq);
   const canDismiss = allSettled || !isTurnBusy || isFromPreviousTurn;
   const versionKey = keyParts.join('|');
-  const retiredByNextTurn = allSettled && isFromPreviousTurn;
+  // Match Antigravity's per-request checklist lifecycle: any previous-turn plan
+  // (settled or unfinished) retires immediately once a newer turn starts.
+  const retiredByNextTurn = isFromPreviousTurn;
   const keptDismissed =
     dismissedVersionKey.length > 0 &&
     dismissedVersionKey === versionKey &&

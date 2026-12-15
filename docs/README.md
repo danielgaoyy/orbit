@@ -47,7 +47,7 @@ CI enforces documentation hygiene via [`scripts/check-docs-index.sh`](../scripts
 | Path | Scope | Source of Truth |
 | --- | --- | --- |
 | [`docs/design/README.md`](design/README.md) | `apps/**` | Cross-platform UX principles, seven motion standards, and UI verification workflow |
-| [`docs/design/desktop-design-system.md`](design/desktop-design-system.md) | `apps/desktop/**` | *Orbital Quiet Precision* color tokens, typography scale, motion tokens, primitives, and spatial contracts |
+| [`docs/design/desktop-design-system.md`](design/desktop-design-system.md) | `apps/desktop/**` | *Orbital Quiet Precision* color tokens, typography scale, motion tokens, primitives, spatial contracts, and conversation scroll behavior |
 | [`docs/design/side-panel.md`](design/side-panel.md) | `apps/desktop/src/{state/side-panel-scope.ts,components/side-panel/**}` | Desktop per-session right side panel scoping, auto-open policy, width clamping, persistence, and `/btw` tab |
 | [`docs/design/brand.md`](design/brand.md) | `docs/assets/brand/**`, `scripts/brand/**`, app icons | "Sliced O" brand mark, SVG sources, icon regeneration pipeline, and macOS menu bar template rules |
 

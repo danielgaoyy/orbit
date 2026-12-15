@@ -254,27 +254,24 @@ export function StreamStage() {
   const [loadingEarlierTurns, setLoadingEarlierTurns] = useState(false);
   const loadingEarlierTurnsRef = useRef(false);
   const earlierLoadReqIdRef = useRef(0);
-  const exhaustedEarlierWindowRef = useRef<{
-    scope: string;
-    windowStart: number;
-    revision: number;
-  } | null>(null);
   const pendingTurnPrependRef = useRef<{
     scope: string;
     prevScrollHeight: number;
     prevScrollTop: number;
-    anchor?: { key: string; contentStart: number };
+    anchors: { key: string; contentStart: number }[];
   } | null>(null);
   const prevWindowStartRef = useRef<{
     scope: string | null;
     windowStart: number;
     firstTurnKey: string | null;
     turnCount: number;
+    oldestSeq: number;
   }>({
     scope: null,
     windowStart: 0,
     firstTurnKey: null,
     turnCount: 0,
+    oldestSeq: 0,
   });
   const jumpEarlierAttemptedNonceRef = useRef<number | null>(null);
   const [imagePreviewTarget, setImagePreviewTarget] =
@@ -312,14 +309,15 @@ export function StreamStage() {
   firstTurnKeyRef.current = firstTurnKey;
   const turnsLengthRef = useRef(stageTurns.length);
   turnsLengthRef.current = stageTurns.length;
+  const oldestSeq = stageView?.oldest_loaded_seq ?? 0;
+  const oldestSeqRef = useRef(oldestSeq);
+  oldestSeqRef.current = oldestSeq;
   const windowStartTurnIndex = Math.max(0, stageView?.window_start_turn_index ?? 0);
   const windowStartTurnIndexRef = useRef(windowStartTurnIndex);
   windowStartTurnIndexRef.current = windowStartTurnIndex;
   const hasOlderHistory = Boolean(stageView?.has_older_history);
   const hasOlderHistoryRef = useRef(hasOlderHistory);
   hasOlderHistoryRef.current = hasOlderHistory;
-  const stageRevisionRef = useRef(stageView?.revision ?? 0);
-  stageRevisionRef.current = stageView?.revision ?? 0;
   const activeHostIdRef = useRef(selectedHostId);
   activeHostIdRef.current = selectedHostId;
   const activeAgentIdRef = useRef(selectedAgentId);
@@ -658,42 +656,42 @@ export function StreamStage() {
   }, []);
 
   const capturePrependPosition = useCallback((el: HTMLDivElement, scope: string) => {
-    const item = virtualizerRef.current?.getVirtualItemForOffset(el.scrollTop);
-    const row = item && rowsRef.current[item.index];
+    const virtualizer = virtualizerRef.current;
+    const item = virtualizer?.getVirtualItemForOffset(el.scrollTop);
+    const anchors = [];
+    if (item && virtualizer) {
+      // The oldest turn can merge with earlier events and get a different key.
+      // In that case, its next surviving neighbor still gives a stable offset.
+      for (const index of [item.index, item.index + 1]) {
+        const row = rowsRef.current[index];
+        const measurement = virtualizer.measurementsCache[index];
+        if (row && measurement?.key === row.key) {
+          anchors.push({ key: row.key, contentStart: getTurnContentStart(row, measurement.start) });
+        }
+      }
+    }
     pendingTurnPrependRef.current = {
       scope,
       prevScrollTop: el.scrollTop,
       prevScrollHeight: el.scrollHeight,
-      anchor: item && row?.key === item.key
-        ? { key: row.key, contentStart: getTurnContentStart(row, item.start) }
-        : undefined,
+      anchors,
     };
   }, []);
 
   const triggerLoadEarlierTurns = useCallback(
-    (targetTurnIndex?: number, capturePrependAnchor = true) => {
+    () => {
       const hostId = activeHostIdRef.current;
       const agentId = activeAgentIdRef.current;
       const scope = activeSessionScopeRef.current;
       const curWindowStart = windowStartTurnIndexRef.current;
       const canLoadOlder = curWindowStart > 0 || hasOlderHistoryRef.current;
-      if (!hostId || !agentId || !scope || !canLoadOlder || loadingEarlierTurnsRef.current) {
+      if (!hostId || !agentId || !scope || !canLoadOlder || loadingEarlierTurnsRef.current ||
+          restoringPrependRef.current || programmaticScrollRef.current || holdActiveRef.current ||
+          hasPendingJumpForActiveRef.current) {
         return;
       }
-      const curRev = stageRevisionRef.current;
-      const exhausted = exhaustedEarlierWindowRef.current;
-      if (
-        curWindowStart > 0 &&
-        targetTurnIndex === undefined &&
-        exhausted &&
-        exhausted.scope === scope &&
-        exhausted.windowStart === curWindowStart &&
-        exhausted.revision === curRev
-      ) {
-        return;
-      }
-
-      if (capturePrependAnchor && scrollRef.current) {
+      stickToBottomRef.current = false;
+      if (scrollRef.current) {
         capturePrependPosition(scrollRef.current, scope);
       }
 
@@ -702,30 +700,16 @@ export function StreamStage() {
       const reqId = (earlierLoadReqIdRef.current += 1);
 
       void orbitActions
-        .loadEarlierStageTurns(hostId, agentId, targetTurnIndex)
+        .loadEarlierStageTurns(hostId, agentId)
         .then((loadedCount) => {
           if (earlierLoadReqIdRef.current !== reqId) return;
           if (loadedCount === 0) {
             pendingTurnPrependRef.current = null;
-            if (targetTurnIndex === undefined && curWindowStart > 0) {
-              exhaustedEarlierWindowRef.current = {
-                scope,
-                windowStart: curWindowStart,
-                revision: curRev,
-              };
-            }
           }
         })
         .catch(() => {
           if (earlierLoadReqIdRef.current !== reqId) return;
           pendingTurnPrependRef.current = null;
-          if (targetTurnIndex === undefined && curWindowStart > 0) {
-            exhaustedEarlierWindowRef.current = {
-              scope,
-              windowStart: curWindowStart,
-              revision: curRev,
-            };
-          }
         })
         .finally(() => {
           if (earlierLoadReqIdRef.current === reqId) {
@@ -819,14 +803,6 @@ export function StreamStage() {
       pendingTurnPrependRef.current.scope === activeSessionScopeRef.current
     ) {
       capturePrependPosition(el, pendingTurnPrependRef.current.scope);
-    } else if (
-      !stickToBottomRef.current &&
-      !programmaticScrollRef.current &&
-      !holdActiveRef.current &&
-      currentTop < STAGE_TOP_PAGINATE_THRESHOLD_PX &&
-      (windowStartTurnIndexRef.current > 0 || hasOlderHistoryRef.current)
-    ) {
-      triggerLoadEarlierTurns(undefined, true);
     }
 
     let nextActiveSeq = scrollUiStore.getSnapshot().activePromptSeq;
@@ -862,7 +838,7 @@ export function StreamStage() {
       showJumpLatest: !programmatic && state.showJumpLatest,
       activePromptSeq: nextActiveSeq,
     });
-  }, [canAutoFollow, scrollUiStore, triggerLoadEarlierTurns, capturePrependPosition]);
+  }, [canAutoFollow, scrollUiStore, capturePrependPosition]);
 
   const scheduleBottomSync = useCallback(() => {
     if (bottomSyncRafRef.current !== null) return;
@@ -884,6 +860,19 @@ export function StreamStage() {
     });
   }, [syncScrollMetrics]);
 
+  // Layout, streaming and anchor restoration also sync metrics. Only a scroll
+  // entering the top region (or reaching the top) should request another page.
+  const handleViewportScroll = useCallback(() => {
+    const el = scrollRef.current;
+    const prevTop = lastObservedScrollTopRef.current;
+    if (el && el.scrollTop < STAGE_TOP_PAGINATE_THRESHOLD_PX &&
+        (prevTop >= STAGE_TOP_PAGINATE_THRESHOLD_PX || (prevTop > 0 && el.scrollTop <= 0)) &&
+        el.scrollHeight > el.clientHeight && el.clientHeight === lastObservedClientHeightRef.current) {
+      triggerLoadEarlierTurns();
+    }
+    handleScroll();
+  }, [handleScroll, triggerLoadEarlierTurns]);
+
   const { cancelHold, holdViewport } = useViewportTracking(
     scrollRef, stickToBottomRef, holdActiveRef, syncScrollMetrics, activeSessionScope,
   );
@@ -891,6 +880,7 @@ export function StreamStage() {
     outlineJumpReqIdRef.current += 1;
     setJumpingToOutlineSeq(null);
     cancelHold();
+    virtualizerRef.current?.cancelScroll();
     sessionEntryLockUntilRef.current = 0;
     turnSettleUntilRef.current = 0;
     stickToBottomRef.current = false;
@@ -915,7 +905,7 @@ export function StreamStage() {
           el.scrollTop < STAGE_TOP_PAGINATE_THRESHOLD_PX &&
           (windowStartTurnIndexRef.current > 0 || hasOlderHistoryRef.current)
         ) {
-          triggerLoadEarlierTurns(undefined, true);
+          triggerLoadEarlierTurns();
         }
       } else if (e.deltaY > 0) {
         cancelHold();
@@ -925,7 +915,10 @@ export function StreamStage() {
       if (e.target === el && e.clientX >= el.getBoundingClientRect().right - 20) interruptFollow();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") interruptFollow();
+      if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") {
+        interruptFollow();
+        if (el.scrollTop < 1) triggerLoadEarlierTurns();
+      }
     };
     el.addEventListener("wheel", onPassiveWheel, { passive: true });
     el.addEventListener("touchstart", interruptFollow, { passive: true });
@@ -1007,6 +1000,8 @@ export function StreamStage() {
     const el = scrollRef.current;
     if (!el) return;
     cancelHold();
+    virtualizerRef.current?.cancelScroll();
+    pendingTurnPrependRef.current = null;
     programmaticScrollRef.current = true;
     stickToBottomRef.current = true;
     scrollUiStore.update({ isOccludingText: false, showJumpLatest: false });
@@ -1130,7 +1125,7 @@ export function StreamStage() {
     isDraft,
     stageFindFocusNonce,
     stageTurns,
-    oldestLoadedSeq: stageView?.oldest_loaded_seq ?? 0,
+    oldestLoadedSeq: oldestSeq,
     windowStartTurnIndex,
     hasOlderHistory,
     stageContainerRef,
@@ -1165,7 +1160,6 @@ export function StreamStage() {
     loadingEarlierTurnsRef.current = false;
     setLoadingEarlierTurns(false);
     pendingTurnPrependRef.current = null;
-    exhaustedEarlierWindowRef.current = null;
     jumpEarlierAttemptedNonceRef.current = null;
     lastObservedClientHeightRef.current = scrollRef.current?.clientHeight ?? 0;
     prevWindowStartRef.current = {
@@ -1173,6 +1167,7 @@ export function StreamStage() {
       windowStart: windowStartTurnIndexRef.current,
       firstTurnKey: firstTurnKeyRef.current,
       turnCount: turnsLengthRef.current,
+      oldestSeq: oldestSeqRef.current,
     };
 
     if (!activeSessionScope) {
@@ -1264,12 +1259,13 @@ export function StreamStage() {
       windowStart: windowStartTurnIndex,
       firstTurnKey,
       turnCount: stageTurns.length,
+      oldestSeq,
     };
     const wirePrepended =
       firstTurnKey !== null &&
       prev.firstTurnKey !== null &&
       firstTurnKey !== prev.firstTurnKey &&
-      stageTurns.length > prev.turnCount;
+      (stageTurns.length > prev.turnCount || (oldestSeq > 0 && oldestSeq < prev.oldestSeq));
     if (
       !activeSessionScope ||
       prev.scope !== activeSessionScope ||
@@ -1285,12 +1281,16 @@ export function StreamStage() {
 
     // Anchor to the same turn's content, including its new top gap if it used
     // to be first. Streaming or expanding content below it must not move it.
-    const anchor = snap.anchor;
-    const anchorIndex = anchor ? rowsRef.current.findIndex((row) => row.key === anchor.key) : -1;
-    const item = virtualizerRef.current?.measurementsCache[anchorIndex];
-    const restoredTop = anchor && item?.key === anchor.key
-      ? Math.max(0, snap.prevScrollTop + getTurnContentStart(rowsRef.current[anchorIndex], item.start) - anchor.contentStart)
-      : computePrependRestoredScrollTop(snap.prevScrollTop, snap.prevScrollHeight, el.scrollHeight);
+    let restoredTop = computePrependRestoredScrollTop(snap.prevScrollTop, snap.prevScrollHeight, el.scrollHeight);
+    for (const anchor of snap.anchors) {
+      const index = rowsRef.current.findIndex((row) => row.key === anchor.key);
+      const item = virtualizerRef.current?.measurementsCache[index];
+      if (item?.key === anchor.key) {
+        const contentStart = getTurnContentStart(rowsRef.current[index], item.start);
+        restoredTop = Math.max(0, snap.prevScrollTop + contentStart - anchor.contentStart);
+        break;
+      }
+    }
     if (restoredTop !== el.scrollTop) {
       restoringPrependRef.current = true;
       el.scrollTop = restoredTop;
@@ -1304,7 +1304,7 @@ export function StreamStage() {
         restoringPrependRef.current = false;
       };
     }
-  }, [activeSessionScope, windowStartTurnIndex, firstTurnKey, stageTurns.length, syncScrollMetrics]);
+  }, [activeSessionScope, windowStartTurnIndex, firstTurnKey, stageTurns.length, oldestSeq, syncScrollMetrics]);
 
   useEffect(() => {
     if (!activeSessionScope || !pendingJumpTarget) return;
@@ -1648,7 +1648,7 @@ export function StreamStage() {
         <ScrollArea
           className="min-h-0 flex-1"
           viewportRef={scrollRef}
-          onViewportScroll={handleScroll}
+          onViewportScroll={handleViewportScroll}
           viewportStyle={scrollViewportStyle}
           onViewportTransitionEnd={onStageTransitionEnd}
           viewportClassName="pt-6 pb-[24px] pl-[24px] [overflow-anchor:none]"
@@ -1731,7 +1731,6 @@ export function StreamStage() {
                   scrollRef={scrollRef}
                   stickToBottomRef={stickToBottomRef}
                   holdActiveRef={holdActiveRef}
-                  restoringPrependRef={restoringPrependRef}
                   virtualizerRef={virtualizerRef}
                   holdViewport={holdViewport}
                   onRequestRewind={handleRequestRewind}

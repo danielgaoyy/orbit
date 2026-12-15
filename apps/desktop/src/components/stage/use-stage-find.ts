@@ -220,29 +220,37 @@ export function useStageFind({
     activeVisibleOccurrence: activeMatch?.visibleOccurrenceInTurn ?? null,
   };
 
-  const onQueryChange = useCallback((nextQuery: string) => {
+  const cancelNavigation = useCallback(() => {
+    jumpReqIdRef.current += 1;
     navSignatureRef.current = null;
+    if (highlightRafRef.current !== null) {
+      window.cancelAnimationFrame(highlightRafRef.current);
+      highlightRafRef.current = null;
+    }
+    setPaginatingSeq(null);
+  }, []);
+
+  const onQueryChange = useCallback((nextQuery: string) => {
+    cancelNavigation();
     setQuery(nextQuery);
     setActiveKey(null);
-  }, []);
+  }, [cancelNavigation]);
 
   const onStep = useCallback(
     (delta: 1 | -1) => {
       const nextIdx = stepStageFindIndex(activeIndex, matches.length, delta);
       if (nextIdx < 0) return;
-      navSignatureRef.current = null;
+      cancelNavigation();
       setActiveKey(matches[nextIdx].key);
     },
-    [activeIndex, matches],
+    [activeIndex, matches, cancelNavigation],
   );
 
   const onClose = useCallback(() => {
-    jumpReqIdRef.current += 1;
     remoteReqIdRef.current += 1;
-    navSignatureRef.current = null;
+    cancelNavigation();
     setOpen(false);
     setRemoteLoading(false);
-    setPaginatingSeq(null);
     clearStageFindHighlights();
     const prev = previousFocusRef.current;
     previousFocusRef.current = null;
@@ -253,7 +261,7 @@ export function useStageFind({
         stageContainerRef.current?.focus({ preventScroll: true });
       }
     });
-  }, [stageContainerRef]);
+  }, [stageContainerRef, cancelNavigation]);
 
   const lastHighlightRepaintAtRef = useRef(0);
   const trailingHighlightTimerRef = useRef<number | null>(null);
@@ -289,16 +297,14 @@ export function useStageFind({
   }, [contentRef]);
 
   const resetForSessionChange = useCallback(() => {
-    jumpReqIdRef.current += 1;
     remoteReqIdRef.current += 1;
-    navSignatureRef.current = null;
+    cancelNavigation();
     setOpen(false);
     setRemoteLoading(false);
-    setPaginatingSeq(null);
     setRemoteResult({ scope: "", query: "", hits: [] });
     setActiveKey(null);
     clearStageFindHighlights();
-  }, []);
+  }, [cancelNavigation]);
 
   // Navigate to active match (auto-paginating older history if unloaded) & paint highlights
   useEffect(() => {
@@ -313,6 +319,7 @@ export function useStageFind({
       return;
     }
     if (!activeMatch || !activeSessionScope) {
+      cancelNavigation();
       applyStageFindHighlights(contentRef.current, trimmed, null, null);
       return;
     }
@@ -328,6 +335,7 @@ export function useStageFind({
       return;
     }
 
+    cancelNavigation();
     navSignatureRef.current = navSig;
     const needsPagination = doesMatchRequireOlderHistoryPagination(
       activeMatch,
@@ -338,7 +346,7 @@ export function useStageFind({
 
     if (needsPagination && selectedHostId && selectedAgentId) {
       interruptFollow();
-      const reqId = (jumpReqIdRef.current += 1);
+      const reqId = jumpReqIdRef.current;
       const targetSeq = activeMatch.seq;
       setPaginatingSeq(targetSeq);
       const hostId = selectedHostId;
@@ -357,7 +365,7 @@ export function useStageFind({
           if (jumpReqIdRef.current !== reqId || activeSessionScopeRef.current !== scope) {
             return;
           }
-          if (finalMatch.index >= 0) {
+          if (finalMatch.exact) {
             const idx = finalMatch.index;
             jumpToTurnRef.current?.({ index: idx, align: "center", behavior: "auto" });
             window.requestAnimationFrame(() => {
@@ -416,12 +424,14 @@ export function useStageFind({
     jumpToTurnRef,
     activeSessionScopeRef,
     interruptFollow,
+    cancelNavigation,
     paginateUntilSeqLoaded,
     syncScrollMetrics,
   ]);
 
   useEffect(() => {
     return () => {
+      jumpReqIdRef.current += 1;
       clearStageFindHighlights();
       if (highlightRafRef.current !== null) {
         window.cancelAnimationFrame(highlightRafRef.current);

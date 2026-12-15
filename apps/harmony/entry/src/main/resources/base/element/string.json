@@ -833,6 +833,10 @@
       "value": "Autonomous goal objective…"
     },
     {
+      "name": "automations_ph_log_regex",
+      "value": "Log match pattern (required)"
+    },
+    {
       "name": "automations_ph_max",
       "value": "Max"
     },
@@ -3517,8 +3521,16 @@
       "value": "Peer · %s"
     },
     {
+      "name": "peer_message_failed",
+      "value": "Could not send message"
+    },
+    {
       "name": "peer_message_placeholder",
       "value": "Message peer…"
+    },
+    {
+      "name": "peer_message_sent",
+      "value": "Message sent"
     },
     {
       "name": "peers_empty_notice",
@@ -4423,6 +4435,10 @@
     {
       "name": "settings_remove_host_title",
       "value": "Remove %s?"
+    },
+    {
+      "name": "settings_request_notification_permission",
+      "value": "Enable system notifications"
     },
     {
       "name": "settings_risk_low",

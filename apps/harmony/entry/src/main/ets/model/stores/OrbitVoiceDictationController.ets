@@ -74,6 +74,9 @@ export class OrbitVoiceDictationController {
       this.finish();
       return;
     }
+    if (this.voiceInput.isActive()) {
+      return;
+    }
     const originHostId = this.host.getSelectedHostId();
     const originAgentId = this.host.getSelectedAgentId();
     const originScopeKey = this.host.getActiveDraftScopeKey();
@@ -197,7 +200,7 @@ export class OrbitVoiceDictationController {
   }
 
   public stopOnBackground(): void {
-    if (this.isVoiceRecording || this.voiceTimerId !== -1 || this.voiceInterimTranscript.length > 0) {
+    if (this.isActive()) {
       this.cancel(false);
     }
   }

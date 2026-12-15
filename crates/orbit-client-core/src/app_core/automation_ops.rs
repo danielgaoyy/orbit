@@ -32,22 +32,61 @@ impl OrbitAppCore {
         target: ScheduleTarget,
         max_runs: Option<u32>,
     ) {
-        let mesh_scope = MeshScope::new(self.active_mesh_id(), Vec::<String>::new());
         self.dispatch_wire_queued(
             host_id,
-            WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
-                request_id: Uuid::new_v4(),
+            self.create_schedule_message(
+                Uuid::new_v4(),
                 name,
                 cron_expr,
                 timezone,
                 prompt,
                 target,
                 max_runs,
-                expires_at: None,
-                created_by_agent: None,
-                mesh_scope,
-            })),
+            ),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_schedule_confirmed(
+        &self,
+        host_id: &str,
+        name: String,
+        cron_expr: String,
+        timezone: Option<String>,
+        prompt: String,
+        target: ScheduleTarget,
+        max_runs: Option<u32>,
+    ) -> Result<orbit_protocol::ScheduleSpec, String> {
+        host_rpc_match!(
+            self, host_id, 15, "create_schedule",
+            |request_id| self.create_schedule_message(request_id, name, cron_expr, timezone, prompt, target, max_runs),
+            ScheduleCreated { schedule } => *schedule
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_schedule_message(
+        &self,
+        request_id: Uuid,
+        name: String,
+        cron_expr: String,
+        timezone: Option<String>,
+        prompt: String,
+        target: ScheduleTarget,
+        max_runs: Option<u32>,
+    ) -> WireMessage {
+        WireMessage::CreateSchedule(Box::new(orbit_protocol::CreateScheduleRequest {
+            request_id,
+            name,
+            cron_expr,
+            timezone,
+            prompt,
+            target,
+            max_runs,
+            expires_at: None,
+            created_by_agent: None,
+            mesh_scope: MeshScope::new(self.active_mesh_id(), Vec::<String>::new()),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]

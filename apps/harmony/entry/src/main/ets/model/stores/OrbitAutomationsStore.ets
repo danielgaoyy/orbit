@@ -162,14 +162,14 @@ export class OrbitAutomationsStore {
     }
   }
 
-  public createScopedSchedule(
+  public async createScopedSchedule(
     hostId: string,
     cwd: string,
     name: string,
     cronExpr: string,
     prompt: string,
     useWorktree: boolean
-  ): boolean {
+  ): Promise<boolean> {
     const bridge = this.host.getBridge();
     const cleanHost = hostId.trim();
     const cleanName = name.trim();
@@ -195,7 +195,7 @@ export class OrbitAutomationsStore {
       max_runs: null
     };
     try {
-      bridge.createScheduleJson(JSON.stringify(payload));
+      await bridge.createScheduleConfirmedJson(JSON.stringify(payload));
       bridge.refreshHost(cleanHost);
       this.host.reloadHostAsync(cleanHost);
       this.host.showToastResource($r('app.string.automations_toast_schedule_created', cleanName), false);
@@ -457,7 +457,11 @@ export class OrbitAutomationsStore {
     const cleanHost = hostId.trim();
     const cleanAgent = agentId !== null ? agentId.trim() : '';
     const cleanName = name.trim();
-    const cleanTarget = target.trim();
+    const cleanTarget = kind === 'log_file_tail' ? nonBlankPath(target) : target.trim();
+    if (kind === 'log_file_tail' && (pattern === null || pattern.trim().length === 0)) {
+      this.host.showToastResource($r('app.string.automations_ph_log_regex'), true);
+      return false;
+    }
     if (
       bridge === null ||
       cleanHost.length === 0 ||
@@ -483,6 +487,7 @@ export class OrbitAutomationsStore {
           : (kind === 'log_file_tail'
             ? { kind: 'log_file_tail', path: cleanTarget, pattern: pattern }
             : { kind: 'command_stream', command: cleanTarget, pattern: pattern }),
+        parse_command_line: kind === 'command_stream',
         expires_in_secs: 3600
       };
       await bridge.createMonitorJson(JSON.stringify(req));
@@ -542,7 +547,7 @@ export class OrbitAutomationsStore {
       const step: DagStepSpecDto = {
         step_id: 'step_1',
         name: cleanName,
-        prompt: cleanPrompt,
+        prompt_template: cleanPrompt,
         depends_on: []
       };
       const req: StartDagWorkflowRequestDto = {

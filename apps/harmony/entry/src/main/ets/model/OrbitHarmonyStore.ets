@@ -111,6 +111,7 @@ import {
   ProviderModelSpecDto,
   ProviderSubagentDescriptorDto,
   PushPreferencesDto,
+  PushPreferenceField,
   QueuedPromptDto,
   QueuedPromptItem,
   QuotedDiffSnippet,
@@ -1536,7 +1537,7 @@ export class OrbitHarmonyStore {
     this.composerOverlayDismisser = visible ? dismisser : null;
   }
 
-  public registerFileViewerBackHandler(handler: (() => boolean) | null): void {
+  public registerFileViewerBackHandler(handler: () => boolean): void {
     this.fileViewerBackHandler = handler;
   }
 
@@ -3102,6 +3103,12 @@ export class OrbitHarmonyStore {
     this.prefsStore.bindTestBackend(backend);
     this.draftPrefsLoaded = false;
     this.loadDraftPrefsFromDisk();
+  }
+
+  public unbindAbilityContext(ctx: common.Context): void {
+    if (this.abilityContext === ctx) {
+      this.abilityContext = undefined;
+    }
   }
 
   public bindContext(ctx: common.Context): void {
@@ -12611,8 +12618,16 @@ export class OrbitHarmonyStore {
     await this.cloudSyncStore.syncPushTokenToAllHosts(force);
   }
 
-  public async updatePushPreferences(nextPrefs: PushPreferencesDto): Promise<void> {
-    await this.cloudSyncStore.updatePushPreferences(nextPrefs);
+  public async loadPushPreferencesScoped(hostId: string): Promise<PushPreferencesDto> {
+    return await this.cloudSyncStore.loadPushPreferencesScoped(hostId);
+  }
+
+  public async updatePushPreferences(
+    hostId: string,
+    field: PushPreferenceField,
+    value: boolean
+  ): Promise<PushPreferencesDto> {
+    return await this.cloudSyncStore.updatePushPreferences(hostId, field, value);
   }
 
   public async sendTestPushNotificationScoped(
@@ -12643,6 +12658,10 @@ export class OrbitHarmonyStore {
 
   public async probeNotificationPermission(): Promise<void> {
     await this.cloudSyncStore.probeNotificationPermission();
+  }
+
+  public async requestNotificationPermission(context: common.Context | undefined): Promise<void> {
+    await this.cloudSyncStore.requestNotificationPermission(context);
   }
 
   public async configurePushAndNotifications(context: common.Context | undefined): Promise<void> {
@@ -14175,8 +14194,8 @@ export class OrbitHarmonyStore {
     this.cloudSyncStore.scanDeviceLinkQr(context);
   }
 
-  public async setCloudSyncManualPassphraseMode(requireManual: boolean): Promise<void> {
-    await this.cloudSyncStore.setCloudSyncManualPassphraseMode(requireManual);
+  public async setCloudSyncUnlockMode(passphrase: string | null): Promise<boolean> {
+    return await this.cloudSyncStore.setCloudSyncUnlockMode(passphrase);
   }
 
   public async startGithubDeviceFlow(): Promise<void> {
@@ -14312,7 +14331,11 @@ export class OrbitHarmonyStore {
     pattern: string | null
   ): Promise<boolean> {
     const cleanName = name.trim();
-    const cleanTarget = target.trim();
+    const cleanTarget = kind === 'log_file_tail' ? nonBlankPath(target) : target.trim();
+    if (kind === 'log_file_tail' && (pattern === null || pattern.trim().length === 0)) {
+      this.showToastResource($r('app.string.automations_ph_log_regex'), true);
+      return false;
+    }
     if (
       this.bridge === null ||
       this.selectedHostId.length === 0 ||
@@ -14340,6 +14363,7 @@ export class OrbitHarmonyStore {
           : (kind === 'log_file_tail'
             ? { kind: 'log_file_tail', path: cleanTarget, pattern: pattern }
             : { kind: 'command_stream', command: cleanTarget, pattern: pattern }),
+        parse_command_line: kind === 'command_stream',
         expires_in_secs: 3600
       };
       await this.bridge.createMonitorJson(JSON.stringify(req));
@@ -14377,7 +14401,7 @@ export class OrbitHarmonyStore {
       const step: DagStepSpecDto = {
         step_id: 'step_1',
         name: cleanName,
-        prompt: cleanPrompt,
+        prompt_template: cleanPrompt,
         depends_on: []
       };
       const req: StartDagWorkflowRequestDto = {
@@ -15691,8 +15715,8 @@ export class OrbitHarmonyStore {
     );
   }
 
-  public steerScopedAgent(hostId: string, agentId: string, prompt: string): boolean {
-    return this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
+  public async steerScopedAgent(hostId: string, agentId: string, prompt: string): Promise<void> {
+    await this.subagentCrewStore.steerScopedAgent(hostId, agentId, prompt);
   }
 
   public archiveScopedSubagent(
@@ -15720,15 +15744,15 @@ export class OrbitHarmonyStore {
     return await this.automationsStore.loadScopedAutomations(hostId, refreshHostDetail);
   }
 
-  public createScopedSchedule(
+  public async createScopedSchedule(
     hostId: string,
     cwd: string,
     name: string,
     cronExpr: string,
     prompt: string,
     useWorktree: boolean
-  ): boolean {
-    return this.automationsStore.createScopedSchedule(hostId, cwd, name, cronExpr, prompt, useWorktree);
+  ): Promise<boolean> {
+    return await this.automationsStore.createScopedSchedule(hostId, cwd, name, cronExpr, prompt, useWorktree);
   }
 
   public pauseScopedSchedule(hostId: string, scheduleId: string): void {

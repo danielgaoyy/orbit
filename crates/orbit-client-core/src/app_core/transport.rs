@@ -2328,7 +2328,15 @@ impl OrbitAppCore {
     /// reconnect timers, and idle keepalive pings, then flushes queued replica writes and runs a
     /// passive SQLite WAL checkpoint without dropping active Noise E2EE sessions.
     pub fn on_app_background(&self) {
+        self.mark_app_background();
+        self.flush_mobile_replica();
+    }
+
+    pub fn mark_app_background(&self) {
         self.app_in_background.store(true, Ordering::Release);
+    }
+
+    pub fn flush_mobile_replica(&self) {
         self.replica_writer.flush_sync();
         let _ = self.store.checkpoint_passive();
     }

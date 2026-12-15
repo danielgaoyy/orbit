@@ -132,7 +132,7 @@ export class OrbitVoiceInputController {
   private sessionCounter: number = 0;
 
   public isActive(): boolean {
-    return this.isListening;
+    return this.isStarting || this.isListening;
   }
 
   private activeCallbacks: OrbitVoiceCallbacks | null = null;

@@ -5,7 +5,7 @@ import {
 } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
-import { PushPreferencesDto, normalizeModeSlug } from '../../model/OrbitTypes';
+import { PushPreferenceField, PushPreferencesDto, normalizeModeSlug } from '../../model/OrbitTypes';
 import {
   ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
@@ -768,6 +768,9 @@ export struct OrbitSettingsNotificationsPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private visibleEpoch: number = 1;
+  @Local private preferences: PushPreferencesDto = this.store.getPushPreferencesForHost(this.resolvedHostId());
+  @Local private pushBusy: boolean = false;
+  @Local private permissionBusy: boolean = false;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
 
@@ -805,7 +808,7 @@ export struct OrbitSettingsNotificationsPage {
     this.pageMounted = true;
     this.pageVisible = true;
     this.visibleEpoch += 1;
-    this.store.probeNotificationPermission();
+    this.refreshNotifications();
   }
 
   aboutToDisappear(): void {
@@ -814,26 +817,70 @@ export struct OrbitSettingsNotificationsPage {
     this.visibleEpoch += 1;
   }
 
-  private updatePushPrefField(binding: OrbitSettingsControlBinding, field: string, nextVal: boolean): void {
-    if (!this.isActionBindingActive(binding)) {
+  private refreshNotifications(): void {
+    void this.store.probeNotificationPermission();
+    const binding = this.pushPrefBindings[0];
+    this.preferences = this.store.getPushPreferencesForHost(binding.hostId);
+    this.pushBusy = true;
+    this.store.loadPushPreferencesScoped(binding.hostId).then((prefs: PushPreferencesDto): void => {
+      if (this.isActionBindingActive(binding)) {
+        this.preferences = prefs;
+      }
+    }).catch((_err: Error): void => {
+      // Keep the cached preferences visible when the host is offline.
+    }).finally((): void => {
+      if (this.isActionBindingActive(binding)) {
+        this.pushBusy = false;
+      }
+    });
+  }
+
+  @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
+  onHostChanged(): void {
+    if (this.pageVisible) {
+      this.refreshNotifications();
+    }
+  }
+
+  private async updatePushPrefField(
+    binding: OrbitSettingsControlBinding,
+    field: PushPreferenceField,
+    nextVal: boolean
+  ): Promise<void> {
+    if (!this.isActionBindingActive(binding) || this.pushBusy) {
       return;
     }
-    const cur = this.store.pushPrefs;
-    const updated: PushPreferencesDto = {
-      enabled: field === 'enabled' ? nextVal : cur.enabled,
-      notify_permission_required: field === 'permissions' ? nextVal : cur.notify_permission_required,
-      notify_turn_completed: field === 'turns' ? nextVal : cur.notify_turn_completed,
-      notify_agent_error: field === 'errors' ? nextVal : cur.notify_agent_error,
-      notify_goal_finished: field === 'goals' ? nextVal : cur.notify_goal_finished,
-      notify_timer_fired: field === 'timers' ? nextVal : cur.notify_timer_fired,
-      include_message_preview: field === 'preview' ? nextVal : cur.include_message_preview
-    };
-    // `store.updatePushPreferences` triggers a selection haptic when syncing to a selected host;
-    // only emit here in local-only mode so toggles never double-buzz.
-    if (this.store.selectedHostId.trim().length === 0) {
-      this.store.triggerHapticPreset('selection');
+    this.pushBusy = true;
+    try {
+      const prefs = await this.store.updatePushPreferences(binding.hostId, field, nextVal);
+      if (this.isActionBindingActive(binding)) {
+        this.preferences = prefs;
+        this.store.triggerHapticPreset('selection');
+        if (field === 'enabled' && nextVal && !this.store.notificationsEnabled) {
+          await this.enableSystemNotifications();
+        }
+      }
+    } catch (err) {
+      if (this.isActionBindingActive(binding)) {
+        this.store.showToast((err as Error).message || 'Failed to update push preferences', true);
+      }
+    } finally {
+      if (this.isActionBindingActive(binding)) {
+        this.pushBusy = false;
+      }
     }
-    this.store.updatePushPreferences(updated);
+  }
+
+  private async enableSystemNotifications(): Promise<void> {
+    if (this.permissionBusy) {
+      return;
+    }
+    this.permissionBusy = true;
+    try {
+      await this.store.requestNotificationPermission(this.getUIContext().getHostContext());
+    } finally {
+      this.permissionBusy = false;
+    }
   }
 
   build() {
@@ -847,6 +894,14 @@ export struct OrbitSettingsNotificationsPage {
             })
           }
 
+          if (this.preferences.enabled && !this.store.notificationsEnabled) {
+            ListItem() {
+              Button($r('app.string.settings_request_notification_permission'))
+                .enabled(!this.permissionBusy)
+                .onClick((): void => { void this.enableSystemNotifications(); })
+            }
+          }
+
           ForEach(
             this.pushPrefBindings,
             (binding: OrbitSettingsControlBinding): void => {
@@ -854,14 +909,14 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.settings_push_master_switch'),
-                    isOn: this.store.pushPrefs.enabled,
-                    isInteractive: true,
+                    isOn: this.preferences.enabled,
+                    isInteractive: !this.pushBusy,
                     isMaster: true,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.enabled) {
+                      if (val !== this.preferences.enabled) {
                         this.updatePushPrefField(binding, 'enabled', val);
                       }
                     }
@@ -871,13 +926,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.push_pref_permissions'),
-                    isOn: this.store.pushPrefs.notify_permission_required,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.notify_permission_required,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.notify_permission_required) {
+                      if (val !== this.preferences.notify_permission_required) {
                         this.updatePushPrefField(binding, 'permissions', val);
                       }
                     }
@@ -887,13 +942,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.push_pref_turns'),
-                    isOn: this.store.pushPrefs.notify_turn_completed,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.notify_turn_completed,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.notify_turn_completed) {
+                      if (val !== this.preferences.notify_turn_completed) {
                         this.updatePushPrefField(binding, 'turns', val);
                       }
                     }
@@ -903,13 +958,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.push_pref_errors'),
-                    isOn: this.store.pushPrefs.notify_agent_error,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.notify_agent_error,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.notify_agent_error) {
+                      if (val !== this.preferences.notify_agent_error) {
                         this.updatePushPrefField(binding, 'errors', val);
                       }
                     }
@@ -919,13 +974,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.push_pref_goals'),
-                    isOn: this.store.pushPrefs.notify_goal_finished,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.notify_goal_finished,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.notify_goal_finished) {
+                      if (val !== this.preferences.notify_goal_finished) {
                         this.updatePushPrefField(binding, 'goals', val);
                       }
                     }
@@ -935,13 +990,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.settings_push_pref_timers'),
-                    isOn: this.store.pushPrefs.notify_timer_fired,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.notify_timer_fired,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.notify_timer_fired) {
+                      if (val !== this.preferences.notify_timer_fired) {
                         this.updatePushPrefField(binding, 'timers', val);
                       }
                     }
@@ -951,13 +1006,13 @@ export struct OrbitSettingsNotificationsPage {
                 ListItem() {
                   OrbitSettingsSwitchRow({
                     label: $r('app.string.push_pref_preview'),
-                    isOn: this.store.pushPrefs.include_message_preview,
-                    isInteractive: this.store.pushPrefs.enabled,
+                    isOn: this.preferences.include_message_preview,
+                    isInteractive: this.preferences.enabled && !this.pushBusy,
                     onToggle: (val: boolean): void => {
                       if (!this.isActionBindingActive(binding)) {
                         return;
                       }
-                      if (val !== this.store.pushPrefs.include_message_preview) {
+                      if (val !== this.preferences.include_message_preview) {
                         this.updatePushPrefField(binding, 'preview', val);
                       }
                     }
@@ -1002,7 +1057,7 @@ export struct OrbitSettingsNotificationsPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
-        this.store.probeNotificationPermission();
+        this.refreshNotifications();
       }
     })
     .onHidden((): void => {

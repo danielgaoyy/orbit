@@ -490,12 +490,6 @@ export struct OrbitScopedFileViewerTabView {
       };
       this.registeredBackHandler = handler;
       this.store.registerFileViewerBackHandler(handler);
-    } else {
-      this.registeredBackHandler = null;
-      if (this.registeredBackHandler !== null) {
-      this.store.clearFileViewerBackHandler(this.registeredBackHandler);
-      this.registeredBackHandler = null;
-    }
     }
     void this.loadFile();
   }
@@ -505,7 +499,10 @@ export struct OrbitScopedFileViewerTabView {
     this.loadSeq += 1;
     this.clearFocusScrollTimer();
     this.clearHighlightTimer();
-    this.store.registerFileViewerBackHandler(null);
+    if (this.registeredBackHandler !== null) {
+      this.store.clearFileViewerBackHandler(this.registeredBackHandler);
+      this.registeredBackHandler = null;
+    }
   }
 
   @Monitor('tab', 'scopeKey')

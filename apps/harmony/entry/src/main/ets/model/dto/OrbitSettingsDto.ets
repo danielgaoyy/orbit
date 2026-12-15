@@ -177,6 +177,25 @@ export interface PushPreferencesDto {
   include_message_preview: boolean;
 }
 
+export type PushPreferenceField = 'enabled' | 'permissions' | 'turns' | 'errors' | 'goals' | 'timers' | 'preview';
+
+export interface HostPushPreferencesDto extends PushPreferencesDto {
+  quiet_hours_enabled: boolean;
+  quiet_start_hour: number;
+  quiet_end_hour: number;
+  push_gateway_url?: string;
+  has_gateway_auth_token: boolean;
+}
+
+export interface PushDevicesSnapshotDto {
+  preferences: HostPushPreferencesDto;
+}
+
+export interface UpdatePushPreferencesRequestDto {
+  preferences: HostPushPreferencesDto;
+  keep_existing_gateway_token: boolean;
+}
+
 export interface RouterHostCapabilitiesDto {
   host_id: string;
   host_name: string;

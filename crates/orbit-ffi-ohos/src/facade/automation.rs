@@ -7,37 +7,15 @@ use orbit_client_core::contract::{
     CancelWorkflowRunRequest, ControlGoalRunRequest, StartDagWorkflowRequest, StartGoalRunRequest,
     StartMonitorWatchRequest, StopMonitorWatchRequest, UpdateGoalRunRequest,
 };
-use orbit_protocol::{ScheduleNewAgentConfig, ScheduleTarget};
+use orbit_protocol::{MonitorKind, ScheduleNewAgentConfig, ScheduleTarget};
 
 impl OhosCoreFacade {
     // --- Automations: Schedules, Conditional Timers, Goals, Monitors & Workflows ---
 
     pub fn create_schedule_json(&self, req_json: &str) -> Result<(), String> {
-        let payload: OhosCreateSchedulePayload =
+        let mut payload: OhosCreateSchedulePayload =
             from_json_ctx(req_json, "create schedule payload")?;
-        let target = match opt_trimmed(payload.existing_agent_id) {
-            Some(agent_id) => ScheduleTarget::ExistingAgent { agent_id },
-            None => ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
-                cwd: if payload.cwd.trim().is_empty() {
-                    "~".to_string()
-                } else {
-                    payload.cwd
-                },
-                workspace_id: payload.workspace_id,
-                provider: parse_provider_str(&payload.provider),
-                acp_agent_id: payload.acp_agent_id,
-                model: payload.model,
-                effort: parse_effort_opt(payload.effort.as_deref()),
-                fast_mode: payload.fast_mode,
-                mode: parse_mode_str(&payload.mode),
-                mode_exact: true,
-                profile_id: None,
-                worktree: payload.worktree,
-                base_ref: payload.base_ref,
-                archive_on_finish: payload.archive_on_finish,
-                background: payload.background,
-            }),
-        };
+        let target = schedule_target(&mut payload);
         self.inner.create_schedule(
             &payload.host_id,
             payload.name,
@@ -48,6 +26,21 @@ impl OhosCoreFacade {
             payload.max_runs,
         );
         Ok(())
+    }
+
+    pub fn create_schedule_confirmed_json(&self, req_json: &str) -> Result<String, String> {
+        let mut payload: OhosCreateSchedulePayload =
+            from_json_ctx(req_json, "create schedule payload")?;
+        let target = schedule_target(&mut payload);
+        self.rpc_json(self.inner.create_schedule_confirmed(
+            &payload.host_id,
+            payload.name,
+            payload.cron_expr,
+            payload.timezone,
+            payload.prompt,
+            target,
+            payload.max_runs,
+        ))
     }
 
     pub fn update_schedule_json(&self, req_json: &str) -> Result<(), String> {
@@ -108,10 +101,13 @@ impl OhosCoreFacade {
             |req| self.inner.cancel_workflow_run_on_host(req);
         pub fn start_goal_json(&self, req_json: String): StartGoalRunRequest =>
             |req| self.inner.start_goal_run_on_host(req);
-        pub fn create_monitor_json(&self, req_json: String): StartMonitorWatchRequest =>
-            |req| self.inner.start_monitor_watch_on_host(req);
         pub fn start_workflow_json(&self, req_json: String): StartDagWorkflowRequest =>
             |req| self.inner.start_dag_workflow_on_host(req);
+    }
+
+    pub fn create_monitor_json(&self, req_json: String) -> Result<String, String> {
+        let req = parse_monitor_request(&req_json)?;
+        self.rpc_json(self.inner.start_monitor_watch_on_host(req))
     }
 
     pub fn create_timer_json(
@@ -129,5 +125,106 @@ impl OhosCoreFacade {
             prompt,
             from_json(&condition_json)?,
         ))
+    }
+}
+
+fn schedule_target(payload: &mut OhosCreateSchedulePayload) -> ScheduleTarget {
+    match opt_trimmed(payload.existing_agent_id.take()) {
+        Some(agent_id) => ScheduleTarget::ExistingAgent { agent_id },
+        None => ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
+            cwd: if payload.cwd.trim().is_empty() {
+                "~".to_string()
+            } else {
+                std::mem::take(&mut payload.cwd)
+            },
+            workspace_id: payload.workspace_id.take(),
+            provider: parse_provider_str(&payload.provider),
+            acp_agent_id: payload.acp_agent_id.take(),
+            model: payload.model.take(),
+            effort: parse_effort_opt(payload.effort.as_deref()),
+            fast_mode: payload.fast_mode,
+            mode: parse_mode_str(&payload.mode),
+            mode_exact: true,
+            profile_id: None,
+            worktree: payload.worktree,
+            base_ref: payload.base_ref.take(),
+            archive_on_finish: payload.archive_on_finish,
+            background: payload.background,
+        }),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MonitorRequest {
+    #[serde(flatten)]
+    request: StartMonitorWatchRequest,
+    #[serde(default)]
+    parse_command_line: bool,
+}
+
+fn parse_monitor_request(json: &str) -> Result<StartMonitorWatchRequest, String> {
+    let MonitorRequest {
+        mut request,
+        parse_command_line,
+    } = from_json(json)?;
+    if parse_command_line
+        && let MonitorKind::CommandStream { command, args, .. } = &mut request.kind
+    {
+        let mut words = shell_words::split(command)
+            .map_err(|err| format!("Invalid monitor command: {err}"))?
+            .into_iter();
+        let executable = words
+            .next()
+            .filter(|word| !word.is_empty())
+            .ok_or_else(|| "Monitor command is required".to_string())?;
+        *command = executable;
+        *args = words.collect();
+    }
+    Ok(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_command_line_preserves_quoted_arguments() -> Result<(), String> {
+        let json = serde_json::json!({
+            "host_id": "host",
+            "agent_id": "agent",
+            "name": "Build log",
+            "kind": {"kind": "command_stream", "command": "tail -f 'my build.log'"},
+            "parse_command_line": true
+        });
+        let request = parse_monitor_request(&json.to_string())?;
+        assert_eq!(
+            request.kind,
+            MonitorKind::CommandStream {
+                command: "tail".to_string(),
+                args: vec!["-f".to_string(), "my build.log".to_string()],
+                pattern: None
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_rpc_keeps_explicit_executable_and_arguments() -> Result<(), String> {
+        let json = serde_json::json!({
+            "host_id": "host",
+            "agent_id": "agent",
+            "name": "Build log",
+            "kind": {"kind": "command_stream", "command": "/my tools/tail", "args": ["my file.log"]}
+        });
+        let request = parse_monitor_request(&json.to_string())?;
+        assert_eq!(
+            request.kind,
+            MonitorKind::CommandStream {
+                command: "/my tools/tail".to_string(),
+                args: vec!["my file.log".to_string()],
+                pattern: None
+            }
+        );
+        Ok(())
     }
 }

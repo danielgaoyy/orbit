@@ -2688,6 +2688,7 @@ dependencies = [
  "orbit-store",
  "serde",
  "serde_json",
+ "shell-words",
  "tokio",
  "zeroize",
 ]

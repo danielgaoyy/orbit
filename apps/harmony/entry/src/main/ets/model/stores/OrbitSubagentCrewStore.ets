@@ -1296,30 +1296,21 @@ export class OrbitSubagentCrewStore {
     }
   }
 
-  public steerScopedAgent(hostId: string, agentId: string, prompt: string): boolean {
+  public async steerScopedAgent(hostId: string, agentId: string, prompt: string): Promise<void> {
     const bridge = this.host.getBridge();
     const cleanHost = hostId.trim();
     const cleanAgent = agentId.trim();
     const cleanPrompt = prompt.trim();
     if (bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanPrompt.length === 0) {
-      return false;
+      throw new Error('Select a peer session first');
     }
-    try {
-      bridge.sendPromptWithMeta(cleanHost, cleanAgent, cleanPrompt, cleanPrompt, null);
-      this.host.showToast('Sent steer message', false);
-      const stageStore = this.host.getStageStore();
-      const sess = stageStore.getSession(cleanHost, cleanAgent);
-      if (sess !== null) {
-        stageStore.fetchIncremental(sess, 24).catch((_e: Object): void => {
-          // Best-effort refresh
-        });
-      }
-      this.host.triggerHapticPreset('action');
-      return true;
-    } catch (err) {
-      orbitLogWarn('OrbitStore', 'steerScopedAgent failed', err as Object);
-      this.host.showToast((err as Error).message || 'Steer failed', true);
-      return false;
+    await bridge.sendPromptWithMeta(cleanHost, cleanAgent, cleanPrompt, cleanPrompt, null);
+    const stageStore = this.host.getStageStore();
+    const sess = stageStore.getSession(cleanHost, cleanAgent);
+    if (sess !== null) {
+      stageStore.fetchIncremental(sess, 24).catch((_e: Object): void => {
+        // Best-effort refresh
+      });
     }
   }
 

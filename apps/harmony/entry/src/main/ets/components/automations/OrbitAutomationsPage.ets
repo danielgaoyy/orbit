@@ -1131,7 +1131,7 @@ export struct OrbitAutomationsPage {
     this.openCreate('schedule');
   }
 
-  private submitScheduleCreate(): void {
+  private async submitScheduleCreate(): Promise<void> {
     const targetKey = this.currentTargetKey();
     const lockKey = this.submitLockKey('schedule');
     const token = this.store.acquireAutomationSubmitToken(lockKey);
@@ -1148,7 +1148,7 @@ export struct OrbitAutomationsPage {
     this.syncSubmittingFlagsForCurrentTarget();
     try {
       dismissHarmonyKeyboard(this.getUIContext());
-      const ok = this.store.createScopedSchedule(hostId, cwd, name, cron, prompt, worktree);
+      const ok = await this.store.createScopedSchedule(hostId, cwd, name, cron, prompt, worktree);
       if (!ok) {
         return;
       }
@@ -1365,7 +1365,7 @@ export struct OrbitAutomationsPage {
 
   private submitActiveCreateForm(): void {
     if (this.createKind === 'schedule') {
-      this.submitScheduleCreate();
+      void this.submitScheduleCreate();
     } else if (this.createKind === 'timer') {
       void this.submitTimerCreate();
     } else if (this.createKind === 'goal') {
@@ -3358,7 +3358,12 @@ export struct OrbitAutomationsPage {
             })
 
           if (this.draftMonitorKind !== 'http_health') {
-            TextInput({ placeholder: $r('app.string.automations_ph_regex'), text: this.draftMonitorPattern })
+            TextInput({
+              placeholder: this.draftMonitorKind === 'log_file_tail'
+                ? $r('app.string.automations_ph_log_regex')
+                : $r('app.string.automations_ph_regex'),
+              text: this.draftMonitorPattern
+            })
               .attributeModifier(this.inputMonoRecessed)
               .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .borderRadius(OrbitTokens.RADIUS_MD)

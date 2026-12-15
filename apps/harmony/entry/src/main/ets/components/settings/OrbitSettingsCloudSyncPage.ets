@@ -61,6 +61,7 @@ export struct OrbitSettingsCloudSyncPage {
   private autoRevalidate: OrbitAutoRevalidateController | null = null;
   @Local private cloudTokenDraft: string = '';
   @Local private cloudPassphraseDraft: string = '';
+  @Local private editingManualPassphrase: boolean = false;
   @Local private deviceLinkUriDraft: string = '';
   @Local private showDeviceLinkQr: boolean = false;
   @Local private showAdvancedPat: boolean = false;
@@ -119,6 +120,7 @@ export struct OrbitSettingsCloudSyncPage {
     this.autoRevalidate = null;
     this.cloudTokenDraft = '';
     this.cloudPassphraseDraft = '';
+    this.editingManualPassphrase = false;
     this.deviceLinkUriDraft = '';
   }
 
@@ -225,6 +227,114 @@ export struct OrbitSettingsCloudSyncPage {
         }
       }
     });
+  }
+
+  @Builder
+  cloudPassphraseForm(ctrl: OrbitSettingsControlBinding, enrolling: boolean) {
+    Column({ space: OrbitTokens.SPACE_SM }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        Text($r('app.string.settings_sync_passphrase_title'))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .layoutWeight(1)
+        Button($r('app.string.settings_sync_generate'), {
+          type: ButtonType.Capsule,
+          controlSize: ControlSize.SMALL,
+          stateEffect: true
+        })
+          .attributeModifier(
+            orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
+          )
+          .labelStyle({
+            maxLines: 1,
+            overflow: TextOverflow.Ellipsis,
+            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
+          })
+          .controlSize(ControlSize.SMALL)
+          .fontSize(OrbitTokens.FONT_META)
+          .height(OrbitTokens.CONTROL_PILL_SM)
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
+          .flexShrink(0)
+          .accessibilityText($r('app.string.settings_sync_generate'))
+          .onClick((): void => {
+            if (!this.isSyncControlActive(ctrl)) {
+              return;
+            }
+            const generated = this.store.generateCloudSyncPassphrase();
+            if (generated.length > 0 && this.isSyncControlActive(ctrl)) {
+              this.cloudPassphraseDraft = generated;
+              this.store.copyToClipboard(generated);
+            }
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      TextInput({
+        placeholder: $r('app.string.settings_sync_passphrase_placeholder'),
+        text: this.cloudPassphraseDraft
+      })
+        .type(InputType.Password)
+        .attributeModifier(
+          orbitInputMono(
+            ORBIT_COLOR.fgPrimary,
+            ORBIT_COLOR.fgMuted,
+            ORBIT_COLOR.subtleSurface
+          )
+        )
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+        .borderRadius(OrbitTokens.RADIUS_MD)
+        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+        .width('100%')
+        .accessibilityText($r('app.string.settings_sync_passphrase_input_a11y'))
+        .onChange((val: string): void => {
+          if (!this.isSyncControlActive(ctrl)) {
+            return;
+          }
+          this.cloudPassphraseDraft = val;
+        })
+
+      Button(
+        this.store.cloudSyncBusy
+          ? $r('app.string.settings_sync_unlocking')
+          : (enrolling ? $r('app.string.sync_manual_passphrase') : $r('app.string.settings_sync_unlock')),
+        { type: ButtonType.Normal, stateEffect: true }
+      )
+        .attributeModifier(
+          orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+        )
+        .width('100%')
+        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+        .borderRadius(OrbitTokens.RADIUS_MD)
+        .enabled(!this.store.cloudSyncBusy && this.cloudPassphraseDraft.trim().length > 0)
+        .onClick((): void => {
+          if (!this.isSyncControlActive(ctrl)) {
+            return;
+          }
+          dismissHarmonyKeyboard(this.getUIContext());
+          const passVal = this.cloudPassphraseDraft;
+          const submit = enrolling
+            ? this.store.setCloudSyncUnlockMode(passVal)
+            : this.store.cloudSyncUnlockWithPassphrase(passVal);
+          submit.then((ok: boolean): void => {
+            if (ok && this.isSyncControlActive(ctrl)) {
+              this.cloudPassphraseDraft = '';
+              this.editingManualPassphrase = false;
+            }
+          }).catch((_err: Object): void => {});
+        })
+      if (enrolling) {
+        Button($r('app.string.common_cancel'))
+          .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgSecondary, ORBIT_COLOR.subtleSurface))
+          .enabled(!this.store.cloudSyncBusy)
+          .onClick((): void => {
+            this.cloudPassphraseDraft = '';
+            this.editingManualPassphrase = false;
+          })
+      }
+    }
+    .width('100%')
   }
 
   build() {
@@ -346,13 +456,18 @@ export struct OrbitSettingsCloudSyncPage {
                       })
                         .selectedColor(ORBIT_COLOR.accentPrimaryFill)
                         .switchPointColor(orbitSwitchPointColor(this.isInstantUnlockEnabled))
+                        .enabled(!this.store.cloudSyncBusy && !this.editingManualPassphrase)
                         .accessibilityText($r('app.string.sync_zero_passphrase'))
                         .onChange((isOn: boolean): void => {
                           if (!this.isSyncControlActive(ctrl)) {
                             return;
                           }
                           if (isOn !== this.isInstantUnlockEnabled) {
-                            this.store.setCloudSyncManualPassphraseMode(!isOn);
+                            if (isOn) {
+                              void this.store.setCloudSyncUnlockMode(null);
+                            } else {
+                              this.editingManualPassphrase = true;
+                            }
                           }
                         })
                     }
@@ -368,6 +483,21 @@ export struct OrbitSettingsCloudSyncPage {
                   }
                 },
                 (ctrl: OrbitSettingsControlBinding): string => `sync_rt_unlock_${ctrl.renderKey}`
+              )
+            }
+
+            if (this.editingManualPassphrase && this.isInstantUnlockEnabled) {
+              ForEach(
+                this.syncUnlockBindings,
+                (ctrl: OrbitSettingsControlBinding): void => {
+                  ListItem() {
+                    Column() {
+                      this.cloudPassphraseForm(ctrl, true)
+                    }
+                    .padding(OrbitTokens.SPACE_LG)
+                  }
+                },
+                (ctrl: OrbitSettingsControlBinding): string => 'sync_manual_' + ctrl.renderKey
               )
             }
 
@@ -747,98 +877,7 @@ export struct OrbitSettingsCloudSyncPage {
                 ForEach(
                   this.syncUnlockBindings,
                   (ctrl: OrbitSettingsControlBinding): void => {
-                    Column({ space: OrbitTokens.SPACE_SM }) {
-                      Row({ space: OrbitTokens.SPACE_SM }) {
-                        Text($r('app.string.settings_sync_passphrase_title'))
-                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .layoutWeight(1)
-                        Button($r('app.string.settings_sync_generate'), {
-                          type: ButtonType.Capsule,
-                          controlSize: ControlSize.SMALL,
-                          stateEffect: true
-                        })
-                          .attributeModifier(
-                            orbitButtonMeta(ORBIT_COLOR.accentPrimary, ORBIT_COLOR.subtleSurface)
-                          )
-                          .labelStyle({
-                            maxLines: 1,
-                            overflow: TextOverflow.Ellipsis,
-                            font: { size: OrbitTokens.FONT_META, weight: FontWeight.Medium }
-                          })
-                          .controlSize(ControlSize.SMALL)
-                          .fontSize(OrbitTokens.FONT_META)
-                          .height(OrbitTokens.CONTROL_PILL_SM)
-                          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
-                          .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
-                          .flexShrink(0)
-                          .accessibilityText($r('app.string.settings_sync_generate'))
-                          .onClick((): void => {
-                            if (!this.isSyncControlActive(ctrl)) {
-                              return;
-                            }
-                            const generated = this.store.generateCloudSyncPassphrase();
-                            if (generated.length > 0 && this.isSyncControlActive(ctrl)) {
-                              this.cloudPassphraseDraft = generated;
-                              this.store.copyToClipboard(generated);
-                            }
-                          })
-                      }
-                      .width('100%')
-                      .alignItems(VerticalAlign.Center)
-
-                      TextInput({
-                        placeholder: $r('app.string.settings_sync_passphrase_placeholder'),
-                        text: this.cloudPassphraseDraft
-                      })
-                        .type(InputType.Password)
-                        .attributeModifier(
-                          orbitInputMono(
-                            ORBIT_COLOR.fgPrimary,
-                            ORBIT_COLOR.fgMuted,
-                            ORBIT_COLOR.subtleSurface
-                          )
-                        )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                        .borderRadius(OrbitTokens.RADIUS_MD)
-                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
-                        .width('100%')
-                        .accessibilityText($r('app.string.settings_sync_passphrase_input_a11y'))
-                        .onChange((val: string): void => {
-                          if (!this.isSyncControlActive(ctrl)) {
-                            return;
-                          }
-                          this.cloudPassphraseDraft = val;
-                        })
-
-                      Button(
-                        this.store.cloudSyncBusy
-                          ? $r('app.string.settings_sync_unlocking')
-                          : $r('app.string.settings_sync_unlock'),
-                        { type: ButtonType.Normal, stateEffect: true }
-                      )
-                        .attributeModifier(
-                          orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
-                        )
-                        .width('100%')
-                        .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                        .borderRadius(OrbitTokens.RADIUS_MD)
-                        .enabled(!this.store.cloudSyncBusy && this.cloudPassphraseDraft.trim().length > 0)
-                        .accessibilityText($r('app.string.settings_sync_unlock'))
-                        .onClick((): void => {
-                          if (!this.isSyncControlActive(ctrl)) {
-                            return;
-                          }
-                          dismissHarmonyKeyboard(this.getUIContext());
-                          const passVal = this.cloudPassphraseDraft;
-                          this.store.cloudSyncUnlockWithPassphrase(passVal).then((ok: boolean): void => {
-                            if (ok && this.isSyncControlActive(ctrl)) {
-                              this.cloudPassphraseDraft = '';
-                            }
-                          }).catch((_err: Object): void => {});
-                        })
-                    }
-                    .width('100%')
+                    this.cloudPassphraseForm(ctrl, false)
                   },
                   (ctrl: OrbitSettingsControlBinding): string => `sync_unlk_${ctrl.renderKey}`
                 )
@@ -1053,6 +1092,8 @@ export struct OrbitSettingsCloudSyncPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.autoRevalidate?.setVisible(false);
+      this.editingManualPassphrase = false;
+      this.cloudPassphraseDraft = '';
     })
   }
 }

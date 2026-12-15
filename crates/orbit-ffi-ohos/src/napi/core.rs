@@ -75,8 +75,9 @@ impl OrbitHarmonyCore {
 
     #[napi]
     pub fn on_app_background_async(&self, env: Env) -> Result<PromiseRaw<'_, ()>> {
+        self.facade.mark_app_background();
         run_mobile_deferred(env, &self.facade, |facade| {
-            facade.on_app_background();
+            facade.flush_mobile_replica();
             Ok(())
         })
     }

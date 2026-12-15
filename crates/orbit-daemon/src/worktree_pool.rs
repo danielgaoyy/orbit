@@ -296,7 +296,7 @@ impl WorktreePool {
                     error = %stderr.trim(),
                     "Failed to pre-warm detached-HEAD worktree standby"
                 );
-                let _ = tokio::fs::remove_dir_all(&standby_path).await;
+                let _ = crate::platform::remove_dir_all_robust_async(&standby_path).await;
                 let _ = run_git_worktree_prune(source_cwd).await;
                 break;
             }
@@ -776,16 +776,27 @@ async fn read_repo_source_meta(pool_dir: &Path) -> Option<PathBuf> {
 
 async fn discard_standby_worktree(source_cwd: Option<&Path>, standby_dir: &Path) {
     if let Some(src) = source_cwd {
-        let _ = git_cmd(src)
-            .arg("worktree")
-            .arg("remove")
-            .arg("--force")
-            .arg(standby_dir)
-            .output()
-            .await;
+        let _ = crate::platform::retry_with_windows_backoff_async(|| async {
+            let out = git_cmd(src)
+                .arg("worktree")
+                .arg("remove")
+                .arg("--force")
+                .arg(standby_dir)
+                .output()
+                .await;
+            match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => Err(path_exists_async(standby_dir).await
+                    && crate::platform::is_transient_git_worktree_remove_error(
+                        &String::from_utf8_lossy(&o.stderr),
+                    )),
+                Err(_) => Err(false),
+            }
+        })
+        .await;
     }
     if path_exists_async(standby_dir).await {
-        let _ = tokio::fs::remove_dir_all(standby_dir).await;
+        let _ = crate::platform::remove_dir_all_robust_async(standby_dir).await;
     }
     if let Some(src) = source_cwd {
         let _ = run_git_worktree_prune(src).await;
@@ -801,7 +812,7 @@ async fn cleanup_pool_dir_locked(pool_dir: &Path, source_cwd: Option<&Path>) -> 
     if let Some(src) = source_cwd {
         let _ = run_git_worktree_prune(src).await;
     }
-    let _ = tokio::fs::remove_dir_all(pool_dir).await;
+    let _ = crate::platform::remove_dir_all_robust_async(pool_dir).await;
     removed
 }
 

@@ -1618,7 +1618,7 @@
     },
     {
       "name": "briefing_openWorkerHint",
-      "value": "クリックで会話を開く · Cmd/Ctrl+クリックでサイドパネル表示"
+      "value": "クリックで会話を開く · %s+クリックでサイドパネル表示"
     },
     {
       "name": "briefing_otherActiveLabel",

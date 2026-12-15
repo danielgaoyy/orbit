@@ -205,7 +205,7 @@ impl VoiceModelManager {
     async fn directory(&self, m: &'static Model, create: bool) -> Result<Option<PathBuf>> {
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || {
-            let mut dir = std::fs::canonicalize(&home)?;
+            let mut dir = crate::platform::canonicalize_clean(&home)?;
             for part in ["models", "voice", m.id] {
                 dir.push(part);
                 if !directory(&dir, create)? {

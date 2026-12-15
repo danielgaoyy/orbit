@@ -26,6 +26,55 @@ use crate::workspace_files::{
     rename_workspace_entry, write_workspace_file,
 };
 
+async fn directory_reply(
+    request_id: Uuid,
+    path: Option<String>,
+    resolve_home: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+) -> WireMessage {
+    let probe = path.as_deref() == Some("~");
+    let result = tokio::task::spawn_blocking(move || {
+        if probe {
+            crate::discovery::home_directory_entries(resolve_home())
+        } else {
+            Some(crate::discovery::list_directory_entries(path.as_deref()))
+        }
+    })
+    .await;
+    let (current_path, parent_path, entries) = match result {
+        Ok(Some(page)) => page,
+        _ if probe => {
+            return rpc_err(
+                request_id,
+                "home_unavailable",
+                "host home directory unavailable",
+            );
+        }
+        _ => ("/".into(), None, Vec::new()),
+    };
+    WireMessage::DirectoryEntriesResponse {
+        request_id,
+        current_path,
+        parent_path,
+        entries,
+    }
+}
+
+#[tokio::test]
+async fn explicit_home_probe_fails_on_missing_environment_or_failed_worker() {
+    let id = Uuid::new_v4();
+    let missing =
+        || crate::platform::resolve_user_home_dir_from(None, None, None, None, cfg!(windows));
+    for reply in [
+        directory_reply(id, Some("~".into()), missing).await,
+        directory_reply(id, Some("~".into()), || panic!("failed listing worker")).await,
+    ] {
+        assert!(
+            matches!(reply, WireMessage::RpcError {request_id: Some(r), message, ..}
+            if r == id && message == "host home directory unavailable")
+        );
+    }
+}
+
 fn handoff_err_code(
     err: &impl ToString,
     codes: &[&'static str],
@@ -297,7 +346,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
 
     let req = rpc_dispatch_wire!(&ctx, req;
         DiscoverProjects { request_id: r } [s = Arc::clone(&runtime.store)] => WireMessage::DiscoveredProjectsSnapshot { request_id: r, projects: tokio::task::spawn_blocking(move || crate::discovery::discover_host_projects(&s)).await.unwrap_or_default() };
-        ListDirectory { request_id: r, path } => { let (current_path, parent_path, entries) = tokio::task::spawn_blocking(move || crate::discovery::list_directory_entries(path.as_deref())).await.unwrap_or_else(|_| ("/".into(), None, Vec::new())); WireMessage::DirectoryEntriesResponse { request_id: r, current_path, parent_path, entries } };
+        ListDirectory { request_id: r, path } => directory_reply(r, path, crate::platform::resolve_user_home_dir).await;
         ListModels { request_id: r } [rt = Arc::clone(runtime)] => { let catalogs = rt.get_or_probe_provider_catalogs(false).await; WireMessage::ModelsSnapshot { request_id: r, models: catalogs_to_model_map(&catalogs) } };
         GetGitStatus { request_id: r, cwd } => { let mut status = inspect_git_status(&expand_host_path(&cwd)).await; status.cwd = cwd; WireMessage::GitStatusResponse { request_id: r, status: Box::new(status) } };
         InspectGitRepos { request_id: r, cwd, extra_dirs } => { let resolved = expand_host_path(&cwd); let extra: Vec<PathBuf> = extra_dirs.iter().map(|d| expand_host_path(d)).collect(); let (is_git_repo, git_branch, repos) = tokio::task::spawn_blocking(move || crate::discovery::inspect_project_git_repos(&resolved, &extra)).await.unwrap_or((false, None, Vec::new())); WireMessage::GitReposResponse { request_id: r, cwd, is_git_repo, git_branch, repos } };

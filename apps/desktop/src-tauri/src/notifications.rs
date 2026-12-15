@@ -251,7 +251,7 @@ pub fn escape_applescript_string(input: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn escape_xml_text(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -262,6 +262,57 @@ pub fn escape_xml_text(input: &str) -> String {
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub fn windows_toast_action_buttons(
+    actions: NativeNotificationActions,
+) -> &'static [(&'static str, &'static str)] {
+    match actions {
+        NativeNotificationActions::ApproveDenyOpen => {
+            &[("Approve", "approve"), ("Deny", "deny"), ("Open", "open")]
+        }
+        NativeNotificationActions::OpenToReviewOnly => &[("Open to Review", "open")],
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_windows_toast_activation(arg: Option<&str>) -> ParsedNotificationAction {
+    match arg.map(str::trim).filter(|s| !s.is_empty()) {
+        None => ParsedNotificationAction::Open,
+        Some(token) => parse_action_token(token),
+    }
+}
+
+#[cfg(test)]
+pub fn build_windows_toast_xml_with_actions(
+    title: &str,
+    body: &str,
+    icon_path: Option<&Path>,
+    actions: NativeNotificationActions,
+) -> String {
+    let xml_title = escape_xml_text(title);
+    let xml_body = escape_xml_text(body);
+    let logo_xml = icon_path
+        .map(|path| {
+            let raw = path.to_string_lossy().replace('\\', "/");
+            let trimmed = raw.trim_start_matches('/');
+            let uri = escape_xml_text(&format!("file:///{trimmed}"));
+            format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{uri}"/>"#)
+        })
+        .unwrap_or_default();
+    let mut actions_xml = String::from("<actions>");
+    for (label, arg) in windows_toast_action_buttons(actions) {
+        let esc_label = escape_xml_text(label);
+        let esc_arg = escape_xml_text(arg);
+        actions_xml.push_str(&format!(
+            r#"<action content="{esc_label}" arguments="{esc_arg}"/>"#
+        ));
+    }
+    actions_xml.push_str("</actions>");
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\">{logo_xml}<text>{xml_title}</text><text>{xml_body}</text></binding></visual>{actions_xml}</toast>"
+    )
+}
+
+#[cfg(test)]
 pub fn build_windows_toast_xml(title: &str, body: &str, icon_path: Option<&Path>) -> String {
     let xml_title = escape_xml_text(title);
     let xml_body = escape_xml_text(body);
@@ -778,52 +829,120 @@ async fn dispatch_linux(
     }
 }
 
+/// Register `HKCU\Software\Classes\AppUserModelId\dev.orbit.desktop` on Windows startup
+/// so in-process WinRT interactive toast notifications deliver reliably even in dev/MSI builds (`W-P0-10`).
+#[cfg(target_os = "windows")]
+pub fn register_windows_aumid(app: &AppHandle) -> bool {
+    let icon_path = app
+        .path()
+        .app_cache_dir()
+        .ok()
+        .and_then(|dir| ensure_cached_notification_icon_png(&dir));
+    register_windows_aumid_with_icon(icon_path.as_deref())
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_aumid_with_icon(icon_path: Option<&Path>) -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key_path = format!(r"Software\Classes\AppUserModelId\{ORBIT_DESKTOP_BUNDLE_ID}");
+    let Ok((key, _)) = hkcu.create_subkey(&key_path) else {
+        tracing::warn!(%key_path, "Failed to register Windows AppUserModelId for notifications");
+        return false;
+    };
+    if let Err(err) = key.set_value("DisplayName", &"Orbit") {
+        tracing::warn!(error = %err, "Failed to set Windows AUMID DisplayName");
+        return false;
+    }
+    if let Some(icon) = icon_path {
+        let icon_str = icon.to_string_lossy().into_owned();
+        let _ = key.set_value("IconUri", &icon_str);
+    }
+    true
+}
+
 #[cfg(target_os = "windows")]
 async fn dispatch_windows(
     app: AppHandle,
-    _core: Arc<OrbitAppCore>,
-    _req: NativeApprovalNotificationRequest,
+    core: Arc<OrbitAppCore>,
+    req: NativeApprovalNotificationRequest,
     actions: NativeNotificationActions,
     title: String,
     body: String,
 ) -> NativeNotificationDispatchResult {
     let icon_path = cached_notification_icon_png(&app).await;
-    let toast_xml = build_windows_toast_xml(&title, &body, icon_path.as_deref());
+    let icon_for_reg = icon_path.clone();
+    let aumid_ok = tokio::task::spawn_blocking(move || {
+        register_windows_aumid_with_icon(icon_for_reg.as_deref())
+    })
+    .await
+    .unwrap_or(false);
 
-    let ps_script = r#"
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml($env:ORBIT_TOAST_XML)
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-try {
-    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('dev.orbit.desktop')
-} catch {
-    $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Orbit')
-}
-$notifier.Show($toast)
-"#;
+    if !aumid_ok {
+        return NativeNotificationDispatchResult {
+            delivered: false,
+            interactive: false,
+            actions_mode: actions.as_str().to_string(),
+            backend: "windows_winrt_toast".to_string(),
+        };
+    }
 
-    let mut cmd = tokio::process::Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        ps_script,
-    ])
-    .env("ORBIT_TOAST_XML", toast_xml)
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .creation_flags(0x0800_0000);
-    let status = cmd.status().await;
+    let app_c = app.clone();
+    let core_c = Arc::clone(&core);
+    let req_c = req.clone();
+    let show_res = tokio::task::spawn_blocking(move || {
+        use tauri_winrt_notification::{Duration as ToastDuration, IconCrop, Toast};
 
-    NativeNotificationDispatchResult {
-        delivered: status.is_ok_and(|s| s.success()),
-        interactive: false,
-        actions_mode: actions.as_str().to_string(),
-        backend: "windows_winrt_toast".to_string(),
+        let mut toast = Toast::new(ORBIT_DESKTOP_BUNDLE_ID)
+            .title(&title)
+            .text1(&body)
+            .duration(ToastDuration::Long);
+
+        if let Some(ref icon) = icon_path {
+            toast = toast.icon(icon, IconCrop::Circular, "Orbit");
+        }
+
+        for (label, arg) in windows_toast_action_buttons(actions) {
+            toast = toast.add_button(label, arg);
+        }
+
+        toast = toast.on_activated(move |arg| {
+            let parsed = parse_windows_toast_activation(arg.as_deref());
+            handle_native_notification_action(Some(&app_c), &core_c, &req_c, parsed);
+            Ok(())
+        });
+
+        toast.show()
+    })
+    .await;
+
+    match show_res {
+        Ok(Ok(())) => NativeNotificationDispatchResult {
+            delivered: true,
+            interactive: true,
+            actions_mode: actions.as_str().to_string(),
+            backend: "windows_winrt_toast".to_string(),
+        },
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to dispatch Windows WinRT toast notification");
+            NativeNotificationDispatchResult {
+                delivered: false,
+                interactive: false,
+                actions_mode: actions.as_str().to_string(),
+                backend: "windows_winrt_toast".to_string(),
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Windows WinRT toast worker panicked");
+            NativeNotificationDispatchResult {
+                delivered: false,
+                interactive: false,
+                actions_mode: actions.as_str().to_string(),
+                backend: "windows_winrt_toast".to_string(),
+            }
+        }
     }
 }
 
@@ -975,6 +1094,49 @@ mod tests {
         assert!(xml.contains("<text>Orbit &lt;Alert&gt;</text>"));
         assert!(xml.contains("<text>Approve &amp; run</text>"));
         assert!(!xml.contains("<actions>"));
+    }
+
+    #[test]
+    fn windows_toast_actions_and_activation_enforce_approval_safety_policy() {
+        let std_buttons = windows_toast_action_buttons(NativeNotificationActions::ApproveDenyOpen);
+        assert_eq!(
+            std_buttons,
+            &[("Approve", "approve"), ("Deny", "deny"), ("Open", "open")]
+        );
+
+        let review_buttons =
+            windows_toast_action_buttons(NativeNotificationActions::OpenToReviewOnly);
+        assert_eq!(review_buttons, &[("Open to Review", "open")]);
+
+        let xml_review = build_windows_toast_xml_with_actions(
+            "Orbit",
+            "Review plan",
+            None,
+            NativeNotificationActions::OpenToReviewOnly,
+        );
+        assert!(xml_review.contains(r#"<action content="Open to Review" arguments="open"/>"#));
+        assert!(!xml_review.contains("approve"));
+
+        assert_eq!(
+            parse_windows_toast_activation(None),
+            ParsedNotificationAction::Open
+        );
+        assert_eq!(
+            parse_windows_toast_activation(Some("")),
+            ParsedNotificationAction::Open
+        );
+        assert_eq!(
+            parse_windows_toast_activation(Some("approve")),
+            ParsedNotificationAction::Approve
+        );
+        assert_eq!(
+            parse_windows_toast_activation(Some("deny")),
+            ParsedNotificationAction::Deny
+        );
+        assert_eq!(
+            parse_windows_toast_activation(Some("open")),
+            ParsedNotificationAction::Open
+        );
     }
 
     #[cfg(target_os = "macos")]

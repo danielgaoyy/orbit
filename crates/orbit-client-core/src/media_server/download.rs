@@ -58,7 +58,31 @@ impl MediaServerState {
 
         match write_result {
             Ok(written) => {
-                if let Err(e) = tokio::fs::rename(&tmp_path, dest_path).await {
+                let mut renamed = Err(std::io::Error::other("rename not attempted"));
+                let attempts = if cfg!(windows) { 5 } else { 1 };
+                for attempt in 0..attempts {
+                    match tokio::fs::rename(&tmp_path, dest_path).await {
+                        Ok(()) => {
+                            renamed = Ok(());
+                            break;
+                        }
+                        Err(e) => {
+                            let retryable = cfg!(windows)
+                                && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                                && attempt + 1 < attempts;
+                            if retryable {
+                                tokio::time::sleep(Duration::from_millis(
+                                    25 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                                continue;
+                            }
+                            renamed = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if let Err(e) = renamed {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
                     return Err(format!("failed to finalize downloaded file: {e}"));
                 }

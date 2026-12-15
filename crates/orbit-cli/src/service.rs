@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 #[cfg(windows)]
-pub(crate) use windows::native::dispatch;
+pub(crate) use windows::{
+    ElevationRequiredError,
+    native::{dispatch, lifecycle},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {
@@ -361,10 +364,7 @@ async fn check_local_health_ip(ip: std::net::IpAddr, port: u16) -> bool {
 }
 
 fn resolve_user_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    orbit_client_core::desktop_ops::resolve_user_home()
 }
 
 pub(crate) fn is_default_orbit_home(home_dir: &Path) -> bool {
@@ -452,7 +452,7 @@ pub async fn install_supervised(
 }
 
 /// Stop a background `daemon` or `relay` service if running.
-pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
+pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
     #[cfg(windows)]
     {
         windows::native::stop(role, home_dir)
@@ -463,7 +463,7 @@ pub fn stop_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
     }
 }
 #[cfg(not(windows))]
-fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
+fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<StopOutcome> {
     let use_os_supervisor = is_default_orbit_home(home_dir);
     if use_os_supervisor && cfg!(target_os = "linux") && has_user_systemd() {
         let unit = format!("{}.service", role.unit_name());
@@ -482,14 +482,16 @@ fn stop_unix_service(role: ServiceRole, home_dir: &Path) -> anyhow::Result<()> {
             .arg(&plist)
             .status();
     }
-    stop_pid_file_process(&role.pid_file(home_dir));
-    Ok(())
+    stop_pid_file_process(&role.pid_file(home_dir))
 }
 
 fn resolve_self_exe() -> anyhow::Result<PathBuf> {
     let cur = std::env::current_exe()?;
+    #[cfg(windows)]
+    let cur = orbit_daemon::platform::canonicalize_clean(&cur)?;
+    #[cfg(not(windows))]
     if let Some(user_home) = resolve_user_home() {
-        let exe_name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
+        let exe_name = "orbit";
         let stable_symlink = user_home.join(".local").join("bin").join(exe_name);
         if stable_symlink.exists()
             && fs::canonicalize(&stable_symlink).ok() == fs::canonicalize(&cur).ok()
@@ -895,7 +897,7 @@ fn start_detached_pid_service(
     path_env: &str,
 ) -> anyhow::Result<()> {
     let pid_file = role.pid_file(home_dir);
-    stop_pid_file_process(&pid_file);
+    stop_pid_file_process(&pid_file)?;
 
     let log_path = role.log_file(home_dir);
     let out_file = File::options().create(true).append(true).open(&log_path)?;
@@ -926,7 +928,9 @@ fn start_detached_pid_service(
     }
 
     let child = cmd.spawn()?;
-    fs::write(&pid_file, child.id().to_string())?;
+    if role != ServiceRole::Daemon {
+        write_pid(&pid_file, child.id())?;
+    }
     Ok(())
 }
 
@@ -948,7 +952,6 @@ pub(crate) fn cmdline_matches_process(raw_cmdline: &str, expected_needles: &[&st
 /// Inspect the OS command line for `pid` and return `true` ONLY when `pid > 1`, `pid != self`,
 /// and the live process command line matches `expected_needles`.
 pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
-    #[cfg(unix)]
     if pid <= 1 || pid == std::process::id() {
         return false;
     }
@@ -976,8 +979,7 @@ pub(crate) fn pid_matches_command(pid: u32, expected_needles: &[&str]) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = expected_needles;
-        pid > 1 && pid != std::process::id()
+        windows::native::discover(pid, expected_needles)
     }
 }
 
@@ -989,7 +991,7 @@ pub(crate) fn reload_relay_live_sighup(home_dir: &Path) -> Option<String> {
         // 1. Direct PID-file managed relay (isolated `--home` or fallback background mode)
         let pid_file = ServiceRole::Relay.pid_file(home_dir);
         if let Ok(raw) = fs::read_to_string(&pid_file)
-            && let Ok(pid_num) = raw.trim().parse::<u32>()
+            && let Some((pid_num, _)) = parse_pid(&raw)
             && pid_matches_command(pid_num, &["orbit"])
         {
             let ok = Command::new("kill")
@@ -1062,14 +1064,57 @@ pub(crate) fn reload_relay_live_sighup(home_dir: &Path) -> Option<String> {
     }
 }
 
-pub(crate) fn stop_pid_file_process(pid_file: &Path) {
-    if let Ok(raw) = fs::read_to_string(pid_file) {
-        let pid = raw.trim();
-        if let Ok(pid_num) = pid.parse::<u32>()
-            && pid_num > 1
-            && pid_num != std::process::id()
-            && pid_matches_command(pid_num, &["orbit"])
+fn parse_pid(raw: &str) -> Option<(u32, Option<u64>)> {
+    let raw = raw.trim();
+    let (pid, start) = match raw.split_once(':') {
+        Some((pid, time)) => (pid, Some(time.parse().ok()?)),
+        None => (raw, None),
+    };
+    Some((pid.parse().ok()?, start))
+}
+
+pub(crate) fn write_pid(path: &Path, pid: u32) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let record = format!(
+        "{pid}:{}\n",
+        windows::native::process_start(pid)
+            .ok_or_else(|| anyhow::anyhow!("cannot determine process creation time"))?
+    );
+    #[cfg(not(windows))]
+    let record = format!("{pid}\n");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&tmp, record)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopOutcome {
+    Stopped,
+    AlreadyStopped,
+}
+
+pub(crate) fn stop_pid_file_process(pid_file: &Path) -> anyhow::Result<StopOutcome> {
+    let mut outcome = StopOutcome::AlreadyStopped;
+    let record = match fs::read_to_string(pid_file) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(raw) = record {
+        let needles: &[&str] = match pid_file.file_name().and_then(|n| n.to_str()) {
+            Some("cloudflared-tunnel.pid") => &["cloudflared", "tunnel"],
+            Some("daemon.pid") => &["orbit", "daemon"],
+            Some("relay.pid") => &["orbit", "relay"],
+            _ => anyhow::bail!("unknown supervisor PID file"),
+        };
+        if let Some((pid_num, _start)) = parse_pid(&raw)
+            && pid_matches_command(pid_num, needles)
         {
+            outcome = StopOutcome::Stopped;
             #[cfg(unix)]
             {
                 let pid_str = pid_num.to_string();
@@ -1094,7 +1139,7 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if alive && pid_matches_command(pid_num, &["orbit"]) {
+                if alive && pid_matches_command(pid_num, needles) {
                     let _ = Command::new("kill")
                         .args(["-s", "KILL", "--", &pid_str])
                         .stdout(Stdio::null())
@@ -1105,26 +1150,59 @@ pub(crate) fn stop_pid_file_process(pid_file: &Path) {
             }
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                let taskkill = std::env::var_os("SystemRoot")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-                    .join("System32")
-                    .join("taskkill.exe");
-                // Terminate ONLY the daemon/relay PID (NEVER `/T`) so detached `orbit shim`
-                // agent and PTY child sessions survive daemon restarts and hot-upgrades!
-                let _ = Command::new(taskkill)
-                    .args(["/PID", &pid_num.to_string(), "/F"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000)
-                    .status();
-                std::thread::sleep(Duration::from_millis(150));
+                anyhow::ensure!(
+                    windows::native::stop_verified(pid_file, pid_num, _start, needles),
+                    "cannot verify or stop PID {pid_num}. Stop the matching process as its owner or Administrator and retry"
+                );
+            }
+        } else {
+            #[cfg(windows)]
+            if let Some((pid, _)) = parse_pid(&raw) {
+                anyhow::ensure!(
+                    orbit_shim::windows_pid_confirmed_absent(pid),
+                    "PID {pid} is still running with unverified identity. Check the requested home before retrying"
+                );
             }
         }
-        let _ = fs::remove_file(pid_file);
+        #[cfg(windows)]
+        verify_lock_released(pid_file)?;
+        if fs::read_to_string(pid_file).ok().as_ref() == Some(&raw) {
+            fs::remove_file(pid_file)?;
+        }
     }
+    #[cfg(windows)]
+    verify_lock_released(pid_file)?;
+    Ok(outcome)
+}
+
+#[cfg(any(test, windows))]
+fn verify_lock_released(pid_file: &Path) -> anyhow::Result<()> {
+    if pid_file.file_name().is_some_and(|v| v == "daemon.pid") {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pid_file.with_extension("lock"))
+        {
+            Ok(lock) => anyhow::ensure!(
+                lock.try_lock().is_ok(),
+                "daemon lock is held. Stop the matching daemon as its owner and retry"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_daemon_lock_blocks_supervisor_removal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pid = dir.path().join("daemon.pid");
+    let lock = fs::File::create(pid.with_extension("lock"))?;
+    lock.lock()?;
+    assert!(verify_lock_released(&pid).is_err());
+    drop(lock);
+    verify_lock_released(&pid)
 }
 
 fn replace_executable_safely(tmp: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1266,6 +1344,17 @@ async fn resolve_latest_release_tag() -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("missing tag_name in GitHub release metadata"))
 }
 
+fn release_asset(os: &str, arch: &str) -> anyhow::Result<&'static str> {
+    Ok(match (os, arch) {
+        ("linux", "x86_64") => "orbit-cli-linux-x64",
+        ("linux", "aarch64") => "orbit-cli-linux-arm64",
+        ("macos", "aarch64") => "orbit-cli-macos-arm64",
+        ("windows", "x86_64") => "orbit-windows-x86_64.exe",
+        ("windows", "aarch64") => "orbit-windows-aarch64.exe",
+        (os, arch) => anyhow::bail!("unsupported auto-upgrade platform: {os}/{arch}"),
+    })
+}
+
 pub async fn self_upgrade_cli(
     home_dir: &Path,
     force: bool,
@@ -1348,15 +1437,9 @@ pub async fn self_upgrade_cli(
         env!("CARGO_PKG_VERSION")
     ))?;
 
-    let asset_name = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "orbit-cli-linux-x64",
-        ("linux", "aarch64") => "orbit-cli-linux-arm64",
-        ("macos", "aarch64") => "orbit-cli-macos-arm64",
-        ("windows", "x86_64") => "orbit-windows-x86_64.exe",
-        (os, arch) => anyhow::bail!("unsupported auto-upgrade platform: {os}/{arch}"),
-    };
+    let asset_name = release_asset(std::env::consts::OS, std::env::consts::ARCH)?;
 
-    let target_exe = fs::canonicalize(std::env::current_exe()?)?;
+    let target_exe = orbit_daemon::platform::canonicalize_clean(&std::env::current_exe()?)?;
     let parent_dir = target_exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("cannot resolve executable parent dir"))?;
@@ -1803,6 +1886,29 @@ mod tests {
         assert!(!missing_path.exists());
 
         server.abort();
+    }
+
+    #[test]
+    fn windows_release_assets_are_architecture_specific() -> anyhow::Result<()> {
+        assert_eq!(
+            release_asset("windows", "aarch64")?,
+            "orbit-windows-aarch64.exe"
+        );
+        assert_eq!(
+            release_asset("windows", "x86_64")?,
+            "orbit-windows-x86_64.exe"
+        );
+        assert!(release_asset("windows", "x86").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pid_records_accept_legacy_and_reject_invalid_timestamps() {
+        assert_eq!(parse_pid("123\n"), Some((123, None)));
+        assert_eq!(parse_pid("123:456\n"), Some((123, Some(456))));
+        for raw in ["123:", "123:invalid", "123:45:67", "-1", ""] {
+            assert_eq!(parse_pid(raw), None);
+        }
     }
 
     #[test]

@@ -21,6 +21,18 @@ const WHISPER: &[&str] = &["whisper-cli", "whisper.cpp"];
 const SENSE: &[&str] = &["sherpa-onnx-offline"];
 const KOKORO: &[&str] = &["kokoro-tts"];
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_powershell5_fallback_path(system_root: Option<&Path>) -> PathBuf {
+    system_root
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
 fn native_binary() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -28,13 +40,24 @@ fn native_binary() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        binary(&["powershell.exe"])
+        // System.Speech.Synthesis lives in .NET Framework (Windows PowerShell 5.1); fall back
+        // to the absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` path
+        // when PATH is stripped (e.g. Task Scheduler / Windows Service).
+        binary(&["powershell.exe"]).or_else(|| {
+            let fallback = windows_powershell5_fallback_path(
+                crate::platform::windows_system_root().as_deref(),
+            );
+            fallback.is_file().then_some(fallback)
+        })
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         binary(&["espeak-ng", "espeak"])
     }
 }
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_TTS_PS_SCRIPT: &str = r#"$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; try { if ($env:ORBIT_SPEECH_VOICE) { try { $s.SelectVoice($env:ORBIT_SPEECH_VOICE) } catch {} } elseif ($env:ORBIT_SPEECH_LANG) { $v=$s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq $env:ORBIT_SPEECH_LANG } | Select-Object -First 1; if ($v) { try { $s.SelectVoice($v.VoiceInfo.Name) } catch {} } }; $s.SetOutputToWaveFile($env:ORBIT_SPEECH_FILE); $s.Speak([Console]::In.ReadToEnd()) } finally { $s.Dispose() }"#;
 
 pub(super) fn capabilities() -> VoiceHostCapabilities {
     VoiceHostCapabilities {
@@ -236,8 +259,17 @@ pub(super) async fn native(
         }
         #[cfg(windows)]
         {
-            cmd.env("ORBIT_SPEECH_FILE",&output).env("ORBIT_SPEECH_VOICE",selected_voice.unwrap_or("")).env("ORBIT_SPEECH_LANG",language.unwrap_or(""))
-                .args(["-NoLogo","-NoProfile","-NonInteractive","-Command", r#"$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; try { if ($env:ORBIT_SPEECH_VOICE) { $s.SelectVoice($env:ORBIT_SPEECH_VOICE) } elseif ($env:ORBIT_SPEECH_LANG) { $v=$s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq $env:ORBIT_SPEECH_LANG } | Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) } }; $s.SetOutputToWaveFile($env:ORBIT_SPEECH_FILE); $s.Speak([Console]::In.ReadToEnd()) } finally { $s.Dispose() }"#]);
+            let clean_output = crate::platform::strip_windows_verbatim_prefix(&output);
+            cmd.env("ORBIT_SPEECH_FILE", &clean_output)
+                .env("ORBIT_SPEECH_VOICE", selected_voice.unwrap_or(""))
+                .env("ORBIT_SPEECH_LANG", language.unwrap_or(""))
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_TTS_PS_SCRIPT,
+                ]);
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -269,4 +301,23 @@ pub(super) async fn native(
     let wav = tokio::task::spawn_blocking(move || audio::read_audio_file(&out_path)).await??;
     drop(dir);
     Ok(wav)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_tts_script_guards_select_voice_and_has_system_root_fallback() {
+        let fallback = windows_powershell5_fallback_path(Some(Path::new(r"C:\Windows")));
+        let rendered = fallback.to_string_lossy().replace('/', "\\");
+        assert!(rendered.ends_with(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(
+            WINDOWS_TTS_PS_SCRIPT
+                .contains("try { $s.SelectVoice($env:ORBIT_SPEECH_VOICE) } catch {}")
+        );
+        assert!(
+            WINDOWS_TTS_PS_SCRIPT.contains("try { $s.SelectVoice($v.VoiceInfo.Name) } catch {}")
+        );
+    }
 }

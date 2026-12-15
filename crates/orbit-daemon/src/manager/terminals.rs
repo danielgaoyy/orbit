@@ -108,7 +108,7 @@ impl AgentOrchestrator {
         let mut env = env;
         let (program, args) = if let Some(cmd_line) = initial_command {
             let has_cached_env = orbit_providers::merge_cached_shell_env_into_map(&mut env);
-            crate::platform::shell_command_for_platform(&cmd_line, !has_cached_env)
+            crate::platform::terminal_initial_command_for_platform(&cmd_line, !has_cached_env)
         } else {
             (shell.clone(), Vec::new())
         };

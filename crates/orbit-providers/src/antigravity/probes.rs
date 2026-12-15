@@ -305,9 +305,16 @@ pub(super) async fn run_agy_print_json_cmd_with_home(
     timeout: Duration,
     isolated_home: Option<&Path>,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = crate::headless_tokio_command(executable);
-    cmd.args(["-p", slash_cmd, "--output-format", "json"])
-        .env("NO_COLOR", "1")
+    let launch = crate::resolve_executable_for_launch(executable);
+    let mut cmd = launch
+        .to_checked_tokio_command(&[
+            "-p".to_string(),
+            slash_cmd.to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+        ])
+        .map_err(std::io::Error::other)?;
+    cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -837,9 +844,9 @@ pub async fn probe_antigravity_login_status(
         None
     };
 
-    let mut cmd = crate::headless_tokio_command(executable);
-    cmd.args(["login", "--status"])
-        .env("NO_COLOR", "1")
+    let launch = crate::resolve_executable_for_launch(executable);
+    let mut cmd = launch.to_tokio_command(&["login".to_string(), "--status".to_string()]);
+    cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1385,9 +1392,9 @@ pub(super) async fn probe_antigravity_models_with_config(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut cmd = crate::headless_tokio_command(exe);
-    cmd.args(["acp", "--stdio"])
-        .env("NO_COLOR", "1")
+    let launch = crate::resolve_executable_for_launch(exe);
+    let mut cmd = launch.to_tokio_command(&["acp".to_string(), "--stdio".to_string()]);
+    cmd.env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

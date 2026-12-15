@@ -206,7 +206,7 @@ export const GitPrStatusBar = memo(function GitPrStatusBar({
 
       {/* Expandable CI Checks List */}
       {expandedSection === "checks" && totalChecks > 0 && (
-        <div className="border-border-subtle bg-surface-recessed flex max-h-[144px] flex-col gap-0.5 overflow-y-auto rounded-lg border p-1.5">
+        <div className="border-border-subtle bg-surface-recessed flex max-h-[144px] flex-col gap-0.5 orbit-native-scroll orbit-stable-scroll overflow-y-auto rounded-lg border p-1.5">
           {prStatus.checks.map((check, idx) => (
             <div
               key={`${check.name}-${idx}`}
@@ -248,7 +248,7 @@ export const GitPrStatusBar = memo(function GitPrStatusBar({
 
       {/* Expandable Unresolved Review Comments List */}
       {expandedSection === "comments" && hasUnresolvedComments && (
-        <div className="border-border-subtle bg-surface-recessed flex max-h-[168px] flex-col gap-1.5 overflow-y-auto rounded-lg border p-2">
+        <div className="border-border-subtle bg-surface-recessed flex max-h-[168px] flex-col gap-1.5 orbit-native-scroll orbit-stable-scroll overflow-y-auto rounded-lg border p-2">
           {unresolvedComments.map((item) => {
             const loc = item.path
               ? formatPathLineRange(item.path, item.start_line ?? item.line, item.line)

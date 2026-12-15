@@ -97,6 +97,13 @@ impl OrbitAppCore {
         expected_gen: Option<u64>,
         msg: WireMessage,
     ) {
+        // The session RPC mux has already delivered private home probes to the waiter.
+        if matches!(&msg, WireMessage::DirectoryEntriesResponse {request_id, ..}
+            | WireMessage::RpcError {request_id: Some(request_id), ..}
+            if is_home_probe(request_id))
+        {
+            return;
+        }
         let mut notify_fleet = false;
         let mut notify_host = false;
         let mut notify_timeline_agents: Vec<String> = Vec::new();
@@ -183,7 +190,11 @@ impl OrbitAppCore {
                         refresh_mesh_labels = true;
                     }
                     state.profile.hostname = host.hostname;
+                    // Every Welcome is fresh evidence, including same-version restarts.
                     state.daemon_version = Some(host.daemon_version);
+                    if let Some(session) = &state.session {
+                        state.profile.state = session.mode;
+                    }
                     state.daemon_protocol_version = Some(host.protocol_version);
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;

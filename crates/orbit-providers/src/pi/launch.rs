@@ -201,11 +201,11 @@ pub fn reap_snapshotted_pi_mcp_configs(
     removed
 }
 
-pub(super) fn build_pi_spawn_spec(
+pub(super) fn try_build_pi_spawn_spec(
     cfg: &SessionLaunchConfig,
     include_resume: bool,
     mcp_config_path: Option<&Path>,
-) -> ShimSpawnSpec {
+) -> Result<ShimSpawnSpec, String> {
     let mut args = vec!["--mode".to_string(), "rpc".to_string()];
 
     if include_resume
@@ -266,17 +266,29 @@ pub(super) fn build_pi_spawn_spec(
         cleanup_paths.push(path.to_path_buf());
     }
 
-    ShimSpawnSpec {
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let final_args = launch.build_checked_args(&args)?;
+
+    Ok(ShimSpawnSpec {
         sandbox: cfg.sandbox.clone(),
         egress_proxy_url: None,
         shim_id: format!("pi_{}", cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: cfg.executable.to_string_lossy().to_string(),
-        args,
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths,
-    }
+    })
+}
+
+#[cfg(test)]
+pub(super) fn build_pi_spawn_spec(
+    cfg: &SessionLaunchConfig,
+    include_resume: bool,
+    mcp_config_path: Option<&Path>,
+) -> ShimSpawnSpec {
+    try_build_pi_spawn_spec(cfg, include_resume, mcp_config_path).expect("valid pi spawn spec")
 }
 
 pub async fn spawn_pi_session(cfg: SessionLaunchConfig) -> Result<ProviderSessionHandle, String> {
@@ -298,7 +310,7 @@ pub async fn spawn_pi_session(cfg: SessionLaunchConfig) -> Result<ProviderSessio
             )?),
             None => None,
         };
-        let spec = build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()));
+        let spec = try_build_pi_spawn_spec(&cfg, true, mcp_guard.as_ref().and_then(|g| g.path()))?;
         let fresh = spawn_detached_shim(&cfg.orbit_exe, &cfg.shim_socket, &spec)
             .await
             .map_err(|e| format!("failed to spawn pi shim: {e}"))?;

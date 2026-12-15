@@ -286,7 +286,7 @@ export const ComposerAccountPicker = memo(function ComposerAccountPicker({
 
           <Separator />
 
-          <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1.5">
+          <div className="orbit-native-scroll flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1.5">
             {providerSlots.length === 0 ? (
               <div className="text-ink-muted px-2.5 py-3 text-[12px]">
                 {t("accounts.noAccountsYet", { provider: providerLabel })}

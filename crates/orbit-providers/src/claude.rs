@@ -47,7 +47,9 @@ use launch::{ClaudeSessionStartMode, spawn_claude_shim_and_init};
 pub use launch::{
     reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files, spawn_claude_session,
 };
+#[cfg(all(test, unix))]
 use permissions::handle_claude_control_request;
+use permissions::handle_claude_control_request_with_extra_roots;
 use step_usage::ClaudeStepUsage;
 pub use transfer::{ClaudeTransferReport, encode_claude_project_dir_name, transfer_claude_session};
 use usage::ClaudeResultUsageTracker;
@@ -987,12 +989,15 @@ impl ClaudeActorState {
                     .active_turn_id
                     .clone()
                     .or_else(|| self.autonomous_wakeup_turn_id.clone());
-                handle_claude_control_request(
+                let extra_plan_roots =
+                    crate::plan_approval::extra_plan_roots_from_session_env(&self.cfg.extra_env);
+                handle_claude_control_request_with_extra_roots(
                     &val,
                     &self.current_mode,
                     &self.cfg.cwd,
                     self.last_plan_file_path.as_deref(),
                     self.last_assistant_text.as_deref(),
+                    &extra_plan_roots,
                     &effective_tid,
                     self.core.pending_frame_boundary,
                     &self.shim,

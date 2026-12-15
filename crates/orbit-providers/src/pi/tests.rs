@@ -1177,3 +1177,85 @@ done
     shim_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn try_build_pi_spawn_spec_unwraps_node_cmd_for_multiline_prompt_and_rejects_raw_batch() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit_pi_win_launch_{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let cli_dir = dir
+        .join("node_modules")
+        .join("@mariozechner")
+        .join("pi-coding-agent")
+        .join("dist");
+    std::fs::create_dir_all(&cli_dir).expect("mkdir");
+    let node_exe = dir.join("node.exe");
+    let cli_js = cli_dir.join("cli.js");
+    let pi_cmd = dir.join("pi.cmd");
+    let raw_batch = dir.join("pi-raw.cmd");
+    std::fs::write(&node_exe, "MZ").expect("write node.exe");
+    std::fs::write(&cli_js, "console.log('pi');").expect("write cli.js");
+    std::fs::write(
+        &pi_cmd,
+        "@ECHO off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\@mariozechner\\pi-coding-agent\\dist\\cli.js\" %*\r\n",
+    )
+    .expect("write pi.cmd");
+    std::fs::write(&raw_batch, "@echo off\r\necho custom %*\r\n").expect("write pi-raw.cmd");
+
+    let mut cfg = SessionLaunchConfig {
+        sandbox: None,
+        egress_proxy_url: None,
+        agent_id: "ag_pi_win".into(),
+        provider: ProviderKind::Pi,
+        executable: pi_cmd,
+        orbit_exe: PathBuf::from("orbit"),
+        shim_socket: dir.join("pi.sock"),
+        runtime_dir: dir.clone(),
+        cwd: dir.clone(),
+        extra_dirs: Vec::new(),
+        attachments_dir: None,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::Default,
+        resume_session_id: None,
+        fork_from_session_id: None,
+        native_fork_only: false,
+        mcp_spec: None,
+        system_prompt_append: Some("Line 1\nLine 2\r\nLine 3".into()),
+        extra_env: HashMap::new(),
+        reattach_existing_shim: false,
+        shim_after_seq: None,
+        shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+        persisted_active_turn_id: None,
+        persisted_turn_step_seq: 0,
+        persisted_open_assistant_segments: Vec::new(),
+        persisted_deferred_prompts: Vec::new(),
+        persisted_settled_turn_ids: HashSet::new(),
+        persisted_reattach_state: Default::default(),
+        fallback_handoff_context: None,
+        persisted_running_bg_tasks: Vec::new(),
+        persisted_bg_wait: false,
+        persisted_initializing: false,
+        acp_agent_id: None,
+        acp_spec: None,
+    };
+
+    // 1. Standard npm `.cmd` shim unwraps to `node.exe` and accepts multiline system prompt
+    let spec = try_build_pi_spawn_spec(&cfg, false, None).expect("unwrapped node spec");
+    assert_eq!(spec.program, node_exe.to_string_lossy());
+    assert_eq!(
+        spec.args.first().map(String::as_str),
+        Some(cli_js.to_string_lossy().as_ref())
+    );
+    assert!(spec.args.iter().any(|a| a == "Line 1\nLine 2\r\nLine 3"));
+
+    // 2. Non-Node raw `.cmd` returns an actionable error on multiline system prompt
+    cfg.executable = raw_batch;
+    let err = try_build_pi_spawn_spec(&cfg, false, None)
+        .expect_err("raw batch wrapper must reject multiline system prompt");
+    assert!(err.contains("cmd.exe"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -289,6 +289,79 @@ fn confirmed_mobile_rpcs_correlate_errors_and_replies_and_update_host_state() {
         )
         .await;
         assert_eq!(runs.as_slice(), std::slice::from_ref(&run));
+        let picker = DirectoryListingView {
+            current_path: "/picker".into(),
+            parent_path: Some("/".into()),
+            entries: vec![entry.clone()],
+        };
+        let (session, mut out) = HostSessionHandle::new_test_channel();
+        {
+            let mut hosts = core.hosts.write().expect("hosts");
+            let h = hosts.get_mut(HOST).expect("host");
+            h.directory_listing = Some(picker.clone());
+            h.session = None;
+        }
+        assert_eq!(
+            core.resolve_host_home_dir(HOST).await,
+            Err("host home unavailable".into())
+        );
+        core.hosts
+            .write()
+            .expect("hosts")
+            .get_mut(HOST)
+            .expect("host")
+            .session = Some(session.clone());
+        for path in [None, Some("/"), Some(" "), Some(r"C:\Users\Alice")] {
+            let daemon = async {
+                let OutboundPayload::Wire(WireMessage::ListDirectory {
+                    request_id,
+                    path: requested,
+                }) = out.recv().await.expect("request")
+                else {
+                    panic!("expected home probe")
+                };
+                assert_eq!(requested.as_deref(), Some("~"));
+                let reply = match path {
+                    Some(p) => WireMessage::DirectoryEntriesResponse {
+                        request_id,
+                        current_path: p.into(),
+                        parent_path: None,
+                        entries: vec![],
+                    },
+                    None => WireMessage::RpcError {
+                        request_id: Some(request_id),
+                        code: "denied".into(),
+                        message: "daemon rejected request".into(),
+                    },
+                };
+                session.inject_test_wire(reply.clone());
+                core.handle_inbound_wire(HOST, reply);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(core.resolve_host_home_dir(HOST), daemon)
+            })
+            .await
+            .expect("home probe");
+            let expected = path.filter(|p| p.starts_with("C:"));
+            assert_eq!(
+                result,
+                expected
+                    .map(String::from)
+                    .ok_or_else(|| "host home unavailable".into())
+            );
+            let hosts = core.hosts.read().expect("hosts");
+            let h = hosts.get(HOST).expect("host");
+            assert_eq!(h.authoritative_home_dir.as_deref(), expected);
+            assert_eq!(
+                serde_json::to_value(&h.directory_listing).expect("listing"),
+                serde_json::to_value(&picker).expect("picker")
+            );
+            assert!(notifications.0.lock().expect("notifications").is_empty());
+        }
+        assert_eq!(
+            core.resolve_host_home_dir(HOST).await,
+            Ok(r"C:\Users\Alice".into())
+        );
         let listing = check_rpc(
             &core,
             &notifications,
@@ -5108,8 +5181,29 @@ fn coalescing_subscriber_collapses_fleet_and_host_bursts() {
         assert_eq!(got.len(), 2);
     }
 
-    // Wait for trailing flush (2 * 20ms = 40ms)
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for trailing flush (2 * 20ms = 40ms); poll up to 1s to tolerate Windows 15.6ms timer jitter.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let ready = {
+            let got = received.lock().expect("lock");
+            let fleet_count = got
+                .iter()
+                .filter(|e| matches!(e, CoreNotification::FleetChanged { .. }))
+                .count();
+            let host_count = got
+                .iter()
+                .filter(
+                    |e| matches!(e, CoreNotification::HostChanged { host_id, .. } if host_id == "h1"),
+                )
+                .count();
+            fleet_count >= 2 && host_count >= 2
+        };
+        if ready || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(60));
     let got = received.lock().expect("lock");
     let fleet_revs: Vec<u64> = got
         .iter()
@@ -25465,4 +25559,136 @@ fn cloud_sync_auth_expired_disables_etag_polling_and_exposes_structured_backoff(
         Some(crate::cloud_sync::CloudSyncErrorKind::RateLimited)
     );
     assert_eq!(st_rate.retry_after_unix_ms, Some(future_backoff_ms));
+}
+
+#[test]
+fn checked_writes_require_live_binding_and_preserve_pending_creation() {
+    let (core, host, mut rx) = setup_connected_git_test_core();
+    core.runtime.block_on(async {
+        let write = |slot| core.write_terminal_input_slot_checked(&host, slot, b"x");
+        assert_eq!(write(0).await, Err("invalid terminal slot".into()));
+        assert!(write(1).await.is_err());
+        let request = Uuid::new_v4();
+        let change = |f: &dyn Fn(&mut HostMemoryState)| {
+            let mut hosts = core.hosts.write().expect("hosts");
+            f(hosts.get_mut(&host).expect("host"));
+        };
+        change(&|h| {
+            h.slot_confirmed_gen.insert(1, h.session_gen);
+        });
+        assert!(write(1).await.is_err());
+        change(&|h| {
+            h.slot_terminal_ids.insert(1, "old".into());
+        });
+        write(1).await.expect("live binding");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::OutboundPayload::Terminal(_))
+        ));
+        change(&|h| {
+            h.slot_confirmed_gen.clear();
+        });
+        assert!(write(1).await.is_err());
+        change(&|h| {
+            h.slot_confirmed_gen.insert(1, h.session_gen);
+        });
+        while rx.capacity() > 0 {
+            write(1).await.expect("fill transport");
+        }
+        let pending = core.write_terminal_input_checked(&host, "old", b"pending");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            early = &mut pending => panic!("expected backpressure, got {early:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        change(&|h| {
+            h.begin_pending_slot_create(1, request, true);
+        });
+        assert!(write(1).await.is_err());
+        rx.try_recv().expect("free one frame");
+        assert_eq!(pending.await, Err("terminal attachment changed".into()));
+        assert_eq!(
+            core.write_terminal_input_checked(&host, "old", b"x").await,
+            Err("terminal not attached".into())
+        );
+        assert_eq!(core.ensure_terminal_attached(&host, "old"), Some(2));
+        change(&|h| {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+            h.blocked_terminal_slots.extend(3..=250);
+        });
+        assert_eq!(core.ensure_terminal_attached(&host, "other"), None);
+        change(&|h| {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+        });
+    });
+}
+
+#[test]
+fn checked_attachment_exhaustion_preserves_detached_bindings_and_pending_creation() {
+    let (core, host, mut out) = setup_connected_git_test_core();
+    let attach = |h: &str, t: &str| core.ensure_terminal_attached_checked(h, t);
+    assert_eq!(
+        attach("", "other"),
+        Err("host_id and terminal_id are required".into())
+    );
+    assert_eq!(
+        attach(&host, " "),
+        Err("host_id and terminal_id are required".into())
+    );
+    assert_eq!(
+        attach("missing", "other"),
+        Err("host `missing` not found".into())
+    );
+    let request = Uuid::new_v4();
+    let bindings = {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host).expect("host");
+        h.begin_pending_slot_create(1, request, true);
+        for slot in 2..=250 {
+            h.slot_terminal_ids.insert(slot, format!("detached-{slot}"));
+        }
+        h.slot_terminal_ids.clone()
+    };
+    assert_eq!(
+        attach(&host, "other"),
+        Err("no available terminal slot".into())
+    );
+    assert_eq!(core.ensure_terminal_attached(&host, "other"), None);
+    let hosts = core.hosts.read().expect("hosts");
+    let h = hosts.get(&host).expect("host");
+    assert_eq!(h.slot_terminal_ids, bindings);
+    assert!(h.pending_slot_create_by_req.contains_key(&request));
+    assert!(h.pending_slot_create_by_slot.contains_key(&1));
+    assert!(out.try_recv().is_err());
+}
+
+#[test]
+fn reconnect_preserves_full_slots_and_pending_creation() {
+    for pending in [false, true] {
+        let (core, host, _out) = setup_connected_git_test_core();
+        let _subscriber = core.subscribe_terminal_binary(&host, "extra");
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host).expect("host");
+        let request = Uuid::new_v4();
+        if pending {
+            h.begin_pending_slot_create(1, request, true);
+        }
+        for slot in (if pending { 2 } else { 1 })..=250 {
+            h.slot_terminal_ids.insert(slot, format!("existing-{slot}"));
+        }
+        let before = h.slot_terminal_ids.clone();
+        let attaches = core.collect_reconnect_terminal_attaches(&host, h, 2, &[]);
+        assert_eq!(h.slot_terminal_ids, before);
+        assert_eq!(attaches.len(), before.len());
+        assert!(
+            attaches
+                .iter()
+                .all(|(_, slot, tid)| before.get(slot) == Some(tid))
+        );
+        if pending {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+            assert!(!h.pending_slot_attach_by_slot.contains_key(&1));
+        }
+    }
 }

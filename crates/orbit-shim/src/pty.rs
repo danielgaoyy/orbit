@@ -14,8 +14,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::frame::{ShimError, ShimFrame, ShimSpawnSpec, write_shim_frame};
-#[cfg(windows)]
-use crate::process::kill_process_tree_async;
 use crate::process::{
     AbortOnDrop, ExitFlushTracker, PreSpawnCleanupGuard, SHIM_SESSION_ENV_KEY, SocketCleanupGuard,
     generate_shim_session_marker, spawn_optional_parent_watchdog, unlink_cleanup_paths,
@@ -58,6 +56,13 @@ pub(crate) fn build_pty_env_pairs(
     spec_env: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::with_capacity(spec_env.len() + 5);
+    #[cfg(windows)]
+    if !spec_env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("PYTHONUTF8"))
+    {
+        env.push(("PYTHONUTF8".into(), "1".into()));
+    }
     if !spec_env.contains_key("TERM") {
         env.push(("TERM".to_string(), "xterm-256color".to_string()));
     }
@@ -79,6 +84,18 @@ pub(crate) fn build_pty_env_pairs(
     env
 }
 
+pub(crate) fn scrub_pty_env(cmd: &mut CommandBuilder) {
+    // portable-pty also reads the Windows registry.
+    let keys: Vec<_> = cmd
+        .iter_full_env_as_str()
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    for k in keys {
+        if crate::sandbox::session_inheritance_blocked(&k) {
+            cmd.env_remove(k);
+        }
+    }
+}
 pub(crate) async fn run_pty_shim(
     socket_path: &Path,
     spec: ShimSpawnSpec,
@@ -111,18 +128,7 @@ pub(crate) async fn run_pty_shim(
     let mut cmd = CommandBuilder::new(&spec.program);
     cmd.args(&spec.args);
     cmd.cwd(&spec.cwd);
-    #[cfg(windows)]
-    if spec
-        .sandbox
-        .as_ref()
-        .is_some_and(|p| p.mode != orbit_protocol::SandboxMode::Off)
-    {
-        for (k, _) in std::env::vars_os() {
-            if crate::sandbox::sensitive_env(&k.to_string_lossy()) {
-                cmd.env_remove(k);
-            }
-        }
-    }
+    scrub_pty_env(&mut cmd);
     for (k, v) in build_pty_env_pairs(&spec.program, &spec.env) {
         cmd.env(k, v);
     }
@@ -137,10 +143,19 @@ pub(crate) async fn run_pty_shim(
         .take_writer()
         .map_err(|e| ShimError::Pty(e.to_string()))?;
 
+    #[cfg(windows)]
+    let job = crate::process::SessionJob::new(&spec)?;
     let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| ShimError::Pty(e.to_string()))?;
+    #[cfg(windows)]
+    if let Err(error) = job.assign(child.as_raw_handle())
+        && child.try_wait()?.is_none()
+    {
+        let _ = child.kill();
+        return Err(error.into());
+    }
     pre_spawn_cleanup.disarm();
     let pty_child_pid = child.process_id();
     write_pid_file(
@@ -163,6 +178,16 @@ pub(crate) async fn run_pty_shim(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<PtyControlCmd>(64);
     let (exit_tx, mut exit_rx) = mpsc::channel::<Option<i32>>(1);
 
+    let wait_for_exit = move || {
+        let code = child
+            .wait()
+            .ok()
+            .and_then(|s| i32::try_from(s.exit_code()).ok());
+        drop(child);
+        let _ = exit_tx.blocking_send(code);
+    };
+    #[cfg(windows)]
+    let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
     let out_tx_pty = out_tx.clone();
     let scrollback_reader = Arc::clone(&scrollback);
     std::thread::spawn(move || {
@@ -186,14 +211,19 @@ pub(crate) async fn run_pty_shim(
                 }
             }
         }
-        let code = child
-            .wait()
-            .ok()
-            .and_then(|s| i32::try_from(s.exit_code()).ok());
-        let _ = exit_tx.blocking_send(code);
+        #[cfg(windows)]
+        let _ = drained_tx.send(());
+        #[cfg(not(windows))]
+        wait_for_exit();
     });
+    // ConPTY may keep its output pipe open until ClosePseudoConsole. Waiting
+    // for EOF before observing the child exit would deadlock shutdown.
+    #[cfg(windows)]
+    std::thread::spawn(wait_for_exit);
 
     let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
+    #[cfg(windows)]
+    job.watch_process_count(kill_tx.clone());
     spawn_optional_parent_watchdog(&spec, kill_tx.clone());
     // Decouple blocking PTY master writes onto an OS thread with generous bounded queuing so
     // large pastes apply clean async backpressure without silently dropping bytes, while `Kill`
@@ -205,7 +235,7 @@ pub(crate) async fn run_pty_shim(
             let _ = writer.flush();
         }
     });
-    let master_ctrl = Arc::clone(&master);
+    let master_ctrl = Arc::downgrade(&master);
     let _router_guard = AbortOnDrop(tokio::spawn(async move {
         let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
@@ -214,7 +244,7 @@ pub(crate) async fn run_pty_shim(
                 Some(ctrl) = ctrl_rx.recv() => {
                     match ctrl {
                         PtyControlCmd::Resize { cols, rows } => {
-                            if let Ok(m) = master_ctrl.lock() {
+                            if let Some(master) = master_ctrl.upgrade() && let Ok(m) = master.lock() {
                                 let _ = m.resize(PtySize {
                                     rows,
                                     cols,
@@ -253,6 +283,15 @@ pub(crate) async fn run_pty_shim(
             }
         }
     }));
+
+    // ClosePseudoConsole may block while output is pending. Keep the reader
+    // running during close and bound the supervisor's final drain.
+    #[cfg(windows)]
+    let close_pty = async move {
+        drop(_router_guard);
+        std::thread::spawn(move || drop(master));
+        let _ = tokio::time::timeout(Duration::from_millis(200), drained_rx).await;
+    };
 
     loop {
         tokio::select! {
@@ -305,9 +344,7 @@ pub(crate) async fn run_pty_shim(
                     .await;
                 }
                 #[cfg(windows)]
-                if let Some(pid) = pty_child_pid {
-                    kill_process_tree_async(pid).await;
-                }
+                drop(job);
                 let reaped = if matches!(
                     tokio::time::timeout(Duration::from_millis(150), exit_rx.recv()).await,
                     Ok(Some(_))
@@ -340,6 +377,8 @@ pub(crate) async fn run_pty_shim(
                         Ok(Some(_))
                     )
                 };
+                #[cfg(windows)]
+                close_pty.await;
                 if reaped {
                     unlink_cleanup_paths(&spec.cleanup_paths);
                 }
@@ -351,6 +390,11 @@ pub(crate) async fn run_pty_shim(
                 break;
             }
             maybe_code = exit_rx.recv() => {
+                #[cfg(windows)]
+                {
+                    drop(job);
+                    close_pty.await;
+                }
                 if maybe_code.is_some() {
                     unlink_cleanup_paths(&spec.cleanup_paths);
                 }

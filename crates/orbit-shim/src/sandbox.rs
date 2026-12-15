@@ -41,7 +41,11 @@ pub fn probe_sandbox_support() -> SandboxProbeStatus {
         }),
     );
     #[cfg(windows)]
-    let (backend, kernel_enforced, available) = ("environment and workspace scratch", false, true);
+    let (backend, kernel_enforced, available) = (
+        "environment, private temp and shim Job Objects; filesystem and network policy are cooperative",
+        false,
+        true,
+    );
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let (backend, kernel_enforced, available) = ("unsupported", false, false);
     SandboxProbeStatus {
@@ -253,6 +257,8 @@ pub struct SandboxCommand {
     pub env: Vec<(String, String)>,
     pub remove: Vec<OsString>,
     pub profile: Option<tempfile::TempPath>,
+    #[cfg(windows)]
+    scratch: Option<tempfile::TempDir>,
 }
 
 impl SandboxCommand {
@@ -275,14 +281,43 @@ impl SandboxCommand {
         bridge_socket: Option<&Path>,
         bridge_exe: Option<&Path>,
     ) -> io::Result<Self> {
-        let _ = (bridge_socket, bridge_exe);
+        Self::prepare_scoped(
+            program,
+            args,
+            cwd,
+            policy,
+            proxy,
+            (bridge_socket, bridge_exe),
+            None,
+        )
+    }
+
+    pub fn prepare_scoped(
+        program: &std::ffi::OsStr,
+        args: Vec<OsString>,
+        cwd: &Path,
+        policy: Option<&SandboxPolicy>,
+        proxy: Option<&str>,
+        bridge: (Option<&Path>, Option<&Path>),
+        orbit_home: Option<&Path>,
+    ) -> io::Result<Self> {
+        let (bridge_socket, bridge_exe) = bridge;
+        let _ = (bridge_socket, bridge_exe, orbit_home);
         let mut cmd = Self {
             program: program.into(),
             args,
             env: Vec::new(),
             remove: Vec::new(),
             profile: None,
+            #[cfg(windows)]
+            scratch: None,
         };
+        #[cfg(windows)]
+        cmd.remove.extend(
+            env::vars_os()
+                .map(|(k, _)| k)
+                .filter(|k| sensitive_env(&k.to_string_lossy())),
+        );
         let Some(policy) = policy.filter(|p| p.mode != SandboxMode::Off) else {
             return Ok(cmd);
         };
@@ -345,21 +380,20 @@ impl SandboxCommand {
         }
         #[cfg(windows)]
         {
-            let _ = port;
-            let scratch = cwd.canonicalize()?.join(".orbit-scratch");
-            fs::create_dir_all(&scratch)?;
-            let scratch = scratch.canonicalize()?;
-            if !scratch.starts_with(cwd.canonicalize()?) {
-                return Err(invalid("scratch escapes workspace"));
-            }
+            let _ = (port, cwd);
+            let configured = env::var_os("ORBIT_HOME").map(PathBuf::from);
+            let home = orbit_home.or(configured.as_deref());
+            let base = scratch_root(home, home.is_none() && local_service()?)?;
+            crate::ensure_private_dir(&base)?;
+            let scratch = tempfile::Builder::new().rand_bytes(24).tempdir_in(base)?;
+            let clean = crate::strip_windows_verbatim_prefix(&scratch.path().canonicalize()?);
+            let value = clean
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 sandbox temp path"))?;
             for key in ["TEMP", "TMP"] {
-                cmd.env.push((key.into(), scratch.to_string_lossy().into()));
+                cmd.env.push((key.into(), value.into()));
             }
-            cmd.remove.extend(
-                env::vars_os()
-                    .map(|(k, _)| k)
-                    .filter(|k| sensitive_env(&k.to_string_lossy())),
-            );
+            cmd.scratch = Some(scratch);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         return Err(invalid("unsupported sandbox backend"));
@@ -373,16 +407,7 @@ impl SandboxCommand {
     }
     pub fn apply_env(&self, cmd: &mut Command) {
         #[cfg(windows)]
-        if self.env.iter().any(|(k, _)| k == "TEMP") {
-            let keys: Vec<_> = cmd
-                .as_std()
-                .get_envs()
-                .filter_map(|(k, _)| sensitive_env(&k.to_string_lossy()).then_some(k.to_owned()))
-                .collect();
-            for k in keys {
-                cmd.env_remove(k);
-            }
-        }
+        scrub_child_env(cmd);
         for k in &self.remove {
             cmd.env_remove(k);
         }
@@ -390,12 +415,145 @@ impl SandboxCommand {
     }
 }
 
+#[cfg(any(windows, test))]
+fn scratch_root(home: Option<&Path>, service: bool) -> io::Result<PathBuf> {
+    match home {
+        Some(path) if path.is_absolute() => Ok(path.join("scratch")),
+        None if !service => Ok(env::temp_dir().join("orbit-sandbox-scratch")),
+        _ => Err(invalid("sandbox needs an absolute Orbit home")),
+    }
+}
+
+#[test]
+fn scratch_requires_private_home_for_services() {
+    let home = env::temp_dir().join("test-home");
+    for service in [true, false] {
+        assert_eq!(
+            scratch_root(Some(&home), service).expect("root"),
+            home.join("scratch")
+        );
+    }
+    assert!(scratch_root(None, true).is_err());
+    assert!(scratch_root(None, false).is_ok());
+}
+
 #[cfg(windows)]
+fn local_service() -> io::Result<bool> {
+    use std::os::windows::process::CommandExt;
+    let root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| invalid("missing SystemRoot"))?;
+    let output = std::process::Command::new(root.join(r"System32\whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(crate::process::WIN_CREATE_NO_WINDOW)
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let sid = text
+        .trim()
+        .rsplit(',')
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"');
+    if !output.status.success() || !sid.starts_with("S-1-") {
+        return Err(invalid("cannot verify service identity"));
+    }
+    Ok(sid == "S-1-5-19")
+}
+
+/// Remove cached shell overrides as well as values inherited from the host.
+pub fn scrub_child_env(cmd: &mut Command) {
+    scrub_matching_env(cmd, sensitive_env);
+}
+
+pub(crate) fn session_inheritance_blocked(key: &str) -> bool {
+    // Unix providers still obtain their native credentials from their login shell.
+    (cfg!(windows)
+        || key
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ORBIT_")))
+        && sensitive_env(key)
+}
+
+pub(crate) fn scrub_session_env(cmd: &mut Command) {
+    scrub_matching_env(cmd, session_inheritance_blocked);
+}
+
+fn scrub_matching_env(cmd: &mut Command, blocked: fn(&str) -> bool) {
+    let keys: Vec<_> = env::vars_os()
+        .map(|(k, _)| k)
+        .chain(cmd.as_std().get_envs().map(|(k, _)| k.to_owned()))
+        .filter(|k| blocked(&k.to_string_lossy()))
+        .collect();
+    for key in keys {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn host_secret(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("ORBIT_")
+        && !matches!(key.as_str(), "ORBIT_MCP_TOKEN" | "ORBIT_SERVER")
+        && credential_env(&key)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn trusted_session_value(key: &str, value: &str) -> bool {
+    if key.eq_ignore_ascii_case("ORBIT_SERVER") {
+        return value
+            .strip_prefix("ws://127.0.0.1:")
+            .and_then(|v| v.strip_suffix("/ws"))
+            .and_then(|v| v.parse::<u16>().ok())
+            .is_some_and(|port| port > 0);
+    }
+    !host_secret(key)
+}
+
+#[cfg(any(windows, test))]
+pub fn allowed_session_env(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    !matches!(key.as_str(), "TEMP" | "TMP") && !host_secret(&key)
+}
+
 pub fn sensitive_env(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    // Non-secret boolean mode flag forcing isolated file token storage for secondary Antigravity slots.
+    if k.starts_with("ORBIT_") {
+        // Session credentials and routing are always supplied by the daemon.
+        return !matches!(k.as_str(), "ORBIT_SHELL_INTEGRATION");
+    }
+    credential_env(&k)
+}
+
+fn credential_env(k: &str) -> bool {
     if k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
         return false;
+    }
+    if matches!(
+        k,
+        "ORBIT_SYNC_PASSPHRASE"
+            | "ORBIT_DEVICE_LINK_URI"
+            | "ORBIT_HOST_KEYPAIR"
+            | "GOOGLE_CLOUD_LOCATION"
+            | "CLOUD_ML_REGION"
+            | "ANTHROPIC_VERTEX_PROJECT_ID"
+            | "AWS_REGION"
+            | "AWS_DEFAULT_REGION"
+            | "AWS_PROFILE"
+            | "AWS_CONFIG_FILE"
+            | "ANTHROPIC_BEDROCK_BASE_URL"
+            | "ORBIT_RELAY_URL"
+            | "ORBIT_SERVER"
+            | "CLAUDE_CODE_USE_BEDROCK"
+            | "CLAUDE_CODE_USE_VERTEX"
+            | "CLAUDE_CODE_USE_FOUNDRY"
+            | "AUGMENT_SESSION_AUTH"
+            | "AGY_ADC_AUTH"
+            | "GOOGLE_CLOUD_PROJECT"
+            | "GOOGLE_GENAI_USE_VERTEXAI"
+            | "ORBIT_INTERNAL_BROWSER_INTERCEPT"
+    ) {
+        return true;
     }
     [
         "TOKEN",

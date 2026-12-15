@@ -190,9 +190,9 @@ pub async fn probe_pi_models(executable: Option<&Path>) -> ProviderModelCatalog 
     let Some(exe) = executable else {
         return fallback_pi_models();
     };
-    let mut cmd = crate::headless_tokio_command(exe);
-    cmd.arg("--list-models")
-        .stdin(std::process::Stdio::null())
+    let launch = crate::resolve_executable_for_launch(exe);
+    let mut cmd = launch.to_tokio_command(&["--list-models".to_string()]);
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);

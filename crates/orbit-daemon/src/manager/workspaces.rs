@@ -739,9 +739,9 @@ impl AgentOrchestrator {
         if let Ok((repo_hash, _)) = self.worktree_pool.repo_pool_dir(path).await {
             return format!("git:{repo_hash}");
         }
-        tokio::fs::canonicalize(path)
+        crate::platform::canonicalize_clean_async(path)
             .await
-            .unwrap_or_else(|_| path.to_path_buf())
+            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(path))
             .to_string_lossy()
             .into_owned()
     }
@@ -956,7 +956,7 @@ impl AgentOrchestrator {
                 Some(format!("script:{script_name}")),
                 120,
                 32,
-                Some(entry.command.clone()),
+                Some(entry.effective_command().to_string()),
                 env,
             )
             .await?;
@@ -965,7 +965,7 @@ impl AgentOrchestrator {
         let info = WorkspaceScriptInfo {
             workspace_id: workspace_id.to_string(),
             name: script_name.to_string(),
-            command: entry.command,
+            command: entry.effective_command().to_string(),
             kind,
             status: WorkspaceScriptStatus::Running,
             terminal_id: Some(terminal_id.clone()),

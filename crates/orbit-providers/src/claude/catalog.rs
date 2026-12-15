@@ -457,8 +457,8 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args([
+        let launch = crate::resolve_executable_for_launch(executable);
+        let probe_args: Vec<String> = [
             "--output-format",
             "stream-json",
             "--verbose",
@@ -467,12 +467,16 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
             "--permission-prompt-tool",
             "stdio",
             "--no-session-persistence",
-        ])
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut cmd = launch.to_tokio_command(&probe_args);
+        cmd.env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
         crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
         let mut child = cmd.spawn().ok()?;
 
@@ -523,9 +527,9 @@ pub async fn probe_claude_models(executable: Option<&Path>) -> ProviderModelCata
         return live;
     }
     let ver = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.arg("--version")
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["--version".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

@@ -817,7 +817,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
                   side="bottom"
                   sideOffset={6}
                   collisionPadding={12}
-                  className="floating-surface border-border-default flex w-[300px] max-h-[min(420px,65vh)] flex-col gap-2 overflow-y-auto rounded-xl border p-2.5 select-none"
+                  className="floating-surface border-border-default flex w-[300px] max-h-[min(420px,65vh)] flex-col gap-2 orbit-native-scroll overflow-y-auto rounded-xl border p-2.5 select-none"
                 >
                   {ancestorLineage.length > 1 && (
                     <div className="flex flex-col gap-1">

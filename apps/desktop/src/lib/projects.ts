@@ -1,3 +1,4 @@
+import { hostPathKey } from "./host-path.ts";
 import type {
   AgentCardView,
   FleetSidebarView,
@@ -74,12 +75,12 @@ export function isAgentInGitRepo(
   const rawRoot = activeWs?.project_root || activeWs?.source_cwd || activeWs?.cwd || agent.cwd || "";
   if (!rawRoot.trim()) return false;
   const normRoot = normalizeProjectPath(rawRoot);
-  const cmpRoot = /^[A-Za-z]:\//.test(normRoot) ? normRoot.toLowerCase() : normRoot;
+  const cmpRoot = hostPathKey(normRoot);
   return Boolean(
     hostDetail?.discovered_projects.some((p) => {
       if (!p.is_git_repo) return false;
       const normProj = normalizeProjectPath(p.path);
-      const cmpProj = /^[A-Za-z]:\//.test(normProj) ? normProj.toLowerCase() : normProj;
+      const cmpProj = hostPathKey(normProj);
       const isBareRoot =
         normProj === "/" || normProj === "~" || /^[A-Za-z]:\/?$/.test(normProj);
       return cmpProj === cmpRoot || (!isBareRoot && cmpRoot.startsWith(`${cmpProj}/`));
@@ -202,7 +203,7 @@ export function filterAndRankProjects<T extends FilterableProject>(
 }
 
 export function projectPathScopeKey(hostId: string, dirPath: string): string {
-  return `${hostId}::${normalizeProjectPath(dirPath)}`;
+  return `${hostId}::${hostPathKey(normalizeProjectPath(dirPath))}`;
 }
 
 export function isBareHomeDir(path: string): boolean {
@@ -218,10 +219,10 @@ export function isBareHomeDir(path: string): boolean {
 }
 
 export function matchesProjectDirectory(directories: string[], cwd: string): boolean {
-  const cleanCwd = normalizeProjectPath(cwd);
+  const cleanCwd = hostPathKey(normalizeProjectPath(cwd));
   const slashCwd = cleanCwd.replace(/\\/g, "/");
   for (const dir of directories) {
-    const cleanDir = normalizeProjectPath(dir);
+    const cleanDir = hostPathKey(normalizeProjectPath(dir));
     if (cleanDir === cleanCwd || cleanDir.replace(/\\/g, "/") === slashCwd) return true;
     const repoBase = basenameOfProjectPath(cleanDir);
     if (repoBase && repoBase !== "~" && slashCwd.includes(`/worktrees/${repoBase}-`)) {

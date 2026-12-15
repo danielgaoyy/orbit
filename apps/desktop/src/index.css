@@ -135,8 +135,8 @@ html.orbit-mac {
 }
 
 html.orbit-windows {
-  --orbit-font-ui: "Segoe UI Variable Text", "Segoe UI", "Inter", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-  --orbit-font-code: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+  --orbit-font-ui: "Segoe UI Variable Text", "Segoe UI", "Inter", "Microsoft YaHei UI", "Microsoft YaHei", "Yu Gothic UI", Meiryo, "Segoe UI Emoji", sans-serif;
+  --orbit-font-code: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", "Yu Gothic UI", Meiryo, "Segoe UI Emoji", monospace;
 }
 
 .dark,
@@ -621,6 +621,10 @@ html.orbit-windows {
  * - On macOS (html.orbit-mac), leave scrollbars untouched so WebKit uses 120Hz compositor-thread overlay NSScroller.
  * - On non-macOS platforms, apply subtle standard CSS thin scrollbars without breaking compositor scrolling.
  */
+html:not(.orbit-mac) .orbit-stable-scroll {
+  scrollbar-gutter: stable;
+}
+
 html:not(.orbit-mac) .orbit-native-scroll {
   scrollbar-width: thin;
   scrollbar-color: oklch(0 0 0 / 18%) transparent;

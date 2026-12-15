@@ -111,11 +111,21 @@ fn resolve_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn selector_enabled(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
 fn has_non_empty_env(env_lookup: &dyn Fn(&str) -> Option<String>, keys: &[&str]) -> bool {
     keys.iter().any(|key| {
-        env_lookup(key)
-            .as_deref()
-            .is_some_and(|val| !val.trim().is_empty())
+        env_lookup(key).as_deref().is_some_and(|val| match *key {
+            "CLAUDE_CODE_USE_VERTEX" | "CLAUDE_CODE_USE_BEDROCK" | "GOOGLE_GENAI_USE_VERTEXAI" => {
+                selector_enabled(val)
+            }
+            _ => !val.trim().is_empty(),
+        })
     })
 }
 
@@ -158,17 +168,7 @@ fn probe_claude_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::ClaudeCode)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -243,7 +243,7 @@ fn probe_codex_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(env_lookup, &["OPENAI_API_KEY", "CODEX_API_KEY"]) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Codex)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -277,15 +277,7 @@ fn probe_antigravity_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "ANTIGRAVITY_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Antigravity)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -358,15 +350,7 @@ fn probe_gemini_cli_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GOOGLE_GENAI_USE_VERTEXAI",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::GeminiCli)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -391,7 +375,7 @@ fn probe_cursor_agent_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(env_lookup, &["CURSOR_API_KEY"]) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::CursorAgent)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -416,16 +400,7 @@ fn probe_opencode_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &[
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "OPENCODE_API_KEY",
-        ],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::OpenCode)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -460,10 +435,7 @@ fn probe_copilot_auth(
     home: Option<&Path>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ProviderAuthStatus {
-    if has_non_empty_env(
-        env_lookup,
-        &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
-    ) {
+    if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Copilot)) {
         return ProviderAuthStatus::Authenticated;
     }
 
@@ -504,33 +476,25 @@ fn probe_provider_auth_status(
         ProviderKind::OpenCode => probe_opencode_auth(home, env_lookup),
         ProviderKind::Copilot => probe_copilot_auth(home, env_lookup),
         ProviderKind::Goose => {
-            if has_non_empty_env(
-                env_lookup,
-                &[
-                    "ANTHROPIC_API_KEY",
-                    "OPENAI_API_KEY",
-                    "GOOGLE_API_KEY",
-                    "OPENROUTER_API_KEY",
-                ],
-            ) || home.is_some_and(|h| {
-                file_is_non_empty(&h.join(".config").join("goose").join("config.yaml"))
-            }) {
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Goose))
+                || home.is_some_and(|h| {
+                    file_is_non_empty(&h.join(".config").join("goose").join("config.yaml"))
+                })
+            {
                 ProviderAuthStatus::Authenticated
             } else {
                 ProviderAuthStatus::Unknown
             }
         }
         ProviderKind::Pi => {
-            if has_non_empty_env(
-                env_lookup,
-                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
-            ) || env_lookup("PI_CODING_AGENT_DIR")
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .is_some_and(|dir| {
-                    read_json_capped(&dir.join("auth.json"))
-                        .is_some_and(|d| json_object_non_empty(&d))
-                })
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Pi))
+                || env_lookup("PI_CODING_AGENT_DIR")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .is_some_and(|dir| {
+                        read_json_capped(&dir.join("auth.json"))
+                            .is_some_and(|d| json_object_non_empty(&d))
+                    })
                 || home.is_some_and(|h| {
                     read_json_capped(&h.join(".pi").join("agent").join("auth.json"))
                         .is_some_and(|d| json_object_non_empty(&d))
@@ -542,7 +506,7 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Kimi => {
-            if has_non_empty_env(env_lookup, &["KIMI_API_KEY", "MOONSHOT_API_KEY"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Kimi))
                 || home.is_some_and(|h| {
                     file_is_non_empty(&h.join(".kimi").join("config.toml"))
                         || read_json_capped(&h.join(".kimi").join("credentials.json"))
@@ -555,19 +519,18 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Cline => {
-            if has_non_empty_env(
-                env_lookup,
-                &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
-            ) || home.is_some_and(|h| {
-                file_is_non_empty(&h.join(".cline").join("data").join("globalState.json"))
-            }) {
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Cline))
+                || home.is_some_and(|h| {
+                    file_is_non_empty(&h.join(".cline").join("data").join("globalState.json"))
+                })
+            {
                 ProviderAuthStatus::Authenticated
             } else {
                 ProviderAuthStatus::Unknown
             }
         }
         ProviderKind::MistralVibe => {
-            if has_non_empty_env(env_lookup, &["MISTRAL_API_KEY"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::MistralVibe))
                 || home.is_some_and(|h| {
                     file_is_non_empty(&h.join(".vibe").join("config.toml"))
                         || file_is_non_empty(
@@ -581,7 +544,7 @@ fn probe_provider_auth_status(
             }
         }
         ProviderKind::Augment => {
-            if has_non_empty_env(env_lookup, &["AUGMENT_API_TOKEN", "AUGMENT_SESSION_AUTH"])
+            if has_non_empty_env(env_lookup, auth_keys(ProviderKind::Augment))
                 || home.is_some_and(|h| {
                     read_json_capped(&h.join(".augment").join("session.json"))
                         .is_some_and(|d| json_object_non_empty(&d))
@@ -596,33 +559,210 @@ fn probe_provider_auth_status(
     }
 }
 
-pub(crate) fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str) {
-    match kind {
-        ProviderKind::ClaudeCode => (
-            "npm install -g @anthropic-ai/claude-code",
-            "claude auth login",
-        ),
-        ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
-        ProviderKind::Antigravity => ("brew install antigravity-cli", "agy auth login"),
-        ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
-        ProviderKind::CursorAgent => (
-            "curl https://cursor.com/install -fsS | bash",
-            "cursor-agent login",
-        ),
-        ProviderKind::OpenCode => ("brew install opencode", "opencode auth login"),
-        ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
-        ProviderKind::Goose => ("brew install block-goose-cli", "goose configure"),
-        ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
-        ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
-        ProviderKind::Cline => ("npm install -g cline", "cline auth"),
-        ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
-        ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
-        ProviderKind::Acp => ("", ""),
+/// Target operating system for onboarding install command hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintTargetOs {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+impl HintTargetOs {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::Linux
+        }
     }
 }
 
-/// Inspect a `pi` executable path for a shell wrapper that unconditionally exports
-/// `PI_CODING_AGENT_DIR=...`, overriding per-slot `extra_env` isolation.
+/// Return OS-appropriate `(install_hint, login_hint)` onboarding commands for `kind`.
+/// Windows never recommends `brew install` or `curl ... | bash`, returning native PowerShell,
+/// `npm`, `winget`, or `uv` commands instead.
+pub fn provider_hints_for_os(kind: ProviderKind, os: HintTargetOs) -> (&'static str, &'static str) {
+    match os {
+        HintTargetOs::Windows => match kind {
+            ProviderKind::ClaudeCode => (
+                "irm https://claude.ai/install.ps1 | iex",
+                "claude auth login",
+            ),
+            ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
+            ProviderKind::Antigravity => ("winget install Google.Antigravity", "agy auth login"),
+            ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
+            ProviderKind::CursorAgent => (
+                "irm https://cursor.com/install.ps1 | iex",
+                "cursor-agent login",
+            ),
+            ProviderKind::OpenCode => ("npm install -g opencode-ai", "opencode auth login"),
+            ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
+            ProviderKind::Goose => (
+                "irm https://github.com/block/goose/releases/download/stable/download_cli.ps1 | iex",
+                "goose configure",
+            ),
+            ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
+            ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
+            ProviderKind::Cline => ("npm install -g cline", "cline auth"),
+            ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
+            ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Acp => ("", ""),
+        },
+        HintTargetOs::MacOs | HintTargetOs::Linux => match kind {
+            ProviderKind::ClaudeCode => (
+                "npm install -g @anthropic-ai/claude-code",
+                "claude auth login",
+            ),
+            ProviderKind::Codex => ("npm install -g @openai/codex", "codex login"),
+            ProviderKind::Antigravity => ("brew install antigravity-cli", "agy auth login"),
+            ProviderKind::GeminiCli => ("npm install -g @google/gemini-cli", "gemini"),
+            ProviderKind::CursorAgent => (
+                "curl https://cursor.com/install -fsS | bash",
+                "cursor-agent login",
+            ),
+            ProviderKind::OpenCode => ("brew install opencode", "opencode auth login"),
+            ProviderKind::Copilot => ("npm install -g @github/copilot", "copilot login"),
+            ProviderKind::Goose => ("brew install block-goose-cli", "goose configure"),
+            ProviderKind::Pi => ("npm install -g @mariozechner/pi-coding-agent", "pi"),
+            ProviderKind::Kimi => ("uv tool install kimi-cli", "kimi login"),
+            ProviderKind::Cline => ("npm install -g cline", "cline auth"),
+            ProviderKind::MistralVibe => ("uv tool install mistral-vibe", "vibe"),
+            ProviderKind::Augment => ("npm install -g @augmentcode/auggie", "auggie login"),
+            ProviderKind::Acp => ("", ""),
+        },
+    }
+}
+
+pub(crate) fn provider_hints(kind: ProviderKind) -> (&'static str, &'static str) {
+    provider_hints_for_os(kind, HintTargetOs::current())
+}
+
+fn parse_windows_batch_pi_override(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim().trim_start_matches('@').trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("::")
+            || (trimmed.len() >= 3
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rem"))
+                && trimmed
+                    .get(3..)
+                    .is_some_and(|s| s.starts_with(char::is_whitespace)))
+        {
+            continue;
+        }
+        // Ignore conditional fallback guards like `if not defined PI_CODING_AGENT_DIR set ...`
+        if trimmed.len() >= 3
+            && trimmed
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
+            && trimmed
+                .get(2..)
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+        {
+            continue;
+        }
+        if trimmed.len() < 4
+            || !trimmed
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set"))
+        {
+            continue;
+        }
+        let after_set = trimmed.get(3..)?;
+        if !after_set.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = after_set.trim_start();
+        let (quoted, assignment) = if let Some(inner) = rest.strip_prefix('"') {
+            (true, inner)
+        } else {
+            (false, rest)
+        };
+        let Some((key, raw_val)) = assignment.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("PI_CODING_AGENT_DIR") {
+            continue;
+        }
+        let val_part = if quoted {
+            raw_val.split('"').next().unwrap_or(raw_val)
+        } else {
+            raw_val.split(['&', '|']).next().unwrap_or(raw_val)
+        };
+        let clean = val_part
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        let upper = clean.to_ascii_uppercase();
+        if !clean.is_empty()
+            && !upper.contains("%PI_CODING_AGENT_DIR%")
+            && !upper.contains("!PI_CODING_AGENT_DIR!")
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+fn parse_powershell_pi_override(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Ignore conditional fallback guards like `if (-not $env:PI_CODING_AGENT_DIR) { ... }`
+        if trimmed.len() >= 3
+            && trimmed
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
+            && trimmed
+                .get(2..)
+                .is_some_and(|s| s.starts_with(|c: char| c.is_whitespace() || c == '('))
+        {
+            continue;
+        }
+        let prefix = "$env:PI_CODING_AGENT_DIR";
+        if trimmed.len() <= prefix.len()
+            || !trimmed
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            continue;
+        }
+        let after_var = trimmed.get(prefix.len()..)?.trim_start();
+        let Some(raw_rhs) = after_var.strip_prefix('=') else {
+            continue;
+        };
+        let rhs = raw_rhs.trim_start();
+        let extracted = if let Some(inner) = rhs.strip_prefix('"') {
+            inner.split('"').next().unwrap_or(inner)
+        } else if let Some(inner) = rhs.strip_prefix('\'') {
+            inner.split('\'').next().unwrap_or(inner)
+        } else {
+            rhs.split(['#', ';']).next().unwrap_or(rhs)
+        };
+        let clean = extracted.trim().to_string();
+        let lower = clean.to_ascii_lowercase();
+        if !clean.is_empty() && !lower.contains("$env:pi_coding_agent_dir") {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// Inspect a `pi` executable path for a shell or Windows wrapper (`.sh` / POSIX `#!`, `.cmd` / `.bat`,
+/// or `.ps1`) that unconditionally sets `PI_CODING_AGENT_DIR=...`, overriding per-slot `extra_env`
+/// isolation.
 ///
 /// Returns `Some(exported_dir)` when such an override is detected so Orbit refuses to treat
 /// the wrapper-pinned install as multi-account capable instead of silently sharing one auth store.
@@ -631,7 +771,19 @@ pub fn detect_pi_wrapper_override(executable: &Path) -> Option<String> {
     let mut buf = Vec::new();
     use std::io::Read;
     file.take(16 * 1024).read_to_end(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf).ok()?;
+    let raw_text = std::str::from_utf8(&buf).ok()?;
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+
+    let ext_lower = executable
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext_lower.as_deref() {
+        Some("cmd" | "bat") => return parse_windows_batch_pi_override(text),
+        Some("ps1") => return parse_powershell_pi_override(text),
+        _ => {}
+    }
+
     if !text.starts_with("#!") {
         return None;
     }
@@ -659,6 +811,239 @@ fn resolve_exec_in_dirs(kind: ProviderKind, dirs: &[PathBuf]) -> Option<PathBuf>
     resolve_provider_executable_in(kind, None, dirs)
 }
 
+fn auth_keys(kind: ProviderKind) -> &'static [&'static str] {
+    match kind {
+        ProviderKind::ClaudeCode => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ],
+        ProviderKind::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        ProviderKind::Antigravity => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "ANTIGRAVITY_API_KEY",
+            "GOOGLE_CLOUD_PROJECT",
+        ],
+        ProviderKind::GeminiCli => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+        ],
+        ProviderKind::CursorAgent => &["CURSOR_API_KEY"],
+        ProviderKind::OpenCode => &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENCODE_API_KEY",
+        ],
+        ProviderKind::Copilot => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+        ProviderKind::Goose => &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+        ],
+        ProviderKind::Pi => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        ProviderKind::Kimi => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        ProviderKind::Cline => &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        ProviderKind::MistralVibe => &["MISTRAL_API_KEY"],
+        ProviderKind::Augment => &["AUGMENT_API_TOKEN", "AUGMENT_SESSION_AUTH"],
+        ProviderKind::Acp => &[],
+    }
+}
+
+const GEMINI_VERTEX: &[&str] = &[
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "CLOUD_ML_REGION",
+];
+const CLAUDE_VERTEX: &[&str] = &[
+    "CLAUDE_CODE_USE_VERTEX",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+];
+const CLAUDE_BEDROCK: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+];
+
+fn model_auth_key(model: &str) -> Option<&'static str> {
+    let model = model.trim().to_ascii_lowercase();
+    let vendor = model.split(['/', ':']).next()?;
+    match vendor {
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "gemini" | "google" => Some("GEMINI_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "opencode" => Some("OPENCODE_API_KEY"),
+        _ if vendor.starts_with("claude-") => Some("ANTHROPIC_API_KEY"),
+        _ if vendor.starts_with("gpt-") => Some("OPENAI_API_KEY"),
+        _ if vendor.starts_with("gemini-") => Some("GEMINI_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Isolated slots supply their own overrides. Never fall back to the user's default key.
+pub fn authorize_session_env(
+    kind: ProviderKind,
+    model: Option<&str>,
+    isolated: bool,
+    target: &mut std::collections::HashMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) {
+    if isolated {
+        return;
+    }
+    let read = |key: &str| lookup(key).filter(|s| !s.trim().is_empty());
+    let modes: &[&[&str]] = match kind {
+        ProviderKind::GeminiCli => &[GEMINI_VERTEX],
+        ProviderKind::ClaudeCode => &[CLAUDE_BEDROCK, CLAUDE_VERTEX],
+        _ => &[],
+    };
+    for mode in modes {
+        if let Some((&selector, companions)) = mode.split_first()
+            && let Some(value) = read(selector)
+            && selector_enabled(&value)
+        {
+            target.insert(selector.into(), value);
+            for &key in companions {
+                if let Some(value) = read(key) {
+                    target.insert(key.into(), value);
+                }
+            }
+            return;
+        }
+    }
+    let keys = auth_keys(kind);
+    let multi = matches!(
+        kind,
+        ProviderKind::OpenCode | ProviderKind::Goose | ProviderKind::Pi | ProviderKind::Cline
+    );
+    let selected = if multi {
+        match model.map(str::trim).filter(|m| {
+            !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.eq_ignore_ascii_case("auto")
+        }) {
+            Some(m) => match model_auth_key(m) {
+                Some("GEMINI_API_KEY") if kind == ProviderKind::Goose => Some("GOOGLE_API_KEY"),
+                Some(key) => Some(key),
+                None => return,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut available = keys
+        .iter()
+        .copied()
+        .filter(|key| !modes.iter().any(|mode| mode.first() == Some(key)))
+        .filter(|key| selected.is_none_or(|wanted| wanted == *key))
+        .filter_map(|key| read(key).map(|value| (key, value)));
+    if let Some((key, value)) = available.next()
+        && (!multi || available.next().is_none())
+    {
+        target.insert(key.into(), value);
+    }
+}
+
+#[test]
+fn auth_mode_scopes_companions_and_multi_vendor_keys() {
+    for (kind, mode) in [
+        (ProviderKind::GeminiCli, GEMINI_VERTEX),
+        (ProviderKind::ClaudeCode, CLAUDE_VERTEX),
+        (ProviderKind::ClaudeCode, CLAUDE_BEDROCK),
+    ] {
+        for isolated in [false, true] {
+            let mut env = std::collections::HashMap::new();
+            authorize_session_env(kind, None, isolated, &mut env, |key| {
+                if key == mode[0] {
+                    Some("true".into())
+                } else {
+                    Some("value".into())
+                }
+            });
+            assert_eq!(env.len(), if isolated { 0 } else { mode.len() });
+            assert!(env.keys().all(|k| mode.contains(&k.as_str())));
+        }
+    }
+    for (model, key) in [
+        (Some("openai/gpt-5"), Some("OPENAI_API_KEY")),
+        (Some("anthropic/claude"), Some("ANTHROPIC_API_KEY")),
+        (None, None),
+        (Some("other/model"), None),
+    ] {
+        let mut env = std::collections::HashMap::new();
+        authorize_session_env(ProviderKind::Pi, model, false, &mut env, |_| {
+            Some("key".into())
+        });
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            key.into_iter().collect::<Vec<_>>()
+        );
+    }
+    let mut env = std::collections::HashMap::new();
+    authorize_session_env(ProviderKind::GeminiCli, None, false, &mut env, |_| {
+        Some("false".into())
+    });
+    assert_eq!(env.len(), 1);
+    assert!(env.contains_key("GEMINI_API_KEY"));
+}
+
+#[test]
+fn launch_matches_readiness_for_every_provider() {
+    for &kind in ProviderKind::all() {
+        for &key in auth_keys(kind) {
+            let value = if key.contains("_USE_") {
+                "true"
+            } else {
+                "default"
+            };
+            let lookup = |k: &str| (k == key).then(|| value.to_string());
+            assert_eq!(
+                probe_provider_auth_status(kind, None, &lookup),
+                ProviderAuthStatus::Authenticated
+            );
+            let mut target = std::collections::HashMap::new();
+            authorize_session_env(kind, None, false, &mut target, lookup);
+            assert_eq!(target.get(key).map(String::as_str), Some(value));
+            target.clear();
+            authorize_session_env(kind, None, true, &mut target, lookup);
+            assert!(target.is_empty());
+            target.insert(key.into(), "slot".into());
+            authorize_session_env(kind, None, true, &mut target, lookup);
+            assert_eq!(target.get(key).map(String::as_str), Some("slot"));
+        }
+        let mut target = std::collections::HashMap::new();
+        authorize_session_env(kind, None, false, &mut target, |_| {
+            Some("credential".into())
+        });
+        let ambiguous = matches!(
+            kind,
+            ProviderKind::OpenCode | ProviderKind::Goose | ProviderKind::Pi | ProviderKind::Cline
+        );
+        assert_eq!(
+            target.len(),
+            usize::from(!ambiguous && !auth_keys(kind).is_empty())
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,7 +1052,11 @@ mod tests {
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "orbit_readiness_{tag}_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -682,7 +1071,12 @@ mod tests {
 
     #[cfg(not(unix))]
     fn make_exec(path: &Path) {
-        std::fs::write(path, "echo ok").expect("write exec");
+        let target = if path.extension().is_none() {
+            path.with_extension("cmd")
+        } else {
+            path.to_path_buf()
+        };
+        std::fs::write(target, "@echo off\r\necho ok\r\n").expect("write exec");
     }
 
     #[test]
@@ -974,5 +1368,184 @@ mod tests {
         assert_eq!(detect_pi_wrapper_override(&clean_wrapper), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_pi_wrapper_override_handles_windows_cmd_bat_and_ps1_wrappers() {
+        let tmp = make_temp_dir("pi_win_wrappers");
+
+        let cmd_unquoted = tmp.join("pi-unquoted.cmd");
+        std::fs::write(
+            &cmd_unquoted,
+            "@echo off\r\nset PI_CODING_AGENT_DIR=C:\\custom\\pi-agent\r\nnode cli.js %*\r\n",
+        )
+        .expect("write cmd");
+        assert_eq!(
+            detect_pi_wrapper_override(&cmd_unquoted).as_deref(),
+            Some(r"C:\custom\pi-agent")
+        );
+
+        let bat_quoted = tmp.join("pi-quoted.bat");
+        std::fs::write(
+            &bat_quoted,
+            "\u{feff}@ECHO OFF\r\nREM Custom wrapper\r\n@SET \"PI_CODING_AGENT_DIR=C:\\Users\\Alice Smith\\pi\"\r\nnode cli.js %*\r\n",
+        )
+        .expect("write bat");
+        assert_eq!(
+            detect_pi_wrapper_override(&bat_quoted).as_deref(),
+            Some(r"C:\Users\Alice Smith\pi")
+        );
+
+        // Conditional fallback and self-referencing passthrough must NOT trigger false positives
+        let cmd_conditional = tmp.join("pi-conditional.cmd");
+        std::fs::write(
+            &cmd_conditional,
+            "@echo off\r\nif not defined PI_CODING_AGENT_DIR set PI_CODING_AGENT_DIR=C:\\default\\pi\r\nnode cli.js %*\r\n",
+        )
+        .expect("write conditional cmd");
+        assert_eq!(detect_pi_wrapper_override(&cmd_conditional), None);
+
+        let cmd_passthrough = tmp.join("pi-pass.cmd");
+        std::fs::write(
+            &cmd_passthrough,
+            "@echo off\r\nset PI_CODING_AGENT_DIR=%PI_CODING_AGENT_DIR%\r\nnode cli.js %*\r\n",
+        )
+        .expect("write pass cmd");
+        assert_eq!(detect_pi_wrapper_override(&cmd_passthrough), None);
+
+        // PowerShell `.ps1` wrappers
+        let ps1_pinned = tmp.join("pi-pinned.ps1");
+        std::fs::write(
+            &ps1_pinned,
+            "# Pin Pi dir\r\n$env:PI_CODING_AGENT_DIR = \"C:\\Users\\Alice Smith\\pi-ps1\"\r\n& node cli.js @args\r\n",
+        )
+        .expect("write ps1");
+        assert_eq!(
+            detect_pi_wrapper_override(&ps1_pinned).as_deref(),
+            Some(r"C:\Users\Alice Smith\pi-ps1")
+        );
+
+        let ps1_single_quoted = tmp.join("pi-single.ps1");
+        std::fs::write(
+            &ps1_single_quoted,
+            "$env:pi_coding_agent_dir='D:\\pi_dir'\r\n",
+        )
+        .expect("write ps1 single");
+        assert_eq!(
+            detect_pi_wrapper_override(&ps1_single_quoted).as_deref(),
+            Some(r"D:\pi_dir")
+        );
+
+        let ps1_conditional = tmp.join("pi-cond.ps1");
+        std::fs::write(
+            &ps1_conditional,
+            "if (-not $env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR = 'C:\\default' }\r\n",
+        )
+        .expect("write ps1 cond");
+        assert_eq!(detect_pi_wrapper_override(&ps1_conditional), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn provider_hints_for_os_never_recommends_brew_or_curl_bash_on_windows() {
+        for &kind in ProviderKind::native_all() {
+            let (win_install, win_login) = provider_hints_for_os(kind, HintTargetOs::Windows);
+            assert!(
+                !win_install.is_empty(),
+                "Windows install hint missing for {kind:?}"
+            );
+            assert!(
+                !win_login.is_empty(),
+                "Windows login hint missing for {kind:?}"
+            );
+            let lower = win_install.to_ascii_lowercase();
+            assert!(
+                !lower.contains("brew install"),
+                "Windows install hint for {kind:?} must never recommend brew: {win_install}"
+            );
+            assert!(
+                !lower.contains("curl ") && !lower.contains("| bash") && !lower.contains("| sh"),
+                "Windows install hint for {kind:?} must never recommend curl | bash: {win_install}"
+            );
+
+            let (mac_install, mac_login) = provider_hints_for_os(kind, HintTargetOs::MacOs);
+            assert!(
+                !mac_install.is_empty(),
+                "macOS install hint missing for {kind:?}"
+            );
+            assert!(
+                !mac_login.is_empty(),
+                "macOS login hint missing for {kind:?}"
+            );
+        }
+
+        // Spot-check specific Windows vs macOS differences
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::Windows).0,
+            "winget install Google.Antigravity"
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::Antigravity, HintTargetOs::MacOs).0,
+            "brew install antigravity-cli"
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::Windows).0,
+            "npm install -g opencode-ai"
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::OpenCode, HintTargetOs::MacOs).0,
+            "brew install opencode"
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::Windows).0,
+            "irm https://cursor.com/install.ps1 | iex"
+        );
+        assert_eq!(
+            provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::MacOs).0,
+            "curl https://cursor.com/install -fsS | bash"
+        );
+    }
+}
+
+#[test]
+fn unicode_wrapper_prefixes() {
+    for c in ["中", "あ", "🔑"] {
+        for i in 0..=25 {
+            let line = format!("{}{c} abc", "x".repeat(i));
+            assert_eq!(parse_windows_batch_pi_override(&line), None);
+            assert_eq!(parse_powershell_pi_override(&line), None);
+        }
+    }
+}
+
+#[test]
+fn default_models_require_one_unambiguous_nonisolated_key() {
+    for kind in [
+        ProviderKind::Pi,
+        ProviderKind::OpenCode,
+        ProviderKind::Goose,
+        ProviderKind::Cline,
+    ] {
+        for model in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("DEFAULT"),
+            Some(" AuTo "),
+        ] {
+            for (isolated, multiple) in [(false, false), (false, true), (true, false)] {
+                let mut env = std::collections::HashMap::new();
+                authorize_session_env(kind, model, isolated, &mut env, |key| {
+                    (key == "OPENAI_API_KEY" || (multiple && key == "ANTHROPIC_API_KEY"))
+                        .then(|| "test".into())
+                });
+                if isolated || multiple {
+                    assert!(env.is_empty());
+                } else {
+                    assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some("test"));
+                }
+            }
+        }
     }
 }

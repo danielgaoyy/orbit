@@ -139,6 +139,7 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
   });
 
   window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" } },
     transformCallback(cb, once = false) {
       const id = nextCallbackId++;
       callbacks.set(id, { cb, once });
@@ -190,6 +191,34 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         }
         case "subscribe_core_events":
           return null;
+        case "reveal_main_window": window.smokeRevealed = true; return;
+        case "open_system_microphone_settings": return;
+        case "get_last_update_status": return null;
+        case "toggle_window_fullscreen": return (window.__TAURI_INTERNALS__.fullscreen = !window.__TAURI_INTERNALS__.fullscreen);
+        case "resolve_host_home_dir": return "/home/smoke";
+        case "start_terminal":
+        case "send_terminal_input_slot":
+        case "write_terminal_input": return;
+        case "ack_terminal_reattach": {
+          const acks = (window.__TAURI_INTERNALS__.terminalReattachAcks ||= []);
+          acks.push({
+            requestId: args.requestId ?? null,
+            ok: Boolean(args.ok),
+            error: args.error ?? null,
+          });
+          return;
+        }
+        case "install_cli_to_path": {
+          const status = window.smokeCliStatus || "already_on_path";
+          window.__TAURI_INTERNALS__.cliInstalled = status === "already_on_path";
+          return { status, installed_path: "/mock/bin/orbit", bin_dir: "/mock/bin", message: "UNTRANSLATED" };
+        }
+        case "get_desktop_shell_prefs":
+        case "set_desktop_shell_prefs":
+          window.__TAURI_INTERNALS__.closeToTray = args.closeToTray ?? window.__TAURI_INTERNALS__.closeToTray ?? false;
+          window.__TAURI_INTERNALS__.launchAtLogin = args.launchAtLogin ?? window.__TAURI_INTERNALS__.launchAtLogin ?? false;
+          return { close_to_tray: window.__TAURI_INTERNALS__.closeToTray, launch_at_login: window.__TAURI_INTERNALS__.launchAtLogin,
+            cli_on_path: Boolean(window.__TAURI_INTERNALS__.cliInstalled), platform: navigator.platform };
         case "get_bridge_info":
           return { protocol_version: 2, core_version: "0.15.29", capabilities: [] };
         case "get_app_version":
@@ -1266,7 +1295,7 @@ function formatRemoteObject(arg) {
   return `[${arg.type || "object"}]`;
 }
 
-async function runPass({ port, serverUrl, name, initScript, assertHealth, exercise, colorScheme }) {
+async function runPass({ port, serverUrl, name, initScript, assertHealth, exercise, colorScheme, platform = "MacIntel" }) {
   return withPage(port, async (cdp) => {
     const exceptions = [];
     const allConsoleErrors = [];
@@ -1302,7 +1331,7 @@ async function runPass({ port, serverUrl, name, initScript, assertHealth, exerci
 
     if (exercise) {
       const { userAgent } = await cdp.send("Browser.getVersion");
-      await cdp.send("Emulation.setUserAgentOverride", { userAgent, platform: "MacIntel", acceptLanguage: "en-US" });
+      await cdp.send("Emulation.setUserAgentOverride", { userAgent, platform, acceptLanguage: "en-US" });
       await cdp.send("Emulation.setDeviceMetricsOverride", {
         width: 1512, height: 850, deviceScaleFactor: 1, mobile: false,
       });
@@ -1612,6 +1641,71 @@ async function main() {
           }
           return errs;
         },
+      }),
+      await runPass({
+        port,
+        serverUrl,
+        name: "mocked-tauri-windows-shell",
+        platform: "Win32",
+        initScript: MOCK_TAURI_INIT_SCRIPT,
+        colorScheme: "dark",
+        assertHealth: health => health.hasTextarea ? [] : ["Missing Windows composer"],
+        exercise: cdp => runStageExercise(cdp, async function () {
+          if (!window.smokeRevealed || !document.documentElement.classList.contains("orbit-windows")) {
+            throw new Error("Windows main window did not reveal after theme initialization");
+          }
+          const chrome = document.createElement("button");
+          chrome.style.userSelect = "none";
+          const dialog = document.createElement("div");
+          dialog.setAttribute("role", "dialog");
+          dialog.append(chrome);
+          document.body.append(dialog);
+          const dispatch = (key, modifiers = {}) => chrome.dispatchEvent(
+            new KeyboardEvent("keydown", { key, ...modifiers, bubbles: true, cancelable: true }),
+          );
+          const print = new KeyboardEvent("keydown", {
+            key: "p", ctrlKey: true, bubbles: true, cancelable: true,
+          });
+          chrome.dispatchEvent(print);
+          if (!print.defaultPrevented) throw new Error("Ctrl+P leaked to browser print behind a dialog");
+          for (const key of ["F5", "F7", "F11", "r", "u", "ArrowLeft", "ArrowRight"]) {
+            if (dispatch(key, { ctrlKey: key.length === 1, altKey: key.startsWith("Arrow") })) {
+              throw new Error("Unblocked browser accelerator " + key);
+            }
+          }
+          if (!window.__TAURI_INTERNALS__.fullscreen) throw new Error("Fullscreen command missing");
+          if (!dispatch("F5", { isComposing: true })) throw new Error("Blocked composing key");
+          const menu = el => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+          if (menu(chrome) || !menu(document.querySelector("textarea"))) throw new Error("Context menu ownership failed");
+          if (!dispatch("p", { ctrlKey: true, keyCode: 229 })) throw new Error("Blocked composing print chord");
+          await new Promise(resolve => setTimeout(resolve, 350));
+          const quickOpen = () => document.querySelector('[role="dialog"] input[data-quick-open-search]');
+          if (quickOpen()) throw new Error("Quick Open appeared behind a dialog");
+          for (const key of ["r", "u", "p", "ArrowLeft", "ArrowRight"]) {
+            if (!dispatch(key, { ctrlKey: key.length === 1, altKey: key.startsWith("Arrow"), shiftKey: true })) {
+              throw new Error("Blocked shifted shortcut " + key);
+            }
+          }
+          dialog.remove();
+          const terminal = document.createElement("div");
+          terminal.className = "xterm";
+          document.body.append(terminal);
+          if (!terminal.dispatchEvent(new KeyboardEvent("keydown", {
+            key: "p", ctrlKey: true, bubbles: true, cancelable: true,
+          }))) throw new Error("Stole Ctrl+P from xterm");
+          terminal.remove();
+          const wheel = () => new WheelEvent("wheel", { ctrlKey: true, deltaY: -70, bubbles: true, cancelable: true });
+          const before = window.smokeZoomCalls.length;
+          if (document.body.dispatchEvent(wheel()) ||
+              !window.smokeZoomCalls.slice(before).some(call => call.cmd === "step_ui_zoom" && call.args.delta === 1)) {
+            throw new Error("Ctrl+wheel did not step native zoom");
+          }
+          document.body.dispatchEvent(new KeyboardEvent("keydown", {
+            key: "p", ctrlKey: true, bubbles: true, cancelable: true,
+          }));
+          await new Promise(resolve => setTimeout(resolve, 350));
+          if (!quickOpen()) throw new Error("Native print guard blocked Quick Open");
+        }),
       }),
       await runPass({
         port,

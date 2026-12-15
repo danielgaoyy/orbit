@@ -138,9 +138,21 @@ pub fn build_codex_ephemeral_start_params(
 
 impl SharedCodexSideServer {
     pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(["app-server", "--stdio"]);
+        Self::spawn_with_env(executable, cwd, &HashMap::new()).await
+    }
+
+    pub async fn spawn_with_env(
+        executable: &Path,
+        cwd: &Path,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let launch = crate::resolve_executable_for_launch(executable);
+        let mut cmd =
+            launch.to_checked_tokio_command(&["app-server".to_string(), "--stdio".to_string()])?;
         configure_side_command_stdio(&mut cmd, cwd);
+        if !extra_env.is_empty() {
+            cmd.envs(extra_env);
+        }
 
         let mut child = cmd
             .spawn()

@@ -396,7 +396,7 @@ impl AcpCallbackHost {
 
         let user_env = parse_terminal_env(params.get("env"))?;
 
-        let original = build_terminal_command(command, explicit_args.as_deref());
+        let original = build_terminal_command(command, explicit_args.as_deref())?;
         let (mut cmd, side_plan_for_env, std_plan_for_env) =
             if let Some(ref base_side) = self.side_sandbox {
                 let mut term_spec = base_side.clone();
@@ -833,11 +833,30 @@ pub fn is_blocked_terminal_env_key(key: &str) -> bool {
     )
 }
 
-fn build_terminal_command(command: &str, explicit_args: Option<&[String]>) -> Command {
+fn build_terminal_command_for_os(
+    is_windows: bool,
+    command: &str,
+    explicit_args: Option<&[String]>,
+    search_dirs: Option<&[PathBuf]>,
+    pathext: Option<&str>,
+) -> Result<Command, (i64, String)> {
+    let resolve_win = |cmd_str: &str| -> Option<crate::ResolvedExecutable> {
+        if let Some(dirs) = search_dirs {
+            crate::resolve_provider_executable_for_windows_in_dirs(cmd_str, dirs, pathext)
+        } else {
+            crate::resolve_provider_executable(cmd_str)
+        }
+    };
+
     if let Some(args) = explicit_args {
+        if is_windows && let Some(resolved) = resolve_win(command) {
+            return resolved
+                .to_checked_tokio_command(args)
+                .map_err(|err| (JSONRPC_INVALID_PARAMS, err));
+        }
         let mut cmd = Command::new(command);
         cmd.args(args);
-        return cmd;
+        return Ok(cmd);
     }
     // If `args` was omitted and `command` looks like a shell pipeline/command string (not a bare
     // executable path), run it via the platform shell so agents sending `command: "echo hi"` work.
@@ -858,17 +877,27 @@ fn build_terminal_command(command: &str, explicit_args: Option<&[String]>) -> Co
                 .arg("/C")
                 .raw_arg(format!("\"{command}\""))
                 .creation_flags(0x0800_0000);
-            Command::from(std_cmd)
+            Ok(Command::from(std_cmd))
         }
         #[cfg(not(windows))]
         {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", command]);
-            cmd
+            Ok(cmd)
         }
     } else {
-        Command::new(command)
+        if is_windows && let Some(resolved) = resolve_win(command) {
+            return Ok(resolved.to_tokio_command(&[]));
+        }
+        Ok(Command::new(command))
     }
+}
+
+fn build_terminal_command(
+    command: &str,
+    explicit_args: Option<&[String]>,
+) -> Result<Command, (i64, String)> {
+    build_terminal_command_for_os(cfg!(windows), command, explicit_args, None, None)
 }
 
 async fn drain_pipe_into_ring<R: tokio::io::AsyncRead + Unpin>(
@@ -2189,5 +2218,90 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn windows_terminal_command_resolves_pathext_npm_and_pytest_with_explicit_args() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_acp_win_term_{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        fs::create_dir_all(dir.join("node_modules/npm/bin")).expect("mkdir");
+
+        // Extensionless POSIX shim should be skipped in favor of `npm.cmd` -> `node.exe`
+        fs::write(dir.join("npm"), "#!/bin/sh\n").expect("write posix npm");
+        let node_exe = dir.join("node.exe");
+        let npm_cli_js = dir
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        fs::write(&node_exe, "MZ").expect("write node.exe");
+        fs::write(&npm_cli_js, "console.log('npm');").expect("write npm-cli.js");
+        fs::write(
+            dir.join("npm.cmd"),
+            "@ECHO off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n",
+        )
+        .expect("write npm.cmd");
+
+        let pytest_exe = dir.join("pytest.exe");
+        fs::write(&pytest_exe, "MZ").expect("write pytest.exe");
+
+        let pnpm_cmd = dir.join("pnpm.cmd");
+        fs::write(&pnpm_cmd, "@echo off\r\necho custom %*\r\n").expect("write pnpm.cmd");
+
+        let pathext = Some(".EXE;.CMD;.BAT");
+        let search = vec![dir.clone()];
+
+        // 1. Bare `npm` + explicit `["test"]` unwraps `npm.cmd` directly to `node.exe` + `npm-cli.js` + `test`
+        let npm_built = build_terminal_command_for_os(
+            true,
+            "npm",
+            Some(&["test".to_string()]),
+            Some(&search),
+            pathext,
+        )
+        .expect("npm command built");
+        assert_eq!(npm_built.as_std().get_program(), node_exe.as_os_str());
+        let npm_args: Vec<String> = npm_built
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            npm_args,
+            vec![npm_cli_js.to_string_lossy().to_string(), "test".to_string()]
+        );
+
+        // 2. Bare `pytest` + explicit `["-q"]` resolves `pytest.exe`
+        let pytest_built = build_terminal_command_for_os(
+            true,
+            "pytest",
+            Some(&["-q".to_string()]),
+            Some(&search),
+            pathext,
+        )
+        .expect("pytest command built");
+        assert_eq!(pytest_built.as_std().get_program(), pytest_exe.as_os_str());
+        let pytest_args: Vec<String> = pytest_built
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(pytest_args, vec!["-q".to_string()]);
+
+        // 3. Raw non-Node `.cmd` rejects multiline args cleanly with JSONRPC_INVALID_PARAMS
+        let err = build_terminal_command_for_os(
+            true,
+            "pnpm",
+            Some(&["run\nmultiline".to_string()]),
+            Some(&search),
+            pathext,
+        )
+        .expect_err("raw batch wrapper must reject multiline args");
+        assert_eq!(err.0, JSONRPC_INVALID_PARAMS);
+        assert!(err.1.contains("cmd.exe"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

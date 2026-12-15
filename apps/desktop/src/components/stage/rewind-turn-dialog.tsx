@@ -342,7 +342,7 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
             </div>
 
             {inspectedFile?.diffFile && (
-              <div className="border-border-subtle bg-surface-base max-h-[260px] overflow-auto rounded-lg border p-2">
+              <div className="orbit-native-scroll border-border-subtle bg-surface-base max-h-[260px] overflow-auto rounded-lg border p-2">
                 <Suspense fallback={null}>
                   <LazyDiffFilesViewer
                     files={[inspectedFile.diffFile]}

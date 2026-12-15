@@ -1377,29 +1377,11 @@ fn load_combined_sync_config(home_dir: &Path) -> PersistedCloudSyncConfig {
 }
 
 fn prompt_secret(prompt: &str) -> anyhow::Result<String> {
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-
-    #[cfg(unix)]
-    let echoed_off = if std::io::stdin().is_terminal() {
-        std::process::Command::new("stty")
-            .arg("-echo")
-            .status()
-            .is_ok_and(|s| s.success())
-    } else {
-        false
-    };
-
-    let mut line = String::new();
-    let read_res = std::io::stdin().read_line(&mut line);
-
-    #[cfg(unix)]
-    if echoed_off {
-        let _ = std::process::Command::new("stty").arg("echo").status();
-        eprintln!();
+    if std::io::stdin().is_terminal() {
+        return Ok(rpassword::prompt_password(prompt)?.trim().to_owned());
     }
-
-    read_res?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
     Ok(line.trim().to_string())
 }
 

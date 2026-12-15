@@ -2,6 +2,7 @@ mod app_menu;
 mod commands;
 mod notifications;
 mod qr;
+mod shell_prefs;
 mod tray;
 mod updater;
 mod window_state;
@@ -34,9 +35,12 @@ pub(crate) fn next_unique_local_tag(prefix: &str) -> String {
     format!("{prefix}-{ts}-{seq}")
 }
 
+pub(crate) type ReattachAckSender = tokio::sync::oneshot::Sender<Result<(), String>>;
+
 pub(crate) struct DesktopAppState {
     pub(crate) core: Arc<OrbitAppCore>,
     pub(crate) window_terminal_subs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pub(crate) pending_terminal_reattach_acks: Arc<Mutex<HashMap<String, ReattachAckSender>>>,
     window_theme_override: Mutex<Option<tauri::Theme>>,
 }
 
@@ -45,6 +49,7 @@ impl DesktopAppState {
         Self {
             core,
             window_terminal_subs: Arc::new(Mutex::new(HashMap::new())),
+            pending_terminal_reattach_acks: Arc::new(Mutex::new(HashMap::new())),
             window_theme_override: Mutex::new(None),
         }
     }
@@ -169,45 +174,115 @@ fn init_desktop_file_logging() {
     }
 }
 
+/// Decides whether `WindowEvent::CloseRequested` for `"main"` should hide to tray.
+/// Requires an actually initialized tray icon so systems without a tray daemon never hide
+/// the window with no restore path (`R1-#24`).
+pub(crate) fn should_intercept_close_to_tray(
+    is_quitting: bool,
+    close_to_tray_pref: bool,
+    tray_available: bool,
+) -> bool {
+    !is_quitting && close_to_tray_pref && tray_available
+}
+
 pub fn run() {
     init_desktop_file_logging();
 
-    let db_path = default_desktop_db_path();
-    tracing::info!(
-        version = CURRENT_APP_VERSION,
-        db_path = %db_path.display(),
-        "Starting Orbit Desktop"
-    );
-    let core = match OrbitAppCore::open(&db_path, false).or_else(|err| {
-        tracing::error!(
-            error = %err,
-            "Failed to open desktop replica SQLite; falling back to in-memory store"
-        );
-        OrbitAppCore::open_in_memory_with_discovery(false)
-    }) {
-        Ok(core) => core,
-        Err(error) => {
-            tracing::error!(%error, "Failed to initialize OrbitAppCore");
-            std::process::exit(1);
-        }
-    };
-    core.connect_all_hosts();
+    let builder = tauri::Builder::default();
+    // W-P0-07 / R1-#25: Single-instance plugin MUST be registered first on Builder on Windows
+    // BEFORE opening SQLite, connecting hosts, or running updater maintenance (all moved into
+    // `.setup(...)` so secondary launches exit immediately without touching shared state).
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        let _ = tray::focus_main_window_impl(app);
+    }));
+    // W-P3-03: Native launch-at-login autostart management.
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        None,
+    ));
 
-    let app = tauri::Builder::default()
-        .manage(DesktopAppState::new(core))
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<_, ()>::new("orbit-webview2-hardening")
+            .js_init_script(shell_prefs::windows_webview2_hardening_init_script())
+            .build(),
+    );
+
+    let app = builder
         .manage(tray::TrayMenuState::default())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event
-                && let Some(app_state) = window.try_state::<DesktopAppState>()
-            {
-                app_state.cleanup_window_terminal_subscriptions(window.label());
+        .manage(shell_prefs::ShellPrefsState::load_default())
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
+                if should_intercept_close_to_tray(
+                    shell_prefs::is_app_quitting(),
+                    shell_prefs::should_close_to_tray(window.app_handle()),
+                    tray::is_tray_available(),
+                ) {
+                    window_state::flush_on_exit(window.app_handle());
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            tauri::WindowEvent::ThemeChanged(theme) if window.label() == "main" => {
+                tray::sync_windows_tray_icon_theme(window.app_handle(), Some(*theme));
+                if let Some(app_state) = window.try_state::<DesktopAppState>()
+                    && app_state.window_theme_override().is_none()
+                    && let Some(webview_win) = window.app_handle().get_webview_window("main")
+                {
+                    shell_prefs::apply_window_theme_and_background(&webview_win, None);
+                }
+            }
+            tauri::WindowEvent::Destroyed => {
+                if let Some(app_state) = window.try_state::<DesktopAppState>() {
+                    app_state.cleanup_window_terminal_subscriptions(window.label());
+                }
+            }
+            _ => {}
+        })
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                zoom::reapply_for_webview(webview);
             }
         })
         .on_menu_event(app_menu::on_menu_event)
         .setup(|app| {
+            // Primary-instance initialization (runs strictly AFTER single-instance ownership is established).
+            let db_path = default_desktop_db_path();
+            tracing::info!(
+                version = CURRENT_APP_VERSION,
+                db_path = %db_path.display(),
+                "Starting Orbit Desktop"
+            );
+            let core = OrbitAppCore::open(&db_path, false).or_else(|err| {
+                tracing::error!(
+                    error = %err,
+                    "Failed to open desktop replica SQLite; falling back to in-memory store"
+                );
+                OrbitAppCore::open_in_memory_with_discovery(false)
+            })?;
+            core.connect_all_hosts();
+            app.manage(DesktopAppState::new(core));
+
+            updater::sweep_stale_update_staging_dirs();
+            let initial_update_tx = updater::reconcile_update_transaction_on_startup();
+            updater::spawn_update_transaction_reconciler_if_pending(initial_update_tx.as_ref());
+
             let percent = window_state::setup_main_window_state(app);
             let persist = window_state::zoom_persistence(app);
             app.manage(zoom::ZoomController::new(percent, persist));
+            if let Some(main_win) = app.get_webview_window("main") {
+                shell_prefs::apply_window_theme_and_background(&main_win, None);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = notifications::register_windows_aumid(app.handle());
+                shell_prefs::schedule_windows_reveal_watchdog(app.handle());
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = shell_prefs::reveal_main_window_impl(app.handle());
+            }
             #[cfg(target_os = "macos")]
             {
                 let (menu, items) = app_menu::build_app_menu(app.handle())?;
@@ -264,6 +339,7 @@ pub fn run() {
             fleet::get_app_version,
             fleet::check_app_update,
             fleet::perform_app_self_update,
+            fleet::get_last_update_status,
             fleet::sync_local_daemon,
             fleet::upgrade_host_daemon_over_wire,
             fleet::get_cloud_sync_status,
@@ -350,6 +426,7 @@ pub fn run() {
             stage::promote_side_question_to_session,
             // --- Workspaces, Files, Boards, Scripts, Instructions, Rules, LSP, FIM & Memory ---
             workspace::list_directory,
+            workspace::resolve_host_home_dir,
             workspace::fetch_workspace_board,
             workspace::update_workspace_board,
             workspace::fetch_workspace_events,
@@ -446,6 +523,7 @@ pub fn run() {
             terminal::resize_terminal_slot,
             terminal::open_detached_terminal_window,
             terminal::reattach_detached_terminal,
+            terminal::ack_terminal_reattach,
             // --- Automations, Capabilities, Extensions, Plugins & Voice ---
             automations::list_artifacts,
             automations::get_artifact,
@@ -563,7 +641,13 @@ pub fn run() {
             automations::parse_voice_transcript,
             automations::approve_voice_permission,
             automations::synthesize_voice_speech,
-            // --- Desktop OS Operations, Rendering, Diagnostics, Sandbox & Audio ---
+            // --- Desktop OS Operations, Shell Parity, Rendering, Diagnostics, Sandbox & Audio ---
+            shell_prefs::reveal_main_window,
+            shell_prefs::install_cli_to_path,
+            shell_prefs::get_desktop_shell_prefs,
+            shell_prefs::set_desktop_shell_prefs,
+            shell_prefs::toggle_window_fullscreen,
+            shell_prefs::open_system_microphone_settings,
             desktop_ops::set_window_theme,
             desktop_ops::focus_main_window,
             desktop_ops::update_tray_status,
@@ -644,5 +728,27 @@ mod tests {
         );
         core.unsubscribe_terminal_binary(rx_b1.subscription_id());
         assert_eq!(core.active_terminal_binary_subscriber_count(), 0);
+    }
+
+    #[test]
+    fn close_to_tray_requires_live_tray_availability() {
+        assert!(!should_intercept_close_to_tray(false, true, false));
+        assert!(!should_intercept_close_to_tray(true, true, true));
+        assert!(!should_intercept_close_to_tray(false, false, true));
+        assert!(should_intercept_close_to_tray(false, true, true));
+
+        tray::set_tray_available_for_test(false);
+        assert!(!tray::is_tray_available());
+        tray::set_tray_available_for_test(true);
+        assert!(tray::is_tray_available());
+        tray::set_tray_available_for_test(false);
+    }
+
+    #[test]
+    fn webview2_hardening_plugin_builder_typechecks() {
+        let _plugin: tauri::plugin::TauriPlugin<tauri::Wry, ()> =
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("orbit-webview2-hardening")
+                .js_init_script(shell_prefs::windows_webview2_hardening_init_script())
+                .build();
     }
 }

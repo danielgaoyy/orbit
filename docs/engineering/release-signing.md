@@ -1,6 +1,6 @@
 # Release Signing & Distribution Guide
 
-Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
+Orbit's GitHub Actions pipelines (`.github/workflows/release.yml` and `.github/workflows/testflight.yml`) support automated signing, notarization, and distribution for macOS, Windows, iOS (TestFlight), and HarmonyOS. All signing secrets are optional: when omitted, CI falls back cleanly to unsigned or ad-hoc signed artifacts so pull requests and forks continue to build without credentials.
 
 ---
 
@@ -18,10 +18,11 @@ The `build-macos-desktop` job in [`.github/workflows/release.yml`](../../.github
 
 ```bash
 base64 -i ~/Desktop/DeveloperID.p12 | tr -d '\n' | gh secret set APPLE_CERTIFICATE --repo <OWNER>/orbit
-gh secret set APPLE_CERTIFICATE_PASSWORD --repo <OWNER>/orbit --body "<P12_EXPORT_PASSWORD>"
+# Prompt interactively so passwords never enter shell history or process argv:
+gh secret set APPLE_CERTIFICATE_PASSWORD --repo <OWNER>/orbit
 
 # Optional: required only if the .p12 contains multiple identities
-gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit --body "Developer ID Application: <Name> (<TEAM_ID>)"
+gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit
 ```
 
 ### Notarization Credentials (Choose One)
@@ -30,17 +31,17 @@ gh secret set APPLE_SIGNING_IDENTITY --repo <OWNER>/orbit --body "Developer ID A
   If you already configured `APP_STORE_CONNECT_KEY_IDENTIFIER`, `APP_STORE_CONNECT_ISSUER_ID`, and `APP_STORE_CONNECT_PRIVATE_KEY` for TestFlight below, `release.yml` reuses them automatically. To configure a dedicated desktop key instead, create a `.p8` key (Admin / Developer / App Manager role) in App Store Connect and set:
 
   ```bash
-  gh secret set APPLE_API_KEY --repo <OWNER>/orbit --body "<KEY_ID>"
-  gh secret set APPLE_API_ISSUER --repo <OWNER>/orbit --body "<ISSUER_ID>"
+  gh secret set APPLE_API_KEY --repo <OWNER>/orbit
+  gh secret set APPLE_API_ISSUER --repo <OWNER>/orbit
   gh secret set APPLE_API_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
   ```
 
 - **Option B — Apple ID + App-Specific Password**:
 
   ```bash
-  gh secret set APPLE_ID --repo <OWNER>/orbit --body "<APPLE_ID_EMAIL>"
-  gh secret set APPLE_PASSWORD --repo <OWNER>/orbit --body "<APP_SPECIFIC_PASSWORD>"
-  gh secret set APPLE_TEAM_ID --repo <OWNER>/orbit --body "<10_CHAR_TEAM_ID>"
+  gh secret set APPLE_ID --repo <OWNER>/orbit
+  gh secret set APPLE_PASSWORD --repo <OWNER>/orbit
+  gh secret set APPLE_TEAM_ID --repo <OWNER>/orbit
   ```
 
 ### Verification & Fallback Behavior
@@ -66,9 +67,9 @@ xattr -dr com.apple.quarantine /Applications/Orbit.app
 # Generate an RSA-2048 private key for cloud-side certificate issuance
 openssl genrsa 2048 2>/dev/null | gh secret set CERTIFICATE_PRIVATE_KEY --repo <OWNER>/orbit
 
-# Store App Store Connect API credentials
-gh secret set APP_STORE_CONNECT_ISSUER_ID --repo <OWNER>/orbit --body "<ISSUER_ID>"
-gh secret set APP_STORE_CONNECT_KEY_IDENTIFIER --repo <OWNER>/orbit --body "<KEY_ID>"
+# Store App Store Connect API credentials (enter values interactively or via stdin)
+gh secret set APP_STORE_CONNECT_ISSUER_ID --repo <OWNER>/orbit
+gh secret set APP_STORE_CONNECT_KEY_IDENTIFIER --repo <OWNER>/orbit
 gh secret set APP_STORE_CONNECT_PRIVATE_KEY --repo <OWNER>/orbit < ~/Downloads/AuthKey_XXXXXX.p8
 
 # Save Bundle ID and trigger an initial upload
@@ -93,9 +94,10 @@ base64 -i path/to/app.cer | tr -d '\n' | gh secret set HARMONY_SIGNING_CERT --re
 base64 -i path/to/profile.p7b | tr -d '\n' | gh secret set HARMONY_SIGNING_PROFILE --repo <OWNER>/orbit
 base64 -i path/to/keystore.p12 | tr -d '\n' | gh secret set HARMONY_SIGNING_KEYSTORE --repo <OWNER>/orbit
 
-gh secret set HARMONY_SIGNING_KEY_ALIAS --repo <OWNER>/orbit --body "<KEY_ALIAS>"
-gh secret set HARMONY_SIGNING_KEY_PASSWORD --repo <OWNER>/orbit --body "<KEY_PASSWORD>"
-gh secret set HARMONY_SIGNING_STORE_PASSWORD --repo <OWNER>/orbit --body "<KEYSTORE_PASSWORD>"
+# Prompt interactively so key/store passwords never appear in shell history or process argv:
+gh secret set HARMONY_SIGNING_KEY_ALIAS --repo <OWNER>/orbit
+gh secret set HARMONY_SIGNING_KEY_PASSWORD --repo <OWNER>/orbit
+gh secret set HARMONY_SIGNING_STORE_PASSWORD --repo <OWNER>/orbit
 ```
 
 ### Local Signing for Unsigned HAPs
@@ -111,3 +113,47 @@ java -jar "$HOS_SDK_HOME/default/openharmony/toolchains/lib/hap-sign-tool.jar" s
   -inFile Orbit-HarmonyOS.hap -outFile Orbit-HarmonyOS-signed.hap -signCode 1
 hdc install Orbit-HarmonyOS-signed.hap
 ```
+
+---
+
+## 4. Windows Authenticode & Azure Trusted Signing
+
+The `build-windows-cli` and `build-windows-desktop` jobs in [`.github/workflows/release.yml`](../../.github/workflows/release.yml) integrate optional Authenticode code signing and RFC 3161 timestamping for both `x64` (`x86_64-pc-windows-msvc`) and `arm64` (`aarch64-pc-windows-msvc`) artifacts via [`scripts/windows-sign.ps1`](../../scripts/windows-sign.ps1) and Tauri v2's `bundle.windows.signCommand`.
+
+When enabled, CI signs and verifies (`signtool verify /pa /v` + `Get-AuthenticodeSignature` timestamp validation):
+- Standalone CLI binaries: `orbit-windows-x86_64.exe`, `orbit-windows-aarch64.exe`
+- Desktop executables & sidecars: `orbit-desktop.exe`, bundled `orbit.exe` sidecar, NSIS uninstaller
+- Desktop installers: `Orbit-Windows-x64-setup.exe`, `Orbit-Windows-arm64-setup.exe`, `Orbit-Windows-x64.msi`, `Orbit-Windows-arm64.msi`
+
+### Option A — Azure Trusted Signing (Recommended)
+
+Azure Trusted Signing eliminates SmartScreen reputation cold-start warnings without exporting a static `.pfx` private key:
+
+```bash
+# Enter values interactively (or pipe via stdin) so credentials never appear in shell history or process argv:
+gh secret set AZURE_TENANT_ID --repo <OWNER>/orbit
+gh secret set AZURE_CLIENT_ID --repo <OWNER>/orbit
+gh secret set AZURE_CLIENT_SECRET --repo <OWNER>/orbit
+gh secret set AZURE_TRUSTED_SIGNING_ENDPOINT --repo <OWNER>/orbit
+gh secret set AZURE_TRUSTED_SIGNING_ACCOUNT --repo <OWNER>/orbit
+gh secret set AZURE_TRUSTED_SIGNING_PROFILE --repo <OWNER>/orbit
+
+# Optional RFC 3161 timestamp override (defaults to http://timestamp.acs.microsoft.com)
+printf '%s' "http://timestamp.acs.microsoft.com" | gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit
+```
+
+### Option B — OV / EV Code-Signing Certificate (`.pfx`)
+
+```bash
+base64 -i OrbitCodeSigning.pfx | tr -d '\n' | gh secret set WINDOWS_CERTIFICATE_BASE64 --repo <OWNER>/orbit
+# Prompt interactively so the .pfx password never enters shell history or process argv:
+gh secret set WINDOWS_CERTIFICATE_PASSWORD --repo <OWNER>/orbit
+
+# Optional RFC 3161 timestamp override (defaults to http://timestamp.digicert.com)
+printf '%s' "http://timestamp.digicert.com" | gh secret set WINDOWS_TIMESTAMP_URL --repo <OWNER>/orbit
+```
+
+### Credential Hygiene & SmartScreen Fallback
+
+- **Zero `argv` secret exposure**: `scripts/windows-sign.ps1` imports `.pfx` bytes directly into `CurrentUser\My` via the in-process .NET `X509Certificate2Collection` API, signs by `/sha1` thumbprint, and removes the certificate in the `if: always()` cleanup step. Azure Trusted Signing reads service-principal variables via `EnvironmentCredential`.
+- **Unsigned fallback**: When neither secret set is configured, `release.yml` publishes unsigned Windows artifacts and automatically appends a **Windows SmartScreen Note** to the GitHub Release body instructing users to verify `SHA256SUMS.txt` (`Get-FileHash .\Orbit-Windows-x64-setup.exe -Algorithm SHA256`) before clicking **More info → Run anyway**, or to install the CLI via `irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex`.

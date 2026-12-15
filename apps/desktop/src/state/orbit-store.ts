@@ -19,9 +19,7 @@ import {
   compareSemver,
   isAgentBackgroundWaiting,
   isAgentForegroundRunning,
-  isLinuxDesktop,
-  isMacDesktop,
-  isWindowsDesktop,
+  applyPlatformClasses,
   normalizeSemver,
   orbitIpc,
 } from "@/lib/orbit-ipc";
@@ -40,7 +38,7 @@ import { createAutomationsSlice } from "./slices/automations-slice";
 import { createFleetSlice } from "./slices/fleet-slice";
 import { createPreferencesSlice } from "./slices/preferences-slice";
 import { createStageStreamSlice } from "./slices/stage-stream-slice";
-import { createTerminalSlice } from "./slices/terminal-slice";
+import { createTerminalSlice, terminalOwnerChanged } from "./slices/terminal-slice";
 import { createUpdaterSlice } from "./slices/updater-slice";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 import {
@@ -198,21 +196,13 @@ const hmrData = viteHot?.data;
 const initialPrefs = loadPrefs();
 const initialTheme: ThemeMode = initialPrefs.theme ?? preferenceDefaults.theme;
 const initialResolvedTheme: ResolvedTheme = resolveTheme(initialTheme);
-applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
+export const initialThemeReady = applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
   if (kernel.getState().theme === "system" && kernel.getState().resolvedTheme !== fresh) {
     setState((s) => (s.theme === "system" ? { ...s, resolvedTheme: fresh } : s));
   }
 });
 applyTypography(resolveTypography(initialPrefs));
-if (typeof document !== "undefined") {
-  if (isMacDesktop()) {
-    document.documentElement.classList.add("orbit-mac");
-  } else if (isWindowsDesktop()) {
-    document.documentElement.classList.add("orbit-windows");
-  } else if (isLinuxDesktop()) {
-    document.documentElement.classList.add("orbit-linux");
-  }
-}
+applyPlatformClasses();
 
 let disposed = false;
 let initialized = false;
@@ -468,11 +458,22 @@ function syncDraftMutations(prev: OrbitUiState, next: OrbitUiState): void {
   }
 }
 
+// Reject pending input even if an A → B → A switch is batched into one React commit.
+let terminalInputEpoch = 0;
+let inputScopeEpoch = 0;
+const getTerminalInputEpoch = () => terminalInputEpoch;
+const getInputScopeEpoch = () => inputScopeEpoch;
+
 function setState(updater: (prev: OrbitUiState) => OrbitUiState, persist = false): void {
   if (disposed) return;
   const prev = kernel.getState();
   const next = updater(prev);
   if (next === prev) return;
+  if (prev.selectedHostId !== next.selectedHostId || prev.selectedAgentId !== next.selectedAgentId ||
+      prev.isDraftNewSession !== next.isDraftNewSession || prev.selectedWorkspaceCwd !== next.selectedWorkspaceCwd) {
+    inputScopeEpoch++;
+  }
+  if (terminalOwnerChanged(prev, next)) terminalInputEpoch++;
   const dirtyMask = computeChangedTopicMask(prev, next);
   kernel.replaceStateSilent(next);
   if (persist) {
@@ -1080,12 +1081,12 @@ function subscribeCoreEvents(): Promise<void> {
 }
 
 const storeContext: OrbitStoreContext = {
+  getTerminalInputEpoch,
+  getInputScopeEpoch,
   getState: () => kernel.getState(),
   setState,
   replaceStateSilent: (next) => kernel.replaceStateSilent(next),
-  get actions(): OrbitCrossSliceActions {
-    return orbitActions;
-  },
+  get actions(): OrbitCrossSliceActions { return orbitActions; },
   isInitialized: () => initialized,
   setInitialized: (value) => {
     initialized = value;
@@ -1143,6 +1144,8 @@ export function getOrbitState(): OrbitUiState {
 }
 
 export const orbitActions = {
+  getTerminalInputEpoch,
+  getInputScopeEpoch,
   ...fleetSlice,
   ...updaterSlice,
   ...stageStreamSlice,
@@ -1468,7 +1471,7 @@ export function useOrbitSelector<T>(
     return nextValue;
   }, []);
 
-  return useSyncExternalStore(subscribe, getSnapshot);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /**

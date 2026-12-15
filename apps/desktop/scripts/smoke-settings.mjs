@@ -314,6 +314,18 @@ export async function exerciseLocalSettings(cdp) {
   };
 
   await go("general");
+  for (const [status, hint] of [
+    ["installed_manual_path_required", "Add /mock/bin to PATH"],
+    ["installed_and_added_to_path", "Open a new terminal"],
+    ["already_on_path", "already on PATH"],
+  ]) {
+    await evaluate(value => { window.smokeCliStatus = value; }, status);
+    await click("button", "Install orbit CLI");
+    await waitFor(status, hint => {
+      const text = document.querySelector("[data-cli-result]")?.textContent;
+      return text?.includes(hint) && text.includes("/mock/bin/orbit") && !document.body.innerText.includes("UNTRANSLATED");
+    }, hint);
+  }
   assert.equal(
     await evaluate(() => Boolean(
       document.querySelector('[data-setting-id="settings.language"]') &&

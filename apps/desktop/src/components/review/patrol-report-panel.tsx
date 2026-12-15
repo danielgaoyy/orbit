@@ -302,7 +302,7 @@ export const PatrolReportPanel = memo(function PatrolReportPanel({
               </div>
 
               {/* Scrollable Findings Well */}
-              <div className="border-border-subtle bg-surface-recessed flex max-h-[260px] flex-col gap-1.5 overflow-y-auto rounded-lg border p-1.5">
+              <div className="orbit-native-scroll border-border-subtle bg-surface-recessed flex max-h-[260px] flex-col gap-1.5 overflow-y-auto rounded-lg border p-1.5">
                 {visibleFindings.map((finding) => {
                   const loc = formatPatrolLocation(finding);
                   return (
@@ -370,7 +370,7 @@ export const PatrolReportPanel = memo(function PatrolReportPanel({
                       )}
 
                       {finding.evidence.trim() && (
-                        <pre className="border-border-subtle bg-surface-recessed text-ink-secondary selectable-text m-0 overflow-x-auto rounded border px-2 py-1 font-mono text-[11px] leading-[17px]">
+                        <pre className="orbit-native-scroll border-border-subtle bg-surface-recessed text-ink-secondary selectable-text m-0 overflow-x-auto rounded border px-2 py-1 font-mono text-[11px] leading-[17px]">
                           {finding.evidence}
                         </pre>
                       )}

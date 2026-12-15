@@ -1,3 +1,4 @@
+import { splitDisplayPath } from "@/lib/utils";
 import { useEffect, useRef } from "react";
 import {
   AtSign,
@@ -156,9 +157,7 @@ export function MentionMenu({
 
             if (item.kind === "file") {
               const path = item.file_path || item.title;
-              const slashIdx = path.lastIndexOf("/");
-              const basename = slashIdx >= 0 ? path.slice(slashIdx + 1) : path;
-              const dirPath = slashIdx >= 0 ? path.slice(0, slashIdx) : "";
+              const { name: basename, dir: dirPath } = splitDisplayPath(path);
               const FileIcon = resolveSemanticFileIcon(basename);
               return (
                 <button

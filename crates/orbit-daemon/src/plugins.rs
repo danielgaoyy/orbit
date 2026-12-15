@@ -1,6 +1,7 @@
 //! Host-local plugin registry. Only a manifest and its referenced module are installed.
 mod guest;
 mod io;
+pub(crate) use io::open_log;
 
 use anyhow::{Context, Result, bail, ensure};
 use orbit_protocol::{

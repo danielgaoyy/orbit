@@ -32,6 +32,18 @@ pub fn enrich_plan_approval_from_store(
     workspace_cwd: &Path,
     payload: &mut PlanApprovalPayload,
 ) {
+    enrich_plan_approval_from_store_with_extra_roots(store, agent_id, workspace_cwd, &[], payload);
+}
+
+/// Variant of [`enrich_plan_approval_from_store`] authorizing additional verified provider
+/// account-slot plan directories (`W-P2-22`).
+pub fn enrich_plan_approval_from_store_with_extra_roots(
+    store: &OrbitStore,
+    agent_id: &str,
+    workspace_cwd: &Path,
+    extra_roots: &[std::path::PathBuf],
+    payload: &mut PlanApprovalPayload,
+) {
     let needs_file_verification = payload.plan_file_path.is_some() && !payload.plan_file_backed;
     if !payload.plan_markdown.trim().is_empty()
         && payload.plan_title.is_some()
@@ -78,11 +90,12 @@ pub fn enrich_plan_approval_from_store(
         }
     }
 
-    orbit_providers::plan_approval::enrich_plan_payload(
+    orbit_providers::plan_approval::enrich_plan_payload_with_extra_roots(
         payload,
         workspace_cwd,
         fallback_file.as_deref(),
         fallback_assistant.as_deref(),
+        extra_roots,
     );
 }
 

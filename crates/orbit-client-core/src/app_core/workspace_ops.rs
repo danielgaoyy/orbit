@@ -74,6 +74,47 @@ struct OwnedLocalReadScope {
 }
 
 impl OrbitAppCore {
+    /// Resolve tilde against this host's own directory listing.
+    pub async fn resolve_host_home_dir(&self, host_id: &str) -> Result<String, String> {
+        let valid = |home: &str| !matches!(home.trim(), "" | "/");
+        if let Some(home) = self
+            .hosts
+            .read()
+            .map_err(|_| "host unavailable")?
+            .get(host_id)
+            .ok_or("unknown host")?
+            .authoritative_home_dir()
+            .filter(|h| valid(h))
+        {
+            return Ok(home);
+        }
+        let request_id = home_probe_id();
+        let request = WireMessage::ListDirectory {
+            request_id,
+            path: Some("~".into()),
+        };
+        let reply = self
+            .correlated_host_rpc(host_id, request_id, request, Duration::from_secs(15), move |msg| {
+                matches!(msg, WireMessage::DirectoryEntriesResponse { request_id: id, .. } if *id == request_id)
+            })
+            .await;
+        let home = match reply {
+            Ok(WireMessage::DirectoryEntriesResponse { current_path, .. })
+                if valid(&current_path) =>
+            {
+                current_path
+            }
+            _ => return Err("host home unavailable".into()),
+        };
+        self.hosts
+            .write()
+            .map_err(|_| "host unavailable")?
+            .get_mut(host_id)
+            .ok_or("host removed")?
+            .authoritative_home_dir = Some(home.clone());
+        Ok(home)
+    }
+
     pub fn list_directory(self: &Arc<Self>, host_id: &str, path: Option<String>) {
         self.dispatch_wire_queued(
             host_id,

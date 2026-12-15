@@ -1,3 +1,4 @@
+import { t as translateGlobal } from "@/lib/i18n";
 import {
   useCallback,
   useEffect,
@@ -317,7 +318,7 @@ export function useTransientCopied(durationMs = 1400) {
         triggerCopied();
         return true;
       } catch {
-        if (errorToast) orbitActions.showToast(errorToast);
+        orbitActions.showToast(errorToast ?? translateGlobal("shell.clipboard"));
         return false;
       }
     },

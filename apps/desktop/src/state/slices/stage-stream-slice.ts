@@ -1630,7 +1630,8 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async stageAndAttachFile(file: File): Promise<void> {
+    async stageAndAttachFile(file: File, valid?: () => boolean): Promise<void> {
+      if (valid && !valid()) return;
       if (file.size > MAX_ATTACHMENT_BYTES) {
         notifyToast(translateGlobal("composer.toastAttachmentTooLarge", { name: file.name }));
         return;
@@ -1663,6 +1664,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       }
 
       const buf = await file.arrayBuffer();
+      if ((valid && !valid()) || hostId !== getState().selectedHostId || scopeKey !== composerScopeKey(getState())) return;
       const rawBytes = new Uint8Array(buf);
       const mediaKind = detectRichMediaKind(file.name, file.type);
 

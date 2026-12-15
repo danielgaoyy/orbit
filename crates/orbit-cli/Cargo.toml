@@ -12,6 +12,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+clap_complete.workspace = true
+rpassword.workspace = true
 axum.workspace = true
 cap-std = "4"
 orbit-protocol.workspace = true
@@ -37,6 +39,7 @@ reqwest.workspace = true
 base64.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sysinfo.workspace = true
 windows-service = "0.8"
 sha2.workspace = true
 

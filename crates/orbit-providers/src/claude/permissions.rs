@@ -1,7 +1,7 @@
 //! Tool permission requests, questions, and plan approval commands.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use orbit_protocol::{AgentStatus, PlanApprovalAction, QuestionItem, SessionMode};
 use serde_json::{Value, json};
@@ -275,6 +275,7 @@ impl ClaudeActorState {
     }
 }
 
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_claude_control_request(
     val: &Value,
@@ -282,6 +283,40 @@ pub(super) async fn handle_claude_control_request(
     workspace_cwd: &Path,
     last_plan_file_path: Option<&str>,
     last_assistant_text: Option<&str>,
+    active_turn_id: &Option<String>,
+    frame_seq: Option<u64>,
+    shim: &orbit_shim::ShimClient,
+    pending_perms: &mut HashMap<String, PendingClaudePerm>,
+    pending_perm_order: &mut VecDeque<String>,
+    resolved_perms: &crate::driver::ResolvedPermissionTracker,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+) {
+    handle_claude_control_request_with_extra_roots(
+        val,
+        current_mode,
+        workspace_cwd,
+        last_plan_file_path,
+        last_assistant_text,
+        &[],
+        active_turn_id,
+        frame_seq,
+        shim,
+        pending_perms,
+        pending_perm_order,
+        resolved_perms,
+        evt_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_claude_control_request_with_extra_roots(
+    val: &Value,
+    current_mode: &SessionMode,
+    workspace_cwd: &Path,
+    last_plan_file_path: Option<&str>,
+    last_assistant_text: Option<&str>,
+    extra_plan_roots: &[PathBuf],
     active_turn_id: &Option<String>,
     frame_seq: Option<u64>,
     shim: &orbit_shim::ShimClient,
@@ -414,11 +449,12 @@ pub(super) async fn handle_claude_control_request(
         Some("exit_plan_mode"),
     );
     if let Some(ref mut plan) = plan_approval {
-        crate::plan_approval::enrich_plan_payload(
+        crate::plan_approval::enrich_plan_payload_with_extra_roots(
             plan,
             workspace_cwd,
             last_plan_file_path,
             last_assistant_text,
+            extra_plan_roots,
         );
     }
 

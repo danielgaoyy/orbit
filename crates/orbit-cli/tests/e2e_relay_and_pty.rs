@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    assert_wait, assert_wait_sync, base_tmp_dir, connect_via_relay_retry,
-    create_workspace_rpc_result, default_create_workspace_request, direct_pairing_uri, drop_core,
-    init_orbit_exe_override, list_agents_rpc, make_host_profile, new_temp_dir,
-    start_allowlisted_relay_with_addr, start_fleet_token_relay, start_relay_with_daemon,
-    wait_until_sync_poll,
+    assert_wait, assert_wait_sync, connect_via_relay_retry, create_workspace_rpc_result,
+    default_create_workspace_request, direct_pairing_uri, drop_core, init_orbit_exe_override,
+    list_agents_rpc, make_host_profile, new_temp_dir, start_allowlisted_relay_with_addr,
+    start_fleet_token_relay, start_relay_with_daemon, wait_until_sync_poll,
 };
 use orbit_client_core::{
     ClientCoreError, ClientInboundEvent, HostConnectionState, HostRouteMode, MultiHostFleet,
@@ -523,7 +522,7 @@ async fn detached_orbit_shim_isolates_process_group_hides_argv_secrets_and_survi
         mode: orbit_shim::ShimMode::Stdio,
         program: "/bin/cat".into(),
         args: vec![],
-        cwd: base_tmp_dir(),
+        cwd: common::base_tmp_dir(),
         env,
         cleanup_paths: vec![cleanup_file.clone()],
     };

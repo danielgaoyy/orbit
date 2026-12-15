@@ -1,8 +1,9 @@
-import { memo, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef } from "react";
 import { ArrowRight, Compass } from "lucide-react";
 import { HostMigrationSection } from "@/components/settings/host-security-ops-panels";
 import {
   SettingCard,
+  SettingToggleRow,
   SettingGroup,
   SettingRow,
   SettingSectionHeader,
@@ -12,7 +13,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { LOCALES, useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
-import { isWebRuntime, normalizeSemver, type SessionMode } from "@/lib/orbit-ipc";
+import { isWindowsDesktop } from "@/lib/platform";
+import { orbitIpc, type InstallCliResult, type DesktopShellPrefs, isWebRuntime, normalizeSemver, type SessionMode } from "@/lib/orbit-ipc";
 import { type ActiveTurnSendBehavior, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const languageOptions = LOCALES.map((item) => ({
@@ -63,6 +65,7 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
             onChange={(nextLocale) => orbitActions.setLocale(nextLocale)}
             menuClassName="w-[216px]"
           />
+          {!isWebRuntime() && <ShellSettings />}
           <SettingRow settingId="settings.setupGuide" title={t("settings.setupGuide")} description={t("settings.setupGuideDesc")}>
             <Button variant="outline" size="sm" onClick={() => orbitActions.openOnboardingGuide()} className="text-[13px]">
               <Compass className="text-ink-muted size-[13px]" />
@@ -143,3 +146,58 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
     </div>
   );
 });
+
+export function cliInstallHint(res: InstallCliResult | string, t: ReturnType<typeof useI18n>["t"]) {
+  if (typeof res === "string") return t("shell.cliLegacy");
+  const status = res.status ?? (res.already_on_path ? "already_on_path" :
+    res.added_to_path || res.restart_shell_required ? "installed_and_added_to_path" :
+      "installed_manual_path_required");
+  const paths = { path: res.installed_path, dir: res.bin_dir };
+  if (status === "installed_manual_path_required") return t("shell.cliManual", paths);
+  const installed = t(status === "already_on_path" ? "shell.cliReady" : "shell.cliAdded", paths);
+  return (res.restart_shell_required ?? status === "installed_and_added_to_path")
+    ? installed + " " + t("shell.cliRestart") : installed;
+}
+
+function ShellSettings() {
+  const { t } = useI18n();
+  const [result, setResult] = useState<InstallCliResult | string>();
+  const [prefs, setPrefs] = useState<DesktopShellPrefs>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void orbitIpc.getDesktopShellPrefs().then(value => {
+      if (active) setPrefs(value);
+    }).catch(error => { if (active) orbitActions.showToast(String(error)); });
+    return () => { active = false; };
+  }, []);
+  if (!prefs) return null;
+
+  const update = async (request: Promise<DesktopShellPrefs>) => {
+    setBusy(true);
+    try {
+      setPrefs(await request);
+    } catch (error) {
+      orbitActions.showToast(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <>
+    <SettingToggleRow title={t("shell.tray")} checked={prefs.close_to_tray} disabled={busy}
+      onChange={closeToTray => void update(orbitIpc.setDesktopShellPrefs({ closeToTray }))} />
+    <SettingToggleRow title={t("shell.login")} checked={prefs.launch_at_login} disabled={busy}
+      onChange={launchAtLogin => void update(orbitIpc.setDesktopShellPrefs({ launchAtLogin }))} />
+    <SettingRow title="orbit CLI" description={t(isWindowsDesktop() ? "shell.cliWindows" : "shell.cliUnix")}>
+      <Button size="sm" variant="outline" disabled={busy || prefs.cli_on_path}
+        onClick={() => void update(orbitIpc.installCliToPath().then(res => {
+          setResult(res);
+          orbitActions.showToast(cliInstallHint(res, t));
+          return orbitIpc.getDesktopShellPrefs();
+        }))}>
+        {t(prefs.cli_on_path ? "shell.installed" : isWindowsDesktop() ? "shell.install" : "shell.installUnix")}
+      </Button>
+    </SettingRow>
+    {result !== undefined && <p data-cli-result="" className="text-ink-secondary select-text">{cliInstallHint(result, t)}</p>}
+  </>;
+}

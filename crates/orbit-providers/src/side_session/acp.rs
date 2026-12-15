@@ -89,6 +89,7 @@ pub(super) async fn spawn_acp_warm_side_session(
         &cfg.executable,
         &spawn_args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;

@@ -138,7 +138,8 @@ impl AgentOrchestrator {
                 .map(|cwd| cwd.join(&dir))
                 .unwrap_or(dir)
         };
-        std::fs::canonicalize(&abs).unwrap_or(abs)
+        crate::platform::canonicalize_clean(&abs)
+            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(&abs))
     }
 
     /// Resolve a Unix Domain Socket path guaranteed to fit within platform `sun_path` limits
@@ -644,6 +645,10 @@ impl AgentOrchestrator {
                 format!("ws://127.0.0.1:{daemon_port}/ws"),
             );
         }
+        #[cfg(windows)]
+        let mut isolated = summary
+            .account_slot_id()
+            .is_some_and(|s| s != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
         let mut started_account_principal_hash: Option<String> = None;
         if let Some(mgr) = self.account_slots().await {
             let effective_slot = summary
@@ -653,6 +658,10 @@ impl AgentOrchestrator {
             let is_default_slot = effective_slot
                 .as_deref()
                 .is_none_or(|s| s == orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID);
+            #[cfg(windows)]
+            {
+                isolated = !is_default_slot;
+            }
             if is_default_slot {
                 if let Some((_, hash)) = mgr.detected_default_identity(summary.provider).await {
                     started_account_principal_hash = hash;
@@ -662,6 +671,14 @@ impl AgentOrchestrator {
                 extra_env.extend(slot_env);
             }
         }
+        #[cfg(windows)]
+        orbit_providers::readiness::authorize_session_env(
+            summary.provider,
+            summary.model.as_deref(),
+            isolated,
+            &mut extra_env,
+            |key| std::env::var(key).ok(),
+        );
         if matches!(summary.provider, ProviderKind::ClaudeCode) && daemon_port > 0 {
             extra_env.insert("ORBIT_PRE_TOOL_HOOK".into(), "1".into());
         } else if matches!(summary.provider, ProviderKind::Codex) {

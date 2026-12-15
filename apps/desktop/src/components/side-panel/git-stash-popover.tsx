@@ -247,7 +247,7 @@ export const GitStashPopover = memo(function GitStashPopover({
               {t("review.stashEmpty")}
             </p>
           ) : (
-            <div className="flex max-h-[210px] flex-col gap-1.5 overflow-y-auto">
+            <div className="orbit-native-scroll flex max-h-[210px] flex-col gap-1.5 overflow-y-auto">
               {stashes.map((entry) => {
                 const rowBusy =
                   busyAction === `apply:${entry.stash_ref}` ||

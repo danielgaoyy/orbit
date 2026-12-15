@@ -255,3 +255,11 @@ describe("markdown-helpers & MarkdownBlocksView (B3-08)", () => {
     assert.doesNotMatch(html, /uppercase|border-r|even:bg-/);
   });
 });
+
+it("never sends Enter for terminal controls or mixed line separators", () => {
+  for (const sep of ["\r", "\r\n", "\n", "\u2028", "\u2029", "\r\n\r\u2028\n", "\x1b", "\0", "\t", "\x0b", "\x7f", "\x85", "\x9f"]) {
+    const result = classifyRunnableShellSnippet("sh", "echo one" + sep + "echo two");
+    assert.equal(result.safeToAutoExecute, false, JSON.stringify(sep));
+    if (/[\r\n\u2028\u2029]/.test(sep)) assert.ok(result.isMultiline);
+  }
+});

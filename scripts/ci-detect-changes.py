@@ -2,8 +2,8 @@
 """Deterministic path & change classifier for GitHub Actions CI.
 
 Computes exact scope booleans (`docs_only`, `version_bump_only`, `release_bump_push`,
-`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `ios`, `android`, `bindings_sync`,
-`web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
+`rust_core`, `desktop`, `tauri_rust`, `windows_rust`, `windows_frontend`, `ios`, `android`,
+`bindings_sync`, `web_wasm`) and writes them to `$GITHUB_OUTPUT` (or stdout when run locally).
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ VERSION_BUMP_FILES = {
 SENSITIVE_VERSION_FILES = {
     "Cargo.toml",
     "apps/desktop/src-tauri/Cargo.toml",
+    # Also carries Windows NSIS/MSI bundle config: only pure `"version"` edits may skip Windows CI.
+    "apps/desktop/src-tauri/tauri.conf.json",
     "apps/desktop/src/components/settings/general-section.tsx",
     "apps/desktop/src/lib/ipc/client.ts",
     "apps/desktop/scripts/smoke-render.mjs",
@@ -45,11 +47,33 @@ SENSITIVE_VERSION_FILES = {
 }
 
 VERSION_LINE_RE = re.compile(
-    r'(version\s*=\s*"\d+\.\d+\.\d+"|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
+    r'(version\s*=\s*"\d+\.\d+\.\d+"|"version":\s*"\d+\.\d+\.\d+",?\s*$|daemon_version:\s*"\d+\.\d+\.\d+"|core_version:\s*"\d+\.\d+\.\d+"|'
     r'return\s+"\d+\.\d+\.\d+"|get_app_version",\s*"\d+\.\d+\.\d+"|normalizeSemver\(storeAppVersion\)\s*\?\?\s*"\d+\.\d+\.\d+"|'
     r'CFBundleShortVersionString"\]\s+as\?\s+String\s+\?\?\s+"\d+\.\d+\.\d+"|'
     r'export const ORBIT_VERSION\s*=\s*"v\d+\.\d+\.\d+";|export const ORBIT_VERSION_SHORT\s*=\s*"v\d+\.\d+";)'
 )
+
+# Release-coupled Windows packaging / installer / signing files. Editing any of these must
+# always run the native Windows CI job (and the macOS Tauri job where Tauri config is shared),
+# because they otherwise only execute for real inside `release.yml` on tag pushes.
+WINDOWS_RELEASE_COUPLED_FILES = {
+    ".github/workflows/release.yml",
+    "apps/desktop/src-tauri/tauri.conf.json",
+    "scripts/verify-release-artifacts.sh",
+    "scripts/windows-sign.ps1",
+    "scripts/windows-release-smoke.ps1",
+    "scripts/windows-daemon-roles.txt",
+    "scripts/check-windows-guards.mjs",
+    "deploy/install.ps1",
+    "apps/desktop/package.json",
+    "apps/desktop/package-lock.json",
+}
+WINDOWS_RELEASE_COUPLED_PREFIXES = ("apps/desktop/src-tauri/windows/",)
+
+TAURI_RELEASE_COUPLED_FILES = {
+    ".github/workflows/release.yml",
+    "apps/desktop/src-tauri/tauri.conf.json",
+}
 
 
 def run_cmd(args: list[str]) -> str:
@@ -160,6 +184,7 @@ def main() -> int:
             "desktop": "true",
             "tauri_rust": "false" if release_bump_push else "true",
             "windows_rust": "false" if release_bump_push else "true",
+            "windows_frontend": "false" if release_bump_push else "true",
             "ios": "false" if release_bump_push else "true",
             "android": "false" if release_bump_push else "true",
             "bindings_sync": "false" if release_bump_push else "true",
@@ -182,6 +207,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "true",
                 "windows_rust": "true",
+                "windows_frontend": "true",
                 "ios": "true",
                 "android": "true",
                 "bindings_sync": "true",
@@ -197,6 +223,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -211,6 +238,7 @@ def main() -> int:
                 "desktop": "true" if matches_any(files, ("apps/docs/",)) else "false",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -225,6 +253,7 @@ def main() -> int:
                 "desktop": "true",
                 "tauri_rust": "false",
                 "windows_rust": "false",
+                "windows_frontend": "false",
                 "ios": "false",
                 "android": "false",
                 "bindings_sync": "false",
@@ -276,12 +305,22 @@ def main() -> int:
                     "crates/orbit-providers/",
                     "crates/orbit-store/",
                 ),
-                {"Cargo.toml", "Cargo.lock"},
+                {"Cargo.toml", "Cargo.lock"} | TAURI_RELEASE_COUPLED_FILES,
             )
             windows_rust = ci_touched or matches_any(
                 files,
-                ("crates/", "apps/desktop/src-tauri/"),
-                {"Cargo.toml", "Cargo.lock"},
+                ("crates/", "apps/desktop/src-tauri/") + WINDOWS_RELEASE_COUPLED_PREFIXES,
+                {"Cargo.toml", "Cargo.lock"} | WINDOWS_RELEASE_COUPLED_FILES,
+            )
+            windows_frontend = ci_touched or windows_rust or matches_any(
+                files,
+                ("apps/desktop/src/", "apps/desktop/scripts/"),
+                {
+                    "apps/desktop/package.json",
+                    "apps/desktop/package-lock.json",
+                    "scripts/check-desktop-guards.mjs",
+                    "scripts/check-windows-guards.mjs",
+                },
             )
             ios = ci_touched or matches_any(
                 files,
@@ -354,6 +393,7 @@ def main() -> int:
                 "desktop": "true" if desktop else "false",
                 "tauri_rust": "true" if tauri_rust else "false",
                 "windows_rust": "true" if windows_rust else "false",
+                "windows_frontend": "true" if windows_frontend else "false",
                 "ios": "true" if ios else "false",
                 "android": "true" if android else "false",
                 "bindings_sync": "true" if bindings_sync else "false",

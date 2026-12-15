@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   memo,
   useCallback,
@@ -656,7 +657,7 @@ export const ConversationMessageFooter = memo(function ConversationMessageFooter
   }, []);
 
   const handleCopy = () => {
-    void navigator.clipboard.writeText(copyText).then(() => {
+    void copyTextToClipboard(copyText, () => {
       setCopied(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);

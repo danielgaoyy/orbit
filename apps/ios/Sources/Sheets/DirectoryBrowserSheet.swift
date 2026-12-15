@@ -33,17 +33,14 @@ struct DirectoryBrowserSheet: View {
     }
 
     private func resolveCurrentPath(listing: FfiDirectoryListing?) -> String {
-        let raw = listing?.currentPath ?? resolveInitialTargetCwd(listing: listing)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "~" : trimmed
+        OrbitDirectoryPathLogic.resolveCurrentPath(
+            listingPath: listing?.currentPath,
+            fallbackCwd: resolveInitialTargetCwd(listing: listing)
+        )
     }
 
     private func resolveFolderName(for path: String) -> String {
-        if path == "~" || path == "/" {
-            return path
-        }
-        let name = OrbitFormatters.shortPath(path)
-        return name.isEmpty ? path : name
+        OrbitDirectoryPathLogic.resolveFolderName(for: path)
     }
 
     private func computeFilteredEntries(
@@ -62,7 +59,7 @@ struct DirectoryBrowserSheet: View {
         filter: String
     ) -> [FfiDiscoveredProject] {
         let repos = (detail?.discoveredProjects ?? []).filter {
-            !$0.path.contains("/worktrees/")
+            !OrbitDirectoryPathLogic.isWorktreePath($0.path)
         }
         guard !filter.isEmpty else { return repos }
         return repos.filter {
@@ -80,61 +77,8 @@ struct DirectoryBrowserSheet: View {
         }
     }
 
-    private struct BreadcrumbSegment: Identifiable, Equatable {
-        let id: String
-        let label: String
-        let targetPath: String
-        let isEllipsis: Bool
-    }
-
-    private func computeBreadcrumbSegments(for path: String) -> [BreadcrumbSegment] {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == "~" {
-            return [BreadcrumbSegment(id: "root_~", label: "~", targetPath: "~", isEllipsis: false)]
-        }
-        if trimmed == "/" {
-            return [BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false)]
-        }
-
-        let isAbsolute = trimmed.hasPrefix("/")
-        let parts = trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-        var segments: [BreadcrumbSegment] = []
-
-        if isAbsolute {
-            // Auto-collapse /Users/<name> or /home/<name> into clean ~ root (H-40)
-            if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
-                let homePath = "/\(parts[0])/\(parts[1])"
-                segments.append(BreadcrumbSegment(id: "home_\(homePath)", label: "~", targetPath: homePath, isEllipsis: false))
-                var running = homePath
-                for (idx, part) in parts.dropFirst(2).enumerated() {
-                    running += "/\(part)"
-                    segments.append(BreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
-                }
-            } else {
-                segments.append(BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false))
-                var running = ""
-                for (idx, part) in parts.enumerated() {
-                    running += "/\(part)"
-                    segments.append(BreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
-                }
-            }
-        } else {
-            var running = ""
-            for (idx, part) in parts.enumerated() {
-                running = idx == 0 ? part : "\(running)/\(part)"
-                segments.append(BreadcrumbSegment(id: "rel_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
-            }
-        }
-
-        if segments.count > 4 {
-            return [
-                segments[0],
-                BreadcrumbSegment(id: "ellipsis", label: "…", targetPath: "", isEllipsis: true),
-                segments[segments.count - 2],
-                segments[segments.count - 1]
-            ]
-        }
-        return segments
+    private func computeBreadcrumbSegments(for path: String) -> [DirectoryBreadcrumbSegment] {
+        OrbitDirectoryPathLogic.computeBreadcrumbSegments(for: path)
     }
 
     var body: some View {
@@ -360,38 +304,7 @@ struct DirectoryBrowserSheet: View {
     }
 
     private static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
-        let normReq = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normResp = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normResp.isEmpty else { return false }
-        if normReq.isEmpty || normReq == "~" || normReq == "~/" {
-            return true
-        }
-        if OrbitPathLogic.areCanonicalPathsEqual(normReq, normResp) {
-            return true
-        }
-        let cleanReq = normReq.hasSuffix("/") && normReq.count > 1 ? String(normReq.dropLast()) : normReq
-        let cleanResp = normResp.hasSuffix("/") && normResp.count > 1 ? String(normResp.dropLast()) : normResp
-        if cleanReq == cleanResp {
-            return true
-        }
-        if cleanReq.hasPrefix("~/") {
-            let suffix = String(cleanReq.dropFirst(1))
-            if cleanResp.hasSuffix(suffix) {
-                return true
-            }
-        }
-        if cleanReq.hasPrefix("/") {
-            let standardizedReq = (cleanReq as NSString).standardizingPath
-            if standardizedReq == cleanResp || OrbitPathLogic.areCanonicalPathsEqual(standardizedReq, cleanResp) {
-                return true
-            }
-        }
-        // `orbit-daemon` canonicalizes existing directories (resolving symlinks such as
-        // `/tmp` -> `/private/tmp` or symlinked workspaces) and only falls back to the
-        // remote home directory when the requested directory does not exist.
-        let respCompact = OrbitFormatters.compactPath(cleanResp)
-        let respLooksLikeHome = respCompact == "~" || cleanResp == "/root"
-        return !respLooksLikeHome
+        OrbitDirectoryPathLogic.isRequestedPathSatisfied(requested: requested, resolved: resolved)
     }
 
     private func browseDirectoryScoped(_ path: String?, manualPath: String? = nil) {
@@ -472,7 +385,7 @@ struct DirectoryBrowserSheet: View {
 
     // MARK: - Top Inline Breadcrumb Trail / Manual Path Controls (H-40)
 
-    private func topNavigationControls(crumbs: [BreadcrumbSegment], currentPath: String) -> some View {
+    private func topNavigationControls(crumbs: [DirectoryBreadcrumbSegment], currentPath: String) -> some View {
         let lastCrumbIndex = crumbs.count - 1
         let lastCrumbId = crumbs.last?.id
 

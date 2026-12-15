@@ -187,6 +187,7 @@ async fn boot_claude_side_process(
         &cfg.executable,
         &args,
         &cfg.cwd,
+        &cfg.env,
         cfg.side_sandbox.as_ref(),
         target_tier,
     )?;

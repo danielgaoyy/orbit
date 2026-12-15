@@ -19,7 +19,9 @@ const checksumsUrl = `${releaseBase}/SHA256SUMS.txt`;
 
 const macDmg = `${releaseBase}/Orbit-macOS-AppleSilicon.dmg`;
 const winExe = `${releaseBase}/Orbit-Windows-x64-setup.exe`;
+const winArm64Msi = `${releaseBase}/Orbit-Windows-arm64.msi`;
 const winMsi = `${releaseBase}/Orbit-Windows-x64.msi`;
+const winArm64Exe = `${releaseBase}/Orbit-Windows-arm64-setup.exe`;
 const linuxDebX64 = `${releaseBase}/Orbit-Linux-x64.deb`;
 const linuxDebArm64 = `${releaseBase}/Orbit-Linux-arm64.deb`;
 
@@ -27,29 +29,45 @@ const cliMacArm64 = `${releaseBase}/orbit-cli-macos-arm64`;
 const cliLinuxX64 = `${releaseBase}/orbit-cli-linux-x64`;
 const cliLinuxArm64 = `${releaseBase}/orbit-cli-linux-arm64`;
 const cliWinX64 = `${releaseBase}/orbit-windows-x86_64.exe`;
+const cliWinArm64 = `${releaseBase}/orbit-windows-aarch64.exe`;
 
 const iosIpa = `${releaseBase}/Orbit-iOS-sideload.ipa`;
 const harmonyHap = `${releaseBase}/Orbit-HarmonyOS.hap`;
 
 const cliTabs = [
   {
-    id: "install",
-    label: isZh ? "一键安装 (macOS / Linux)" : "Quick Install (macOS / Linux)",
+    id: "install-unix",
+    prompt: "$",
+    label: isZh ? "macOS / Linux" : "macOS / Linux",
     cmd: "curl -fsSL https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.sh | sh",
     hint: isZh
-      ? "安装脚本自动识别架构并校验下载产物的 SHA-256，单静态二进制零 Node / Python 依赖。"
-      : "Auto-detects architecture and verifies SHA-256 of downloaded artifacts. Single static binary — zero Node or Python runtime.",
+      ? "自动识别架构（亦支持 Windows Git Bash）并校验 SHA-256，单静态二进制零 Node / Python 依赖。"
+      : "Auto-detects architecture (also works in Windows Git Bash) and verifies SHA-256. Single static binary — zero Node or Python runtime.",
+  },
+  {
+    id: "install-win",
+    prompt: "PS>",
+    label: isZh ? "Windows (PowerShell)" : "Windows (PowerShell)",
+    cmd: "irm https://raw.githubusercontent.com/danielgaoyy/orbit/main/deploy/install.ps1 | iex",
+    hint: isZh
+      ? "兼容 Windows PowerShell 5.1 与 PowerShell 7+：自动识别 x64 / ARM64、校验 SHA-256、安全替换运行中的二进制并写入用户 PATH。随后运行：orbit daemon up; orbit pair"
+      : "Works in Windows PowerShell 5.1 & PowerShell 7+: auto-detects x64 / ARM64, verifies SHA-256, safely upgrades running binaries, and updates user PATH. Next: orbit daemon up; orbit pair",
   },
   {
     id: "pair",
+    prompt: "$",
+    promptWin: "PS>",
     label: isZh ? "启动并配对" : "Start & Pair",
     cmd: "orbit daemon up && orbit pair",
+    cmdWin: "orbit daemon up; orbit pair",
     hint: isZh
-      ? "默认仅绑定本机回环 127.0.0.1:6868，生成二维码供手机或桌面端秒连。"
-      : "Binds loopback 127.0.0.1:6868 by default and prints a Noise E2EE pairing QR for mobile & desktop.",
+      ? "默认仅绑定本机回环 127.0.0.1:6868，生成二维码供手机或桌面端秒连（PowerShell 5.1 请使用分号 ; 分隔命令）。"
+      : "Binds loopback 127.0.0.1:6868 by default and prints a Noise E2EE pairing QR for mobile & desktop (uses ';' on Windows PowerShell 5.1).",
   },
   {
     id: "web",
+    prompt: "$",
+    promptWin: "PS>",
     label: isZh ? "托管 Web WASM PWA" : "Serve Web WASM PWA",
     cmd: "orbit daemon --serve-web apps/web/dist",
     hint: isZh
@@ -75,8 +93,8 @@ const copy = isZh
       desktopSub: "基于 Tauri v2 与共享 Rust 引擎构建，120Hz 原生渲染，内置多主机编排、分屏终端、CodeMirror 6 与 Orbit Patrol。",
       macNote: "macOS 13+ · Apple Silicon (arm64)",
       macAlt: "首次启动若遇 Gatekeeper 提示，请查看 Release 说明执行 xattr 放行。",
-      winNote: "Windows 10 / 11 · x64",
-      winAlt: "同时提供企业静默部署 .msi 安装包。",
+      winNote: "Windows 10 / 11 · x64 & ARM64",
+      winAlt: "提供用户态 NSIS (.exe)、企业静默 .msi 与 ARM64 安装包；如遇 SmartScreen 提示请先核对 SHA256SUMS.txt。",
       linuxNote: "Debian / Ubuntu · x64 & arm64",
       linuxAlt: "同时支持 ARM64 Debian 包与纯静态 musl CLI。",
       cliTitle: "宿主 CLI 与 Daemon（单静态 Rust 二进制）",
@@ -84,6 +102,7 @@ const copy = isZh
       copyIdle: "复制",
       copyDone: "已复制",
       copyFallback: "按 ⌘C 复制",
+      copyFallbackWin: "按 Ctrl+C 复制",
       directBins: "直接下载静态二进制：",
       mobileTitle: "移动端与零知识 Web 客户端",
       mobileSub: "一套纯 Rust ViewModel 驱动全端，支持灵动岛、折叠屏自适应、离线语音与 Noise E2EE 直连 / 盲中继。",
@@ -116,8 +135,8 @@ const copy = isZh
       desktopSub: "Built with Tauri v2 and the shared Rust core. 120Hz native chrome with fleet orchestration, split PTY, CodeMirror 6, and Orbit Patrol.",
       macNote: "macOS 13+ · Apple Silicon (arm64)",
       macAlt: "First launch ad-hoc note & xattr command included in release notes.",
-      winNote: "Windows 10 / 11 · x64",
-      winAlt: "Both interactive NSIS setup and enterprise .msi installer included.",
+      winNote: "Windows 10 / 11 · x64 & ARM64",
+      winAlt: "Includes per-user NSIS (.exe), enterprise .msi, and ARM64 builds; verify SHA256SUMS.txt if SmartScreen prompts.",
       linuxNote: "Debian / Ubuntu · x64 & arm64",
       linuxAlt: "Native .deb packages plus zero-glibc musl static CLI for any distro.",
       cliTitle: "Host CLI & Daemon (Single Static Binary)",
@@ -125,6 +144,7 @@ const copy = isZh
       copyIdle: "Copy",
       copyDone: "Copied",
       copyFallback: "Press ⌘C",
+      copyFallbackWin: "Press Ctrl+C",
       directBins: "Direct static binaries:",
       mobileTitle: "Mobile & Zero-Knowledge Web",
       mobileSub: "One pure-Rust ViewModel powers every surface — Dynamic Island, foldables, offline Whisper voice, and Noise E2EE failover.",
@@ -242,10 +262,18 @@ const copy = isZh
           <p class="orbit-dl-spec">{copy.winNote}</p>
           <div class="orbit-dl-card-actions">
             <a class="orbit-btn orbit-btn-secondary orbit-btn-sm" href={winExe}>
-              <span>Setup Installer (.exe)</span>
+              <span>Setup Installer x64 (.exe)</span>
+            </a>
+            <a class="orbit-dl-link" href={winArm64Exe}>
+              <span>ARM64 (.exe)</span>
+              <span aria-hidden="true">↓</span>
             </a>
             <a class="orbit-dl-link" href={winMsi}>
-              <span>Enterprise (.msi)</span>
+              <span>Enterprise x64 (.msi)</span>
+              <span aria-hidden="true">↓</span>
+            </a>
+            <a class="orbit-dl-link" href={winArm64Msi}>
+              <span>Enterprise ARM64 (.msi)</span>
               <span aria-hidden="true">↓</span>
             </a>
           </div>
@@ -296,6 +324,9 @@ const copy = isZh
                 class="orbit-seg-btn"
                 data-cli-tab={t.id}
                 data-cli-cmd={t.cmd}
+                data-cli-cmd-win={t.cmdWin ?? ""}
+                data-cli-prompt={t.prompt}
+                data-cli-prompt-win={t.promptWin ?? t.prompt}
                 data-cli-hint={t.hint}
                 aria-pressed={idx === 0 ? "true" : "false"}
               >
@@ -306,7 +337,7 @@ const copy = isZh
         </div>
 
         <div class="orbit-dl-cmd-row">
-          <span class="orbit-cli-prompt" aria-hidden="true">$</span>
+          <span class="orbit-cli-prompt" data-cli-prompt-out aria-hidden="true">{cliTabs[0].prompt}</span>
           <code data-cli-code>{cliTabs[0].cmd}</code>
           <button
             type="button"
@@ -316,6 +347,7 @@ const copy = isZh
             data-label-idle={copy.copyIdle}
             data-label-done={copy.copyDone}
             data-label-fallback={copy.copyFallback}
+            data-label-fallback-win={copy.copyFallbackWin}
           >
             {copy.copyIdle}
           </button>
@@ -329,6 +361,7 @@ const copy = isZh
           <a href={cliLinuxArm64}>linux-arm64 (musl)</a>
           <a href={cliMacArm64}>macos-arm64</a>
           <a href={cliWinX64}>windows-x64.exe</a>
+          <a href={cliWinArm64}>windows-arm64.exe</a>
         </div>
       </div>
     </div>
@@ -434,16 +467,32 @@ const copy = isZh
     if (cliRoot) {
       const tabs = cliRoot.querySelectorAll<HTMLButtonElement>("[data-cli-tab]");
       const codeEl = cliRoot.querySelector<HTMLElement>("[data-cli-code]");
+      const promptEl = cliRoot.querySelector<HTMLElement>("[data-cli-prompt-out]");
       const hintEl = cliRoot.querySelector<HTMLElement>("[data-cli-hint-out]");
       const copyBtn = cliRoot.querySelector<HTMLButtonElement>("[data-dl-copy]");
+      const isWin = platform === "win";
+
+      if (isWin && copyBtn?.dataset.labelFallbackWin) {
+        copyBtn.dataset.labelFallback = copyBtn.dataset.labelFallbackWin;
+      }
+
+      const activateTab = (tab: HTMLButtonElement) => {
+        tabs.forEach((t) => t.setAttribute("aria-pressed", t === tab ? "true" : "false"));
+        const cmd = (isWin && tab.dataset.cliCmdWin) ? tab.dataset.cliCmdWin : tab.dataset.cliCmd;
+        const prompt = (isWin && tab.dataset.cliPromptWin) ? tab.dataset.cliPromptWin : (tab.dataset.cliPrompt || "$");
+        if (codeEl && cmd) codeEl.textContent = cmd;
+        if (promptEl) promptEl.textContent = prompt;
+        if (hintEl && tab.dataset.cliHint) hintEl.textContent = tab.dataset.cliHint;
+      };
 
       tabs.forEach((tab) => {
-        tab.addEventListener("click", () => {
-          tabs.forEach((t) => t.setAttribute("aria-pressed", t === tab ? "true" : "false"));
-          if (codeEl && tab.dataset.cliCmd) codeEl.textContent = tab.dataset.cliCmd;
-          if (hintEl && tab.dataset.cliHint) hintEl.textContent = tab.dataset.cliHint;
-        });
+        tab.addEventListener("click", () => activateTab(tab));
       });
+
+      // Auto-select the platform-native CLI install tab from navigator.userAgent / platform.
+      const preferredTabId = isWin ? "install-win" : "install-unix";
+      const preferredTab = cliRoot.querySelector<HTMLButtonElement>(`[data-cli-tab="${preferredTabId}"]`);
+      if (preferredTab) activateTab(preferredTab);
 
       const flashLabel = (btn: HTMLButtonElement, text: string) => {
         btn.textContent = text;

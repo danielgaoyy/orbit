@@ -105,9 +105,9 @@ function parseSideQuestionQuery(raw: string): string | null {
 }
 
 function scoreLaunchpadPathMatch(path: string, query: string): number {
-  const q = query.trim().toLowerCase();
+  const q = query.trim().replace(/\\/g, "/").toLowerCase();
   if (!q) return 1;
-  const lower = path.toLowerCase();
+  const lower = path.toLowerCase().replace(/\\/g, "/");
   const base = (lower.split("/").pop() ?? lower).trim();
   if (base === q) return 1000;
   if (base.startsWith(q)) return 800 - (base.length - q.length);

@@ -1,3 +1,4 @@
+import { isTextInputEvent } from "@/lib/input-guards";
 import { memo, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowLeftRight, Search } from "lucide-react";
 import {
@@ -66,6 +67,7 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
   useEffect(() => {
     if (!recordingId) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isTextInputEvent(e)) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -78,7 +80,7 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
       const chord = eventToChord(e, isMac);
       if (!chord) return;
 
-      if (isOsReservedChord(chord)) {
+      if (isOsReservedChord(chord, isMac)) {
         setReservedWarning({ actionId: recordingId, chord });
         setPendingConflict(null);
         return;
@@ -314,11 +316,19 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
                               type="button"
                               size="sm"
                               onClick={() => {
+                                const previous = getEffectiveChord(pendingConflict.actionId, customKeybindings, isMac);
+                                const reserved = [pendingConflict.candidateChord, previous].find(chord => isOsReservedChord(chord, isMac));
+                                if (reserved) {
+                                  setReservedWarning({ actionId: pendingConflict.actionId, chord: reserved });
+                                  setPendingConflict(null);
+                                  return;
+                                }
                                 const swapped = swapShortcutBinding(
                                   pendingConflict.actionId,
                                   pendingConflict.candidateChord,
                                   pendingConflict.conflict.id,
                                   customKeybindings,
+                                  isMac,
                                 );
                                 orbitActions.setCustomKeybindings(swapped);
                                 setPendingConflict(null);

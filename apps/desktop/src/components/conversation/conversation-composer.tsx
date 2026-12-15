@@ -7,7 +7,7 @@ import {
 } from "@/components/composer/use-composer-helpers";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
+import { formatChordForDisplay } from "@/lib/shortcut-registry";
 import { useTypography } from "@/lib/use-typography";
 import { cn } from "@/lib/utils";
 
@@ -107,7 +107,6 @@ export const ConversationComposer = memo(function ConversationComposer({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) {
-      if (e.key === "Enter") e.preventDefault();
       return;
     }
 
@@ -249,7 +248,7 @@ export const ConversationComposer = memo(function ConversationComposer({
             ) : (
               <SimpleTooltip
                 label={t("common.send")}
-                shortcut={enterToSend ? "↵" : `${modSymbol()}↵`}
+                shortcut={formatChordForDisplay(enterToSend ? "Enter" : "Mod+Enter")}
                 side="top"
               >
                 <button

@@ -1,3 +1,6 @@
+import { hasBlockingDialogOverlay } from "@/lib/input-guards";
+import { installPrintGuard } from "./desktop-guards";
+import { isTextInputEvent } from "./input-guards";
 import { useEffect, useRef } from "react";
 import {
   hasOpenSettingsBlockingOverlay,
@@ -25,6 +28,7 @@ import {
   type ShortcutActionId,
   getActionShortcutDisplay,
   matchesActionChord,
+  matchApprovalShortcut,
 } from "@/lib/shortcut-registry";
 import {
   getFocusedDecisionTarget,
@@ -44,7 +48,7 @@ export { getActionShortcutDisplay };
 
 export function useActionShortcutDisplay(actionId: ShortcutActionId): string {
   const customKeybindings = useOrbitSelector((s) => s.customKeybindings);
-  return getActionShortcutDisplay(actionId, customKeybindings);
+  return getActionShortcutDisplay(actionId, customKeybindings, isMacDesktop());
 }
 
 export function isConfirmDialogOpen(): boolean {
@@ -122,12 +126,12 @@ export function useGlobalErgonomicKeybindings(): void {
   useEffect(() => {
     const innerEscapes = new WeakSet<KeyboardEvent>();
     const captureOverlayEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && orbitActions.getSnapshot().activeView === "settings"
+      if (!isTextInputEvent(event) && event.key === "Escape" && orbitActions.getSnapshot().activeView === "settings"
         && hasOpenSettingsBlockingOverlay()) innerEscapes.add(event);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       // A nested layer may have already dismissed itself during event propagation.
-      if (e.defaultPrevented || e.isComposing) return;
+      if (isTextInputEvent(e) || e.defaultPrevented) return;
 
       // Guard: shortcut recorder & confirmation alertdialogs own keyboard focus
       if (isShortcutRecorderActive() || isConfirmDialogOpen()) {
@@ -167,7 +171,7 @@ export function useGlobalErgonomicKeybindings(): void {
       }
       if (
         (isCustomFind && matchesActionChord(e, "find", custom, isMac)) ||
-        (!isCustomFind && mod && !e.altKey && keyLower === "f")
+        (mod && !e.altKey && keyLower === "f" && (e.shiftKey ? !isCustomSidebarFilter : !isCustomFind))
       ) {
         const sidePanelEl = document.querySelector<HTMLElement>(SIDE_PANEL_SELECTOR);
         const focusInsideSidePanelOrFileViewer =
@@ -185,18 +189,14 @@ export function useGlobalErgonomicKeybindings(): void {
           snap.copyCodeBlocksTarget !== null ||
           snap.handoffDialogTarget !== null ||
           snap.mediaPreviewTarget !== null ||
-          Boolean(
-            document.querySelector(
-              '[data-slot="dialog-content"], [role="dialog"], [role="alertdialog"]',
-            ),
-          );
+          hasBlockingDialogOverlay();
         const hasOpenConversation = Boolean(
           snap.workspacePanel === "conversation" &&
             snap.selectedHostId &&
             snap.selectedAgentId &&
             !snap.isDraftNewSession,
         );
-        const findAction = isCustomFind
+        const findAction = isCustomFind && matchesActionChord(e, "find", custom, isMac)
           ? !snap.terminalFocused && !focusInsideSidePanelOrFileViewer && !isOverlayOpen && hasOpenConversation
             ? "stage_find"
             : null
@@ -268,7 +268,7 @@ export function useGlobalErgonomicKeybindings(): void {
       }
 
       // Guard: if xterm canvas is focused, do not hijack standard shell keys unless `Mod` is pressed on macOS
-      if (snap.terminalFocused && !e.metaKey) {
+      if (!e.metaKey && (snap.terminalFocused || (e.target instanceof Element && e.target.closest(".xterm")))) {
         return;
       }
 
@@ -283,7 +283,7 @@ export function useGlobalErgonomicKeybindings(): void {
         snap.copyCodeBlocksTarget !== null ||
         snap.handoffDialogTarget !== null ||
         snap.mediaPreviewTarget !== null ||
-        Boolean(document.querySelector('[data-slot="dialog-content"]'));
+        hasBlockingDialogOverlay();
 
       if (isModalOverlayOpen) {
         return;
@@ -473,11 +473,8 @@ export function useGlobalErgonomicKeybindings(): void {
           }
         }
 
-        const wantAllow = matchesActionChord(e, "approve_allow", custom, isMac);
-        const wantAlways = matchesActionChord(e, "approve_always", custom, isMac);
-        const wantDeny = matchesActionChord(e, "approve_deny", custom, isMac);
-
-        if (wantAllow || wantAlways || wantDeny) {
+        const approval = matchApprovalShortcut(e, document.activeElement, custom, isMac);
+        if (approval) {
           const focused = getFocusedDecisionTarget();
           if (focused?.kind !== "question") {
             let targetHostId: string | null = null;
@@ -528,29 +525,20 @@ export function useGlobalErgonomicKeybindings(): void {
                   });
               };
 
-              if (wantAllow && allowChoice) {
+              if (approval === "approve_allow" && allowChoice) {
                 e.preventDefault();
                 dispatchDecision(allowChoice);
                 return;
               }
-              if (wantAlways && alwaysChoice) {
+              if (approval === "approve_always" && alwaysChoice) {
                 e.preventDefault();
                 dispatchDecision(alwaysChoice);
                 return;
               }
-              if (wantDeny && denyChoice) {
-                const activeEl = document.activeElement as HTMLElement | null;
-                const activeTag = activeEl?.tagName;
-                const isNonEmptyInput =
-                  ((activeTag === "INPUT" || activeTag === "TEXTAREA") &&
-                    (activeEl as HTMLInputElement | HTMLTextAreaElement).value.length > 0) ||
-                  (Boolean(activeEl?.isContentEditable) &&
-                    (activeEl?.textContent?.length ?? 0) > 0);
-                if (!isNonEmptyInput) {
-                  e.preventDefault();
-                  dispatchDecision(denyChoice);
-                  return;
-                }
+              if (approval === "approve_deny" && denyChoice) {
+                e.preventDefault();
+                dispatchDecision(denyChoice);
+                return;
               }
             }
           }
@@ -589,6 +577,7 @@ export function useGlobalErgonomicKeybindings(): void {
 
     window.addEventListener("keydown", captureOverlayEscape, true);
     window.addEventListener("keydown", onKeyDown);
+    installPrintGuard();
     return () => {
       window.removeEventListener("keydown", captureOverlayEscape, true);
       window.removeEventListener("keydown", onKeyDown);

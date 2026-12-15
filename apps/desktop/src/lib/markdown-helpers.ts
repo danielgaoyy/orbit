@@ -16,6 +16,15 @@ export const RUNNABLE_SHELL_LANGUAGES: ReadonlySet<string> = new Set([
 const DESTRUCTIVE_SHELL_RE =
   /(?:^|[;&|]\s*)(?:sudo\s+|rm\s+-[a-zA-Z]*[rf]|mkfs\b|dd\s+if=|shutdown\b|reboot\b|halt\b|poweroff\b|chmod\s+-R\s+777\b|chown\s+-R\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-zA-Z]*f|git\s+push\s+(?:--force|-f)\b|:\(\)\s*\{)|>\s*\/dev\/(?:sd|nvme|disk|hd)/i;
 
+export function normalizeCommandLines(text: string) {
+  return text.replace(/\r\n?|[\u2028\u2029]/g, "\n");
+}
+
+export function safeSingleCommand(text: string) {
+  return !!text.trim() && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text) &&
+    !DESTRUCTIVE_SHELL_RE.test(text.trim());
+}
+
 export interface RunnableShellSnippet {
   runnable: boolean;
   cleanedCommand: string;
@@ -44,8 +53,7 @@ export function classifyRunnableShellSnippet(
     };
   }
 
-  const lines = rawCode
-    .replace(/\r\n/g, "\n")
+  const lines = normalizeCommandLines(rawCode)
     .split("\n")
     .map((l) => l.trimEnd());
   while (lines.length > 0 && lines[0].trim().length === 0) {
@@ -88,7 +96,8 @@ export function classifyRunnableShellSnippet(
     cleanedCommand,
     isMultiline,
     isPotentiallyDestructive,
-    safeToAutoExecute: !isMultiline && !isPotentiallyDestructive,
+    safeToAutoExecute: safeSingleCommand(cleanedCommand) &&
+      !/[\r](?!\n)|[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(rawCode),
   };
 }
 

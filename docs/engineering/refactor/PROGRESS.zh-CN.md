@@ -415,3 +415,18 @@ PR #266 的 10 项已运行检查通过，两项 iOS 和一项 Android 按变更
 
 - 回归先在旧判定失败，修复后 32 项 daemon 定向测试通过。使用同一组临时延时重放场景 17，先收到一次 errored，重发后收到一次 finished。诊断延时和输出仅用于对照。本机四线程编排套件 19 项通过，Pitfall 23 项和 Workspace Sync 8 项通过。严格 workspace Clippy 通过。
 - 涉及本机完成观察、Fleet 远端观察与等待工具。仍需核对剩余通知正文、重试与各平台展示。完整验证状态见本里程碑 PR。
+
+## 接手批次十四 · 本机订阅观察
+
+核对批次十三的最终记录。四线程 `cargo test --workspace --no-fail-fast -- --test-threads=4` 在 `b818e2c3` 的产品代码上 1,834 通过、0 失败、10 忽略。PR #266 的合入记录共 9 项成功、3 项跳过，修正上一批将平台检查多计一项的记录。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1dd0e81d3a1afdbd3b37273e8adff28cc799a0a9` | 1–2849 | 恢复与订阅、检查点、投递和测试。迁移段与改前逐行对照 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `694b108fb1fb70483df20a1ad18960d86d8147f7` | 1–997 | 同步等待、权限重试、终态与超时回退 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `3aad214e085c04e0f088ab473f5e029889bd8df8` | 1–2932 | 按调用顺序核对三个入口，补齐通知正文与全部测试 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `0a60cd9d2412ff5bd96e20f97bed8d5e5ef81a1e` | 1–991 | 等待目标、消息回执、补查与通知抑制 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `324bff7d52fe3895b2efb738041a950338ccaed3` | 29–48、481–626 | 统一观察，保留消息到达顺序 |
+
+- `observe_local_child` 统一启动快照、广播和落后补查。先订阅后读库，继续在启动恢复时清理未投递的遗留订阅，补查只标记等待审批的活动状态。保留观察者自己的活动标记、接收通道和基线。投递确认与广播仍由同一个 select 接收。
+- 文件 2,932 → 2,781 行，运行时净减 151 行。单测 9 项、编排 19 项、Pitfall 23 项、工作区同步 8 项通过，严格 workspace Clippy、格式、doctor、Desktop/Mobile guard 通过。无依赖、协议或存储变更。远端完成时重复查询和共享时间线条件留待下一批。

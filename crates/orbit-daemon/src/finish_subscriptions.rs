@@ -33,6 +33,13 @@ struct WatchKey {
     target_host_id: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum LocalWatchSource {
+    Startup,
+    Broadcast,
+    Resync,
+}
+
 pub struct FinishSubscriptionManager {
     self_host_id: String,
     store: Arc<OrbitStore>,
@@ -471,6 +478,89 @@ impl FinishSubscriptionManager {
         true
     }
 
+    // Return true once the subscription has settled or been removed.
+    async fn observe_local_child(
+        &self,
+        sub: &mut StoredFinishSubscription,
+        child: &AgentSummary,
+        saw_active: &mut bool,
+        is_recovery: bool,
+        source: LocalWatchSource,
+    ) -> bool {
+        if !self.caller_should_receive(sub, Some(child)).await {
+            self.delete_subscription_silently(sub).await;
+            return true;
+        }
+        if self
+            .should_settle_local_archived(sub, child, *saw_active)
+            .await
+        {
+            self.deliver_terminal_and_delete(sub, child, Some("was closed"))
+                .await;
+            return true;
+        }
+
+        let reason = match &child.status {
+            AgentStatus::Initializing => return false,
+            AgentStatus::Running { .. }
+            | AgentStatus::AutonomousWakeup { .. }
+            | AgentStatus::Waiting { .. }
+            | AgentStatus::AwaitingPermission { .. } => {
+                if sub.min_settled_seq.is_none()
+                    || !self.delivery.has_pending(&child.agent_id).await
+                {
+                    *saw_active = true;
+                }
+                if let AgentStatus::AwaitingPermission { request_id, .. } = &child.status
+                    && !matches!(source, LocalWatchSource::Resync)
+                {
+                    self.maybe_deliver_local_permission_checkpoint(sub, child, request_id)
+                        .await;
+                }
+                return false;
+            }
+            AgentStatus::Idle => {
+                if self
+                    .child_has_pending_async_work(&sub.caller_agent_id, child)
+                    .await
+                {
+                    if sub.min_settled_seq.is_none()
+                        || !self.delivery.has_pending(&child.agent_id).await
+                    {
+                        *saw_active = true;
+                    }
+                    return false;
+                }
+                self.should_settle_local_idle(sub, child, *saw_active, is_recovery)
+                    .await
+                    .then_some("finished")
+            }
+            AgentStatus::Error { .. } | AgentStatus::Closed => self
+                .should_settle_local_terminal(sub, child, *saw_active)
+                .await
+                .then_some(match child.status {
+                    AgentStatus::Closed => "was closed",
+                    _ => "errored",
+                }),
+        };
+        if let Some(reason) = reason {
+            self.deliver_terminal_and_delete(sub, child, Some(reason))
+                .await;
+            return true;
+        }
+        if is_recovery
+            && matches!(source, LocalWatchSource::Startup)
+            && let Some(base) = sub.min_settled_seq
+            && !self.delivery.has_pending(&child.agent_id).await
+            && !timeline_has_prompt_after(&self.local_tail_events(&child.agent_id), base)
+        {
+            // The queued follow-up was lost before dispatch. Remove its recovered watch.
+            self.delete_subscription_silently(sub).await;
+            return true;
+        }
+        false
+    }
+
     async fn run_local_watch(
         &self,
         mut sub: StoredFinishSubscription,
@@ -478,95 +568,23 @@ impl FinishSubscriptionManager {
         mut delivery_ack: Option<oneshot::Receiver<Result<(), String>>>,
     ) {
         let mut rx = self.orchestrator.broadcast_tx.subscribe();
-        let mut saw_running_or_perm = false;
+        let mut saw_active = false;
 
-        // Inspect immediate persisted snapshot first (handles startup recovery or ultra-fast child completion).
-        // NOTE: Never treat `Initializing` -> init-`Idle` (before `SendPrompt` begins) as finished,
-        // and when anchored to `min_settled_seq = Some(base)` (follow-up prompts such as
-        // `send_agent_prompt` / `message_peer`), never settle on stale pre-existing `Idle` / `Error` /
-        // `Closed` / archived states from the previous turn!
-        if let Ok(Some(cur)) = self.store.get_agent(&sub.child_agent_id) {
-            if !self.caller_should_receive(&sub, Some(&cur)).await {
-                self.delete_subscription_silently(&sub).await;
-                return;
-            }
-            if self
-                .should_settle_local_archived(&sub, &cur, saw_running_or_perm)
+        // Subscribe before checking SQLite so startup cannot miss a fast child transition.
+        if let Ok(Some(child)) = self.store.get_agent(&sub.child_agent_id)
+            && self
+                .observe_local_child(
+                    &mut sub,
+                    &child,
+                    &mut saw_active,
+                    is_recovery,
+                    LocalWatchSource::Startup,
+                )
                 .await
-            {
-                self.deliver_terminal_and_delete(&sub, &cur, Some("was closed"))
-                    .await;
-                return;
-            }
-            match &cur.status {
-                AgentStatus::Initializing => {}
-                AgentStatus::Running { .. }
-                | AgentStatus::AutonomousWakeup { .. }
-                | AgentStatus::Waiting { .. } => {
-                    if sub.min_settled_seq.is_none()
-                        || !self.delivery.has_pending(&cur.agent_id).await
-                    {
-                        saw_running_or_perm = true;
-                    }
-                }
-                AgentStatus::AwaitingPermission { request_id, .. } => {
-                    if sub.min_settled_seq.is_none()
-                        || !self.delivery.has_pending(&cur.agent_id).await
-                    {
-                        saw_running_or_perm = true;
-                    }
-                    self.maybe_deliver_local_permission_checkpoint(&mut sub, &cur, request_id)
-                        .await;
-                }
-                AgentStatus::Idle => {
-                    if self
-                        .child_has_pending_async_work(&sub.caller_agent_id, &cur)
-                        .await
-                    {
-                        if sub.min_settled_seq.is_none()
-                            || !self.delivery.has_pending(&cur.agent_id).await
-                        {
-                            saw_running_or_perm = true;
-                        }
-                    } else if self
-                        .should_settle_local_idle(&sub, &cur, saw_running_or_perm, is_recovery)
-                        .await
-                    {
-                        self.deliver_terminal_and_delete(&sub, &cur, Some("finished"))
-                            .await;
-                        return;
-                    } else if is_recovery
-                        && let Some(base) = sub.min_settled_seq
-                        && !self.delivery.has_pending(&cur.agent_id).await
-                        && !timeline_has_prompt_after(&self.local_tail_events(&cur.agent_id), base)
-                    {
-                        // Daemon restarted after an unclean crash before the queued follow-up
-                        // prompt was ever dispatched; drop the stale watch cleanly without
-                        // emitting a fabricated notification.
-                        self.delete_subscription_silently(&sub).await;
-                        return;
-                    }
-                }
-                AgentStatus::Error { .. } | AgentStatus::Closed => {
-                    if self
-                        .should_settle_local_terminal(&sub, &cur, saw_running_or_perm)
-                        .await
-                    {
-                        self.deliver_terminal_and_delete(&sub, &cur, None).await;
-                        return;
-                    } else if is_recovery
-                        && let Some(base) = sub.min_settled_seq
-                        && !self.delivery.has_pending(&cur.agent_id).await
-                        && !timeline_has_prompt_after(&self.local_tail_events(&cur.agent_id), base)
-                    {
-                        self.delete_subscription_silently(&sub).await;
-                        return;
-                    }
-                }
-            }
+        {
+            return;
         }
 
-        // Wait on live daemon broadcast stream (and optional follow-up delivery acknowledgment).
         loop {
             tokio::select! {
                 ack_res = recv_delivery_ack(&mut delivery_ack) => {
@@ -576,199 +594,30 @@ impl FinishSubscriptionManager {
                     }
                 }
                 recv_res = tokio::time::timeout(Duration::from_secs(30), rx.recv()) => {
-                    match recv_res {
-                        Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == sub.child_agent_id => {
-                            if !self.caller_should_receive(&sub, Some(&ag)).await {
-                                self.delete_subscription_silently(&sub).await;
-                                return;
-                            }
-                            if self
-                                .should_settle_local_archived(&sub, &ag, saw_running_or_perm)
-                                .await
-                            {
-                                self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                                    .await;
-                                return;
-                            }
-                            match &ag.status {
-                                AgentStatus::Initializing => {}
-                                AgentStatus::Running { .. }
-                                | AgentStatus::AutonomousWakeup { .. }
-                                | AgentStatus::Waiting { .. } => {
-                                    if sub.min_settled_seq.is_none()
-                                        || !self.delivery.has_pending(&ag.agent_id).await
-                                    {
-                                        saw_running_or_perm = true;
-                                    }
-                                }
-                                AgentStatus::AwaitingPermission { request_id, .. } => {
-                                    if sub.min_settled_seq.is_none()
-                                        || !self.delivery.has_pending(&ag.agent_id).await
-                                    {
-                                        saw_running_or_perm = true;
-                                    }
-                                    self.maybe_deliver_local_permission_checkpoint(
-                                        &mut sub, &ag, request_id,
-                                    )
-                                    .await;
-                                }
-                                AgentStatus::Idle => {
-                                    if self
-                                        .child_has_pending_async_work(&sub.caller_agent_id, &ag)
-                                        .await
-                                    {
-                                        if sub.min_settled_seq.is_none()
-                                            || !self.delivery.has_pending(&ag.agent_id).await
-                                        {
-                                            saw_running_or_perm = true;
-                                        }
-                                    } else if self
-                                        .should_settle_local_idle(
-                                            &sub,
-                                            &ag,
-                                            saw_running_or_perm,
-                                            is_recovery,
-                                        )
-                                        .await
-                                    {
-                                        self.deliver_terminal_and_delete(&sub, &ag, Some("finished"))
-                                            .await;
-                                        return;
-                                    }
-                                }
-                                AgentStatus::Error { .. } => {
-                                    if self
-                                        .should_settle_local_terminal(&sub, &ag, saw_running_or_perm)
-                                        .await
-                                    {
-                                        self.deliver_terminal_and_delete(&sub, &ag, Some("errored"))
-                                            .await;
-                                        return;
-                                    }
-                                }
-                                AgentStatus::Closed => {
-                                    if self
-                                        .should_settle_local_terminal(&sub, &ag, saw_running_or_perm)
-                                        .await
-                                    {
-                                        self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                                            .await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id)))
-                            if deleted_id == sub.child_agent_id =>
-                        {
-                            self.deliver_unavailable_and_delete(&sub, "is unavailable", None)
-                                .await;
+                    let (child, source) = match recv_res {
+                        Ok(Ok(DaemonBroadcast::AgentUpdated(child))) if child.agent_id == sub.child_agent_id =>
+                            (child, LocalWatchSource::Broadcast),
+                        Ok(Ok(DaemonBroadcast::AgentDeleted(deleted_id))) if deleted_id == sub.child_agent_id => {
+                            self.deliver_unavailable_and_delete(&sub, "is unavailable", None).await;
                             return;
                         }
                         Ok(Err(broadcast::error::RecvError::Lagged(_))) | Err(_) => {
-                            // Periodic resync from SQLite in case a broadcast lagged
                             match self.store.get_agent(&sub.child_agent_id) {
-                                Ok(Some(ag)) => {
-                                    if !self.caller_should_receive(&sub, Some(&ag)).await {
-                                        self.delete_subscription_silently(&sub).await;
-                                        return;
-                                    }
-                                    if self
-                                        .should_settle_local_archived(&sub, &ag, saw_running_or_perm)
-                                        .await
-                                    {
-                                        self.deliver_terminal_and_delete(&sub, &ag, Some("was closed"))
-                                            .await;
-                                        return;
-                                    }
-                                    match &ag.status {
-                                        AgentStatus::Running { .. }
-                                        | AgentStatus::AutonomousWakeup { .. }
-                                        | AgentStatus::Waiting { .. }
-                                        | AgentStatus::AwaitingPermission { .. } => {
-                                            if sub.min_settled_seq.is_none()
-                                                || !self.delivery.has_pending(&ag.agent_id).await
-                                            {
-                                                saw_running_or_perm = true;
-                                            }
-                                        }
-                                        AgentStatus::Idle => {
-                                            if self
-                                                .child_has_pending_async_work(&sub.caller_agent_id, &ag)
-                                                .await
-                                            {
-                                                if sub.min_settled_seq.is_none()
-                                                    || !self.delivery.has_pending(&ag.agent_id).await
-                                                {
-                                                    saw_running_or_perm = true;
-                                                }
-                                            } else if self
-                                                .should_settle_local_idle(
-                                                    &sub,
-                                                    &ag,
-                                                    saw_running_or_perm,
-                                                    is_recovery,
-                                                )
-                                                .await
-                                            {
-                                                self.deliver_terminal_and_delete(
-                                                    &sub,
-                                                    &ag,
-                                                    Some("finished"),
-                                                )
-                                                .await;
-                                                return;
-                                            }
-                                        }
-                                        AgentStatus::Error { .. } => {
-                                            if self
-                                                .should_settle_local_terminal(
-                                                    &sub,
-                                                    &ag,
-                                                    saw_running_or_perm,
-                                                )
-                                                .await
-                                            {
-                                                self.deliver_terminal_and_delete(
-                                                    &sub,
-                                                    &ag,
-                                                    Some("errored"),
-                                                )
-                                                .await;
-                                                return;
-                                            }
-                                        }
-                                        AgentStatus::Closed => {
-                                            if self
-                                                .should_settle_local_terminal(
-                                                    &sub,
-                                                    &ag,
-                                                    saw_running_or_perm,
-                                                )
-                                                .await
-                                            {
-                                                self.deliver_terminal_and_delete(
-                                                    &sub,
-                                                    &ag,
-                                                    Some("was closed"),
-                                                )
-                                                .await;
-                                                return;
-                                            }
-                                        }
-                                        AgentStatus::Initializing => {}
-                                    }
-                                }
+                                Ok(Some(child)) => (child, LocalWatchSource::Resync),
                                 Ok(None) => {
-                                    self.deliver_unavailable_and_delete(&sub, "is unavailable", None)
-                                        .await;
+                                    self.deliver_unavailable_and_delete(&sub, "is unavailable", None).await;
                                     return;
                                 }
-                                Err(_) => {}
+                                Err(_) => continue,
                             }
                         }
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(_)) => continue,
                         Ok(Err(broadcast::error::RecvError::Closed)) => return,
+                    };
+                    if self.observe_local_child(
+                        &mut sub, &child, &mut saw_active, is_recovery, source,
+                    ).await {
+                        return;
                     }
                 }
             }

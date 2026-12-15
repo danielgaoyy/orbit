@@ -359,90 +359,76 @@ pub fn hydrate_persisted_deferred_prompts_with_settlement(
     pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
     pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
 ) -> ReattachReplayRouter {
-    // R19-04: Merge `AttachAck` snapshot + exact per-key `QueryDispatched` hits (deduped by
-    // `message_id`), preserving `dispatched_after_seq` chronological order.
-    let mut merged_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut effective_dispatched: Vec<orbit_shim::DispatchedPromptRecord> = Vec::new();
-    for rec in extra_dispatched.iter().chain(shim_dispatched.iter()) {
-        if merged_seen.insert(rec.message_id.clone()) {
-            effective_dispatched.push(rec.clone());
+    // Exact query hits take precedence over the bounded AttachAck snapshot (R19-04).
+    // Keep a separate, stable chronological order for replay and deduper eviction.
+    let mut by_message = HashMap::with_capacity(shim_dispatched.len());
+    let mut dispatched = Vec::with_capacity(shim_dispatched.len());
+    for rec in extra_dispatched.iter().chain(shim_dispatched) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            by_message.entry(rec.message_id.as_str())
+        {
+            entry.insert(rec.dispatched_after_seq);
+            dispatched.push(rec);
         }
     }
-    effective_dispatched.sort_by_key(|r| r.dispatched_after_seq);
+    dispatched.sort_by_key(|rec| rec.dispatched_after_seq);
 
-    let mut boundaries: Vec<(u64, usize, String, bool)> = effective_dispatched
+    // Only a different turn can close the previous turn's replay window. A boundary
+    // at the same sequence counts for a ring gap, but not for supersession at boot.
+    let boundaries: Vec<_> = dispatched
         .iter()
-        .enumerate()
-        .filter_map(|(idx, rec)| {
-            let tid = rec
-                .turn_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())?;
-            let settled = settled_turn_ids.contains(tid);
-            Some((rec.dispatched_after_seq, idx, tid.to_string(), settled))
+        .filter_map(|rec| {
+            let tid = rec.turn_id.as_deref()?.trim();
+            (!tid.is_empty()).then_some((rec.dispatched_after_seq, tid))
         })
         .collect();
-    boundaries.sort_by_key(|(seq, idx, _, _)| (*seq, *idx));
-
-    let ring_has_gap =
-        earliest_buffered_seq > 1 && boot_seq < earliest_buffered_seq.saturating_sub(1);
-
-    let is_evicted_by_ring_gap = |after_seq: u64, tid: &str| -> bool {
-        if !ring_has_gap {
-            return false;
-        }
-        boundaries.iter().any(|(b_seq, _, b_tid, _)| {
-            b_tid != tid && *b_seq >= after_seq && *b_seq < earliest_buffered_seq
-        })
+    let before_ring = boundaries.partition_point(|(seq, _)| *seq < earliest_buffered_seq);
+    let through_boot = boundaries.partition_point(|(seq, _)| *seq <= boot_seq);
+    let ring_has_gap = boot_seq < earliest_buffered_seq.saturating_sub(1);
+    let is_evicted_by_ring_gap = |after_seq, tid: &str| {
+        ring_has_gap
+            && boundaries[..before_ring]
+                .iter()
+                .rev()
+                .take_while(|(seq, _)| *seq >= after_seq)
+                .any(|(_, other)| *other != tid)
     };
-
-    let superseded_before_or_at_boot = |after_seq: u64, tid: &str| -> bool {
-        boundaries
+    let superseded_before_or_at_boot = |after_seq, tid: &str| {
+        boundaries[..through_boot]
             .iter()
-            .any(|(b_seq, _, b_tid, _)| b_tid != tid && *b_seq > after_seq && *b_seq <= boot_seq)
+            .rev()
+            .take_while(|(seq, _)| *seq > after_seq)
+            .any(|(_, other)| *other != tid)
     };
 
-    let mut already_dispatched: Vec<(u64, usize, AlreadyDispatchedTurn)> = Vec::new();
-    let mut accounted_mids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for (idx, item) in persisted.iter().enumerate() {
-        let _ = seen_prompt_ids.is_duplicate_and_record(Some(&item.message_id));
+    let mut already_dispatched = Vec::new();
+    let mut accounted_mids = std::collections::HashSet::new();
+    for item in persisted {
+        seen_prompt_ids.record(Some(&item.message_id));
         if settled_turn_ids.contains(&item.turn_id) {
             continue;
         }
-        if let Some(rec) = effective_dispatched
-            .iter()
-            .find(|r| r.message_id == item.message_id)
-        {
-            accounted_mids.insert(item.message_id.clone());
-            let needs_routing = current_active_turn_id != Some(item.turn_id.as_str())
-                || rec.dispatched_after_seq > boot_seq;
-            if needs_routing && !is_evicted_by_ring_gap(rec.dispatched_after_seq, &item.turn_id) {
-                already_dispatched.push((
-                    rec.dispatched_after_seq,
-                    idx,
-                    AlreadyDispatchedTurn {
-                        prompt: QueuedDriverPrompt {
-                            turn_id: item.turn_id.clone(),
-                            prompt: item.prompt.clone(),
-                            message_ids: item.message_ids.clone(),
-                            message_id: Some(item.message_id.clone()),
-                        },
-                        dispatched_after_seq: rec.dispatched_after_seq,
-                        historical_recovery: false,
-                        eligible_for_boot_activation: true,
-                    },
-                ));
-            }
-            continue;
-        }
-        let queued = QueuedDriverPrompt {
+        let prompt = || QueuedDriverPrompt {
             turn_id: item.turn_id.clone(),
             prompt: item.prompt.clone(),
             message_ids: item.message_ids.clone(),
             message_id: Some(item.message_id.clone()),
         };
+        if let Some(&after_seq) = by_message.get(item.message_id.as_str()) {
+            accounted_mids.insert(item.message_id.as_str());
+            let needs_routing =
+                current_active_turn_id != Some(item.turn_id.as_str()) || after_seq > boot_seq;
+            if needs_routing && !is_evicted_by_ring_gap(after_seq, &item.turn_id) {
+                already_dispatched.push(AlreadyDispatchedTurn {
+                    prompt: prompt(),
+                    dispatched_after_seq: after_seq,
+                    historical_recovery: false,
+                    eligible_for_boot_activation: true,
+                });
+            }
+            continue;
+        }
+        let queued = prompt();
         match item.priority {
             DeferredPromptPriority::InterruptReplacement => {
                 *pending_interrupt_replacement = Some(queued);
@@ -456,141 +442,64 @@ pub fn hydrate_persisted_deferred_prompts_with_settlement(
         }
     }
 
-    for (offset, rec) in effective_dispatched.iter().enumerate() {
-        let _ = seen_prompt_ids.is_duplicate_and_record(Some(&rec.message_id));
-        if accounted_mids.contains(&rec.message_id) {
+    for rec in dispatched {
+        seen_prompt_ids.record(Some(&rec.message_id));
+        if accounted_mids.contains(rec.message_id.as_str()) {
             continue;
         }
         let Some(ref tid) = rec.turn_id else {
             continue;
         };
-        if tid.is_empty() || is_evicted_by_ring_gap(rec.dispatched_after_seq, tid) {
+        let after_seq = rec.dispatched_after_seq;
+        if tid.is_empty() || is_evicted_by_ring_gap(after_seq, tid) {
             continue;
         }
-        if settled_turn_ids.contains(tid) {
-            // R19-01: Any settled turn NOT proven completely finished at or before
-            // `confirmed_shim_cursor` (`boot_seq`) whose frames may still replay from the ring
-            // enters `pending_turns` with `historical_recovery = true` so missing replies/tools
-            // are recovered under their exact original `turn_id`!
-            let finished_within_boot = settled_within_confirmed_cursor.contains(tid)
-                || superseded_before_or_at_boot(rec.dispatched_after_seq, tid);
-            if !finished_within_boot
-                && reattach_latest_seq > boot_seq
-                && current_active_turn_id != Some(tid.as_str())
-            {
-                already_dispatched.push((
-                    rec.dispatched_after_seq,
-                    persisted.len() + offset,
-                    AlreadyDispatchedTurn {
-                        prompt: QueuedDriverPrompt {
-                            turn_id: tid.clone(),
-                            prompt: String::new(),
-                            message_ids: Vec::new(),
-                            message_id: Some(rec.message_id.clone()),
-                        },
-                        dispatched_after_seq: rec.dispatched_after_seq,
-                        historical_recovery: true,
-                        eligible_for_boot_activation: false,
-                    },
-                ));
-            }
-            continue;
-        }
-        let predates_settlement =
-            max_settled_shim_seq > 0 && rec.dispatched_after_seq < max_settled_shim_seq;
+
+        // R19-01: recover missing frames under their original turn without
+        // resurrecting a settled foreground or blocking live turns at boot.
+        let settled = settled_turn_ids.contains(tid);
+        let predates_settlement = after_seq < max_settled_shim_seq;
         let has_live_dispatch_proof = active_pending_dispatch_turn_ids.contains(tid);
-        if predates_settlement && !has_live_dispatch_proof {
-            // Causally proven to predate a persisted foreground settlement (`Idle`/`Closed`/
-            // `Error`/`waiting:*`) with no active pending dispatch: never resurrect as live
-            // `Running` at boot. Keep strictly as `historical_recovery` ONLY if unconfirmed
-            // frames remain in the shim ring; otherwise prune completely so it cannot block
-            // `pending_turns.front()`.
-            if reattach_latest_seq > boot_seq
-                && current_active_turn_id != Some(tid.as_str())
-                && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid)
-            {
-                already_dispatched.push((
-                    rec.dispatched_after_seq,
-                    persisted.len() + offset,
-                    AlreadyDispatchedTurn {
-                        prompt: QueuedDriverPrompt {
-                            turn_id: tid.clone(),
-                            prompt: String::new(),
-                            message_ids: Vec::new(),
-                            message_id: Some(rec.message_id.clone()),
-                        },
-                        dispatched_after_seq: rec.dispatched_after_seq,
-                        historical_recovery: true,
-                        eligible_for_boot_activation: false,
-                    },
-                ));
-            }
+        let historical_recovery = settled
+            || (!has_live_dispatch_proof
+                && (predates_settlement
+                    || (persisted_status_settled_at_boot && after_seq <= boot_seq)));
+        if historical_recovery
+            && (reattach_latest_seq <= boot_seq
+                || (settled && settled_within_confirmed_cursor.contains(tid)))
+        {
             continue;
         }
-        if persisted_status_settled_at_boot
-            && rec.dispatched_after_seq <= boot_seq
-            && !has_live_dispatch_proof
+        if (historical_recovery || after_seq <= boot_seq)
+            && (current_active_turn_id == Some(tid.as_str())
+                || superseded_before_or_at_boot(after_seq, tid))
         {
-            // Agent is already foreground-settled at boot (`Idle`/`Closed`/`Error`/`waiting:*`)
-            // and this shim-only record has no active `pending_prompt_dispatches` or
-            // `driver_deferred_prompts` provenance. Only route frames strictly as
-            // `historical_recovery = true` if unconfirmed frames remain (`reattach_latest_seq >
-            // boot_seq`) so benign notifications never synthesize a phantom `Running` turn;
-            // otherwise prune completely.
-            if reattach_latest_seq > boot_seq
-                && current_active_turn_id != Some(tid.as_str())
-                && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid)
-            {
-                already_dispatched.push((
-                    rec.dispatched_after_seq,
-                    persisted.len() + offset,
-                    AlreadyDispatchedTurn {
-                        prompt: QueuedDriverPrompt {
-                            turn_id: tid.clone(),
-                            prompt: String::new(),
-                            message_ids: Vec::new(),
-                            message_id: Some(rec.message_id.clone()),
-                        },
-                        dispatched_after_seq: rec.dispatched_after_seq,
-                        historical_recovery: true,
-                        eligible_for_boot_activation: false,
-                    },
-                ));
-            }
             continue;
         }
-        if rec.dispatched_after_seq > boot_seq
-            || (current_active_turn_id != Some(tid.as_str())
-                && !superseded_before_or_at_boot(rec.dispatched_after_seq, tid))
-        {
-            let boot_eligible = !predates_settlement
-                && (!persisted_status_settled_at_boot || has_live_dispatch_proof);
-            already_dispatched.push((
-                rec.dispatched_after_seq,
-                persisted.len() + offset,
-                AlreadyDispatchedTurn {
-                    prompt: QueuedDriverPrompt {
-                        turn_id: tid.clone(),
-                        prompt: String::new(),
-                        message_ids: Vec::new(),
-                        message_id: Some(rec.message_id.clone()),
-                    },
-                    dispatched_after_seq: rec.dispatched_after_seq,
-                    historical_recovery: false,
-                    eligible_for_boot_activation: boot_eligible,
-                },
-            ));
-        }
+        already_dispatched.push(AlreadyDispatchedTurn {
+            prompt: QueuedDriverPrompt {
+                turn_id: tid.clone(),
+                prompt: String::new(),
+                message_ids: Vec::new(),
+                message_id: Some(rec.message_id.clone()),
+            },
+            dispatched_after_seq: after_seq,
+            historical_recovery,
+            eligible_for_boot_activation: !historical_recovery
+                && !predates_settlement
+                && (!persisted_status_settled_at_boot || has_live_dispatch_proof),
+        });
     }
 
-    already_dispatched.sort_by_key(|(seq, idx, _)| (*seq, *idx));
+    // Stable ties retain persisted queue order ahead of shim-only records.
+    already_dispatched.sort_by_key(|turn| turn.dispatched_after_seq);
     let replay_target_seq = if reattach_latest_seq > boot_seq {
         reattach_latest_seq
     } else {
         0
     };
     ReattachReplayRouter {
-        pending_turns: already_dispatched.into_iter().map(|(_, _, q)| q).collect(),
+        pending_turns: already_dispatched.into(),
         reattach_latest_seq,
         replay_target_seq,
     }

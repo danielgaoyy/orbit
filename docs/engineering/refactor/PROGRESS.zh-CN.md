@@ -365,3 +365,35 @@ Actor 继续负责重接、RPC 编号预留、写入和异常回退。启动参�
 - 临时测试探针在父版本和本批版本遍历 6 种模式 × 严格开关 × 快速开关 × 4 种模型值 × 有无模拟 MCP 与附加指令，逐组收集 start、resume、fork 及 serviceTier 两种控制状态的 turn。960 份 JSON 序列化后 cmp 一致，SHA-256 为 `ac2cd82203079701da24cc790f8012262688b696d817af399b246e7f2efd8a51`。未使用真实凭据。
 - 原 292 项 Provider 单测归一模块路径后均通过，新增一项通过。daemon R36 和 R37 两项通过。严格 workspace Clippy、格式与 diff 检查通过。主文件 9,338 → 8,803 行，新增 requests 202 和 launch 测试 227 行，运行时净减 87、测试净减 19，共净减 106 行。依赖与公共接口不变。
 - 目录探测与启动锁对空路径和非 UTF-8 路径的处理不同，保留现状待单独验证。其他 actor 命令与重接分支仍需续读。
+
+## 接手批次十二 · 冷重接分派与历史回放
+
+`b449a9d5` → 本批。逐键查询先于 AttachAck，保留首个同键记录。按消息查找复用去重表，按时间的借用列表维护回放与 512 项 FIFO 的顺序。移除记录深拷贝和二次边界排序，环形缓冲淘汰区间为 [after, earliest)，启动时取代区间为 (after, boot]。保留相同序号下持久化消息先于仅存于 shim 的记录。历史路由统一组装，已结算与已确认仍分开判断。协议、存储和依赖不变。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/driver/reattach.rs` | `72d400010c83d6c1787c2c90d84738b54525582d` | 1–597 | 重接、片段、启动边界、已投递与历史队列 |
+| `crates/orbit-providers/src/driver/types.rs` | `e1edbc7a1813b9009f04fcf658412d7c5d725428` | 151–315、525–563 | 延迟消息、分派、来源和队列 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 125–306 | 重接初始化和调用 |
+| `crates/orbit-providers/src/driver/receipts.rs` | `1e400e6e9ea694664c0ff91a745338927d522588` | 123–204 | 消息去重、淘汰顺序和移除 |
+| `crates/orbit-providers/src/driver/tests.rs` | `d5b7f7f0be14a25df071ad6f9cef99061568bddb` | 1–45、1275–1464 | 去重上界、已结束与尚有回放 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 1–55 | 持久化记录定义 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 141–170 | 队列与请求 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 2465–2690 | 重接回归与快照边界 |
+| `crates/orbit-shim/src/ledger.rs` | `e1074b13357c903c1458a5ec4bf8bdd1c8043a7a` | 1–55 | 与上述区间逐行一致 |
+| `crates/orbit-providers/src/driver/reattach.rs` | `7be227174907b70d8d5754c61fa59fa5ce3cdd85` | 362–506 | 去重、边界与路由结果 |
+| `crates/orbit-providers/src/driver/tests.rs` | `52226835e72b3605757966b7ca4e7d998d4c7291` | 1806–1849 | 逐键覆盖、同序号和原文保留 |
+| `docs/engineering/refactor/evidence/replay.sh` | `a68859310076f2687e970076b78eeee31faf4e91` | 1–114 | 比较输入、断言与调度 |
+
+- 新测试先在旧实现通过。Provider 单测 294 项、daemon R18–22、R24、R25 共 7 项通过，包含 4,100 条快照溢出、权限重放、混合代际及重接。严格 workspace Clippy、格式和 diff 通过。运行时 597 → 506 行，测试增加 45 行，合计净减 46 行。
+- 在仓库根执行 `taskset -c 7 bash docs/engineering/refactor/evidence/replay.sh`。固定基线提交与候选 blob，复用 Rust 原函数和数据结构，去掉序列化标注，以 Queue 占位未读的行为字段。固定种子生成 10,000 组包含重复键、缺失或带空白的 turn、已结算、活动和游标缺口的组合，路由、三种队列和去重命中逐组相同。
+- Linux x86_64 Xeon E5-2686 v4、rustc 1.100.1。各组舍弃首对，交替执行 100 对，按组中单次均值取最近秩 p50 / p95 / p99，单位 µs。原始纳秒记录见 [CSV](evidence/replay-linux-x86_64.csv)。样本为顺序分派，持久化键位于末尾，已结束且无新帧。仅测进程内重建和释放，未含磁盘、传输与真实会话重连。大量同 turn 的边界搜索仍可能线性扫描，实机耗电和发布体积待验。
+
+| 分派数 / 持久化数 | 改前 | 改后 |
+| --- | --- | --- |
+| 8 / 1 | 3.242 / 6.034 / 7.157 | 1.851 / 4.569 / 4.984 |
+| 128 / 8 | 70.631 / 105.274 / 107.607 | 30.717 / 72.327 / 77.661 |
+| 4096 / 1 | 2046.865 / 2488.877 / 2564.553 | 733.055 / 1440.292 / 1482.325 |
+| 4096 / 4096 | 25925.259 / 26936.569 / 27572.502 | 3159.401 / 3629.617 / 3860.708 |
+
+冻结文本基线按路径与 blob 去重后已核 35,259 / 1,400,817 行，1,696 份中 12 份完整、87 份部分。后续继续逐个核对跨 Provider 的开放片段与平台链路。

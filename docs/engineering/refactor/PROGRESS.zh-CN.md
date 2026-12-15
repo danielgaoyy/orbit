@@ -818,3 +818,168 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 模块验收中，Provider 库 301 项和 CLI `e2e_pitfall_regressions` 23 项通过，Provider 全目标严格 Clippy 通过。CLI 回归使用隔离的 `ORBIT_HOME` 和四个测试线程，测试程序用时 34.41 秒。
 
 在 x86_64 Linux GNU 上使用 Rust 1.100.1 和 `cargo build --release --locked -p orbit-cli --bin orbit` 构建 `e7e65105`。CLI 原始体积 53,934,400 字节，`gzip -n -9 -c` 为 18,561,457 字节，SHA-256 为 `3053fd03eedea2e97b69570fab7f718556614bc7a1e0d708c980283da99e9d32`。相对同版本 daemon 恢复里程碑的测量，分别增加 20,608 字节和 9,093 字节。全新 `ORBIT_HOME` 下的 `orbit doctor` 退出码为 0。设备内存、能耗和正式发布包留待相应平台验收。
+
+## 接手批次三十五 · Codex shim 启动与握手
+
+将账号目录启动锁、shim 启动、初始化握手及 RPC 响应读取集中到 `codex/launch.rs`。同一个 `CODEX_HOME` 在目录首次创建前后共用启动锁，独立槽位各用一把锁。新进程在写入 `initialize` 前预留 RPC 编号，并在 `initialized` 写入后释放启动锁。已有 shim 走重接路径。核对了会话启动、模型探测和 actor 打开线程的调用点。迁移后的函数体逐字一致，调整了两个内部函数的可见性和测试导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `88173093cb3f4b462991675884e9788c70e44066` | 1–245、733–1070、2335–2406、4921–4985、5133–5182、7795–7872 | 启动串行化、握手、打开线程、重接引导、模型探测启动与账号槽位锁测试 |
+| `crates/orbit-providers/src/codex/launch.rs` | `8e30ebf0e2873b17297dfeba4a7c72be8efbd115` | 1–259 | 对照迁移后的启动与初始响应处理 |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | 参数生成、权限模式、模型、Fast Mode 与 Plan |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `20e933fd67cd2138a093a2110548653c166eb1d8` | 1–228 | 启动参数、Fast Mode、分叉与恢复、Plan 退出 |
+
+驱动入口由 8,803 行降至 8,560 行，生产源码合计增加 16 行。Provider 库四线程 301 项、全目标严格 Clippy 和差异检查通过。线程打开的回退与 actor 的持久化状态恢复留在后续批次。
+
+## 接手批次三十六 · Codex 线程打开与回退
+
+把启动、恢复与分叉线程的 RPC 和结果处理移入 `codex/launch.rs`。已有 shim 优先使用持久化线程 ID。请求前按原顺序持久化 RPC 编号。恢复失败时启动新线程，并把会话上下文留给下一条提示。启动器在仅允许原生分叉的路径上结束旧尝试，由首次提示触发后续启动。核对了七个失败出口、shim 终止条件、模型选择优先级和回退通知。对照迁移前后的分支，除参数借用、返回值和格式化外一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `61fd0282fb0458207a85024345be8cbcf2d5d07d` | 550–821 | actor 的 ID 初始化、线程打开和重接段落 |
+| `crates/orbit-providers/src/codex.rs` | `f94e1aacd5192b03f3cf63f8637943d9ef9c0702` | 566–601 | 新线程结果与 actor 初始化的衔接 |
+| `crates/orbit-providers/src/codex/launch.rs` | `dbf029d8cc00ed7437460fff1c3aee7ce22fcc50` | 264–495 | 比对迁移后的返回值、回退顺序及模型映射 |
+
+驱动入口由 8,560 行降至 8,361 行，生产源码合计增加 37 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，涵盖恢复时的显式模型、RPC 编号持久化失败和重接时的片段隔离。
+
+## 接手批次三十七 · Codex 账号身份与配额
+
+将只读账号识别和配额探测迁至 `codex/account.rs`。账号身份读取沿用 API key 和登录令牌的判定，配额探测沿用现有请求、槽位标签和时间窗口解析。默认目录仍由启动模块解析，Daemon 调用继续通过原公开入口。迁移后的定义逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `f94e1aacd5192b03f3cf63f8637943d9ef9c0702` | 3551–3822、4047–4051 | 账号文件、登录状态与配额窗口的各分支 |
+| `crates/orbit-providers/src/codex/account.rs` | `f6336975f534db59e74a1e6ffdd5d44628420d12` | 1–288 | 迁移对照与依赖范围 |
+
+驱动入口由 8,361 行降至 8,086 行，生产源码合计增加 13 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。现场配额接口本批未调用。
+
+## 接手批次三十八 · Codex 账号槽位会话迁移
+
+将槽位间的 Codex 会话迁移集中到 `codex/transfer.rs`。迁移依次查找源记录、移除推理及账号相关字段、补足会话事件、重排已有序号，再将临时文件重命名到目的目录。Daemon 在迁移成功时保留线程引用，失败时用近期会话上下文交接。迁移后的定义逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `672fe8032cbeb2d1397a8d3055df272671fbab68` | 3555–3776、7078–7153 | 源文件定位、JSONL 清理、补足事件、写入与原有迁移断言 |
+| `crates/orbit-providers/src/codex/transfer.rs` | `e967391b76a19e30a1f77d155ee0bdc2163e7e11` | 1–228 | 对照迁移后的公开入口、辅助函数和报告字段 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4125–4227 | 账号目录选择、迁移回退与持久化线程引用 |
+
+驱动入口由 8,086 行降至 7,865 行，生产源码合计增加 7 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，包含迁移字段清理、合成会话事件和序号连续性断言。
+
+## 接手批次三十九 · Codex 模型目录
+
+将实时查询、`models_cache.json`、内置回退及模型和推理选项映射迁到 `codex/catalog.rs`。对照了配置默认模型的优先级、目录过滤、Fast Mode 能力字段和启动锁释放时机。生产定义逐字一致，两项既有测试随目录迁移，测试断言一致。第一次编译发现三处测试仍依赖入口中的异步读取导入，已把导入放到测试作用域。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `688335f864bb0cf3e1eedd202dedabda9ccbd1bf` | 3567–4192、4245–4272、5324–5348 | 实时目录、缓存、内置模型、配置和能力判断 |
+| `crates/orbit-providers/src/codex/catalog.rs` | `02fbfdf83f35fc3949c0940397971b971a76cacf` | 1–640 | 对照目录迁移后的实现与依赖范围 |
+| `crates/orbit-providers/src/codex/catalog/tests.rs` | `8ab9cb8d32bed458cb370e66d9739eb968509281` | 1–56 | Fast Mode 能力和推理等级回退 |
+
+驱动入口由 7,865 行降至 7,188 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次四十 · Codex 工具明细与状态映射
+
+将命令展示、文件改动明细、输出预览截断和工具状态映射集中到 `codex/tools.rs`。对照了事件分发中明细缓存的写入和读取，以及文件审批对具体路径的要求。多文件、路径不明或截断的明细仍只提供本次审批选项。迁移的函数体与既有断言逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `b4d058da0f1ec540a94244016fc90818b2f0757a` | 2509–2613、2624–2660、2904–3055、3190–3567、4635–4674 | 明细缓存、审批映射、展示函数及多文件断言 |
+| `crates/orbit-providers/src/codex/tools.rs` | `7e312d1146ef054abd4eef732758a4a92912b3af` | 1–207 | 迁移后的辅助函数和测试 |
+
+驱动入口由 7,188 行降至 6,996 行，本批源码及测试合计增加 15 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次四十一 · Codex 审批与用户问答
+
+将 app-server 的审批请求、问答和取消响应集中到 `codex/permissions.rs`。审阅覆盖已有决定的重放检查、数字和字符串 RPC ID、审批队列顺序，以及文件、沙盒、计划与旧版审核的不同响应。确认取消仍先清空顺序，再回复待处理审批与问答。迁移前后的定义和断言逐字一致，只有父模块所需的可见性调整。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `0ab94e66f97dc4f05d892f86298f9bd4c2c3c04e` | 46–141、193–214、1332–1570、2198–2284、2901–3426、5706–5776 | 待审批结构、请求解析、回复、队列状态与序列化断言 |
+| `crates/orbit-providers/src/codex/permissions.rs` | `210d8d08518be2edfe7136e144bef11ddb156d6d` | 1–704 | 逐字对照迁移定义和测试 |
+
+驱动入口由 6,996 行降至 6,312 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。一次文本迁移把模块声明也加到了测试导入处，格式检查发现后已移除重复声明。
+
+Claude Code 驱动的 PR #276 于 2026-12-15 13:45 UTC 合入 `main` 的 `11381060`。九项适用 CI 检查通过，iOS 两项和 Android 一项按变更范围跳过。合入树与 CI 验证的 `9346f2e1` 一致，Codex 分支迁至合入点后的树与迁移前一致。
+
+## 接手批次四十二 · Codex 通知与回合状态
+
+将 app-server 通知分发迁至 `codex/notifications.rs`。沿调用链核对了线程过滤、重放时的片段拼接、回合结束后的队列激活、用量事件、计划审批和回合兜底。保持 actor 侧的回放判断和事件顺序，迁移定义仅调整必要可见性。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `d0bc109dfefb2e44994024fa82105c28aaebbdc4` | 61–72、135–160、690–846、1630–1915、2119–2783 | 通知入口、回放、片段、工具、计划与结算 |
+| `crates/orbit-providers/src/codex/notifications.rs` | `502b5ef5004dd4c71f97aa1255a1d3b11c8cf6d6` | 1–696 | 迁移定义对照及依赖 |
+
+驱动入口由 6,312 行降至 5,639 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，包含重接片段去重、审批取消、回合兜底和子线程结算。
+
+## 接手批次四十三 · Codex 子线程状态与回填
+
+将子线程状态、旧版协作工具事件和历史补读归入现有的 `codex/subagents.rs`。核对显式父子关系、占位项结算、同名消息隔离、历史回复晚于实时输出时的优先级，以及可选历史 RPC 与主回合响应的分流。既有事件字段和顺序保持一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `2c9999af8bbff5ecbecb47882e027925535efd2e` | 62–151、1765–1789 | 状态所有者、占位项、终态和历史响应入口 |
+| `crates/orbit-providers/src/codex/notifications.rs` | `502b5ef5004dd4c71f97aa1255a1d3b11c8cf6d6` | 409–560 | 旧版协作工具的关联、消息和状态映射 |
+| `crates/orbit-providers/src/codex/subagents.rs` | `168acaf147f56d633727392f69a712ecdd49aca7` | 1–529 | 子线程识别、转发、补读和两项回归测试 |
+| `crates/orbit-providers/src/codex/subagents.rs` | `379c50297d4449dc77d5aabf1bc08d6f5207d737` | 21–145、224–383 | 核对迁移后的状态、分流和旧版工具处理 |
+
+驱动入口由 5,639 行降至 5,554 行。首次严格 Clippy 报告入口残留的未使用导入，移除后复跑 Provider 库四线程 301 项和全目标严格 Clippy，均通过。
+
+## 接手批次四十四 · Codex 回合投递
+
+将即时发送、队列发送与中断请求的 shim 投递集中到 `codex/dispatch.rs`。即时与队列发送共用 actor 的投递方法，直接读取同一个会话状态。核对 RPC 绑定在写入前持久化，写入确认前不发投递回执，确认超时保留待判定的 RPC，确认失败回滚。即时发送仍保留失败分类，队列发送仍按调用方指定的策略决定是否退出 actor。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `cdaec08c927cf74f14d86366a55b7dd23e34a200` | 64–145、234–365、732–967、1006–1142、1780–2016 | 回放状态、即时和队列投递、RPC 托管与回执 |
+| `crates/orbit-providers/src/codex/dispatch.rs` | `c24123dbb18436949c89c13118b61a53adc49ef8` | 1–254 | 对照调用参数、请求、回退和事件顺序 |
+
+驱动入口由 5,554 行降至 5,241 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次四十五 · Codex 测试布局和共享 shim 夹具
+
+将入口中的测试按启动、回合、审批和子线程分文件。六处逐字一致的 stdout 写入复用现有夹具，两处没有 flush 的写入时序保持原状。比较前后两次测试日志，25 个 Codex 测试函数全部对应且通过。首次 Clippy 找到两处夹具迁出后未使用的导入，移除后复跑 301 项库测试和全目标严格 Clippy，均通过。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `738333a43e88576bd27148d83d2f7fd442f23a7e` | 1775–1799、1997–2021、2184–2205、2448–2473、2793–2814、2989–3010、3435–3456、4035–4056、4310–4323 | 比较原始八处写入夹具与公用写法 |
+
+入口由 5,241 行降至 1,702 行。此批核对夹具和测试集合，测试断言逐行审阅另行记录。
+
+## 接手批次四十六 · Codex 命令处理
+
+将客户端发来的发送、中断、设置、审批回复和投递查询归入 `codex/commands.rs`。对照了原生回合已就绪、启动中、审批挂起和投递未确认时的分支。核对权限写入失败时恢复待处理请求、计划驳回后继续队列，以及关停时 actor 退出。验证迁移的命令和设置处理函数体逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `39beb1ebe7a4edb743a291492888b6a0b75d71a1` | 147–548、660–1499 | 启动状态、命令边界、写入和 shim 帧顺序 |
+| `crates/orbit-providers/src/codex/commands.rs` | `58541bf71d2a0dd3c058d7654eb3221c847f5bcf` | 1–668 | 对照迁移定义及依赖 |
+
+驱动入口由 1,702 行降至 1,052 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## Codex 驱动验收
+
+这组改动将启动和线程恢复、模型与账号、回合投递、审批、事件处理和原生子线程迁入各自模块。即时和排队的提示共用同一投递方法。审批和投递按原有顺序持久化与确认，子线程按会话 ID 分发。驱动入口由 8,803 行降至 1,052 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex/requests.rs` | `a3bb75825bcfa4a0eace6c9ed0074393fd1a4efb` | 1–202 | app-server 参数、线程启动与恢复、计划模式和审批请求 |
+| `crates/orbit-providers/src/codex/usage.rs` | `bbb3a418b09b1a43f8132edb83a99d1f4d867606` | 1–431 | 用量累计、上下文压缩、回放去重和缓存输入 |
+| `crates/orbit-providers/src/codex/tests/launch.rs` | `8a33285e7a027a6965633abe17fdc9010719cce6` | 1–230 | 启动握手、模型和账号请求的测试 |
+
+`fe01e3f8` 四线程 Provider 库测试 301 项与 CLI pitfall 端到端测试 23 项通过。Provider 全目标严格 Clippy、全仓格式、文档索引和版本同步检查通过。发布版 CLI 使用新建数据目录执行 `doctor` 成功。
+
+以 `11381060` 为对照，两个版本均使用 Linux x86_64 和 Rust 1.100.1，执行 `cargo build --release --locked -p orbit-cli --bin orbit`。压缩使用 `gzip -n -9`。
+
+| 指标 | `11381060` | `fe01e3f8` | 差值 |
+| --- | ---: | ---: | ---: |
+| CLI 字节数 | 53,934,400 | 53,933,856 | −544 |
+| gzip 字节数 | 18,561,457 | 18,562,783 | +1,326 |
+
+基线二进制的 SHA-256 为 `3053fd03eedea2e97b69570fab7f718556614bc7a1e0d708c980283da99e9d32`。重构版本的 SHA-256 为 `49809efe0a7d99bbffe34b07ed0b23c323d6830f356905f1017af0571270154e`。迁移后的启动、审批、回合和子线程测试仍有逐行审阅待补。各端 CI、实机耗电与视觉对照继续在整仓验收中跟踪。
+
+## 上游同步 · `74f637bc`
+
+同步 Harmony 模型选择修复（#278）、媒体预览（#275）和异步编排通知更新（#277），合入无冲突。这些更新未触及 Provider crate。检查了全仓、CLI 和 daemon 的新增媒体依赖，以及 `HostInfo.supports_media_preview` 在旧对端缺失时的默认值和 Core 入站消费路径。Codex 体积对照的两个构建均早于此次依赖更新。上游其他源码的逐行区间仍待登记。

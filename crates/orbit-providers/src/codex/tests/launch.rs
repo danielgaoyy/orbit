@@ -1,4 +1,7 @@
 use super::*;
+use crate::codex::requests::{
+    CodexThreadOpenMode, build_codex_launch_args, build_codex_thread_open,
+};
 
 #[test]
 fn launch_args_and_rpc_params_respect_fast_mode() {

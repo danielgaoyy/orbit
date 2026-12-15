@@ -1,3 +1,4 @@
+import { hostPathKey } from "./host-path.ts";
 import type {
   AgentCardView,
   FleetSidebarView,
@@ -202,7 +203,7 @@ export function filterAndRankProjects<T extends FilterableProject>(
 }
 
 export function projectPathScopeKey(hostId: string, dirPath: string): string {
-  return `${hostId}::${normalizeProjectPath(dirPath)}`;
+  return `${hostId}::${hostPathKey(normalizeProjectPath(dirPath))}`;
 }
 
 export function isBareHomeDir(path: string): boolean {
@@ -218,10 +219,10 @@ export function isBareHomeDir(path: string): boolean {
 }
 
 export function matchesProjectDirectory(directories: string[], cwd: string): boolean {
-  const cleanCwd = normalizeProjectPath(cwd);
+  const cleanCwd = hostPathKey(normalizeProjectPath(cwd));
   const slashCwd = cleanCwd.replace(/\\/g, "/");
   for (const dir of directories) {
-    const cleanDir = normalizeProjectPath(dir);
+    const cleanDir = hostPathKey(normalizeProjectPath(dir));
     if (cleanDir === cleanCwd || cleanDir.replace(/\\/g, "/") === slashCwd) return true;
     const repoBase = basenameOfProjectPath(cleanDir);
     if (repoBase && repoBase !== "~" && slashCwd.includes(`/worktrees/${repoBase}-`)) {

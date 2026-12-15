@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   type CSSProperties,
   type ReactNode,
@@ -211,19 +212,15 @@ export const MathBlockView = memo(
     }, []);
 
     const handleCopyLatex = async () => {
-      try {
-        await navigator.clipboard.writeText(tex);
-        setCopied(true);
-        if (copyTimerRef.current !== null) {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopied(false);
-        }, 1500);
-      } catch {
-        // Clipboard permission denied or unavailable; ignore gracefully
+      if (!await copyTextToClipboard(tex)) return;
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
       }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
     };
 
     const intrinsicHeight = Math.max(64, tex.split("\n").length * 28 + 36);

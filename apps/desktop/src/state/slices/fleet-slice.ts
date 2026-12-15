@@ -1,3 +1,4 @@
+import { isAbsoluteHostPath } from "../../lib/host-path.ts";
 import { sharedDismissedGoals } from "@/components/composer/composer-goal-shelf-model";
 import { readStoredPaLastVisitMap } from "@/components/personal-agent/personal-agent-briefing-model";
 import type { ComposerInlineDirective } from "@/lib/slash-commands";
@@ -2389,7 +2390,7 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             } else if (badge.kind === "file") {
               const resolvedPath = badge.path?.trim() || "";
               if (!resolvedPath) continue;
-              const isStaged = resolvedPath.startsWith("/");
+              const isStaged = isAbsoluteHostPath(resolvedPath);
               restoredContexts.push({
                 id: `file_rw_${nowToken}_${i}`,
                 kind: "file",

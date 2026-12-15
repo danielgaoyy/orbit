@@ -280,7 +280,7 @@ export const HostPluginsSection = memo(function HostPluginsSection({ hostId }: {
                 {manifest.mcp_ops.map((op) => {
                   const out = opOutputByKey[`${manifest.id}:${op.name}`];
                   return out ? (
-                    <pre key={`out:${op.name}`} className="border-border-subtle bg-surface-recessed text-ink-secondary max-h-36 overflow-auto rounded-[8px] border p-3 font-mono text-[11px]">
+                    <pre key={`out:${op.name}`} className="border-border-subtle bg-surface-recessed text-ink-secondary max-h-36 orbit-native-scroll orbit-stable-scroll overflow-auto rounded-[8px] border p-3 font-mono text-[11px]">
                       {out}
                     </pre>
                   ) : null;

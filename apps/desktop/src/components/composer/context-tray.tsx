@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { Suspense, lazy, memo, useEffect, useState } from "react";
 import {
   Check,
@@ -864,7 +865,7 @@ export const ContextTray = memo(function ContextTray({
                 variant="outline"
                 size="xs"
                 onClick={() => {
-                  void navigator.clipboard.writeText(previewPaste.content).then(() => {
+                  void copyTextToClipboard(previewPaste.content, () => {
                     setCopiedPaste(true);
                     window.setTimeout(() => setCopiedPaste(false), 1400);
                   });

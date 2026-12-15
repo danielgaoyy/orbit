@@ -1,3 +1,5 @@
+import { resolvePathAgainstBase } from "./file-links.ts";
+import { normalizeHostPath, slashPath, isAbsoluteHostPath } from "./host-path.ts";
 /**
  * Pure client-side helpers for multimodal attachments (PDF, Video, Audio, Image):
  * modality classification, safe bounded PDF page-count scanning, Blob URL helpers,
@@ -303,16 +305,18 @@ export function normalizeMediaPathInput(rawPath: string): string {
   let stripped = trimmed;
   if (/^file:\/\//i.test(stripped)) {
     stripped = stripped.slice(7).replace(/^localhost\//i, "/");
+    if (!/^(?:\/|[a-z]:)/i.test(stripped)) stripped = "//" + stripped;
     stripped = stripped.split("#")[0]?.split("?")[0] ?? stripped;
     if (/^\/[a-zA-Z]:/.test(stripped)) {
       stripped = stripped.slice(1);
     }
   }
   try {
-    return decodeURIComponent(stripped);
+    stripped = decodeURIComponent(stripped);
   } catch {
-    return stripped;
+    // Keep literal percent signs in filenames.
   }
+  return isAbsoluteHostPath(stripped) ? normalizeHostPath(stripped) : slashPath(stripped);
 }
 
 export function resolveRelativeMediaPath(rawPath: string, baseFilePath?: string | null): string {
@@ -324,26 +328,7 @@ export function resolveRelativeMediaPath(rawPath: string, baseFilePath?: string 
   ) {
     return clean;
   }
-  const normalizedBase = baseFilePath.replace(/\\/g, "/");
-  const slashIdx = normalizedBase.lastIndexOf("/");
-  if (slashIdx < 0) return clean;
-  const dir = normalizedBase.slice(0, slashIdx);
-  const parts = `${dir}/${clean}`.split("/");
-  const stack: string[] = [];
-  for (const part of parts) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
-        stack.pop();
-      } else {
-        stack.push("..");
-      }
-    } else {
-      stack.push(part);
-    }
-  }
-  const prefix = normalizedBase.startsWith("/") ? "/" : "";
-  return `${prefix}${stack.join("/")}`;
+  return resolvePathAgainstBase(clean, baseFilePath).direct;
 }
 
 export function appendDownloadQueryParam(url: string): string {

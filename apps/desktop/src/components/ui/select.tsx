@@ -213,7 +213,7 @@ export function Select<T extends string | number>({
               menuClassName,
             )}
           >
-            <BaseSelect.List className="max-h-[min(16rem,var(--available-height))] overflow-y-auto outline-none">
+            <BaseSelect.List className="max-h-[min(16rem,var(--available-height))] orbit-native-scroll overflow-y-auto outline-none">
               {grouped
                 ? grouped.map((section, idx) => (
                     <BaseSelect.Group key={section.label || `group-${idx}`}>

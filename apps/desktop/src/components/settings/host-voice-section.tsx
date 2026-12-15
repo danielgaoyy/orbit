@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { useAutoRevalidate } from "@/lib/auto-revalidate";
 import { useI18n } from "@/lib/i18n";
-import { type SystemAudioInputDevice, type VoiceConfig, type VoiceConfigState, orbitIpc, parseVoiceRpcError } from "@/lib/orbit-ipc";
+import { type SystemAudioInputDevice, type VoiceConfig, type VoiceConfigState, orbitIpc, isWindowsDesktop, isTauriRuntime, parseVoiceRpcError } from "@/lib/orbit-ipc";
 import {
   type AudioInputDeviceInfo,
   findMatchingWebDeviceId,
@@ -178,7 +178,12 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
       onOpenChange={(open) => { if (open) void refreshMicrophones(); }}
       onChange={(val) => orbitActions.setVoiceInputDeviceId(val === SYSTEM_DEFAULT_MIC ? null : val)}
       extra={
-        micSupported && (needsMicPermission || mergedMicrophones.hasMissingSystemDevice) ? (
+        <>
+        {isTauriRuntime() && isWindowsDesktop() && (
+          <Button size="sm" variant="outline" onClick={() => void orbitIpc.openSystemMicrophoneSettings()
+            .catch(error => orbitActions.showToast(String(error)))}>{t("shell.mic")}</Button>
+        )}
+        {micSupported && (needsMicPermission || mergedMicrophones.hasMissingSystemDevice) ? (
           <Button
             type="button"
             variant="outline"
@@ -192,7 +197,8 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
             {requestingMic ? <OrbitSpinner size={12} /> : <Mic data-icon="inline-start" />}
             {t("voice.micAllowAccess")}
           </Button>
-        ) : undefined
+        ) : undefined}
+        </>
       }
     />
   );

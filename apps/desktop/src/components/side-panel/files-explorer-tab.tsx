@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -249,7 +250,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
   const submitCreate = async () => {
     if (!canMutate || !hostId || !cwd || !createMode || createBusy) return;
-    const rawPath = createValue.trim().replace(/^\/+|\/+$/g, "");
+    const rawPath = createValue.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     if (!rawPath) {
       setActionError(
         createMode === "dir" ? t("sidePanel.enterFolderPath") : t("sidePanel.enterFilePath"),
@@ -404,9 +405,9 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   }, [gitFiles]);
 
   const filteredList = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().replace(/\\/g, "/").toLowerCase();
     if (!q) return null;
-    return files.filter((p) => p.toLowerCase().includes(q)).slice(0, 150);
+    return files.filter((p) => p.replace(/\\/g, "/").toLowerCase().includes(q)).slice(0, 150);
   }, [files, query]);
 
   const tree = useMemo(() => buildFileTree(files, emptyDirs), [files, emptyDirs]);
@@ -595,8 +596,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
                   title={t("sidePanel.copyRelativePath")}
                   aria-label={`Copy path of ${node.name}`}
                   onClick={() => {
-                    void navigator.clipboard.writeText(node.path);
-                    orbitActions.showToast(t("sidePanel.copiedRelativePath"));
+                    void copyTextToClipboard(node.path, () => orbitActions.showToast(t("sidePanel.copiedRelativePath")));
                   }}
                   className={cn(fileBtn, "px-1 text-[10.5px]")}
                 >

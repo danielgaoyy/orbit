@@ -7,6 +7,7 @@ import {
   formatWireAndSshFallbackError,
   pollHostReconnectedVersion,
   reconnectPollDelayMs,
+  verifiedHostVersion,
 } from "./host-upgrade-helpers.ts";
 
 function compareSemver(a: string, b: string): number {
@@ -79,4 +80,18 @@ describe("host-upgrade-helpers", () => {
 
     assert.deepEqual(result, { online: true, version: "0.15.7" });
   });
+});
+
+it("never verifies a cached, missing, invalid or offline daemon version", async () => {
+  let attempt = 0;
+  const result = await pollHostReconnectedVersion({
+    fromVersion: "1.0.0", targetVersion: "2.0.0", compareSemver, maxAttempts: 2,
+    triggerReconnect: async () => {}, sleep: async () => {},
+    readHostSnapshot: async () => ++attempt === 1
+      ? { online: false, version: "2.0.0" }
+      : { online: true, version: null },
+  });
+  assert.equal(verifiedHostVersion(result, "2.0.0", compareSemver), false);
+  assert.equal(verifiedHostVersion({ online: false, version: "3.0.0" }, "2.0.0", compareSemver), false);
+  assert.equal(verifiedHostVersion({ online: true, version: "3" }, "2.0.0", compareSemver), false);
 });

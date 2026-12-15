@@ -1,3 +1,4 @@
+import { isImeKeyEvent } from "./ime.ts";
 export const ZOOM_MIN_PERCENT = 80;
 export const ZOOM_MAX_PERCENT = 150;
 export const ZOOM_STEP_PERCENT = 10;
@@ -24,8 +25,11 @@ export const ORBIT_CODE_DEFAULT_STACK =
 export const ORBIT_TERMINAL_DEFAULT_STACK =
   '"JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, monospace';
 
+export const WINDOWS_TERMINAL_STACK =
+  '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "CaskaydiaCove Nerd Font Mono", "Microsoft YaHei UI", "Yu Gothic UI", Meiryo, "Segoe UI Emoji", monospace';
+
 export const ORBIT_CODE_CJK_FALLBACK =
-  '"PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", "Noto Sans CJK SC"';
+  '"PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", "Yu Gothic UI", Meiryo, "Segoe UI Emoji", "Noto Sans CJK SC"';
 
 export const ORBIT_SERIF_STACK =
   'ui-serif, "New York", Georgia, "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", serif';
@@ -463,13 +467,13 @@ export type DesktopZoomAction = "in" | "out" | "reset";
 export type ZoomKeyEventLike = Pick<
   KeyboardEvent,
   "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
-> & { isComposing?: boolean };
+> & { isComposing?: boolean; keyCode?: number };
 
 export function matchDesktopZoomAction(
   e: ZoomKeyEventLike,
   isMac: boolean,
 ): DesktopZoomAction | null {
-  if (e.isComposing) return null;
+  if (isImeKeyEvent(e)) return null;
   const modOk = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (!modOk || e.altKey) return null;
 

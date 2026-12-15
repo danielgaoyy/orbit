@@ -1,3 +1,5 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
+import { basenameOfPath } from "@/lib/utils";
 import {
   Suspense,
   lazy,
@@ -73,7 +75,6 @@ import { useFileDrop } from "@/lib/drag/use-file-drop";
 import { translate, useI18n, useLocale } from "@/lib/i18n";
 import { scheduleIdleTask } from "@/lib/idle-schedule";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
 import {
   getCatalogForProvider,
   modelSupportsFastMode,
@@ -360,7 +361,6 @@ export const OmniComposer = memo(function OmniComposer({
 }: OmniComposerProps) {
   const locale = useLocale();
   const t = useMemo(() => translate.bind(null, locale), [locale]);
-  const mod = modSymbol();
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
   const isSelectedHostOnline = useOrbitSelector((s) => {
     if (!s.selectedHostId) return false;
@@ -579,7 +579,9 @@ export const OmniComposer = memo(function OmniComposer({
   draftTextRef.current = draftText;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const savedDraftBeforeHistoryRef = useRef<string>("");
-  const pasteHandledForCtrlVRef = useRef<boolean>(false);
+  const pasteGeneration = useRef(0);
+  const fallbackPaste = useRef<Promise<boolean> | null>(null);
+  useEffect(() => () => { pasteGeneration.current++; }, []);
   const nativeClipboardInFlightRef = useRef<boolean>(false);
 
   const [cursor, setCursor] = useState({ text: "", offset: 0 });
@@ -807,7 +809,7 @@ export const OmniComposer = memo(function OmniComposer({
     mentionReqSeqRef.current = reqId;
     const hostId = selectedHostId;
     const cwd = selectedCwd || "~";
-    const query = mentionTrigger.query;
+    const query = mentionTrigger.query.replace(/\\/g, "/");
     const rank = () => {
       void orbitIpc
         .rankMentionCandidates({
@@ -1182,8 +1184,7 @@ export const OmniComposer = memo(function OmniComposer({
       insertInlineToken(token);
     } else if (candidate.kind === "file") {
       const filePath = candidate.file_path || candidate.title;
-      const slashIdx = filePath.lastIndexOf("/");
-      const basename = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+      const basename = basenameOfPath(filePath);
       const token = candidate.token_label || `@${basename}`;
       orbitActions.registerInlineMention({
         token,
@@ -1395,7 +1396,9 @@ export const OmniComposer = memo(function OmniComposer({
   }, []);
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    pasteHandledForCtrlVRef.current = true;
+    pasteGeneration.current++;
+    const fallback = fallbackPaste.current;
+    fallbackPaste.current = null;
     const items = Array.from(e.clipboardData.items ?? []);
     const pastedFiles: File[] = [];
     for (const it of items) {
@@ -1411,9 +1414,11 @@ export const OmniComposer = memo(function OmniComposer({
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
-      for (const file of pastedFiles) {
-        void orbitActions.stageAndAttachFile(file);
-      }
+      const attach = () => {
+        for (const file of pastedFiles) void orbitActions.stageAndAttachFile(file);
+      };
+      if (fallback) void fallback.then(done => { if (!done) attach(); });
+      else attach();
       return;
     }
 
@@ -1427,9 +1432,11 @@ export const OmniComposer = memo(function OmniComposer({
         isStandaloneHtmlImageCopy(html);
       if (likelyImageCopy) {
         e.preventDefault();
-        void tryAttachNativeClipboardImages().then((attached) => {
+        void (fallback ?? tryAttachNativeClipboardImages()).then((attached) => {
           if (!attached && text) {
             insertPastedTextAtCursor(text);
+          } else if (!attached && !fallback) {
+            orbitActions.showToast(t("shell.image"));
           }
         });
         return;
@@ -1455,7 +1462,6 @@ export const OmniComposer = memo(function OmniComposer({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) {
-      if (e.key === "Enter") e.preventDefault();
       return;
     }
 
@@ -1468,10 +1474,18 @@ export const OmniComposer = memo(function OmniComposer({
       !e.shiftKey &&
       e.key.toLowerCase() === "v"
     ) {
-      pasteHandledForCtrlVRef.current = false;
+      const generation = ++pasteGeneration.current;
+      fallbackPaste.current = null;
       window.setTimeout(() => {
-        if (!pasteHandledForCtrlVRef.current) {
-          void tryAttachNativeClipboardImages();
+        if (generation === pasteGeneration.current) {
+          const request = tryAttachNativeClipboardImages();
+          fallbackPaste.current = request;
+          void request.then(done => {
+            if (!done && generation === pasteGeneration.current) orbitActions.showToast(t("shell.image"));
+            window.setTimeout(() => {
+              if (fallbackPaste.current === request) fallbackPaste.current = null;
+            }, 500);
+          });
         }
       }, 40);
     }
@@ -2101,7 +2115,7 @@ export const OmniComposer = memo(function OmniComposer({
   const showStopButton = isTurnBusy && !hasPayload && Boolean(selectedAgentId);
   const waitingForUpload = hasUploadingAttachment && !localSubmission;
   const submitBusy = !localSubmission && (isSubmitting || hasUploadingAttachment);
-  const alternateSendShortcut = enterToSend ? `${mod}↵` : mod === "⌘" ? "⌘⇧↵" : `${mod}Shift+↵`;
+  const alternateSendShortcut = formatShortcut(enterToSend ? "Mod+Enter" : "Mod+Shift+Enter");
   const submitTooltipLabel = waitingForUpload
     ? t("composer.uploadingAttachments")
     : isSubmitting && !localSubmission
@@ -2112,7 +2126,7 @@ export const OmniComposer = memo(function OmniComposer({
             turnPresentation.tooltipKey === "composer.queueFollowUpHint"
           ? t(turnPresentation.tooltipKey, { shortcut: alternateSendShortcut })
           : t(turnPresentation.tooltipKey);
-  const submitShortcut = submitBusy ? undefined : enterToSend ? "↵" : `${mod}↵`;
+  const submitShortcut = submitBusy ? undefined : formatShortcut(enterToSend ? "Enter" : "Mod+Enter");
   const isCompactBar = composerWidthPx > 0 && composerWidthPx < 440;
 
   const directivePlaceholderKeys = {

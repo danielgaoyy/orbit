@@ -1,8 +1,9 @@
-import { memo, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef } from "react";
 import { ArrowRight, Compass } from "lucide-react";
 import { HostMigrationSection } from "@/components/settings/host-security-ops-panels";
 import {
   SettingCard,
+  SettingToggleRow,
   SettingGroup,
   SettingRow,
   SettingSectionHeader,
@@ -12,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { LOCALES, useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
-import { isWebRuntime, normalizeSemver, type SessionMode } from "@/lib/orbit-ipc";
+import { orbitIpc, type DesktopShellPrefs, isWebRuntime, normalizeSemver, type SessionMode } from "@/lib/orbit-ipc";
 import { type ActiveTurnSendBehavior, orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 const languageOptions = LOCALES.map((item) => ({
@@ -63,6 +64,7 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
             onChange={(nextLocale) => orbitActions.setLocale(nextLocale)}
             menuClassName="w-[216px]"
           />
+          {!isWebRuntime() && <ShellSettings />}
           <SettingRow settingId="settings.setupGuide" title={t("settings.setupGuide")} description={t("settings.setupGuideDesc")}>
             <Button variant="outline" size="sm" onClick={() => orbitActions.openOnboardingGuide()} className="text-[13px]">
               <Compass className="text-ink-muted size-[13px]" />
@@ -143,3 +145,40 @@ export const GeneralSection = memo(function GeneralSection({ hostId }: { hostId:
     </div>
   );
 });
+
+function ShellSettings() {
+  const { t } = useI18n();
+  const [prefs, setPrefs] = useState<DesktopShellPrefs>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void orbitIpc.getDesktopShellPrefs().then(value => {
+      if (active) setPrefs(value);
+    }).catch(error => { if (active) orbitActions.showToast(String(error)); });
+    return () => { active = false; };
+  }, []);
+  if (!prefs) return null;
+
+  const update = async (request: Promise<DesktopShellPrefs>) => {
+    setBusy(true);
+    try {
+      setPrefs(await request);
+    } catch (error) {
+      orbitActions.showToast(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <>
+    <SettingToggleRow title={t("shell.tray")} checked={prefs.close_to_tray} disabled={busy}
+      onChange={closeToTray => void update(orbitIpc.setDesktopShellPrefs({ closeToTray }))} />
+    <SettingToggleRow title={t("shell.login")} checked={prefs.launch_at_login} disabled={busy}
+      onChange={launchAtLogin => void update(orbitIpc.setDesktopShellPrefs({ launchAtLogin }))} />
+    <SettingRow title="orbit CLI">
+      <Button size="sm" variant="outline" disabled={busy || prefs.cli_on_path}
+        onClick={() => void update(orbitIpc.installCliToPath().then(() => orbitIpc.getDesktopShellPrefs()))}>
+        {t(prefs.cli_on_path ? "shell.installed" : "shell.install")}
+      </Button>
+    </SettingRow>
+  </>;
+}

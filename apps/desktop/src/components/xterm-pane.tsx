@@ -1,3 +1,11 @@
+import { ContextMenu } from "@base-ui/react/context-menu";
+import { emitTo } from "@tauri-apps/api/event";
+import { matchesActionChord } from "@/lib/shortcut-registry";
+import { isTextInputEvent } from "@/lib/input-guards";
+import { copyTextToClipboard, pasteClipboardText } from "@/lib/clipboard";
+import { registerPasteTarget } from "@/lib/terminal-paste";
+import { terminalFileLinks } from "@/lib/terminal-links";
+import { readLogicalLine } from "@/lib/xterm-search";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 import { type ILink, Terminal } from "@xterm/xterm";
@@ -18,6 +26,7 @@ import { useI18n } from "@/lib/i18n";
 import { modSymbol } from "@/lib/keybindings";
 import { isMacDesktop, isTauriRuntime, isWindowsDesktop, orbitIpc } from "@/lib/orbit-ipc";
 import {
+  WINDOWS_TERMINAL_STACK,
   ORBIT_TERMINAL_DEFAULT_STACK,
   matchDesktopZoomAction,
   resolveTypography,
@@ -30,6 +39,7 @@ import {
   extractOsc133BlockOutput,
   findAdjacentOsc133Block,
   resolveTerminalPaneShortcut,
+  terminalEditingAction,
 } from "@/lib/xterm-osc133";
 import {
   type XtermSearchMatch,
@@ -46,17 +56,16 @@ import { cn } from "@/lib/utils";
 import type { TerminalSplitDirection } from "@/state/orbit-store";
 
 const URL_REGEX = /https?:\/\/[^\s"'<>()[\]]+/g;
-const FILE_LINE_REGEX = /(?:^|[\s("'`])([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
-
 function resolveEffectiveTerminalFontFamily(fontFamily: string): string {
   if (fontFamily === ORBIT_TERMINAL_DEFAULT_STACK && isWindowsDesktop()) {
-    return '"Cascadia Mono", "Cascadia Code", "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "Microsoft YaHei UI", monospace';
+    return WINDOWS_TERMINAL_STACK;
   }
   return fontFamily;
 }
 
 export function XtermPane({
   hostId,
+  cwd,
   terminalId,
   slot = 1,
   active,
@@ -70,6 +79,7 @@ export function XtermPane({
   onRequestClosePane,
 }: {
   hostId: string;
+  cwd: string;
   terminalId?: string | null;
   slot?: number;
   active: boolean;
@@ -134,6 +144,27 @@ export function XtermPane({
   const onPaneFocusRef = useRef(onPaneFocus);
   onPaneFocusRef.current = onPaneFocus;
 
+  const closePaneRef = useRef(onRequestClosePane);
+  closePaneRef.current = onRequestClosePane;
+  const copySelection = () => {
+    const term = termRef.current;
+    if (!term?.hasSelection()) return;
+    const text = term.getSelection();
+    void copyTextToClipboard(text, () => {
+      if (termRef.current === term && term.getSelection() === text) term.clearSelection();
+    });
+  };
+  const pasteSelection = () => {
+    const term = termRef.current;
+    void pasteClipboardText(text => { if (term && termRef.current === term) term.paste(text); });
+  };
+  const clearTerminal = () => {
+    termRef.current?.clear();
+    osc133TrackerRef.current?.reset();
+    setOscBlocks([]);
+    setActiveOscBlockId(null);
+  };
+
   const effectiveTerminalId = terminalId?.trim() ?? "";
 
   useEffect(() => {
@@ -160,7 +191,7 @@ export function XtermPane({
 
   const jumpOscBlock = useCallback((direction: "prev" | "next") => {
     const term = termRef.current;
-    const blocks = oscBlocksRef.current;
+    const blocks = osc133TrackerRef.current?.getBlocks() ?? [];
     if (!term || blocks.length === 0) return;
     const target = findAdjacentOsc133Block(
       blocks,
@@ -178,7 +209,7 @@ export function XtermPane({
     output: string;
   } | null => {
     const term = termRef.current;
-    const blocks = oscBlocksRef.current;
+    const blocks = osc133TrackerRef.current?.getBlocks() ?? [];
     if (!term || blocks.length === 0) return null;
     const target =
       (activeOscBlockIdRef.current !== null
@@ -188,8 +219,10 @@ export function XtermPane({
     const buf = term.buffer.active;
     const output = extractOsc133BlockOutput(
       target,
-      (row) => buf.getLine(row)?.translateToString(true) ?? "",
+      (row) => buf.getLine(row)?.translateToString(!buf.getLine(row + 1)?.isWrapped) ?? "",
       buf.length,
+      200,
+      row => Boolean(buf.getLine(row)?.isWrapped),
     );
     return { block: target, output };
   }, []);
@@ -200,16 +233,13 @@ export function XtermPane({
       orbitActions.showToast(t("terminal.noBlockOutput"));
       return;
     }
-    void navigator.clipboard
-      ?.writeText(res.output)
-      .then(() => {
-        setCopiedBlockOutput(true);
-        if (copiedBlockTimerRef.current !== null) {
-          window.clearTimeout(copiedBlockTimerRef.current);
-        }
-        copiedBlockTimerRef.current = window.setTimeout(() => setCopiedBlockOutput(false), 1400);
-      })
-      .catch(() => {});
+    void copyTextToClipboard(res.output, () => {
+      setCopiedBlockOutput(true);
+      if (copiedBlockTimerRef.current !== null) {
+        window.clearTimeout(copiedBlockTimerRef.current);
+      }
+      copiedBlockTimerRef.current = window.setTimeout(() => setCopiedBlockOutput(false), 1400);
+    });
   }, [readSelectedOscBlockOutput, t]);
 
   const sendOscBlockToComposer = useCallback(() => {
@@ -375,7 +405,8 @@ export function XtermPane({
     // Register Cmd/Ctrl+Click link provider for URLs and file:line references
     const linkDisposable = term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
-        const line = term.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true);
+        const logical = readLogicalLine(term.buffer.active, bufferLineNumber - 1);
+        const line = logical.text;
         if (!line) {
           callback(undefined);
           return;
@@ -385,13 +416,9 @@ export function XtermPane({
         let m: RegExpExecArray | null;
         while ((m = URL_REGEX.exec(line)) !== null) {
           const url = m[0].replace(/[.,;:!?]+$/, "");
-          const startX = m.index + 1;
           links.push({
             text: url,
-            range: {
-              start: { x: startX, y: bufferLineNumber },
-              end: { x: startX + url.length - 1, y: bufferLineNumber },
-            },
+            range: logical.range(m.index, url.length),
             activate: (_ev, text) => {
               if (detached) {
                 void orbitIpc.openExternalBrowserUrl(text);
@@ -401,37 +428,35 @@ export function XtermPane({
             },
           });
         }
-        if (!detached) {
-          FILE_LINE_REGEX.lastIndex = 0;
-          while ((m = FILE_LINE_REGEX.exec(line)) !== null) {
-            const path = m[1];
-            const lineNum = Number.parseInt(m[2], 10);
-            if (!path || Number.isNaN(lineNum)) continue;
-            const matchStart = m.index + m[0].indexOf(path);
-            const fullText = `${path}:${m[2]}${m[3] ? `:${m[3]}` : ""}`;
-            links.push({
-              text: fullText,
-              range: {
-                start: { x: matchStart + 1, y: bufferLineNumber },
-                end: { x: matchStart + fullText.length, y: bufferLineNumber },
-              },
-              activate: () => {
-                const cur = orbitActions.getSnapshot();
-                orbitActions.openFileInSidePanel(path, {
-                  hostId,
-                  cwd: cur.selectedWorkspaceCwd,
-                  focusLine: lineNum,
-                });
-              },
-            });
-          }
+        for (const { label, index, target } of terminalFileLinks(line)) {
+          links.push({
+            text: label,
+            range: logical.range(index, label.length),
+            activate: () => {
+              const options = { hostId, cwd, focusLine: target.startLine, focusColumn: target.column };
+              if (detached) {
+                void emitTo("main", "terminal-open-file", { path: target.rawPath, options })
+                  .then(() => orbitIpc.revealMainWindow())
+                  .catch(error => orbitActions.showToast(String(error)));
+              } else {
+                orbitActions.openFileInSidePanel(target.rawPath, options);
+              }
+            },
+          });
         }
         callback(links.length > 0 ? links : undefined);
       },
     });
 
     // Register FinalTerm / iTerm2 / VSCode OSC 133 shell-integration command-block handler
-    const osc133Tracker = createOsc133Tracker({ maxBlocks: 200 });
+    const osc133Tracker = createOsc133Tracker({
+      maxBlocks: 200,
+      registerMarker: row => term.registerMarker(row - term.buffer.active.baseY - term.buffer.active.cursorY),
+      isWrapped: row => Boolean(term.buffer.active.getLine(row)?.isWrapped),
+      readCells: (row, start) => term.buffer.active.getLine(row)?.translateToString(
+        !term.buffer.active.getLine(row + 1)?.isWrapped, start,
+      ) ?? "",
+    });
     osc133TrackerRef.current = osc133Tracker;
     const osc133Disposable = term.parser.registerOscHandler(133, (data) => {
       if (disposed) return true;
@@ -451,33 +476,37 @@ export function XtermPane({
 
     // Scoped terminal-local shortcuts: Cmd+K (clear), Cmd+Shift/Alt+D (split), Cmd+Up/Down (OSC 133),
     // and Cmd/Ctrl+F, Cmd/Ctrl+G, Esc (search)
-    const isMac = isMacDesktop();
     term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type !== "keydown") return true;
+      const isMac = isMacDesktop();
+      if (ev.type !== "keydown" || isTextInputEvent(ev, isMac)) return true;
       if (isTauriRuntime() && matchDesktopZoomAction(ev, isMac)) {
         return false;
       }
       const key = ev.key.toLowerCase();
-      if (ev.metaKey && !ev.shiftKey && !ev.altKey && !ev.ctrlKey && key === "k") {
+      if (matchesActionChord(ev, "toggle_terminal", orbitActions.getSnapshot().customKeybindings, isMac) && !detached) {
+        return false; // Let the window binding toggle the panel.
+      }
+      const mod = isMac ? ev.metaKey : ev.ctrlKey;
+      if (mod && !ev.altKey && key === "w") {
+        if (detached) return false;
+        if (ev.shiftKey && closePaneRef.current) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) closePaneRef.current();
+          return false;
+        }
+      }
+      const editingAction = terminalEditingAction(ev, isMac, term.hasSelection());
+      if (editingAction) {
         ev.preventDefault();
         ev.stopPropagation();
-        term.clear();
-        osc133Tracker.reset();
-        setOscBlocks([]);
-        setActiveOscBlockId(null);
+        if (editingAction === "copy") copySelection();
+        else if (editingAction === "paste") pasteSelection();
+        else clearTerminal();
         return false;
       }
       const paneAction = resolveTerminalPaneShortcut(
-        {
-          key: ev.key,
-          code: ev.code,
-          metaKey: ev.metaKey,
-          ctrlKey: ev.ctrlKey,
-          shiftKey: ev.shiftKey,
-          altKey: ev.altKey,
-          isComposing: ev.isComposing,
-          defaultPrevented: ev.defaultPrevented,
-        },
+        ev,
         {
           isMac,
           terminalHasFocus: true,
@@ -614,6 +643,8 @@ export function XtermPane({
         void orbitIpc.sendTerminalInputSlot(hostId, slot, data);
       }
     });
+    const unregisterPaste = effectiveTerminalId ? registerPasteTarget(hostId, effectiveTerminalId, term) : undefined;
+
 
     const resizeObserver = new ResizeObserver(() => {
       if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
@@ -649,6 +680,7 @@ export function XtermPane({
       osc133Disposable.dispose();
       osc133TrackerRef.current = null;
       linkDisposable.dispose();
+      unregisterPaste?.();
       dataDisposable.dispose();
       unsubscribeFallback?.();
       if (binarySubscriptionId) {
@@ -666,7 +698,7 @@ export function XtermPane({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [hostId, effectiveTerminalId, slot, detached, syncRemoteSize]);
+  }, [hostId, cwd, effectiveTerminalId, slot, detached, syncRemoteSize]);
 
   // Dynamically update live xterm palette & typography when preferences change
   useEffect(() => {
@@ -755,20 +787,12 @@ export function XtermPane({
       const activeEl = document.activeElement;
       const terminalHasFocus = Boolean(wrapper && activeEl && wrapper.contains(activeEl));
       const inSearchInput = activeEl === findInputRef.current;
-      const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+      const isMac = isMacDesktop();
+      if (isTextInputEvent(e.nativeEvent, isMac)) return;
 
       if (!inSearchInput) {
         const paneAction = resolveTerminalPaneShortcut(
-          {
-            key: e.key,
-            code: e.code,
-            metaKey: e.metaKey,
-            ctrlKey: e.ctrlKey,
-            shiftKey: e.shiftKey,
-            altKey: e.altKey,
-            isComposing: e.nativeEvent.isComposing,
-            defaultPrevented: e.defaultPrevented,
-          },
+          e.nativeEvent,
           {
             isMac,
             terminalHasFocus,
@@ -1132,7 +1156,22 @@ export function XtermPane({
           </button>
         </div>
       )}
-      <div ref={containerRef} className="h-full w-full overflow-hidden" />
+      <ContextMenu.Root>
+        <ContextMenu.Trigger ref={containerRef} className="block h-full w-full overflow-hidden" />
+        <ContextMenu.Portal>
+          <ContextMenu.Positioner className="z-50">
+            <ContextMenu.Popup className="bg-popover text-popover-foreground border-border min-w-32 rounded-lg border p-1 shadow-lg">
+              {(["copy", "paste", "clear"] as const).map(action => (
+                <ContextMenu.Item key={action}
+                  className="data-highlighted:bg-accent cursor-pointer rounded px-3 py-1.5 text-[13px] outline-none"
+                  onClick={{ copy: copySelection, paste: pasteSelection, clear: clearTerminal }[action]}>
+                  {t(("shell." + action) as "shell.copy" | "shell.paste" | "shell.clear")}
+                </ContextMenu.Item>
+              ))}
+            </ContextMenu.Popup>
+          </ContextMenu.Positioner>
+        </ContextMenu.Portal>
+      </ContextMenu.Root>
       </div>
     </div>
   );

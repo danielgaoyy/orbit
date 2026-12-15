@@ -19,9 +19,7 @@ import {
   compareSemver,
   isAgentBackgroundWaiting,
   isAgentForegroundRunning,
-  isLinuxDesktop,
-  isMacDesktop,
-  isWindowsDesktop,
+  applyPlatformClasses,
   normalizeSemver,
   orbitIpc,
 } from "@/lib/orbit-ipc";
@@ -198,21 +196,13 @@ const hmrData = viteHot?.data;
 const initialPrefs = loadPrefs();
 const initialTheme: ThemeMode = initialPrefs.theme ?? preferenceDefaults.theme;
 const initialResolvedTheme: ResolvedTheme = resolveTheme(initialTheme);
-applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
+export const initialThemeReady = applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
   if (kernel.getState().theme === "system" && kernel.getState().resolvedTheme !== fresh) {
     setState((s) => (s.theme === "system" ? { ...s, resolvedTheme: fresh } : s));
   }
 });
 applyTypography(resolveTypography(initialPrefs));
-if (typeof document !== "undefined") {
-  if (isMacDesktop()) {
-    document.documentElement.classList.add("orbit-mac");
-  } else if (isWindowsDesktop()) {
-    document.documentElement.classList.add("orbit-windows");
-  } else if (isLinuxDesktop()) {
-    document.documentElement.classList.add("orbit-linux");
-  }
-}
+applyPlatformClasses();
 
 let disposed = false;
 let initialized = false;
@@ -1468,7 +1458,7 @@ export function useOrbitSelector<T>(
     return nextValue;
   }, []);
 
-  return useSyncExternalStore(subscribe, getSnapshot);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /**

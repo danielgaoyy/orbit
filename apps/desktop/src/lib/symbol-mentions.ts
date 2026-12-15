@@ -1,3 +1,4 @@
+import { basenameOfPath } from "./utils.ts";
 import type { MentionCandidateView, WorkspaceSymbolEntry } from "@/lib/orbit-ipc";
 
 export interface ParsedSymbolMentionQuery {
@@ -18,7 +19,7 @@ export interface SymbolKindGlyphMeta {
  * unified `@<query>` triggers that combine files and code symbols.
  */
 export function parseSymbolMentionQuery(rawQuery: string): ParsedSymbolMentionQuery {
-  const trimmed = rawQuery.trim();
+  const trimmed = rawQuery.trim().replace(/\\/g, "/");
   const lower = trimmed.toLowerCase();
   if (lower.startsWith("sym:")) {
     return { symbolOnly: true, query: trimmed.slice(4).trim() };
@@ -160,11 +161,7 @@ export function resolveDisambiguatedSymbolToken(
     return lineQualified;
   }
 
-  const slashIdx = target.path.lastIndexOf("/");
-  const basename = (slashIdx >= 0 ? target.path.slice(slashIdx + 1) : target.path).replace(
-    /\s+/g,
-    "",
-  );
+  const basename = basenameOfPath(target.path).replace(/\s+/g, "");
   return `@${basename}:${target.symbolName.trim().replace(/\s+/g, "")}:L${Math.max(1, Math.floor(target.startLine))}`;
 }
 

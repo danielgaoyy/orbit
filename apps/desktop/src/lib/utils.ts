@@ -33,7 +33,7 @@ export function shortDir(path: string): string {
 }
 
 export function splitDisplayPath(filePath: string): { name: string; dir: string } {
-  const normalized = filePath.replace(/\/+$/, "");
+  const normalized = filePath.replace(/\\/g, "/").replace(/\/+$/, "");
   const slashIdx = normalized.lastIndexOf("/");
   if (slashIdx < 0) return { name: normalized, dir: "" };
   return { name: normalized.slice(slashIdx + 1) || normalized, dir: normalized.slice(0, slashIdx) };

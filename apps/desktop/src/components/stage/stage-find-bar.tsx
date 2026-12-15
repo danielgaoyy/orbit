@@ -1,3 +1,4 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { memo, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, History, Search, X } from "lucide-react";
 import { IconButton } from "@/components/ui/icon-button";
@@ -201,7 +202,7 @@ export const StageFindBar = memo(function StageFindBar({
         <IconButton
           size="xs"
           tooltip={t("stage.findPrevious")}
-          shortcut="⇧↵"
+          shortcut={formatShortcut("Shift+Enter")}
           disabled={!canNavigate}
           onClick={() => onStep(-1)}
         >
@@ -210,7 +211,7 @@ export const StageFindBar = memo(function StageFindBar({
         <IconButton
           size="xs"
           tooltip={t("stage.findNext")}
-          shortcut="↵"
+          shortcut={formatShortcut("Enter")}
           disabled={!canNavigate}
           onClick={() => onStep(1)}
         >

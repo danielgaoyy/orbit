@@ -293,7 +293,8 @@ export function applyDocumentTheme(
   resolved: ResolvedTheme,
   mode?: ThemeMode,
   onSystemThemeUnlocked?: (freshResolved: ResolvedTheme) => void,
-): void {
+): Promise<void> {
+  let synced = Promise.resolve();
   if (mode !== undefined) {
     activeThemeMode = mode;
   }
@@ -304,7 +305,7 @@ export function applyDocumentTheme(
     lastSyncedWindowTheme = syncKey;
     const req = orbitIpc?.setWindowTheme?.(targetWindowTheme);
     if (req) {
-      void req
+      synced = req
         .then(() => {
           if (targetWindowTheme === null && activeThemeMode === "system") {
             const fresh = detectSystemTheme();
@@ -316,6 +317,7 @@ export function applyDocumentTheme(
     }
   }
   applyDocumentThemeDom(resolved);
+  return synced;
 }
 
 export function hasVisibleActiveTerminal(s: {

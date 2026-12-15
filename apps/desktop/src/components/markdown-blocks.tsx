@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   Suspense,
   createContext,
@@ -683,11 +684,11 @@ export function useClipboardCopy(text: string) {
     const request = ++requestRef.current;
     window.clearTimeout(copyTimerRef.current);
     setCopied(false);
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyTextToClipboard(text, () => {
       if (request !== requestRef.current) return;
       setCopied(true);
       copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {});
+    });
   }, [text]);
 
   return { copied, copy };
@@ -791,6 +792,7 @@ export const HighlightedCodeBlock = memo(
         hostId: linkCtx.hostId,
         cwd: linkCtx.cwd,
       });
+      if (!shellMeta.safeToAutoExecute) return; // The live terminal reports whether paste succeeded.
       setJustRan(true);
       window.clearTimeout(runTimerRef.current);
       runTimerRef.current = window.setTimeout(() => setJustRan(false), 1500);

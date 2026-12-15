@@ -41,6 +41,16 @@ export interface PollHostReconnectedVersionDeps {
   maxAttempts?: number;
 }
 
+export function verifiedHostVersion(
+  snapshot: HostReconnectPollSnapshot,
+  target: string | null,
+  compare: (a: string, b: string) => number,
+): snapshot is { online: true; version: string } {
+  return snapshot.online && !!snapshot.version &&
+    /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(snapshot.version) &&
+    (!target || compare(snapshot.version, target) >= 0);
+}
+
 export async function pollHostReconnectedVersion(
   deps: PollHostReconnectedVersionDeps,
 ): Promise<HostReconnectPollSnapshot> {
@@ -51,21 +61,15 @@ export async function pollHostReconnectedVersion(
     // best-effort initial reconnect nudge
   }
 
-  let latestVersion = deps.fromVersion;
+  let latestVersion: string | null = null;
   let lastOnline = false;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const snap = await deps.readHostSnapshot();
       lastOnline = snap.online;
-      if (snap.version) {
-        latestVersion = snap.version;
-      }
-      if (
-        snap.online &&
-        snap.version &&
-        (!deps.targetVersion || deps.compareSemver(snap.version, deps.targetVersion) >= 0)
-      ) {
+      latestVersion = snap.version;
+      if (verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
         return { online: true, version: snap.version };
       }
       if (!snap.online && attempt > 0 && attempt % 3 === 0) {
@@ -76,7 +80,8 @@ export async function pollHostReconnectedVersion(
         }
       }
     } catch {
-      // ignore transient poll failure while daemon restarts
+      lastOnline = false;
+      latestVersion = null;
     }
 
     if (attempt + 1 < maxAttempts) {

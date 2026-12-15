@@ -1,3 +1,4 @@
+import { isWindowsDesktop } from "../../lib/platform";
 import { t } from "@/lib/i18n";
 import { isLocalHostCard } from "@/lib/projects";
 import {
@@ -9,6 +10,7 @@ import {
 import {
   formatWireAndSshFallbackError,
   pollHostReconnectedVersion,
+  verifiedHostVersion,
 } from "../host-upgrade-helpers";
 import { resolveFleetTargetVersion } from "../store-helpers";
 import type { OrbitStoreContext } from "../store-runtime";
@@ -93,7 +95,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
             : t("store.updatingDesktopPct", { percent: pct });
           patchFleetUpdate({
             phase: "upgrading_desktop",
-            desktopStatus: label,
+            desktopStatus: isWindowsDesktop() && pct >= 100 ? t("shell.updating") : label,
             desktopProgress: normalized,
             desktopError: null,
           });
@@ -182,8 +184,8 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
       const waitForReconnectedVersion = async (): Promise<{
         online: boolean;
         version: string | null;
-      }> =>
-        pollHostReconnectedVersion({
+      }> => {
+        const result = await pollHostReconnectedVersion({
           fromVersion,
           targetVersion,
           compareSemver,
@@ -201,6 +203,11 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
           },
           sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
         });
+        if (!verifiedHostVersion(result, targetVersion, compareSemver)) {
+          throw new Error(t("shell.verify", { host: host.display_name, version: targetVersion ?? "Orbit" }));
+        }
+        return result;
+      };
 
       // Omit explicit remotePort so `orbit daemon up` preserves the remote host's own persisted
       // / live listen port (e.g. multi-user isolated ports like 6870) rather than forcing a
@@ -218,8 +225,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
             setHostUpgrade(hostId, null);
             return { ok: true, skipped: true, version: fromVersion };
           }
-          resolvedVer =
-            normalizeSemver(res.daemon_version) ?? (await waitForReconnectedVersion()).version;
+          resolvedVer = (await waitForReconnectedVersion()).version;
           toastMsg =
             res.status === "updated"
               ? t("store.localServiceUpdated", { version: versionSuffix(resolvedVer) })
@@ -244,16 +250,6 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
           }
           const reconnected = await waitForReconnectedVersion();
           resolvedVer = reconnected.version;
-          if (
-            targetVersion &&
-            reconnected.online &&
-            resolvedVer &&
-            compareSemver(resolvedVer, targetVersion) < 0
-          ) {
-            throw new Error(
-              `Host reconnected on v${resolvedVer} instead of target v${targetVersion}`,
-            );
-          }
           toastMsg = resolvedVer
             ? t("store.hostUpdatedToVersion", { host: host.display_name, version: resolvedVer })
             : t("store.hostUpdated", { host: host.display_name, version: "" });
@@ -360,8 +356,8 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
 
         const needsUpgrade =
           force ||
-          !normDaemon ||
-          (targetVersion !== null && compareSemver(normDaemon, targetVersion) < 0);
+          !isHostOnline(host) ||
+          !verifiedHostVersion({ online: true, version: normDaemon }, targetVersion, compareSemver);
 
         if (needsUpgrade) {
           hostsToUpgrade.push(host);

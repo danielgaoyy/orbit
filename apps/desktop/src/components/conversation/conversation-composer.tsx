@@ -107,7 +107,6 @@ export const ConversationComposer = memo(function ConversationComposer({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.shouldIgnoreKeyDown(e)) {
-      if (e.key === "Enter") e.preventDefault();
       return;
     }
 

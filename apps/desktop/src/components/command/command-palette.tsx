@@ -1,3 +1,4 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -507,7 +508,7 @@ function CommandPaletteDialog() {
       act("act-cycle-mode", t("palette.cyclePermissions"), Sparkles, () => orbitActions.cycleActiveMode(), {
         subtitle: t("palette.cyclePermissionsSub"),
         keywords: "permission mode auto approve full access",
-        shortcut: "⇧Tab",
+        shortcut: shortcutOf("cycle_mode"),
       }),
       act("act-toggle-fast", t("palette.toggleFastMode"), Zap, () => orbitActions.toggleActiveFastMode(), {
         subtitle: t("palette.toggleFastModeSub"),
@@ -1305,7 +1306,7 @@ function CommandPaletteDialog() {
             <span>{t("palette.hintNavigate")}</span>
           </span>
           <span className="inline-flex items-center gap-1">
-            <Kbd size="xs">↵</Kbd>
+            <Kbd size="xs">{formatShortcut("Enter")}</Kbd>
             <span>{t("palette.hintOpen")}</span>
           </span>
         </div>

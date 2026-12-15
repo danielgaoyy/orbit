@@ -1,3 +1,4 @@
+import { startDesktopShell } from "@/lib/desktop-guards";
 // Orbit Desktop Root Entrypoint (System-Adaptive Theme + Error Boundary)
 import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
@@ -45,6 +46,7 @@ class RootErrorBoundary extends Component<
 }
 
 function renderRoot() {
+  startDesktopShell();
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <RootErrorBoundary>

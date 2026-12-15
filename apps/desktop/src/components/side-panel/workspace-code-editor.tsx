@@ -1,3 +1,4 @@
+import { formatChordForDisplay as formatShortcut } from "@/lib/shortcut-registry";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
 import {
@@ -1503,7 +1504,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
                 <span>{t("sidePanel.editorLoadingQuickFixes")}</span>
               </div>
             ) : (
-              <div className="max-h-[200px] overflow-auto">
+              <div className="max-h-[200px] orbit-native-scroll orbit-stable-scroll overflow-auto">
                 {codeActionsState.actions.map((action, idx) => (
                   <button
                     key={`${action.title}:${idx}`}
@@ -1583,7 +1584,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
           </div>
 
           {!refsDrawer.collapsed && (
-            <div className="max-h-[168px] overflow-auto">
+            <div className="max-h-[168px] orbit-native-scroll orbit-stable-scroll overflow-auto">
               {refsDrawer.loading ? (
                 <div className="text-ink-tertiary flex items-center gap-2 px-3 py-3 text-[11.5px]">
                   <OrbitSpinner size={12} />
@@ -1664,7 +1665,7 @@ export const WorkspaceCodeEditor = memo(function WorkspaceCodeEditor(
         <div className="flex shrink-0 items-center gap-2 font-sans">
           {isLspEligible && (
             <div className="hidden items-center gap-1 sm:flex">
-              <SimpleTooltip label={t("sidePanel.editorFindReferencesTooltip")} shortcut="⇧F12">
+              <SimpleTooltip label={t("sidePanel.editorFindReferencesTooltip")} shortcut={formatShortcut("Shift+F12")}>
                 <button
                   type="button"
                   onClick={() => {

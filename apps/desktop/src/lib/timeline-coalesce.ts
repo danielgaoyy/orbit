@@ -1,22 +1,16 @@
+import { hostPathKey, slashPath } from "./host-path.ts";
 import { DEFAULT_LOCALE, translate, type OrbitLocale } from "./i18n/index.ts";
 import type { TimelineItemView } from "@/lib/orbit-ipc";
 import { stripWindowsVerbatimPrefix } from "./stage-cache.ts";
 
 export function stripWorkspacePrefix(filePath: string, cwd?: string | null): string {
   if (!filePath) return filePath;
-  const cleanPath = stripWindowsVerbatimPrefix(filePath);
-  const cleanCwd = stripWindowsVerbatimPrefix(cwd ?? "").replace(/[/\\]+$/, "");
-  if (cleanCwd && cleanCwd !== "~") {
-    if (cleanPath.startsWith(`${cleanCwd}/`) || cleanPath.startsWith(`${cleanCwd}\\`)) {
-      return cleanPath.slice(cleanCwd.length + 1);
-    }
-    const normPath = cleanPath.replace(/\\/g, "/");
-    const normCwd = cleanCwd.replace(/\\/g, "/");
-    if (normPath.startsWith(`${normCwd}/`)) {
-      return normPath.slice(normCwd.length + 1);
-    }
+  const path = slashPath(stripWindowsVerbatimPrefix(filePath));
+  const base = slashPath(cwd ?? "").replace(/\/+$/, "");
+  if (base && base !== "~" && hostPathKey(path, cwd ?? "").startsWith(hostPathKey(base + "/"))) {
+    return path.slice(base.length + 1);
   }
-  return cleanPath;
+  return path;
 }
 
 export function basenameOfPath(filePath: string): string {

@@ -128,7 +128,47 @@ const runIdeMigration = async (
   return Array.isArray(res) ? (res as T.ExternalIdeMigrationItem[]) : [];
 };
 
+export interface DesktopShellPrefs {
+  close_to_tray: boolean;
+  launch_at_login: boolean;
+  cli_on_path: boolean;
+  platform: string;
+}
+
+export interface LastUpdateStatus {
+  state: string;
+  from_version: string;
+  target_version: string;
+  package_kind: string;
+  message?: string | null;
+  updated_at_ms: number;
+}
+
+const mockShell: DesktopShellPrefs = {
+  close_to_tray: false, launch_at_login: false, cli_on_path: false, platform: "",
+};
+let mockFullscreen = false;
+
 export const orbitIpc = {
+  revealMainWindow: (): Promise<void> => invokeTauriOrFallback("reveal_main_window", () => undefined),
+  installCliToPath: (): Promise<string> => invokeTauriOrFallback("install_cli_to_path", () => {
+    mockShell.cli_on_path = true;
+    return "orbit";
+  }),
+  getDesktopShellPrefs: (): Promise<DesktopShellPrefs> =>
+    invokeTauriOrFallback("get_desktop_shell_prefs", () => ({ ...mockShell })),
+  setDesktopShellPrefs: (args: { closeToTray?: boolean; launchAtLogin?: boolean }): Promise<DesktopShellPrefs> =>
+    invokeTauriOrFallback("set_desktop_shell_prefs", () => {
+      mockShell.close_to_tray = args.closeToTray ?? mockShell.close_to_tray;
+      mockShell.launch_at_login = args.launchAtLogin ?? mockShell.launch_at_login;
+      return { ...mockShell };
+    }, args),
+  getLastUpdateStatus: (): Promise<LastUpdateStatus | null> =>
+    invokeTauriOrFallback("get_last_update_status", () => null),
+  toggleWindowFullscreen: (): Promise<boolean> =>
+    invokeTauriOrFallback("toggle_window_fullscreen", () => (mockFullscreen = !mockFullscreen)),
+  openSystemMicrophoneSettings: (): Promise<void> =>
+    invokeTauriOrFallback("open_system_microphone_settings", () => undefined),
   async subscribe(onNotification: (ev: T.CoreNotification) => void): Promise<void> {
     await transport()?.subscribe(onNotification);
   },

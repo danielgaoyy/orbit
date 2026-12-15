@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   memo,
   useCallback,
@@ -175,19 +176,15 @@ const DiagramLightbox = memo(function DiagramLightbox({
 
   const handleCopy = useCallback(
     async (mode: "svg" | "source") => {
-      try {
-        await navigator.clipboard.writeText(mode === "svg" ? svg : rawSource);
-        setCopiedMode(mode);
-        if (copyTimerRef.current !== null) {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopiedMode("none");
-        }, 1500);
-      } catch {
-        // Clipboard permission denied or unavailable; ignore gracefully
+      if (!await copyTextToClipboard(mode === "svg" ? svg : rawSource)) return;
+      setCopiedMode(mode);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
       }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedMode("none");
+      }, 1500);
     },
     [svg, rawSource],
   );
@@ -425,19 +422,15 @@ export const DiagramBlock = memo(
     const showDiagram = viewMode === "diagram" && svgReady;
 
     const handleCopy = async () => {
-      try {
-        await navigator.clipboard.writeText(block.raw_code);
-        setCopied(true);
-        if (copyTimerRef.current !== null) {
-          window.clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = window.setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopied(false);
-        }, 1500);
-      } catch {
-        // Clipboard permission denied or unavailable; ignore gracefully
+      if (!await copyTextToClipboard(block.raw_code)) return;
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
       }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
     };
 
     const baseTitle = kindBaseTitle(kind);

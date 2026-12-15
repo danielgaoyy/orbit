@@ -10,12 +10,12 @@ use chrono::Utc;
 use orbit_protocol::{
     AgentSummary, ProviderKind, ReasoningEffort, SessionMode, SideQuestionAttachment,
     SideQuestionContextStrategy, SideQuestionEntryRecord, SideQuestionEntryStatus,
-    SideQuestionEventPayload, SideQuestionQuote, SideQuestionStepRecord, SideQuestionStepStatus,
-    SideQuestionUsage, SideQuestionWriteBlockNotice, canonical_side_question_scope_key_with_thread,
+    SideQuestionEventPayload, SideQuestionQuote, SideQuestionUsage,
+    canonical_side_question_scope_key_with_thread,
 };
 use orbit_providers::side_session::{
     DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SharedCodexSideServer,
-    SideTurnEvent, SideTurnTimeouts, WarmSideSessionHandle, WarmSideTurnRequest,
+    SideTurnTimeouts, WarmSideSessionHandle, WarmSideTurnRequest,
 };
 use orbit_store::{OrbitStore, UpsertSideQuestionThreadInput};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, mpsc};
@@ -29,7 +29,10 @@ use crate::side_context::{
 };
 
 mod history;
+mod stream;
 mod worker_pool;
+
+use stream::SideTurnStream;
 
 const SIDE_TURN_IDLE_TIMEOUT: Duration = DEFAULT_SIDE_TURN_IDLE_TIMEOUT;
 const SIDE_TURN_MAX_TIMEOUT: Duration = DEFAULT_SIDE_TURN_MAX_TIMEOUT;
@@ -97,20 +100,6 @@ pub struct SideAskFailure {
     pub entry_id: String,
     pub partial_text: String,
     pub error: String,
-}
-
-fn settle_unfinished_side_steps(
-    steps: &mut [SideQuestionStepRecord],
-    target_status: SideQuestionStepStatus,
-) -> Vec<SideQuestionStepRecord> {
-    let mut updated = Vec::new();
-    for step in steps.iter_mut() {
-        if step.status == SideQuestionStepStatus::Running {
-            step.status = target_status;
-            updated.push(step.clone());
-        }
-    }
-    updated
 }
 
 /// Result returned when pre-warming a `/btw` side session (0 LLM tokens consumed).
@@ -535,22 +524,23 @@ impl SideSessionManager {
         };
 
         // Emit SessionMeta immediately so UI displays exact provenance (`NativeFork` / `Synced`).
-        let _ = event_tx
-            .send((
-                target.scope_key.clone(),
-                side_thread_id.clone(),
-                entry_id.clone(),
-                SideQuestionEventPayload::SessionMeta {
-                    strategy,
-                    synced_parent_seq: new_synced_seq,
-                    parent_latest_seq: parent_latest_seq.max(new_synced_seq),
-                    cache_eligible: handle.meta.cache_eligible,
-                    effective_provider: handle.meta.effective_provider,
-                    effective_acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
-                    effective_model: handle.meta.effective_model.clone(),
-                    warm_reused,
-                },
-            ))
+        let stream = SideTurnStream {
+            output: event_tx,
+            scope: &target.scope_key,
+            thread_id: &side_thread_id,
+            entry_id: &entry_id,
+        };
+        stream
+            .send(SideQuestionEventPayload::SessionMeta {
+                strategy,
+                synced_parent_seq: new_synced_seq,
+                parent_latest_seq: parent_latest_seq.max(new_synced_seq),
+                cache_eligible: handle.meta.cache_eligible,
+                effective_provider: handle.meta.effective_provider,
+                effective_acp_agent_id: handle.meta.effective_acp_agent_id.clone(),
+                effective_model: handle.meta.effective_model.clone(),
+                warm_reused,
+            })
             .await;
 
         let prompt = build_warm_side_turn_prompt(
@@ -574,105 +564,31 @@ impl SideSessionManager {
             .await
             .insert(params.request_id, Arc::clone(&handle));
 
-        struct AbortOnDrop(Option<tokio::task::AbortHandle>);
-        impl Drop for AbortOnDrop {
-            fn drop(&mut self) {
-                if let Some(h) = self.0.take() {
-                    h.abort();
-                }
-            }
-        }
+        let (turn_ev_tx, turn_ev_rx) = mpsc::unbounded_channel();
+        let run = async {
+            let turn_res = handle
+                .run_turn(
+                    WarmSideTurnRequest {
+                        prompt,
+                        attachment_paths,
+                        model: target.model.clone(),
+                        effort: target.effort,
+                        timeouts: SideTurnTimeouts::new(
+                            SIDE_TURN_IDLE_TIMEOUT,
+                            SIDE_TURN_MAX_TIMEOUT,
+                        ),
+                    },
+                    turn_ev_tx,
+                )
+                .await;
 
-        let (turn_ev_tx, mut turn_ev_rx) = mpsc::unbounded_channel::<SideTurnEvent>();
-        let forward_scope = target.scope_key.clone();
-        let forward_tid = side_thread_id.clone();
-        let forward_eid = entry_id.clone();
-        let forward_out = event_tx.clone();
-
-        // Forward events over the bounded channel while accumulating text/thinking/steps/write_blocks
-        // for SQLite persistence and partial-output recovery. Aborted automatically if dropped.
-        let collect_task = tokio::spawn(async move {
-            let mut answer = String::new();
-            let mut thinking = String::new();
-            let mut steps: Vec<SideQuestionStepRecord> = Vec::new();
-            let mut write_blocks: Vec<SideQuestionWriteBlockNotice> = Vec::new();
-            while let Some(ev) = turn_ev_rx.recv().await {
-                let wire_payload = match ev {
-                    SideTurnEvent::ThinkingDelta(d) => {
-                        thinking.push_str(&d);
-                        SideQuestionEventPayload::ThinkingDelta { text_delta: d }
-                    }
-                    SideTurnEvent::StepStarted(step) => {
-                        steps.push(step.clone());
-                        SideQuestionEventPayload::StepStarted { step }
-                    }
-                    SideTurnEvent::StepUpdated(step) => {
-                        if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id)
-                        {
-                            *existing = step.clone();
-                        } else {
-                            steps.push(step.clone());
-                        }
-                        SideQuestionEventPayload::StepUpdated { step }
-                    }
-                    SideTurnEvent::TextDelta(d) => {
-                        answer.push_str(&d);
-                        SideQuestionEventPayload::TextDelta { text_delta: d }
-                    }
-                    SideTurnEvent::WriteBlocked(notice) => {
-                        write_blocks.push(notice.clone());
-                        SideQuestionEventPayload::WriteBlocked { notice }
-                    }
-                };
-                if forward_out
-                    .send((
-                        forward_scope.clone(),
-                        forward_tid.clone(),
-                        forward_eid.clone(),
-                        wire_payload,
-                    ))
-                    .await
-                    .is_err()
-                {
-                    // Downstream session closed; continue accumulating for persistence without blocking.
-                }
-            }
-            (answer, thinking, steps, write_blocks)
-        });
-        let mut collect_abort = AbortOnDrop(Some(collect_task.abort_handle()));
-
-        let turn_res = handle
-            .run_turn(
-                WarmSideTurnRequest {
-                    prompt,
-                    attachment_paths,
-                    model: target.model.clone(),
-                    effort: target.effort,
-                    timeouts: SideTurnTimeouts::new(SIDE_TURN_IDLE_TIMEOUT, SIDE_TURN_MAX_TIMEOUT),
-                },
-                turn_ev_tx,
-            )
-            .await;
-
-        self.in_flight.lock().await.remove(&params.request_id);
-        collect_abort.0.take();
-        let (answer_acc, thinking_acc, mut steps_acc, write_blocks_acc) = collect_task
-            .await
-            .unwrap_or_else(|_| (String::new(), String::new(), Vec::new(), Vec::new()));
-
+            self.in_flight.lock().await.remove(&params.request_id);
+            turn_res
+        };
+        // The worker runs on its own task. Drain the event channel before finalizing history.
+        let (turn_res, mut transcript) = tokio::join!(run, stream.collect(turn_ev_rx));
         if turn_res.is_err() {
-            let settled_steps =
-                settle_unfinished_side_steps(&mut steps_acc, SideQuestionStepStatus::Failed);
-            for step in settled_steps {
-                let _ = event_tx
-                    .send((
-                        target.scope_key.clone(),
-                        side_thread_id.clone(),
-                        entry_id.clone(),
-                        SideQuestionEventPayload::StepUpdated { step },
-                    ))
-                    .await;
-            }
+            stream.fail_unfinished_steps(&mut transcript.steps).await;
         }
 
         // Update warm pool watermark on success; drop dead worker on error.
@@ -695,7 +611,7 @@ impl SideSessionManager {
         let (final_text, final_status, final_err, cancelled, usage) = match &turn_res {
             Ok(outcome) => (
                 if outcome.full_text.is_empty() {
-                    answer_acc.clone()
+                    transcript.answer
                 } else {
                     outcome.full_text.clone()
                 },
@@ -709,7 +625,7 @@ impl SideSessionManager {
                 outcome.usage.clone(),
             ),
             Err(err) => (
-                answer_acc.clone(),
+                transcript.answer,
                 SideQuestionEntryStatus::Error,
                 Some(err.clone()),
                 false,
@@ -728,9 +644,9 @@ impl SideSessionManager {
                 attachments: params.attachments,
                 quotes: params.quotes,
                 answer: final_text.clone(),
-                thinking: (!thinking_acc.trim().is_empty()).then_some(thinking_acc),
-                steps: steps_acc,
-                write_blocks: write_blocks_acc,
+                thinking: (!transcript.thinking.trim().is_empty()).then_some(transcript.thinking),
+                steps: transcript.steps,
+                write_blocks: transcript.write_blocks,
                 status: final_status,
                 error: final_err.clone(),
                 provider: handle.meta.effective_provider,
@@ -784,36 +700,4 @@ struct ResolvedSideTarget {
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
     fork_from_session_id: Option<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use orbit_protocol::SideQuestionStepKind;
-
-    #[test]
-    fn settle_unfinished_side_steps_marks_only_running_steps_failed() {
-        let make_step = |id: &str, status: SideQuestionStepStatus| SideQuestionStepRecord {
-            step_id: id.into(),
-            kind: SideQuestionStepKind::Read,
-            label: format!("Read {id}"),
-            path: None,
-            command: None,
-            detail: None,
-            status,
-        };
-        let mut steps = vec![
-            make_step("s1", SideQuestionStepStatus::Completed),
-            make_step("s2", SideQuestionStepStatus::Blocked),
-            make_step("s3", SideQuestionStepStatus::Running),
-        ];
-
-        let updated = settle_unfinished_side_steps(&mut steps, SideQuestionStepStatus::Failed);
-        assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].step_id, "s3");
-        assert_eq!(updated[0].status, SideQuestionStepStatus::Failed);
-        assert_eq!(steps[0].status, SideQuestionStepStatus::Completed);
-        assert_eq!(steps[1].status, SideQuestionStepStatus::Blocked);
-        assert_eq!(steps[2].status, SideQuestionStepStatus::Failed);
-    }
 }

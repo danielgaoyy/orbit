@@ -1345,3 +1345,18 @@ Provider 侧会话已通过 [PR #284](https://github.com/danielgaoyy/orbit/pull/
 回归在修复前失败于 `after 0`，修复后通过。四线程 Daemon 相关测试 12 项和 Store 全部 122 项通过。两包全目标严格 Clippy、文档索引和版本同步通过。
 
 补充 PR #284 体积对照。相同 Linux x86_64 主机、Rust 1.100.1、v0.15.29，`cargo build --locked --release -p orbit-cli`。确认重新编译 Provider、Daemon 和 CLI 后，`506c115c` 至 `737a9e38` 可执行文件 54,955,104 → 54,951,712 B，`gzip -n -9 -c` 为 18,919,058 → 18,920,106 B。可执行文件 SHA-256 分别为 `a50147983f3e41e53e7b6e0d090664c841b7b200051603c73e0ec9fd9ffccc37` 与 `0efbf0ac0014cee9c126e54803110f566ad020e98fdfd0e71bc8f993d986bb68`。独立目录运行 doctor 通过。
+
+## 接手批次六十九 · 侧会话流式事件与收尾
+
+将事件收集和未完成步骤结算放在同一模块。工作进程已有独立任务，Daemon 在单轮内并发等候结果和排空事件，收到结果后先撤销取消登记，事件全部收齐后再写历史。向客户端发送前先预留通道容量，失败时仍累积文本、思考、步骤和写入提示。移除转发任务及其终止句柄。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `070ba316be80df49ac045f6e5f22d47d41c3af74` | 102–115、529–765、797–819 | 原先的转发、局部结果、落库和测试 |
+| `crates/orbit-daemon/src/side_session.rs` | `706d72a15ae27c8c6a6fb0b0946bf1e1f40712ae` | 526–676 | 元数据、运行和排空、收尾顺序 |
+| `crates/orbit-daemon/src/side_session/stream.rs` | `f8806ed90e3df9e7c1dc565fb955347f72a2edfd` | 1–193 | 有界发送、事件收集、局部结果与回归测试 |
+| `crates/orbit-providers/src/side_session.rs` | `a45ff4f6f602e1623c04407bea74db65491be992` | 190–308 | 工作进程通道和返回路径 |
+| `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 36–86、88–97、183–228 | 步骤、记录、流式事件 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 1042–1071 | 终止消息和错误响应 |
+
+Daemon 的 `side_` 筛选 13 项通过，全目标严格 Clippy 通过。新增测试关闭接收端后仍能收齐其余事件，未覆盖整个 RPC 被取消后的 SQLite 结果。

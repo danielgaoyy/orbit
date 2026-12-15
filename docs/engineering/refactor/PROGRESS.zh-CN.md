@@ -737,3 +737,16 @@ Provider 库四线程全套 301 项通过，含迁移回归。严格 Clippy、�
 | `crates/orbit-daemon/src/server/runtime.rs` | `8b064e24db00703fcbdb1abdb694d8151ff828c2` | 1038–1062 | 默认身份变化后清理配额和模型缓存 |
 
 Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。真实账号、macOS 钥匙串及电量对照留给整体验收。
+
+## 接手批次三十 · Claude 流式输出与工具结果
+
+将文本和思考片段、助手消息及工具结果的解析放入 `claude/streaming.rs`。Actor 入口先确认帧归属及重接轮次，再调用相应处理方法。流式片段读取已有前缀并按帧序号去重。助手消息分别处理主轮次用量和子代理时间线。工具结果更新工具缓存，再发出完成或后台运行事件。与拆分前比较，三个方法只调整可见性，两个辅助函数逐字节一致。与原始基线的差异集中在前序批次已更新的用量字段。主文件由 5,619 行降至 5,215 行，本批增加 14 行模块边界和导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 2702–3083、4922–4943 | 基线帧处理和输出提取 |
+| `crates/orbit-providers/src/claude.rs` | `90aed75dcbacb83fb8f484670d1d53d5ec5929a8` | 1348–1462、1662–2042、3221–3242 | Actor 帧归属、原解析实现和输出辅助函数 |
+| `crates/orbit-providers/src/claude.rs` | `67a09d3c26937153c656a4bf6696d3a139974f66` | 30–55、1348–1462 | 模块接线和调用顺序 |
+| `crates/orbit-providers/src/claude/streaming.rs` | `6199d1d704b85eb728cc9319a295aa66e62423f1` | 1–418 | 流块、主轮次、子代理输出、工具完成与后台状态 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。控制回执与轮次结果的审阅另记台账。

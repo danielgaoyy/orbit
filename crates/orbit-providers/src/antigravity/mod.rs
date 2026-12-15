@@ -47,16 +47,15 @@ use actor::run_agy_actor;
 use actor::run_agy_actor_with_readiness;
 use maintenance::*;
 #[cfg(test)]
-use probes::{
-    acquire_agy_probe_file_lock, probe_antigravity_models_with_config,
-    probe_antigravity_quota_with_config, resolve_agy_wire_model_id,
-};
+use probes::{acquire_agy_probe_file_lock, resolve_agy_wire_model_id};
 use probes::{
     agy_model_lacks_effort, build_agy_model_config_requests, normalize_agy_base_model_id,
     parse_agy_config_option_value, resolve_agy_data_dir_with_extra_env,
     resolve_agy_wire_model_id_with_default, strip_trailing_effort_suffix, sync_agy_config_options,
     truncate_preview,
 };
+#[cfg(all(test, unix))]
+use probes::{probe_antigravity_models_with_config, probe_antigravity_quota_with_config};
 use subagents::*;
 use transcript::*;
 

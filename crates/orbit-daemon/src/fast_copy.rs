@@ -61,7 +61,7 @@ pub fn copy_file_cow(src: &Path, dst: &Path) -> anyhow::Result<CopyMethod> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let allowed_root = std::fs::canonicalize(parent).with_context(|| {
+    let allowed_root = crate::platform::canonicalize_clean(parent).with_context(|| {
         format!(
             "failed to canonicalize source parent directory: {}",
             parent.display()
@@ -80,7 +80,7 @@ pub fn copy_file_cow_within(
     reject_invalid_path(src, "source")?;
     reject_invalid_path(dst, "destination")?;
 
-    let canon_root = std::fs::canonicalize(allowed_root).with_context(|| {
+    let canon_root = crate::platform::canonicalize_clean(allowed_root).with_context(|| {
         format!(
             "failed to canonicalize allowed root: {}",
             allowed_root.display()
@@ -89,10 +89,10 @@ pub fn copy_file_cow_within(
 
     let src_sym_meta = std::fs::symlink_metadata(src)
         .with_context(|| format!("source file not accessible: {}", src.display()))?;
-    let canon_src = if src_sym_meta.file_type().is_symlink() {
+    let canon_src = if crate::platform::metadata_is_link_or_reparse_point(&src_sym_meta) {
         resolve_symlink_target_safe(src, &canon_root)?
     } else {
-        std::fs::canonicalize(src)
+        crate::platform::canonicalize_clean(src)
             .with_context(|| format!("failed to canonicalize source: {}", src.display()))?
     };
 
@@ -130,7 +130,7 @@ pub fn copy_file_cow_within(
 
     // If source and destination resolve to the exact same file, treat as no-op standard copy.
     if dst.exists()
-        && let Ok(canon_dst) = std::fs::canonicalize(dst)
+        && let Ok(canon_dst) = crate::platform::canonicalize_clean(dst)
         && canon_dst == canon_src
     {
         return Ok(CopyMethod::Standard);
@@ -150,12 +150,12 @@ pub fn copy_dir_cow(src: &Path, dst: &Path) -> anyhow::Result<CopyMethod> {
 
     let src_sym_meta = std::fs::symlink_metadata(src)
         .with_context(|| format!("source directory not accessible: {}", src.display()))?;
-    let canon_src = if src_sym_meta.file_type().is_symlink() {
+    let canon_src = if crate::platform::metadata_is_link_or_reparse_point(&src_sym_meta) {
         let parent = src
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let canon_parent = std::fs::canonicalize(parent).with_context(|| {
+        let canon_parent = crate::platform::canonicalize_clean(parent).with_context(|| {
             format!(
                 "failed to canonicalize source parent directory: {}",
                 parent.display()
@@ -163,7 +163,7 @@ pub fn copy_dir_cow(src: &Path, dst: &Path) -> anyhow::Result<CopyMethod> {
         })?;
         resolve_symlink_target_safe(src, &canon_parent)?
     } else {
-        std::fs::canonicalize(src)
+        crate::platform::canonicalize_clean(src)
             .with_context(|| format!("failed to canonicalize source dir: {}", src.display()))?
     };
 
@@ -180,7 +180,7 @@ pub fn copy_dir_cow_within(
     reject_invalid_path(src, "source")?;
     reject_invalid_path(dst, "destination")?;
 
-    let canon_root = std::fs::canonicalize(allowed_root).with_context(|| {
+    let canon_root = crate::platform::canonicalize_clean(allowed_root).with_context(|| {
         format!(
             "failed to canonicalize allowed root: {}",
             allowed_root.display()
@@ -189,10 +189,10 @@ pub fn copy_dir_cow_within(
 
     let src_sym_meta = std::fs::symlink_metadata(src)
         .with_context(|| format!("source directory not accessible: {}", src.display()))?;
-    let canon_src = if src_sym_meta.file_type().is_symlink() {
+    let canon_src = if crate::platform::metadata_is_link_or_reparse_point(&src_sym_meta) {
         resolve_symlink_target_safe(src, &canon_root)?
     } else {
-        std::fs::canonicalize(src)
+        crate::platform::canonicalize_clean(src)
             .with_context(|| format!("failed to canonicalize source dir: {}", src.display()))?
     };
 
@@ -263,12 +263,12 @@ pub fn link_or_clone_dir(
 
     let src_sym_meta = std::fs::symlink_metadata(src)
         .with_context(|| format!("source directory not accessible: {}", src.display()))?;
-    let canon_src = if src_sym_meta.file_type().is_symlink() {
+    let canon_src = if crate::platform::metadata_is_link_or_reparse_point(&src_sym_meta) {
         let parent = src
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let canon_parent = std::fs::canonicalize(parent).with_context(|| {
+        let canon_parent = crate::platform::canonicalize_clean(parent).with_context(|| {
             format!(
                 "failed to canonicalize source parent directory: {}",
                 parent.display()
@@ -276,7 +276,7 @@ pub fn link_or_clone_dir(
         })?;
         resolve_symlink_target_safe(src, &canon_parent)?
     } else {
-        std::fs::canonicalize(src)
+        crate::platform::canonicalize_clean(src)
             .with_context(|| format!("failed to canonicalize source dir: {}", src.display()))?
     };
 
@@ -290,7 +290,7 @@ pub fn link_or_clone_dir(
     if mode == DirShareMode::ReferenceLink
         && let Ok(dst_meta) = std::fs::symlink_metadata(dst)
         && dst_meta.file_type().is_symlink()
-        && let Ok(existing_target) = std::fs::canonicalize(dst)
+        && let Ok(existing_target) = crate::platform::canonicalize_clean(dst)
         && existing_target == canon_src
     {
         return Ok(LinkOrCloneOutcome::Symlinked);
@@ -602,8 +602,7 @@ fn copy_dir_cow_validated(
 /// On Windows:
 /// - Applies internal `\\?\` long-path prefixing for deep (>240 char) trees while keeping clean
 ///   paths at API boundaries.
-/// - Never silently drops directory symlinks / NTFS junctions: tries `junction::create` ->
-///   `symlink_dir`, falling back to recursive `copy_dir_standard` if link creation is unsupported.
+/// - Materializes directory links with ancestor cycle detection.
 /// - Uses `reflink_copy::reflink_or_copy` for ReFS Dev Drive CoW acceleration.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn copy_dir_standard(src: &Path, dst: &Path, allowed_root: &Path) -> anyhow::Result<()> {
@@ -616,6 +615,23 @@ fn copy_dir_standard_with_stats(
     dst: &Path,
     allowed_root: &Path,
 ) -> anyhow::Result<bool> {
+    let mut ancestors = std::collections::HashSet::new();
+    copy_tree(src, dst, allowed_root, &mut ancestors)
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    allowed_root: &Path,
+    ancestors: &mut std::collections::HashSet<PathBuf>,
+) -> anyhow::Result<bool> {
+    let canonical = crate::platform::canonicalize_clean(src)?;
+    anyhow::ensure!(
+        ancestors.insert(canonical.clone()),
+        "cyclic directory link in {}",
+        src.display()
+    );
+    validate_dst_not_symlink(dst)?;
     let long_src = crate::platform::windows_long_path(src);
     let long_dst = crate::platform::windows_long_path(dst);
     std::fs::create_dir_all(&long_dst)
@@ -634,7 +650,7 @@ fn copy_dir_standard_with_stats(
             .with_context(|| format!("failed to stat {}", entry_path.display()))?;
         let ft = sym_meta.file_type();
 
-        if ft.is_symlink() {
+        if crate::platform::metadata_is_link_or_reparse_point(&sym_meta) {
             let resolved = resolve_symlink_target_safe(&entry_path, allowed_root)?;
             #[cfg(unix)]
             {
@@ -655,10 +671,9 @@ fn copy_dir_standard_with_stats(
             #[cfg(windows)]
             {
                 if resolved.is_dir() {
-                    if create_windows_dir_link(&resolved, &dst_entry).is_err() {
-                        any_reflink |=
-                            copy_dir_standard_with_stats(&resolved, &dst_entry, allowed_root)?;
-                    }
+                    // Materialize directory links, keeping the copy independent even
+                    // when a link points outside this subtree but inside allowed_root.
+                    any_reflink |= copy_tree(&resolved, &dst_entry, allowed_root, ancestors)?;
                 } else if resolved.is_file() {
                     validate_dst_not_symlink(&dst_entry)?;
                     any_reflink |=
@@ -674,14 +689,13 @@ fn copy_dir_standard_with_stats(
             #[cfg(not(any(unix, windows)))]
             {
                 if resolved.is_dir() {
-                    any_reflink |=
-                        copy_dir_standard_with_stats(&resolved, &dst_entry, allowed_root)?;
+                    any_reflink |= copy_tree(&resolved, &dst_entry, allowed_root, ancestors)?;
                 } else if resolved.is_file() {
                     std::fs::copy(&resolved, &dst_entry)?;
                 }
             }
         } else if ft.is_dir() {
-            any_reflink |= copy_dir_standard_with_stats(&entry_path, &dst_entry, allowed_root)?;
+            any_reflink |= copy_tree(&entry_path, &dst_entry, allowed_root, ancestors)?;
         } else if ft.is_file() {
             validate_dst_not_symlink(&dst_entry)?;
             #[cfg(windows)]
@@ -713,6 +727,7 @@ fn copy_dir_standard_with_stats(
     if let Ok(meta) = std::fs::metadata(&long_src) {
         let _ = std::fs::set_permissions(&long_dst, meta.permissions());
     }
+    ancestors.remove(&canonical);
     Ok(any_reflink)
 }
 
@@ -734,7 +749,7 @@ fn reject_invalid_path(path: &Path, label: &str) -> anyhow::Result<()> {
 fn validate_dst_not_symlink(dst: &Path) -> anyhow::Result<()> {
     let long_dst = crate::platform::windows_long_path(dst);
     if let Ok(meta) = std::fs::symlink_metadata(&long_dst)
-        && meta.file_type().is_symlink()
+        && crate::platform::metadata_is_link_or_reparse_point(&meta)
     {
         anyhow::bail!(
             "refusing to overwrite symlink destination: {}",
@@ -758,7 +773,7 @@ pub(crate) fn validate_tree_no_escape(allowed_root: &Path, dir: &Path) -> anyhow
         let sym_meta = std::fs::symlink_metadata(&long_path)
             .with_context(|| format!("failed to stat {}", path.display()))?;
         let ft = sym_meta.file_type();
-        if ft.is_symlink() {
+        if crate::platform::metadata_is_link_or_reparse_point(&sym_meta) {
             let _ = resolve_symlink_target_safe(&path, allowed_root)?;
         } else if ft.is_dir() {
             validate_tree_no_escape(allowed_root, &path)?;
@@ -773,7 +788,7 @@ pub(crate) fn resolve_symlink_target_safe(
     link_path: &Path,
     allowed_root: &Path,
 ) -> anyhow::Result<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(link_path) {
+    if let Ok(canon) = crate::platform::canonicalize_clean(link_path) {
         if !canon.starts_with(allowed_root) {
             anyhow::bail!(
                 "symlink escape rejected: {} resolves to {} outside {}",
@@ -800,7 +815,7 @@ pub(crate) fn resolve_symlink_target_safe(
             return Ok(current);
         };
         if !meta.file_type().is_symlink() {
-            let canon = std::fs::canonicalize(&current).unwrap_or(current);
+            let canon = crate::platform::canonicalize_clean(&current).unwrap_or(current);
             if !canon.starts_with(allowed_root) {
                 anyhow::bail!(
                     "symlink escape rejected: {} resolves to {} outside {}",
@@ -845,7 +860,7 @@ pub(crate) fn resolve_symlink_target_safe(
 /// Canonicalize `path` if it exists; otherwise canonicalize its longest existing ancestor and
 /// lexically append remaining components (handling macOS `/var` -> `/private/var` consistently).
 fn canonicalize_best_effort(path: &Path) -> anyhow::Result<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    if let Ok(canon) = crate::platform::canonicalize_clean(path) {
         return Ok(canon);
     }
     let normalized = lexical_normalize(path);
@@ -867,7 +882,7 @@ fn canonicalize_best_effort(path: &Path) -> anyhow::Result<PathBuf> {
     }
 
     let mut base = if cursor.exists() {
-        std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf())
+        crate::platform::canonicalize_clean(cursor).unwrap_or_else(|_| cursor.to_path_buf())
     } else {
         cursor.to_path_buf()
     };
@@ -1132,7 +1147,7 @@ mod tests {
 
         // Verify pure-Rust standard recursive fallback preserves files & safe internal symlinks
         let std_dst = root.join("std_fallback");
-        let canon_src = std::fs::canonicalize(&src).expect("canon src");
+        let canon_src = crate::platform::canonicalize_clean(&src).expect("canon src");
         copy_dir_standard(&canon_src, &std_dst, &canon_src).expect("copy_dir_standard");
         assert_eq!(
             std::fs::read_to_string(std_dst.join("report.bin")).expect("read std fallback"),
@@ -1157,7 +1172,7 @@ mod tests {
         std::os::unix::fs::symlink("escape_dir/nonexistent_leaf", src.join("sneaky"))
             .expect("create sneaky relative symlink");
 
-        let canon_src = std::fs::canonicalize(&src).expect("canon src");
+        let canon_src = crate::platform::canonicalize_clean(&src).expect("canon src");
         assert!(
             resolve_symlink_target_safe(&src.join("sneaky"), &canon_src).is_err(),
             "intermediate escaping symlink followed by nonexistent leaf must be rejected"
@@ -1179,7 +1194,7 @@ mod tests {
         std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555))
             .expect("chmod 0555 src");
 
-        let canon_src = std::fs::canonicalize(&src).expect("canon src");
+        let canon_src = crate::platform::canonicalize_clean(&src).expect("canon src");
         let res = copy_dir_standard(&canon_src, &dst, &canon_src);
 
         // Restore write bits before assertions/cleanup so teardown never leaves read-only dirs behind.
@@ -1195,4 +1210,24 @@ mod tests {
         assert_eq!(copied_content.as_deref(), Some("read-only-content"));
         assert_eq!(dst_mode, Some(0o555));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn isolated_junction_copy_and_cycle() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let real = src.join("real");
+    std::fs::create_dir_all(&real)?;
+    std::fs::write(real.join("a"), "original")?;
+    junction::create(&real, src.join("alias"))?;
+    let root = crate::platform::canonicalize_clean(&src)?;
+    copy_dir_standard(&src, &dst, &root)?;
+    std::fs::write(dst.join("alias/a"), "changed")?;
+    assert_eq!(std::fs::read_to_string(real.join("a"))?, "original");
+    junction::create(&src, real.join("cycle"))?;
+    assert!(copy_dir_standard(&src, &tmp.path().join("cycle-copy"), &root).is_err());
+    junction::delete(real.join("cycle"))?;
+    Ok(())
 }

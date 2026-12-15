@@ -11,26 +11,6 @@ use orbit_protocol::valid_plugin_relative_path;
 
 use crate::{goals::validate_and_pin_http_health_url, mcp_servers::is_blocked_ssrf_ip};
 
-/// Walk every existing prefix component of `canonical` and fail closed if any component is a
-/// symlink or Windows reparse point (junction/mount point), preventing TOCTOU root substitution.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn verify_no_symlink_components(canonical: &Path) -> Result<()> {
-    let mut cur = std::path::PathBuf::new();
-    for comp in canonical.components() {
-        cur.push(comp.as_os_str());
-        if matches!(comp, std::path::Component::Normal(_)) {
-            let meta = std::fs::symlink_metadata(&cur)
-                .with_context(|| format!("failed to inspect path component {}", cur.display()))?;
-            ensure!(
-                !crate::platform::metadata_is_link_or_reparse_point(&meta),
-                "refusing symlink/reparse point in plugin workspace root: {}",
-                cur.display()
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Additional cross-platform safety check layered atop `valid_plugin_relative_path`: rejects
 /// Windows trailing dots/spaces (e.g. `.git.`), reserved DOS device names (`CON`, `NUL`,
 /// `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extensions), and Windows-illegal characters.
@@ -96,25 +76,29 @@ pub(super) fn open_root(canonical: &Path) -> Result<Dir> {
         canonical.is_absolute(),
         "expected a canonical workspace path"
     );
-    #[cfg(windows)]
-    {
-        verify_no_symlink_components(canonical)?;
-        Dir::open_ambient_dir(canonical, ambient_authority()).map_err(Into::into)
-    }
-    #[cfg(not(windows))]
-    {
-        let anchor = canonical
-            .ancestors()
-            .last()
-            .context("missing filesystem root")?;
-        let mut dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
-        for part in canonical.components() {
-            if let std::path::Component::Normal(name) = part {
+    let anchor = canonical
+        .ancestors()
+        .last()
+        .context("missing filesystem root")?;
+    let mut dir = Dir::open_ambient_dir(anchor, ambient_authority())?;
+    for part in canonical.components() {
+        match part {
+            std::path::Component::Normal(name) => {
                 dir = dir.open_dir_nofollow(name)?;
+                #[cfg(windows)]
+                {
+                    use cap_std::fs::MetadataExt;
+                    ensure!(
+                        dir.dir_metadata()?.file_attributes() & 0x400 == 0,
+                        "plugin root contains a reparse point"
+                    );
+                }
             }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => (),
+            _ => anyhow::bail!("noncanonical plugin root"),
         }
-        Ok(dir)
     }
+    Ok(dir)
 }
 
 pub(super) fn read_relative(root: &Dir, name: &str, cap: usize) -> Result<Vec<u8>> {
@@ -232,15 +216,23 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let real = dir.path().join("real");
         std::fs::create_dir_all(&real).expect("mkdir");
+        std::fs::create_dir(real.join("child")).expect("child");
         let canon_real = crate::platform::canonicalize_clean(&real).expect("canon");
-        verify_no_symlink_components(&canon_real).expect("real dir passes");
+        open_root(&canon_real).expect("real dir passes");
+        assert!(open_root(&canon_real.join("..")).is_err());
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("junction");
+            junction::create(&real, &link).expect("junction");
+            assert!(open_root(&link.join("child")).is_err());
+        }
 
         #[cfg(unix)]
         {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&real, &link).expect("symlink");
             assert!(
-                verify_no_symlink_components(&link).is_err(),
+                open_root(&link.join("child")).is_err(),
                 "symlink component must be rejected"
             );
         }

@@ -181,12 +181,13 @@ impl McpAuthScope {
 /// Load or create the 256-bit local MCP Bearer token (`$ORBIT_HOME/mcp-token`, mode `0600`).
 pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
     let token_path = home_dir.join("mcp-token");
-    if token_path.is_file()
-        && let Ok(existing) = std::fs::read_to_string(&token_path)
-    {
+    crate::platform::ensure_private_dir_hardened(home_dir)?;
+    crate::platform::reject_link_or_reparse_point(&token_path)?;
+    if token_path.try_exists()? {
+        crate::platform::harden_private_file(&token_path)?;
+        let existing = std::fs::read_to_string(&token_path)?;
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 32 {
-            crate::platform::harden_private_file_best_effort(&token_path);
             return Ok(trimmed);
         }
     }

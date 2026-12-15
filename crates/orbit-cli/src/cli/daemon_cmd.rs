@@ -59,6 +59,14 @@ pub struct UpgradeArgs {
 
 #[derive(Subcommand)]
 pub enum DaemonAction {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WindowsLifecycle {
+        #[arg(value_parser=["migrate","uninstall-cleanup","dev-check"])]
+        action: String,
+        #[arg(long)]
+        install_dir: PathBuf,
+    },
     /// Install & start (or restart) `orbit daemon` in the background (systemd / launchd / daemon).
     Up {
         /// Run as LocalService for headless hosts. User provider PATH and OAuth are unavailable.
@@ -195,6 +203,11 @@ pub async fn cmd_daemon(
         secure_identity(&home_dir)?;
     }
     match action {
+        #[cfg(windows)]
+        Some(DaemonAction::WindowsLifecycle {
+            action,
+            install_dir,
+        }) => crate::service::lifecycle(&action, &install_dir)?,
         None => {
             let persisted = DaemonPersistedConfig::load(&home_dir);
             let effective_listen = listen
@@ -213,15 +226,8 @@ pub async fn cmd_daemon(
                 exporter,
                 serve_web.map(web_assets::router).transpose()?,
                 async move {
-                    // First polled after the daemon owns its lock and has written the legacy PID.
                     #[cfg(windows)]
                     {
-                        if let Err(err) = crate::service::write_pid(
-                            &ready_home.join("daemon.pid"),
-                            std::process::id(),
-                        ) {
-                            tracing::warn!(%err,"failed to stamp daemon PID");
-                        }
                         if let Err(err) = secure_identity(&ready_home) {
                             tracing::error!(%err,"failed to protect daemon credentials");
                             return;

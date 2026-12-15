@@ -56,7 +56,7 @@ impl AccountLoginManager {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn new_with_agy_override(home_dir: &Path, agy_exe: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             home_dir: home_dir.to_path_buf(),
@@ -178,6 +178,11 @@ impl AccountLoginManager {
         if let Some(ref dir) = shim_dir {
             let helper = browser_interceptor_helper_path(dir);
             cmd.env("BROWSER", &helper);
+            #[cfg(windows)]
+            cmd.env(
+                "ORBIT_BROWSER_EXE",
+                crate::platform::strip_windows_verbatim_prefix(&std::env::current_exe()?),
+            );
             let existing_path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![dir.clone()];
             paths.extend(std::env::split_paths(&existing_path));
@@ -907,7 +912,7 @@ fn browser_interceptor_helper_path(dir: &Path) -> PathBuf {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_BROWSER_INTERCEPTOR_CMD: &str = "@echo ORBIT_AUTH_URL=%~1 1>&2\r\n@exit /b 0\r\n";
+const WINDOWS_BROWSER_INTERCEPTOR_CMD: &str = "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"U=%~1\"\r\nsetlocal EnableDelayedExpansion\r\n\"!ORBIT_BROWSER_EXE!\" internal-open-url \"!U!\"\r\n";
 
 fn create_browser_interceptor_dir(
     home_dir: &Path,
@@ -1217,7 +1222,7 @@ fi
         assert!(validate_windows_service_login_context(true, false).is_err());
         assert!(validate_windows_service_login_context(true, true).is_ok());
         assert!(validate_windows_service_login_context(false, false).is_ok());
-        assert!(WINDOWS_BROWSER_INTERCEPTOR_CMD.contains("ORBIT_AUTH_URL=%~1 1>&2"));
+        assert!(WINDOWS_BROWSER_INTERCEPTOR_CMD.contains(r#"internal-open-url "!U!""#));
         assert_eq!(
             parse_auth_url_from_line(
                 "ORBIT_AUTH_URL=https://accounts.google.com/o/oauth2/auth?x=1"

@@ -36,31 +36,54 @@ pub fn user_sid() -> io::Result<String> {
     Ok(sid.to_owned())
 }
 
-pub fn restrict_file(path: &Path, service: bool) -> io::Result<()> {
+fn reject_links(path: &Path) -> io::Result<()> {
+    for p in path
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        match p.symlink_metadata() {
+            Ok(m) if m.file_attributes() & 0x400 != 0 => {
+                return Err(io::Error::other("refusing private reparse point"));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    reject_links(&path)?;
     let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
-        return Err(io::Error::other("refusing non-regular secret file"));
+    if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+        return Err(io::Error::other("unexpected private path type"));
     }
-    let mut cmd = system_tool("icacls.exe");
-    cmd.arg(path)
+    let out = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+        .env("ORBIT_ACL_PATH", &path)
+        .env("ORBIT_ACL_SERVICE", service)
         .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:F",
-            "*S-1-5-32-544:F",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("../../orbit-shim/src/private_acl.ps1"),
         ])
-        .arg(format!("*{}:F", user_sid()?));
-    if service {
-        cmd.arg(r"NT SERVICE\orbit-daemon:M");
-    }
-    let out = cmd.output()?;
+        .output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
-            "cannot secure {}",
-            path.display()
+            "cannot secure {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
         )));
     }
     Ok(())
+}
+
+pub fn restrict_file(path: &Path, service: bool) -> io::Result<()> {
+    restrict_path(path, false, if service { "orbit-daemon" } else { "" })
 }
 
 pub fn secure_identity(home: &Path, service: bool) -> io::Result<()> {
@@ -74,6 +97,12 @@ pub fn secure_identity(home: &Path, service: bool) -> io::Result<()> {
 }
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    reject_links(path)?;
+    fs::create_dir_all(parent)?;
+    restrict_path(parent, true, "")?;
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&tmp)?;
     let result = (|| {
@@ -100,6 +129,17 @@ mod tests {
         for name in ["cloud-sync.json", "host-keypair.json", "pairing-secret"] {
             let path = dir.join(name);
             fs::write(&path, b"old")?;
+            let grant = system_tool("icacls.exe")
+                .arg(&path)
+                .args(["/grant", "*S-1-1-0:F"])
+                .output()?;
+            assert!(grant.status.success());
+            restrict_file(&path, true)?;
+            restrict_file(&path, false)?;
+            let check = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+                .env("ORBIT_TEST_PATH",&path)
+                .args(["-NoProfile","-Command","$d=(Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).Sddl; if (!$d.Contains('S-1-5-80-193592288-') -or $d.Contains(';;;WD)')) { exit 1 }"]).output()?;
+            assert!(check.status.success());
             write_private(&path, b"private")?;
             assert_eq!(fs::read(&path)?, b"private");
             let acl = system_tool("icacls.exe").arg(path).output()?;

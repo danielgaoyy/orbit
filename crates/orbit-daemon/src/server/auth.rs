@@ -51,15 +51,13 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     enforce_unix_permissions(dir, 0o700)?;
     #[cfg(windows)]
-    crate::platform::harden_private_dir_best_effort(dir);
+    crate::platform::harden_private_dir(dir)?;
     Ok(())
 }
 
 fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    std::fs::create_dir_all(home_dir)?;
-    #[cfg(unix)]
-    enforce_unix_permissions(home_dir, 0o700)?;
+    crate::platform::ensure_private_dir_hardened(home_dir)?;
     let tmp_path = home_dir.join(format!(
         ".{PAIRING_SECRET_FILENAME}.tmp.{}",
         Uuid::new_v4().simple()
@@ -72,8 +70,8 @@ fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    if let Err(err) = file
-        .write_all(secret.as_bytes())
+    if let Err(err) = crate::platform::harden_private_file(&tmp_path)
+        .and_then(|()| file.write_all(secret.as_bytes()))
         .and_then(|()| file.sync_all())
     {
         drop(file);
@@ -81,17 +79,6 @@ fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result
         return Err(err);
     }
     drop(file);
-    #[cfg(unix)]
-    if let Err(err) = enforce_unix_permissions(&tmp_path, 0o600) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    // Windows: protected DACL (current user + SYSTEM + Administrators) before publishing.
-    #[cfg(windows)]
-    if let Err(err) = crate::platform::harden_private_file_logged(&tmp_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
     Ok(tmp_path)
 }
 
@@ -138,18 +125,9 @@ pub fn read_pairing_secret(home_dir: &Path) -> Option<String> {
 pub fn load_or_create_pairing_secret(home_dir: &Path) -> anyhow::Result<String> {
     let secret_path = home_dir.join(PAIRING_SECRET_FILENAME);
     if secret_path.exists() {
-        let existing = read_pairing_secret_strict(home_dir)?;
-        #[cfg(unix)]
-        {
-            enforce_unix_permissions(home_dir, 0o700)?;
-            enforce_unix_permissions(&secret_path, 0o600)?;
-        }
-        #[cfg(windows)]
-        {
-            crate::platform::harden_private_dir_best_effort(home_dir);
-            crate::platform::harden_private_file_best_effort(&secret_path);
-        }
-        return Ok(existing);
+        crate::platform::harden_private_dir(home_dir)?;
+        crate::platform::harden_private_file(&secret_path)?;
+        return read_pairing_secret_strict(home_dir);
     }
 
     let generated = orbit_crypto::generate_pairing_secret();
@@ -159,8 +137,7 @@ pub fn load_or_create_pairing_secret(home_dir: &Path) -> anyhow::Result<String> 
     match link_res {
         Ok(()) => Ok(generated),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            #[cfg(unix)]
-            enforce_unix_permissions(&secret_path, 0o600)?;
+            crate::platform::harden_private_file(&secret_path)?;
             read_pairing_secret_strict(home_dir)
         }
         Err(err) => Err(err.into()),

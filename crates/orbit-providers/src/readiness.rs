@@ -686,22 +686,34 @@ fn parse_windows_batch_pi_override(text: &str) -> Option<String> {
         if trimmed.is_empty()
             || trimmed.starts_with("::")
             || (trimmed.len() >= 3
-                && trimmed[..3].eq_ignore_ascii_case("rem")
-                && trimmed[3..].starts_with(|c: char| c.is_whitespace()))
+                && trimmed
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rem"))
+                && trimmed
+                    .get(3..)
+                    .is_some_and(|s| s.starts_with(char::is_whitespace)))
         {
             continue;
         }
         // Ignore conditional fallback guards like `if not defined PI_CODING_AGENT_DIR set ...`
         if trimmed.len() >= 3
-            && trimmed[..2].eq_ignore_ascii_case("if")
-            && trimmed[2..].starts_with(|c: char| c.is_whitespace())
+            && trimmed
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
+            && trimmed
+                .get(2..)
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
         {
             continue;
         }
-        if trimmed.len() < 4 || !trimmed[..3].eq_ignore_ascii_case("set") {
+        if trimmed.len() < 4
+            || !trimmed
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set"))
+        {
             continue;
         }
-        let after_set = &trimmed[3..];
+        let after_set = trimmed.get(3..)?;
         if !after_set.starts_with(char::is_whitespace) {
             continue;
         }
@@ -747,16 +759,24 @@ fn parse_powershell_pi_override(text: &str) -> Option<String> {
         }
         // Ignore conditional fallback guards like `if (-not $env:PI_CODING_AGENT_DIR) { ... }`
         if trimmed.len() >= 3
-            && trimmed[..2].eq_ignore_ascii_case("if")
-            && trimmed[2..].starts_with(|c: char| c.is_whitespace() || c == '(')
+            && trimmed
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("if"))
+            && trimmed
+                .get(2..)
+                .is_some_and(|s| s.starts_with(|c: char| c.is_whitespace() || c == '('))
         {
             continue;
         }
         let prefix = "$env:PI_CODING_AGENT_DIR";
-        if trimmed.len() <= prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed.len() <= prefix.len()
+            || !trimmed
+                .get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
             continue;
         }
-        let after_var = trimmed[prefix.len()..].trim_start();
+        let after_var = trimmed.get(prefix.len()..)?.trim_start();
         let Some(raw_rhs) = after_var.strip_prefix('=') else {
             continue;
         };
@@ -836,7 +856,11 @@ mod tests {
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "orbit_readiness_{tag}_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
+            uuid::Uuid::new_v4()
+                .simple()
+                .to_string()
+                .get(..8)
+                .expect("ASCII UUID")
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -1285,5 +1309,16 @@ mod tests {
             provider_hints_for_os(ProviderKind::CursorAgent, HintTargetOs::MacOs).0,
             "curl https://cursor.com/install -fsS | bash"
         );
+    }
+}
+
+#[test]
+fn unicode_wrapper_prefixes() {
+    for c in ["中", "あ", "🔑"] {
+        for i in 0..=25 {
+            let line = format!("{}{c} abc", "x".repeat(i));
+            assert_eq!(parse_windows_batch_pi_override(&line), None);
+            assert_eq!(parse_powershell_pi_override(&line), None);
+        }
     }
 }

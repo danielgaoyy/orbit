@@ -79,6 +79,8 @@ struct AgentIdArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(hide = true)]
+    InternalOpenUrl { url: String },
     /// Generate shell completions on stdout.
     Completions {
         #[arg(value_enum)]
@@ -324,7 +326,10 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let init_log = !matches!(
         cli.command,
-        Commands::Completions { .. } | Commands::Mcp(_) | Commands::InternalPreToolUse { .. }
+        Commands::InternalOpenUrl { .. }
+            | Commands::Completions { .. }
+            | Commands::Mcp(_)
+            | Commands::InternalPreToolUse { .. }
     );
     #[cfg(target_os = "linux")]
     let init_log = init_log && !matches!(cli.command, Commands::SandboxBridge { .. });
@@ -342,6 +347,7 @@ async fn run_cli(cli: Cli, home_from_cli: bool, server_from_cli: bool) -> anyhow
 
     let (h, s, r, j) = (&ctx.home_dir, ctx.server.as_str(), ctx.via_relay, ctx.json);
     match cli.command {
+        Commands::InternalOpenUrl { url } => emit_auth_url(&url, std::io::stderr().lock())?,
         Commands::Completions { shell } => {
             use std::io::Write as _;
             let mut buf = Vec::new();
@@ -477,4 +483,27 @@ mod tests {
             .is_err()
         );
     }
+}
+
+fn emit_auth_url(url: &str, mut out: impl std::io::Write) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !url.chars().any(char::is_control)
+            && (url.starts_with("http://") || url.starts_with("https://"))
+            && reqwest::Url::parse(url).is_ok_and(|u| u.has_host()),
+        "invalid browser URL"
+    );
+    writeln!(out, "ORBIT_AUTH_URL={url}")?;
+    Ok(())
+}
+
+#[test]
+fn oauth_url_is_data() -> anyhow::Result<()> {
+    let url = "https://example.org/login?client_id=x&state=abc&scope=read%20write&redirect_uri=http://127.0.0.1:8080/cb";
+    let mut bytes = Vec::new();
+    emit_auth_url(url, &mut bytes)?;
+    assert_eq!(String::from_utf8(bytes)?, format!("ORBIT_AUTH_URL={url}\n"));
+    for invalid in ["file:///etc/passwd", "https://a/\r\nx", "http://"] {
+        assert!(emit_auth_url(invalid, std::io::sink()).is_err());
+    }
+    Ok(())
 }

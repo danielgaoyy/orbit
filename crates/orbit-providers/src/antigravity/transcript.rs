@@ -2338,8 +2338,12 @@ pub(super) fn decode_file_uri_to_path(raw: &str) -> Option<String> {
         return None;
     }
 
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        let after_scheme = &trimmed[7..];
+    if trimmed.len() >= 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        let after_scheme = trimmed.get(7..)?;
         if after_scheme.is_empty() {
             return None;
         }
@@ -2364,10 +2368,12 @@ pub(super) fn decode_file_uri_to_path(raw: &str) -> Option<String> {
         }
         // Explicit `localhost` authority: `file://localhost/...`
         if after_scheme.len() >= 10
-            && after_scheme[..9].eq_ignore_ascii_case("localhost")
+            && after_scheme
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost"))
             && after_scheme.as_bytes()[9] == b'/'
         {
-            let local_path = &after_scheme[9..];
+            let local_path = after_scheme.get(9..)?;
             let decoded = percent_decode_utf8(local_path);
             if let Some(after_slash) = decoded.strip_prefix('/')
                 && is_windows_drive_path(after_slash)
@@ -2409,14 +2415,18 @@ fn extract_log_path_from_marker_rest(rest: &str) -> Option<String> {
     }
 
     // Check whether this is an unquoted `file://` URI (possibly containing unencoded Windows spaces).
-    if line_only.len() >= 7 && line_only[..7].eq_ignore_ascii_case("file://") {
+    if line_only.len() >= 7
+        && line_only
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         let up_to_delim = line_only
             .split(['"', '\'', ')'])
             .next()
             .unwrap_or("")
             .trim()
             .trim_end_matches('.');
-        let after_scheme = &up_to_delim[7..];
+        let after_scheme = up_to_delim.get(7..)?;
         let is_windows_unencoded_uri = !up_to_delim.contains("%20")
             && (after_scheme
                 .strip_prefix('/')
@@ -3018,21 +3028,104 @@ pub(super) fn detect_acp_signal_cancel(
     })
 }
 
-pub(super) async fn read_log_tail_async(path: PathBuf, max_chars: usize) -> Option<String> {
-    tokio::task::spawn_blocking(move || read_log_tail(&path, max_chars))
-        .await
-        .ok()
-        .flatten()
+pub(super) async fn read_log_tail_async(
+    path: PathBuf,
+    max_chars: usize,
+    workspace: PathBuf,
+    provider: PathBuf,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        read_log_tail_under(&path, max_chars, &[workspace, provider])
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(super) fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
+    read_log_tail_under(path, max_chars, &[])
+}
+
+fn read_log_tail_under(path: &Path, max_chars: usize, extra_roots: &[PathBuf]) -> Option<String> {
     let decoded_storage: Option<PathBuf> = path
         .to_str()
-        .filter(|s| s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://"))
+        .filter(|s| {
+            s.len() >= 7
+                && s.get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        })
         .and_then(decode_file_uri_to_path)
         .map(PathBuf::from);
     let effective_path = decoded_storage.as_deref().unwrap_or(path);
-    let content = std::fs::read_to_string(effective_path).ok()?;
+    use std::io::{Read, Seek, SeekFrom};
+    // URI decoding for display also supports UNC. Never probe a network path for auto-tail.
+    let raw = effective_path.to_str()?;
+    if raw.replace('\\', "/").starts_with("//")
+        || !effective_path.is_absolute()
+        || effective_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !effective_path
+            .extension()?
+            .to_str()?
+            .eq_ignore_ascii_case("log")
+    {
+        return None;
+    }
+    let mut roots = vec![std::env::temp_dir()];
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        roots.push(PathBuf::from(home).join(".gemini/antigravity"));
+    }
+    let root = roots
+        .iter()
+        .chain(extra_roots)
+        .find(|r| r.is_absolute() && r.parent().is_some() && effective_path.starts_with(r))?;
+    orbit_shim::reject_if_symlink(root).ok()?;
+    #[cfg(unix)]
+    if root != &std::env::temp_dir() {
+        for ancestor in root.ancestors() {
+            orbit_shim::reject_if_symlink(ancestor).ok()?;
+        }
+    }
+    let relative = effective_path.strip_prefix(root).ok()?;
+    let mut current = root.clone();
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        if name.to_str()?.contains(':') {
+            return None;
+        }
+        current.push(name);
+        orbit_shim::reject_if_symlink(&current).ok()?;
+    }
+    let meta = current.symlink_metadata().ok()?;
+    if !meta.is_file()
+        || !current
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let mut file = std::fs::File::open(&current).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return None;
+        }
+    }
+    let limit = max_chars.saturating_mul(4).clamp(4096, 256 * 1024) as u64;
+    let offset = meta.len().saturating_sub(limit);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;
@@ -5719,4 +5812,40 @@ impl AgyLiveCheckpointProbe {
         }
         None
     }
+}
+
+#[test]
+fn log_auto_tail_is_bounded_and_local() -> std::io::Result<()> {
+    for c in ["中", "あ", "🔑"] {
+        for i in 0..=9 {
+            let line = format!("{}{c} abc.log", "x".repeat(i));
+            let _ = extract_log_path_from_marker_rest(&line);
+            let _ = decode_file_uri_to_path(&format!("file://{line}"));
+            assert!(read_log_tail(Path::new(&line), 10).is_none());
+        }
+    }
+    for path in [
+        r"\\server\share\a.log",
+        "file://server/path/a.log",
+        "/etc/private.log",
+        "/tmp/../etc/private.log",
+    ] {
+        assert!(read_log_tail(Path::new(path), 10).is_none());
+    }
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    let file = dir.join("task.log");
+    let mut f = std::fs::File::create(&file)?;
+    use std::io::{Seek, Write};
+    f.seek(std::io::SeekFrom::Start(8 * 1024 * 1024))?;
+    f.write_all(b"finished")?;
+    drop(f);
+    assert!(read_log_tail(&file, 8).is_some_and(|s| s.ends_with("finished")));
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert!(read_log_tail(&link, 8).is_none());
+    }
+    std::fs::remove_dir_all(dir)
 }

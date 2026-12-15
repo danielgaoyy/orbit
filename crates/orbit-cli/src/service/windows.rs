@@ -81,6 +81,7 @@ fn matches_identity(
     start: u64,
     recorded: Option<u64>,
     expected: &[&str],
+    home: &std::path::Path,
 ) -> bool {
     let Some((name, roles)) = expected.split_first() else {
         return false;
@@ -88,19 +89,57 @@ fn matches_identity(
     // Match the actual subcommand, not a string passed to "orbit run" or "orbit shim".
     let mut argv = args.iter().skip(1);
     let mut command = argv.next();
+    let mut actual_home = None;
     while let Some(flag) = command.and_then(|a| a.to_str()) {
         match flag {
-            "--home" | "--server" => {
+            "--home" => {
+                let Some(value) = argv.next() else {
+                    return false;
+                };
+                actual_home = Some(std::path::Path::new(value));
+            }
+            _ if flag.starts_with("--home=") => {
+                actual_home = flag.strip_prefix("--home=").map(std::path::Path::new)
+            }
+            "--server" => {
                 argv.next();
             }
             "--json" | "--via-relay" | "service-run" => {}
-            _ if flag.starts_with("--home=") || flag.starts_with("--server=") => {}
+            _ if flag.starts_with("--server=") => {}
             _ => break,
         }
         command = argv.next();
     }
+    // Global clap flags may also follow the subcommand.
+    while let Some(arg) = argv.next() {
+        let value = if arg == "--home" {
+            let Some(value) = argv.next() else {
+                return false;
+            };
+            Some(std::path::Path::new(value))
+        } else {
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--home="))
+                .map(std::path::Path::new)
+        };
+        if let Some(path) = value
+            && actual_home.replace(path).is_some()
+        {
+            return false;
+        }
+    }
     start != 0
-        && recorded.is_none_or(|t| t == start)
+        && recorded == Some(start)
+        && (*name != "orbit"
+            || match actual_home {
+                Some(path) => {
+                    path.is_absolute()
+                        && std::fs::canonicalize(path).is_ok_and(|actual| {
+                            std::fs::canonicalize(home).is_ok_and(|wanted| wanted == actual)
+                        })
+                }
+                None => super::is_default_orbit_home(home),
+            })
         && exe.eq_ignore_ascii_case(&format!("{name}.exe"))
         && !args.is_empty()
         && roles
@@ -113,43 +152,156 @@ fn matches_identity(
         })
 }
 
+const TASK_PREFIX: &str = "Orbit-Daemon-";
+const LEGACY_TASK: &str = "OrbitDaemon";
+
+fn supervisor_task(name: &str, sid: &str) -> bool {
+    if name.eq_ignore_ascii_case(LEGACY_TASK) {
+        return true;
+    }
+    let prefix = format!("{TASK_PREFIX}{sid}-");
+    name.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+        && name
+            .get(prefix.len()..)
+            .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn legacy_task(xml_text: &str, installer: &str) -> bool {
     let text = xml_text.to_ascii_lowercase();
-    let exe = xml(installer).to_ascii_lowercase();
-    text.contains(&format!("&quot;{exe}&quot;"))
-        || text.contains(&format!("\"{exe}\""))
-        || text.contains(&format!("<command>{exe}</command>"))
+    let Some((_, tail)) = text.split_once("<exec>") else {
+        return false;
+    };
+    let Some((exec, _)) = tail.split_once("</exec>") else {
+        return false;
+    };
+    let field = |tag: &str| {
+        exec.split_once(&format!("<{tag}>"))
+            .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
+            .map(|(v, _)| {
+                v.trim()
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&amp;", "&")
+            })
+    };
+    let Some(cmd) = field("command") else {
+        return false;
+    };
+    if cmd.trim_matches('"').eq_ignore_ascii_case(installer) {
+        return true;
+    }
+    if !cmd.ends_with(r"\conhost.exe") && cmd != "conhost.exe" {
+        return false;
+    }
+    let Some(args) = field("arguments") else {
+        return false;
+    };
+    let Some(tail) = args.strip_prefix("--headless ") else {
+        return false;
+    };
+    let exe = quote(&installer.to_ascii_lowercase());
+    tail.strip_prefix(&exe)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
 }
 
 fn request_shutdown(home: &std::path::Path) -> std::io::Result<()> {
-    use std::{fs, io::Write, time::Duration};
+    #[cfg(windows)]
+    return shutdown_exchange(home, native::verify_listener);
+    #[cfg(not(windows))]
+    shutdown_exchange(home, |_, _| Ok(()))
+}
+
+fn shutdown_exchange(
+    home: &std::path::Path,
+    verify: impl FnOnce(&std::path::Path, &std::net::TcpStream) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{BufReader, ErrorKind, Read, Write},
+        time::Duration,
+    };
+    let denied = ErrorKind::PermissionDenied;
+    let key_path = home.join("host-keypair.json");
+    orbit_shim::reject_if_symlink(&key_path)?;
+    let key: orbit_crypto::HostIdentityKeypair =
+        serde_json::from_reader(fs::File::open(key_path)?)?;
+    let expected = key.host_id().map_err(|_| denied)?;
     let port = orbit_daemon::read_live_daemon_port(home);
-    let mut headers = String::new();
-    for (file, prefix) in [
-        ("pairing-secret", "X-Orbit-Pairing-Secret: "),
-        ("mcp-token", "Authorization: Bearer "),
-    ] {
-        if let Ok(raw) = fs::read_to_string(home.join(file)) {
-            let value = raw.trim();
-            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) {
-                headers.push_str(&format!("{prefix}{value}\r\n"));
+    let timeout = Duration::from_secs(2);
+    let stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    // Keep the verified connection open across both requests. No proxy or redirects.
+    let mut io = BufReader::new(stream);
+    write!(
+        io.get_mut(),
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )?;
+    let (status, len) = response_headers(&mut io)?;
+    if status != 200 {
+        return Err(denied.into());
+    }
+    let mut body = vec![0; len.filter(|n| *n <= 16384).ok_or(denied)?];
+    io.read_exact(&mut body)?;
+    let health: serde_json::Value = serde_json::from_slice(&body)?;
+    if health.get("host_id").and_then(|v| v.as_str()) != Some(expected.as_str()) {
+        return Err(denied.into());
+    }
+    verify(home, io.get_ref())?;
+    let token = home.join("mcp-token");
+    orbit_shim::reject_if_symlink(&token)?;
+    let (prefix, raw) = match fs::read_to_string(token) {
+        Ok(value) => ("Authorization: Bearer ", value),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let path = home.join("pairing-secret");
+            orbit_shim::reject_if_symlink(&path)?;
+            ("X-Orbit-Pairing-Secret: ", fs::read_to_string(path)?)
+        }
+        Err(e) => return Err(e),
+    };
+    let value = raw.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(denied.into());
+    }
+    write!(
+        io.get_mut(),
+        "POST /internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{prefix}{value}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )?;
+    match response_headers(&mut io)?.0 {
+        200 | 204 => Ok(()),
+        _ => Err(denied.into()),
+    }
+}
+
+fn response_headers(reader: &mut impl std::io::BufRead) -> std::io::Result<(u16, Option<usize>)> {
+    use std::io::{BufRead, ErrorKind, Read};
+    let bad = ErrorKind::InvalidData;
+    let mut limited = reader.take(16384);
+    let mut line = String::new();
+    limited.read_line(&mut line)?;
+    let mut parts = line.split_ascii_whitespace();
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(bad.into());
+    }
+    let code = parts.next().and_then(|v| v.parse().ok()).ok_or(bad)?;
+    let mut length = None;
+    loop {
+        line.clear();
+        if limited.read_line(&mut line)? == 0 {
+            return Err(bad.into());
+        }
+        if line == "\r\n" {
+            return Ok((code, length));
+        }
+        let (name, value) = line.split_once(':').ok_or(bad)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(bad.into());
             }
+            length = Some(value.trim().parse().map_err(|_| bad)?);
         }
     }
-    if headers.is_empty() {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    // Direct loopback only. Never follow a redirect or pass secrets through an HTTP proxy.
-    let timeout = Duration::from_millis(400);
-    let mut stream = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout)?;
-    stream.set_write_timeout(Some(timeout))?;
-    write!(
-        stream,
-        "POST /internal/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Connection: close\r\nContent-Length: 0\r\n\r\n"
-    )?;
-    stream.set_read_timeout(Some(timeout))?;
-    let _ = std::io::Read::read(&mut stream, &mut [0; 128]);
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -209,8 +361,75 @@ pub(super) mod native {
         for b in &digest[..8] {
             let _ = write!(short, "{b:02x}");
         }
-        format!("Orbit-Daemon-{sid}-{short}")
+        format!("{TASK_PREFIX}{sid}-{short}")
     }
+    pub fn lifecycle(action: &str, install: &Path) -> anyhow::Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(install.is_absolute(), "expected absolute install directory");
+        let exe = orbit_shim::strip_windows_verbatim_prefix(install).join("orbit.exe");
+        let sid = sid()?;
+        let stable = super::super::resolve_user_home()
+            .ok_or_else(|| anyhow::anyhow!("missing profile"))?
+            .join(".local/bin/orbit.exe");
+        let script = include_str!("lifecycle.ps1");
+        let invoke = |mode: &str, name: &str, xml: &str| -> anyhow::Result<Vec<u8>> {
+            let mut child = headless_cmd(tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("ORBIT_ACTION", mode)
+                .env("ORBIT_TASK", name)
+                .env("ORBIT_PREFIX", TASK_PREFIX)
+                .env("ORBIT_LEGACY", LEGACY_TASK)
+                .env("ORBIT_SCM", ServiceRole::Daemon.unit_name())
+                .env("ORBIT_STABLE", &stable)
+                .env("ORBIT_INSTALL", &exe)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut input) = child.stdin.take() {
+                input.write_all(xml.as_bytes())?;
+            }
+            let out = child.wait_with_output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "Task Scheduler: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(out.stdout)
+        };
+        if action == "dev-check" {
+            let out = invoke(action, "", "")?;
+            let result = std::str::from_utf8(&out)?.trim();
+            anyhow::ensure!(matches!(result, "dev" | "prod"), "invalid dev-check result");
+            println!("{result}");
+            return Ok(());
+        }
+        anyhow::ensure!(
+            matches!(action, "migrate" | "uninstall-cleanup"),
+            "unknown lifecycle action"
+        );
+        let tasks: Vec<[String; 3]> = serde_json::from_slice(&invoke("list", "", "")?)?;
+        let mut staged = false;
+        for [name, principal, xml] in tasks {
+            if !supervisor_task(&name, &sid)
+                || !principal.eq_ignore_ascii_case(&sid)
+                || !legacy_task(&xml, &exe.to_string_lossy())
+            {
+                continue;
+            }
+            if action == "migrate" && !staged {
+                anyhow::ensure!(
+                    !stable.as_os_str().eq_ignore_ascii_case(exe.as_os_str()),
+                    "install directory is the user runtime"
+                );
+                orbit_client_core::desktop_ops::stage_runtime(&exe, &stable)?;
+                staged = true;
+            }
+            invoke(action, &name, &xml)?;
+        }
+        Ok(())
+    }
+
     fn marker(home: &Path, role: ServiceRole) -> PathBuf {
         home.join(format!("{}.supervisor", role.unit_name()))
     }
@@ -234,30 +453,85 @@ pub(super) mod native {
         (start > 0).then_some(start)
     }
 
-    pub fn verified_start(pid: u32, recorded: Option<u64>, expected: &[&str]) -> Option<u64> {
+    pub fn discover(pid: u32, expected: &[&str]) -> bool {
         if pid <= 1 || pid == std::process::id() {
-            return None;
+            return false;
         }
-        let system = snapshot(pid)?;
-        let process = system.process(sysinfo::Pid::from_u32(pid))?;
-        let start = process.start_time();
-        matches_identity(
-            process.exe()?.file_name()?.to_str()?,
-            process.cmd(),
-            start,
-            recorded,
-            expected,
-        )
-        .then_some(start)
+        let Some(system) = snapshot(pid) else {
+            return false;
+        };
+        let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else {
+            return false;
+        };
+        expected.first().is_some_and(|name| {
+            process
+                .exe()
+                .and_then(Path::file_name)
+                .is_some_and(|p| p.eq_ignore_ascii_case(format!("{name}.exe")))
+        }) && expected.iter().skip(1).all(|role| {
+            process
+                .cmd()
+                .iter()
+                .skip(1)
+                .any(|a| a.eq_ignore_ascii_case(role))
+        })
+    }
+
+    pub(super) fn verify_listener(
+        home: &Path,
+        stream: &std::net::TcpStream,
+    ) -> std::io::Result<()> {
+        let raw = fs::read_to_string(home.join("daemon.pid"))?;
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let (pid, recorded) = super::super::parse_pid(&raw).ok_or(denied)?;
+        let system = snapshot(pid).ok_or(denied)?;
+        let p = system.process(sysinfo::Pid::from_u32(pid)).ok_or(denied)?;
+        let exe = p
+            .exe()
+            .and_then(Path::file_name)
+            .and_then(|v| v.to_str())
+            .ok_or(denied)?;
+        // Numeric-only records permit discovery for graceful shutdown only.
+        if !matches_identity(
+            exe,
+            p.cmd(),
+            p.start_time(),
+            recorded.or(Some(p.start_time())),
+            &["orbit", "daemon"],
+            home,
+        ) {
+            return Err(denied.into());
+        }
+        let local = stream.local_addr()?.to_string();
+        let peer = stream.peer_addr()?.to_string();
+        let output = headless_cmd(tool("netstat.exe"))
+            .args(["-ano", "-p", "TCP"])
+            .output()?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("TCP")
+                    && fields.next() == Some(peer.as_str())
+                    && fields.next() == Some(local.as_str())
+                    && fields.last().and_then(|s| s.parse::<u32>().ok()) == Some(pid)
+            })
+        {
+            return Err(denied.into());
+        }
+        Ok(())
     }
 
     pub fn stop_verified(file: &Path, pid: u32, recorded: Option<u64>, expected: &[&str]) -> bool {
-        let Some(start) = verified_start(pid, recorded, expected) else {
+        let Some(home) = file.parent() else {
             return false;
         };
-        if expected == ["orbit", "daemon"]
-            && let Some(home) = file.parent()
-        {
+        let Some(start) = process_start(pid) else {
+            return false;
+        };
+        if recorded.is_some_and(|ts| ts != start) {
+            return false;
+        }
+        if expected == ["orbit", "daemon"] {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             let _ = request_shutdown(home);
             while std::time::Instant::now() < deadline {
@@ -274,6 +548,9 @@ pub(super) mod native {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+        }
+        if recorded.is_none() {
+            return false;
         }
         // Pin the process handle and recheck creation time before terminating. Never end
         // the scheduler job or a process tree, which could include live shims.
@@ -294,8 +571,9 @@ pub(super) mod native {
             exe,
             process.cmd(),
             process.start_time(),
-            Some(start),
+            recorded,
             expected,
+            home,
         ) {
             return false;
         }
@@ -412,18 +690,38 @@ pub(super) mod native {
                 exists,
             )))?;
             run(headless_cmd(&sc).args(["sidtype", name, "unrestricted"]))?;
-            run(headless_cmd(tool("icacls.exe"))
-                .arg(&home)
-                .args([
-                    "/inheritance:r",
-                    "/grant:r",
-                    "*S-1-5-18:(OI)(CI)F",
-                    "*S-1-5-32-544:(OI)(CI)F",
-                ])
-                .arg(format!("*{}:(OI)(CI)F", sid()?))
-                .arg(format!(r"NT SERVICE\{name}:(OI)(CI)M")))?;
+            // Upgrade already-protected children as well as newly inherited ACLs.
+            orbit_client_core::windows_acl::restrict_path(&home, true, name)?;
             if role == ServiceRole::Daemon {
-                orbit_client_core::windows_acl::secure_identity(&home, true)?;
+                for entry in fs::read_dir(&home)? {
+                    let path = entry?.path();
+                    let file = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if matches!(
+                        file,
+                        "shims" | "runtime" | "browser-profiles" | "account_slots"
+                    ) {
+                        orbit_client_core::windows_acl::restrict_path(&path, true, name)?;
+                    } else if matches!(
+                        file,
+                        "host-keypair.json"
+                            | "mcp-token"
+                            | "pairing-secret"
+                            | "accounts.json"
+                            | "daemon.lock"
+                            | "config.json"
+                    ) || ["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
+                        file.strip_suffix(suffix).is_some_and(|db| {
+                            db.ends_with(".db")
+                                || db.ends_with(".sqlite")
+                                || db.ends_with(".sqlite3")
+                        })
+                    }) {
+                        orbit_client_core::windows_acl::restrict_path(&path, false, name)?;
+                    }
+                }
             }
             run(headless_cmd(&sc).args(failure_args(role)))?;
             run(headless_cmd(&sc).args(["failureflag", name, "1"]))?;
@@ -565,11 +863,6 @@ pub(super) mod native {
                         relay_url: persisted.relay_url,
                     };
                     orbit_daemon::run_daemon_until(config, exporter, async move {
-                        if let Err(err) =
-                            super::super::write_pid(&home.join("daemon.pid"), std::process::id())
-                        {
-                            tracing::warn!(%err,"failed to stamp service PID");
-                        }
                         let _ = rx.await;
                         let _ = report_status(
                             handler,
@@ -618,91 +911,160 @@ pub(super) mod native {
 mod tests {
     use super::*;
     #[test]
-    fn recycled_pid_or_wrong_command_fails_closed() {
-        let args = ["orbit.exe".into(), "daemon".into()];
+    fn recycled_pid_or_wrong_command_fails_closed() -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let args = [
+            "orbit.exe".into(),
+            "--home".into(),
+            home.path().as_os_str().to_owned(),
+            "daemon".into(),
+        ];
         let expected = &["orbit", "daemon"];
-        assert!(matches_identity("ORBIT.EXE", &args, 123, None, expected));
         assert!(matches_identity(
+            "ORBIT.EXE",
+            &args,
+            123,
+            Some(123),
+            expected,
+            home.path()
+        ));
+        for recorded in [None, Some(0), Some(122)] {
+            assert!(!matches_identity(
+                "orbit.exe",
+                &args,
+                123,
+                recorded,
+                expected,
+                home.path()
+            ));
+        }
+        assert!(!matches_identity(
             "orbit.exe",
             &args,
             123,
             Some(123),
-            expected
+            expected,
+            other.path()
         ));
         assert!(!matches_identity(
             "orbit.exe",
             &args,
-            123,
-            Some(122),
-            expected
-        ));
-        assert!(!matches_identity("orbit.exe", &args, 0, None, expected));
-        assert!(!matches_identity("other.exe", &args, 123, None, expected));
-        assert!(!matches_identity(
-            "orbit.exe",
-            &["orbit.exe".into(), "run".into(), "daemon".into()],
-            123,
-            None,
-            expected
-        ));
-        assert!(matches_identity(
-            "orbit.exe",
-            &[
-                "orbit.exe".into(),
-                "--home".into(),
-                "My Home".into(),
-                "daemon".into()
-            ],
-            123,
-            None,
-            expected
+            0,
+            Some(0),
+            expected,
+            home.path()
         ));
         assert!(!matches_identity(
-            "orbit.exe",
-            &["orbit.exe".into(), "shim".into()],
+            "other.exe",
+            &args,
             123,
-            None,
-            expected
+            Some(123),
+            expected,
+            home.path()
         ));
+        for command in ["run", "shim"] {
+            let mut wrong = args.to_vec();
+            wrong.insert(3, command.into());
+            assert!(!matches_identity(
+                "orbit.exe",
+                &wrong,
+                123,
+                Some(123),
+                expected,
+                home.path()
+            ));
+        }
+        Ok(())
     }
 
     #[test]
-    fn shutdown_is_authenticated_and_loopback_only() -> std::io::Result<()> {
-        use std::io::{BufRead, Write};
+    fn shutdown_is_authenticated_and_loopback_only() -> anyhow::Result<()> {
+        use std::io::{BufRead, Read, Write};
         let home = tempfile::tempdir()?;
         assert!(request_shutdown(home.path()).is_err());
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let key = orbit_crypto::HostIdentityKeypair::generate()?;
         std::fs::write(
-            home.path().join(orbit_daemon::DAEMON_ADDR_FILENAME),
-            format!("0.0.0.0:{}", listener.local_addr()?.port()),
+            home.path().join("host-keypair.json"),
+            serde_json::to_vec(&key)?,
         )?;
         std::fs::write(home.path().join("pairing-secret"), "test-secret\n")?;
         std::fs::write(home.path().join("mcp-token"), "test-token\n")?;
-        let server = std::thread::spawn(move || -> std::io::Result<Vec<String>> {
-            let (mut stream, _) = listener.accept()?;
-            let mut lines = Vec::new();
-            for line in std::io::BufReader::new(&stream).lines() {
-                let line = line?;
-                if line.is_empty() {
-                    break;
-                }
-                lines.push(line);
+        for (valid, status, token) in [
+            (false, 204, true),
+            (true, 204, true),
+            (true, 401, true),
+            (true, 200, false),
+        ] {
+            if !token {
+                std::fs::remove_file(home.path().join("mcp-token"))?;
             }
-            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")?;
-            Ok(lines)
-        });
-        request_shutdown(home.path())?;
-        let lines = server.join().expect("server")?;
-        assert!(lines.contains(&"POST /internal/shutdown HTTP/1.1".into()));
-        assert!(lines.contains(&"X-Orbit-Pairing-Secret: test-secret".into()));
-        assert!(lines.contains(&"Authorization: Bearer test-token".into()));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            std::fs::write(
+                home.path().join(orbit_daemon::DAEMON_ADDR_FILENAME),
+                format!("0.0.0.0:{}", listener.local_addr()?.port()),
+            )?;
+            let id = if valid {
+                key.host_id()?
+            } else {
+                "wrong".into()
+            };
+            let server = std::thread::spawn(move || -> std::io::Result<()> {
+                let (stream, _) = listener.accept()?;
+                let mut io = std::io::BufReader::new(stream);
+                let get = io
+                    .by_ref()
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(get.starts_with("GET /health HTTP/1.1"));
+                assert!(!get.contains("test-"));
+                let body = serde_json::json!({"host_id":id}).to_string();
+                write!(
+                    io.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )?;
+                let post = io
+                    .by_ref()
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !valid {
+                    assert!(post.is_empty());
+                    return Ok(());
+                }
+                assert!(post.starts_with("POST /internal/shutdown HTTP/1.1"));
+                assert_eq!(post.contains("Authorization: Bearer test-token"), token);
+                assert_eq!(post.contains("X-Orbit-Pairing-Secret: test-secret"), !token);
+                write!(io.get_mut(), "HTTP/1.1 {status} Result\r\n\r\n")
+            });
+            let result = shutdown_exchange(home.path(), |_, _| Ok(()));
+            server.join().expect("server")?;
+            assert_eq!(result.is_ok(), valid && status != 401);
+        }
         Ok(())
     }
 
     #[test]
     fn migration_matches_the_installer_action_only() {
         let installer = r"C:\Users\A & B\AppData\Local\Orbit\orbit.exe";
+        assert!(supervisor_task("OrbitDaemon", "S-1"));
+        assert!(supervisor_task("Orbit-Daemon-S-1-1234567890abcdef", "S-1"));
+        assert!(!supervisor_task("Orbit-Daemon-S-2-1234567890abcdef", "S-1"));
         assert!(legacy_task(&task_xml(installer, "home", "sid"), installer));
+        assert!(legacy_task(
+            &format!("<Exec><Command>{}</Command></Exec>", xml(installer)),
+            installer
+        ));
+        assert!(!legacy_task(
+            &task_xml("other.exe", installer, "sid"),
+            installer
+        ));
         assert!(!legacy_task(
             &task_xml(r"C:\users\A & B\.local\bin\orbit.exe", "home", "sid"),
             installer

@@ -4345,7 +4345,25 @@ fn main_sandbox_preserves_provider_access_and_scoped_mcp() {
         "ORBIT_MCP_TOKEN",
         "ORBIT_SHIM_SESSION_ID",
     ] {
-        assert!(!crate::sandbox::sensitive_env(key), "{key}");
+        assert!(crate::sandbox::allowed_session_env(key), "{key}");
+    }
+    for key in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ORBIT_MCP_TOKEN",
+        "VERTEX_API_KEY",
+    ] {
+        assert!(crate::sandbox::sensitive_env(key));
+    }
+    assert!(!crate::sandbox::sensitive_env(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+    ));
+    for key in [
+        "orbit_pairing_secret",
+        "ORBIT_HOST_KEYPAIR",
+        "ORBIT_FLEET_TOKEN",
+    ] {
+        assert!(!crate::sandbox::allowed_session_env(key));
     }
     for key in [
         "GITHUB_TOKEN",

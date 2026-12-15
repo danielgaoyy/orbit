@@ -4596,7 +4596,7 @@ fn claude_mode_flag(mode: &SessionMode) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_control_request(
     val: &Value,

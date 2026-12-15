@@ -401,29 +401,25 @@ impl SandboxCommand {
 }
 
 #[cfg(any(windows, test))]
+pub fn host_secret(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    key.starts_with("ORBIT_") && key != "ORBIT_MCP_TOKEN" && sensitive_env(&key)
+}
+
+#[cfg(any(windows, test))]
+pub fn allowed_session_env(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    !matches!(key.as_str(), "TEMP" | "TMP") && !host_secret(&key)
+}
+
+#[cfg(any(windows, test))]
 pub fn sensitive_env(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
-    // Main sessions need provider credentials and their scoped MCP capability.
-    // Side sessions use the separate provider-specific policy below.
-    if k.starts_with("VERTEX_")
-        || matches!(
-            k.as_str(),
-            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
-                | "ANTHROPIC_API_KEY"
-                | "OPENAI_API_KEY"
-                | "CODEX_API_KEY"
-                | "GEMINI_API_KEY"
-                | "GOOGLE_API_KEY"
-                | "CLAUDE_CODE_OAUTH_TOKEN"
-                | "GOOGLE_APPLICATION_CREDENTIALS"
-                | "ANTHROPIC_AUTH_TOKEN"
-                | "OPENAI_ORG_ID"
-                | "OPENAI_BASE_URL"
-                | "ANTHROPIC_BASE_URL"
-                | "ORBIT_MCP_TOKEN"
-        )
-    {
+    if k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" {
         return false;
+    }
+    if k == "ORBIT_HOST_KEYPAIR" {
+        return true;
     }
     [
         "TOKEN",

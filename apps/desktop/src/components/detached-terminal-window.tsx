@@ -1,3 +1,4 @@
+import { isTextInputEvent } from "@/lib/input-guards";
 import { Suspense, lazy, useEffect } from "react";
 import { CornerDownLeft } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -79,10 +80,11 @@ export function DetachedTerminalWindow({
   // Support Cmd/Ctrl +/-/0 zoom and Cmd/Ctrl+W to close floating window cleanly without killing the remote PTY shim
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isTextInputEvent(e)) return;
       if (e.defaultPrevented || e.isComposing) return;
       if (handleDesktopZoomKeyDown(e)) return;
       const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+      if (mod && !e.altKey && e.key.toLowerCase() === "w") {
         e.preventDefault();
         if (isTauriRuntime()) {
           void getCurrentWindow().close();
@@ -171,6 +173,7 @@ export function DetachedTerminalWindow({
           }
         >
           <LazyXtermPane
+            cwd={cwd}
             hostId={hostId}
             terminalId={terminalId}
             active

@@ -1652,6 +1652,7 @@ export function buildShowcaseFixture(theme, opts = {}) {
     };
 
     window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } },
       transformCallback(cb, once = false) {
         const id = nextCallbackId++;
         callbacks.set(id, { cb, once });
@@ -1678,6 +1679,19 @@ export function buildShowcaseFixture(theme, opts = {}) {
             }
             return null;
           }
+          case "reveal_main_window":
+          case "open_system_microphone_settings": return;
+          case "get_last_update_status": return null;
+          case "toggle_window_fullscreen": return (window.__TAURI_INTERNALS__.fullscreen = !window.__TAURI_INTERNALS__.fullscreen);
+          case "install_cli_to_path":
+            window.__TAURI_INTERNALS__.cliInstalled = true;
+            return "orbit";
+          case "get_desktop_shell_prefs":
+          case "set_desktop_shell_prefs":
+            window.__TAURI_INTERNALS__.closeToTray = args.closeToTray ?? window.__TAURI_INTERNALS__.closeToTray ?? false;
+            window.__TAURI_INTERNALS__.launchAtLogin = args.launchAtLogin ?? window.__TAURI_INTERNALS__.launchAtLogin ?? false;
+            return { close_to_tray: window.__TAURI_INTERNALS__.closeToTray, launch_at_login: window.__TAURI_INTERNALS__.launchAtLogin,
+              cli_on_path: Boolean(window.__TAURI_INTERNALS__.cliInstalled), platform: navigator.platform };
           case "get_bridge_info":
             return { protocol_version: 2, core_version: ${JSON.stringify(WORKSPACE_VERSION)}, capabilities: [] };
           case "get_app_version":

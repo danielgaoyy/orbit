@@ -1,3 +1,4 @@
+import { hostPathKey } from "@/lib/host-path";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
@@ -107,11 +108,8 @@ function statusBadgeClass(status: string): string {
 }
 
 function pathsMatch(a: string, b: string, cwd: string): boolean {
-  if (a === b) return true;
-  return (
-    stripWorkspacePrefix(a, cwd).replace(/^\.\//, "") ===
-    stripWorkspacePrefix(b, cwd).replace(/^\.\//, "")
-  );
+  const key = (path: string) => hostPathKey(stripWorkspacePrefix(path, cwd).replace(/^\.\//, ""), cwd);
+  return key(a) === key(b);
 }
 
 function updateStringSet(prev: Set<string>, key: string, include: boolean): Set<string> {

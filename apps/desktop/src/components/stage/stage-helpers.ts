@@ -1,3 +1,4 @@
+import { isAbsoluteHostPath, hostPathKey, normalizeHostPath } from "../../lib/host-path.ts";
 import {
   createSingletonClock,
   recentRelativeClock,
@@ -974,9 +975,10 @@ export function isRevertibleWorkspaceFile(rawPath: string, cwd: string): boolean
   if (!trimmed || trimmed === "Working Tree" || trimmed === "Staged Diff") {
     return false;
   }
-  const cleanCwd = cwd.replace(/\/+$/, "");
-  if (trimmed.startsWith("/") && cleanCwd && cleanCwd !== "~") {
-    return trimmed === cleanCwd || trimmed.startsWith(`${cleanCwd}/`);
+  const cleanCwd = hostPathKey(normalizeHostPath(cwd)).replace(/\/+$/, "");
+  if (isAbsoluteHostPath(trimmed) && cleanCwd && cleanCwd !== "~") {
+    const path = hostPathKey(normalizeHostPath(trimmed));
+    return path === cleanCwd || path.startsWith(`${cleanCwd}/`);
   }
   return true;
 }

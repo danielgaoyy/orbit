@@ -1,3 +1,4 @@
+import { isMacDesktop } from "@/lib/platform";
 import {
   memo,
   useCallback,
@@ -205,7 +206,7 @@ const DecisionCard = memo(function DecisionCard({
     statusLabel: decisionStatusLabel,
     hostName: showHostBadge ? decision.host_name : null,
     detail: decision.summary,
-    hint: t("briefing.openWorkerHint"),
+    hint: t("briefing.openWorkerHint", { mod: isMacDesktop() ? "⌘" : "Ctrl" }),
   });
 
   return (
@@ -319,7 +320,7 @@ const DecisionCard = memo(function DecisionCard({
               type="button"
               size="xs"
               variant={canQuickDecide ? "outline" : "default"}
-              title={t("briefing.openWorkerHint")}
+              title={t("briefing.openWorkerHint", { mod: isMacDesktop() ? "⌘" : "Ctrl" })}
               onClick={(e) =>
                 openWorkerSurface(
                   e,
@@ -377,7 +378,7 @@ const BriefingWorkerRow = memo(function BriefingWorkerRow({
     hostName: hostMeta ?? (showHostBadge ? worker.host_name : null),
     worktreeBranch: worker.worktree_branch,
     detail: distinctStep,
-    hint: t("briefing.openWorkerHint"),
+    hint: t("briefing.openWorkerHint", { mod: isMacDesktop() ? "⌘" : "Ctrl" }),
   });
 
   return (

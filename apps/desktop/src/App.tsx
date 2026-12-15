@@ -162,6 +162,7 @@ export default function App() {
       <TooltipProvider>
         <Suspense fallback={<PanelChunkFallback />}>
           <LazyDetachedTerminalWindow {...detachedTerminal} />
+          <GlobalToastHost />
         </Suspense>
       </TooltipProvider>
     );

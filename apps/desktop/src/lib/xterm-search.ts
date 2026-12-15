@@ -1,7 +1,10 @@
+import { isTextInputEvent, type ShortcutInput } from "./input-guards.ts";
 import { escapeRegExp } from "./utils.ts";
 
 export interface XtermBufferLineLike {
   readonly isWrapped?: boolean;
+  readonly length?: number;
+  getCell?(index: number): { getWidth(): number; getChars(): string } | undefined;
   translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
 }
 
@@ -44,7 +47,7 @@ export interface XtermSearchResult {
 
 export type XtermSearchShortcutAction = "open" | "next" | "prev" | "close" | null;
 
-export interface XtermSearchShortcutEventLike {
+export interface XtermSearchShortcutEventLike extends ShortcutInput {
   key: string;
   metaKey: boolean;
   ctrlKey: boolean;
@@ -59,6 +62,56 @@ export interface XtermSearchShortcutContext {
   terminalHasFocus: boolean;
   findOpen: boolean;
   inSearchInput: boolean;
+}
+
+/** Map UTF-16 offsets (including combined glyphs) to physical buffer cells. */
+export function readLogicalLine(buffer: XtermBufferLike, row: number) {
+  while (row > 0 && buffer.getLine(row)?.isWrapped) row--;
+  let nextRow = row;
+  let text = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  const width = buffer.getLine(row)?.length ?? 0;
+  let base = 0;
+  do {
+    const line = buffer.getLine(nextRow++);
+    if (!line) break;
+    const wrapped = buffer.getLine(nextRow)?.isWrapped;
+    const raw = line.translateToString(!wrapped);
+    const cols = line.length ?? raw.length;
+    let offset = 0;
+    for (let x = 0; x < cols && offset < raw.length; x++) {
+      const cell = line.getCell?.(x);
+      const size = cell?.getWidth() ?? 1;
+      if (!size) continue;
+      // xterm leaves a padding cell before a wrapped wide glyph.
+      if (wrapped && x === cols - 1 && cell && !cell.getChars() &&
+          buffer.getLine(nextRow)?.getCell?.(0)?.getWidth() === 2) break;
+      const chars = cell ? cell.getChars() || " " : raw[offset];
+      for (let i = 0; i < chars.length; i++) {
+        starts.push(base + x);
+        ends.push(base + x + size);
+      }
+      offset += chars.length;
+    }
+    text += raw.slice(0, offset);
+    base += cols;
+  } while (nextRow < buffer.length && buffer.getLine(nextRow)?.isWrapped);
+
+  const stride = width || base || 1;
+  function point(cell: number) {
+    return { row: row + Math.floor(cell / stride), col: cell % stride };
+  }
+  function span(index: number, length: number) {
+    const start = starts[index];
+    return { ...point(start), length: ends[index + length - 1] - start };
+  }
+  function range(index: number, length: number) {
+    const start = point(starts[index]);
+    const end = point(ends[index + length - 1] - 1);
+    return { start: { x: start.col + 1, y: start.row + 1 }, end: { x: end.col + 1, y: end.row + 1 } };
+  }
+  return { text, nextRow, span, range };
 }
 
 const DEFAULT_MAX_MATCHES = 2000;
@@ -84,87 +137,24 @@ export function searchXtermBuffer(
   const matches: XtermSearchMatch[] = [];
   let truncated = false;
 
-  if (useRegex) {
-    let re: RegExp;
-    try {
-      re = new RegExp(query, caseSensitive ? "g" : "gi");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return { matches: [], error: message, truncated: false };
-    }
-
-    for (let y = 0; y < buffer.length; y += 1) {
-      const line = buffer.getLine(y)?.translateToString(true);
-      if (!line) continue;
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(line)) !== null) {
-        if (m[0].length === 0) {
-          if (re.lastIndex >= line.length) break;
-          re.lastIndex += 1;
-          continue;
-        }
-        matches.push({ row: y, col: m.index, length: m[0].length });
-        if (matches.length >= maxMatches) {
-          truncated = true;
-          return { matches, error: null, truncated };
-        }
-      }
-    }
-
-    return { matches, error: null, truncated };
+  let re: RegExp;
+  try {
+    re = new RegExp(useRegex ? query : escapeRegExp(query), caseSensitive ? "g" : "gi");
+  } catch (err) {
+    return { matches, error: err instanceof Error ? err.message : String(err), truncated };
   }
-
-  const needle = caseSensitive ? query : query.toLowerCase();
-  let unicodeFallbackRe: RegExp | null = null;
-
-  for (let y = 0; y < buffer.length; y += 1) {
-    const line = buffer.getLine(y)?.translateToString(true);
-    if (!line) continue;
-
-    if (caseSensitive) {
-      let from = 0;
-      while (from <= line.length - needle.length) {
-        const idx = line.indexOf(needle, from);
-        if (idx === -1) break;
-        matches.push({ row: y, col: idx, length: needle.length });
-        if (matches.length >= maxMatches) {
-          truncated = true;
-          return { matches, error: null, truncated };
-        }
-        from = idx + Math.max(1, needle.length);
-      }
-      continue;
-    }
-
-    const lowered = line.toLowerCase();
-    if (lowered.length === line.length) {
-      let from = 0;
-      while (from <= lowered.length - needle.length) {
-        const idx = lowered.indexOf(needle, from);
-        if (idx === -1) break;
-        matches.push({ row: y, col: idx, length: needle.length });
-        if (matches.length >= maxMatches) {
-          truncated = true;
-          return { matches, error: null, truncated };
-        }
-        from = idx + Math.max(1, needle.length);
-      }
-    } else {
-      unicodeFallbackRe ??= new RegExp(escapeRegExp(query), "gi");
-      unicodeFallbackRe.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = unicodeFallbackRe.exec(line)) !== null) {
-        if (m[0].length === 0) break;
-        matches.push({ row: y, col: m.index, length: m[0].length });
-        if (matches.length >= maxMatches) {
-          truncated = true;
-          return { matches, error: null, truncated };
-        }
+  for (let y = 0; y < buffer.length;) {
+    const logical = readLogicalLine(buffer, y);
+    y = logical.nextRow;
+    for (const m of logical.text.matchAll(re)) {
+      if (!m[0]) continue;
+      matches.push(logical.span(m.index, m[0].length));
+      if (matches.length >= maxMatches) {
+        truncated = true;
+        return { matches, error: null, truncated };
       }
     }
   }
-
   return { matches, error: null, truncated };
 }
 
@@ -206,7 +196,7 @@ export function resolveXtermSearchShortcut(
   event: XtermSearchShortcutEventLike,
   ctx: XtermSearchShortcutContext,
 ): XtermSearchShortcutAction {
-  if (event.defaultPrevented || event.isComposing || !ctx.terminalHasFocus) {
+  if (event.defaultPrevented || isTextInputEvent(event, ctx.isMac) || !ctx.terminalHasFocus) {
     return null;
   }
 

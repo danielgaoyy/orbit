@@ -94,7 +94,22 @@ export function compareSemver(a: string | null | undefined, b: string | null | u
   for (let i = 0; i < 3; i += 1) {
     if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
   }
-  return 0;
+  const prerelease = (raw: string | null | undefined) =>
+    normalizeSemver(raw)?.split("+")[0].split("-").slice(1).join("-") || "";
+  const left = prerelease(a);
+  const right = prerelease(b);
+  if (!left || !right) return Number(!left) - Number(!right);
+  const la = left.split(".");
+  const lb = right.split(".");
+  for (let i = 0; i < Math.min(la.length, lb.length); i++) {
+    if (la[i] === lb[i]) continue;
+    const numericA = /^\d+$/.test(la[i]);
+    const numericB = /^\d+$/.test(lb[i]);
+    if (numericA !== numericB) return numericA ? -1 : 1;
+    if (numericA && la[i].length !== lb[i].length) return la[i].length - lb[i].length;
+    return la[i] < lb[i] ? -1 : 1;
+  }
+  return la.length - lb.length;
 }
 
 const GENERIC_HARNESS_HANDLES = new Set([
@@ -267,20 +282,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function isMacDesktop(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-}
-
-export function isWindowsDesktop(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Win/i.test(navigator.platform || navigator.userAgent);
-}
-
-export function isLinuxDesktop(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Linux/i.test(navigator.platform || navigator.userAgent) && !isWindowsDesktop();
-}
+export * from "../platform.ts";
 
 export function timelineItemLogicalKey(item: TimelineItemView): string {
   switch (item.item_type) {

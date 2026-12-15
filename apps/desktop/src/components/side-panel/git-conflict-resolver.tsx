@@ -245,7 +245,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
         {/* 3-Way Code Panes (Ours / optional diff3 Base / Theirs) */}
         <div className="bg-surface-recessed flex flex-col font-mono text-[11.5px] leading-[18px]">
           {block.context_before.length > 0 && (
-            <pre className="text-muted-foreground/70 overflow-x-auto px-2.5 py-1 whitespace-pre">
+            <pre className="text-muted-foreground/70 orbit-native-scroll overflow-x-auto px-2.5 py-1 whitespace-pre">
               {block.context_before.join("\n")}
             </pre>
           )}
@@ -256,7 +256,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
               {t("review.conflictOursLabel")}
               {block.ours_label ? ` · ${block.ours_label}` : ""}
             </div>
-            <pre className="text-foreground overflow-x-auto whitespace-pre">
+            <pre className="text-foreground orbit-native-scroll overflow-x-auto whitespace-pre">
               {block.ours || " "}
             </pre>
           </div>
@@ -268,7 +268,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
                 {t("review.conflictBaseLabel")}
                 {block.base_label ? ` · ${block.base_label}` : ""}
               </div>
-              <pre className="text-muted-foreground overflow-x-auto whitespace-pre">
+              <pre className="text-muted-foreground orbit-native-scroll overflow-x-auto whitespace-pre">
                 {block.base || " "}
               </pre>
             </div>
@@ -280,13 +280,13 @@ export const GitConflictResolver = memo(function GitConflictResolver({
               {t("review.conflictTheirsLabel")}
               {block.theirs_label ? ` · ${block.theirs_label}` : ""}
             </div>
-            <pre className="text-foreground overflow-x-auto whitespace-pre">
+            <pre className="text-foreground orbit-native-scroll overflow-x-auto whitespace-pre">
               {block.theirs || " "}
             </pre>
           </div>
 
           {block.context_after.length > 0 && (
-            <pre className="text-muted-foreground/70 overflow-x-auto px-2.5 py-1 whitespace-pre">
+            <pre className="text-muted-foreground/70 orbit-native-scroll overflow-x-auto px-2.5 py-1 whitespace-pre">
               {block.context_after.join("\n")}
             </pre>
           )}
@@ -344,7 +344,7 @@ export const GitConflictResolver = memo(function GitConflictResolver({
   };
 
   return (
-    <div className="border-border bg-surface-raised/75 flex max-h-[52%] shrink-0 flex-col gap-2 overflow-y-auto border-b px-3 py-2.5">
+    <div className="border-border bg-surface-raised/75 flex max-h-[52%] shrink-0 flex-col gap-2 orbit-native-scroll orbit-stable-scroll overflow-y-auto border-b px-3 py-2.5">
       {/* Rebase / Conflict Header Banner */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-start gap-1.5">

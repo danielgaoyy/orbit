@@ -1,3 +1,4 @@
+import { isTextInputEvent } from "@/lib/input-guards";
 import { memo, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowLeftRight, Search } from "lucide-react";
 import {
@@ -66,6 +67,7 @@ export const ShortcutsSection = memo(function ShortcutsSection({ jumpTo }: { jum
   useEffect(() => {
     if (!recordingId) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isTextInputEvent(e)) return;
       e.preventDefault();
       e.stopPropagation();
 

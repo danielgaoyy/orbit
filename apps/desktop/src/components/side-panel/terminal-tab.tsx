@@ -390,6 +390,7 @@ export const TerminalTab = memo(function TerminalTab({
                   )}
                 >
                   <LazyXtermPane
+                    cwd={tab.cwd}
                     hostId={tab.hostId}
                     terminalId={tab.terminalId}
                     slot={tab.slot}
@@ -404,17 +405,12 @@ export const TerminalTab = memo(function TerminalTab({
                       }
                     }}
                     onRequestSplit={handleRequestSplit}
-                    onRequestClosePane={
-                      isInActiveSplit
-                        ? () =>
-                            setPendingCloseTab({
-                              key: tab.key,
-                              terminalId: tab.terminalId,
-                              title: tab.title,
-                              cwd: tab.cwd,
-                            })
-                        : undefined
-                    }
+                    onRequestClosePane={() => setPendingCloseTab({
+                      key: tab.key,
+                      terminalId: tab.terminalId,
+                      title: tab.title,
+                      cwd: tab.cwd,
+                    })}
                   />
                 </div>
               );

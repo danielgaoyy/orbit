@@ -1,3 +1,4 @@
+import { pasteForReview } from "../../lib/terminal-paste.ts";
 import {
   orbitIpc,
 } from "@/lib/orbit-ipc";
@@ -71,6 +72,19 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
   } = ctx;
 
   let pendingSplit: PendingTerminalSplit | null = null;
+  async function deliverCommand(host: string, id: string, text: string, execute: boolean) {
+    try {
+      if (execute) await orbitIpc.writeTerminalInput(host, id, text + "\r");
+      else if (!await pasteForReview(host, id, text)) {
+        notifyToast(translateGlobal("terminal.pasteUnavailable"));
+        return;
+      }
+      notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));
+    } catch (error) {
+      notifyToast(String(error));
+    }
+  }
+
   let pendingCommand: PendingTerminalCommand | null = null;
 
   return {
@@ -184,9 +198,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       const hostId = opts?.hostId ?? snap.selectedHostId;
       if (!hostId) return;
       const execute = opts?.execute ?? true;
-      // Single-line safe commands execute cleanly; multi-line or destructive snippets
-      // use bracketed paste without trailing Enter so the user can review before running.
-      const payload = execute ? `${cleaned}\r` : `\x1b[200~${cleaned}\x1b[201~`;
+      const payload = cleaned;
 
       const hostTabs = snap.terminalTabs.filter((t) => t.hostId === hostId);
       const activeTab =
@@ -196,10 +208,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
       if (activeTab?.terminalId) {
         setState((s) => ({ ...s, activeTerminalTabKey: activeTab.key }));
-        void orbitIpc.writeTerminalInput(hostId, activeTab.terminalId, payload);
-        notifyToast(
-          translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"),
-        );
+        void deliverCommand(hostId, activeTab.terminalId, payload, execute);
         return;
       }
 
@@ -275,10 +284,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         pendingCommand = null;
         // Brief delay lets the interactive shell finish initial prompt setup on first spawn
         window.setTimeout(() => {
-          void orbitIpc.writeTerminalInput(hostId, terminalId, cmd.payload);
-          notifyToast(
-            translateGlobal(cmd.execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"),
-          );
+          void deliverCommand(hostId, terminalId, cmd.payload, cmd.execute);
         }, 280);
       }
     },

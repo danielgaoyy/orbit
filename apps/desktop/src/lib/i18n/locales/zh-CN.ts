@@ -80,6 +80,8 @@ export const zhCN: MessageDictionary = {
   "terminal.reattachFailed": "无法将终端移回主窗口。{error}",
   "terminal.attachFailed": "无法连接终端。 {error}",
   "terminal.deliveryFailed": "终端输入失败。{error}",
+  "terminal.streamUnavailable": "无法连接终端输出流。{error}",
+  "terminal.retryConnection": "重试连接",
   "shell.install": "将 orbit CLI 添加到 PATH",
   "shell.installed": "已添加到 PATH",
   "shell.mic": "麦克风隐私设置",

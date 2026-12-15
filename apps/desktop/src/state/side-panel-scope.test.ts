@@ -2075,3 +2075,137 @@ it("keeps terminal surfaces intact and reports native handoff failures in the or
     Object.assign(orbitIpc, { openDetachedTerminalWindow, reattachDetachedTerminal });
   }
 });
+
+it("acknowledges detached reattachment only after main-window tab commit and rejects stale/failed deliveries", async () => {
+  const { createTerminalSlice, handleIncomingReattachTerminalEvent } = await server.ssrLoadModule(
+    "/src/state/slices/terminal-slice.ts",
+  );
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const state = makeBaseState({ sidePanelOpen: false });
+  state.fleet.hosts = [state.hostDetails["host-a"].host, state.hostDetails["host-b"].host];
+  const detachedTerminalIds = new Set(["host-a::other"]);
+  let scope = 0;
+  let owner = 0;
+  let resolveSlot!: (slot: number) => void;
+  let rejectSlot!: (err: Error) => void;
+  const acks: Array<{ requestId: string; ok: boolean; error: string | null | undefined }> = [];
+  try {
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        __TAURI_INTERNALS__: {
+          invoke(command: string) {
+            if (command === "ensure_terminal_slot") {
+              return new Promise<number>((resolve, reject) => {
+                resolveSlot = resolve;
+                rejectSlot = reject;
+              });
+            }
+            return Promise.resolve(null);
+          },
+        },
+      },
+    });
+    const slice = createTerminalSlice({
+      detachedTerminalIds,
+      getState: () => state,
+      getInputScopeEpoch: () => scope,
+      getTerminalInputEpoch: () => owner,
+      isDisposed: () => false,
+      setState(update: (s: OrbitUiState) => OrbitUiState) {
+        Object.assign(state, update(state));
+      },
+      notifyToast() {},
+      actions: {
+        selectHost(id: string) {
+          state.selectedHostId = id;
+        },
+        closeSettings() {},
+        openTerminalTab() {
+          state.sidePanelOpen = true;
+        },
+      },
+    });
+
+    const reattach = (h: string, tid: string, cwd: string, title: string, slot?: number | null) =>
+      slice.reattachTerminalFromDetachedWindow(h, tid, cwd, title, slot);
+    const recordAck = (requestId: string, ok: boolean, error?: string | null) => {
+      acks.push({ requestId, ok, error });
+    };
+
+    // 1. Successful event emission followed by host switch during deferred native allocation => ack(false) & detached retained
+    const pendingStale = handleIncomingReattachTerminalEvent(
+      { request_id: "req-stale", host_id: "host-a", terminal_id: "other", title: "sh", cwd: "/", slot: 3 },
+      { isActive: () => true, reattach, ack: recordAck },
+    );
+    state.selectedHostId = "host-b";
+    scope += 1;
+    owner += 1;
+    resolveSlot(3);
+    const staleOutcome = await pendingStale;
+    assert.equal(staleOutcome.ok, false);
+    assert.equal(acks.length, 1);
+    assert.equal(acks[0].requestId, "req-stale");
+    assert.equal(acks[0].ok, false);
+    assert.ok(acks[0].error);
+    assert.ok(detachedTerminalIds.has("host-a::other"));
+    assert.equal(state.sidePanelOpen, false);
+
+    // 2. Native slot allocation failure => ack(false) & detached retained
+    const pendingFail = handleIncomingReattachTerminalEvent(
+      { request_id: "req-fail", host_id: "host-a", terminal_id: "other", title: "sh", cwd: "/", slot: 3 },
+      { isActive: () => true, reattach, ack: recordAck },
+    );
+    rejectSlot(new Error("no available terminal slot"));
+    const failOutcome = await pendingFail;
+    assert.equal(failOutcome.ok, false);
+    assert.equal(acks[1].requestId, "req-fail");
+    assert.equal(acks[1].ok, false);
+    assert.match(String(acks[1].error), /no available terminal slot/);
+    assert.ok(detachedTerminalIds.has("host-a::other"));
+
+    // 3. Missing host or inactive listener => immediate ack(false)
+    await handleIncomingReattachTerminalEvent(
+      { request_id: "req-missing", host_id: "ghost", terminal_id: "other", title: "sh", cwd: "/" },
+      { isActive: () => true, reattach, ack: recordAck },
+    );
+    assert.equal(acks[2].requestId, "req-missing");
+    assert.equal(acks[2].ok, false);
+
+    await handleIncomingReattachTerminalEvent(
+      { request_id: "req-inactive", host_id: "host-a", terminal_id: "other", title: "sh", cwd: "/" },
+      {
+        isActive: () => false,
+        reattach: () => assert.fail("should not invoke reattach when inactive"),
+        ack: recordAck,
+      },
+    );
+    assert.equal(acks[3].requestId, "req-inactive");
+    assert.equal(acks[3].ok, false);
+
+    // 4. Successful commit => ack(true) AFTER tab & panel state commit
+    const pendingOk = handleIncomingReattachTerminalEvent(
+      { request_id: "req-ok", host_id: "host-a", terminal_id: "other", title: "sh", cwd: "/", slot: 3 },
+      {
+        isActive: () => true,
+        reattach,
+        ack: (requestId: string, ok: boolean, error?: string | null) => {
+          // Tab and panel state must already be committed before ack(true) fires.
+          assert.equal(state.activeTerminalTabKey, "host-a::slot-3");
+          assert.equal(state.sidePanelOpen, true);
+          assert.equal(detachedTerminalIds.has("host-a::other"), false);
+          acks.push({ requestId, ok, error });
+        },
+      },
+    );
+    resolveSlot(3);
+    const okOutcome = await pendingOk;
+    assert.equal(okOutcome.ok, true);
+    assert.equal(acks[4].requestId, "req-ok");
+    assert.equal(acks[4].ok, true);
+    assert.equal(acks[4].error, null);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

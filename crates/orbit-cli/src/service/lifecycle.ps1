@@ -7,12 +7,86 @@ $mode = $env:ORBIT_ACTION
 $dev = '[\\/]target[\\/](debug|release)[\\/]'
 function Normal([string]$path) {
     if (!$path) { return '' }
-    $path = $path.Replace('/','\') -replace '^\\\\\?\\',''
-    if ($path -notmatch '^[a-z]:\\') { return '' }
-    [IO.Path]::GetFullPath($path).TrimEnd('\')
+    $path = $path.Trim().Replace('/','\')
+    $isUnc = $false
+    if ($path -match '^\\\\\?\\UNC\\(.+)$') {
+        $path = '\\' + $Matches[1]
+        $isUnc = $true
+    } else {
+        $path = $path -replace '^\\\\\?\\',''
+    }
+    if ($path -match '^([a-zA-Z]:)\\(.*)$') {
+        $prefix = $Matches[1].ToUpperInvariant()
+        $rest = $Matches[2]
+    } elseif ($path -match '^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$') {
+        $prefix = '\\' + $Matches[1] + '\' + $Matches[2]
+        $rest = $Matches[3]
+        $isUnc = $true
+    } else {
+        return ''
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($seg in ($rest -split '\\')) {
+        if (!$seg -or $seg -eq '.') { continue }
+        if ($seg -eq '..') {
+            if ($parts.Count -gt 0) { $parts.RemoveAt($parts.Count - 1) }
+            continue
+        }
+        $parts.Add($seg)
+    }
+    if ($parts.Count -eq 0) {
+        if ($isUnc) { return $prefix }
+        return $prefix + '\'
+    }
+    return $prefix + '\' + ($parts -join '\')
+}
+function Split-WinArgs([string]$cmd) {
+    $argsOut = New-Object System.Collections.Generic.List[string]
+    if (!$cmd) { return ,@() }
+    $len = $cmd.Length
+    $i = 0
+    while ($i -lt $len) {
+        while ($i -lt $len -and [char]::IsWhiteSpace($cmd[$i])) { $i++ }
+        if ($i -ge $len) { break }
+        $sb = New-Object System.Text.StringBuilder
+        $inQuotes = $false
+        while ($i -lt $len) {
+            $c = $cmd[$i]
+            if ($c -eq '\') {
+                $slashes = 0
+                while ($i -lt $len -and $cmd[$i] -eq '\') { $slashes++; $i++ }
+                if ($i -lt $len -and $cmd[$i] -eq '"') {
+                    $null = $sb.Append('\', [int][Math]::Floor($slashes / 2))
+                    if (($slashes % 2) -eq 1) {
+                        $null = $sb.Append('"')
+                    } else {
+                        $inQuotes = !$inQuotes
+                    }
+                    $i++
+                } else {
+                    $null = $sb.Append('\', $slashes)
+                }
+            } elseif ($c -eq '"') {
+                if ($inQuotes -and ($i + 1) -lt $len -and $cmd[$i + 1] -eq '"') {
+                    $null = $sb.Append('"')
+                    $i += 2
+                } else {
+                    $inQuotes = !$inQuotes
+                    $i++
+                }
+            } elseif (!$inQuotes -and [char]::IsWhiteSpace($c)) {
+                break
+            } else {
+                $null = $sb.Append($c)
+                $i++
+            }
+        }
+        $argsOut.Add($sb.ToString())
+    }
+    return ,$argsOut.ToArray()
 }
 function Same-Home([string]$arguments,[bool]$machine) {
-    $tokens = @([regex]::Matches($arguments,'(?:[^"\s]|"[^"]*")+') | ForEach-Object { $_.Value.Replace('"','') })
+    $tokens = Split-WinArgs $arguments
     $homeArg = $null
     $positional = @()
     for ($i=0; $i -lt $tokens.Count; $i++) {
@@ -27,7 +101,7 @@ function Same-Home([string]$arguments,[bool]$machine) {
         } elseif ($arg -notin @('--json','--via-relay')) { $positional += $arg }
     }
     if ($null -eq $homeArg) { $homeArg = Join-Path $env:USERPROFILE '.orbit' }
-    if ((Normal $homeArg) -ne $env:ORBIT_REQUEST_HOME) { return $false }
+    if ((Normal $homeArg) -ne (Normal $env:ORBIT_REQUEST_HOME)) { return $false }
     if ($machine) { return ($positional.Count -eq 2 -and $positional[0] -eq 'service-run' -and $positional[1] -eq $env:ORBIT_ROLE) }
     return ($positional.Count -eq 1 -and $positional[0] -eq 'daemon')
 }
@@ -38,18 +112,39 @@ function Principal-Sid([string]$name) {
     catch [Security.Principal.IdentityNotMappedException] { return '' }
 }
 # Read-only discovery deliberately bypasses the owner, name and role filters used for mutation.
+function Matches-InstallExe([string]$image, [string]$arguments, [string]$target) {
+    $expandedImage = [Environment]::ExpandEnvironmentVariables($image.Trim().Trim('"'))
+    if ((Normal $expandedImage) -eq $target) { return $true }
+    $expandedArgs = [Environment]::ExpandEnvironmentVariables($arguments)
+    if (!$expandedArgs) { return $false }
+    foreach ($tok in (Split-WinArgs $expandedArgs)) {
+        $cand = $tok.Trim("'")
+        if ((Normal $cand) -eq $target) { return $true }
+        $eqIdx = $cand.IndexOf('=')
+        if ($eqIdx -gt 0 -and (Normal $cand.Substring($eqIdx + 1).Trim("'`"")) -eq $target) { return $true }
+    }
+    # Also detect unquoted executable paths containing spaces inside wrapper or SCM command lines.
+    foreach ($m in [regex]::Matches($expandedArgs, '(?:^|[\s"''=])((?:\\\\\?\\(?:UNC\\)?|[a-zA-Z]:[\\/]|\\\\[^\\\s"'':]+\\)[^"'':\r\n]*?\.exe)(?=$|[\s"''])', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        if ((Normal $m.Groups[1].Value) -eq $target) { return $true }
+    }
+    return $false
+}
 function Install-Reference([string]$image, [string]$arguments, [string]$registration, [string]$principal) {
     $target = Normal $env:ORBIT_INSTALL
     if (!$target) { throw 'Cannot verify installation path for registration discovery' }
-    $image = [Environment]::ExpandEnvironmentVariables($image.Trim().Trim('"'))
-    $command = [Environment]::ExpandEnvironmentVariables($arguments).Replace('/','\')
-    # Also match wrappers such as conhost --headless and unquoted SCM paths with spaces.
-    $pattern = '(?:^|[\s"''])' + [regex]::Escape($target) + '(?=$|[\s"''])'
-    if ((Normal $image) -ne $target -and $command -notmatch $pattern) { return }
+    if (!(Matches-InstallExe $image $arguments $target)) { return }
     # Never expose unrelated command-line arguments in diagnostics.
     $homeLabel = 'default'
-    if ($arguments -match '(?:^|\s)"?--home(?:=|\s+)(?:"([^"]+)"|([^"\s]+))') {
-        $homeLabel = $Matches[1] + $Matches[2]
+    $tokens = Split-WinArgs ([Environment]::ExpandEnvironmentVariables($arguments))
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $tok = $tokens[$i]
+        if ($tok -eq '--home' -and ($i + 1) -lt $tokens.Count) {
+            $homeLabel = $tokens[$i + 1]
+            break
+        } elseif ($tok.StartsWith('--home=')) {
+            $homeLabel = $tok.Substring(7)
+            break
+        }
     }
     "$registration (principal=$principal, home=$homeLabel)"
 }
@@ -120,9 +215,14 @@ if ($mode -in @('list','dev-check','status')) {
         $a = $def.Actions.Item(1)
         $exe = $a.Path.Trim('"')
         $arguments = $a.Arguments
-        if ($exe -match '(^|\\)conhost\.exe$' -and $arguments -match '^--headless\s+"([^"]+)"\s+(.+)$') {
-            $exe = $Matches[1]
-            $arguments = $Matches[2]
+        if ($exe -match '(^|[\\/])conhost\.exe$') {
+            $parts = Split-WinArgs $arguments
+            if ($parts.Count -ge 2 -and $parts[0] -eq '--headless') {
+                $exe = $parts[1]
+                if ($arguments -match '^\s*--headless\s+(?:"(?:\\"|[^"])*"|\S+)\s*(.*)$') {
+                    $arguments = $Matches[1]
+                }
+            }
         }
         if ($exe -notmatch '[\\/]orbit\.exe$' -or !(Same-Home $arguments $false)) { continue }
         if ($mode -eq 'dev-check' -and $exe -match $dev) { 'dev'; exit 0 }
@@ -171,11 +271,13 @@ if ($mode -eq 'uninstall-cleanup') {
 }
 $def = $task.Definition
 $a = $def.Actions.Item(1)
-if ($a.Path.Trim('"') -eq $env:ORBIT_INSTALL) {
+$installNorm = Normal $env:ORBIT_INSTALL
+if ((Normal $a.Path.Trim('"')) -eq $installNorm) {
     $a.Path = $env:ORBIT_STABLE
 } else {
-    $prefix = '--headless "' + $env:ORBIT_INSTALL + '"'
-    if (!$a.Arguments.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected task action' }
-    $a.Arguments = '--headless "' + $env:ORBIT_STABLE + '"' + $a.Arguments.Substring($prefix.Length)
+    $parts = Split-WinArgs $a.Arguments
+    if ($parts.Count -lt 2 -or $parts[0] -ne '--headless' -or (Normal $parts[1]) -ne $installNorm) { throw 'Unexpected task action' }
+    if ($a.Arguments -notmatch '^(\s*--headless\s+)(?:"(?:\\"|[^"])*"|\S+)(.*)$') { throw 'Unexpected task action' }
+    $a.Arguments = $Matches[1] + '"' + $env:ORBIT_STABLE + '"' + $Matches[2]
 }
 $null = $folder.RegisterTaskDefinition($task.Name,$def,4,$def.Principal.UserId,$null,$def.Principal.LogonType)

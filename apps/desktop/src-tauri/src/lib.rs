@@ -35,9 +35,12 @@ pub(crate) fn next_unique_local_tag(prefix: &str) -> String {
     format!("{prefix}-{ts}-{seq}")
 }
 
+pub(crate) type ReattachAckSender = tokio::sync::oneshot::Sender<Result<(), String>>;
+
 pub(crate) struct DesktopAppState {
     pub(crate) core: Arc<OrbitAppCore>,
     pub(crate) window_terminal_subs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pub(crate) pending_terminal_reattach_acks: Arc<Mutex<HashMap<String, ReattachAckSender>>>,
     window_theme_override: Mutex<Option<tauri::Theme>>,
 }
 
@@ -46,6 +49,7 @@ impl DesktopAppState {
         Self {
             core,
             window_terminal_subs: Arc::new(Mutex::new(HashMap::new())),
+            pending_terminal_reattach_acks: Arc::new(Mutex::new(HashMap::new())),
             window_theme_override: Mutex::new(None),
         }
     }
@@ -519,6 +523,7 @@ pub fn run() {
             terminal::resize_terminal_slot,
             terminal::open_detached_terminal_window,
             terminal::reattach_detached_terminal,
+            terminal::ack_terminal_reattach,
             // --- Automations, Capabilities, Extensions, Plugins & Voice ---
             automations::list_artifacts,
             automations::get_artifact,

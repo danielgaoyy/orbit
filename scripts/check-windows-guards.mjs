@@ -215,9 +215,27 @@ if (tauriConfRaw) {
           if (!activeLines.some((e) => e.trimmed.includes("$UpdateMode"))) {
             errors.push(`${hooksRel}: NSIS_HOOK_PREUNINSTALL must check \$UpdateMode to distinguish upgrades from full uninstall`);
           }
-          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || activeLines.filter((e) => /^Abort\b/i.test(e.trimmed)).length < 2) {
+          if (!activeLines.some((e) => /StrCmp\s+\$R9\s+"5"/i.test(e.trimmed)) || activeLines.filter((e) => /^Abort\b/i.test(e.trimmed)).length < 3) {
             errors.push(
-              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must Abort on exit code 5 AND on any other unresolved uninstall-cleanup failure`,
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must Abort on missing CLI, exit code 5, AND any other unresolved uninstall-cleanup failure`,
+            );
+          }
+          if (activeLines.some((e) => /IfFileExists\s+"\$INSTDIR\\orbit\.exe"\s+0\s+_orbit_preuninstall_(?:cli_done|cleanup_done)/i.test(e.trimmed))) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must NOT skip verification and sweep backups when $INSTDIR\\orbit.exe is missing`,
+            );
+          }
+          const missingAbortIdx = activeLines.findIndex((e) => /^Abort\b.*missing/i.test(e.trimmed));
+          const preUninstallSweepIdx = activeLines.findIndex((e) => /_ORBIT_SWEEP_OLD_SIDECARS/i.test(e.trimmed));
+          if (
+            missingAbortIdx < 0 ||
+            preUninstallSweepIdx < 0 ||
+            missingAbortIdx >= preUninstallSweepIdx ||
+            !activeLines.some((e) => /OrbitRuntime\\bin\\orbit\.exe/i.test(e.trimmed)) ||
+            !activeLines.some((e) => /ReadEnvStr\s+\$R3\s+"ProgramData"/i.test(e.trimmed))
+          ) {
+            errors.push(
+              `${hooksRel}: NSIS_HOOK_PREUNINSTALL must fall back to verified independent runtime CLIs when $INSTDIR\\orbit.exe is missing and Abort BEFORE sweeping backups if zero remaining references cannot be established`,
             );
           }
           if (!activeLines.some((e) => /daemon windows-lifecycle status --install-dir "\$INSTDIR"/i.test(e.trimmed))) {

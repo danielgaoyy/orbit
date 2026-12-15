@@ -44,6 +44,7 @@ import {
   orbitActions,
   useOrbitSelector,
 } from "@/state/orbit-store";
+import { handleIncomingReattachTerminalEvent } from "@/state/slices/terminal-slice";
 import { cn, prefersReducedMotion } from "@/lib/utils";
 
 const LazyDetachedTerminalWindow = lazy(() =>
@@ -204,9 +205,14 @@ function MainDesktopApp() {
     let active = true;
     let unlisten: (() => void) | null = null;
     void orbitIpc
-      .onReattachTerminal(({ host_id, terminal_id, title, cwd, slot }) => {
-        if (!active || !host_id || !terminal_id) return;
-        void orbitActions.reattachTerminalFromDetachedWindow(host_id, terminal_id, cwd, title, slot);
+      .onReattachTerminal((payload) => {
+        void handleIncomingReattachTerminalEvent(payload, {
+          isActive: () => active,
+          reattach: (hostId, terminalId, cwd, title, slot) =>
+            orbitActions.reattachTerminalFromDetachedWindow(hostId, terminalId, cwd, title, slot),
+          ack: (requestId, ok, error) =>
+            orbitIpc.ackTerminalReattach(requestId, ok, error),
+        });
       })
       .then((fn) => {
         if (!active) {

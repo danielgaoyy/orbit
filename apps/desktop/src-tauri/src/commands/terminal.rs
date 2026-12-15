@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -10,19 +11,63 @@ use tauri::{
 
 use crate::commands::core_passthrough;
 use crate::{
-    DesktopAppState, remove_window_terminal_subscription, shell_prefs, tray, window_state, zoom,
+    DesktopAppState, next_unique_local_tag, remove_window_terminal_subscription, shell_prefs, tray,
+    window_state, zoom,
 };
 
 pub(crate) const DETACHED_TERMINAL_WINDOW_PREFIX: &str = "orbit-terminal-";
 const REATTACH_TERMINAL_EVENT: &str = "orbit://reattach-terminal";
+const REATTACH_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct ReattachTerminalPayload {
+    request_id: String,
     host_id: String,
     terminal_id: String,
     title: String,
     cwd: String,
     slot: Option<u8>,
+}
+
+struct PendingReattachAckGuard<'a> {
+    state: &'a DesktopAppState,
+    request_id: String,
+}
+
+impl Drop for PendingReattachAckGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.state.pending_terminal_reattach_acks.lock() {
+            pending.remove(&self.request_id);
+        }
+    }
+}
+
+fn resolve_reattach_ack(
+    state: &DesktopAppState,
+    request_id: &str,
+    ok: bool,
+    error: Option<String>,
+) -> bool {
+    let sender = state
+        .pending_terminal_reattach_acks
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(request_id));
+    let Some(tx) = sender else {
+        return false;
+    };
+    let outcome = if ok {
+        Ok(())
+    } else {
+        let msg = error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Main window rejected terminal reattachment")
+            .to_string();
+        Err(msg)
+    };
+    tx.send(outcome).is_ok()
 }
 
 core_passthrough! {
@@ -421,23 +466,74 @@ pub async fn open_detached_terminal_window(
     Ok(label)
 }
 
-fn reattach_detached_terminal_impl(
+struct ReattachTarget<'a> {
+    window_label: &'a str,
+    host_id: &'a str,
+    terminal_id: &'a str,
+    ack_timeout: Duration,
+}
+
+async fn reattach_detached_terminal_impl(
     state: &DesktopAppState,
-    window_label: &str,
-    trimmed_host: &str,
-    trimmed_tid: &str,
-    deliver: impl FnOnce(u8) -> Result<(), String>,
-    close: impl FnOnce(),
+    target: ReattachTarget<'_>,
+    deliver: impl FnOnce(u8, &str) -> Result<(), String>,
+    focus_main: impl FnOnce(),
+    close: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let slot = state
         .core
-        .ensure_terminal_attached_checked(trimmed_host, trimmed_tid)?;
-    deliver(slot)?;
-    if window_label != "main" {
-        state.cleanup_window_terminal_subscriptions(window_label);
-        close();
+        .ensure_terminal_attached_checked(target.host_id, target.terminal_id)?;
+    let request_id = next_unique_local_tag("reattach");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut pending = state
+            .pending_terminal_reattach_acks
+            .lock()
+            .map_err(|_| "Failed to record terminal reattachment request".to_string())?;
+        pending.insert(request_id.clone(), tx);
+    }
+    let _guard = PendingReattachAckGuard {
+        state,
+        request_id: request_id.clone(),
+    };
+
+    deliver(slot, &request_id)?;
+
+    match tokio::time::timeout(target.ack_timeout, rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(reason))) => return Err(reason),
+        Ok(Err(_)) => {
+            return Err("Main window dropped terminal reattachment acknowledgement".into());
+        }
+        Err(_) => {
+            return Err("Timed out waiting for main window to accept terminal reattachment".into());
+        }
+    }
+
+    focus_main();
+    if target.window_label != "main" {
+        // Defer subscription cleanup to `WindowEvent::Destroyed` so a failed or vetoed close
+        // never strands an open detached terminal window without its live PTY stream.
+        close().map_err(|e| format!("Failed to close detached terminal window: {e}"))?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn ack_terminal_reattach(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    request_id: String,
+    ok: bool,
+    error: Option<String>,
+) {
+    if window.label() != "main" {
+        return;
+    }
+    let trimmed = request_id.trim();
+    if !trimmed.is_empty() {
+        resolve_reattach_ack(&state, trimmed, ok, error);
+    }
 }
 
 #[tauri::command]
@@ -454,30 +550,34 @@ pub async fn reattach_detached_terminal(
     let trimmed_tid = terminal_id.trim();
     reattach_detached_terminal_impl(
         &state,
-        window.label(),
-        trimmed_host,
-        trimmed_tid,
-        |slot| {
-            let main_win = app
-                .get_webview_window("main")
-                .ok_or("main window unavailable")?;
+        ReattachTarget {
+            window_label: window.label(),
+            host_id: trimmed_host,
+            terminal_id: trimmed_tid,
+            ack_timeout: REATTACH_ACK_TIMEOUT,
+        },
+        |slot, request_id| {
+            if app.get_webview_window("main").is_none() {
+                return Err("main window unavailable".into());
+            }
             let payload = ReattachTerminalPayload {
+                request_id: request_id.to_string(),
                 host_id: trimmed_host.into(),
                 terminal_id: trimmed_tid.into(),
                 title: title.trim().to_string(),
                 cwd: cwd.unwrap_or_default().trim().to_string(),
                 slot: Some(slot),
             };
-            main_win
-                .emit(REATTACH_TERMINAL_EVENT, payload)
+            app.emit_to("main", REATTACH_TERMINAL_EVENT, payload)
                 .map_err(|e| format!("Failed to deliver terminal reattachment: {e}"))?;
-            let _ = tray::focus_main_window_impl(&app);
             Ok(())
         },
         || {
-            let _ = window.close();
+            let _ = tray::focus_main_window_impl(&app);
         },
+        || window.close().map_err(|e| e.to_string()),
     )
+    .await
 }
 
 #[cfg(test)]
@@ -487,6 +587,10 @@ mod tests {
 
     #[test]
     fn exhaustion_and_delivery_errors_propagate_before_window_or_subscription_changes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
         let core = orbit_client_core::app_core::OrbitAppCore::open_in_memory_with_discovery(false)
             .expect("core");
         let offer = orbit_crypto::PairingOffer {
@@ -520,29 +624,200 @@ mod tests {
             prepare_detached_terminal(&state, "host", "extra"),
             Err(exhausted.into())
         );
-        for (tid, expected) in [("extra", exhausted), ("term-1", "emit failed")] {
-            let mut delivered = false;
-            let mut closed = false;
-            let result = reattach_detached_terminal_impl(
-                &state,
-                "detached",
-                "host",
-                tid,
-                |_| {
-                    delivered = true;
-                    Err("emit failed".into())
-                },
-                || closed = true,
-            );
-            assert_eq!(result, Err(expected.into()));
-            assert_eq!(delivered, tid == "term-1");
-            assert!(!closed);
-            let subs = state.window_terminal_subs.lock().expect("subscriptions");
-            assert_eq!(
-                subs.get("detached").expect("retained"),
-                &[rx.subscription_id()]
-            );
-        }
+
+        rt.block_on(async {
+            // 1. Slot exhaustion and emit failure preserve window and subscriptions.
+            for (tid, expected) in [("extra", exhausted), ("term-1", "emit failed")] {
+                let mut delivered = false;
+                let mut focused = false;
+                let mut closed = false;
+                let result = reattach_detached_terminal_impl(
+                    &state,
+                    ReattachTarget {
+                        window_label: "detached",
+                        host_id: "host",
+                        terminal_id: tid,
+                        ack_timeout: Duration::from_millis(50),
+                    },
+                    |_, _| {
+                        delivered = true;
+                        Err("emit failed".into())
+                    },
+                    || focused = true,
+                    || {
+                        closed = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(result, Err(expected.into()));
+                assert_eq!(delivered, tid == "term-1");
+                assert!(!focused);
+                assert!(!closed);
+                let subs = state.window_terminal_subs.lock().expect("subscriptions");
+                assert_eq!(
+                    subs.get("detached").expect("retained"),
+                    &[rx.subscription_id()]
+                );
+                assert!(
+                    state
+                        .pending_terminal_reattach_acks
+                        .lock()
+                        .expect("acks")
+                        .is_empty()
+                );
+            }
+
+            // 2. Successful emit followed by main-window rejection preserves window and subscriptions.
+            {
+                let mut focused = false;
+                let mut closed = false;
+                let result = reattach_detached_terminal_impl(
+                    &state,
+                    ReattachTarget {
+                        window_label: "detached",
+                        host_id: "host",
+                        terminal_id: "term-1",
+                        ack_timeout: Duration::from_millis(200),
+                    },
+                    |_, req_id| {
+                        assert!(resolve_reattach_ack(
+                            &state,
+                            req_id,
+                            false,
+                            Some("ownership changed".into())
+                        ));
+                        Ok(())
+                    },
+                    || focused = true,
+                    || {
+                        closed = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(result, Err("ownership changed".into()));
+                assert!(!focused);
+                assert!(!closed);
+                assert_eq!(
+                    state
+                        .window_terminal_subs
+                        .lock()
+                        .expect("subscriptions")
+                        .get("detached")
+                        .expect("retained"),
+                    &[rx.subscription_id()]
+                );
+            }
+
+            // 3. Successful emit with zero listeners times out cleanly without closing window.
+            {
+                let mut focused = false;
+                let mut closed = false;
+                let result = reattach_detached_terminal_impl(
+                    &state,
+                    ReattachTarget {
+                        window_label: "detached",
+                        host_id: "host",
+                        terminal_id: "term-1",
+                        ack_timeout: Duration::from_millis(25),
+                    },
+                    |_, _| Ok(()),
+                    || focused = true,
+                    || {
+                        closed = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.contains("Timed out waiting for main window"))
+                );
+                assert!(!focused);
+                assert!(!closed);
+                assert!(
+                    state
+                        .pending_terminal_reattach_acks
+                        .lock()
+                        .expect("acks")
+                        .is_empty()
+                );
+            }
+
+            // 4. Confirmed ack + close failure propagates error and retains subscriptions.
+            {
+                let mut focused = false;
+                let result = reattach_detached_terminal_impl(
+                    &state,
+                    ReattachTarget {
+                        window_label: "detached",
+                        host_id: "host",
+                        terminal_id: "term-1",
+                        ack_timeout: Duration::from_millis(200),
+                    },
+                    |_, req_id| {
+                        assert!(resolve_reattach_ack(&state, req_id, true, None));
+                        Ok(())
+                    },
+                    || focused = true,
+                    || Err("window busy".into()),
+                )
+                .await;
+                assert_eq!(
+                    result,
+                    Err("Failed to close detached terminal window: window busy".into())
+                );
+                assert!(focused);
+                assert_eq!(
+                    state
+                        .window_terminal_subs
+                        .lock()
+                        .expect("subscriptions")
+                        .get("detached")
+                        .expect("retained"),
+                    &[rx.subscription_id()]
+                );
+            }
+
+            // 5. Confirmed ack + close success returns Ok and defers cleanup to WindowEvent::Destroyed.
+            {
+                let mut focused = false;
+                let mut closed = false;
+                let result = reattach_detached_terminal_impl(
+                    &state,
+                    ReattachTarget {
+                        window_label: "detached",
+                        host_id: "host",
+                        terminal_id: "term-1",
+                        ack_timeout: Duration::from_millis(200),
+                    },
+                    |_, req_id| {
+                        assert!(resolve_reattach_ack(&state, req_id, true, None));
+                        Ok(())
+                    },
+                    || focused = true,
+                    || {
+                        closed = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(result, Ok(()));
+                assert!(focused);
+                assert!(closed);
+                assert_eq!(
+                    state
+                        .window_terminal_subs
+                        .lock()
+                        .expect("subscriptions")
+                        .get("detached")
+                        .expect("deferred to Destroyed"),
+                    &[rx.subscription_id()]
+                );
+            }
+        });
     }
 
     #[test]

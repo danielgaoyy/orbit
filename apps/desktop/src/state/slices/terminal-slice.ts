@@ -80,6 +80,66 @@ export function terminalOwnerChanged(prev: OrbitUiState, next: OrbitUiState) {
   return before?.terminalId !== after?.terminalId || before?.hostId !== after?.hostId || before?.slot !== after?.slot;
 }
 
+export interface TerminalAttachOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+export async function handleIncomingReattachTerminalEvent(
+  payload: {
+    request_id?: string | null;
+    host_id?: string | null;
+    terminal_id?: string | null;
+    title?: string | null;
+    cwd?: string | null;
+    slot?: number | null;
+  },
+  options: {
+    isActive: () => boolean;
+    reattach: (
+      hostId: string,
+      terminalId: string,
+      cwd: string,
+      title: string,
+      slot?: number | null,
+    ) => Promise<TerminalAttachOutcome>;
+    ack: (requestId: string, ok: boolean, error?: string | null) => Promise<void> | void;
+  },
+): Promise<TerminalAttachOutcome> {
+  const requestId = payload.request_id?.trim() ?? "";
+  let outcome: TerminalAttachOutcome = { ok: false, error: "Main window rejected terminal reattachment" };
+  try {
+    if (!options.isActive()) {
+      outcome = { ok: false, error: "Main window listener is no longer active" };
+    } else if (!payload.host_id || !payload.terminal_id) {
+      outcome = { ok: false, error: "Missing host or terminal identifier" };
+    } else {
+      outcome = await options.reattach(
+        payload.host_id,
+        payload.terminal_id,
+        payload.cwd ?? "",
+        payload.title ?? "",
+        payload.slot,
+      );
+    }
+  } catch (error) {
+    outcome = { ok: false, error: String(error) };
+  } finally {
+    if (requestId) {
+      try {
+        await options.ack(
+          requestId,
+          outcome.ok,
+          outcome.ok ? null : (outcome.error ?? "Main window rejected terminal reattachment"),
+        );
+      } catch {
+        // Best-effort acknowledgement delivery.
+      }
+    }
+  }
+  return outcome;
+}
+
 export function createTerminalSlice(ctx: OrbitStoreContext) {
   const {
     detachedTerminalIds,
@@ -383,14 +443,19 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
     async reattachTerminalFromDetachedWindow(
       hostId: string, terminalId: string, cwd: string, title: string, slot?: number | null,
-    ): Promise<void> {
-      if (ctx.isDisposed() || !getState().fleet.hosts.some(host => host.host_id === hostId)) return;
+    ): Promise<TerminalAttachOutcome> {
+      if (ctx.isDisposed()) return { ok: false, error: "Main window is unavailable" };
+      if (!getState().fleet.hosts.some(host => host.host_id === hostId)) {
+        return { ok: false, error: "Host is unavailable in the main window" };
+      }
       if (getState().selectedHostId !== hostId) ctx.actions.selectHost(hostId);
       const snap = getState();
-      if (ctx.isDisposed() || snap.selectedHostId !== hostId) return;
+      if (ctx.isDisposed() || snap.selectedHostId !== hostId) {
+        return { ok: false, error: "Main window host selection changed" };
+      }
       const meta = snap.hostDetails[hostId]?.terminals.find(term => term.terminal_id === terminalId);
       ctx.actions.closeSettings();
-      await slice.attachExistingTerminal(
+      return slice.attachExistingTerminal(
         hostId, terminalId, cwd || meta?.cwd || snap.selectedWorkspaceCwd || "~", title || meta?.title || "shell", slot,
       );
     },
@@ -402,8 +467,10 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       title: string,
       preferredSlot?: number | null,
       source: SidePanelOpenSource = "user",
-    ): Promise<void> {
-      if (ctx.isDisposed() || getState().selectedHostId !== hostId) return;
+    ): Promise<TerminalAttachOutcome> {
+      if (ctx.isDisposed() || getState().selectedHostId !== hostId) {
+        return { ok: false, error: "Main window host selection changed" };
+      }
       const detachedKey = `${hostId}::${terminalId}`;
       const existing = getState().terminalTabs.find(
         (t) => t.hostId === hostId && t.terminalId === terminalId,
@@ -412,7 +479,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
         detachedTerminalIds.delete(detachedKey);
         setState((s) => ({ ...s, activeTerminalTabKey: existing.key }));
         ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-        return;
+        return { ok: true };
       }
 
       // Only native allocation knows about pending creations and detached windows.
@@ -438,7 +505,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
           if (stillOwned()) {
             notifyToast(translateGlobal("terminal.attachFailed", { error: String(error) }));
           }
-          return;
+          return { ok: false, error: String(error) };
         }
       } else {
         coreSlot = preferredSlot && preferredSlot >= 1
@@ -446,7 +513,9 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
           : await orbitIpc.ensureTerminalSlot(hostId, terminalId).catch(() => null);
       }
 
-      if (!stillOwned()) return;
+      if (!stillOwned()) {
+        return { ok: false, error: "Main window host or terminal ownership changed before attachment completed" };
+      }
       detachedTerminalIds.delete(detachedKey);
       // Re-check after async IPC in case a concurrent HostChanged event already inserted this tab
       const existingAfterResolve = getState().terminalTabs.find(
@@ -455,7 +524,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       if (existingAfterResolve) {
         setState((s) => ({ ...s, activeTerminalTabKey: existingAfterResolve.key }));
         ctx.actions.openTerminalTab({ spawnIfEmpty: false, source });
-        return;
+        return { ok: true };
       }
 
       let slot: number;
@@ -489,6 +558,7 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
       if (!native && shouldDispatchLegacyAttach) {
         void orbitIpc.attachTerminal(hostId, terminalId, slot);
       }
+      return { ok: true };
     },
 
 

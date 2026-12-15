@@ -4255,6 +4255,7 @@ export interface UpsertEventTriggerRequest {
 }
 
 export interface ReattachTerminalEvent {
+  request_id?: string | null;
   host_id: string;
   terminal_id: string;
   title: string;

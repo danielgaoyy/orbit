@@ -50,6 +50,11 @@ import {
   stepXtermMatchIndex,
 } from "@/lib/xterm-search";
 import { resolveXtermTheme } from "@/lib/xterm-theme";
+import {
+  type XtermStreamController,
+  type XtermStreamState,
+  createXtermStreamController,
+} from "@/lib/xterm-subscription";
 import { createXtermWriteBatcher } from "@/lib/xterm-write-batcher";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { cn } from "@/lib/utils";
@@ -131,6 +136,11 @@ export function XtermPane({
   const [oscBlocks, setOscBlocks] = useState<readonly Osc133CommandBlock[]>([]);
   const [activeOscBlockId, setActiveOscBlockId] = useState<number | null>(null);
   const [copiedBlockOutput, setCopiedBlockOutput] = useState(false);
+  const [streamState, setStreamState] = useState<XtermStreamState>(() => ({
+    status: isTauriRuntime() ? "connecting" : "ready",
+    error: null,
+  }));
+  const streamControllerRef = useRef<XtermStreamController | null>(null);
   const copiedBlockTimerRef = useRef<number | null>(null);
 
   const findInputRef = useRef<HTMLInputElement | null>(null);
@@ -174,8 +184,9 @@ export function XtermPane({
       (orbitActions.getInputScopeEpoch() === epoch && orbitActions.getTerminalInputEpoch() === paneEpoch &&
         orbitActions.getSnapshot().selectedHostId === hostId));
   };
+  const isStreamReady = () => streamControllerRef.current?.isReady() ?? !isTauriRuntime();
   const pasteText = (term: Terminal, text: string, owns = captureOwner()) => {
-    const valid = () => termRef.current === term && owns();
+    const valid = () => termRef.current === term && owns() && isStreamReady();
     if (!valid() || !text) return;
     void pasteForReview(hostId, effectiveTerminalId || "slot:" + slot, text, valid,
       () => window.confirm(t("terminal.confirmMultiline"))).then(ok => {
@@ -185,8 +196,8 @@ export function XtermPane({
   const pasteSelection = () => {
     const term = termRef.current;
     const owns = captureOwner();
-    if (term && owns()) void pasteClipboardText(text => {
-      if (owns()) pasteText(term, text, owns);
+    if (term && owns() && isStreamReady()) void pasteClipboardText(text => {
+      if (owns() && isStreamReady()) pasteText(term, text, owns);
     });
   };
   const clearTerminal = () => {
@@ -657,56 +668,69 @@ export function XtermPane({
       writeBatcher.enqueue(chunk);
     };
 
-    let binarySubscriptionId: string | null = null;
-    let unsubscribeFallback: (() => void) | null = null;
-
-    if (isTauriRuntime()) {
-      void orbitIpc
-        .subscribeTerminalBinary(hostId, effectiveTerminalId, enqueueBinaryChunk, slot)
-        .then((subId) => {
-          if (disposed) {
-            if (subId) {
-              void orbitIpc.unsubscribeTerminalBinary(subId);
-            }
-          } else {
-            binarySubscriptionId = subId;
-          }
-        })
-        .catch(() => {
-          if (!disposed) {
-            unsubscribeFallback = orbitActions.subscribeTerminalSlot(
-              hostId,
-              slot,
-              enqueueBinaryChunk,
-            );
-          }
-        });
-    } else {
-      unsubscribeFallback = orbitActions.subscribeTerminalSlot(hostId, slot, enqueueBinaryChunk);
-    }
-
     const writeInput = (data: string) => effectiveTerminalId
       ? orbitIpc.writeTerminalInput(hostId, effectiveTerminalId, data)
       : orbitIpc.sendTerminalInputSlot(hostId, slot, data);
+
+    let unregisterPaste: (() => void) | null = null;
+    const syncPasteTarget = (ready: boolean) => {
+      if (ready && !disposed) {
+        if (!unregisterPaste) {
+          unregisterPaste = registerPasteTarget(hostId, effectiveTerminalId || "slot:" + slot, {
+            get modes() { return term.modes; },
+            paste(text) {
+              if (!streamController.isReady()) {
+                return Promise.reject(new Error("Terminal stream unavailable"));
+              }
+              const data = encodeTerminalPaste(text, term.modes.bracketedPasteMode);
+              return writeInput(data);
+            },
+          });
+        }
+      } else if (unregisterPaste) {
+        unregisterPaste();
+        unregisterPaste = null;
+      }
+    };
+
+    const streamController = createXtermStreamController({
+      isTauri: isTauriRuntime(),
+      hostId,
+      terminalId: effectiveTerminalId,
+      slot,
+      subscribeBinary: (h, tid, onChunk, s) =>
+        orbitIpc.subscribeTerminalBinary(h, tid, onChunk, s),
+      unsubscribeBinary: (subId) => orbitIpc.unsubscribeTerminalBinary(subId),
+      subscribeLegacySlot: (h, s, onChunk) =>
+        orbitActions.subscribeTerminalSlot(h, s, onChunk),
+      onChunk: enqueueBinaryChunk,
+      onStateChange: (next) => {
+        if (disposed) return;
+        syncPasteTarget(next.status === "ready");
+        setStreamState(next);
+      },
+      onReady: () => {
+        if (disposed) return;
+        syncRemoteSize(term);
+      },
+    });
+    streamControllerRef.current = streamController;
+    streamController.start();
+
     const dataDisposable = term.onData(data => {
+      if (disposed || !streamController.isReady()) return;
       void queueTerminalWrite(hostId, effectiveTerminalId || "slot:" + slot, async () => {
-        if (disposed) return false;
+        if (disposed || !streamController.isReady()) return false;
         await writeInput(data);
         return true;
       }).catch(error => {
         if (!disposed) orbitActions.showToast(t("terminal.deliveryFailed", { error: String(error) }));
       });
     });
-    const unregisterPaste = registerPasteTarget(hostId, effectiveTerminalId || "slot:" + slot, {
-      get modes() { return term.modes; },
-      paste(text) {
-        const data = encodeTerminalPaste(text, term.modes.bracketedPasteMode);
-        return writeInput(data);
-      },
-    });
     const onPaste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      if (!streamController.isReady()) return;
       pasteText(term, event.clipboardData?.getData("text/plain") ?? "");
     };
     el.addEventListener("paste", onPaste, true);
@@ -754,13 +778,11 @@ export function XtermPane({
       osc133TrackerRef.current = null;
       linkDisposable.dispose();
       el.removeEventListener("paste", onPaste, true);
-      unregisterPaste();
+      syncPasteTarget(false);
       dataDisposable.dispose();
-      unsubscribeFallback?.();
-      if (binarySubscriptionId) {
-        const subToCancel = binarySubscriptionId;
-        binarySubscriptionId = null;
-        void orbitIpc.unsubscribeTerminalBinary(subToCancel);
+      streamController.dispose();
+      if (streamControllerRef.current === streamController) {
+        streamControllerRef.current = null;
       }
       try {
         webglAddon?.dispose();
@@ -1118,6 +1140,26 @@ export function XtermPane({
       )}
 
       <div className="relative min-h-0 flex-1 overflow-hidden px-3.5 py-2.5">
+      {streamState.status === "error" && streamState.error && (
+        <div
+          role="alert"
+          data-terminal-subscription-error="true"
+          className="bg-surface-recessed/95 absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 p-4 text-center backdrop-blur-xs"
+        >
+          <div className="text-signal-danger flex max-w-md items-start gap-2 text-[13px] break-words">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" />
+            <span>{t("terminal.streamUnavailable", { error: streamState.error })}</span>
+          </div>
+          <button
+            type="button"
+            data-terminal-subscription-retry="true"
+            onClick={() => streamControllerRef.current?.retry()}
+            className="border-border bg-surface-base text-ink-primary hover:bg-accent inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium transition-colors"
+          >
+            {t("terminal.retryConnection")}
+          </button>
+        </div>
+      )}
       {findOpen && (
         <div
           role="search"
@@ -1239,7 +1281,8 @@ export function XtermPane({
             <ContextMenu.Popup className="bg-popover text-popover-foreground border-border min-w-32 rounded-lg border p-1 shadow-lg">
               {(["copy", "paste", "clear"] as const).map(action => (
                 <ContextMenu.Item key={action}
-                  className="data-highlighted:bg-accent cursor-pointer rounded px-3 py-1.5 text-[13px] outline-none"
+                  disabled={action === "paste" && streamState.status !== "ready"}
+                  className="data-highlighted:bg-accent cursor-pointer rounded px-3 py-1.5 text-[13px] outline-none data-disabled:cursor-default data-disabled:opacity-40"
                   onClick={{ copy: copySelection, paste: pasteSelection, clear: clearTerminal }[action]}>
                   {t(("shell." + action) as "shell.copy" | "shell.paste" | "shell.clear")}
                 </ContextMenu.Item>

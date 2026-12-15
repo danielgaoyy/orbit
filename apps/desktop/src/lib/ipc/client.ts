@@ -627,6 +627,8 @@ export const orbitIpc = {
     invokeNullable("open_detached_terminal_window", { hostId, terminalId, title, cwd: cwd ?? null }),
   reattachDetachedTerminal: (hostId: string, terminalId: string, title: string, cwd?: string): Promise<void> =>
     invokeVoid("reattach_detached_terminal", { hostId, terminalId, title, cwd: cwd ?? null }),
+  ackTerminalReattach: (requestId: string, ok: boolean, error?: string | null): Promise<void> =>
+    invokeTauriVoid("ack_terminal_reattach", { requestId, ok, error: error ?? null }),
   onReattachTerminal: (handler: (payload: T.ReattachTerminalEvent) => void): Promise<() => void> => listenTauri("orbit://reattach-terminal", handler),
   listSshHosts: (): Promise<T.SshHostItem[]> => invokeArray("list_ssh_hosts"),
   listExternalEditors: (): Promise<T.ExternalEditorInfo[]> =>

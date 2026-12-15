@@ -329,42 +329,182 @@ fn supervisor_task(name: &str, sid: &str) -> bool {
             .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn normalize_windows_exe_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (prefix, rest, is_unc) = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        let mut split = unc.splitn(3, '\\');
+        let host = split.next().filter(|s| !s.is_empty())?;
+        let share = split.next().filter(|s| !s.is_empty())?;
+        (
+            format!(
+                r"\\{}\{}",
+                host.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ),
+            split.next().unwrap_or(""),
+            true,
+        )
+    } else {
+        let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed);
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            (
+                format!("{}:", (bytes[0] as char).to_ascii_lowercase()),
+                &stripped[3..],
+                false,
+            )
+        } else {
+            let unc = stripped.strip_prefix(r"\\")?;
+            let mut split = unc.splitn(3, '\\');
+            let host = split.next().filter(|s| !s.is_empty())?;
+            let share = split.next().filter(|s| !s.is_empty())?;
+            (
+                format!(
+                    r"\\{}\{}",
+                    host.to_ascii_lowercase(),
+                    share.to_ascii_lowercase()
+                ),
+                split.next().unwrap_or(""),
+                true,
+            )
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(seg.to_ascii_lowercase());
+    }
+    if parts.is_empty() {
+        Some(if is_unc {
+            prefix
+        } else {
+            format!("{prefix}\\")
+        })
+    } else {
+        Some(format!("{prefix}\\{}", parts.join("\\")))
+    }
+}
+
+fn split_windows_args(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => {
+                    let mut slashes = 0usize;
+                    while i < chars.len() && chars[i] == '\\' {
+                        slashes += 1;
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == '"' {
+                        for _ in 0..(slashes / 2) {
+                            cur.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            cur.push('"');
+                        } else {
+                            in_quotes = !in_quotes;
+                        }
+                        i += 1;
+                    } else {
+                        for _ in 0..slashes {
+                            cur.push('\\');
+                        }
+                    }
+                }
+                '"' => {
+                    if in_quotes && i + 1 < chars.len() && chars[i + 1] == '"' {
+                        cur.push('"');
+                        i += 2;
+                    } else {
+                        in_quotes = !in_quotes;
+                        i += 1;
+                    }
+                }
+                c if !in_quotes && c.is_whitespace() => break,
+                c => {
+                    cur.push(c);
+                    i += 1;
+                }
+            }
+        }
+        out.push(cur);
+    }
+    out
+}
+
 fn legacy_task(xml_text: &str, installer: &str) -> bool {
-    let text = xml_text.to_ascii_lowercase();
-    let Some((_, tail)) = text.split_once("<exec>") else {
+    let Some(target) = normalize_windows_exe_path(installer) else {
         return false;
     };
-    let Some((exec, _)) = tail.split_once("</exec>") else {
+    let lower = xml_text.to_ascii_lowercase();
+    let Some(exec_start) = lower.find("<exec>") else {
         return false;
     };
+    let Some(exec_rel_end) = lower[exec_start..].find("</exec>") else {
+        return false;
+    };
+    let exec_raw = &xml_text[exec_start..exec_start + exec_rel_end];
+    let exec_lower = &lower[exec_start..exec_start + exec_rel_end];
     let field = |tag: &str| {
-        exec.split_once(&format!("<{tag}>"))
-            .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
-            .map(|(v, _)| {
-                v.trim()
-                    .replace("&quot;", "\"")
-                    .replace("&apos;", "'")
-                    .replace("&amp;", "&")
-            })
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = exec_lower.find(&open)? + open.len();
+        let rel_end = exec_lower[start..].find(&close)?;
+        Some(
+            exec_raw[start..start + rel_end]
+                .trim()
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&"),
+        )
     };
     let Some(cmd) = field("command") else {
         return false;
     };
-    if cmd.trim_matches('"').eq_ignore_ascii_case(installer) {
+    if normalize_windows_exe_path(&cmd).as_deref() == Some(target.as_str()) {
         return true;
     }
-    if !cmd.ends_with(r"\conhost.exe") && cmd != "conhost.exe" {
+    let cmd_lower = cmd
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if !cmd_lower.ends_with(r"\conhost.exe") && cmd_lower != "conhost.exe" {
         return false;
     }
     let Some(args) = field("arguments") else {
         return false;
     };
-    let Some(tail) = args.strip_prefix("--headless ") else {
-        return false;
-    };
-    let exe = quote(&installer.to_ascii_lowercase());
-    tail.strip_prefix(&exe)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+    let tokens = split_windows_args(&args);
+    tokens.len() >= 2
+        && tokens[0] == "--headless"
+        && normalize_windows_exe_path(&tokens[1]).as_deref() == Some(target.as_str())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -750,11 +890,22 @@ function Get-ScheduledTask {{
         @{{Execute='conhost.exe';Arguments='--headless "D:\Orbit App\orbit.exe" --home="D:\Other Home" daemon'}},
         @{{Execute='D:\Orbit App\orbit.exe';Arguments='daemon'}}
     )}}
+    [pscustomobject]@{{TaskPath='\';TaskName='dotseg';Principal=@{{UserId='Carol'}};Actions=@(
+        @{{Execute='conhost.exe';Arguments='--headless "D:\Orbit App\.\orbit.exe" --home "D:\Carol Home" daemon'}}
+    )}}
+    [pscustomobject]@{{TaskPath='\';TaskName='verbatim';Principal=@{{UserId='Dave'}};Actions=@(
+        @{{Execute='conhost.exe';Arguments='--headless "\\?\D:\Orbit App\orbit.exe" --home="D:\Dave Home" daemon'}}
+    )}}
+    [pscustomobject]@{{TaskPath='\';TaskName='mixed';Principal=@{{UserId='Eve'}};Actions=@(
+        @{{Execute='conhost.exe';Arguments='--headless "D:/Orbit App/sub/../orbit.exe" --home="D:\Eve Home" daemon'}}
+    )}}
 }}
 $refs = @(Install-References)
-if ($refs.Count -ne 2 -or $refs[0] -ne 'service custom (principal=Bob, home=D:\Other)' -or $refs[1] -ne 'task \nested\foreign (principal=Alice, home=D:\Other Home)') {{throw "unexpected references: $refs"}}
-if (!(Install-Reference 'D:/Orbit App/orbit.exe' 'daemon' 'task custom' 'Bob')) {{throw 'direct task'}}
+if ($refs.Count -ne 5 -or $refs[0] -ne 'service custom (principal=Bob, home=D:\Other)' -or $refs[1] -ne 'task \nested\foreign (principal=Alice, home=D:\Other Home)' -or $refs[2] -ne 'task \dotseg (principal=Carol, home=D:\Carol Home)' -or $refs[3] -ne 'task \verbatim (principal=Dave, home=D:\Dave Home)' -or $refs[4] -ne 'task \mixed (principal=Eve, home=D:\Eve Home)') {{throw "unexpected references: $refs"}}
+if (!(Install-Reference 'D:/Orbit App/./orbit.exe' 'daemon' 'task custom' 'Bob')) {{throw 'direct task'}}
+if (!(Install-Reference '\\?\D:\Orbit App\orbit.exe' 'daemon' 'task verbatim direct' 'Bob')) {{throw 'direct verbatim task'}}
 if (Install-Reference 'D:\Orbit App\orbit.exe.old' 'daemon' 'task stale' 'Bob') {{throw 'backup'}}
+if (Install-Reference 'conhost.exe' '--headless "D:\Orbit App\orbit.exe.nsisbackup.1" daemon' 'task wrapped backup' 'Bob') {{throw 'wrapped backup'}}
 "#
         );
         run(
@@ -1596,6 +1747,34 @@ mod tests {
                 .map(std::ffi::OsString::from)
                 .collect();
             assert_eq!(daemon_execution(&args), expected == "yes", "{command}");
+        }
+    }
+
+    #[test]
+    fn legacy_task_matches_normalized_wrapped_and_direct_paths() {
+        let installer = r"D:\Orbit App\orbit.exe";
+        for wrapped in [
+            r"D:\Orbit App\orbit.exe",
+            r"D:\Orbit App\.\orbit.exe",
+            r"\\?\D:\Orbit App\orbit.exe",
+            r"\\?\D:\Orbit App\sub\..\orbit.exe",
+            "D:/Orbit App/./orbit.exe",
+        ] {
+            let xml = task_xml(wrapped, r"D:\User Home", "S-1-5-21-1");
+            assert!(
+                legacy_task(&xml, installer),
+                "should match wrapped {wrapped}"
+            );
+        }
+        let direct_xml = r#"<Task><Actions><Exec><Command>\\?\D:/Orbit App/./orbit.exe</Command><Arguments>daemon</Arguments></Exec></Actions></Task>"#;
+        assert!(legacy_task(direct_xml, installer));
+        for non_match in [
+            r"D:\Orbit App\orbit.exe.old",
+            r"D:\Other\orbit.exe",
+            r"D:\Orbit App\orbit.exe.nsisbackup.1",
+        ] {
+            let xml = task_xml(non_match, r"D:\User Home", "S-1-5-21-1");
+            assert!(!legacy_task(&xml, installer), "must reject {non_match}");
         }
     }
 

@@ -79,6 +79,8 @@ export const en = {
   "terminal.reattachFailed": "Could not return terminal to the main window. {error}",
   "terminal.attachFailed": "Could not attach terminal. {error}",
   "terminal.deliveryFailed": "Terminal input failed. {error}",
+  "terminal.streamUnavailable": "Could not connect to terminal output stream. {error}",
+  "terminal.retryConnection": "Retry connection",
   "shell.install": "Add orbit CLI to PATH",
   "shell.installed": "On PATH",
   "shell.mic": "Microphone privacy settings",

@@ -81,6 +81,8 @@ export const ja: MessageDictionary = {
   "terminal.reattachFailed": "ターミナルをメインウィンドウに戻せませんでした。{error}",
   "terminal.attachFailed": "ターミナルに接続できませんでした。 {error}",
   "terminal.deliveryFailed": "ターミナルへの入力に失敗しました。{error}",
+  "terminal.streamUnavailable": "ターミナル出力ストリームに接続できませんでした。{error}",
+  "terminal.retryConnection": "再接続",
   "shell.install": "orbit CLI を PATH に追加",
   "shell.installed": "PATH に追加済み",
   "shell.mic": "マイクのプライバシー設定",

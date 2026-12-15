@@ -32,7 +32,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
   const cancelByEntryId = new Map<string, () => void>();
   const sideQuestionWarmThrottleAt = new Map<string, number>();
-  const inFlightSideHydrations = new Set<string>();
+  const pendingHistory = new Map<string, { cwd: string }>();
 
   function resolveSideTarget(
     scopeOverride?: string,
@@ -305,9 +305,12 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       const conn = resolved.hostCard.connection_state;
       if (conn !== "online_direct" && conn !== "online_relay") return;
 
-      const dedupeKey = `${resolved.scope}::${resolved.cwd}`;
-      if (inFlightSideHydrations.has(dedupeKey)) return;
-      inFlightSideHydrations.add(dedupeKey);
+      const { scope, cwd } = resolved;
+      if (pendingHistory.get(scope)?.cwd === cwd) return;
+      const read = { cwd };
+      pendingHistory.set(scope, read);
+      const initialEntries = resolved.snap.sideQuestionsByScope[scope];
+      const initialMeta = resolved.snap.sideQuestionMetaByScope[scope];
       try {
         const thread = await orbitIpc.getSideQuestionThread(
           resolved.hostId,
@@ -315,6 +318,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           resolved.cwd,
           resolved.threadKey,
         );
+        if (pendingHistory.get(scope) !== read) return;
         // Legacy daemon safety: an older daemon ignores `thread_key` and returns the shared
         // single-thread scope (`agent:<aid>` without `::<threadKey>`). Never overwrite an
         // isolated tab with entries from an un-keyed legacy thread.
@@ -324,33 +328,38 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           thread.scope_key.endsWith(`::${resolved.threadKey}`);
         const effectiveThread = matchesRequestedThread ? thread : null;
         setState((s) => {
-          const existingEntries = s.sideQuestionsByScope[resolved.scope] ?? [];
-          const localOnlyEntries = existingEntries.filter(
-            (e) => e.status === "streaming" || e.status === "error",
-          );
-          let mergedEntries = existingEntries;
+          let entries = s.sideQuestionsByScope[scope] ?? [];
           if (effectiveThread) {
-            const serverEntries = effectiveThread.entries.map(sideEntryViewToEntry);
-            const serverIds = new Set(serverEntries.map((e) => e.id));
-            mergedEntries = [
-              ...serverEntries,
-              ...localOnlyEntries.filter((e) => !serverIds.has(e.id)),
-            ];
+            const byId = new Map<string, SideQuestionEntry>();
+            for (const entry of effectiveThread.entries) {
+              byId.set(entry.entry_id, sideEntryViewToEntry(entry));
+            }
+            // Preserve any turn updated while the history read was in flight.
+            const original = entries === initialEntries ? null : new Set(initialEntries);
+            for (const entry of entries) {
+              const changed = original && !original.has(entry);
+              const local = entry.status === "streaming" || entry.status === "error";
+              if (changed || cancelByEntryId.has(entry.id) || (local && !byId.has(entry.id))) {
+                byId.set(entry.id, entry);
+              }
+            }
+            entries = [...byId.values()];
           }
-          const prevMeta = s.sideQuestionMetaByScope[resolved.scope];
+          const prevMeta = s.sideQuestionMetaByScope[scope];
+          const keepMeta = prevMeta?.hydrated && prevMeta !== initialMeta;
           return {
             ...s,
             ...(effectiveThread
               ? {
                   sideQuestionsByScope: {
                     ...s.sideQuestionsByScope,
-                    [resolved.scope]: mergedEntries,
+                    [scope]: entries,
                   },
                 }
               : {}),
             sideQuestionMetaByScope: {
               ...s.sideQuestionMetaByScope,
-              [resolved.scope]: effectiveThread
+              [scope]: effectiveThread && !keepMeta
                 ? {
                     sideThreadId: effectiveThread.side_thread_id,
                     strategy: effectiveThread.strategy,
@@ -383,7 +392,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       } catch {
         // Best-effort hydration on open/switch.
       } finally {
-        inFlightSideHydrations.delete(dedupeKey);
+        if (pendingHistory.get(scope) === read) pendingHistory.delete(scope);
       }
     },
 
@@ -591,6 +600,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
     ): Promise<void> {
       const resolved = resolveSideTarget(scopeOverride, targetOverride);
       const scope = resolved.scope;
+      pendingHistory.delete(scope);
       cancelStreamingInScope(scope);
       if (resolved.hostId && resolved.hostCard?.supports_rich_side_sessions) {
         await orbitIpc

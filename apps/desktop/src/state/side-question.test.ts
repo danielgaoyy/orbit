@@ -138,3 +138,53 @@ it("refresh interrupts an acknowledged stream once and retains its partial answe
   assert.equal(entry.answer, "partial");
   assert.equal(cancel.mock.callCount(), 1);
 });
+
+function history(id: string): NonNullable<Awaited<ReturnType<typeof orbitIpc.getSideQuestionThread>>> {
+  return {
+    scope_key: "agent:a1::t1", side_thread_id: id, cwd: target.cwd,
+    strategy: "context_snapshot", warm: false, provider: "claude_code",
+    synced_parent_seq: 10, parent_latest_seq: 11, updated_at_ms: 123,
+    entries: [{
+      entry_id: id, seq: 1, question: "previous", answer: "saved", provider: "claude_code",
+      provider_label: "Claude", status: "done", strategy: "context_snapshot",
+      synced_parent_seq: 10, created_at_ms: 100, updated_at_ms: 123,
+    }],
+  };
+}
+
+it("ignores a history read that returns after clearing and allows an immediate reopen", async (t) => {
+  const store = setup();
+  let resolve!: (value: ReturnType<typeof history>) => void;
+  const first = new Promise<ReturnType<typeof history>>((done) => { resolve = done; });
+  let calls = 0;
+  t.mock.method(orbitIpc, "getSideQuestionThread", async () => ++calls === 1 ? first : history("new"));
+  t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  const pending = store.hydrateSideQuestionThread(scope, target);
+  await store.resetSideQuestionThread(true, scope, target);
+  await store.hydrateSideQuestionThread(scope, target);
+  resolve(history("cleared"));
+  await pending;
+  assert.equal(store.getState().sideQuestionMetaByScope[scope].sideThreadId, "new");
+  assert.deepEqual(store.getState().sideQuestionsByScope[scope].map((e) => e.id), ["new"]);
+});
+
+it("loads prior history without losing a turn completed after the read started", async (t) => {
+  const store = setup();
+  let resolve!: (value: ReturnType<typeof history>) => void;
+  const first = new Promise<ReturnType<typeof history>>((done) => { resolve = done; });
+  t.mock.method(orbitIpc, "getSideQuestionThread", () => first);
+  const emit = mockStream(t);
+  const pending = store.hydrateSideQuestionThread(scope, target);
+  await store.submit();
+  emit({
+    kind: "session_meta", request_id: "req", scope_key: "agent:a1::t1", side_thread_id: "current",
+    entry_id: store.getState().sideQuestionsByScope[scope][0].id, strategy: "context_snapshot",
+    synced_parent_seq: 32, parent_latest_seq: 33, cache_eligible: false, effective_provider: "claude_code",
+  });
+  emit({ kind: "done", request_id: "req", full_text: "current answer", error: null,
+    blocks: [{ kind: "paragraph", spans: [] }] });
+  resolve(history("old"));
+  await pending;
+  assert.deepEqual(store.getState().sideQuestionsByScope[scope].map((e) => e.answer), ["saved", "current answer"]);
+  assert.equal(store.getState().sideQuestionMetaByScope[scope].syncedParentSeq, 32);
+});

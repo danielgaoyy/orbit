@@ -1651,3 +1651,17 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 263–301、911–949 | 标签目标和中断按钮 |
 
 原实现分别收到 done 与 req，期望 cancelled 与 null。修改后 Desktop TypeScript、侧提问 4 项通过。服务端历史回填和本地提交并发另验。
+
+## 接手批次八十 · 侧提问历史与前台回答并发
+
+历史查询按线程追踪当前读取，同目录重复请求共用一次查询。重置使旧请求失效，旧请求退出时无法删除新请求登记。合并历史时以服务端顺序为基础，保留读取期间新增或更新的回答、活跃流和已更新的会话进度。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `cc72f644fa385280dc750a45d63a68b7cfcca008` | 292–390、583–611 | 旧读取集合与无条件回填 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `88e6172ec46009734b5b6b38fa0ea2c54a225b5b` | 303–398、596–608 | 读取身份、合并规则与清空边界 |
+| `apps/desktop/src/state/side-question.test.ts` | `c6d6d6c69fb3f4bcf3058b850f3053799e17fa65` | 142–190 | 先清空再重开及先完成再回填 |
+| `apps/desktop/src/state/store-types.ts` | `1b751553fe068c0532fd4d5a3ac057b031ed5203` | 410–470 | 回答和元数据的可选字段 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 42–60、2158–2188 | Provider 与富文本片段 |
+
+修改前重新打开看到 cleared，另一用例丢失 current answer。修改后侧提问 6 项通过，保留旧 daemon 忽略线程键的兼容处理。独立预热的回包顺序仍需验证。

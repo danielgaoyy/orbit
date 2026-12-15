@@ -262,7 +262,7 @@ jobs:
     name: Windows Rust Check, Tests & Tauri Desktop Build
     needs: detect-changes
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"

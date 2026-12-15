@@ -1802,3 +1802,48 @@ fn pending_attribution_preserve_on_exit_retains_state_on_write_failure() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reattach_prefers_exact_dispatch_and_keeps_persisted_order_on_ties() {
+    let deferred = |id: &str| super::PersistedDeferredPrompt {
+        message_id: id.into(),
+        turn_id: format!("turn-{id}"),
+        priority: super::DeferredPromptPriority::Queue,
+        prompt: format!("body-{id}"),
+        origin: PromptOrigin::Human,
+        behavior: orbit_protocol::ActiveTurnBehavior::Queue,
+        message_ids: vec![format!("source-{id}")],
+    };
+    let record = |id: &str, seq| orbit_shim::DispatchedPromptRecord {
+        message_id: id.into(),
+        turn_id: Some(format!("turn-{id}")),
+        dispatched_after_seq: seq,
+    };
+    let empty = std::collections::HashSet::new();
+    let mut seen = PromptMessageIdDeduper::default();
+    let mut queue = std::collections::VecDeque::new();
+    let mut router = super::hydrate_persisted_deferred_prompts(
+        &[deferred("b"), deferred("a")],
+        &[record("c", 5), record("a", 5), record("b", 8)],
+        &[record("b", 5)],
+        &empty,
+        &empty,
+        None,
+        5,
+        1,
+        9,
+        &mut seen,
+        &mut None,
+        &mut Default::default(),
+        &mut queue,
+    );
+    assert!(queue.is_empty());
+    let first = router.pop_ready_at_boot(5).expect("exact dispatch");
+    assert_eq!(first.turn_id, "turn-b");
+    assert_eq!(first.prompt, "body-b");
+    assert_eq!(first.message_ids, ["source-b"]);
+    assert_eq!(router.pop_ready_at_boot(5).expect("a").turn_id, "turn-a");
+    assert_eq!(router.pop_ready_at_boot(5).expect("c").turn_id, "turn-c");
+    assert!(!router.has_pending_turns());
+    assert!(seen.contains(Some("c")));
+}

@@ -62,7 +62,7 @@ CI enforces documentation hygiene via [`scripts/check-docs-index.sh`](../scripts
 | [`docs/engineering/testing-and-ci.md`](engineering/testing-and-ci.md) | `.github/workflows/**`, `crates/orbit-cli/tests/**`, `scripts/windows-release-smoke.ps1`, `apps/desktop/scripts/smoke-*.mjs` | CI/Release parallel matrix, Windows CI & release smoke gates, E2E pitfall regressions, Chrome CDP smoke suite, and mobile test gates |
 | [`docs/engineering/refactor/HANDOFF.zh-CN.md`](engineering/refactor/HANDOFF.zh-CN.md) | `refactor/orbit-slimdown` | Temporary branch handoff and verification status |
 | [`docs/engineering/refactor/PLAN.zh-CN.md`](engineering/refactor/PLAN.zh-CN.md) | `refactor/orbit-slimdown` | Refactor scope, sequence, and acceptance criteria |
-| [`docs/engineering/refactor/PROGRESS.zh-CN.md`](engineering/refactor/PROGRESS.zh-CN.md) | `refactor/orbit-slimdown` | Refactor source review ledger and per-batch test results |
+| [`docs/engineering/refactor/PROGRESS.zh-CN.md`](engineering/refactor/PROGRESS.zh-CN.md) | `refactor/orbit-slimdown` | Review ledger, [coverage calculator](engineering/refactor/coverage.py), per-batch tests and [Linux samples](engineering/refactor/evidence/) |
 | [`deploy/README.md`](../deploy/README.md) | `deploy/**`, `crates/orbit-relay/**` | Self-hosted zero-knowledge Relay (Cloudflare Tunnel / TCP) and host service setup |
 
 ---

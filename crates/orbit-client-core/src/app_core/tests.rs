@@ -25621,3 +25621,33 @@ fn checked_attachment_exhaustion_preserves_detached_bindings_and_pending_creatio
     assert!(h.pending_slot_create_by_slot.contains_key(&1));
     assert!(out.try_recv().is_err());
 }
+
+#[test]
+fn reconnect_preserves_full_slots_and_pending_creation() {
+    for pending in [false, true] {
+        let (core, host, _out) = setup_connected_git_test_core();
+        let _subscriber = core.subscribe_terminal_binary(&host, "extra");
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(&host).expect("host");
+        let request = Uuid::new_v4();
+        if pending {
+            h.begin_pending_slot_create(1, request, true);
+        }
+        for slot in (if pending { 2 } else { 1 })..=250 {
+            h.slot_terminal_ids.insert(slot, format!("existing-{slot}"));
+        }
+        let before = h.slot_terminal_ids.clone();
+        let attaches = core.collect_reconnect_terminal_attaches(&host, h, 2, &[]);
+        assert_eq!(h.slot_terminal_ids, before);
+        assert_eq!(attaches.len(), before.len());
+        assert!(
+            attaches
+                .iter()
+                .all(|(_, slot, tid)| before.get(slot) == Some(tid))
+        );
+        if pending {
+            assert!(h.pending_slot_create_by_req.contains_key(&request));
+            assert!(!h.pending_slot_attach_by_slot.contains_key(&1));
+        }
+    }
+}

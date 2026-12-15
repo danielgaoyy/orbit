@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn allocate_free_terminal_slot(h: &HostMemoryState) -> Option<u8> {
+    (1u8..=250u8).find(|s| {
+        !h.slot_terminal_ids.contains_key(s)
+            && !h.pending_slot_create_by_slot.contains_key(s)
+            && !h.pending_slot_attach_by_slot.contains_key(s)
+            && !h.blocked_terminal_slots.contains(s)
+            && !h.suppressed_legacy_temp_slots.contains_key(s)
+    })
+}
+
 impl OrbitAppCore {
     /// Success means the live transport accepted the frame. There is no PTY acknowledgement.
     pub async fn write_terminal_input_checked(
@@ -459,9 +469,10 @@ impl OrbitAppCore {
                 .values()
                 .any(|mapped| mapped.as_str() == tid.as_str());
             if !already_mapped {
-                let slot = (1u8..=250u8)
-                    .find(|s| !h.slot_terminal_ids.contains_key(s))
-                    .unwrap_or(1u8);
+                let Some(slot) = allocate_free_terminal_slot(h) else {
+                    tracing::warn!(%host_id, terminal_id = %tid, "Skipping reconnect attachment: no available terminal slot");
+                    continue;
+                };
                 h.slot_terminal_ids.insert(slot, tid);
             }
         }
@@ -533,15 +544,7 @@ impl OrbitAppCore {
                 }
                 existing_slot
             } else {
-                let slot = (1u8..=250u8)
-                    .find(|s| {
-                        !h.slot_terminal_ids.contains_key(s)
-                            && !h.pending_slot_create_by_slot.contains_key(s)
-                            && !h.pending_slot_attach_by_slot.contains_key(s)
-                            && !h.blocked_terminal_slots.contains(s)
-                            && !h.suppressed_legacy_temp_slots.contains_key(s)
-                    })
-                    .ok_or("no available terminal slot")?;
+                let slot = allocate_free_terminal_slot(h).ok_or("no available terminal slot")?;
                 let req_id = Uuid::new_v4();
                 h.emulator_slot_mut(slot).clear();
                 h.pending_slot_frames.remove(&slot);

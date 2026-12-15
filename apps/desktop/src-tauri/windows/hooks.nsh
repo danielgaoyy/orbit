@@ -3,9 +3,6 @@
 ; $INSTDIR\orbit.exe aside instead of failing with "Error opening file for writing"
 ; or killing active agent sessions. Never touches protected updater txbackup files.
 
-!ifndef StrStr_INCLUDED
-  ${StrStr}
-!endif
 !ifndef UnStrStr_INCLUDED
   ${UnStrStr}
 !endif
@@ -114,8 +111,28 @@ FunctionEnd
   Pop $R9
   Pop $R8
   StrCmp $R9 "0" 0 _orbit_postinstall_verify_failed
-  ${StrStr} $R7 $R8 "${VERSION}"
-  StrCmp $R7 "" _orbit_postinstall_verify_failed _orbit_postinstall_verify_ok
+  _orbit_postinstall_trim_left:
+  StrCpy $R7 $R8 1 0
+  StrCmp $R7 " " _orbit_postinstall_strip_left
+  StrCmp $R7 "$\t" _orbit_postinstall_strip_left
+  StrCmp $R7 "$\r" _orbit_postinstall_strip_left
+  StrCmp $R7 "$\n" _orbit_postinstall_strip_left
+  Goto _orbit_postinstall_trim_right
+  _orbit_postinstall_strip_left:
+  StrCpy $R8 $R8 "" 1
+  Goto _orbit_postinstall_trim_left
+  _orbit_postinstall_trim_right:
+  StrCpy $R7 $R8 1 -1
+  StrCmp $R7 " " _orbit_postinstall_strip_right
+  StrCmp $R7 "$\t" _orbit_postinstall_strip_right
+  StrCmp $R7 "$\r" _orbit_postinstall_strip_right
+  StrCmp $R7 "$\n" _orbit_postinstall_strip_right
+  Goto _orbit_postinstall_compare
+  _orbit_postinstall_strip_right:
+  StrCpy $R8 $R8 -1
+  Goto _orbit_postinstall_trim_right
+  _orbit_postinstall_compare:
+  StrCmp $R8 "orbit ${VERSION}" _orbit_postinstall_verify_ok _orbit_postinstall_verify_failed
 
   _orbit_postinstall_verify_failed:
     DetailPrint "Orbit: Post-install verification of $INSTDIR\orbit.exe failed (expected version ${VERSION}, exit=$R9, output=$R8). Restoring previous sidecar."
@@ -186,6 +203,8 @@ FunctionEnd
         Pop $R7
         Pop $R6
         StrCmp $R7 "0" 0 _orbit_preuninstall_cleanup_abort
+        ${UnStrStr} $R5 $R6 '"install_dir_refs_remaining":false'
+        StrCmp $R5 "" _orbit_preuninstall_cleanup_abort
         ${UnStrStr} $R5 $R6 '"scm_matches_install_dir":false'
         StrCmp $R5 "" _orbit_preuninstall_cleanup_abort
         ${UnStrStr} $R5 $R6 '"task_names":[]'

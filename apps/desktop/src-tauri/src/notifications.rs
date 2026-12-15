@@ -251,7 +251,7 @@ pub fn escape_applescript_string(input: &str) -> String {
         .replace(['\n', '\r'], " ")
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn escape_xml_text(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -281,7 +281,7 @@ pub fn parse_windows_toast_activation(arg: Option<&str>) -> ParsedNotificationAc
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn build_windows_toast_xml_with_actions(
     title: &str,
     body: &str,
@@ -312,7 +312,7 @@ pub fn build_windows_toast_xml_with_actions(
     )
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn build_windows_toast_xml(title: &str, body: &str, icon_path: Option<&Path>) -> String {
     let xml_title = escape_xml_text(title);
     let xml_body = escape_xml_text(body);

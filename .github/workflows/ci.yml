@@ -278,6 +278,12 @@ jobs:
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
       - uses: actions/checkout@v4
         if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
+      - name: Windows release smoke self-test (powershell.exe)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/windows-release-smoke.ps1 -SelfTest
+      - name: Windows release smoke self-test (pwsh)
+        if: needs.detect-changes.outputs.windows_rust == 'true' && needs.detect-changes.outputs.release_bump_push != 'true'
+        run: pwsh -NoProfile -NonInteractive -File scripts/windows-release-smoke.ps1 -SelfTest
       - uses: actions/setup-node@v4
         if: (needs.detect-changes.outputs.windows_rust == 'true' || needs.detect-changes.outputs.windows_frontend == 'true') && needs.detect-changes.outputs.release_bump_push != 'true'
         with:

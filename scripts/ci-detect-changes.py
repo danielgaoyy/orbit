@@ -62,6 +62,7 @@ WINDOWS_RELEASE_COUPLED_FILES = {
     "scripts/verify-release-artifacts.sh",
     "scripts/windows-sign.ps1",
     "scripts/windows-release-smoke.ps1",
+    "scripts/windows-daemon-roles.txt",
     "scripts/check-windows-guards.mjs",
     "deploy/install.ps1",
     "apps/desktop/package.json",

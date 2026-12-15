@@ -17,6 +17,7 @@ fn parse_status(raw: &[u8]) -> anyhow::Result<serde_json::Value> {
         "has_live_daemon",
         "is_dev",
         "scm_matches_install_dir",
+        "install_dir_refs_remaining",
         "requires_elevation_for_install_dir",
     ] {
         anyhow::ensure!(
@@ -31,7 +32,27 @@ fn parse_status(raw: &[u8]) -> anyhow::Result<serde_json::Value> {
             .is_some_and(|names| names.iter().all(|v| v.is_string())),
         "invalid lifecycle tasks"
     );
+    let refs = value["install_dir_refs"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing install directory references"))?;
+    anyhow::ensure!(
+        refs.iter()
+            .all(|entry| entry.as_str().is_some_and(|s| !s.is_empty()))
+            && value["install_dir_ref_count"].as_u64() == Some(refs.len() as u64)
+            && value["install_dir_refs_remaining"] == !refs.is_empty(),
+        "inconsistent install directory references"
+    );
     Ok(value)
+}
+
+fn verify_uninstall_status(raw: &[u8]) -> anyhow::Result<()> {
+    let status = parse_status(raw)?;
+    anyhow::ensure!(
+        status["install_dir_refs_remaining"] == false,
+        "Cannot remove orbit.exe. Ask each listed owner to migrate or remove these registrations for the indicated home, then retry uninstall: {}",
+        status["install_dir_refs"]
+    );
+    Ok(())
 }
 
 fn quote(arg: &str) -> String {
@@ -691,6 +712,9 @@ pub(super) mod native {
                 }
             }
         }
+        if action == "uninstall-cleanup" {
+            verify_uninstall_status(&invoke("status", "", "")?)?;
+        }
         Ok(())
     }
 
@@ -715,6 +739,22 @@ foreach ($verb in @('up','down','status','restart','windows-lifecycle')) {{
  if (Same-Home ("daemon "+$verb) $false) {{throw 'management action'}}
 }}
 if (!(Same-Home 'daemon' $false)) {{throw 'default task'}}
+$env:ORBIT_INSTALL='D:\Orbit App\orbit.exe'
+function Get-CimInstance {{
+    [pscustomobject]@{{Name='custom';StartName='Bob';PathName='"D:\Orbit App\orbit.exe" --home D:\Other service-run daemon'}}
+    [pscustomobject]@{{Name='different';StartName='Bob';PathName='D:\Other\orbit.exe daemon'}}
+}}
+function Get-ScheduledTask {{
+    [pscustomobject]@{{TaskPath='\nested\';TaskName='foreign';Principal=@{{UserId='Alice'}};Actions=@(
+        @{{Execute='D:\Other\orbit.exe';Arguments='daemon'}},
+        @{{Execute='conhost.exe';Arguments='--headless "D:\Orbit App\orbit.exe" --home="D:\Other Home" daemon'}},
+        @{{Execute='D:\Orbit App\orbit.exe';Arguments='daemon'}}
+    )}}
+}}
+$refs = @(Install-References)
+if ($refs.Count -ne 2 -or $refs[0] -ne 'service custom (principal=Bob, home=D:\Other)' -or $refs[1] -ne 'task \nested\foreign (principal=Alice, home=D:\Other Home)') {{throw "unexpected references: $refs"}}
+if (!(Install-Reference 'D:/Orbit App/orbit.exe' 'daemon' 'task custom' 'Bob')) {{throw 'direct task'}}
+if (Install-Reference 'D:\Orbit App\orbit.exe.old' 'daemon' 'task stale' 'Bob') {{throw 'backup'}}
 "#
         );
         run(
@@ -1525,14 +1565,38 @@ mod tests {
     use super::*;
     #[test]
     fn lifecycle_json_and_elevation_error() -> anyhow::Result<()> {
-        let raw = br#"{"has_supervisor":true,"has_live_daemon":false,"is_dev":false,"scm_matches_install_dir":true,"requires_elevation_for_install_dir":true,"task_names":["OrbitDaemon"]}"#;
-        let status = parse_status(raw)?;
+        let raw = br#"{"has_supervisor":true,"has_live_daemon":false,"is_dev":false,"scm_matches_install_dir":true,"install_dir_refs_remaining":true,"install_dir_ref_count":1,"install_dir_refs":["service custom (principal=Bob, home=other)"],"requires_elevation_for_install_dir":true,"task_names":["OrbitDaemon"]}"#;
+        let mut status = parse_status(raw)?;
+        let error = verify_uninstall_status(raw).expect_err("foreign registration");
+        assert!(
+            error
+                .to_string()
+                .contains("service custom (principal=Bob, home=other)")
+        );
+        status["install_dir_refs_remaining"] = false.into();
+        assert!(verify_uninstall_status(&serde_json::to_vec(&status)?).is_err());
+        status["install_dir_refs"] = serde_json::json!([]);
+        status["install_dir_ref_count"] = 0.into();
+        status["scm_matches_install_dir"] = false.into();
+        verify_uninstall_status(&serde_json::to_vec(&status)?)?;
         assert_eq!(status["task_names"][0], "OrbitDaemon");
         assert!(parse_status(br#"{"has_supervisor":"false"}"#).is_err());
         let error = anyhow::Error::new(ElevationRequiredError).context("migration");
         assert!(error.is::<ElevationRequiredError>());
         assert!(!anyhow::anyhow!("access denied").is::<ElevationRequiredError>());
         Ok(())
+    }
+
+    #[test]
+    fn shared_daemon_execution_grammar() {
+        for case in include_str!("../../../../scripts/windows-daemon-roles.txt").lines() {
+            let (expected, command) = case.split_once(' ').expect("role fixture");
+            let args: Vec<_> = command
+                .split_ascii_whitespace()
+                .map(std::ffi::OsString::from)
+                .collect();
+            assert_eq!(daemon_execution(&args), expected == "yes", "{command}");
+        }
     }
 
     #[test]

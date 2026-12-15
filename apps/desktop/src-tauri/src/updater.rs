@@ -1903,20 +1903,20 @@ function Test-OrbitDaemonExecutionCommand([string]$CommandLine) {{
   $daemon = $false
   $service = $false
   while ($i -lt $tokens.Count) {{
-    $flag = $tokens[$i].ToLowerInvariant()
+    $flag = $tokens[$i]
     $i++
-    if ($flag -eq '--home' -or $flag -eq '--server' -or $flag -eq '--log-level') {{
+    if ($flag -ceq '--home' -or $flag -ceq '--server') {{
       if ($i -ge $tokens.Count) {{ return $false }}
       $i++
-    }} elseif ($flag -eq '--json' -or $flag -eq '--via-relay' -or $flag -eq '-v' -or $flag -eq '--verbose') {{
+    }} elseif ($flag -ceq '--json' -or $flag -ceq '--via-relay') {{
       continue
-    }} elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=') -or $flag.StartsWith('--log-level=')) {{
+    }} elseif ($flag.StartsWith('--home=') -or $flag.StartsWith('--server=')) {{
       continue
-    }} elseif ($flag -eq 'service-run' -and -not $service -and -not $daemon) {{
+    }} elseif ($flag -ceq 'service-run' -and -not $service -and -not $daemon) {{
       $service = $true
-    }} elseif ($flag -eq 'daemon' -and -not $daemon) {{
+    }} elseif ($flag -ceq 'daemon' -and -not $daemon) {{
       $daemon = $true
-    }} elseif ($daemon -and -not $service -and ($flag -eq '--listen' -or $flag -eq '--serve-web' -or $flag -eq '--relay')) {{
+    }} elseif ($daemon -and -not $service -and ($flag -ceq '--listen' -or $flag -ceq '--serve-web' -or $flag -ceq '--relay')) {{
       if ($i -ge $tokens.Count) {{ return $false }}
       $i++
     }} elseif ($daemon -and -not $service -and ($flag.StartsWith('--listen=') -or $flag.StartsWith('--serve-web=') -or $flag.StartsWith('--relay='))) {{
@@ -2031,12 +2031,18 @@ function Test-InstalledSidecarValid([string]$SidecarPath, [string]$ExpectedVer) 
     if ($item.Length -le 0) {{
       return [pscustomobject]@{{ Valid = $false; Reason = "bundled orbit.exe is empty (0 bytes)" }}
     }}
-    $verOut = (& $SidecarPath --version 2>&1) -join "`n"
-    $verCode = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    try {{
+      $ErrorActionPreference = 'Continue'
+      $verOut = (& $SidecarPath --version 2>&1 | ForEach-Object {{ "$_" }}) -join "`n"
+      $verCode = $LASTEXITCODE
+    }} finally {{
+      $ErrorActionPreference = $prevEap
+    }}
     if ($verCode -ne 0) {{
       return [pscustomobject]@{{ Valid = $false; Reason = "bundled orbit.exe --version exited with code $verCode" }}
     }}
-    if (-not $verOut.Contains($ExpectedVer)) {{
+    if (-not ($verOut.Trim() -match ('(?i)^orbit\s+' + [regex]::Escape($ExpectedVer) + '$'))) {{
       return [pscustomobject]@{{ Valid = $false; Reason = ("bundled orbit.exe reported '" + $verOut.Trim() + "' instead of expected v$ExpectedVer") }}
     }}
     return [pscustomobject]@{{ Valid = $true; Reason = '' }}
@@ -2140,8 +2146,15 @@ function Get-WindowsLifecycleStatus([string]$CliPath) {{
     return $null
   }}
   try {{
-    $statusOut = (& $CliPath --home $OrbitHome daemon windows-lifecycle status --install-dir $InstDir 2>$null) -join "`n"
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($statusOut)) {{
+    $prevEap = $ErrorActionPreference
+    try {{
+      $ErrorActionPreference = 'Continue'
+      $statusOut = (& $CliPath --home $OrbitHome daemon windows-lifecycle status --install-dir $InstDir 2>$null) -join "`n"
+      $statusCode = $LASTEXITCODE
+    }} finally {{
+      $ErrorActionPreference = $prevEap
+    }}
+    if ($statusCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($statusOut)) {{
       $parsed = $statusOut | ConvertFrom-Json
       if ($null -ne $parsed -and
           $parsed.PSObject.Properties['has_supervisor'] -and
@@ -2160,8 +2173,15 @@ function Test-IsWindowsDevDaemon([string]$CliPath, $LifecycleStatus) {{
   }}
   if (-not [string]::IsNullOrWhiteSpace($CliPath) -and (Test-Path -LiteralPath $CliPath)) {{
     try {{
-      $devOut = (& $CliPath --home $OrbitHome daemon windows-lifecycle dev-check 2>$null) -join "`n"
-      if ($LASTEXITCODE -eq 0) {{
+      $prevEap = $ErrorActionPreference
+      try {{
+        $ErrorActionPreference = 'Continue'
+        $devOut = (& $CliPath --home $OrbitHome daemon windows-lifecycle dev-check 2>$null) -join "`n"
+        $devCode = $LASTEXITCODE
+      }} finally {{
+        $ErrorActionPreference = $prevEap
+      }}
+      if ($devCode -eq 0) {{
         if ($devOut -match '(?i)^\s*(true|dev)\s*$' -or $devOut -match '(?i)"is_dev"\s*:\s*true' -or $devOut -match '(?i)[\\/]target[\\/]debug[\\/]') {{
           return $true
         }}
@@ -2300,8 +2320,14 @@ if ($exitCode -eq 0 -or $exitCode -eq 3010) {{
     $lifecycleStatus = Get-WindowsLifecycleStatus $newSidecar
     if (-not (Test-IsWindowsDevDaemon $newSidecar $lifecycleStatus)) {{
       try {{
-        $migrateOut = (& $newSidecar --home $OrbitHome daemon windows-lifecycle migrate --install-dir $InstDir 2>&1) -join '; '
-        $migrateCode = $LASTEXITCODE
+        $prevEap = $ErrorActionPreference
+        try {{
+          $ErrorActionPreference = 'Continue'
+          $migrateOut = (& $newSidecar --home $OrbitHome daemon windows-lifecycle migrate --install-dir $InstDir 2>&1 | ForEach-Object {{ "$_" }}) -join '; '
+          $migrateCode = $LASTEXITCODE
+        }} finally {{
+          $ErrorActionPreference = $prevEap
+        }}
         if ($migrateCode -ne 0) {{
           if ($migrateCode -eq 5) {{
             $warn = "Administrator privileges are required to migrate the registered Orbit Windows service (orbit-daemon). Run `"$newSidecar`" --home `"$OrbitHome`" daemon windows-lifecycle migrate --install-dir `"$InstDir`" from an elevated Administrator terminal."
@@ -2332,8 +2358,14 @@ if ($exitCode -eq 0 -or $exitCode -eq 3010) {{
         $postLifecycle = Get-WindowsLifecycleStatus $dst
         if ($null -eq $postLifecycle) {{ $postLifecycle = $lifecycleStatus }}
         if (Test-HasOrbitSupervisorOrDaemon $dst $postLifecycle) {{
-          $upOut = (& $dst --home $OrbitHome daemon up 2>&1) -join '; '
-          $upCode = $LASTEXITCODE
+          $prevEap = $ErrorActionPreference
+          try {{
+            $ErrorActionPreference = 'Continue'
+            $upOut = (& $dst --home $OrbitHome daemon up 2>&1 | ForEach-Object {{ "$_" }}) -join '; '
+            $upCode = $LASTEXITCODE
+          }} finally {{
+            $ErrorActionPreference = $prevEap
+          }}
           if ($upCode -ne 0) {{
             $warn = "orbit daemon up exited with code $upCode"
             if (-not [string]::IsNullOrWhiteSpace($upOut)) {{ $warn = "$warn ($upOut)" }}
@@ -3309,7 +3341,7 @@ pub fn parse_windows_dev_check_output(stdout: &str) -> Option<bool> {
 /// Evaluates whether a Windows relaunch leaves a live matching Desktop process able to
 /// run startup transaction verification. Even exit code `0` must fail unless another live
 /// matching Desktop instance actually took ownership (preventing stuck `verifying` states).
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 pub fn windows_relaunch_has_live_verifier(
     launched_exited: bool,
     exit_code: Option<i32>,
@@ -3400,8 +3432,7 @@ fn is_conhost_exe_token(token: &str) -> bool {
 
 /// Token-based CLI grammar matcher matching `crates/orbit-cli/src/service/windows.rs:daemon_execution`.
 /// Skips a leading `orbit`/`conhost` executable token and optional `--headless <orbit.exe>` wrapper,
-/// consumes recognized global options (`--home`, `--server`, `--log-level`, `--json`, `--via-relay`,
-/// `-v`, `--verbose`), requires exact `daemon` or `service-run daemon` execution role, allows
+/// consumes recognized global options (`--home`, `--server`, `--json`, `--via-relay`), requires exact `daemon` or `service-run daemon` execution role, allows
 /// daemon runtime options (`--listen`, `--serve-web`, `--relay`), and rejects ALL management verbs
 /// (`up`, `down`, `status`, `restart`, `windows-lifecycle`, etc.) regardless of intervening flags.
 #[cfg(any(target_os = "windows", test))]
@@ -3448,17 +3479,15 @@ pub fn is_daemon_role_command_line(cmdline: &str) -> bool {
     let mut service = false;
     let mut iter = tokens[idx..].iter();
     while let Some(arg) = iter.next() {
-        let lower = arg.to_ascii_lowercase();
-        match lower.as_str() {
-            "--home" | "--server" | "--log-level" => {
+        let flag = arg.as_str();
+        match flag {
+            "--home" | "--server" => {
                 if iter.next().is_none() {
                     return false;
                 }
             }
-            "--json" | "--via-relay" | "-v" | "--verbose" => {}
-            _ if lower.starts_with("--home=")
-                || lower.starts_with("--server=")
-                || lower.starts_with("--log-level=") => {}
+            "--json" | "--via-relay" => {}
+            _ if flag.starts_with("--home=") || flag.starts_with("--server=") => {}
             "service-run" if !service && !daemon => service = true,
             "daemon" if !daemon => daemon = true,
             "--listen" | "--serve-web" | "--relay" if daemon && !service => {
@@ -3468,9 +3497,9 @@ pub fn is_daemon_role_command_line(cmdline: &str) -> bool {
             }
             _ if daemon
                 && !service
-                && (lower.starts_with("--listen=")
-                    || lower.starts_with("--serve-web=")
-                    || lower.starts_with("--relay=")) => {}
+                && (flag.starts_with("--listen=")
+                    || flag.starts_with("--serve-web=")
+                    || flag.starts_with("--relay=")) => {}
             _ => return false,
         }
     }
@@ -5203,6 +5232,84 @@ mod tests {
                 && !nsis_script.contains("orbit daemon down"),
             "SCM elevation recovery must never advise ordinary 'orbit daemon up --service' or 'orbit daemon down'"
         );
+        let normalized = nsis_script
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for key in ["ver", "status", "dev", "migrate", "up"] {
+            assert!(normalized.contains(&format!("$prevEap = $ErrorActionPreference\ntry {{\n$ErrorActionPreference = 'Continue'\n${key}Out = (& ")));
+            assert!(normalized.contains(&format!(
+                "${key}Code = $LASTEXITCODE\n}} finally {{\n$ErrorActionPreference = $prevEap\n}}"
+            )));
+        }
+        assert!(normalized.contains(r#"$migrateOut = (& $newSidecar --home $OrbitHome daemon windows-lifecycle migrate --install-dir $InstDir 2>&1 | ForEach-Object { "$_" }) -join '; '"#));
+        assert!(normalized.contains(
+            r"($verOut.Trim() -match ('(?i)^orbit\s+' + [regex]::Escape($ExpectedVer) + '$'))"
+        ));
+        #[cfg(windows)]
+        {
+            let matcher = normalized
+                .lines()
+                .find(|line| line.starts_with("if (-not ($verOut.Trim()"))
+                .expect("version check");
+            let test = format!(
+                r#"$ExpectedVer='0.15.28'
+foreach ($verOut in @('orbit 0.15.280','orbit 0.15.28-rc.1','orbit 0.15.28')) {{
+  $accepted = $true
+  {matcher} $accepted = $false }}
+  if ($accepted -ne ($verOut -eq 'orbit 0.15.28')) {{ throw $verOut }}
+}}"#
+            );
+            assert!(
+                Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &test])
+                    .status()
+                    .expect("version matcher")
+                    .success()
+            );
+            // Exercise the real migration branch and serializer against native stderr.
+            let writer = &normalized[normalized
+                .find("function Write-UpdateState")
+                .expect("writer")
+                ..normalized
+                    .find("function Test-InstalledSidecarValid")
+                    .expect("end writer")];
+            let branch = normalized
+                .split_once("if (-not (Test-IsWindowsDevDaemon $newSidecar $lifecycleStatus)) {\n")
+                .expect("migration branch")
+                .1
+                .split_once("try {\n$binDir =")
+                .expect("end migration")
+                .0;
+            let probe = format!(
+                r#"$ErrorActionPreference = 'Stop'
+{writer}
+$syncWarnings = @()
+$OrbitHome = 'D:\Custom Orbit Home'
+$InstDir = 'C:\Orbit App'
+$StateFile = [IO.Path]::GetTempFileName()
+$newSidecar = "$StateFile.cmd"
+try {{
+  [IO.File]::WriteAllText($newSidecar, "@echo ORBIT_ELEVATION_REQUIRED 1>&2`r`n@exit /b 5`r`n")
+  {branch}
+  Write-UpdateState 'verifying' 'test'
+  $saved = [IO.File]::ReadAllText($StateFile) | ConvertFrom-Json
+  $expected = 'Run "' + $newSidecar + '" --home "D:\Custom Orbit Home" daemon windows-lifecycle migrate --install-dir "C:\Orbit App" from an elevated Administrator terminal.'
+  if (!$saved.migration_warning.Contains($expected) -or $ErrorActionPreference -ne 'Stop') {{ throw 'lost migration warning' }}
+}} finally {{
+  [IO.File]::Delete($newSidecar)
+  [IO.File]::Delete($StateFile)
+}}"#
+            );
+            assert!(
+                Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &probe])
+                    .status()
+                    .expect("migration probe")
+                    .success()
+            );
+        }
         assert!(nsis_script.contains("$migrateCode = $LASTEXITCODE"));
         assert!(nsis_script.contains("$upCode = $LASTEXITCODE"));
         assert!(nsis_script.contains("--home $OrbitHome daemon up"));
@@ -5510,20 +5617,30 @@ if ($ok) {{ throw 'Expected Relaunch-OrbitDesktop to return $false on immediate 
 
     #[test]
     fn windows_daemon_role_cli_grammar_rejects_intervening_global_flag_management_commands() {
+        const CASES: &str = include_str!("../../../../scripts/windows-daemon-roles.txt");
+        for case in CASES.lines() {
+            let (expected, cmd) = case.split_once(' ').expect("role fixture");
+            assert_eq!(is_daemon_role_command_line(cmd), expected == "yes", "{cmd}");
+            assert_eq!(
+                windows_supervisor_config_matches_daemon_role(cmd),
+                expected == "yes",
+                "{cmd}"
+            );
+        }
         // Positive fixtures: exact daemon / service-run daemon execution commands.
         let positive_cmds = [
             "orbit daemon",
             r"orbit daemon --listen 127.0.0.1:6868",
             r"orbit --home C:\x daemon --listen 127.0.0.1:6868",
-            r#"orbit --home "C:\Users\Alice\Orbit Home" --json -v daemon --listen=127.0.0.1:6868 --relay wss://r.example --serve-web "C:\Program Files\Orbit\web""#,
+            r#"orbit --home "C:\Users\Alice\Orbit Home" --json daemon --listen=127.0.0.1:6868 --relay wss://r.example --serve-web "C:\Program Files\Orbit\web""#,
             r#"orbit --headless "C:\bin\orbit.exe" daemon"#,
             r#"conhost.exe --headless "C:\bin\orbit.exe" --home "C:\Users\Alice\.orbit" daemon"#,
             r#"--headless "C:\bin\orbit.exe" --home "C:\Users\Alice\.orbit" daemon"#,
             r#""C:\ProgramData\Orbit\bin\orbit.exe" --home "C:\Users\Alice\.orbit" service-run daemon"#,
             r"orbit service-run daemon",
             r"orbit --home C:\x service-run --json daemon",
-            r"orbit --log-level debug --via-relay daemon",
-            r"orbit --log-level=info --server=ws://127.0.0.1:6868 daemon --relay=wss://relay.example",
+            r"orbit --via-relay daemon",
+            r"orbit --server=ws://127.0.0.1:6868 daemon --relay=wss://relay.example",
         ];
         for cmd in positive_cmds {
             assert!(
@@ -5617,6 +5734,13 @@ if ($ok) {{ throw 'Expected Relaunch-OrbitDesktop to return $false on immediate 
             let helpers = &script[..helper_end];
             let ps_test = format!(
                 r#"{helpers}
+foreach ($case in @'
+{CASES}
+'@ -split '\r?\n') {{
+  if (!$case) {{ continue }}
+  $expected, $cmd = $case -split ' ',2
+  if ((Test-SupervisorTextMatchesDaemonRole $cmd) -ne ($expected -eq 'yes')) {{ throw $cmd }}
+}}
 $positives = @(
   'orbit daemon',
   'orbit daemon --listen 127.0.0.1:6868',

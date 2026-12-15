@@ -397,3 +397,21 @@ Actor 继续负责重接、RPC 编号预留、写入和异常回退。启动参�
 | 4096 / 4096 | 25925.259 / 26936.569 / 27572.502 | 3159.401 / 3629.617 / 3860.708 |
 
 冻结文本基线按路径与 blob 去重后已核 35,259 / 1,400,817 行，1,696 份中 12 份完整、87 份部分。后续继续逐个核对跨 Provider 的开放片段与平台链路。
+
+## 第三个合入里程碑与接手批次十三 · 子代理完成状态
+
+PR #266 的 10 项已运行检查通过，两项 iOS 和一项 Android 按变更范围跳过。合入点 `0bffb107` 与被测 `89d2226d` 共享代码树。该里程碑本机四线程 workspace 复跑 1,832 通过、1 失败、10 忽略。编排场景 17 首次失败，单测复跑六次后仍需解释第一次失败。
+
+在同一模拟 Provider 上为首轮启动和远端读取之间加入可控延时。观察者在序号 2 读到启动 Idle，在后续时间线看到失败轮次已结束的回复和序号 5 的 Error，旧实现误发 finished。修复会在时间线出现更新的非 Idle 状态时推迟完成判断。原有队列门槛、历史补查范围及无基线同级订阅行为保留。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `1dd0e81d3a1afdbd3b37273e8adff28cc799a0a9` | 1–1095、1611–1844、2709–2849 | 注册与恢复、本机和远端观察、通知和完成判断 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `694b108fb1fb70483df20a1ad18960d86d8147f7` | 1–25、163–519、523–711 | 等待观察路径、本机和远端数据读取 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 1937–1990 | 首轮发送与启动窗口 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `956dfe7c15bec8838860cc21c69e2712366f82c0` | 2810–2917 | 本机内联等待、跨主机失败与恢复 |
+| `crates/orbit-daemon/src/finish_subscriptions.rs` | `3aad214e085c04e0f088ab473f5e029889bd8df8` | 393–411、919–966、1687–1841、2709–2932 | Idle 快照与时间线状态顺序、回归 |
+| `crates/orbit-daemon/src/tools/wait_barrier.rs` | `0a60cd9d2412ff5bd96e20f97bed8d5e5ef81a1e` | 588–665 | barrier 共用时间线判定 |
+
+- 回归先在旧判定失败，修复后 32 项 daemon 定向测试通过。使用同一组临时延时重放场景 17，先收到一次 errored，重发后收到一次 finished。诊断延时和输出仅用于对照。本机四线程编排套件 19 项通过，Pitfall 23 项和 Workspace Sync 8 项通过。严格 workspace Clippy 通过。
+- 涉及本机完成观察、Fleet 远端观察与等待工具。仍需核对剩余通知正文、重试与各平台展示。完整验证状态见本里程碑 PR。

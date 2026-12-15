@@ -406,6 +406,7 @@ impl FinishSubscriptionManager {
             sub.min_settled_seq,
             saw_running_or_perm,
             is_recovery || sub.require_parent_owner,
+            ag.latest_seq,
         )
     }
 
@@ -932,6 +933,7 @@ impl FinishSubscriptionManager {
                                                     sub.min_settled_seq,
                                                     saw_running,
                                                     false,
+                                                    child.latest_seq,
                                                 )
                                             })
                                         } else if saw_running {
@@ -944,7 +946,8 @@ impl FinishSubscriptionManager {
                                             )
                                             .await
                                             .is_some_and(|events| {
-                                                timeline_has_completed_latest_turn(&events)
+                                                !idle_snapshot_superseded(&events, child.latest_seq)
+                                                    && timeline_has_completed_latest_turn(&events)
                                             })
                                         } else {
                                             false
@@ -1681,7 +1684,22 @@ async fn recv_delivery_ack(
     }
 }
 
-pub(crate) fn timeline_has_completed_latest_turn(events: &[TimelineEvent]) -> bool {
+fn latest_status(events: &[TimelineEvent]) -> Option<(u64, &AgentStatus)> {
+    events.iter().rev().find_map(|e| match &e.payload {
+        TimelinePayload::StatusChanged { status } => Some((e.seq, status)),
+        _ => None,
+    })
+}
+
+// The summary and the timeline are separate reads. A final assistant message may
+// belong to a turn that started and failed after we observed startup Idle.
+fn idle_snapshot_superseded(events: &[TimelineEvent], snapshot_latest_seq: u64) -> bool {
+    latest_status(events).is_some_and(|(seq, status)| {
+        seq > snapshot_latest_seq && !matches!(status, AgentStatus::Idle)
+    })
+}
+
+fn timeline_has_completed_latest_turn(events: &[TimelineEvent]) -> bool {
     let last_prompt_seq = events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. } => Some(e.seq),
         _ => None,
@@ -1718,7 +1736,11 @@ pub(crate) fn timeline_ready_for_idle_settlement(
     min_settled_seq: Option<u64>,
     saw_active: bool,
     allow_unbaselined_completed: bool,
+    snapshot_latest_seq: u64,
 ) -> bool {
+    if idle_snapshot_superseded(events, snapshot_latest_seq) {
+        return false;
+    }
     let latest_prompt = events.iter().rev().find_map(|e| match &e.payload {
         TimelinePayload::UserPrompt { .. } => Some((e.seq, false)),
         TimelinePayload::AgentMessage {
@@ -1780,10 +1802,7 @@ pub(crate) fn timeline_ready_for_terminal_settlement(
     });
     let last_prompt_seq = latest_prompt.map(|(s, _)| s);
     let latest_prompt_queued = matches!(latest_prompt, Some((_, true)));
-    let last_status_event = events.iter().rev().find_map(|e| match &e.payload {
-        TimelinePayload::StatusChanged { status } => Some((e.seq, status)),
-        _ => None,
-    });
+    let last_status_event = latest_status(events);
     // Torn-read guard: if the timeline already contains a newer non-terminal `StatusChanged`
     // beyond `snapshot_latest_seq`, the `Error`/`Closed` snapshot was already superseded.
     if let Some((status_seq, status)) = last_status_event
@@ -2688,6 +2707,68 @@ mod tests {
     }
 
     #[test]
+    fn idle_snapshot_cannot_settle_a_later_failed_turn() {
+        let event = |seq, payload| TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: "child".into(),
+            turn_id: Some("t1".into()),
+            timestamp: Utc::now(),
+            payload,
+        };
+        // ListAgents saw startup Idle at 2. The separate tail read includes the failure.
+        let mut tail = vec![
+            event(
+                3,
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Running {
+                        turn_id: "t1".into(),
+                    },
+                },
+            ),
+            event(
+                4,
+                TimelinePayload::AssistantMessage {
+                    item_id: "reply".into(),
+                    text: "partial output".into(),
+                    streaming: false,
+                },
+            ),
+        ];
+        assert!(!timeline_ready_for_idle_settlement(
+            &tail, None, false, true, 2
+        ));
+        tail.push(event(
+            5,
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Error {
+                    message: "failed".into(),
+                    recoverable: true,
+                },
+            },
+        ));
+        assert!(!timeline_ready_for_idle_settlement(
+            &tail, None, false, true, 2
+        ));
+        assert!(!timeline_ready_for_idle_settlement(
+            &tail,
+            Some(1),
+            true,
+            false,
+            2
+        ));
+        tail.push(event(
+            6,
+            TimelinePayload::StatusChanged {
+                status: AgentStatus::Idle,
+            },
+        ));
+        assert!(timeline_ready_for_idle_settlement(
+            &tail, None, false, true, 2
+        ));
+    }
+
+    #[test]
     fn timeline_settlement_predicates_enforce_baseline_for_error_closed_and_queued_turns() {
         let mk = |seq: u64, payload: TimelinePayload| TimelineEvent {
             seq,
@@ -2828,7 +2909,8 @@ mod tests {
             &[old_reply_99.clone(), queued_101],
             Some(100),
             true,
-            true
+            true,
+            101
         ));
         let dispatched_101 = mk_msg(101, AgentMessageDeliveryStatus::Dispatched);
         let new_reply_103 = mk(
@@ -2843,7 +2925,8 @@ mod tests {
             &[old_reply_99, dispatched_101, new_reply_103],
             Some(100),
             false,
-            false
+            false,
+            103
         ));
     }
 }

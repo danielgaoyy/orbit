@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod mutation_replies;
 pub(super) mod responses;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -83,6 +84,18 @@ pub(super) fn resolve_repo_rel_request_path(req_path: &str, repo_prefix: Option<
     } else {
         format!("{norm_prefix}/{norm_req}")
     }
+}
+
+fn remaining_status_paths(status: &GitStatusSnapshot) -> Vec<RemainingGitStatusPath> {
+    status
+        .files
+        .iter()
+        .map(|file| RemainingGitStatusPath {
+            norm_path: normalize_git_rel_path(&file.path),
+            staged: file.staged,
+            is_dir_summary: file.path.ends_with('/'),
+        })
+        .collect()
 }
 
 /// Match a requested Git diff `(req_path, slot_staged)` against post-mutation porcelain status

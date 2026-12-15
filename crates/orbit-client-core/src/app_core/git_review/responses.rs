@@ -61,15 +61,7 @@ impl GitInboundEffects {
             return;
         }
 
-        let remaining: Vec<_> = status
-            .files
-            .iter()
-            .map(|file| RemainingGitStatusPath {
-                norm_path: normalize_git_rel_path(&file.path),
-                staged: file.staged,
-                is_dir_summary: file.path.ends_with('/'),
-            })
-            .collect();
+        let remaining = remaining_status_paths(status);
         let mut seen = HashSet::new();
         for req in invalidated {
             let still_present = match (req.path.as_deref(), status.repo_prefix.as_deref()) {
@@ -455,15 +447,7 @@ impl GitInboundEffects {
 
                     let mut should_redispatch = true;
                     if let Some(ref eff_status) = authoritative_status {
-                        let remaining: Vec<RemainingGitStatusPath> = eff_status
-                            .files
-                            .iter()
-                            .map(|f| RemainingGitStatusPath {
-                                norm_path: normalize_git_rel_path(&f.path),
-                                staged: f.staged,
-                                is_dir_summary: f.path.ends_with('/'),
-                            })
-                            .collect();
+                        let remaining = remaining_status_paths(eff_status);
                         let eff_prefix = eff_status
                             .repo_prefix
                             .as_deref()

@@ -29,6 +29,7 @@ use crate::driver::{
 mod catalog;
 mod launch;
 mod settings;
+mod stream;
 mod tools;
 mod usage;
 
@@ -37,122 +38,13 @@ use launch::{
 };
 pub use launch::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files, spawn_pi_session};
 use settings::{PiSettingEffect, apply_settled_pi_field};
+use stream::PiStreamSegmentState;
 use tools::map_pi_tool_detail;
 use usage::PiTurnUsageAccumulator;
 
 pub use catalog::{
     fallback_pi_models, parse_pi_list_models_output, pi_thinking_level, probe_pi_models,
 };
-
-#[derive(Default)]
-struct PiStreamSegmentState {
-    turn_tag: String,
-    step_seq: u64,
-    active_msg_id: Option<String>,
-    active_thought_id: Option<String>,
-    msg_accum: HashMap<String, String>,
-    thought_accum: HashMap<String, String>,
-    emitted_text_in_message: bool,
-    reattach_guard: crate::driver::ReattachSegmentGuard,
-    deferred_open_segments: crate::driver::DeferredOpenSegments,
-    current_frame_seq: Option<u64>,
-}
-
-impl PiStreamSegmentState {
-    fn reset_for_turn(&mut self, turn_id: &str) {
-        self.reset_for_turn_with_step(turn_id, 0);
-    }
-
-    fn reset_for_turn_with_step(&mut self, turn_id: &str, step_seq: u64) {
-        self.turn_tag = turn_id.to_string();
-        self.step_seq = step_seq;
-        self.active_msg_id = None;
-        self.active_thought_id = None;
-        self.msg_accum.clear();
-        self.thought_accum.clear();
-        self.emitted_text_in_message = false;
-        self.reattach_guard.clear();
-        self.deferred_open_segments.clear();
-    }
-
-    fn clear_active_thought(&mut self) {
-        if let Some(tid) = self.active_thought_id.take() {
-            self.thought_accum.remove(&tid);
-        }
-    }
-
-    async fn finalize_active_message(&mut self, evt_tx: &mpsc::Sender<DriverEvent>) {
-        if let Some(mid) = self.active_msg_id.take() {
-            let (effective_mid, is_reconcile) = self.reattach_guard.resolve_replay_item_id(&mid);
-            if let Some(text) = self.msg_accum.remove(&effective_mid) {
-                let _ = evt_tx
-                    .send(DriverEvent::AssistantText {
-                        item_id: effective_mid,
-                        text,
-                        streaming: is_reconcile,
-                    })
-                    .await;
-            }
-        }
-    }
-
-    async fn finalize_all_messages(&mut self, evt_tx: &mpsc::Sender<DriverEvent>) {
-        self.active_msg_id = None;
-        self.active_thought_id = None;
-        self.thought_accum.clear();
-        self.deferred_open_segments.clear();
-        for (mid, text) in self.msg_accum.drain() {
-            let keep_open = mid.ends_with("__reconcile_replay");
-            let _ = evt_tx
-                .send(DriverEvent::AssistantText {
-                    item_id: mid,
-                    text,
-                    streaming: keep_open,
-                })
-                .await;
-        }
-    }
-
-    fn hydrate_turn_open_segments(
-        &mut self,
-        turn_id: &str,
-        boot_seq: u64,
-        historical_open_segments: &mut HashMap<String, Vec<crate::driver::PersistedOpenSegment>>,
-    ) {
-        let Some(open_segs) = historical_open_segments.remove(turn_id) else {
-            return;
-        };
-        let implicit_prefix = format!("pi_msg_{turn_id}_");
-        for seg in open_segs {
-            if seg.item_id.is_empty() {
-                continue;
-            }
-            if seg.covered_through_shim_seq > 0 {
-                self.reattach_guard.insert_provenance(
-                    seg.item_id.clone(),
-                    crate::driver::OpenSegmentReattachProvenance {
-                        covered_through_shim_seq: seg.covered_through_shim_seq,
-                        first_source_shim_seq: seg.effective_first_seq(),
-                        has_legacy_unsequenced: false,
-                        ambiguous_ring_evicted_legacy: false,
-                    },
-                );
-            }
-            if seg.effective_first_seq() > boot_seq {
-                self.deferred_open_segments.insert(seg.item_id, seg.text);
-                continue;
-            }
-            self.msg_accum.insert(seg.item_id.clone(), seg.text);
-            self.emitted_text_in_message = true;
-            if let Some(suffix) = seg.item_id.strip_prefix(&implicit_prefix)
-                && let Ok(n) = suffix.parse::<u64>()
-            {
-                self.step_seq = self.step_seq.max(n);
-                self.active_msg_id = Some(seg.item_id.clone());
-            }
-        }
-    }
-}
 
 struct PendingExtensionRequest {
     rpc_id: String,
@@ -200,24 +92,6 @@ async fn build_pi_prompt_command_async(
         obj["images"] = Value::Array(images);
     }
     obj.to_string()
-}
-
-fn extract_assistant_message_text(msg: &Value) -> Option<String> {
-    if let Some(s) = msg.get("content").and_then(Value::as_str)
-        && !s.is_empty()
-    {
-        return Some(s.to_string());
-    }
-    let blocks = msg.get("content").and_then(Value::as_array)?;
-    let mut combined = String::new();
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) == Some("text")
-            && let Some(t) = block.get("text").and_then(Value::as_str)
-        {
-            combined.push_str(t);
-        }
-    }
-    (!combined.is_empty()).then_some(combined)
 }
 
 async fn cancel_pending_ext_reqs(
@@ -617,15 +491,10 @@ async fn run_pi_actor_with_readiness(
     } else {
         None
     };
-    let mut seg_state = if let Some(ref tid) = active_turn_id {
-        PiStreamSegmentState {
-            turn_tag: tid.clone(),
-            step_seq: cfg.persisted_turn_step_seq,
-            ..PiStreamSegmentState::default()
-        }
-    } else {
-        PiStreamSegmentState::default()
-    };
+    let mut seg_state = PiStreamSegmentState::default();
+    if let Some(ref tid) = active_turn_id {
+        seg_state.reset_for_turn_with_step(tid, cfg.persisted_turn_step_seq);
+    }
     if is_reattached {
         let reattach_boot_seq = crate::driver::resolve_reattach_replay_bounds(
             is_reattached,
@@ -634,29 +503,10 @@ async fn run_pi_actor_with_readiness(
             shim.attach_ack_seq().unwrap_or(0),
         )
         .0;
-        for (mid, text) in &cfg.persisted_open_assistant_segments {
-            if !mid.is_empty() {
-                let prov = cfg
-                    .persisted_reattach_state
-                    .open_segment_provenance
-                    .get(mid);
-                let is_ambig = prov.is_some_and(|p| p.ambiguous_ring_evicted_legacy);
-                let first_seq = prov.map(|p| p.effective_first_seq()).unwrap_or(0);
-                if !is_ambig && first_seq > reattach_boot_seq {
-                    seg_state
-                        .deferred_open_segments
-                        .insert(mid.clone(), text.clone());
-                    continue;
-                }
-                if !is_ambig {
-                    seg_state.msg_accum.insert(mid.clone(), text.clone());
-                }
-                seg_state.active_msg_id = Some(mid.clone());
-                seg_state.emitted_text_in_message = true;
-            }
-        }
-        seg_state.reattach_guard = crate::driver::ReattachSegmentGuard::new(
+        seg_state.hydrate_live_open_segments(
+            &cfg.persisted_open_assistant_segments,
             &cfg.persisted_reattach_state.open_segment_provenance,
+            reattach_boot_seq,
         );
     }
 
@@ -1731,39 +1581,20 @@ async fn handle_pi_stdout_line(
         }
         "message_start" => {
             if val.pointer("/message/role").and_then(Value::as_str) == Some("assistant") {
-                state.seg_state.emitted_text_in_message = false;
+                state.seg_state.start_message();
             }
         }
         "message_update" => {
-            handle_pi_message_update(&val, &mut state.seg_state, &state.evt_tx).await;
+            state
+                .seg_state
+                .handle_message_update(&val, &state.evt_tx)
+                .await;
         }
         "message_end" => {
             if let Some(msg) = val.get("message")
                 && msg.get("role").and_then(Value::as_str) == Some("assistant")
             {
-                if !state.seg_state.emitted_text_in_message
-                    && let Some(text) = extract_assistant_message_text(msg)
-                {
-                    let turn_tag = if state.seg_state.turn_tag.is_empty() {
-                        "init".to_string()
-                    } else {
-                        state.seg_state.turn_tag.clone()
-                    };
-                    state.seg_state.step_seq += 1;
-                    let mid = format!("pi_msg_{turn_tag}_{}", state.seg_state.step_seq);
-                    let _ = state
-                        .evt_tx
-                        .send(DriverEvent::AssistantText {
-                            item_id: mid,
-                            text,
-                            streaming: false,
-                        })
-                        .await;
-                } else {
-                    state.seg_state.finalize_active_message(&state.evt_tx).await;
-                }
-                state.seg_state.clear_active_thought();
-                state.seg_state.emitted_text_in_message = false;
+                state.seg_state.finish_message(msg, &state.evt_tx).await;
                 if !state.core.active_turn_is_historical_recovery
                     && state.turn_usage.record_message(msg)
                 {
@@ -1978,130 +1809,6 @@ async fn handle_pi_stdout_line(
         _ => {}
     }
     true
-}
-
-async fn handle_pi_message_update(
-    val: &Value,
-    seg_state: &mut PiStreamSegmentState,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-) {
-    let ev = val.get("assistantMessageEvent").unwrap_or(val);
-    let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
-    let turn_tag = if seg_state.turn_tag.is_empty() {
-        "init".to_string()
-    } else {
-        seg_state.turn_tag.clone()
-    };
-
-    match kind {
-        "text_delta" | "text_start" => {
-            let chunk = ev.get("delta").and_then(Value::as_str).unwrap_or("");
-            if chunk.is_empty() {
-                return;
-            }
-            seg_state.clear_active_thought();
-            seg_state.emitted_text_in_message = true;
-            let mid = if let Some(ref cur) = seg_state.active_msg_id {
-                cur.clone()
-            } else {
-                seg_state.step_seq += 1;
-                let id = format!("pi_msg_{turn_tag}_{}", seg_state.step_seq);
-                seg_state.active_msg_id = Some(id.clone());
-                id
-            };
-            let (effective_mid, _) = seg_state.reattach_guard.resolve_replay_item_id(&mid);
-            let deferred_preload = seg_state.deferred_open_segments.take(&effective_mid);
-            let entry = seg_state
-                .msg_accum
-                .entry(effective_mid.clone())
-                .or_default();
-            if let Some(preloaded_text) = deferred_preload
-                && preloaded_text.len() > entry.len()
-            {
-                *entry = preloaded_text;
-            }
-            if !seg_state.reattach_guard.apply_chunk(
-                &mid,
-                entry,
-                chunk,
-                seg_state.current_frame_seq,
-            ) {
-                return;
-            }
-            let _ = evt_tx
-                .send(DriverEvent::AssistantText {
-                    item_id: effective_mid,
-                    text: entry.clone(),
-                    streaming: true,
-                })
-                .await;
-        }
-        "text_end" => {
-            if seg_state.active_msg_id.is_some() {
-                seg_state.finalize_active_message(evt_tx).await;
-            } else if let Some(content) = ev
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                seg_state.emitted_text_in_message = true;
-                seg_state.step_seq += 1;
-                let mid = format!("pi_msg_{turn_tag}_{}", seg_state.step_seq);
-                let _ = evt_tx
-                    .send(DriverEvent::AssistantText {
-                        item_id: mid,
-                        text: content.to_string(),
-                        streaming: false,
-                    })
-                    .await;
-            }
-        }
-        "thinking_delta" | "thinking_start" => {
-            let chunk = ev.get("delta").and_then(Value::as_str).unwrap_or("");
-            if chunk.is_empty() {
-                return;
-            }
-            seg_state.finalize_active_message(evt_tx).await;
-            let tid = if let Some(ref cur) = seg_state.active_thought_id {
-                cur.clone()
-            } else {
-                seg_state.step_seq += 1;
-                let id = format!("pi_th_{turn_tag}_{}", seg_state.step_seq);
-                seg_state.active_thought_id = Some(id.clone());
-                id
-            };
-            let entry = seg_state.thought_accum.entry(tid.clone()).or_default();
-            entry.push_str(chunk);
-            let _ = evt_tx
-                .send(DriverEvent::ThinkingText {
-                    item_id: tid,
-                    text: entry.clone(),
-                })
-                .await;
-        }
-        "thinking_end" => {
-            seg_state.clear_active_thought();
-        }
-        "error" => {
-            let msg = ev
-                .get("error")
-                .and_then(|e| {
-                    e.as_str()
-                        .or_else(|| e.get("errorMessage").and_then(Value::as_str))
-                        .or_else(|| e.get("message").and_then(Value::as_str))
-                })
-                .or_else(|| ev.get("reason").and_then(Value::as_str))
-                .unwrap_or("Pi model stream error")
-                .to_string();
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "warning".into(),
-                    message: msg,
-                })
-                .await;
-        }
-        _ => {}
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

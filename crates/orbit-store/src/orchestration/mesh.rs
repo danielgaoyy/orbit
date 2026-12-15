@@ -90,6 +90,17 @@ impl StoredMeshToken {
     }
 }
 
+const SELECT_CONNECTED_HOST: &str = "SELECT
+     registration_id, host_id, label, daemon_pubkey_b64, direct_endpoints_json, relay_url,
+     enabled, created_at, updated_at, pairing_secret, ssh_alias, remote_daemon_port,
+     mesh_id, token_id, cached_hostname, cached_providers_json, updated_at_ms
+     FROM connected_hosts";
+
+const SELECT_MESH_TOKEN: &str = "SELECT
+     token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json, created_at,
+     expires_at, revoked_at, last_used_at
+     FROM mesh_tokens";
+
 impl OrbitStore {
     // --- Daemon-to-Daemon Connected Hosts (Scoped by mesh_id) ---
 
@@ -153,13 +164,7 @@ impl OrbitStore {
 
     pub fn list_connected_hosts(&self) -> Result<Vec<StoredConnectedHost>, StoreError> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
-                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
-                    cached_providers_json, updated_at_ms
-             FROM connected_hosts ORDER BY created_at ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!("{SELECT_CONNECTED_HOST} ORDER BY created_at ASC"))?;
         let rows = stmt.query_map([], map_connected_host_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -169,13 +174,9 @@ impl OrbitStore {
         mesh_id: &str,
     ) -> Result<Vec<StoredConnectedHost>, StoreError> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
-                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
-                    cached_providers_json, updated_at_ms
-             FROM connected_hosts WHERE mesh_id = ?1 ORDER BY created_at ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_CONNECTED_HOST} WHERE mesh_id = ?1 ORDER BY created_at ASC"
+        ))?;
         let rows = stmt.query_map(params![mesh_id], map_connected_host_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -203,11 +204,7 @@ impl OrbitStore {
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
         let conn = self.read_conn()?;
         conn.query_row(
-            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
-                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
-                    cached_providers_json, updated_at_ms
-             FROM connected_hosts WHERE registration_id = ?1",
+            &format!("{SELECT_CONNECTED_HOST} WHERE registration_id = ?1"),
             params![registration_id],
             map_connected_host_row,
         )
@@ -221,11 +218,7 @@ impl OrbitStore {
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
         let conn = self.read_conn()?;
         conn.query_row(
-            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
-                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
-                    cached_providers_json, updated_at_ms
-             FROM connected_hosts WHERE host_id = ?1 LIMIT 1",
+            &format!("{SELECT_CONNECTED_HOST} WHERE host_id = ?1 LIMIT 1"),
             params![host_id],
             map_connected_host_row,
         )
@@ -240,11 +233,7 @@ impl OrbitStore {
     ) -> Result<Option<StoredConnectedHost>, StoreError> {
         let conn = self.read_conn()?;
         conn.query_row(
-            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
-                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
-                    cached_providers_json, updated_at_ms
-             FROM connected_hosts WHERE mesh_id = ?1 AND host_id = ?2 LIMIT 1",
+            &format!("{SELECT_CONNECTED_HOST} WHERE mesh_id = ?1 AND host_id = ?2 LIMIT 1"),
             params![mesh_id, host_id],
             map_connected_host_row,
         )
@@ -390,19 +379,14 @@ impl OrbitStore {
     ) -> Result<Vec<StoredMeshToken>, StoreError> {
         let conn = self.read_conn()?;
         if let Some(mid) = mesh_id {
-            let mut stmt = conn.prepare(
-                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
-                        created_at, expires_at, revoked_at, last_used_at
-                 FROM mesh_tokens WHERE mesh_id = ?1 ORDER BY created_at DESC",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "{SELECT_MESH_TOKEN} WHERE mesh_id = ?1 ORDER BY created_at DESC"
+            ))?;
             let rows = stmt.query_map(params![mid], map_mesh_token_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         } else {
-            let mut stmt = conn.prepare(
-                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
-                        created_at, expires_at, revoked_at, last_used_at
-                 FROM mesh_tokens ORDER BY created_at DESC",
-            )?;
+            let mut stmt =
+                conn.prepare(&format!("{SELECT_MESH_TOKEN} ORDER BY created_at DESC"))?;
             let rows = stmt.query_map([], map_mesh_token_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         }
@@ -413,11 +397,9 @@ impl OrbitStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredMeshToken>, StoreError> {
         let conn = self.read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
-                    created_at, expires_at, revoked_at, last_used_at
-             FROM mesh_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{SELECT_MESH_TOKEN} WHERE revoked_at IS NULL ORDER BY created_at DESC"
+        ))?;
         let rows = stmt.query_map([], map_mesh_token_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -459,9 +441,7 @@ impl OrbitStore {
         let conn = self.read_conn()?;
         let row: Option<StoredMeshToken> = conn
             .query_row(
-                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
-                        created_at, expires_at, revoked_at, last_used_at
-                 FROM mesh_tokens WHERE token_id = ?1",
+                &format!("{SELECT_MESH_TOKEN} WHERE token_id = ?1"),
                 params![token_id],
                 map_mesh_token_row,
             )

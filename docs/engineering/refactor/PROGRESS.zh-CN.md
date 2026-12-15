@@ -2256,3 +2256,17 @@ Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、
 | `crates/orbit-store/src/orchestration/mesh/tests.rs` | `5916103a33ab06542bc9d6b260fc24dc6d2997d3` | 1–268 | 缓存竞争和作用域、删除时间及计划作用域往返 |
 
 Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测试仅去掉一层缩进。Store 124 项全部通过。五条主机查询和四条令牌查询中的重复列清单待收敛。
+
+## 接手批次一百一十六 · 统一网格查询的列顺序
+
+五处读取登记、四处读取网格令牌，按各自的行映射共享一份查询前缀。使用 Store 里的常量与 format! 写法。条件和排序保持在调用点，仍由 SQLite 参数传入标识，过期清理仍仅读取所需两列。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `59ac664a0711ab6137dca6bd4ef43c36d15afe8c` | 154–253、387–423、455–468、563–613 | 核对九处完整行查询和按列号读取的映射 |
+| `crates/orbit-store/src/orchestration/mesh.rs` | `bf62b31e6619905f29f5d9ca1999a1bb28299f71` | 92–104、165–168、176–180、206–208、220–222、235–237、381–391、399–403、443–445 | 两个共享前缀和原筛选条件、排序及 LIMIT |
+| `crates/orbit-store/src/orchestration/mesh/tests.rs` | `b939219bd2c54e2d41e04330b6b49757a6d2df21` | 44–65、230–236 | 不同主机入口比对全部字段，网格和全量列表分别断言 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 1–30 | 现有列常量和行映射模式 |
+| `crates/orbit-store/src/workflows.rs` | `68e12f660cbef2c7230087c421a0e34105a24a53` | 75–94 | 工作流的共享字段定义 |
+
+展开九个查询的常量并归一化空白，逐个与旧版 SQL 比对一致。Store 四线程 124 项及全目标 Clippy 通过。这里减少可漂移的列定义，运行时组装 SQL 可能多一次字符串分配，未作速度或内存收益推断。

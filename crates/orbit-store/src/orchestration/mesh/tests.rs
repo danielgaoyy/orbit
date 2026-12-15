@@ -42,6 +42,26 @@ fn connected_host_cache_preserves_edits_and_cannot_recreate_a_peer() {
     row.cached_hostname = Some("new".into());
     row.cached_providers = vec![ProviderKind::Codex];
     assert_eq!(read().as_ref(), Some(&row));
+    let expected = std::slice::from_ref(&row);
+    assert_eq!(
+        store
+            .get_connected_host_by_host_id("peer")
+            .expect("host")
+            .as_ref(),
+        Some(&row)
+    );
+    assert_eq!(store.list_connected_hosts().expect("all"), expected);
+    assert_eq!(
+        store.list_connected_hosts_for_mesh("mesh").expect("scoped"),
+        expected
+    );
+    assert_eq!(
+        store
+            .get_connected_host_in_mesh("mesh", "peer")
+            .expect("in mesh")
+            .as_ref(),
+        Some(&row)
+    );
     store
         .update_connected_host_cache("reg", "peer", "", &[])
         .expect("empty");
@@ -208,6 +228,11 @@ fn scoped_connected_hosts_tombstones_and_mesh_tokens_lifecycle() {
     );
 
     assert_eq!(store.prune_expired_mesh_tokens(now).expect("prune"), 1);
+    assert_eq!(store.list_mesh_tokens(None).expect("all meshes").len(), 2);
+    assert_eq!(
+        store.list_mesh_tokens(Some("mesh_bob")).expect("bob mesh"),
+        [tok_bob]
+    );
     // Cross-mesh revocation scoped to mesh_alice must NEVER revoke Bob's token by token_id
     assert_eq!(
         store

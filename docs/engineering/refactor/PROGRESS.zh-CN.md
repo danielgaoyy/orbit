@@ -2070,3 +2070,16 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 309–353 | 同步结果与移除通知 |
 
 按两种排列验证旧版在新用例的重放断言失败。修复后 `connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。运行时 +27 / −24 行、测试 +66 行。没有改动数据库模式或线上协议。尚未覆盖多个同步调用并发写入。
+
+## 接手批次一百零三 · 单独维护主机连接循环
+
+将启动、重试、在线处理、通知和状态变更移入 link.rs。把在线收发与重连分开，保持原有 15 秒心跳与 50 秒无入站消息的断开设置。协议事件已经用 Box 包装，转发时直接移交所有权，移除两处重新装箱。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `a82b27f910dd126dad539a54b1abf50791618087` | 893–1103 | 启动到状态回写，核对首次上线、断开和退避 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `6b8ecabb6edebbb88cce80056eeda5cfea88520e` | 29–45、885–901 | 声明连接模块，保留主机摘要映射 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `c4efa8492af410ce1ba523c7155e503d327c19e8` | 1–245 | 常驻连接循环、事件类型、RPC 交付与心跳等待 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1129–1138、1389–1398 | 确认两种事件的 Box 类型 |
+
+`connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。主文件 1,682 → 1,475 行，含子模块净增 38 行，无测试和依赖变动。下一步用填满的写队列核对心跳、入站回复和断开通知。

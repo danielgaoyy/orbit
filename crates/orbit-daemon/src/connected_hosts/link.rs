@@ -1,0 +1,245 @@
+//! Persistent peer connections, status updates and inbound events.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use orbit_protocol::{ConnectedHostStatus, HostInfo, WireMessage};
+use orbit_store::StoredConnectedHost;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{info, warn};
+
+use super::{
+    ConnectedHostsManager, LiveHostLink, PendingRpcs, RemoteHostEvent, build_summary,
+    connect_to_peer_daemon, extract_response_request_id,
+};
+
+impl ConnectedHostsManager {
+    pub(super) async fn restart_link_task(self: &Arc<Self>, row: StoredConnectedHost) {
+        let mut links = self.links.write().await;
+        let pending_rpcs = Arc::new(PendingRpcs::default());
+        let registration_id = row.registration_id.clone();
+        let mut link = LiveHostLink {
+            mesh_id: row.mesh_id.clone(),
+            host_id: row.host_id.clone(),
+            status: ConnectedHostStatus::Disabled,
+            last_error: None,
+            remote_info: None,
+            tx: None,
+            pending_rpcs: Arc::clone(&pending_rpcs),
+            abort_handle: None,
+        };
+        if row.enabled {
+            let this = Arc::clone(self);
+            let task = tokio::spawn(this.run_host_connection_loop(row, pending_rpcs));
+            link.status = ConnectedHostStatus::Connecting;
+            link.abort_handle = Some(task.abort_handle());
+        }
+        // Publish the replacement before the new task can report a state change.
+        links.insert(registration_id, link);
+    }
+
+    async fn run_host_connection_loop(
+        self: Arc<Self>,
+        mut row: StoredConnectedHost,
+        pending_rpcs: Arc<PendingRpcs>,
+    ) {
+        let mut backoff_secs = 1u64;
+        loop {
+            self.set_link_state(
+                &row.registration_id,
+                ConnectedHostStatus::Connecting,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+            match connect_to_peer_daemon(&row, &self.self_host_id).await {
+                Ok((host_info, tx, rx)) => {
+                    // Verify pinned host_id identity to prevent silent MITM / identity swap
+                    if let Some(ref pinned) = row.host_id
+                        && pinned != &host_info.host_id
+                    {
+                        let msg = format!(
+                            "pinned host identity mismatch: expected `{pinned}`, got `{}`",
+                            host_info.host_id
+                        );
+                        warn!(reg_id = %row.registration_id, "{msg}");
+                        self.set_link_state(
+                            &row.registration_id,
+                            ConnectedHostStatus::Error,
+                            Some(msg),
+                            None,
+                            None,
+                        )
+                        .await;
+                        return;
+                    }
+                    if row.host_id.is_none() {
+                        row.host_id = Some(host_info.host_id.clone());
+                        let _ = self
+                            .store
+                            .pin_connected_host_id(&row.registration_id, &host_info.host_id);
+                    }
+
+                    let remote_host_id = host_info.host_id.clone();
+                    info!(
+                        reg_id = %row.registration_id,
+                        remote_host = %remote_host_id,
+                        label = %row.label,
+                        "Daemon-to-Daemon fleet mesh link ONLINE"
+                    );
+                    backoff_secs = 1;
+                    self.set_link_state(
+                        &row.registration_id,
+                        ConnectedHostStatus::Online,
+                        None,
+                        Some(host_info),
+                        Some(tx.clone()),
+                    )
+                    .await;
+
+                    run_online_link(
+                        &row.registration_id,
+                        &row.mesh_id,
+                        &remote_host_id,
+                        &tx,
+                        rx,
+                        &pending_rpcs,
+                        &self.remote_events_tx,
+                    )
+                    .await;
+
+                    // Drain failed RPC waiters on disconnect
+                    pending_rpcs.clear();
+                    let _ = self
+                        .remote_events_tx
+                        .send(RemoteHostEvent::HostDisconnected {
+                            mesh_id: row.mesh_id.clone(),
+                            host_id: remote_host_id,
+                            reason: "connection dropped".into(),
+                        });
+                    self.set_link_state(
+                        &row.registration_id,
+                        ConnectedHostStatus::Connecting,
+                        Some("connection lost; reconnecting".into()),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    self.set_link_state(
+                        &row.registration_id,
+                        ConnectedHostStatus::Error,
+                        Some(e.to_string()),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
+        }
+    }
+
+    async fn set_link_state(
+        &self,
+        registration_id: &str,
+        status: ConnectedHostStatus,
+        last_error: Option<String>,
+        remote_info: Option<HostInfo>,
+        tx: Option<mpsc::Sender<WireMessage>>,
+    ) {
+        {
+            let mut links = self.links.write().await;
+            if let Some(link) = links.get_mut(registration_id) {
+                link.status = status;
+                link.last_error = last_error;
+                if let Some(ref info) = remote_info {
+                    link.host_id = Some(info.host_id.clone());
+                }
+                link.remote_info = remote_info.clone();
+                link.tx = tx;
+            }
+        }
+        if let Ok(Some(mut row)) = self.store.get_connected_host(registration_id) {
+            if let Some(ref info) = remote_info {
+                let next_hostname = Some(info.hostname.clone()).filter(|s| !s.is_empty());
+                if row.cached_hostname != next_hostname
+                    || row.cached_providers != info.available_providers
+                {
+                    row.cached_hostname = next_hostname;
+                    row.cached_providers = info.available_providers.clone();
+                    let _ = self.store.upsert_connected_host(&row);
+                }
+            }
+            let links = self.links.read().await;
+            let summary = build_summary(&row, links.get(registration_id));
+            let _ = self.status_updates_tx.send((row.mesh_id.clone(), summary));
+        }
+    }
+}
+
+async fn run_online_link(
+    registration_id: &str,
+    mesh_id: &str,
+    remote_host_id: &str,
+    tx: &mpsc::Sender<WireMessage>,
+    mut rx: mpsc::Receiver<WireMessage>,
+    pending_rpcs: &PendingRpcs,
+    remote_events_tx: &broadcast::Sender<RemoteHostEvent>,
+) {
+    // Keepalive ping loop + inbound frame demuxer + liveness watchdog
+    const MESH_INBOUND_LIVENESS_TIMEOUT: Duration = Duration::from_secs(50);
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+    let mut last_inbound = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            maybe_msg = rx.recv() => {
+                let Some(msg) = maybe_msg else { break; };
+                last_inbound = tokio::time::Instant::now();
+                if let Some(req_id) = extract_response_request_id(&msg)
+                    && let Some(waiter) = pending_rpcs.take(req_id)
+                {
+                    let _ = waiter.send(msg);
+                    continue;
+                }
+                match msg {
+                    WireMessage::AgentUpdated { agent } => {
+                        let _ = remote_events_tx.send(RemoteHostEvent::AgentUpdated {
+                            mesh_id: mesh_id.to_owned(),
+                            host_id: remote_host_id.to_owned(),
+                            agent,
+                        });
+                    }
+                    WireMessage::TimelineLive { event } => {
+                        let _ = remote_events_tx.send(RemoteHostEvent::TimelineLive {
+                            mesh_id: mesh_id.to_owned(),
+                            host_id: remote_host_id.to_owned(),
+                            event,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ = ping_interval.tick() => {
+                let ts_ms = Utc::now().timestamp_millis().max(0) as u64;
+                if tx.send(WireMessage::Ping { ts_ms }).await.is_err() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep_until(last_inbound + MESH_INBOUND_LIVENESS_TIMEOUT) => {
+                warn!(
+                    reg_id = %registration_id,
+                    remote_host = %remote_host_id,
+                    "Daemon-to-Daemon fleet mesh link timed out without inbound traffic; reconnecting"
+                );
+                break;
+            }
+        }
+    }
+}

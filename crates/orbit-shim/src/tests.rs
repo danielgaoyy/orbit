@@ -4692,6 +4692,7 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         let pair = NativePtySystem::default().openpty(Default::default())?;
         let mut cmd = CommandBuilder::new(&exe);
         cmd.args(args);
+        cmd.cwd(dir.path());
         crate::pty::scrub_pty_env(&mut cmd);
         #[cfg(windows)]
         for (key, value) in &plan.env {
@@ -4699,8 +4700,21 @@ fn session_children_exclude_inherited_credentials() -> Result<(), Box<dyn std::e
         }
         cmd.env("TEST_ENV_STAGE", "child");
         cmd.env("ORBIT_AGENT_ID", "injected");
+        let mut reader = pair.master.try_clone_reader()?;
+        let drain = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
         let mut child = pair.slave.spawn_command(cmd)?;
-        assert!(child.wait()?.success());
+        drop(pair.slave);
+        let status = child.wait()?;
+        drop(pair.master);
+        let _ = drain.join();
+        assert!(status.success());
     }
     Ok(())
 }

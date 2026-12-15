@@ -841,11 +841,6 @@ pub fn register_windows_aumid(app: &AppHandle) -> bool {
     register_windows_aumid_with_icon(icon_path.as_deref())
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn register_windows_aumid(_app: &AppHandle) -> bool {
-    false
-}
-
 #[cfg(target_os = "windows")]
 fn register_windows_aumid_with_icon(icon_path: Option<&Path>) -> bool {
     use winreg::RegKey;

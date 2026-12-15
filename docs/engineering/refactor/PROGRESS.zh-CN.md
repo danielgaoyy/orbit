@@ -854,3 +854,15 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-providers/src/codex/account.rs` | `f6336975f534db59e74a1e6ffdd5d44628420d12` | 1–288 | 迁移对照与依赖范围 |
 
 驱动入口由 8,361 行降至 8,086 行，生产源码合计增加 13 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。现场配额接口本批未调用。
+
+## 接手批次三十八 · Codex 账号槽位会话迁移
+
+将槽位间的 Codex 会话迁移集中到 `codex/transfer.rs`。迁移依次查找源记录、移除推理及账号相关字段、补足会话事件、重排已有序号，再将临时文件重命名到目的目录。Daemon 在迁移成功时保留线程引用，失败时用近期会话上下文交接。迁移后的定义逐字一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `672fe8032cbeb2d1397a8d3055df272671fbab68` | 3555–3776、7078–7153 | 源文件定位、JSONL 清理、补足事件、写入与原有迁移断言 |
+| `crates/orbit-providers/src/codex/transfer.rs` | `e967391b76a19e30a1f77d155ee0bdc2163e7e11` | 1–228 | 对照迁移后的公开入口、辅助函数和报告字段 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4125–4227 | 账号目录选择、迁移回退与持久化线程引用 |
+
+驱动入口由 8,086 行降至 7,865 行，生产源码合计增加 7 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，包含迁移字段清理、合成会话事件和序号连续性断言。

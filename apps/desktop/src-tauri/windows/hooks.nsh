@@ -185,19 +185,30 @@ FunctionEnd
     Push $R3
 
     StrCpy $R4 ""
-    IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_preuninstall_try_user_rt
+    IfFileExists "$INSTDIR\orbit.exe" 0 _orbit_preuninstall_try_user_cli
       StrCpy $R4 "$INSTDIR\orbit.exe"
       Goto _orbit_preuninstall_run_cli
 
+    _orbit_preuninstall_try_user_cli:
+      IfFileExists "$PROFILE\.local\bin\orbit.exe" 0 _orbit_preuninstall_try_user_rt
+      nsExec::ExecToStack '"$PROFILE\.local\bin\orbit.exe" daemon windows-lifecycle status --install-dir "$INSTDIR"'
+      Pop $R7
+      Pop $R6
+      StrCmp $R7 "0" 0 _orbit_preuninstall_try_user_rt
+      ${UnStrStr} $R5 $R6 '"install_dir_refs_remaining":'
+      StrCmp $R5 "" _orbit_preuninstall_try_user_rt
+      StrCpy $R4 "$PROFILE\.local\bin\orbit.exe"
+      Goto _orbit_preuninstall_run_cli
+
     _orbit_preuninstall_try_user_rt:
-      IfFileExists "$LOCALAPPDATA\OrbitRuntime\bin\orbit.exe" 0 _orbit_preuninstall_try_machine_rt
-      nsExec::ExecToStack '"$LOCALAPPDATA\OrbitRuntime\bin\orbit.exe" daemon windows-lifecycle status --install-dir "$INSTDIR"'
+      IfFileExists "$LOCALAPPDATA\OrbitRuntime\current\orbit.exe" 0 _orbit_preuninstall_try_machine_rt
+      nsExec::ExecToStack '"$LOCALAPPDATA\OrbitRuntime\current\orbit.exe" daemon windows-lifecycle status --install-dir "$INSTDIR"'
       Pop $R7
       Pop $R6
       StrCmp $R7 "0" 0 _orbit_preuninstall_try_machine_rt
       ${UnStrStr} $R5 $R6 '"install_dir_refs_remaining":'
       StrCmp $R5 "" _orbit_preuninstall_try_machine_rt
-      StrCpy $R4 "$LOCALAPPDATA\OrbitRuntime\bin\orbit.exe"
+      StrCpy $R4 "$LOCALAPPDATA\OrbitRuntime\current\orbit.exe"
       Goto _orbit_preuninstall_run_cli
 
     _orbit_preuninstall_try_machine_rt:

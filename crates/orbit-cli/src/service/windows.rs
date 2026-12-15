@@ -899,13 +899,23 @@ function Get-ScheduledTask {{
     [pscustomobject]@{{TaskPath='\';TaskName='mixed';Principal=@{{UserId='Eve'}};Actions=@(
         @{{Execute='conhost.exe';Arguments='--headless "D:/Orbit App/sub/../orbit.exe" --home="D:\Eve Home" daemon'}}
     )}}
+    [pscustomobject]@{{TaskPath='\';TaskName='unquoted_verbatim';Principal=@{{UserId='Frank'}};Actions=@(
+        @{{Execute='conhost.exe';Arguments='--headless \\?\D:\Orbit App\orbit.exe --home="D:\Frank Home" daemon'}}
+    )}}
+    [pscustomobject]@{{TaskPath='\';TaskName='nested_cmd';Principal=@{{UserId='Grace'}};Actions=@(
+        @{{Execute='cmd.exe';Arguments='/d /s /c ""\\?\D:\Orbit App\orbit.exe" --home="D:\Grace Home" daemon"'}}
+    )}}
 }}
 $refs = @(Install-References)
-if ($refs.Count -ne 5 -or $refs[0] -ne 'service custom (principal=Bob, home=D:\Other)' -or $refs[1] -ne 'task \nested\foreign (principal=Alice, home=D:\Other Home)' -or $refs[2] -ne 'task \dotseg (principal=Carol, home=D:\Carol Home)' -or $refs[3] -ne 'task \verbatim (principal=Dave, home=D:\Dave Home)' -or $refs[4] -ne 'task \mixed (principal=Eve, home=D:\Eve Home)') {{throw "unexpected references: $refs"}}
+if ($refs.Count -ne 7 -or $refs[0] -ne 'service custom (principal=Bob, home=D:\Other)' -or $refs[1] -ne 'task \nested\foreign (principal=Alice, home=D:\Other Home)' -or $refs[2] -ne 'task \dotseg (principal=Carol, home=D:\Carol Home)' -or $refs[3] -ne 'task \verbatim (principal=Dave, home=D:\Dave Home)' -or $refs[4] -ne 'task \mixed (principal=Eve, home=D:\Eve Home)' -or $refs[5] -ne 'task \unquoted_verbatim (principal=Frank, home=D:\Frank Home)' -or $refs[6] -ne 'task \nested_cmd (principal=Grace, home=D:\Grace Home)') {{throw "unexpected references: $refs"}}
 if (!(Install-Reference 'D:/Orbit App/./orbit.exe' 'daemon' 'task custom' 'Bob')) {{throw 'direct task'}}
 if (!(Install-Reference '\\?\D:\Orbit App\orbit.exe' 'daemon' 'task verbatim direct' 'Bob')) {{throw 'direct verbatim task'}}
 if (Install-Reference 'D:\Orbit App\orbit.exe.old' 'daemon' 'task stale' 'Bob') {{throw 'backup'}}
 if (Install-Reference 'conhost.exe' '--headless "D:\Orbit App\orbit.exe.nsisbackup.1" daemon' 'task wrapped backup' 'Bob') {{throw 'wrapped backup'}}
+$env:ORBIT_INSTALL="D:\O'Brien App\orbit.exe"
+if (!(Install-Reference 'D:\O''Brien' "D:\O'Brien App\orbit.exe service-run daemon" 'service apostrophe' 'Bob')) {{throw 'apostrophe unquoted scm'}}
+if (!(Install-Reference 'conhost.exe' "--headless \\?\D:\O'Brien App\.\orbit.exe daemon" 'task apostrophe wrapped' 'Bob')) {{throw 'apostrophe wrapped'}}
+if (Install-Reference 'D:\O''Brien' "D:\O'Brien App\orbit.exe.old service-run daemon" 'service apostrophe backup' 'Bob') {{throw 'apostrophe backup'}}
 "#
         );
         run(

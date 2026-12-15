@@ -698,6 +698,7 @@ export function XtermPane({
       hostId,
       terminalId: effectiveTerminalId,
       slot,
+      detached,
       subscribeBinary: (h, tid, onChunk, s) =>
         orbitIpc.subscribeTerminalBinary(h, tid, onChunk, s),
       unsubscribeBinary: (subId) => orbitIpc.unsubscribeTerminalBinary(subId),

@@ -1,6 +1,7 @@
 import { normalizeCommandLines, safeSingleCommand } from "@/lib/markdown-helpers";
 import { canOfferDestination, isHomeRelative, matchesDestination, resolveTerminalCwd } from "../../lib/terminal-destination.ts";
 import { pasteForReview, queueTerminalWrite } from "../../lib/terminal-paste.ts";
+import { checkTerminalStreamReady } from "../../lib/xterm-subscription.ts";
 import {
   isTauriRuntime,
   orbitIpc,
@@ -151,24 +152,45 @@ export function createTerminalSlice(ctx: OrbitStoreContext) {
 
   let pendingSplit: PendingTerminalSplit | null = null;
   async function deliverCommand(host: string, id: string, cwd: string, text: string, execute: boolean, epoch: number) {
+    const matchingTab = () => {
+      const snap = getState();
+      return snap.terminalTabs.find(tab =>
+        tab.key === snap.activeTerminalTabKey && matchesDestination(tab, host, id, cwd));
+    };
     const valid = () => {
       const snap = getState();
-      return !ctx.isDisposed() && epoch === ctx.getInputScopeEpoch() && snap.selectedHostId === host && snap.terminalTabs.some(tab =>
-        tab.key === snap.activeTerminalTabKey && matchesDestination(tab, host, id, cwd)) &&
+      return !ctx.isDisposed() && epoch === ctx.getInputScopeEpoch() && snap.selectedHostId === host && Boolean(matchingTab()) &&
         !!snap.hostDetails[host]?.terminals.some(term => term.terminal_id === id &&
           matchesDestination({ hostId: host, terminalId: id, cwd: term.cwd }, host, id, cwd));
     };
-    if (!valid()) return false;
+    const ensureStreamReady = () => {
+      const check = checkTerminalStreamReady(host, id, matchingTab()?.slot);
+      if (!check.ok) {
+        if (valid()) {
+          notifyToast(translateGlobal("terminal.streamUnavailable", { error: check.error }));
+        }
+        return false;
+      }
+      return true;
+    };
+    if (!valid() || !ensureStreamReady()) return false;
     try {
       if (execute) {
         const accepted = await queueTerminalWrite(host, id, async () => {
-          if (!valid() || !safeSingleCommand(text)) return false;
+          if (!valid() || !safeSingleCommand(text) || !ensureStreamReady()) return false;
           await orbitIpc.writeTerminalInput(host, id, text + "\r");
           return true;
         });
         if (!accepted) return false;
-      } else if (!await pasteForReview(host, id, text, valid)) {
-        if (valid()) notifyToast(translateGlobal("terminal.pasteUnavailable"));
+      } else if (!await pasteForReview(host, id, text, () => valid() && checkTerminalStreamReady(host, id, matchingTab()?.slot).ok)) {
+        if (valid()) {
+          const check = checkTerminalStreamReady(host, id, matchingTab()?.slot);
+          notifyToast(
+            check.ok
+              ? translateGlobal("terminal.pasteUnavailable")
+              : translateGlobal("terminal.streamUnavailable", { error: check.error }),
+          );
+        }
         return false;
       }
       if (valid()) notifyToast(translateGlobal(execute ? "terminal.commandSentToast" : "terminal.commandPastedToast"));

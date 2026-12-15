@@ -8,6 +8,7 @@ export interface XtermStreamControllerDeps {
   hostId: string;
   terminalId: string;
   slot: number;
+  detached?: boolean;
   subscribeBinary: (
     hostId: string,
     terminalId: string,
@@ -33,6 +34,75 @@ export interface XtermStreamController {
   dispose(): void;
 }
 
+export type TerminalStreamReadiness =
+  | { ok: true }
+  | { ok: false; error: string };
+
+interface RegisteredStreamEntry {
+  detached: boolean;
+  getState: () => XtermStreamState;
+}
+
+const activeStreamsByKey = new Map<string, Set<RegisteredStreamEntry>>();
+
+function addStreamEntry(key: string, entry: RegisteredStreamEntry): void {
+  let set = activeStreamsByKey.get(key);
+  if (!set) {
+    set = new Set();
+    activeStreamsByKey.set(key, set);
+  }
+  set.add(entry);
+}
+
+function removeStreamEntry(key: string, entry: RegisteredStreamEntry): void {
+  const set = activeStreamsByKey.get(key);
+  if (!set) return;
+  set.delete(entry);
+  if (set.size === 0) {
+    activeStreamsByKey.delete(key);
+  }
+}
+
+/**
+ * Shared readiness check for programmatic terminal writes (e.g. Markdown "Run in Terminal").
+ * When a mounted terminal pane for `(hostId, terminalId/slot)` has an active stream controller
+ * that is not `"ready"` (e.g. failed native binary subscription or still connecting), refuses
+ * writes so commands cannot silently execute behind an errored terminal overlay.
+ */
+export function checkTerminalStreamReady(
+  hostId: string,
+  terminalId?: string | null,
+  slot?: number | null,
+): TerminalStreamReadiness {
+  const matches = new Set<RegisteredStreamEntry>();
+  const trimmedTid = terminalId?.trim() ?? "";
+  if (trimmedTid) {
+    const byId = activeStreamsByKey.get(`${hostId}::${trimmedTid}`);
+    if (byId) {
+      for (const entry of byId) matches.add(entry);
+    }
+  }
+  if (slot && slot > 0) {
+    const bySlot = activeStreamsByKey.get(`${hostId}::slot:${slot}`);
+    if (bySlot) {
+      for (const entry of bySlot) matches.add(entry);
+    }
+  }
+  if (matches.size === 0) {
+    return { ok: true };
+  }
+  const all = [...matches];
+  const embedded = all.filter((entry) => !entry.detached);
+  const relevant = embedded.length > 0 ? embedded : all;
+  if (relevant.some((entry) => entry.getState().status === "ready")) {
+    return { ok: true };
+  }
+  const error =
+    relevant.map((entry) => entry.getState().error).find((msg): msg is string => Boolean(msg)) ??
+    "Native terminal stream unavailable";
+  return { ok: false, error };
+}
+
 /**
  * Manages a terminal pane's output stream and input/paste readiness gate.
  *
@@ -53,6 +123,16 @@ export function createXtermStreamController(
     status: deps.isTauri ? "connecting" : "ready",
     error: null,
   };
+
+  const registryEntry: RegisteredStreamEntry = {
+    detached: Boolean(deps.detached),
+    getState: () => state,
+  };
+  const registryKeys: string[] = [];
+  const trimmedTid = deps.terminalId.trim();
+  if (trimmedTid) registryKeys.push(`${deps.hostId}::${trimmedTid}`);
+  if (deps.slot > 0) registryKeys.push(`${deps.hostId}::slot:${deps.slot}`);
+  for (const key of registryKeys) addStreamEntry(key, registryEntry);
 
   const setState = (next: XtermStreamState) => {
     state = next;
@@ -136,6 +216,7 @@ export function createXtermStreamController(
       disposed = true;
       generation += 1;
       state = { status: "connecting", error: null };
+      for (const key of registryKeys) removeStreamEntry(key, registryEntry);
       clearActiveSubscriptions();
     },
   };

@@ -199,6 +199,15 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "start_terminal":
         case "send_terminal_input_slot":
         case "write_terminal_input": return;
+        case "ack_terminal_reattach": {
+          const acks = (window.__TAURI_INTERNALS__.terminalReattachAcks ||= []);
+          acks.push({
+            requestId: args.requestId ?? null,
+            ok: Boolean(args.ok),
+            error: args.error ?? null,
+          });
+          return;
+        }
         case "install_cli_to_path": {
           const status = window.smokeCliStatus || "already_on_path";
           window.__TAURI_INTERNALS__.cliInstalled = status === "already_on_path";

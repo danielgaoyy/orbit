@@ -123,9 +123,15 @@ function Matches-InstallExe([string]$image, [string]$arguments, [string]$target)
         $eqIdx = $cand.IndexOf('=')
         if ($eqIdx -gt 0 -and (Normal $cand.Substring($eqIdx + 1).Trim("'`"")) -eq $target) { return $true }
     }
-    # Also detect unquoted executable paths containing spaces inside wrapper or SCM command lines.
-    foreach ($m in [regex]::Matches($expandedArgs, '(?:^|[\s"''=])((?:\\\\\?\\(?:UNC\\)?|[a-zA-Z]:[\\/]|\\\\[^\\\s"'':]+\\)[^"'':\r\n]*?\.exe)(?=$|[\s"''])', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-        if ((Normal $m.Groups[1].Value) -eq $target) { return $true }
+    # Also detect unquoted, verbatim-prefixed, apostrophe-containing, and nested-quoted executable spans.
+    $spanPatterns = @(
+        '(?:^|[\s"=])((?:(?:\\\\\?\\)?[a-zA-Z]:[\\/]|\\\\\?\\UNC\\[^\\\s":]+\\|\\\\[^\\\s":]+\\)[^":\r\n]*?\.exe)(?=$|[\s"''])',
+        '''((?:(?:\\\\\?\\)?[a-zA-Z]:[\\/]|\\\\\?\\UNC\\[^\\\s"'':]+\\|\\\\[^\\\s"'':]+\\)[^"'':\r\n]*?\.exe)'''
+    )
+    foreach ($pat in $spanPatterns) {
+        foreach ($m in [regex]::Matches($expandedArgs, $pat, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            if ((Normal $m.Groups[1].Value) -eq $target) { return $true }
+        }
     }
     return $false
 }

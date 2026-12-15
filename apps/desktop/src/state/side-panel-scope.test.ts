@@ -2209,3 +2209,113 @@ it("acknowledges detached reattachment only after main-window tab commit and rej
     else Reflect.deleteProperty(globalThis, "window");
   }
 });
+
+it("blocks Markdown Run in Terminal while native stream is errored or fails before queued write, then succeeds after retry", async () => {
+  const { createTerminalSlice } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const { createXtermStreamController } = await server.ssrLoadModule("/src/lib/xterm-subscription.ts");
+  const { queueTerminalWrite } = await server.ssrLoadModule("/src/lib/terminal-paste.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const originalWrite = orbitIpc.writeTerminalInput;
+
+  const writes: Array<{ hostId: string; terminalId: string; data: string }> = [];
+  const toasts: string[] = [];
+  const state = makeBaseState({
+    selectedHostId: "host-a",
+    selectedWorkspaceCwd: "/repo",
+    sidePanelOpen: true,
+    activeSidePanelTabId: "terminal",
+    activeTerminalTabKey: "host-a::slot-1",
+    terminalTabs: [
+      { key: "host-a::slot-1", hostId: "host-a", terminalId: "term-1", slot: 1, title: "sh", cwd: "/repo" },
+    ],
+  });
+  state.hostDetails["host-a"].terminals = [
+    { terminal_id: "term-1", cwd: "/repo", title: "sh" } as never,
+  ];
+
+  let attempt = 0;
+  const controller = createXtermStreamController({
+    isTauri: true,
+    hostId: "host-a",
+    terminalId: "term-1",
+    slot: 1,
+    detached: false,
+    subscribeBinary: async () => {
+      attempt += 1;
+      if (attempt === 1 || attempt === 3) {
+        throw new Error("no available terminal slot");
+      }
+      return `sub-${attempt}`;
+    },
+    unsubscribeBinary: () => {},
+    subscribeLegacySlot: () => assert.fail("must not subscribe legacy slot in Tauri"),
+    onChunk: () => {},
+    onStateChange: () => {},
+  });
+
+  try {
+    orbitIpc.writeTerminalInput = async (hostId: string, terminalId: string, data: string) => {
+      writes.push({ hostId, terminalId, data });
+    };
+    const slice = createTerminalSlice({
+      detachedTerminalIds: new Set<string>(),
+      getState: () => state,
+      getInputScopeEpoch: () => 1,
+      getTerminalInputEpoch: () => 1,
+      isDisposed: () => false,
+      setState(update: (s: OrbitUiState) => OrbitUiState) {
+        Object.assign(state, update(state));
+      },
+      notifyToast(message: string) {
+        toasts.push(message);
+      },
+      actions: {
+        openTerminalTab() {
+          state.sidePanelOpen = true;
+        },
+      },
+    });
+
+    // 1. Initial native subscription fails -> Markdown Run in Terminal must refuse before writing.
+    controller.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(controller.getState().status, "error");
+
+    const blocked = await slice.runCommandInTerminal("pwd", { execute: true, cwd: "/repo" });
+    assert.equal(blocked, false);
+    assert.deepEqual(writes, []);
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /Could not connect to terminal output stream.*no available terminal slot/);
+
+    // 2. Retry succeeds -> Markdown Run in Terminal executes cleanly.
+    controller.retry();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(controller.getState().status, "ready");
+
+    const delivered = await slice.runCommandInTerminal("pwd", { execute: true, cwd: "/repo" });
+    assert.equal(delivered, true);
+    assert.deepEqual(writes, [{ hostId: "host-a", terminalId: "term-1", data: "pwd\r" }]);
+
+    // 3. Stream fails while a write is queued ahead -> queued execution re-checks readiness and refuses.
+    let releaseBlocker!: () => void;
+    const blocker = queueTerminalWrite(
+      "host-a",
+      "term-1",
+      () => new Promise<boolean>((resolve) => {
+        releaseBlocker = () => resolve(true);
+      }),
+    );
+    const queuedRun = slice.runCommandInTerminal("ls", { execute: true, cwd: "/repo" });
+    controller.retry(); // attempt 3 rejects -> status becomes "error" before queuedRun executes
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(controller.getState().status, "error");
+    releaseBlocker();
+    await blocker;
+    const midQueueResult = await queuedRun;
+    assert.equal(midQueueResult, false);
+    assert.deepEqual(writes, [{ hostId: "host-a", terminalId: "term-1", data: "pwd\r" }]);
+  } finally {
+    controller.dispose();
+    orbitIpc.writeTerminalInput = originalWrite;
+  }
+});

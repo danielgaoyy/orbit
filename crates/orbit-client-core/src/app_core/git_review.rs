@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod responses;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct GitReviewCacheKey {
     host_id: String,

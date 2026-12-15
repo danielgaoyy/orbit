@@ -579,18 +579,11 @@ impl OrbitStore {
         }
         Ok(())
     }
-    /// Persists an unrecovered missing/conflicting shim frame interval `[gap_start_seq, gap_end_seq]`
-    /// for `(agent_id, turn_id)` so subsequent daemon restarts and later completed turns NEVER
-    /// finalize this turn's truncated reply as `streaming = false` until covering valid frames arrive
-    /// (R28-02 / R29-02 / R30-01 / R30-02 / R31-02 / R31-03 / R32-01). Uses `ON CONFLICT(...) DO NOTHING`
-    /// rather than `INSERT OR IGNORE` so any SQLite trigger, disk, or schema error is propagated.
-    pub fn record_unrecovered_turn_frame_gap(
-        &self,
+    fn record_turn_frame_gap_in_conn(
+        conn: &Connection,
         gap: &StoredTurnFrameGap,
+        created_at: &str,
     ) -> Result<bool, StoreError> {
-        if gap.turn_id.trim().is_empty() || gap.gap_start_seq > gap.gap_end_seq {
-            return Ok(false);
-        }
         let exp_str = gap
             .expected_frame_sha256
             .as_deref()
@@ -605,7 +598,6 @@ impl OrbitStore {
             &exp_str,
         );
         let snap_col = gap.confirmed_open_segment.to_db_column();
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let inserted = conn.execute(
             "INSERT INTO unrecovered_turn_frame_gaps
              (agent_id, turn_id, shim_generation_id, shim_instance_id, gap_start_seq, gap_end_seq,
@@ -625,13 +617,29 @@ impl OrbitStore {
                 rej_str,
                 gap.reconcile_after_shim_seq as i64,
                 snap_col,
-                Utc::now().to_rfc3339(),
+                created_at,
             ],
         )?;
         if inserted == 0 {
-            Self::enrich_existing_gap_metadata_in_conn(&conn, gap)?;
+            Self::enrich_existing_gap_metadata_in_conn(conn, gap)?;
         }
         Ok(inserted > 0)
+    }
+
+    /// Persists an unrecovered missing/conflicting shim frame interval `[gap_start_seq, gap_end_seq]`
+    /// for `(agent_id, turn_id)` so subsequent daemon restarts and later completed turns NEVER
+    /// finalize this turn's truncated reply as `streaming = false` until covering valid frames arrive
+    /// (R28-02 / R29-02 / R30-01 / R30-02 / R31-02 / R31-03 / R32-01). Uses `ON CONFLICT(...) DO NOTHING`
+    /// rather than `INSERT OR IGNORE` so any SQLite trigger, disk, or schema error is propagated.
+    pub fn record_unrecovered_turn_frame_gap(
+        &self,
+        gap: &StoredTurnFrameGap,
+    ) -> Result<bool, StoreError> {
+        if gap.turn_id.trim().is_empty() || gap.gap_start_seq > gap.gap_end_seq {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Self::record_turn_frame_gap_in_conn(&conn, gap, &Utc::now().to_rfc3339())
     }
     /// Atomically persists a batch of newly detected unrecovered frame gaps inside ONE SQLite
     /// transaction, returning only the newly inserted records (`R29-02` / `R30-01` / `R30-02` /
@@ -651,46 +659,8 @@ impl OrbitStore {
             if gap.turn_id.trim().is_empty() || gap.gap_start_seq > gap.gap_end_seq {
                 continue;
             }
-            let exp_str = gap
-                .expected_frame_sha256
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let rej_str = Self::filter_out_authoritative_digest(
-                gap.rejected_frame_sha256
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or(""),
-                &exp_str,
-            );
-            let snap_col = gap.confirmed_open_segment.to_db_column();
-            let inserted = tx.execute(
-                "INSERT INTO unrecovered_turn_frame_gaps
-                 (agent_id, turn_id, shim_generation_id, shim_instance_id, gap_start_seq, gap_end_seq,
-                  reason, expected_frame_sha256, rejected_frame_sha256, reconcile_after_shim_seq,
-                  confirmed_open_segment_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(agent_id, turn_id, gap_start_seq, gap_end_seq) DO NOTHING",
-                params![
-                    gap.agent_id,
-                    gap.turn_id,
-                    gap.shim_generation_id,
-                    gap.shim_instance_id,
-                    gap.gap_start_seq as i64,
-                    gap.gap_end_seq as i64,
-                    gap.reason,
-                    exp_str,
-                    rej_str,
-                    gap.reconcile_after_shim_seq as i64,
-                    snap_col,
-                    now_str,
-                ],
-            )?;
-            if inserted > 0 {
+            if Self::record_turn_frame_gap_in_conn(&tx, gap, &now_str)? {
                 newly_inserted.push(gap.clone());
-            } else {
-                Self::enrich_existing_gap_metadata_in_conn(&tx, gap)?;
             }
         }
         tx.commit()?;

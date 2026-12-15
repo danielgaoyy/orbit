@@ -1331,7 +1331,13 @@ struct WorkspaceFilesPanel: View {
                             .font(OrbitTypography.meta(.regular))
                             .monospacedDigit()
                             .foregroundStyle(palette.fgMuted)
-                        if let streamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(hostId: effectiveHostId, cwd: effectiveCwd, path: file.path) {
+                        if let rawStreamUrl = OrbitPromptImageCache.shared.resolvedMediaUrl(hostId: effectiveHostId, cwd: effectiveCwd, path: file.path) {
+                            let streamUrl = mediaKind == .video
+                                ? OrbitPromptImageCache.loopbackMediaVariantUrl(
+                                    rawStreamUrl,
+                                    queryItems: [URLQueryItem(name: "stream", value: "preview")]
+                                )
+                                : rawStreamUrl
                             Button {
                                 OrbitHaptics.trigger(.light)
                                 nativeMediaPreview = OrbitNativeMediaPresentation(

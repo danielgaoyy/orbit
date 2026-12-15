@@ -218,6 +218,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
     out_tx: &mpsc::Sender<SessionFrame>,
 ) -> Result<Option<WireMessage>, Box<WireMessage>> {
     if let WireMessage::Hello {
+        client_name,
         supports_zstd,
         mesh_id,
         mesh_hosts,
@@ -225,6 +226,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
     } = req
     {
         *use_zstd = supports_zstd;
+        let is_media_lane = client_name == orbit_protocol::MEDIA_LANE_CLIENT_NAME;
         match auth {
             SessionAuth::MeshToken { scope, .. } => {
                 let req_scope = mesh_id
@@ -252,7 +254,7 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             }
         }
         let host_info = runtime.effective_host_info().await;
-        if !auth.is_mesh_token() {
+        if !auth.is_mesh_token() && !is_media_lane {
             let drafts = runtime.orchestrator.snapshot_live_composer_drafts();
             if out_tx
                 .send(SessionFrame::Wire {
@@ -669,32 +671,13 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
         } => {
             let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
             let store = Arc::clone(&runtime.store);
+            let roots_cache = Arc::clone(&runtime.media_preview.host_roots_cache);
             ctx.spawn_res(
                 request_id,
                 "read_file_failed",
                 async move {
-                    let trimmed_path = path.trim();
-                    let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
-                        || trimmed_path.starts_with("~/")
-                        || trimmed_path.starts_with(r"~\");
-                    let (extra_allowed_roots, extra_allowed_temp_files) = if needs_host_roots {
-                        let path_for_check = path.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let roots =
-                                crate::server::upgrade::collect_authorized_host_roots_sync(&store);
-                            let temp_files = orbit_store::temp_refs::validate_temp_file_candidate(
-                                &path_for_check,
-                            )
-                            .filter(|canon| store.host_references_temp_file(canon).unwrap_or(false))
-                            .into_iter()
-                            .collect::<Vec<_>>();
-                            (roots, temp_files)
-                        })
-                        .await
-                        .unwrap_or_default()
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
+                    let (extra_allowed_roots, extra_allowed_temp_files) =
+                        roots_cache.resolve_extra_scope(&store, &path).await;
                     let res = git::read_workspace_file_chunk_with_scope(
                         &expand_host_path(&cwd),
                         &path,
@@ -749,49 +732,32 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
             offset_bytes,
             max_bytes,
             expected_etag,
+            stream_id,
         } => {
             let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
             let store = Arc::clone(&runtime.store);
+            let media_preview = Arc::clone(&runtime.media_preview);
             let out_tx = ctx.out_tx.clone();
             let zstd = ctx.zstd;
-            ctx.session.spawn_tracked(async move {
-                let normalized_path = orbit_protocol::media::normalize_media_path_input(&path);
-                let trimmed_path = normalized_path.trim();
-                let needs_host_roots = std::path::Path::new(trimmed_path).is_absolute()
-                    || trimmed_path.starts_with("~/")
-                    || trimmed_path.starts_with(r"~\");
-                let (extra_allowed_roots, extra_allowed_temp_files) = if needs_host_roots {
-                    let path_for_check = normalized_path.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let roots =
-                            crate::server::upgrade::collect_authorized_host_roots_sync(&store);
-                        let temp_files =
-                            orbit_store::temp_refs::validate_temp_file_candidate(&path_for_check)
-                                .filter(|canon| {
-                                    store.host_references_temp_file(canon).unwrap_or(false)
-                                })
-                                .into_iter()
-                                .collect::<Vec<_>>();
-                        (roots, temp_files)
-                    })
+            let session_handle = ctx.session.clone();
+            let high_priority =
+                offset_bytes == 0 && max_bytes <= orbit_protocol::FAST_MEDIA_STREAM_CHUNK_BYTES;
+            ctx.session.spawn_media_task(stream_id, async move {
+                if session_handle.is_media_stream_cancelled(stream_id) {
+                    return;
+                }
+                match media_preview
+                    .read_media_range_fast(
+                        &store,
+                        &attachments_dir,
+                        &expand_host_path(&cwd),
+                        &cwd,
+                        &path,
+                        offset_bytes,
+                        max_bytes,
+                        expected_etag.as_deref(),
+                    )
                     .await
-                    .unwrap_or_default()
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                match git::read_media_range_with_scope(
-                    &expand_host_path(&cwd),
-                    trimmed_path,
-                    offset_bytes,
-                    max_bytes,
-                    expected_etag.as_deref(),
-                    git::WorkspaceFileReadScope {
-                        extra_attachments_dir: Some(&attachments_dir),
-                        extra_allowed_roots: &extra_allowed_roots,
-                        extra_allowed_temp_files: &extra_allowed_temp_files,
-                    },
-                )
-                .await
                 {
                     Ok(chunk) => {
                         let mut flags = 0u8;
@@ -810,7 +776,9 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                             etag: chunk.etag,
                             data: chunk.data,
                         };
-                        let _ = out_tx.send(SessionFrame::Media(frame)).await;
+                        session_handle
+                            .send_media_frame(frame, stream_id, high_priority, &out_tx)
+                            .await;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -823,6 +791,94 @@ pub(crate) async fn handle_wire_rpc_workspace_and_git(
                         let _ = out_tx
                             .send(SessionFrame::Wire {
                                 msg: rpc_err(request_id, "read_media_failed", err),
+                                zstd,
+                            })
+                            .await;
+                    }
+                }
+            });
+            None
+        }
+        WireMessage::ReadMediaPreview(req) => {
+            let orbit_protocol::ReadMediaPreviewRequest {
+                request_id,
+                cwd,
+                path,
+                kind,
+                offset_bytes,
+                max_bytes,
+                expected_etag,
+                stream_id,
+            } = *req;
+            let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
+            let store = Arc::clone(&runtime.store);
+            let media_preview = Arc::clone(&runtime.media_preview);
+            let out_tx = ctx.out_tx.clone();
+            let zstd = ctx.zstd;
+            let session_handle = ctx.session.clone();
+            let high_priority = !matches!(kind, orbit_protocol::MediaPreviewKind::VideoFastStream)
+                || offset_bytes == 0;
+            ctx.session.spawn_media_task(stream_id, async move {
+                if session_handle.is_media_stream_cancelled(stream_id) {
+                    return;
+                }
+                match media_preview
+                    .read_media_preview(
+                        &store,
+                        &attachments_dir,
+                        &expand_host_path(&cwd),
+                        &cwd,
+                        &path,
+                        kind,
+                        offset_bytes,
+                        max_bytes,
+                        expected_etag.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        let chunk = result.payload;
+                        let mut flags = 0u8;
+                        if chunk.eof {
+                            flags |= orbit_protocol::MEDIA_FRAME_FLAG_EOF;
+                        }
+                        if chunk.etag_mismatch {
+                            flags |= orbit_protocol::MEDIA_FRAME_FLAG_ETAG_MISMATCH;
+                        }
+                        if result.passthrough_original {
+                            flags |= orbit_protocol::MEDIA_FRAME_FLAG_PASSTHROUGH_ORIGINAL;
+                        }
+                        let frame = orbit_protocol::MediaBinaryFrame {
+                            request_id,
+                            offset_bytes: chunk.offset_bytes,
+                            total_size_bytes: chunk.total_size_bytes,
+                            flags,
+                            mime_type: chunk.mime_type,
+                            etag: chunk.etag,
+                            data: chunk.data,
+                        };
+                        session_handle
+                            .send_media_frame(frame, stream_id, high_priority, &out_tx)
+                            .await;
+                    }
+                    Err(err) => {
+                        let code = if err == "video_poster_unavailable" {
+                            "video_poster_unavailable"
+                        } else {
+                            "read_media_failed"
+                        };
+                        if code != "video_poster_unavailable" {
+                            tracing::warn!(
+                                cwd = %cwd,
+                                path = %path,
+                                offset_bytes,
+                                error = %err,
+                                "ReadMediaPreview failed"
+                            );
+                        }
+                        let _ = out_tx
+                            .send(SessionFrame::Wire {
+                                msg: rpc_err(request_id, code, err),
                                 zstd,
                             })
                             .await;

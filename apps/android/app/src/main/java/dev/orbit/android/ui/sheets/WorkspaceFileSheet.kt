@@ -122,6 +122,7 @@ import dev.orbit.android.ui.stage.MarkdownBlocks
 import dev.orbit.android.ui.stage.OrbitNativeMediaDialog
 import dev.orbit.android.ui.stage.OrbitNativeMediaKind
 import dev.orbit.android.ui.stage.OrbitNativeMediaRequest
+import dev.orbit.android.ui.stage.OrbitPromptImageCache
 import dev.orbit.android.ui.stage.PromptGalleryItem
 import dev.orbit.android.ui.stage.PromptGalleryRequest
 import dev.orbit.android.ui.stage.PromptImageGalleryDialog
@@ -2225,7 +2226,12 @@ internal fun WorkspaceFileContent(
                             )
                             FilledTonalButton(
                                 onClick = {
-                                    val streamUrl = store.resolveMediaUrl(host, cwd, path)?.url
+                                    val rawStreamUrl = store.resolveMediaUrl(host, cwd, path)?.url
+                                    val streamUrl = if (rawStreamUrl != null && mediaKind == OrbitNativeMediaKind.VIDEO) {
+                                        OrbitPromptImageCache.appendLoopbackMediaVariantQuery(rawStreamUrl, "stream=preview")
+                                    } else {
+                                        rawStreamUrl
+                                    }
                                     if (!streamUrl.isNullOrBlank()) {
                                         nativeMediaOverlay = OrbitNativeMediaRequest(
                                             kind = mediaKind,

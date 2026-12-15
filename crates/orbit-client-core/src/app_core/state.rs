@@ -736,6 +736,7 @@ pub(super) struct HostMemoryState {
     pub(super) composer_draft_sync_supported: bool,
     pub(super) composer_drafts_requested_for_gen: bool,
     pub(super) supports_rich_side_sessions: bool,
+    pub(super) supports_media_preview: bool,
     pub(super) synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
     pub(super) composer_draft_client_seq: HashMap<String, u64>,
     pub(super) last_sent_composer_draft:
@@ -1102,6 +1103,7 @@ impl HostMemoryState {
             composer_draft_sync_supported: false,
             composer_drafts_requested_for_gen: false,
             supports_rich_side_sessions: false,
+            supports_media_preview: false,
             synced_composer_drafts: HashMap::new(),
             composer_draft_client_seq: HashMap::new(),
             last_sent_composer_draft: HashMap::new(),

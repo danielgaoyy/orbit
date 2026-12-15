@@ -1843,6 +1843,174 @@ pub async fn read_workspace_file_chunk_with_scope(
     })
 }
 
+/// Verified media descriptor returned by [`authorize_media_file_with_scope`].
+#[derive(Debug, Clone)]
+pub(crate) struct AuthorizedMediaDescriptor {
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+    pub etag: String,
+    pub mime_type: String,
+    pub is_temp_file: bool,
+}
+
+/// Authorize a viewer-safe media file (containment, regular file, Unix temp ownership, and 4 KiB
+/// magic-byte sniffing) without reading the file body.
+pub(crate) async fn authorize_media_file_with_scope(
+    cwd: &Path,
+    raw_path: &str,
+    scope: WorkspaceFileReadScope<'_>,
+) -> Result<AuthorizedMediaDescriptor, String> {
+    let trimmed = raw_path.trim();
+    let canonical = resolve_contained_file_path(cwd, trimmed, true, scope).await?;
+    let (mut file, meta) = open_validated_regular_file_async(&canonical, trimmed).await?;
+    let is_temp_file = scope
+        .extra_allowed_temp_files
+        .iter()
+        .any(|p| p == &canonical);
+    #[cfg(unix)]
+    if is_temp_file && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta) {
+        return Err(format!(
+            "Access denied: `{trimmed}` is not owned by the current user"
+        ));
+    }
+
+    let size_bytes = meta.len();
+    if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
+        return Err(format!(
+            "Media file `{trimmed}` exceeds maximum streamable size ({} bytes)",
+            orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES
+        ));
+    }
+    let mtime_unix_ms = metadata_mtime_unix_ms(&meta).unwrap_or(0);
+    let etag = format!("{size_bytes:x}-{mtime_unix_ms:x}");
+
+    let mut header_buf =
+        Vec::with_capacity((size_bytes as usize).min(MEDIA_SNIFF_PROBE_BYTES as usize));
+    (&mut file)
+        .take(MEDIA_SNIFF_PROBE_BYTES)
+        .read_to_end(&mut header_buf)
+        .await
+        .map_err(|e| format!("Failed sniffing media `{trimmed}`: {e}"))?;
+
+    let filename_hint = canonical.file_name().and_then(|n| n.to_str());
+    let Some(sniffed) =
+        orbit_protocol::media::sniff_media_or_viewer_image_mime(&header_buf, filename_hint)
+    else {
+        return Err(format!("`{trimmed}` is not a supported media file"));
+    };
+
+    Ok(AuthorizedMediaDescriptor {
+        canonical_path: canonical,
+        size_bytes,
+        etag,
+        mime_type: sniffed.mime_type.to_string(),
+        is_temp_file,
+    })
+}
+
+/// Target metadata for [`read_authorized_media_range_direct`].
+pub(crate) struct DirectMediaRangeTarget<'a> {
+    pub canonical: &'a Path,
+    pub display_label: &'a str,
+    pub mime_type: &'a str,
+    pub is_temp_file: bool,
+    pub override_etag: Option<&'a str>,
+}
+
+/// Fast O(1) range read on an already-authorized canonical media file (or cached derived preview),
+/// re-verifying regular file metadata, optional Unix temp ownership, and stat ETag on every call.
+pub(crate) async fn read_authorized_media_range_direct(
+    target: DirectMediaRangeTarget<'_>,
+    offset_bytes: u64,
+    max_bytes: u32,
+    expected_etag: Option<&str>,
+) -> Result<MediaRangePayload, String> {
+    let DirectMediaRangeTarget {
+        canonical,
+        display_label,
+        mime_type,
+        is_temp_file,
+        override_etag,
+    } = target;
+    let (mut file, meta) = open_validated_regular_file_async(canonical, display_label).await?;
+    #[cfg(unix)]
+    if is_temp_file && !orbit_store::temp_refs::is_metadata_owned_by_current_unix_user(&meta) {
+        return Err(format!(
+            "Access denied: `{display_label}` is not owned by the current user"
+        ));
+    }
+
+    let size_bytes = meta.len();
+    if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {
+        return Err(format!(
+            "Media file `{display_label}` exceeds maximum streamable size ({} bytes)",
+            orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES
+        ));
+    }
+    let mtime_unix_ms = metadata_mtime_unix_ms(&meta).unwrap_or(0);
+    let etag = override_etag
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{size_bytes:x}-{mtime_unix_ms:x}"));
+
+    let clean_expected = expected_etag.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(exp) = clean_expected
+        && exp != etag
+    {
+        return Ok(MediaRangePayload {
+            offset_bytes,
+            total_size_bytes: size_bytes,
+            mime_type: mime_type.to_string(),
+            etag,
+            eof: false,
+            etag_mismatch: true,
+            data: Vec::new(),
+        });
+    }
+
+    if offset_bytes >= size_bytes {
+        return Ok(MediaRangePayload {
+            offset_bytes,
+            total_size_bytes: size_bytes,
+            mime_type: mime_type.to_string(),
+            etag,
+            eof: true,
+            etag_mismatch: false,
+            data: Vec::new(),
+        });
+    }
+
+    let requested = if max_bytes == 0 {
+        orbit_protocol::DEFAULT_MEDIA_RANGE_CHUNK_BYTES
+    } else {
+        max_bytes.clamp(4096, orbit_protocol::MAX_MEDIA_RANGE_CHUNK_BYTES)
+    } as u64;
+    let remaining = size_bytes.saturating_sub(offset_bytes);
+    let to_read = requested.min(remaining) as usize;
+
+    if offset_bytes > 0 {
+        file.seek(SeekFrom::Start(offset_bytes))
+            .await
+            .map_err(|e| format!("Failed seeking media `{display_label}`: {e}"))?;
+    }
+    let mut data = Vec::with_capacity(to_read);
+    (&mut file)
+        .take(to_read as u64)
+        .read_to_end(&mut data)
+        .await
+        .map_err(|e| format!("Failed reading media range `{display_label}`: {e}"))?;
+
+    let eof = offset_bytes.saturating_add(data.len() as u64) >= size_bytes;
+    Ok(MediaRangePayload {
+        offset_bytes,
+        total_size_bytes: size_bytes,
+        mime_type: mime_type.to_string(),
+        etag,
+        eof,
+        etag_mismatch: false,
+        data,
+    })
+}
+
 /// Raw binary media Range payload returned by [`read_media_range_with_scope`].
 #[derive(Debug, Clone)]
 pub struct MediaRangePayload {

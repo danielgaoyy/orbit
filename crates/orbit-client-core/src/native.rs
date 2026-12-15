@@ -357,6 +357,7 @@ pub struct HostSessionHandle {
     pub welcome_host: Option<HostInfo>,
     out_tx: mpsc::Sender<OutboundPayload>,
     bus: SessionInboundBus,
+    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     fleet_workspace_mirror: Option<Arc<OrbitStore>>,
     _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 }
@@ -371,10 +372,32 @@ impl HostSessionHandle {
             welcome_host: None,
             out_tx,
             bus: SessionInboundBus::new(16),
+            shutdown_tx: None,
             fleet_workspace_mirror: None,
             _ssh_tunnel: None,
         };
         (handle, out_rx)
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        !self.out_tx.is_closed() && self.shutdown_tx.as_ref().is_none_or(|tx| !*tx.borrow())
+    }
+
+    pub(crate) fn close_gracefully(&self) {
+        if let Some(ref tx) = self.shutdown_tx {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub(crate) fn send_cancel_media_stream_nonblocking(&self, stream_id: u64) {
+        if stream_id == 0 {
+            return;
+        }
+        let _ = self
+            .out_tx
+            .try_send(OutboundPayload::Wire(WireMessage::CancelMediaStream {
+                stream_id,
+            }));
     }
 
     #[cfg(test)]
@@ -1117,7 +1140,7 @@ async fn connect_direct_with_mesh_and_timeouts(
     let read_bus = bus.clone();
     let owned_host_id = host_id.to_string();
     let tunnel_keep_reader = ssh_tunnel.clone();
-    let reader_shutdown_tx = shutdown_tx;
+    let reader_shutdown_tx = shutdown_tx.clone();
     let mut reader_shutdown_rx = shutdown_rx;
     let reader_last_rx = last_rx_ms;
     let reader_bg = app_in_background;
@@ -1190,6 +1213,7 @@ async fn connect_direct_with_mesh_and_timeouts(
         welcome_host,
         out_tx,
         bus,
+        shutdown_tx: Some(shutdown_tx),
         fleet_workspace_mirror: None,
         _ssh_tunnel: ssh_tunnel,
     })
@@ -1258,6 +1282,30 @@ async fn connect_via_relay_with_mesh(
     .await
 }
 
+/// Open a lightweight dedicated Noise E2EE Relay tunnel strictly for parallel media streaming
+/// (`Hello.client_name = "orbit-media-lane"` so the daemon skips broadcast event subscriptions).
+pub(crate) async fn connect_media_lane_via_relay(
+    host_id: &str,
+    relay_base_url: &str,
+    daemon_pubkey_b64: &str,
+    pairing_secret: &str,
+    mesh_id: Option<&str>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_via_relay_with_timeouts_and_client(
+        host_id,
+        relay_base_url,
+        daemon_pubkey_b64,
+        pairing_secret,
+        None,
+        mesh_id,
+        SESSION_PING_INTERVAL,
+        SESSION_LIVENESS_TIMEOUT,
+        None,
+        orbit_protocol::MEDIA_LANE_CLIENT_NAME,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_via_relay_with_timeouts(
     host_id: &str,
@@ -1269,6 +1317,34 @@ async fn connect_via_relay_with_timeouts(
     ping_interval: Duration,
     liveness_timeout: Duration,
     app_in_background: Option<Arc<AtomicBool>>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_via_relay_with_timeouts_and_client(
+        host_id,
+        relay_base_url,
+        daemon_pubkey_b64,
+        pairing_secret,
+        replica,
+        mesh_id,
+        ping_interval,
+        liveness_timeout,
+        app_in_background,
+        "orbit-e2ee",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_via_relay_with_timeouts_and_client(
+    host_id: &str,
+    relay_base_url: &str,
+    daemon_pubkey_b64: &str,
+    pairing_secret: &str,
+    replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
+    ping_interval: Duration,
+    liveness_timeout: Duration,
+    app_in_background: Option<Arc<AtomicBool>>,
+    client_name: &str,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     // Reject empty or malformed pairing_secret fail-closed BEFORE dialing the relay.
     let _ = orbit_crypto::derive_e2ee_psk(pairing_secret).map_err(|_| {
@@ -1417,6 +1493,7 @@ async fn connect_via_relay_with_timeouts(
         ping_interval,
         liveness_timeout,
         app_in_background,
+        client_name,
     )
     .await
 }
@@ -1654,6 +1731,7 @@ pub async fn connect_via_peer_bridge_with_mesh(
         SESSION_PING_INTERVAL,
         SESSION_LIVENESS_TIMEOUT,
         None,
+        "orbit-e2ee",
     )
     .await
 }
@@ -1672,13 +1750,14 @@ async fn complete_e2ee_session_tasks(
     ping_interval: Duration,
     liveness_timeout: Duration,
     app_in_background: Option<Arc<AtomicBool>>,
+    client_name: &str,
 ) -> Result<HostSessionHandle, ClientCoreError> {
-    let shared_chan = Arc::new(tokio::sync::Mutex::new(write_chan));
+    let (mut chan_writer, mut chan_reader) = write_chan.split();
 
     {
         let hello = WireMessage::Hello {
             client_id: Uuid::new_v4().to_string(),
-            client_name: "orbit-e2ee".into(),
+            client_name: client_name.into(),
             protocol_version: PROTOCOL_VERSION,
             supports_zstd: true,
             mesh_id: mesh_id
@@ -1689,7 +1768,7 @@ async fn complete_e2ee_session_tasks(
             mesh_hosts: None,
         };
         let plain = hello.encode_e2ee(true)?;
-        let ct = shared_chan.lock().await.seal_record(&plain)?;
+        let ct = chan_writer.seal_record(&plain)?;
         ct_out_tx
             .send((ct, None))
             .await
@@ -1744,7 +1823,6 @@ async fn complete_e2ee_session_tasks(
     });
 
     let write_bus = bus.clone();
-    let chan_writer = shared_chan.clone();
     let writer_shutdown_tx = shutdown_tx.clone();
     let mut writer_shutdown_rx = shutdown_rx.clone();
     tokio::spawn(async move {
@@ -1777,7 +1855,7 @@ async fn complete_e2ee_session_tasks(
                             p
                         }
                     };
-                    let Ok(ct) = chan_writer.lock().await.seal_record(&plain) else {
+                    let Ok(ct) = chan_writer.seal_record(&plain) else {
                         if let Some(receipt) = receipt {
                             let _ = receipt.send(Err(OutboxSendError::TransportFailed));
                         }
@@ -1796,9 +1874,8 @@ async fn complete_e2ee_session_tasks(
     });
 
     let read_bus = bus.clone();
-    let chan_reader = shared_chan;
     let owned_host_id = host_id.to_string();
-    let reader_shutdown_tx = shutdown_tx;
+    let reader_shutdown_tx = shutdown_tx.clone();
     let mut reader_shutdown_rx = shutdown_rx;
     let reader_last_rx = last_rx_ms;
     let reader_bg = app_in_background;
@@ -1814,7 +1891,7 @@ async fn complete_e2ee_session_tasks(
                     match timed {
                         Ok(Some(ct)) => {
                             reader_last_rx.store(unix_ms_now(), Ordering::Relaxed);
-                            let Ok(plain) = chan_reader.lock().await.open_record(&ct) else {
+                            let Ok(plain) = chan_reader.open_record(&ct) else {
                                 break;
                             };
                             if plain.is_empty() {
@@ -1869,6 +1946,7 @@ async fn complete_e2ee_session_tasks(
         welcome_host: None,
         out_tx,
         bus,
+        shutdown_tx: Some(shutdown_tx),
         fleet_workspace_mirror: None,
         _ssh_tunnel: None,
     })
@@ -2845,6 +2923,7 @@ mod direct_auth_tests {
                             composer_draft_sync_supported: false,
                             supports_rich_side_sessions: false,
                             supports_exact_create_mode: false,
+                            supports_media_preview: false,
                         }),
                     };
                     let json = serde_json::to_string(&welcome).expect("welcome json");
@@ -2927,6 +3006,7 @@ mod direct_auth_tests {
                                 composer_draft_sync_supported: false,
                                 supports_rich_side_sessions: false,
                                 supports_exact_create_mode: false,
+                                supports_media_preview: false,
                             }),
                         };
                         let json = serde_json::to_string(&welcome).expect("welcome json");
@@ -3016,6 +3096,7 @@ mod direct_auth_tests {
             Duration::from_millis(60),
             Duration::from_millis(220),
             None,
+            "orbit-client-core-test",
         )
         .await
         .expect("complete e2ee tasks");

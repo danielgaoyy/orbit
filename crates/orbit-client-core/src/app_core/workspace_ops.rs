@@ -1796,6 +1796,73 @@ impl OrbitAppCore {
             .and_then(|g| g.get(host_id).and_then(|h| h.session.clone()))
     }
 
+    pub(crate) fn host_supports_media_preview(&self, host_id: &str) -> bool {
+        self.hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_media_preview))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn media_lane_relay_target(
+        &self,
+        host_id: &str,
+    ) -> Option<crate::media_server::MediaLaneRelayTarget> {
+        let (relay_url, pubkey, secret, session_gen) = {
+            let guard = self.hosts.read().ok()?;
+            let h = guard.get(host_id)?;
+            if h.is_local {
+                return None;
+            }
+            let session = h.session.as_ref()?;
+            if session.mode != HostConnectionState::OnlineRelay {
+                return None;
+            }
+            if h.profile.daemon_pubkey_b64.trim().is_empty()
+                || h.profile.pairing_secret.trim().is_empty()
+            {
+                return None;
+            }
+            (
+                h.profile.relay_url.clone(),
+                h.profile.daemon_pubkey_b64.clone(),
+                h.profile.pairing_secret.clone(),
+                h.session_gen,
+            )
+        };
+
+        let mut relay_urls = Vec::new();
+        if let Some(primary) = relay_url.filter(|u| !u.trim().is_empty()) {
+            relay_urls.push(primary);
+        }
+        if let Some(net) = load_fleet_network_from_store(&self.store) {
+            if let Some(p) = net.primary_relay_url
+                && !p.trim().is_empty()
+                && !relay_urls.contains(&p)
+            {
+                relay_urls.push(p);
+            }
+            for u in net.relay_urls {
+                if !u.trim().is_empty() && !relay_urls.contains(&u) {
+                    relay_urls.push(u);
+                }
+            }
+        }
+        if relay_urls.is_empty() {
+            return None;
+        }
+        let mesh = self.active_mesh_id();
+        let mesh_id = (!mesh.trim().is_empty()).then_some(mesh);
+        Some(crate::media_server::MediaLaneRelayTarget {
+            host_id: host_id.to_string(),
+            relay_urls,
+            daemon_pubkey_b64: pubkey,
+            pairing_secret: secret,
+            mesh_id,
+            session_gen,
+        })
+    }
+
     pub(crate) async fn read_workspace_file_request_async(
         self: &Arc<Self>,
         req: crate::contract::ReadWorkspaceFileRequest,
@@ -1838,5 +1905,29 @@ impl OrbitAppCore {
         })
         .await
         .map_err(|_| "local media resolve task cancelled".to_string())?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_local_host(&self, host_id: &str) {
+        let mut state = HostMemoryState::new(SavedHostProfile {
+            host_id: host_id.to_string(),
+            hostname: host_id.to_string(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::Auto,
+            remote_daemon_port: 6868,
+            custom_direct_endpoint: None,
+            daemon_pubkey_b64: "test-key".into(),
+            direct_endpoints: vec![],
+            relay_url: None,
+            pairing_secret: "paired".into(),
+            pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
+            state: HostConnectionState::OnlineDirect,
+        });
+        state.is_local = true;
+        if let Ok(mut hosts) = self.hosts.write() {
+            hosts.insert(host_id.to_string(), state);
+        }
     }
 }

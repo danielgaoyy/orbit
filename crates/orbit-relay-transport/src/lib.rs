@@ -688,6 +688,9 @@ impl SshRelaySession {
             keepalive_interval: Some(Duration::from_secs(SSH_KEEPALIVE_INTERVAL_SECS)),
             keepalive_max: 3,
             nodelay: true,
+            // High-BDP SSH channel window (16 MiB) prevents cross-region media stalls.
+            window_size: 16 * 1024 * 1024,
+            maximum_packet_size: 32_768,
             ..Default::default()
         });
         let handler = OrbitSshHandler {

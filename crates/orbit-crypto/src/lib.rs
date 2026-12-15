@@ -20,7 +20,7 @@ pub use vault::{
 };
 
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash, Random};
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{Builder, HandshakeState, StatelessTransportState};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const NOISE_PATTERN: &str = "Noise_NK_25519_ChaChaPoly_SHA256";
@@ -556,27 +556,55 @@ pub struct ClientHandshake {
 /// Responder (Daemon) handshake helper holding its static private key.
 pub struct DaemonHandshake;
 
-/// Established authenticated E2EE session with replay-protected counters and automatic chunking.
-pub struct SecureChannel {
-    transport: TransportState,
-    /// Reusable scratch buffer grown lazily up to the active chunk size and zeroized on
-    /// reallocation and drop, eliminating per-record 65 KiB heap churn.
+/// Independent send half of an established [`SecureChannel`], enabling full-duplex
+/// concurrent encryption without contending with the receive path.
+pub struct SecureSender {
+    transport: Arc<StatelessTransportState>,
+    nonce: u64,
     scratch: Zeroizing<Vec<u8>>,
 }
 
+/// Independent receive half of an established [`SecureChannel`], enabling full-duplex
+/// concurrent decryption without contending with the send path.
+pub struct SecureReceiver {
+    transport: Arc<StatelessTransportState>,
+    nonce: u64,
+    scratch: Zeroizing<Vec<u8>>,
+}
+
+/// Established authenticated E2EE session with replay-protected counters and automatic chunking.
+pub struct SecureChannel {
+    sender: SecureSender,
+    receiver: SecureReceiver,
+}
+
+fn grow_zeroizing_scratch(scratch: &mut Zeroizing<Vec<u8>>, min_len: usize) {
+    if min_len > scratch.capacity() {
+        scratch.as_mut_slice().zeroize();
+    }
+    scratch.resize(min_len, 0);
+}
+
 impl SecureChannel {
-    fn from_transport(transport: TransportState) -> Self {
+    fn from_transport(transport: StatelessTransportState) -> Self {
+        let shared = Arc::new(transport);
         Self {
-            transport,
-            scratch: Zeroizing::new(Vec::new()),
+            sender: SecureSender {
+                transport: Arc::clone(&shared),
+                nonce: 0,
+                scratch: Zeroizing::new(Vec::new()),
+            },
+            receiver: SecureReceiver {
+                transport: shared,
+                nonce: 0,
+                scratch: Zeroizing::new(Vec::new()),
+            },
         }
     }
 
-    fn grow_scratch(&mut self, min_len: usize) {
-        if min_len > self.scratch.capacity() {
-            self.scratch.as_mut_slice().zeroize();
-        }
-        self.scratch.resize(min_len, 0);
+    /// Split into independent lock-free send and receive halves for full-duplex E2EE tasks.
+    pub fn split(self) -> (SecureSender, SecureReceiver) {
+        (self.sender, self.receiver)
     }
 }
 
@@ -612,7 +640,7 @@ impl ClientHandshake {
             return Err(CryptoError::AuthenticationFailed);
         }
         Ok(SecureChannel::from_transport(
-            self.state.into_transport_mode()?,
+            self.state.into_stateless_transport_mode()?,
         ))
     }
 }
@@ -649,13 +677,13 @@ impl DaemonHandshake {
         }
 
         Ok((
-            SecureChannel::from_transport(state.into_transport_mode()?),
+            SecureChannel::from_transport(state.into_stateless_transport_mode()?),
             msg2,
         ))
     }
 }
 
-impl SecureChannel {
+impl SecureSender {
     /// Encrypt an arbitrarily sized frame into length-prefixed Noise transport chunks.
     pub fn seal_record(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let chunk_count = if plaintext.is_empty() {
@@ -669,25 +697,37 @@ impl SecureChannel {
         out.extend_from_slice(&count.to_be_bytes());
 
         if plaintext.is_empty() {
+            if self.nonce == u64::MAX {
+                return Err(CryptoError::Noise(snow::Error::State(
+                    snow::error::StateProblem::Exhausted,
+                )));
+            }
             let needed = 64;
             if self.scratch.len() < needed {
-                self.grow_scratch(needed);
+                grow_zeroizing_scratch(&mut self.scratch, needed);
             }
             let n = self
                 .transport
-                .write_message(&[], &mut self.scratch[..needed])?;
+                .write_message(self.nonce, &[], &mut self.scratch[..needed])?;
+            self.nonce = self.nonce.wrapping_add(1);
             let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
             out.extend_from_slice(&len_u16.to_be_bytes());
             out.extend_from_slice(&self.scratch[..n]);
         } else {
             for chunk in plaintext.chunks(MAX_NOISE_CHUNK_PLAINTEXT) {
+                if self.nonce == u64::MAX {
+                    return Err(CryptoError::Noise(snow::Error::State(
+                        snow::error::StateProblem::Exhausted,
+                    )));
+                }
                 let needed = chunk.len() + 64;
                 if self.scratch.len() < needed {
-                    self.grow_scratch(needed);
+                    grow_zeroizing_scratch(&mut self.scratch, needed);
                 }
-                let n = self
-                    .transport
-                    .write_message(chunk, &mut self.scratch[..needed])?;
+                let n =
+                    self.transport
+                        .write_message(self.nonce, chunk, &mut self.scratch[..needed])?;
+                self.nonce = self.nonce.wrapping_add(1);
                 let len_u16 = u16::try_from(n).map_err(|_| CryptoError::MalformedRecord)?;
                 out.extend_from_slice(&len_u16.to_be_bytes());
                 out.extend_from_slice(&self.scratch[..n]);
@@ -695,7 +735,9 @@ impl SecureChannel {
         }
         Ok(out)
     }
+}
 
+impl SecureReceiver {
     /// Decrypt and verify a length-prefixed Noise record, rejecting tampering or replays.
     pub fn open_record(&mut self, record: &[u8]) -> Result<Vec<u8>, CryptoError> {
         if record.len() < 4 {
@@ -711,6 +753,11 @@ impl SecureChannel {
         let mut plaintext = Vec::with_capacity(est_plain);
 
         for _ in 0..chunk_count {
+            if self.nonce == u64::MAX {
+                return Err(CryptoError::Noise(snow::Error::State(
+                    snow::error::StateProblem::Exhausted,
+                )));
+            }
             if cursor + 2 > record.len() {
                 return Err(CryptoError::MalformedRecord);
             }
@@ -721,12 +768,14 @@ impl SecureChannel {
             }
             let needed = ct_len.max(64);
             if self.scratch.len() < needed {
-                self.grow_scratch(needed);
+                grow_zeroizing_scratch(&mut self.scratch, needed);
             }
             let n = self.transport.read_message(
+                self.nonce,
                 &record[cursor..cursor + ct_len],
                 &mut self.scratch[..needed],
             )?;
+            self.nonce = self.nonce.wrapping_add(1);
             plaintext.extend_from_slice(&self.scratch[..n]);
             cursor += ct_len;
         }
@@ -735,6 +784,18 @@ impl SecureChannel {
             return Err(CryptoError::MalformedRecord);
         }
         Ok(plaintext)
+    }
+}
+
+impl SecureChannel {
+    /// Encrypt an arbitrarily sized frame into length-prefixed Noise transport chunks.
+    pub fn seal_record(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.sender.seal_record(plaintext)
+    }
+
+    /// Decrypt and verify a length-prefixed Noise record, rejecting tampering or replays.
+    pub fn open_record(&mut self, record: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.receiver.open_record(record)
     }
 }
 
@@ -784,7 +845,7 @@ impl RelayPopInitiator {
             return Err(CryptoError::PopVerificationFailed);
         }
         Ok(SecureChannel::from_transport(
-            self.state.into_transport_mode()?,
+            self.state.into_stateless_transport_mode()?,
         ))
     }
 }
@@ -821,7 +882,7 @@ impl RelayPopResponder {
         }
 
         Ok((
-            SecureChannel::from_transport(state.into_transport_mode()?),
+            SecureChannel::from_transport(state.into_stateless_transport_mode()?),
             msg2,
         ))
     }
@@ -1226,10 +1287,10 @@ mod tests {
         let ct = client_chan.seal_record(&multi).expect("warm seal");
         assert_eq!(daemon_chan.open_record(&ct).expect("warm open"), multi);
 
-        let client_ptr = client_chan.scratch.as_ptr();
-        let client_cap = client_chan.scratch.capacity();
-        let daemon_ptr = daemon_chan.scratch.as_ptr();
-        let daemon_cap = daemon_chan.scratch.capacity();
+        let client_ptr = client_chan.sender.scratch.as_ptr();
+        let client_cap = client_chan.sender.scratch.capacity();
+        let daemon_ptr = daemon_chan.receiver.scratch.as_ptr();
+        let daemon_cap = daemon_chan.receiver.scratch.capacity();
         assert!(client_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 64);
         assert!(daemon_cap >= MAX_NOISE_CHUNK_PLAINTEXT + 16);
 
@@ -1242,12 +1303,65 @@ mod tests {
                 let sealed = client_chan.seal_record(payload).expect("seal");
                 let opened = daemon_chan.open_record(&sealed).expect("open");
                 assert_eq!(opened.as_slice(), payload);
-                assert_eq!(client_chan.scratch.as_ptr(), client_ptr);
-                assert_eq!(client_chan.scratch.capacity(), client_cap);
-                assert_eq!(daemon_chan.scratch.as_ptr(), daemon_ptr);
-                assert_eq!(daemon_chan.scratch.capacity(), daemon_cap);
+                assert_eq!(client_chan.sender.scratch.as_ptr(), client_ptr);
+                assert_eq!(client_chan.sender.scratch.capacity(), client_cap);
+                assert_eq!(daemon_chan.receiver.scratch.as_ptr(), daemon_ptr);
+                assert_eq!(daemon_chan.receiver.scratch.capacity(), daemon_cap);
             }
         }
+    }
+
+    #[test]
+    fn split_secure_channel_supports_concurrent_full_duplex_encryption() {
+        let host_kp = HostIdentityKeypair::generate().expect("keygen");
+        let pub_bytes = host_kp.public_bytes().expect("pub");
+        let priv_bytes = host_kp.private_bytes_zeroizing().expect("priv");
+        let secret = generate_pairing_secret();
+
+        let (client_hs, msg1) = ClientHandshake::new(&pub_bytes, &secret).expect("client init");
+        let (daemon_chan, msg2) =
+            DaemonHandshake::accept(&priv_bytes, &secret, &msg1).expect("daemon accept");
+        let client_chan = client_hs.finalize(&msg2).expect("client finalize");
+
+        let (mut c_tx, mut c_rx) = client_chan.split();
+        let (mut d_tx, mut d_rx) = daemon_chan.split();
+
+        let (c2d_tx, c2d_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (d2c_tx, d2c_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+
+        let t1 = std::thread::spawn(move || {
+            for i in 0u8..16 {
+                let payload = vec![i.wrapping_mul(7); 80_000 + (i as usize) * 131];
+                let ct = c_tx.seal_record(&payload).expect("client seal");
+                c2d_tx.send(ct).expect("send c2d");
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0u8..16 {
+                let payload = vec![i.wrapping_mul(13); 90_000 + (i as usize) * 97];
+                let ct = d_tx.seal_record(&payload).expect("daemon seal");
+                d2c_tx.send(ct).expect("send d2c");
+            }
+        });
+        let t3 = std::thread::spawn(move || {
+            for i in 0u8..16 {
+                let ct = c2d_rx.recv().expect("recv c2d");
+                let plain = d_rx.open_record(&ct).expect("daemon open");
+                assert_eq!(plain, vec![i.wrapping_mul(7); 80_000 + (i as usize) * 131]);
+            }
+        });
+        let t4 = std::thread::spawn(move || {
+            for i in 0u8..16 {
+                let ct = d2c_rx.recv().expect("recv d2c");
+                let plain = c_rx.open_record(&ct).expect("client open");
+                assert_eq!(plain, vec![i.wrapping_mul(13); 90_000 + (i as usize) * 97]);
+            }
+        });
+
+        t1.join().expect("t1");
+        t2.join().expect("t2");
+        t3.join().expect("t3");
+        t4.join().expect("t4");
     }
 
     #[test]

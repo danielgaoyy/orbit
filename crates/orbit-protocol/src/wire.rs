@@ -29,6 +29,53 @@ fn wire_default_workflow_concurrency() -> u32 {
     3
 }
 
+fn wire_is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn wire_default_media_preview_quality() -> u8 {
+    82
+}
+
+/// Requested server-side media optimization variant for [`WireMessage::ReadMediaPreview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "variant", rename_all = "snake_case")]
+pub enum MediaPreviewKind {
+    /// Downscaled web-ready image preview (progressive/baseline JPEG for opaque images,
+    /// resized PNG for alpha images, pass-through for small/SVG/animated media).
+    ImageThumbnail {
+        /// Maximum pixel length of the longer edge (clamped server-side to `128..=2560`).
+        max_edge: u32,
+        /// Encoder quality hint (`50..=92`, default `82`).
+        #[serde(default = "wire_default_media_preview_quality")]
+        quality: u8,
+    },
+    /// Fast first-frame JPEG poster extracted from a video file.
+    VideoPoster {
+        /// Maximum pixel length of the longer edge (clamped server-side to `128..=1600`).
+        max_edge: u32,
+    },
+    /// Fast-start / smooth-bitrate preview MP4 stream for low-latency remote playback.
+    VideoFastStream,
+}
+
+/// Boxed wire payload for [`WireMessage::ReadMediaPreview`] (keeps `size_of::<WireMessage>()` compact).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadMediaPreviewRequest {
+    pub request_id: Uuid,
+    pub cwd: String,
+    pub path: String,
+    pub kind: MediaPreviewKind,
+    #[serde(default)]
+    pub offset_bytes: u64,
+    #[serde(default)]
+    pub max_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "wire_is_zero_u64")]
+    pub stream_id: u64,
+}
+
 fn deserialize_uuid_or_null<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -990,6 +1037,17 @@ pub enum WireMessage {
         max_bytes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_etag: Option<String>,
+        #[serde(default, skip_serializing_if = "wire_is_zero_u64")]
+        stream_id: u64,
+    },
+    /// Server-side optimized media preview/poster/fast-start stream fetch.
+    /// Daemon responds with a binary [`MediaBinaryFrame`] (`DIRECT_BIN_MEDIA` / `E2EE_FRAME_MEDIA`)
+    /// or a correlated [`WireMessage::RpcError`].
+    ReadMediaPreview(Box<ReadMediaPreviewRequest>),
+    /// Best-effort cancellation of queued or in-flight media chunks for `stream_id`
+    /// (for example when a `<video>` player seeks away or a viewer closes).
+    CancelMediaStream {
+        stream_id: u64,
     },
     WorkspaceFileContentResponse(Box<WorkspaceFileContentResponsePayload>),
     WriteWorkspaceFile {
@@ -3402,9 +3460,18 @@ pub struct MediaBinaryFrame {
 
 pub const MEDIA_FRAME_FLAG_EOF: u8 = 0x01;
 pub const MEDIA_FRAME_FLAG_ETAG_MISMATCH: u8 = 0x02;
+/// Set when a `ReadMediaPreview` request served the untouched original file directly
+/// (e.g. small image, SVG, animated GIF/WebP, or already-faststart low-bitrate video).
+pub const MEDIA_FRAME_FLAG_PASSTHROUGH_ORIGINAL: u8 = 0x04;
 pub const DEFAULT_MEDIA_RANGE_CHUNK_BYTES: u32 = 512 * 1024;
+/// Low-latency streaming chunk size (256 KiB) tuned to minimize store-and-forward RTT over Relay.
+pub const FAST_MEDIA_STREAM_CHUNK_BYTES: u32 = 256 * 1024;
 pub const MAX_MEDIA_RANGE_CHUNK_BYTES: u32 = 1024 * 1024;
 pub const MAX_MEDIA_STREAM_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Client name identifying a dedicated background media streaming lane (`Hello.client_name`).
+/// Daemons skip broadcast event subscriptions on media lanes so control traffic never contends.
+pub const MEDIA_LANE_CLIENT_NAME: &str = "orbit-media-lane";
 
 /// Discriminator byte prefix for raw binary media frames on direct WebSockets (`'M'`).
 pub const DIRECT_BIN_MEDIA: u8 = 0x4D;
@@ -3647,6 +3714,8 @@ impl WireMessage {
             | Self::SearchMessages { .. }
             | Self::ReadWorkspaceFile { .. }
             | Self::ReadMediaRange { .. }
+            | Self::ReadMediaPreview(..)
+            | Self::CancelMediaStream { .. }
             | Self::WriteWorkspaceFile { .. }
             | Self::CreateWorkspaceEntry { .. }
             | Self::RenameWorkspaceEntry { .. }
@@ -3990,6 +4059,13 @@ impl WireMessage {
     pub fn decode_zstd(compressed: &[u8]) -> Result<Self, ProtocolError> {
         zstd_codec::decode_wire_message(compressed)
     }
+
+    /// Decompress a Zstd-compressed wire JSON payload into raw UTF-8/bytes with the same
+    /// 40 MiB anti-bomb cap (used for error correlation when deserialization fails).
+    #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
+    pub fn decompress_zstd_raw(compressed: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+        zstd_codec::decompress_wire_raw(compressed)
+    }
 }
 
 #[cfg(all(feature = "zstd-compression", not(target_arch = "wasm32")))]
@@ -4207,6 +4283,24 @@ mod zstd_codec {
             }
         })
     }
+
+    pub(super) fn decompress_wire_raw(compressed: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+        ZSTD_TLS.with(|cell| {
+            if let Ok(mut tls) = cell.try_borrow_mut() {
+                let decomp_res = tls.decompress_into_scratch(compressed);
+                let res = match decomp_res {
+                    Ok(()) => Ok(tls.decode_scratch.clone()),
+                    Err(err) => Err(err),
+                };
+                trim_scratch(&mut tls.decode_scratch);
+                res
+            } else {
+                let mut fallback = ThreadLocalZstd::new();
+                fallback.decompress_into_scratch(compressed)?;
+                Ok(fallback.decode_scratch)
+            }
+        })
+    }
 }
 
 impl TerminalBinaryFrame {
@@ -4353,5 +4447,10 @@ impl MediaBinaryFrame {
     #[must_use]
     pub fn is_etag_mismatch(&self) -> bool {
         (self.flags & MEDIA_FRAME_FLAG_ETAG_MISMATCH) != 0
+    }
+
+    #[must_use]
+    pub fn is_passthrough_original(&self) -> bool {
+        (self.flags & MEDIA_FRAME_FLAG_PASSTHROUGH_ORIGINAL) != 0
     }
 }

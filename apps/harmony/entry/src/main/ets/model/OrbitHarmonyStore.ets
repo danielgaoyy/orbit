@@ -14495,7 +14495,11 @@ export class OrbitHarmonyStore {
       if (modality === 'video' || modality === 'audio') {
         const resolved = this.resolveMediaUrl(cleanHost, cleanCwd, cleanPath);
         if (resolved !== null) {
-          this.openMediaViewerModal(resolved.url, basenameOfPath(cleanPath), modality);
+          let mediaUrl = resolved.url;
+          if (modality === 'video' && /^http:\/\/127\.0\.0\.1:\d+\/m\//i.test(mediaUrl)) {
+            mediaUrl = mediaUrl.includes('?') ? `${mediaUrl}&stream=preview` : `${mediaUrl}?stream=preview`;
+          }
+          this.openMediaViewerModal(mediaUrl, basenameOfPath(cleanPath), modality);
           return;
         }
       }

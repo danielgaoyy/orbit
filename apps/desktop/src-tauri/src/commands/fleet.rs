@@ -17,7 +17,7 @@ use orbit_client_core::desktop_ops::{
 };
 use orbit_client_core::sidebar::FleetSidebarView;
 use orbit_protocol::{AgentProfile, ClientUiPreferencesPatch, ClientUiPreferencesView};
-use tauri::{State, ipc::Channel};
+use tauri::{AppHandle, State, ipc::Channel};
 
 use crate::DesktopAppState;
 use crate::commands::{
@@ -25,7 +25,8 @@ use crate::commands::{
 };
 use crate::updater::{
     AppUpdateProgress, CURRENT_APP_VERSION, LocalDaemonSyncResult, ReleaseUpdateInfo,
-    check_latest_release, ensure_bundled_sidecar_installed, perform_one_click_update,
+    UpdateTransactionStatus, check_latest_release, ensure_bundled_sidecar_installed,
+    get_last_update_status_impl, perform_one_click_update,
     sync_local_daemon as run_sync_local_daemon,
 };
 
@@ -49,8 +50,16 @@ core_blocking_try! {
     pair_ssh_host(ssh_alias: String, remote_port: Option<u16>) -> HostCardView
         => |c| c.pair_ssh_host_blocking(&ssh_alias, remote_port);
     pair_local_host() -> HostCardView => |c| {
-        let _ = ensure_bundled_sidecar_installed();
-        c.pair_local_host_blocking()
+        if let Err(err) = ensure_bundled_sidecar_installed() {
+            tracing::error!(
+                error = %err,
+                "Failed to install bundled orbit CLI sidecar into ~/.local/bin before pairing local host"
+            );
+            return Err(format!(
+                "Failed to install local Orbit CLI runtime before connecting this machine: {err}"
+            ));
+        }
+        c.pair_local_host_blocking().map_err(|e| e.to_string())
     };
     remove_host(host_id: String) -> () => |c| c.remove_host(&host_id);
     update_host_config(
@@ -257,10 +266,16 @@ pub async fn check_app_update() -> Result<ReleaseUpdateInfo, String> {
 
 #[tauri::command]
 pub async fn perform_app_self_update(
+    app: AppHandle,
     target_tag: Option<String>,
     on_progress: Channel<AppUpdateProgress>,
 ) -> Result<(), String> {
-    perform_one_click_update(target_tag, on_progress).await
+    perform_one_click_update(&app, target_tag, on_progress).await
+}
+
+#[tauri::command]
+pub fn get_last_update_status() -> Result<Option<UpdateTransactionStatus>, String> {
+    get_last_update_status_impl()
 }
 
 #[tauri::command]

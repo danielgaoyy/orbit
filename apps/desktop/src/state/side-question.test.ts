@@ -474,3 +474,28 @@ it("cancelling a restored entry with a matching ID cannot stop a live turn elsew
   assert.equal(cancel.mock.callCount(), 1);
   assert.deepEqual(cancel.mock.calls[0].arguments, ["h1", "req"]);
 });
+
+it("combines thinking, step updates, native blocks and usage in the final answer", async (t) => {
+  const store = setup();
+  const emit = mockStream(t);
+  const preview = t.mock.method(orbitIpc, "parseMarkdownPreview", async () => []);
+  await store.submit();
+  const step = { step_id: "step", kind: "read" as const, label: "Read", path: "/repo/file" };
+  emit({ kind: "thinking_delta", request_id: "req", text_delta: "one" });
+  emit({ kind: "thinking_delta", request_id: "req", text_delta: " two" });
+  emit({ kind: "step_started", request_id: "req", step: { ...step, status: "running" } });
+  emit({ kind: "step_updated", request_id: "req",
+    step: { step_id: "step", kind: "read", label: "Ready", status: "completed" } });
+  emit({ kind: "delta", request_id: "req", text_delta: "first" });
+  const blocks = [{ kind: "paragraph" as const, spans: [] }];
+  emit({ kind: "blocks", request_id: "req", blocks });
+  emit({ kind: "done", request_id: "req", full_text: "final", error: null,
+    usage: { output_tokens: 5 }, blocks });
+  const [entry] = store.getState().sideQuestionsByScope[scope];
+  assert.equal(entry.thinking, "one two");
+  assert.deepEqual(entry.steps, [{ ...step, label: "Ready", status: "completed" }]);
+  assert.equal(entry.answer, "final");
+  assert.deepEqual(entry.blocks, blocks);
+  assert.equal(entry.usage?.output_tokens, 5);
+  assert.equal(preview.mock.callCount(), 0);
+});

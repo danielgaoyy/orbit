@@ -5,7 +5,6 @@ import {
   type SideQuestionAttachment,
   type SideQuestionEntryView,
   type SideQuestionQuote,
-  type SideQuestionStepRecord,
 } from "@/lib/orbit-ipc";
 import {
   SIDE_PANEL_MAX_SCOPES,
@@ -19,6 +18,7 @@ import {
   sideQuestionTabId,
   sideQuestionTabStateKey,
 } from "../side-panel-scope";
+import { runSideQuestionStream } from "../side-question-stream";
 import { composerScopeKey, sideQuestionScopeKey } from "../store-helpers";
 import type {
   OrbitStoreContext,
@@ -31,13 +31,13 @@ import type {
   SidePanelOpenSource,
   SideQuestionEntry,
   SideQuestionModelOverride,
-  SideQuestionScopeMeta,
 } from "../store-types";
 
 export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
   const cancelByEntry = new WeakMap<SideQuestionEntry, () => void>();
   const warmByScope = new Map<string, { key: string; at: number }>();
+  const invalidateWarm = (key: string) => warmByScope.delete(key);
   const pendingReset = new Map<string, Promise<void>>();
   const pendingHistory = new Map<string, { cwd: string }>();
 
@@ -194,20 +194,6 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       syncedParentSeq: v.synced_parent_seq,
       usage: v.usage ?? null,
     };
-  }
-
-  function upsertSideStep(
-    prev: readonly SideQuestionStepRecord[] | undefined,
-    step: SideQuestionStepRecord,
-  ): SideQuestionStepRecord[] {
-    const list = prev ? [...prev] : [];
-    const idx = list.findIndex((s) => s.step_id === step.step_id);
-    if (idx >= 0) {
-      list[idx] = { ...list[idx], ...step };
-      return list;
-    }
-    list.push(step);
-    return list;
   }
 
   return {
@@ -890,230 +876,31 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       });
       draftPersistence.flushNow();
 
-      let accumText = "";
-      let accumThinking = "";
-      let receivedNativeBlocks = false;
-      let parseTimer: ReturnType<typeof setTimeout> | null = null;
-      let parseRevision = 0;
-
-      // History hydration and draft/optimistic promotion keep the live entry object.
-      // Track that object, since persisted IDs can repeat on a different host.
-      let activeScope = scope;
-      let activeEntry = newEntry;
-      let index = snap.sideQuestionsByScope[scope]?.length ?? 0;
-      const patchEntry = (
-        mutate: (entry: SideQuestionEntry) => SideQuestionEntry,
-        meta?: SideQuestionScopeMeta,
-      ) => {
-        setState((s) => {
-          const entries = s.sideQuestionsByScope;
-          if (entries[activeScope]?.[index] !== activeEntry) {
-            index = entries[activeScope]?.indexOf(activeEntry) ?? -1;
-            if (index < 0) {
-              for (const candidate in entries) {
-                if (candidate === activeScope) continue;
-                index = entries[candidate].indexOf(activeEntry);
-                if (index >= 0) {
-                  activeScope = candidate;
-                  break;
-                }
-              }
-              if (index < 0) return s;
-            }
-          }
-          const next = mutate(activeEntry);
-          if (next === activeEntry && !meta) return s;
-          const list = entries[activeScope].slice();
-          const cancel = cancelByEntry.get(activeEntry);
-          if (cancel) {
-            cancelByEntry.delete(activeEntry);
-            cancelByEntry.set(next, cancel);
-          }
-          activeEntry = next;
-          list[index] = next;
-          return {
-            ...s,
-            sideQuestionsByScope: { ...entries, [activeScope]: list },
-            sideQuestionMetaByScope: meta
-              ? { ...s.sideQuestionMetaByScope, [activeScope]: meta }
-              : s.sideQuestionMetaByScope,
-          };
-        });
-      };
-
-      const invalidatePreview = () => {
-        parseRevision++;
-        if (parseTimer) {
-          clearTimeout(parseTimer);
-          parseTimer = null;
-        }
-      };
-
-      const scheduleLegacyMarkdownParse = (text: string, streaming: boolean) => {
-        invalidatePreview();
-        const rev = parseRevision;
-        const run = () => {
-          void orbitIpc
-            .parseMarkdownPreview(text, streaming)
-            .then((blocks) => {
-              if (rev !== parseRevision) return;
-              if (blocks.length > 0) {
-                patchEntry((e) => ({ ...e, blocks }));
-              }
-            })
-            .catch(() => {});
-        };
-        if (streaming) {
-          parseTimer = setTimeout(run, 85);
-        } else {
-          run();
-        }
-      };
-
-      // The IPC acknowledgement and the stream can finish in either order.
-      let requestId: string | null = null;
-      let cancelled = false;
-      const finish = () => {
-        cancelByEntry.delete(activeEntry);
-        invalidatePreview();
-      };
-      const interrupt = (id: string) => {
-        void orbitIpc.cancelSideQuestion(hostId, id).catch(() => {});
-      };
-      cancelByEntry.set(activeEntry, () => {
-        cancelled = true;
-        finish();
-        if (requestId) interrupt(requestId);
+      await runSideQuestionStream({
+        hostId,
+        agentId: targetAgentId,
+        cwd,
+        threadKey,
+        provider,
+        acpAgentId,
+        model,
+        effort,
+        fastMode,
+        question,
+        attachments: pendingAttachments,
+        quotes: pendingQuotes,
+        forceFreshFork,
+        entryId,
+      }, {
+        scope,
+        newEntry,
+        initialIndex: snap.sideQuestionsByScope[scope]?.length ?? 0,
+        setState,
+        cancelByEntry,
+        invalidateWarm,
+        reset: pendingReset.get(scope),
+        legacyContext: supportsRichSide ? undefined : () => legacyContext(resolved),
       });
-
-      try {
-        // A clear deletes the remote thread. Start the new turn only after deletion finishes.
-        const reset = pendingReset.get(scope);
-        if (reset) await reset;
-        if (cancelled) return;
-        const contextSummary = supportsRichSide ? "" : await legacyContext(resolved);
-        if (cancelled) return;
-        const reqId = await orbitIpc.askSideQuestion(
-          {
-            hostId,
-            agentId: targetAgentId,
-            cwd,
-            threadKey,
-            provider,
-            acpAgentId,
-            model,
-            effort,
-            fastMode,
-            question,
-            contextSummary,
-            attachments: pendingAttachments,
-            quotes: pendingQuotes,
-            forceFreshFork,
-            entryId,
-          },
-          (ev) => {
-            if (!cancelByEntry.has(activeEntry)) return;
-            switch (ev.kind) {
-              case "session_meta": {
-                warmByScope.delete(scope);
-                patchEntry((e) => ({
-                  ...e,
-                  strategy: ev.strategy,
-                  syncedParentSeq: ev.synced_parent_seq,
-                  provider: ev.effective_provider,
-                  acpAgentId: ev.effective_acp_agent_id ?? e.acpAgentId,
-                  model: ev.effective_model ?? e.model,
-                }), {
-                  sideThreadId: ev.side_thread_id,
-                  strategy: ev.strategy,
-                  syncedParentSeq: ev.synced_parent_seq,
-                  parentLatestSeq: ev.parent_latest_seq,
-                  warm: true,
-                  cacheEligible: ev.cache_eligible,
-                  provider: ev.effective_provider,
-                  acpAgentId: ev.effective_acp_agent_id ?? null,
-                  model: ev.effective_model ?? null,
-                  effort,
-                  hydrated: true,
-                });
-                warmByScope.delete(activeScope);
-                break;
-              }
-              case "thinking_delta": {
-                accumThinking += ev.text_delta;
-                patchEntry((e) => ({ ...e, thinking: accumThinking }));
-                break;
-              }
-              case "step_started":
-              case "step_updated": {
-                patchEntry((e) => ({
-                  ...e,
-                  steps: upsertSideStep(e.steps, ev.step),
-                }));
-                break;
-              }
-              case "write_blocked": {
-                patchEntry((e) => {
-                  const prev = e.writeBlocks ?? [];
-                  if (
-                    prev.some(
-                      (w) => w.tool_name === ev.notice.tool_name && w.reason === ev.notice.reason,
-                    )
-                  ) {
-                    return e;
-                  }
-                  return { ...e, writeBlocks: [...prev, ev.notice] };
-                });
-                break;
-              }
-              case "blocks": {
-                receivedNativeBlocks = true;
-                invalidatePreview();
-                patchEntry((e) => ({ ...e, blocks: ev.blocks }));
-                break;
-              }
-              case "delta": {
-                accumText += ev.text_delta;
-                patchEntry((e) => ({ ...e, answer: accumText, status: "streaming" }));
-                if (!receivedNativeBlocks && !supportsRichSide) {
-                  scheduleLegacyMarkdownParse(accumText, true);
-                }
-                break;
-              }
-              case "done": {
-                finish();
-                const finalText = ev.full_text || accumText;
-                const hasError = Boolean(ev.error && ev.error.trim().length > 0);
-                const isCancelled = Boolean(ev.cancelled);
-                const finalBlocks = ev.blocks && ev.blocks.length > 0 ? ev.blocks : undefined;
-                patchEntry((e) => ({
-                  ...e,
-                  answer: finalText,
-                  blocks: finalBlocks ?? e.blocks,
-                  status: isCancelled ? "cancelled" : hasError ? "error" : "done",
-                  error: isCancelled ? null : ev.error,
-                  usage: ev.usage ?? e.usage ?? null,
-                }));
-                if (!finalBlocks && finalText.trim()) {
-                  scheduleLegacyMarkdownParse(finalText, false);
-                }
-                break;
-              }
-            }
-          },
-        );
-        if (!reqId) return;
-        if (cancelled) {
-          interrupt(reqId);
-        } else if (cancelByEntry.has(activeEntry)) {
-          requestId = reqId;
-          patchEntry((e) => ({ ...e, requestId: reqId }));
-        }
-      } catch (err) {
-        if (!cancelByEntry.has(activeEntry)) return;
-        finish();
-        patchEntry((e) => ({ ...e, status: "error", error: String(err) }));
-      }
     },
   };
 }

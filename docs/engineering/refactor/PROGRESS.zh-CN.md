@@ -1792,3 +1792,17 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2954、2967 | 历史记录允许 streaming |
 
 原实现对无关主机调用了一次取消。修复后 TypeScript、21 项通过，含另一主机取消后本机继续接收并可自行取消。最终状态流性能需重测。
+
+## 接手批次九十 · 将单次回答的事件流从侧栏操作中分离
+
+把一次请求拥有的确认、取消、增量合并、工具步骤和 Markdown 预览移至独立文件。作用域、选择、输入、历史与本地重置仍由同一个状态模块持有。通过原有 IPC 类型约束请求和事件。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `c1e473029448cdce07d9cb2e4cb59ec35c78cf87` | 199–212、892–1119 | 原单次请求生命周期和步骤合并 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `dddd85736b0d9820acf56fe2764eb5306746956f` | 36–43、877–906 | 向事件流传入已确定的目标与模型 |
+| `apps/desktop/src/state/side-question-stream.ts` | `97388d0dbc3ddd0e3d997dea03bf8567360419e2` | 1–248 | 条目位置、取消、预览、事件和确认 |
+| `apps/desktop/src/state/side-question.test.ts` | `f9ccfb03a738d9f3500db59953b0a608bf10823e` | 478–501 | 思考增量、步骤覆盖、原生块与用量 |
+| `apps/desktop/src/lib/ipc/types.ts` | `46e836b26bb53ea2dc766acd3a8f3b1b84203b16` | 2901–2926、3004–3059 | 步骤和流事件字段 |
+
+提取前后 22 项通过，TypeScript、Tauri 格式、IPC 守卫、文档索引与版本一致性通过。侧栏操作降至 906 行，事件处理 248 行。全量构建、视觉比较和最终回放另记。

@@ -1456,3 +1456,19 @@ Daemon 的 `side_` 筛选 15 项与全目标严格 Clippy 通过。覆盖首轮�
 | `crates/orbit-daemon/tests/side_turns.rs` | `df44394727cc4273f3cd3ea427839319542cc673` | 17–35、100–154 | 追问排队与首次提示词去重 |
 
 修复前用例在第 130 行收到 `duplicate initial context`，修复后 `cargo test --locked -p orbit-daemon --test side_turns` 通过，同一二进制连续复跑 5 次均通过。模拟进程检查发送内容、部分回复、重复取消与复用。350 ms 用于发起等待，未测真实模型时延。整仓四线程与发布构建另行记录。
+
+## 接手批次七十六 · 统一侧会话历史读写作用域
+
+当请求携带父会话 ID 但本机查不到父摘要时，工作进程和写入已采用会话作用域，读取却重新计算为同目录草稿。用模拟 Pi 在该目录已有草稿回答的条件下复现了错误回放。读取现在复用已解析的规范键，保留原来的父摘要缺失回退、存储结构和消息格式。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 1–310 | 恢复、流事件、默认值与会话和草稿键测试 |
+| `crates/orbit-daemon/src/side_session/context.rs` | `110454e16d46763f2aab9e4f81c08e2e24fcbcb1` | 110–132 | 请求 ID 与参数形成规范键 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `8eec9b9b9559f74b7f6d9b127d3a45f002d0f459` | 1–132 | 读取、恢复、重置与提升按相同键查询 |
+| `crates/orbit-daemon/src/side_session.rs` | `81653da7530bad2fd163b2c09ef969a83ac5b325` | 276–364 | 重复计算历史键、创建线程和写入 |
+| `crates/orbit-daemon/src/side_session.rs` | `963766d55e1662fa62b0b554899ae49002a6b945` | 276–287、301–315、336–359 | 与线程写入共用键 |
+| `crates/orbit-store/src/side_question.rs` | `35c7ce89be1c0a9947c70a493db5bbb5b21ceb21` | 26–91、237–303 | 主键、作用域唯一约束与冲突更新 |
+| `crates/orbit-daemon/tests/side_turns.rs` | `8b8bb3719089ed3584b31274ac70bc3020668752` | 25–40、140–193 | 同目录同线程键下比较实际提示词及两个独立快照 |
+
+原逻辑第 176 行收到 `draft replayed`，修改后 `cargo test --locked -p orbit-daemon --test side_turns` 和 Daemon 全目标严格 Clippy 通过。覆盖新请求的隔离，既有历史内容不做推测性迁移。

@@ -26,6 +26,8 @@ async fn dropping_a_streaming_turn_unregisters_it_before_the_worker_is_reused() 
 while IFS= read -r line; do
   case "$line" in
     *'"type":"abort"'*) printf '%s\n' '{"type":"agent_end"}' ;;
+    *'PRIOR_SIDE_THREAD'*'scope-check'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"draft replayed"}}' '{"type":"agent_end"}' ;;
+    *'scope-check'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"clean"}}' '{"type":"agent_end"}' ;;
     *'orbit_side_question_mode'*'follow-up'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"duplicate initial context"}}' '{"type":"agent_end"}' ;;
     *'follow-up'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}' '{"type":"agent_end"}' ;;
     *) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}' ;;
@@ -150,5 +152,42 @@ done
             "dropped turn is still registered"
         );
     }
+    check_missing_parent_history(&manager, params, &thread_id).await;
     manager.shutdown_all().await;
+}
+
+// An agent can disappear while a question is in transit. Its scope must stay
+// distinct from the draft with the same workspace and thread key.
+async fn check_missing_parent_history(
+    manager: &SideSessionManager,
+    mut params: DaemonAskSideQuestionParams,
+    draft_id: &str,
+) {
+    params.agent_id = Some("unavailable-parent".into());
+    params.question = "scope-check".into();
+    let (tx, _events) = mpsc::channel(8);
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.ask_side_question(params.clone(), tx),
+    )
+    .await
+    .expect("answer timeout")
+    .expect("answer");
+    assert_eq!(response.full_text, "clean");
+    assert_ne!(response.side_thread_id, draft_id);
+    for (parent, expected_id) in [
+        (None, draft_id),
+        (params.agent_id.as_deref(), response.side_thread_id.as_str()),
+    ] {
+        let saved = manager
+            .get_thread(parent, &params.cwd, params.thread_key.as_deref())
+            .await
+            .expect("read thread")
+            .expect("saved thread");
+        assert_eq!(saved.side_thread_id, expected_id);
+        assert_eq!(
+            saved.entries.iter().any(|e| e.question == "scope-check"),
+            parent.is_some()
+        );
+    }
 }

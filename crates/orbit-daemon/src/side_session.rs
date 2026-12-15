@@ -277,13 +277,9 @@ impl SideSessionManager {
         let now_ms = Utc::now().timestamp_millis();
         let parent_latest_seq = target.parent.as_ref().map(|p| p.latest_seq).unwrap_or(0);
 
-        let history_scope = canonical_side_question_scope_key_with_thread(
-            target.parent.as_ref().map(|p| p.agent_id.as_str()),
-            &target.cwd_str,
-            params.thread_key.as_deref(),
-        );
+        // A missing parent summary does not turn an agent-scoped question into a draft.
         let (side_thread_id, prior_entries) = self
-            .turn_history(history_scope, is_first_turn_on_worker)
+            .turn_history(target.scope_key.clone(), is_first_turn_on_worker)
             .await;
         let entry_id = initial_entry_id;
 

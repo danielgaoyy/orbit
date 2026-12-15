@@ -12,7 +12,7 @@ use crate::app_core::OrbitAppCore;
 use crate::contract::ReadWorkspaceFileRequest;
 
 use super::MediaServerState;
-use super::cache::{CachedMediaBlob, MAX_CACHEABLE_FILE_BYTES, compute_cache_key};
+use super::cache::compute_cache_key;
 use super::remote::{ChunkReadError, RemoteMedia, STREAM_CHUNK_BYTES};
 
 impl MediaServerState {
@@ -204,32 +204,11 @@ impl MediaServerState {
                         .await
                         .map_err(|e| format!("failed to flush file: {e}"))?;
                     if total_size > 0
-                        && total_size <= MAX_CACHEABLE_FILE_BYTES
                         && written == total_size
+                        && self.can_cache_complete_media(total_size)
+                        && let Ok(bytes) = tokio::fs::read(tmp_path).await
                     {
-                        let server_bg = Arc::clone(self);
-                        let key_bg = cache_key;
-                        let tmp_copy = tmp_path.to_path_buf();
-                        if let Ok(full_bytes) = tokio::fs::read(&tmp_copy).await {
-                            if let Ok(mut mem) = server_bg.mem_cache.lock() {
-                                mem.insert(
-                                    key_bg.clone(),
-                                    Arc::new(CachedMediaBlob {
-                                        mime_type: mime_type.clone(),
-                                        etag: etag.clone(),
-                                        bytes: full_bytes.clone(),
-                                    }),
-                                );
-                            }
-                            tokio::task::spawn_blocking(move || {
-                                server_bg.write_disk_cache_sync(
-                                    &key_bg,
-                                    &full_bytes,
-                                    &mime_type,
-                                    &etag,
-                                );
-                            });
-                        }
+                        self.cache_complete_media(cache_key, mime_type, etag, bytes);
                     }
                     return Ok(written);
                 }

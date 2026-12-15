@@ -26800,6 +26800,23 @@ fn media_server_streams_local_file_with_http_206_range_and_rejects_bad_token() {
         );
         assert_eq!(body, &png[8..24]);
 
+        for (method, range, status, content_range) in [
+            ("HEAD", "bytes=-16", "206 Partial Content", format!("bytes 248-263/{}", png.len())),
+            ("GET", "bytes=500-", "416 Range Not Satisfiable", format!("bytes */{}", png.len())),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let request = format!(
+                "{method} {req_path} HTTP/1.1\r\nHost: {addr}\r\nRange: {range}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.expect("write req");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.expect("read resp");
+            let (headers, body) = response.split_once("\r\n\r\n").expect("headers and body");
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(headers.contains(&format!("Content-Range: {content_range}")));
+            assert!(body.is_empty());
+        }
+
         // 2. Forged token -> 403 Forbidden
         let mut stream2 = tokio::net::TcpStream::connect(addr)
             .await

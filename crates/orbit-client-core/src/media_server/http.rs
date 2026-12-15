@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::app_core::OrbitAppCore;
 use crate::contract::ReadWorkspaceFileRequest;
 
-use super::cache::{CachedMediaBlob, MAX_CACHEABLE_FILE_BYTES, RemoteMediaMeta, compute_cache_key};
+use super::cache::{RemoteMediaMeta, compute_cache_key};
 use super::remote::{ChunkReadError, MediaChunk, RemoteMedia, STREAM_CHUNK_BYTES};
 use super::{MediaServerState, MediaTicket, sanitize_url_filename};
 
@@ -275,6 +275,51 @@ fn extra_media_response_headers(mime_type: &str, download_filename: Option<&str>
     extra
 }
 
+async fn write_media_headers(
+    stream: &mut TcpStream,
+    range_header: Option<&str>,
+    size_bytes: u64,
+    mime_type: &str,
+    etag: &str,
+    download_filename: Option<&str>,
+) -> Option<std::ops::Range<u64>> {
+    let (status, body, range_line) =
+        match range_header.and_then(|h| parse_range_header(h, size_bytes)) {
+            Some(Ok(ByteRange { start, end })) => (
+                "206 Partial Content",
+                start..end + 1,
+                format!("Content-Range: bytes {start}-{end}/{size_bytes}\r\n"),
+            ),
+            Some(Err(())) => {
+                let headers = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                 Content-Range: bytes */{size_bytes}\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Connection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(headers.as_bytes()).await;
+                return None;
+            }
+            None => ("200 OK", 0..size_bytes, String::new()),
+        };
+    let content_len = body.end - body.start;
+    let extra_headers = extra_media_response_headers(mime_type, download_filename);
+    let headers = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {mime_type}\r\n\
+         Content-Length: {content_len}\r\n\
+         Accept-Ranges: bytes\r\n\
+         ETag: \"{etag}\"\r\n\
+         Cache-Control: private, max-age=3600\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         {extra_headers}\
+         {range_line}\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.ok()?;
+    Some(body)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_local_file(
     stream: &mut TcpStream,
@@ -286,58 +331,34 @@ async fn serve_local_file(
     etag: &str,
     download_filename: Option<&str>,
 ) {
-    let (status_code, status_text, start, end) =
-        match range_header.and_then(|h| parse_range_header(h, size_bytes)) {
-            Some(Ok(r)) => (206u16, "Partial Content", r.start, r.end),
-            Some(Err(())) => {
-                let hdr = format!(
-                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                 Content-Range: bytes */{size_bytes}\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n"
-                );
-                let _ = stream.write_all(hdr.as_bytes()).await;
-                return;
-            }
-            None => (200u16, "OK", 0u64, size_bytes.saturating_sub(1)),
-        };
-    let content_len = if size_bytes == 0 {
-        0
-    } else {
-        end.saturating_sub(start).saturating_add(1)
-    };
-    let range_line = if status_code == 206 {
-        format!("Content-Range: bytes {start}-{end}/{size_bytes}\r\n")
-    } else {
-        String::new()
-    };
-    let extra_headers = extra_media_response_headers(mime_type, download_filename);
-    let headers = format!(
-        "HTTP/1.1 {status_code} {status_text}\r\n\
-         Content-Type: {mime_type}\r\n\
-         Content-Length: {content_len}\r\n\
-         Accept-Ranges: bytes\r\n\
-         ETag: \"{etag}\"\r\n\
-         Cache-Control: private, max-age=3600\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         {extra_headers}\
-         {range_line}\
-         Connection: close\r\n\r\n"
-    );
-    if stream.write_all(headers.as_bytes()).await.is_err() {
+    let Some(body) = write_media_headers(
+        stream,
+        range_header,
+        size_bytes,
+        mime_type,
+        etag,
+        download_filename,
+    )
+    .await
+    else {
         return;
-    }
-    if method == HttpMethod::Head || content_len == 0 {
+    };
+    if method == HttpMethod::Head || body.is_empty() {
         return;
     }
 
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return;
     };
-    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+    if body.start > 0
+        && file
+            .seek(std::io::SeekFrom::Start(body.start))
+            .await
+            .is_err()
+    {
         return;
     }
-    let mut remaining = content_len;
+    let mut remaining = body.end - body.start;
     let mut buf = vec![0u8; DISK_STREAM_BUF_BYTES];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
@@ -364,51 +385,22 @@ pub(super) async fn serve_memory_bytes(
     download_filename: Option<&str>,
 ) {
     let size_bytes = bytes.len() as u64;
-    let (status_code, status_text, start, end) =
-        match range_header.and_then(|h| parse_range_header(h, size_bytes)) {
-            Some(Ok(r)) => (206u16, "Partial Content", r.start, r.end),
-            Some(Err(())) => {
-                let hdr = format!(
-                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                 Content-Range: bytes */{size_bytes}\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n"
-                );
-                let _ = stream.write_all(hdr.as_bytes()).await;
-                return;
-            }
-            None => (200u16, "OK", 0u64, size_bytes.saturating_sub(1)),
-        };
-    let content_len = if size_bytes == 0 {
-        0
-    } else {
-        end.saturating_sub(start).saturating_add(1)
+    let Some(body) = write_media_headers(
+        stream,
+        range_header,
+        size_bytes,
+        mime_type,
+        etag,
+        download_filename,
+    )
+    .await
+    else {
+        return;
     };
-    let range_line = if status_code == 206 {
-        format!("Content-Range: bytes {start}-{end}/{size_bytes}\r\n")
-    } else {
-        String::new()
-    };
-    let extra_headers = extra_media_response_headers(mime_type, download_filename);
-    let headers = format!(
-        "HTTP/1.1 {status_code} {status_text}\r\n\
-         Content-Type: {mime_type}\r\n\
-         Content-Length: {content_len}\r\n\
-         Accept-Ranges: bytes\r\n\
-         ETag: \"{etag}\"\r\n\
-         Cache-Control: private, max-age=3600\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         {extra_headers}\
-         {range_line}\
-         Connection: close\r\n\r\n"
-    );
-    if stream.write_all(headers.as_bytes()).await.is_err() {
+    if method == HttpMethod::Head || body.is_empty() {
         return;
     }
-    if method == HttpMethod::Head || content_len == 0 {
-        return;
-    }
-    let slice = &bytes[start as usize..(end as usize + 1).min(bytes.len())];
+    let slice = &bytes[body.start as usize..body.end as usize];
     let _ = stream.write_all(slice).await;
 }
 
@@ -531,64 +523,33 @@ async fn serve_remote_media(
             (total, mime, tag, prefetched)
         };
 
-    let (status_code, status_text, req_start, req_end) =
-        match range_header.and_then(|h| parse_range_header(h, total_size)) {
-            Some(Ok(r)) => (206u16, "Partial Content", r.start, r.end),
-            Some(Err(())) => {
-                let hdr = format!(
-                    "HTTP/1.1 416 Range Not Satisfiable\r\n\
-                 Content-Range: bytes */{total_size}\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Connection: close\r\n\r\n"
-                );
-                let _ = stream.write_all(hdr.as_bytes()).await;
-                return;
-            }
-            None => (200u16, "OK", 0u64, total_size.saturating_sub(1)),
-        };
-
-    let content_len = if total_size == 0 {
-        0
-    } else {
-        req_end.saturating_sub(req_start).saturating_add(1)
-    };
-    let range_line = if status_code == 206 {
-        format!("Content-Range: bytes {req_start}-{req_end}/{total_size}\r\n")
-    } else {
-        String::new()
-    };
-    let extra_headers = extra_media_response_headers(&mime_type, download_filename);
-    let headers = format!(
-        "HTTP/1.1 {status_code} {status_text}\r\n\
-         Content-Type: {mime_type}\r\n\
-         Content-Length: {content_len}\r\n\
-         Accept-Ranges: bytes\r\n\
-         ETag: \"{etag}\"\r\n\
-         Cache-Control: private, max-age=3600\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         {extra_headers}\
-         {range_line}\
-         Connection: close\r\n\r\n"
-    );
-    if stream.write_all(headers.as_bytes()).await.is_err() {
+    let Some(body) = write_media_headers(
+        stream,
+        range_header,
+        total_size,
+        &mime_type,
+        &etag,
+        download_filename,
+    )
+    .await
+    else {
         return;
-    }
-    if method == HttpMethod::Head || content_len == 0 {
+    };
+    if method == HttpMethod::Head || body.is_empty() {
         return;
     }
 
-    let should_cache_whole =
-        req_start == 0 && content_len == total_size && total_size <= MAX_CACHEABLE_FILE_BYTES;
+    let should_cache_whole = body == (0..total_size) && server.can_cache_complete_media(total_size);
     let mut cache_buf: Option<Vec<u8>> = if should_cache_whole {
         Some(Vec::with_capacity(total_size as usize))
     } else {
         None
     };
 
-    let mut cursor = req_start;
-    let end_exclusive = req_end.saturating_add(1).min(total_size);
-    let first_chunk_idx = req_start / chunk_size_u64;
-    let last_chunk_idx = end_exclusive.saturating_sub(1) / chunk_size_u64;
+    let mut cursor = body.start;
+    let end_exclusive = body.end;
+    let first_chunk_idx = cursor / chunk_size_u64;
+    let last_chunk_idx = (end_exclusive - 1) / chunk_size_u64;
 
     {
         let chunks = remote.chunks(
@@ -638,23 +599,7 @@ async fn serve_remote_media(
     if let Some(full_bytes) = cache_buf
         && full_bytes.len() as u64 == total_size
     {
-        if let Ok(mut mem) = server.mem_cache.lock() {
-            mem.insert(
-                cache_key.to_string(),
-                Arc::new(CachedMediaBlob {
-                    mime_type: mime_type.clone(),
-                    etag: etag.clone(),
-                    bytes: full_bytes.clone(),
-                }),
-            );
-        }
-        let server_bg = Arc::clone(server);
-        let key_bg = cache_key.to_string();
-        let mime_bg = mime_type;
-        let etag_bg = etag;
-        tokio::task::spawn_blocking(move || {
-            server_bg.write_disk_cache_sync(&key_bg, &full_bytes, &mime_bg, &etag_bg);
-        });
+        server.cache_complete_media(cache_key.to_string(), mime_type, etag, full_bytes);
     }
 }
 
@@ -730,21 +675,7 @@ async fn serve_remote_legacy_fallback(
     )
     .await;
 
-    if let Ok(mut mem) = server.mem_cache.lock() {
-        mem.insert(
-            cache_key.to_string(),
-            Arc::new(CachedMediaBlob {
-                mime_type: mime_type.clone(),
-                etag: etag.clone(),
-                bytes: bytes.clone(),
-            }),
-        );
-    }
-    let server_bg = Arc::clone(server);
-    let key_bg = cache_key.to_string();
-    tokio::task::spawn_blocking(move || {
-        server_bg.write_disk_cache_sync(&key_bg, &bytes, &mime_type, &etag);
-    });
+    server.cache_complete_media(cache_key.to_string(), mime_type, etag, bytes);
 }
 
 fn parse_range_hint(raw: &str) -> Option<(u64, Option<u64>)> {

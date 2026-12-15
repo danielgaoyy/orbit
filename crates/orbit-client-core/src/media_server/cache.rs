@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::MediaServerState;
 
-pub(super) const MAX_CACHEABLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHEABLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DISK_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 const CHUNK_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const META_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -148,7 +148,7 @@ impl InMemoryMediaCache {
         self.entries.get(key).cloned()
     }
 
-    pub(super) fn insert(&mut self, key: String, blob: Arc<CachedMediaBlob>) {
+    fn insert(&mut self, key: String, blob: Arc<CachedMediaBlob>) {
         if blob.bytes.len() > MEM_CACHE_MAX_ENTRY_BYTES {
             return;
         }
@@ -171,6 +171,35 @@ impl InMemoryMediaCache {
 }
 
 impl MediaServerState {
+    pub(super) fn can_cache_complete_media(&self, size: u64) -> bool {
+        size <= MEM_CACHE_MAX_ENTRY_BYTES as u64
+            || (size <= MAX_CACHEABLE_FILE_BYTES && self.cache_dir.is_some())
+    }
+
+    pub(super) fn cache_complete_media(
+        self: &Arc<Self>,
+        key: String,
+        mime_type: String,
+        etag: String,
+        bytes: Vec<u8>,
+    ) {
+        if !self.can_cache_complete_media(bytes.len() as u64) {
+            return;
+        }
+        let blob = Arc::new(CachedMediaBlob {
+            mime_type,
+            etag,
+            bytes,
+        });
+        if let Ok(mut cache) = self.mem_cache.lock() {
+            cache.insert(key.clone(), Arc::clone(&blob));
+        }
+        if self.cache_dir.is_some() {
+            let server = Arc::clone(self);
+            tokio::task::spawn_blocking(move || server.write_disk_cache_sync(&key, &blob));
+        }
+    }
+
     fn disk_cache_paths(&self, cache_key: &str) -> Option<(PathBuf, PathBuf)> {
         let dir = self.cache_dir.as_ref()?;
         Some((
@@ -193,19 +222,10 @@ impl MediaServerState {
         Some((bin_path, meta))
     }
 
-    pub(super) fn write_disk_cache_sync(
-        &self,
-        cache_key: &str,
-        bytes: &[u8],
-        mime_type: &str,
-        etag: &str,
-    ) {
+    fn write_disk_cache_sync(&self, cache_key: &str, blob: &CachedMediaBlob) {
         let Some(dir) = self.cache_dir.as_ref() else {
             return;
         };
-        if bytes.len() as u64 > MAX_CACHEABLE_FILE_BYTES {
-            return;
-        }
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
@@ -220,7 +240,7 @@ impl MediaServerState {
         let suffix = Uuid::new_v4().simple().to_string();
         let tmp_bin = dir.join(format!(".{cache_key}.{suffix}.bin.tmp"));
         let tmp_meta = dir.join(format!(".{cache_key}.{suffix}.meta.tmp"));
-        if std::fs::write(&tmp_bin, bytes).is_err() {
+        if std::fs::write(&tmp_bin, &blob.bytes).is_err() {
             let _ = std::fs::remove_file(&tmp_bin);
             return;
         }
@@ -230,9 +250,9 @@ impl MediaServerState {
             let _ = std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o600));
         }
         let meta = DiskCacheMeta {
-            mime_type: mime_type.to_string(),
-            etag: etag.to_string(),
-            size_bytes: bytes.len() as u64,
+            mime_type: blob.mime_type.clone(),
+            etag: blob.etag.clone(),
+            size_bytes: blob.bytes.len() as u64,
             cached_at_ms: unix_ms_now(),
         };
         let Ok(meta_json) = serde_json::to_vec(&meta) else {

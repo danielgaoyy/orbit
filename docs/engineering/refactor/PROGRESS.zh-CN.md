@@ -1472,3 +1472,70 @@ Daemon 的 `side_` 筛选 15 项与全目标严格 Clippy 通过。覆盖首轮�
 | `crates/orbit-daemon/tests/side_turns.rs` | `8b8bb3719089ed3584b31274ac70bc3020668752` | 25–40、140–193 | 同目录同线程键下比较实际提示词及两个独立快照 |
 
 原逻辑第 176 行收到 `draft replayed`，修改后 `cargo test --locked -p orbit-daemon --test side_turns` 和 Daemon 全目标严格 Clippy 通过。覆盖新请求的隔离，既有历史内容不做推测性迁移。
+
+## 上游增量 · HarmonyOS 通知、自动化与前后台切换
+
+批次六十五至七十六以 `70903798` 为基点。对照 `a206c7df..70903798` 逐段核对通知偏好、自动化命令与参数、文件面板、前后台切换以及桥接类型和测试的变化。表中仅记录实际对照的增删行。文档索引、版本同步、移动端守卫、HarmonyOS 三语 1,654 项、318 个 N-API 导出和 29 组 DTO 夹具通过。四线程初跑覆盖前台恢复与后台副本刷盘、保留带引号的参数、指定可执行文件和参数以及 8 项真实守护进程路径。HarmonyOS 真机通知和生命周期仍待验。
+
+| 文件 | 旧 Blob · 删除行 | 新 Blob · 新增行 |
+| --- | --- | --- |
+| `Cargo.lock` | 无删除行 | `2a78d714d8fa8604b105cf14ecd0cb75bb643a5a` · 2691 |
+| `apps/harmony/entry/src/main/cpp/types/liborbit_ohos/index.d.ts` | 无删除行 | `1cc863f0370d5c64fe2a7e37e6c546697455b76f` · 320 |
+| `apps/harmony/entry/src/main/ets/components/automations/OrbitAutomationsPage.ets` | `01a9479c28efdc87c701deee4bee44eaa196a839` · 1134、1151–1152、1155、1368、3361 | `295ccb8d4c1a38818486f7e99e0e4c9ca94570fc` · 1134、1151–1160、1163–1167、1380、3373–3378 |
+| `apps/harmony/entry/src/main/ets/components/panel/OrbitScopedFileViewerTab.ets` | `b932be3f7b9c29cd593bbee7df51c064ee673170` · 493–498、508 | `e2db161aa3072e79ddd714902c99721634cf2cd0` · 502–505 |
+| `apps/harmony/entry/src/main/ets/components/panel/OrbitScopedFilesTab.ets` | `bc0118481e8e5e1070a40dea8c88e9f87c6b0e27` · 287–289、291–301、321 | `b18a93a572b0283ccdd8ce3498cb46282f9df9c9` · 286–297、299–300、321 |
+| `apps/harmony/entry/src/main/ets/components/panel/OrbitScopedPeerTab.ets` | `2d9dc09ee51f8a517f3ef4332926e1fd16dedda4` · 349–350、353、358–359、536、548、551 | `08b322762affd9f9fa5d05cfb831532bfb979632` · 92、350–352、355、358、361–377、554、566、569 |
+| `apps/harmony/entry/src/main/ets/components/settings/OrbitSettingsCloudSyncPage.ets` | `32a137c4ce3a98cbf2b91dbc58e4358298be805c` · 345、348、355、750–841 | `13794cb7ee3b559c6f62b6d475b997d397d2bb3d` · 64、123、232–339、455、458–459、466–470、489–503、880、1095–1096 |
+| `apps/harmony/entry/src/main/ets/components/settings/OrbitSettingsPreferencesPages.ets` | `a2d9e1873b0cf39f879d58acb64bccca1d6c2f80` · 8、808、817、821–834、836、857–858、864–865、874–875、880–881、890–891、896–897、906–907、912–913、922–923、928–929、938–939、944–945、954–955、960–961、1005 | `fef2630043740fdcc9907fa596cc8d5e2b33c382` · 8、771–773、811、820–851、855–877、892–899、907–908、914–915、924–925、930–931、940–941、946–947、956–957、962–963、972–973、978–979、988–989、994–995、1004–1005、1010–1011、1055 |
+| `apps/harmony/entry/src/main/ets/entryability/EntryAbility.ets` | `42b9a7ad728f4613b82cc531b22516fc8ebe9f15` · 542、594 | `a33bd1adc51eaa7fefe213af074e227d5a32f678` · 541、543–545、597–598 |
+| `apps/harmony/entry/src/main/ets/model/OrbitAutoRevalidate.ets` | `d5c85ee905e8befe909871ecc31cb1e1ba23fcc6` · 182、232、261、272、281 | `56ebefec6583ae3b5b9e5bf20dca661942ff55d6` · 182、232、261、272、281–283 |
+| `apps/harmony/entry/src/main/ets/model/OrbitCoreBridge.ets` | 无删除行 | `df87ca1b412231cf54052ebd673836d452740c24` · 1059–1064、1559–1564、1588–1593 |
+| `apps/harmony/entry/src/main/ets/model/OrbitHarmonyStore.ets` | `4c4f56609b8d08ad53aa31fa56e150a8b3268b9a` · 1539、12614–12615、14178–14179、14315、14380、15694–15695、15723、15730–15731 | `76f3549ccf9a862963fb06ccc745598bc0314c7d` · 114、1540、3108–3113、12621–12630、12663–12666、14197–14198、14334–14338、14366、14404、15718–15721、15749、15756–15757 |
+| `apps/harmony/entry/src/main/ets/model/OrbitVoiceInput.ets` | `b9add11a47f5f9d39ef3bb91acac32c304c447df` · 135 | `68409cd2eec23a145f114252088f0aebd21a1c10` · 135 |
+| `apps/harmony/entry/src/main/ets/model/dto/OrbitAutomationsDto.ets` | `ffe70aab742663b90d657c08d32602042121b49d` · 201 | `6aeaf9d04986346d14bf54490e2a842b0cdac104` · 191、202 |
+| `apps/harmony/entry/src/main/ets/model/dto/OrbitSettingsDto.ets` | 无删除行 | `d3984a348c4825c51a81f62d5842e4bb90d5c8ee` · 180–204 |
+| `apps/harmony/entry/src/main/ets/model/helpers/OrbitWorkspaceLogic.ets` | `42caa5077cb6f9c8d7e3ab245b9175a481bac0dc` · 382 | `855740c2b00cc60a6ab6abfb3627f8cd196d10bb` · 382 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitAutomationsStore.ets` | `544b2f316b47cbb9cfd1f445ff81245b30af4229` · 165、172、179–180、198–203、206–207、460、545 | `f1891298b2b5d42ade6fc1765f3d98d3369a2bc1` · 20、166、173、180、198、201、203–205、457–461、487、547 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitCloudSyncAndPushStore.ets` | `df115c465bfa9856a4e3511b5222a4584735f724` · 327、330、334、337、342、507–511、515–516、519–521、523–524、538–539 | `95c039d92ada6cc7ece51c09f72300928ddd98fd` · 31–34、331、334、338–340、343、347、349、351、515–517、520–525、527–528、531–534、536–581、595–598、613–616 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitSubagentCrewStore.ets` | `44d2fec2ef2d04aca336f9df2589833855de8458` · 1299、1305、1308–1318、1320–1322 | `6eb3ed66e55638020ae49b18f68dd3d50cbc92b7` · 20、1300–1302、1308、1311、1313–1320、1322 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitVoiceDictationController.ets` | `992e1ea3843c3b57444ded2142509ebd929bc742` · 200 | `fbb5927408d5c55583317d6833d71f902f34023b` · 77–79、203 |
+| `apps/harmony/entry/src/main/resources/base/element/string.json` | 无删除行 | `a4f7fdb9bf70bc303fca90ae9717ffc8d923c6a7` · 835–838、3523–3526、3531–3534、4439–4442 |
+| `apps/harmony/entry/src/main/resources/ja_JP/element/string.json` | 无删除行 | `3d2cdc4cf959f8c3dc1f83d0d1159f9f04183d2a` · 835–838、3523–3526、3531–3534、4439–4442 |
+| `apps/harmony/entry/src/main/resources/zh_CN/element/string.json` | 无删除行 | `15441027c0ef58f83ea41fd7ac4faa17851cf331` · 835–838、3523–3526、3531–3534、4439–4442 |
+| `apps/harmony/entry/src/ohosTest/ets/test/OrbitPr5.test.ets` | 无删除行 | `a560e942982d7381179273178b116cd80df5c928` · 1030–1046 |
+| `apps/harmony/entry/src/ohosTest/ets/test/OrbitPr6.test.ets` | `a3cd6636a0faf1b4fc57dedeac694ee22a624020` · 445、450、985、2855 | `35e641c43525ef06bce14c28a4a3e0234d3e5948` · 90–92、176–184、457–506、511、543–632、1136–1140、1143–1148、3016 |
+| `apps/harmony/i18n-harmony-only.json` | 无删除行 | `2ef6c03dada4eda8f665b86e48a64c8014b78f24` · 762–766、3827–3831、4922–4931 |
+| `crates/orbit-client-core/src/app_core/automation_ops.rs` | `eea6bc0369c24a5ccbc087afab600ee3b90296de` · 35、38–39、46–49 | `7aa6999e0a91c1d748708a4e055072a9f65c57e9` · 37–38、45、49–91 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | 无删除行 | `c856dc95183ca95a7f70bd0de8ddfd0c896cbbf6` · 24828–24837 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | 无删除行 | `2f86564f6b388a9a17d3b0babbe99202e751c911` · 2331–2335、2337–2339 |
+| `crates/orbit-ffi-ohos/Cargo.toml` | 无删除行 | `9f905ae9885d90c332d8eaa168737a271c736035` · 29 |
+| `crates/orbit-ffi-ohos/src/facade/automation.rs` | `ac3d03e2495d770d1c121902e534eb7d7e15fba9` · 10、16、18–40、111–112 | `48420f59fa89adcf075f5c1c4f6eaa4298810627` · 10、16、18、31–45、108–112、130–230 |
+| `crates/orbit-ffi-ohos/src/facade/mod.rs` | 无删除行 | `ce063865378a11ba0150ddf25ae3d3ad2497781d` · 289–290 |
+| `crates/orbit-ffi-ohos/src/napi/core.rs` | `8338621fb9481fc3b2a2dccc8408be4a597fe27f` · 79 | `9b76da46cdfb5fd889f1e79aa4b2660330b3aa16` · 78、80 |
+| `crates/orbit-ffi-ohos/src/napi/workspace_auto.rs` | 无删除行 | `9c8f5e6960711d774d0867a13ed6320cac7f8d3b` · 99–109 |
+| `crates/orbit-ffi-ohos/tests/pr6_real_daemon_paths.rs` | 无删除行 | `83ca246fb9caa1423ebaee104ebae4716b166362` · 868–933 |
+| `docs/README.md` | `495c323fcb7e007ccd3cbb3db962272e1ec9c30e` · 37 | `c55d6aa5718ea1ce2c2df497b5a78f1f2228b977` · 37 |
+| `docs/architecture/client-bridge.md` | `7d65acf7995a166e97397bf4a76b083b2adeac57` · 114 | `d6976a7c1d470104b86ec24bb45d4a2693bb4ecb` · 114–116 |
+| `docs/engineering/testing-and-ci.md` | `1565768fa6add7e242afdd69297f8cb5680c6a1c` · 103 | `3428a6a8b3653d0a9c4578dd1a508e8e28d4363e` · 103 |
+
+## Daemon 侧会话模块 · 验收对照
+
+`70903798..21d4a2e0` 的 11 个 Rust 文件按物理行计，含注释与空行。将 tests 目录、tests.rs 及文件尾由 `#[cfg(test)]` 引出的测试模块归入测试。运行时 6,336 → 6,457 行（+121），测试 11,055 → 11,533 行（+478）。主入口 side_session.rs 从 1,568 行缩到 538 行，历史、进程池、上下文和流事件各自独立。历史读写复用一次作用域解析，RPC 与轮次各少一个独立转发任务。未改依赖、生成物、存储结构、协议和 UI。
+
+Linux x86_64、rustc 1.100.1、v0.15.29，分别执行 `cargo build --locked --release -p orbit-cli`。以 `stat -c %s` 和 `gzip -n -9 -c orbit | wc -c` 计字节，两次均运行 `orbit --version` 确认。此批修复改善了历史查询和转发内存，CLI 体积增加，仍需纳入整仓对照。
+
+| 版本 | 二进制字节 | gzip 字节 | 二进制 SHA-256 |
+| --- | ---: | ---: | --- |
+| `70903798` | 54,951,712 | 18,920,106 | `0efbf0ac0014cee9c126e54803110f566ad020e98fdfd0e71bc8f993d986bb68` |
+| `21d4a2e0` | 55,031,488 | 18,969,693 | `9c37d1234e407727a81868ae63179cc94494858646cf3a68847ec0ed8d35c0eb` |
+| 增量 | +79,776 | +49,587 | |
+
+四线程初跑期间变更了测试夹具，结果仅作排查线索。1,875 通过、2 失败、10 忽略。场景 06 的空闲清理未观察到预期回收，单跑再次失败后连续 5 次通过。旧版默认 Mesh 的兼容用例未在 12 秒内看到三台主机上线，单跑通过。保留原断言和等待时间，最终代码另跑完整工作区。测试诊断补读如下。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 1–157 | 空闲回收任务 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `f084fede80096f2199de47eddb663432968f8ce5` | 1797–1893 | 回收判定 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 474–579 | 场景 06 |
+| `crates/orbit-cli/tests/e2e_scoped_mesh.rs` | `be223b8c918fd5f2b054a53c36485925cdd5caaa` | 1870–1932 | 三主机就绪 |
+| `crates/orbit-cli/tests/e2e_stress_cross_env.rs` | `5da326b0583bd31e544bae86f3e2ccf33ce05617` | 1–205 | 压测二进制、进程与参数准备 |

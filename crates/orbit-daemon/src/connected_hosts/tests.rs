@@ -516,3 +516,69 @@ async fn resolve_effective_mesh_id_legacy_default_and_enabled_only_rules() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn incomplete_add_cannot_undo_a_saved_or_simultaneous_removal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(OrbitStore::open(dir.path().join("orbit.sqlite")).expect("open"));
+    let manager = ConnectedHostsManager::new("local".into(), Arc::clone(&store));
+    let member = MeshMemberSpec {
+        host_id: "peer".into(),
+        label: "Peer".into(),
+        daemon_pubkey_b64: "pk_peer".into(),
+        direct_endpoints: Vec::new(),
+        relay_url: None,
+        auth_secret: "test".into(),
+        token_id: None,
+        ssh_alias: None,
+        remote_daemon_port: None,
+        hostname: None,
+        available_providers: Vec::new(),
+        updated_at_ms: 300,
+    };
+    for mesh in ["simultaneous", "saved"] {
+        let mut incomplete = member.clone();
+        let mut removals = HashMap::new();
+        if mesh == "saved" {
+            store
+                .upsert_mesh_tombstone(mesh, "peer", 200)
+                .expect("record removal");
+            incomplete.auth_secret.clear();
+        } else {
+            removals.insert("peer".to_string(), 200);
+            incomplete.daemon_pubkey_b64.clear();
+        }
+        let (hosts, _) = manager
+            .sync_mesh_members(mesh, vec![incomplete], removals)
+            .await
+            .expect("ignore incomplete add");
+        assert!(hosts.is_empty());
+        let stale = MeshMemberSpec {
+            updated_at_ms: 150,
+            ..member.clone()
+        };
+        let (hosts, _) = manager
+            .sync_mesh_members(mesh, vec![stale], HashMap::new())
+            .await
+            .expect("replay");
+        assert!(hosts.is_empty(), "{mesh} deletion lost on replay");
+        assert_eq!(
+            store
+                .get_mesh_tombstone(mesh, "peer")
+                .expect("read removal"),
+            Some(200)
+        );
+
+        let (hosts, _) = manager
+            .sync_mesh_members(mesh, vec![member.clone()], HashMap::new())
+            .await
+            .expect("valid add");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            store
+                .get_mesh_tombstone(mesh, "peer")
+                .expect("read removal"),
+            None
+        );
+    }
+}

@@ -515,10 +515,13 @@ impl ConnectedHostsManager {
             let effective_del_ts = del_ts.max(existing_tomb);
 
             if let Some(inc) = incoming_by_host.get(hid) {
-                if inc.updated_at_ms > effective_del_ts {
+                if inc.updated_at_ms <= effective_del_ts {
+                    incoming_by_host.remove(hid);
+                } else if by_host.contains_key(hid) {
+                    // An update can reuse the existing registration. A new peer must
+                    // first supply a complete record before it can supersede a deletion.
                     continue;
                 }
-                incoming_by_host.remove(hid);
             }
 
             if let Some(existing) = by_host.get(hid)
@@ -543,11 +546,9 @@ impl ConnectedHostsManager {
 
         // 2. Upsert non-stale members
         for (hid, m) in incoming_by_host {
-            if let Some(tomb_ts) = self.store.get_mesh_tombstone(&effective_mesh_id, &hid)? {
-                if m.updated_at_ms <= tomb_ts {
-                    continue;
-                }
-                self.store.clear_mesh_tombstone(&effective_mesh_id, &hid)?;
+            let tombstone = self.store.get_mesh_tombstone(&effective_mesh_id, &hid)?;
+            if tombstone.is_some_and(|ts| m.updated_at_ms <= ts) {
+                continue;
             }
 
             let existing = by_host.remove(&hid).or_else(|| {
@@ -568,7 +569,7 @@ impl ConnectedHostsManager {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            if let Some(ex) = existing {
+            let (row, restart) = if let Some(ex) = existing {
                 if ex.updated_at_ms > m.updated_at_ms {
                     continue;
                 }
@@ -637,15 +638,7 @@ impl ConnectedHostsManager {
                     created_at: ex.created_at,
                     updated_at: now,
                 };
-                self.store.upsert_connected_host(&updated)?;
-                if transport_changed {
-                    self.restart_link_task(updated.clone()).await;
-                }
-                let links = self.links.read().await;
-                let summary = build_summary(&updated, links.get(&updated.registration_id));
-                let _ = self
-                    .status_updates_tx
-                    .send((effective_mesh_id.clone(), summary));
+                (updated, transport_changed)
             } else {
                 if clean_pubkey.is_empty() || m.auth_secret.trim().is_empty() {
                     continue;
@@ -674,14 +667,24 @@ impl ConnectedHostsManager {
                     created_at: now,
                     updated_at: now,
                 };
-                self.store.upsert_connected_host(&created)?;
-                self.restart_link_task(created.clone()).await;
-                let links = self.links.read().await;
-                let summary = build_summary(&created, links.get(&created.registration_id));
-                let _ = self
-                    .status_updates_tx
-                    .send((effective_mesh_id.clone(), summary));
+                (created, true)
+            };
+
+            self.store.upsert_connected_host(&row)?;
+            if tombstone.is_some()
+                && let Some(host_id) = &row.host_id
+            {
+                self.store
+                    .clear_mesh_tombstone(&effective_mesh_id, host_id)?;
             }
+            if restart {
+                self.restart_link_task(row.clone()).await;
+            }
+            let links = self.links.read().await;
+            let summary = build_summary(&row, links.get(&row.registration_id));
+            let _ = self
+                .status_updates_tx
+                .send((effective_mesh_id.clone(), summary));
         }
 
         let summaries = self.list_summaries_for_mesh(&effective_mesh_id).await;

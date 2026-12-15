@@ -2055,3 +2055,18 @@ Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控
 `connected_hosts::` 四线程 17 项、`cargo check --locked -p orbit-cli`、`git diff --check` 通过。连接主文件 2,395 → 1,679 行，含子模块净增 13 行，无依赖变化。未对真实对端触发升级。
 
 Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `87a2cdbc`。`87a2cdbc` 与本分支起点 `96462b75` 的 Git 树均为 `8ece2d1ad3e62407e9d672dd11c69ad604d39523`。#285 两次 iOS 设备任务因运行器容量取消，另查合入后 CI。
+
+## 接手批次一百零二 · 不完整的新成员不能撤销删除
+
+删除时刻为 200，缺少必要字段的新成员时间为 300，随后重放时间为 150 的完整旧记录。修复前分别用已保存删除和同次同步删除复现旧主机重新出现。先保留删除记录，等新成员校验并写入成功后才清理。已有成员仍可沿用已保存的字段。合并创建与更新的写入、按需重连和通知路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `9989e103d3d6b7a355608056b717dee407852d95` | 488–559、616–692 | 查明同时收到移除和新增、已有删除标记时的两处先后顺序 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `a82b27f910dd126dad539a54b1abf50791618087` | 515–528、546–555、569–575、638–645、667–688 | 删除优先级、完成写入后清理和复用主机通知 |
+| `crates/orbit-daemon/src/connected_hosts/tests.rs` | `b8e51d13c4bc865d7a2556867fdfa78777a0aecb` | 519–584 | 分两个网格检查旧记录重放、保存删除时间和合法重新加入 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1625–1699 | 按主机与网格读取、单调写入和删除标记 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 652–679 | 同步成员字段与默认值 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 309–353 | 同步结果与移除通知 |
+
+按两种排列验证旧版在新用例的重放断言失败。修复后 `connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。运行时 +27 / −24 行、测试 +66 行。没有改动数据库模式或线上协议。尚未覆盖多个同步调用并发写入。

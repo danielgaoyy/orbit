@@ -10,7 +10,7 @@ const root = path.resolve("apps/desktop");
 const require = createRequire(path.join(root, "package.json"));
 const { createServer } = await import(pathToFileURL(require.resolve("vite")));
 const workspace = "/src/state/slices/workspace-slice.ts";
-const baseline = execFileSync("git", ["show", "70903798:apps/desktop" + workspace], { encoding: "utf8" });
+const baseline = execFileSync("git", ["show", "175422c7:apps/desktop" + workspace], { encoding: "utf8" });
 const server = await createServer({
   root,
   logLevel: "error",

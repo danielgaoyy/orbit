@@ -750,3 +750,16 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-providers/src/claude/streaming.rs` | `6199d1d704b85eb728cc9319a295aa66e62423f1` | 1–418 | 流块、主轮次、子代理输出、工具完成与后台状态 |
 
 Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。控制回执与轮次结果的审阅另记台账。
+
+## 接手批次三十一 · Claude 轮次结果
+
+将最终结果帧的轮次收尾移入 `claude/result.rs`。流式输出仍由 Actor 的帧入口确定归属。最终结果处理先归集用量和投递回执，再决定恢复历史轮次、恢复挂起的活动轮次或继续队列，最后发出等待或结束状态。相对拆分前的方法只调整了可见性，相对原始基线的实现差异来自已经记录的分步用量累计和回报。主文件由 5,215 行降至 5,023 行，总计增加 10 行模块边界和导入。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 3297–3484 | 基线轮次结果 |
+| `crates/orbit-providers/src/claude.rs` | `67a09d3c26937153c656a4bf6696d3a139974f66` | 1875–2061 | 拆分前的结果处理 |
+| `crates/orbit-providers/src/claude.rs` | `de0a2eaee8d0f68395c0b55ebba01d323f3add6c` | 2150–2304 | 重接等待、活动轮次恢复、帧归属、退出和回执重试 |
+| `crates/orbit-providers/src/claude/result.rs` | `e4e3e2e3990633a8f6cf0946c738cdd2d704c78b` | 1–202 | 用量、历史帧、轮次完成和队列交接 |
+
+Provider 库四线程全套 301 项通过，严格 Clippy、格式、文档索引、版本和差异检查通过。

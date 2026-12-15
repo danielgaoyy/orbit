@@ -2585,10 +2585,11 @@ export struct OmniComposer {
     if (st.total === 0) {
       return;
     }
-    if ((!st.allSettled || this.isActiveTurnBusy) && !st.isFromPreviousTurn) {
+    if (this.isActiveTurnBusy && !st.isFromPreviousTurn) {
       this.observedLivePlanSessions.add(sessionKey);
     }
-    if (st.allSettled && !st.isFromPreviousTurn) {
+    const shouldAutoCollapse = st.allSettled || !this.isActiveTurnBusy;
+    if (shouldAutoCollapse && !st.isFromPreviousTurn) {
       if (!this.isActiveTurnBusy && !this.observedLivePlanSessions.has(sessionKey)) {
         this.planShelfDismissedKey = st.versionKey;
         this.planShelfAutoCollapsedKey = st.versionKey;
@@ -2598,7 +2599,7 @@ export struct OmniComposer {
         this.planShelfAutoCollapsedKey = st.versionKey;
         this.planShelfExpanded = false;
       }
-    } else if (!st.allSettled && this.planShelfAutoCollapsedKey.length > 0) {
+    } else if (!shouldAutoCollapse && this.planShelfAutoCollapsedKey.length > 0) {
       this.planShelfAutoCollapsedKey = '';
     }
   }
@@ -2783,17 +2784,17 @@ export struct OmniComposer {
                 .each((ri: RepeatItem<SessionPlanStepDto>) => {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Row() {
-                      if (ri.item.status === 'in_progress') {
+                      if (ri.item.status === 'in_progress' && this.planShelfSummary.hasRunning) {
                         OrbitSpinner({
                           spinnerSize: 13,
                           tone: 'secondary'
                         })
                       } else {
-                        SymbolGlyph(this.planStepSymbol(ri.item.status))
+                        SymbolGlyph(this.planStepSymbol(ri.item.status === 'in_progress' ? 'pending' : ri.item.status))
                           .fontSize(13)
                           .minFontScale(1)
                           .maxFontScale(1)
-                          .fontColor([this.planStepColor(ri.item.status)])
+                          .fontColor([this.planStepColor(ri.item.status === 'in_progress' ? 'pending' : ri.item.status)])
                           .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                           .flexShrink(0)
                       }
@@ -2803,6 +2804,7 @@ export struct OmniComposer {
 
                     Text(
                       ri.item.status === 'in_progress' &&
+                        this.planShelfSummary.hasRunning &&
                         ri.item.active_form !== undefined &&
                         ri.item.active_form !== null &&
                         ri.item.active_form.length > 0
@@ -2814,7 +2816,9 @@ export struct OmniComposer {
                           ri.item.status === 'completed' || ri.item.status === 'skipped'
                             ? ORBIT_COLOR.fgMuted
                             : ORBIT_COLOR.fgPrimary,
-                          ri.item.status === 'in_progress' ? FontWeight.Medium : FontWeight.Normal
+                          ri.item.status === 'in_progress' && this.planShelfSummary.hasRunning
+                            ? FontWeight.Medium
+                            : FontWeight.Normal
                         )
                       )
                       .maxLines(2)

@@ -83,17 +83,24 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
     assert.match(yielding, /aria-disabled="true"/);
     assert.equal(yielding.match(/<button\b/g)?.length, 1);
 
-    // Stopped or failed plan on the current turn can be dismissed cleanly instead of staying pinned.
-    const stoppedCurrentTurn = render(active, false, false, "stopped-current", 1);
-    assert.match(stoppedCurrentTurn, /aria-label="Dismiss finished plan"/);
-    assert.match(stoppedCurrentTurn, /paused/i);
-    const failedCurrentTurn = render([step("a", "failed", 2)], false, false, "failed-current", 1);
-    assert.match(failedCurrentTurn, /aria-label="Dismiss finished plan"/);
-    assert.match(failedCurrentTurn, /failed/i);
-
-    // Already-settled historical plan on fresh mount stays hidden so old tasks never haunt the composer.
+    // Cold-mounting an already-stopped historical session stays hidden regardless of whether
+    // the model marked every step completed (matching Antigravity's per-request lifecycle).
+    assert.equal(render(active, false, false, "stopped-current", 1), "");
+    assert.equal(render([step("a", "failed", 2)], false, false, "failed-current", 1), "");
     const settled = [step("a", "skipped")];
     assert.equal(render(settled, false, false, "historical-settled"), "");
+
+    // Pure timer_waiting renders calm pending steps without spinner or synthetic "(paused)" label.
+    const timerWaitingHtml = render(active, false, "timer_waiting", "timer-wait-session", 1);
+    assert.match(timerWaitingHtml, /<button\b[^>]*aria-expanded="true"/);
+    assert.doesNotMatch(timerWaitingHtml, /paused/i);
+    assert.match(timerWaitingHtml, /Step a/);
+
+    // Failed step on an active turn renders its failure status cleanly.
+    const liveFailedHtml = render([step("a", "failed", 2)], false, true, "live-fail-session", 1);
+    assert.match(liveFailedHtml, /failed/i);
+    assert.doesNotMatch(liveFailedHtml, /paused/i);
+
     // While still running in the foreground, a newly completed plan collapses immediately to a
     // single-line completed pill and exposes its manual dismiss button without hiding on a timer.
     const liveSettled = render(settled, false, true, "live-settled");
@@ -101,21 +108,15 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
     assert.match(liveSettled, /aria-valuenow="1"/);
     assert.match(liveSettled, /aria-label="Dismiss finished plan"/);
 
-    // Incomplete plan from an earlier turn stays visible without a false "(paused)" tag
-    // while a continuation turn is actively running, and shows "(paused)" when stopped.
-    const staleRunningContinuation = render(
-      [step("a", "in_progress", 2)],
-      false,
-      true,
-      "stale-prev-run",
-      10,
+    // Any previous-turn plan (even unfinished) retires immediately once a newer turn starts.
+    assert.equal(
+      render([step("a", "in_progress", 2)], false, true, "stale-prev-run", 10),
+      "",
     );
-    assert.match(staleRunningContinuation, /aria-label="Dismiss finished plan"/);
-    assert.doesNotMatch(staleRunningContinuation, /paused/i);
-
-    const staleStopped = render([step("a", "in_progress", 2)], false, false, "stale-prev-stop", 10);
-    assert.match(staleStopped, /aria-label="Dismiss finished plan"/);
-    assert.match(staleStopped, /paused/i);
+    assert.equal(
+      render([step("a", "in_progress", 2)], false, false, "stale-prev-stop", 10),
+      "",
+    );
 
     // Background-active work (running subagents / background tasks / timers / active goal)
     // keeps in_progress steps visibly running without "(paused)" or a premature dismiss button.
@@ -162,15 +163,14 @@ it("reconciles all five wire statuses and counts completed plus skipped", () => 
   assert.equal(describePlan([steps[4]], false)?.allSettled, false);
 });
 
-it("keeps stale progress static when idle or when belonging to a previous turn", () => {
+it("keeps stale progress static as calm pending (no synthetic paused state) when idle or from a previous turn", () => {
   const rows = [step("next", "pending", 4), step("current", "in_progress", 4)];
-  const paused = describePlan(rows, false)?.headline;
-  assert.equal(paused?.state, "paused");
-  assert.equal(paused.title, "Step current");
-  assert.equal(traceStatus[paused.state], "pending");
+  const stoppedHeadline = describePlan(rows, false)?.headline;
+  assert.equal(stoppedHeadline?.state, "pending");
+  assert.equal(stoppedHeadline.title, "Step current");
+  assert.equal(traceStatus[stoppedHeadline.state], "pending");
   // When a newer turn (anchor_seq 10) is actively running, turn 1's carried-over in_progress
-  // steps neither spin as live `running` nor display misleading `paused`; they present as
-  // neutral `pending` while remaining the headline and dismissible until the new turn updates the plan.
+  // steps present as calm neutral `pending` and mark isFromPreviousTurn for retirement.
   const prevTurnRunning = describePlan(rows, true, 10);
   assert.equal(prevTurnRunning?.isFromPreviousTurn, true);
   assert.equal(prevTurnRunning?.headline?.id, "current");
@@ -200,7 +200,11 @@ it("preserves manual collapse across same-turn progress, idle transitions and sn
     ),
     active,
   );
-  assert.equal(update([step("x", "pending", 7)], false, active).open, true);
+  // A new plan arriving while idle collapses calmly to a single-line pill (not auto-expanded).
+  const replacedIdle = update([step("x", "pending", 7)], false, active);
+  assert.equal(replacedIdle.open, false);
+  assert.equal(replacedIdle.dismissed, false);
+  assert.equal(update([step("x", "pending", 7)], true, active).open, true);
 });
 
 it("resets disclosure for a new turn's snapshot even if explicit IDs and titles repeat", () => {
@@ -316,11 +320,40 @@ it("reappears cleanly when a new todo list arrives after dismissal or completion
     false,
   );
 
+  // Live unfinished plan auto-collapses when the current turn stops, preserves manual expand,
+  // re-expands if the same turn resumes, and retires immediately when a newer turn starts.
+  const liveUnfinished = update([step("a", "completed", 2), step("b", "in_progress", 2)], true, null, 1, 1);
+  assert.equal(liveUnfinished.open, true);
+  assert.equal(liveUnfinished.dismissed, false);
+  const stoppedUnfinished = update([step("a", "completed", 2), step("b", "in_progress", 2)], false, liveUnfinished, 1, 1);
+  assert.equal(stoppedUnfinished.open, false);
+  assert.equal(stoppedUnfinished.autoCollapsed, true);
+  assert.equal(stoppedUnfinished.dismissed, false);
+  // Manual expand while stopped sticks across idle snapshots.
+  const manuallyExpandedStopped = { ...stoppedUnfinished, open: true };
+  assert.strictEqual(
+    update([step("a", "completed", 2), step("b", "in_progress", 2)], false, manuallyExpandedStopped, 1, 1),
+    manuallyExpandedStopped,
+  );
+  // Resuming execution on the same turn re-expands an auto-collapsed stopped plan.
+  const resumedSameTurn = update([step("a", "completed", 2), step("b", "in_progress", 2)], true, stoppedUnfinished, 1, 1);
+  assert.equal(resumedSameTurn.open, true);
+  assert.equal(resumedSameTurn.autoCollapsed, false);
+  // Starting a brand-new turn retires even an UNFINISHED previous-turn plan immediately.
+  const retiredUnfinishedOptimistic = update([step("a", "completed", 2), step("b", "in_progress", 2)], true, stoppedUnfinished, 1, 0);
+  assert.equal(retiredUnfinishedOptimistic.dismissed, true);
+  const retiredUnfinishedCommitted = update([step("a", "completed", 2), step("b", "in_progress", 2)], true, retiredUnfinishedOptimistic, 1, 10);
+  assert.equal(retiredUnfinishedCommitted.dismissed, true);
+  // If the new turn calls an incremental TaskUpdate (latestSeq advances into turn 10), it reappears and expands.
+  const revivedInNextTurn = update([step("a", "completed", 2), step("b", "in_progress", 12)], true, retiredUnfinishedCommitted, null, 10);
+  assert.equal(revivedInNextTurn.dismissed, false);
+  assert.equal(revivedInNextTurn.open, true);
+
   // Dismissing an abandoned previous-turn incomplete plan stays dismissed until updated.
   const abandoned = update([step("a", "in_progress", 2)], false, null, 1, 10);
-  const dismissedAbandoned = { ...abandoned, dismissed: true };
-  assert.equal(update([step("a", "in_progress", 2)], false, dismissedAbandoned, 1, 10).dismissed, true);
-  assert.equal(update([step("a", "in_progress", 14)], true, dismissedAbandoned, 10, 10).dismissed, false);
+  assert.equal(abandoned.dismissed, true);
+  assert.equal(update([step("a", "in_progress", 2)], false, abandoned, 1, 10).dismissed, true);
+  assert.equal(update([step("a", "in_progress", 14)], true, abandoned, 10, 10).dismissed, false);
 });
 
 it("never flickers or resurrects a settled plan across optimistic send (anchor_seq 0) and HostChanged/TimelineChanged ordering", () => {
@@ -479,11 +512,11 @@ it("resolves all four plan activity modes and only marks paused when genuinely s
   assert.equal(prevTurnBg?.rows[1]?.state, "pending");
   assert.equal(prevTurnBg?.canDismiss, true);
 
-  // 4. Only once truly stopped does an unfinished in_progress step fall back to paused + dismissible
+  // 4. Stopped current-turn unfinished plan stays calm pending (no synthetic paused state) + dismissible
   const stoppedPlan = describePlan(steps, "stopped", 1);
-  assert.equal(stoppedPlan?.rows[1]?.state, "paused");
+  assert.equal(stoppedPlan?.rows[1]?.state, "pending");
   assert.equal(stoppedPlan?.rows[1]?.title, "Step b");
-  assert.equal(stoppedPlan?.headline?.state, "paused");
+  assert.equal(stoppedPlan?.headline?.state, "pending");
   assert.equal(stoppedPlan?.canDismiss, true);
 
   // 5. Once ALL steps are settled (completed/skipped), finished plans allow immediate dismissal

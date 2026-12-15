@@ -691,3 +691,18 @@ PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0
 | `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 1638–1674 | Daemon 启动时保护重接会话的 MCP 配置 |
 
 Provider 库四线程全套 300 项通过，严格 Clippy 覆盖全部目标。格式、文档索引、版本和差异检查通过。Claude 模型目录、运行期帧处理及跨平台验收留在本功能模块内继续推进。
+
+## 接手批次二十七 · Claude 模型发现
+
+将模型清单、CLI 初始化响应解析、版本筛选和快速模式能力判断集中到 `claude/catalog.rs`。发现顺序仍是 CLI 初始化、版本探测、内置清单。快速模式优先使用缓存的实时能力，再查内置清单。对照基线和拆分前代码，生产逻辑只有解析函数的模块可见性调整。原快速模式测试中的控制帧断言和模型能力断言各自归入对应实现。主文件由 7,140 行降至 6,496 行，模块和测试边界共增加 19 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 295–319、5605–6110、6393–6417、7748–7840 | 基线模型发现及测试 |
+| `crates/orbit-providers/src/claude.rs` | `361509d01b81999cd6e60cdafd54ce3f8f021bc1` | 86–110、3923–4428、4627–4652、5439–5532 | 拆分前的模型实现及测试 |
+| `crates/orbit-providers/src/claude.rs` | `c914d575622e6dc0f7adfae05e79aa39aaa75c96` | 35–49、4096–4103 | 模型目录导出与控制帧测试 |
+| `crates/orbit-providers/src/claude/catalog.rs` | `1b30eec3f15e555d416d191df1b4fd4f9bad857c` | 1–546 | 模型清单、探测顺序、默认模型与推理强度 |
+| `crates/orbit-providers/src/claude/catalog/tests.rs` | `8ebd15f0ac82039f692804e9e3b30c2cd3eaa78c` | 1–117 | 快速模式、重复模型合并和默认配置 |
+| `crates/orbit-providers/src/lib.rs` | `403a198dd33f82d0e48a03cab56db31f3983a281` | 750–764、775–800、828–841、960–984 | 跨 Provider 模型发现和快速模式能力选择 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。继续在 Claude 驱动模块内审阅会话迁移、账号探测和运行期帧处理。

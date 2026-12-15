@@ -9,6 +9,7 @@
 mod finish_subscriptions;
 mod mesh;
 mod profiles;
+mod receipts;
 mod schedules;
 mod schema;
 
@@ -26,20 +27,8 @@ use crate::{OrbitStore, StoreError, map_agent_row, map_workspace_row, parse_ts};
 
 pub use finish_subscriptions::StoredFinishSubscription;
 pub use mesh::{DEFAULT_MESH_ID, StoredConnectedHost, StoredMeshToken};
+pub use receipts::ReceiptOutcome;
 pub(crate) use schema::migrate_orchestration_schema;
-
-/// Result of checking or reserving an idempotency key in `request_receipts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReceiptOutcome {
-    /// Key was absent and has now been atomically reserved as `pending`.
-    Reserved,
-    /// Identical request already committed; contains serialized result JSON.
-    Committed(String),
-    /// Identical request is still pending (in flight or interrupted before commit).
-    PendingInFlight,
-    /// Same key was reused with different request parameters.
-    Conflict,
-}
 
 impl OrbitStore {
     // --- Extended Workspace Operations ---
@@ -611,69 +600,6 @@ impl OrbitStore {
             }
         }
         tx.commit()?;
-        Ok(())
-    }
-
-    // --- Idempotency Receipts ---
-
-    pub fn check_or_reserve_receipt(
-        &self,
-        scope: &str,
-        key: &str,
-        request_hash: &str,
-    ) -> Result<ReceiptOutcome, StoreError> {
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT request_hash, status, result_json
-                 FROM request_receipts WHERE scope = ?1 AND idempotency_key = ?2",
-                params![scope, key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        if let Some((saved_hash, status, result_json)) = existing {
-            if saved_hash != request_hash {
-                return Ok(ReceiptOutcome::Conflict);
-            }
-            if status == "committed"
-                && let Some(res) = result_json
-            {
-                return Ok(ReceiptOutcome::Committed(res));
-            }
-            return Ok(ReceiptOutcome::PendingInFlight);
-        }
-        tx.execute(
-            "INSERT INTO request_receipts (scope, idempotency_key, request_hash, status, result_json, created_at)
-             VALUES (?1, ?2, ?3, 'pending', NULL, ?4)",
-            params![scope, key, request_hash, Utc::now().to_rfc3339()],
-        )?;
-        tx.commit()?;
-        Ok(ReceiptOutcome::Reserved)
-    }
-
-    pub fn commit_receipt(
-        &self,
-        scope: &str,
-        key: &str,
-        result_json: &str,
-    ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        conn.execute(
-            "UPDATE request_receipts SET status = 'committed', result_json = ?1
-             WHERE scope = ?2 AND idempotency_key = ?3",
-            params![result_json, scope, key],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_pending_receipt(&self, scope: &str, key: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        conn.execute(
-            "DELETE FROM request_receipts
-             WHERE scope = ?1 AND idempotency_key = ?2 AND status = 'pending'",
-            params![scope, key],
-        )?;
         Ok(())
     }
 

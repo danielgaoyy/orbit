@@ -2322,7 +2322,7 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/orchestration/finish_subscriptions.rs` | `65535f154ee0fb722993347ef5a6a2dbfc645630` | 28–30、231–278 | 首行查询和同库新旧指令数对照 |
 | `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 30–44 | 订阅表和已有索引 |
 | `crates/orbit-daemon/src/finish_subscriptions.rs` | `c676d01f554b601ae7dda8debacf3c9dcd02dc1e` | 220–251 | 查询调用方及错误返回 |
-| `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 105–158 | 家族遍历与回收前条件 |
+| `crates/orbit-daemon/src/idle_cleanup.rs` | `d546e8af53acd78ebbc167625e183795daa6f0bb` | 105–157 | 家族遍历与回收前条件 |
 
 复算 `cargo test --locked -p orbit-store --lib caller_watch_exists -- --nocapture`。同一内存库保留另一父代理的记录，匹配 0、1、16、128、1024、4096 项时布尔结果相同，SQLite VM 步数依次从 12、14、59、395、3083、12299 降至 10、11、11、11、11。也试过外层 SELECT EXISTS，零命中 15 步、有命中 17 步。Store 126 项及全目标 Clippy 严格检查通过。此处仅衡量 SQL 执行步数，延迟、耗电仍待实测。
 
@@ -2380,3 +2380,19 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 60–85 | 心跳类型与状态非空约束 |
 
 固定样本先在旧实现通过，再在候选通过，Store 共 130 项和全目标 Clippy 严格检查通过。查询不再读取无关列，因此损坏的无关字段不会阻止本次判断。无匹配时仍需扫描计划表，性能收益另行测量。
+
+## 接手批次一百二十五 · 分离创建操作的幂等收据
+
+保留 `(scope, key)` 判重和立即事务，将收据结果与预留、提交、失败释放放在同一文件。新增同一键跨工作区和代理创建域的验证。修正批次一百二十中 idle_cleanup.rs 文件末行记录为 157。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 116–127、1911–1974 | 旧枚举及三类写操作 |
+| `crates/orbit-store/src/orchestration.rs` | `400f7c5ae2b4ef3faaa1925f99ed2e7959d92876` | 9–34 | 声明与导出 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 24–51 | 包级转导出 |
+| `crates/orbit-store/src/orchestration/receipts.rs` | `b894a5643d75e2744d565aeeedda9cd69ff9916c` | 1–106 | 迁入的收据实现和按域重试测试 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 362–411 | 收据状态映射 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `1859a5a9c528a824ca94e800d4a38b70ce938206` | 397–480 | 工作区缓存回读和失败释放 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `ddd02cd2f241cc985b0887a9d5535e73ba9d05a1` | 145–213、307–342 | 代理缓存回读与提交、失败释放 |
+
+Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解析台账。两种创建 RPC 读到已提交但无法解码的结果时仍可能继续创建，待单独复现。

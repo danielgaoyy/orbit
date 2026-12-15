@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.26] - 2026-12-15
+
+### Fixed
+- Aligned `ComposerPlanShelf` / `SessionPlanShelf` lifecycle across Desktop, iOS, and HarmonyOS with Antigravity's per-request `update_steps` checklist: retire any previous-turn plan immediately on the next turn (whether settled or unfinished), remove synthetic `(paused)` / `(已暂停)` labels in favor of calm static unfinished rows, auto-collapse unfinished plans on turn stop, and keep cold-opened historical stopped sessions clean ([#262](https://github.com/danielgaoyy/orbit/pull/262)).
+- Eliminated iOS `timer waiting` / `subagent running` activity wave jumping: replaced `.repeatForever` SwiftUI animations in `OrbitStatusPulseModifier`, `OrbitPulsingSymbolView`, and `PulsingDotView` with `TimelineView`-driven cosine opacity (preventing `LazyVStack` layout capture), made automatic bottom-follow compensation non-animated with generation-owned retries and valid tail detection, fixed pre-iOS 18 scroll-interaction latching, unified equal-`latestSeq` agent card precedence between `activeAgent` and stage delta projection, and honored explicit zero autocomplete budgets ([#262](https://github.com/danielgaoyy/orbit/pull/262)).
+- Preserved Desktop conversation scroll position when loading earlier history pages ([#261](https://github.com/danielgaoyy/orbit/pull/261)).
+
+---
+
 ## [0.15.25] - 2026-12-14
 
 ### Fixed

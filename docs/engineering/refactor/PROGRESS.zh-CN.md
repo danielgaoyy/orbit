@@ -2415,3 +2415,21 @@ Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解�
 | 1024 | 41.252 / 45.677 / 52.828 → 1.065 / 1.640 / 1.901 | 15544 → 6380 |
 
 初测未固定 CPU，0 档 p95 从 0.209 升至 0.278 ms，p99 从 0.602 升至 0.733 ms，固定后未复现。小样本尾延迟受调度影响。只据此判断普通计划较多时该查询的用时与峰值变化，未覆盖多心跳密集匹配、整轮回收及能耗。
+
+## 接手批次一百二十七 · 无法读取已提交结果时防止重复创建
+
+创建工作区和代理的两个 RPC 在缓存结果无法解码时回到了新建分支。统一在收据检查时按响应类型反序列化，失败返回带原请求 ID 的 `store_error`，不暴露原始结果。正常代理回放保留可见性检查和订阅。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 1–94、366–401、2291–2297 | 原回执处理和错误包装 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 366–409 | 统一解码已提交结果 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `7fba3ed151544501baeaff174b6a3bdef7aaaa8a` | 1–7、409–431 | 成功回放和失败返回 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `738ddb5ba1a1a85056d131f81cf2bb95d724aedc` | 1–18、165–195 | 权限检查和订阅 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 1–59、865–961 | 原正常回放和冲突断言 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `e98ff28f5116d49fbf538ed100c1234b778cb725` | 955–1022 | 向两个作用域写入不兼容结果再走创建 RPC |
+| `crates/orbit-cli/tests/common/rpc.rs` | `6b3dd965479a22c34cad5ed6fbb99b73dd347ede` | 1–134 | 请求默认值和回复关联 |
+| `docs/architecture/daemon-and-shim.md` | `0b03284872f4f615703b35a8d89f001ecab07f5d` | 98–100 | 重试行为说明 |
+| `docs/README.md` | `c67a389b872513d07d7be154edd225fdb4120cff` | 35 | 索引 |
+
+修改前 `unreadable_committed_receipts_never_repeat_create_requests` 工作区和代理均从 1 变 2，修改后数量不变、错误码符合预期。两轮编排 E2E 各 21 项全过，Daemon 与 CLI 全目标 Clippy、文档索引及版本检查通过。未改变请求哈希和存储格式，仍需整仓与平台验证。

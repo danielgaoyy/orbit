@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use orbit_protocol::{AgentMessageKind, MeshScope, WireMessage};
+use orbit_protocol::{AgentMessageKind, AgentSummary, MeshScope, WireMessage};
 use uuid::Uuid;
 
 use crate::DaemonRuntime;
@@ -162,7 +162,7 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 Ok(s) => s,
                 Err(e) => return Ok(Some(rpc_err(request_id, "mesh_scope_forbidden", e))),
             };
-            let reserved_key = match check_idempotency_receipt(
+            let reserved_key = match check_idempotency_receipt::<Box<AgentSummary>>(
                 &runtime.store,
                 "agent_create",
                 r.idempotency_key.as_deref(),
@@ -177,22 +177,16 @@ pub(crate) async fn handle_wire_rpc_agents_and_prompts(
                 },
                 request_id,
             ) {
-                Ok(IdempotencyCheck::Committed(json)) => {
-                    if let Ok(agent) = serde_json::from_str::<orbit_protocol::AgentSummary>(&json) {
-                        if !is_agent_visible_to_session(auth, session_scope, &agent) {
-                            return Ok(Some(rpc_err(
-                                request_id,
-                                "mesh_scope_forbidden",
-                                "cached idempotent agent is outside this session's mesh scope",
-                            )));
-                        }
-                        subscribe_agent(subscribed_agents, &agent.agent_id);
-                        return Ok(Some(WireMessage::AgentCreated {
+                Ok(IdempotencyCheck::Committed(agent)) => {
+                    if !is_agent_visible_to_session(auth, session_scope, &agent) {
+                        return Ok(Some(rpc_err(
                             request_id,
-                            agent: Box::new(agent),
-                        }));
+                            "mesh_scope_forbidden",
+                            "cached idempotent agent is outside this session's mesh scope",
+                        )));
                     }
-                    None
+                    subscribe_agent(subscribed_agents, &agent.agent_id);
+                    return Ok(Some(WireMessage::AgentCreated { request_id, agent }));
                 }
                 Ok(IdempotencyCheck::Reserved(k)) => Some(k),
                 Ok(IdempotencyCheck::None) => None,

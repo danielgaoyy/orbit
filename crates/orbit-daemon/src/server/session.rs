@@ -363,25 +363,34 @@ pub(crate) async fn rpc_store_map<T: Send + 'static, E: std::fmt::Display + Send
     )
 }
 
-pub(crate) enum IdempotencyCheck {
+pub(crate) enum IdempotencyCheck<T> {
     None,
-    Committed(String),
+    Committed(T),
     Reserved(String),
 }
 
 #[allow(clippy::result_large_err)]
-pub(crate) fn check_idempotency_receipt(
+pub(crate) fn check_idempotency_receipt<T: serde::de::DeserializeOwned>(
     store: &OrbitStore,
     namespace: &str,
     idempotency_key: Option<&str>,
     payload_hash: impl FnOnce() -> String,
     request_id: Uuid,
-) -> Result<IdempotencyCheck, WireMessage> {
+) -> Result<IdempotencyCheck<T>, WireMessage> {
     let Some(idem) = idempotency_key.filter(|k| !k.trim().is_empty()) else {
         return Ok(IdempotencyCheck::None);
     };
     match store.check_or_reserve_receipt(namespace, idem, &payload_hash()) {
-        Ok(orbit_store::ReceiptOutcome::Committed(json)) => Ok(IdempotencyCheck::Committed(json)),
+        // The operation already ran. An unreadable reply must never authorize another create.
+        Ok(orbit_store::ReceiptOutcome::Committed(json)) => serde_json::from_str(&json)
+            .map(IdempotencyCheck::Committed)
+            .map_err(|_| {
+                rpc_err(
+                    request_id,
+                    "store_error",
+                    "Request already completed, but its saved result could not be read",
+                )
+            }),
         Ok(orbit_store::ReceiptOutcome::Conflict) => Err(rpc_err(
             request_id,
             "idempotency_conflict",

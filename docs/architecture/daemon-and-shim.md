@@ -95,6 +95,10 @@ Protocol types separate foreground execution from passive background waits:
 
 ## 6. Host Subsystems & Modular Core Baselines
 
+### Retrying agent and workspace creation
+
+`CreateAgent` and `CreateWorkspace` keep separate SQLite receipts for nonblank idempotency keys. A matching retry returns the saved result with the new request ID. Agent replies still require visibility in the requesting session. A pending request returns `idempotency_pending`, and a different request hash returns `idempotency_conflict`. If a committed result contains unreadable or incompatible JSON, the daemon returns `store_error` and keeps the receipt. The original operation may already have created a resource, so clients should check existing agents or workspaces before using a new key.
+
 ### Cross-Provider Project Memory (`crates/orbit-store/src/memory.rs`)
 
 - Scoped per canonical workspace under `<workspace>/.orbit/memory/<id>.md` with YAML frontmatter (`id`, `category`, `status`, `confidence`, `bound_paths`, `tags`, `source`, timestamps). File watchers automatically mark confirmed entries `needs_revalidation` when bound source files change.

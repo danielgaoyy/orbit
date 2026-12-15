@@ -952,6 +952,74 @@ async fn scenario_09_cross_host_fleet_mesh_delegation_and_idempotency() {
     assert_eq!(code, "idempotency_conflict");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_committed_receipts_never_repeat_create_requests() {
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("idem_home");
+    let repo = new_temp_dir("idem_repo");
+    init_git_repo(&repo);
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("daemon");
+    let client = connect_direct_daemon(addr, &rt).await;
+    let timeout = Duration::from_secs(15);
+    let workspace_request = || {
+        let mut req =
+            default_create_workspace_request(repo.to_string_lossy(), Some("Mission".into()));
+        req.is_curated = Some(true);
+        req.idempotency_key = Some("create-once".into());
+        req
+    };
+    let workspace = create_workspace_rpc_result(&client, workspace_request(), timeout)
+        .await
+        .expect("first workspace");
+    let agent_request = || {
+        let mut req = default_create_agent_request(
+            repo.to_string_lossy(),
+            ProviderKind::ClaudeCode,
+            "[MOCK:ECHO] created",
+        );
+        req.workspace_id = Some(workspace.workspace_id.clone());
+        req.idempotency_key = Some("create-once".into());
+        req
+    };
+    let agent = create_agent_rpc_result(&client, agent_request(), timeout)
+        .await
+        .expect("first agent");
+    let replay = create_agent_rpc_result(&client, agent_request(), timeout)
+        .await
+        .expect("valid agent replay");
+    assert_eq!(agent.agent_id, replay.agent_id);
+    let counts = || {
+        (
+            rt.store
+                .list_workspaces_filtered(true, true)
+                .expect("workspaces")
+                .len(),
+            rt.store
+                .list_agents_filtered(None, true, true, None)
+                .expect("agents")
+                .len(),
+        )
+    };
+    let before = counts();
+    rt.store.execute_raw_sql_batch(
+        "UPDATE request_receipts SET result_json = '{}' WHERE idempotency_key = 'create-once' AND status = 'committed'",
+    ).expect("simulate incompatible saved responses");
+    let ws_reply = create_workspace_rpc_result(&client, workspace_request(), timeout).await;
+    let agent_reply = create_agent_rpc_result(&client, agent_request(), timeout).await;
+    assert_eq!(
+        counts(),
+        before,
+        "retry must not create either resource again"
+    );
+    assert_eq!(
+        ws_reply.expect_err("bad workspace receipt").0,
+        "store_error"
+    );
+    assert_eq!(agent_reply.expect_err("bad agent receipt").0, "store_error");
+}
+
 // ============================================================================
 // Scenario 10: Real `orbit` CLI subprocesses + `orbit mcp` stdio bridge + McpToolPolicy
 // ============================================================================

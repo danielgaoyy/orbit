@@ -228,7 +228,9 @@ async fn run_online_link(
             }
             _ = ping_interval.tick() => {
                 let ts_ms = Utc::now().timestamp_millis().max(0) as u64;
-                if tx.send(WireMessage::Ping { ts_ms }).await.is_err() {
+                // A full queue already has outbound traffic. Keep draining replies
+                // and polling the inbound deadline until the next keepalive tick.
+                if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(WireMessage::Ping { ts_ms }) {
                     break;
                 }
             }
@@ -241,5 +243,65 @@ async fn run_online_link(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_full_queue_during_keepalive_does_not_block_replies_or_eof() {
+        let pending = Arc::new(PendingRpcs::default());
+        let request_id = Uuid::new_v4();
+        let mut rpc = pending.register(request_id).expect("register");
+        let (tx, mut out) = mpsc::channel(1);
+        tx.try_send(WireMessage::ListModels { request_id })
+            .expect("fill queue");
+        let (incoming, rx) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(1);
+        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        tokio::pin!(online);
+        // Keep the queue full through the interval's immediate first tick.
+        tokio::select! {
+            biased;
+            _ = &mut online => panic!("a busy writer must not disconnect the peer"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        incoming
+            .try_send(WireMessage::Ack { request_id })
+            .expect("enqueue reply");
+        drop(incoming);
+        tokio::time::timeout(Duration::from_secs(1), online)
+            .await
+            .expect("reader must still process replies and EOF");
+        assert!(
+            matches!(rpc.reply.try_recv(), Ok(WireMessage::Ack {request_id: id}) if id == request_id)
+        );
+        assert!(
+            matches!(out.try_recv(), Ok(WireMessage::ListModels {request_id: id}) if id == request_id)
+        );
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn keepalive_sends_a_ping_and_exits_if_the_writer_is_gone() {
+        let pending = PendingRpcs::default();
+        let (events, _) = broadcast::channel(1);
+        let (tx, mut out) = mpsc::channel(1);
+        let (_incoming, rx) = mpsc::channel(1);
+        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        tokio::select! {
+            _ = online => panic!("healthy peer closed"),
+            msg = out.recv() => assert!(matches!(msg, Some(WireMessage::Ping { .. }))),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("no initial ping"),
+        }
+        drop(out);
+        let (_incoming, rx) = mpsc::channel(1);
+        let online = run_online_link("reg", "mesh", "peer", &tx, rx, &pending, &events);
+        tokio::time::timeout(Duration::from_secs(1), online)
+            .await
+            .expect("closed writer");
     }
 }

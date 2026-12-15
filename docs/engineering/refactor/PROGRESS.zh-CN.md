@@ -2083,3 +2083,14 @@ Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `
 | `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1129–1138、1389–1398 | 确认两种事件的 Box 类型 |
 
 `connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。主文件 1,682 → 1,475 行，含子模块净增 38 行，无测试和依赖变动。下一步用填满的写队列核对心跳、入站回复和断开通知。
+
+## 接手批次一百零四 · 心跳拥塞时继续接收回复
+
+容量 1 的发送通道被业务消息占满时，第一次心跳会让旧版停止读取。即使已收到回复并关闭入站通道，1 秒后仍未退出。心跳改为尝试发送，队列忙时跳过本次心跳，写端关闭则断线。保留正常发送频率和无入站消息的超时设置。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `c4efa8492af410ce1ba523c7155e503d327c19e8` | 186–245 | 心跳发送在 select 分支内等待，其他分支无法继续执行 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `aa538eb39d245bfde4c3534b4bc25ed73e2fcfc4` | 229–237、248–307 | 队列占满下的回复和断开、正常心跳与写端关闭回归 |
+
+新用例修复前 1 秒超时，修复后 `connected_hosts::` 四线程 20 项通过，`git diff --check` 通过。生产路径净增 2 行，测试 +60 行。未在实机测量弱网下的心跳和重连。

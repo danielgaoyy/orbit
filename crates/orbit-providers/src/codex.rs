@@ -35,8 +35,8 @@ mod usage;
 
 pub(crate) use launch::resolve_default_codex_home;
 pub use launch::spawn_codex_session;
-use launch::{codex_startup_mutex_for, wait_codex_id_response};
-use requests::{CodexThreadOpenMode, build_codex_thread_open, build_codex_turn_start_params};
+use launch::{OpenedCodexThread, codex_startup_mutex_for, open_codex_thread};
+use requests::build_codex_turn_start_params;
 use usage::CodexTurnUsageTracker;
 
 #[derive(Debug, Clone)]
@@ -563,221 +563,22 @@ async fn run_codex_actor_with_readiness(
         .max(2) as u64;
     let mode = cfg.mode.clone();
 
-    let mut inject_handoff_on_next_prompt = false;
     let pending_handoff_context = cfg.fallback_handoff_context.clone();
-
-    let (thread_id, resolved_model) = if is_reattached && let Some(ref tid) = cfg.resume_session_id
-    {
-        (tid.clone(), cfg.model.clone())
-    } else {
-        let mut next_i64 = next_id as i64;
-        let thread_req_id = match rpc_registry.reserve_rpc_id(&mut next_i64).await {
-            Ok(allocated) => {
-                next_id = next_i64.max(1) as u64;
-                allocated.max(1) as u64
-            }
-            Err(err) => {
-                let _ = evt_tx
-                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                        message: format!("Codex thread start failed to reserve RPC ID: {err}"),
-                        recoverable: false,
-                    }))
-                    .await;
-                if !is_reattached {
-                    let _ = shim.kill().await;
-                }
-                return;
-            }
-        };
-
-        let initial_open = if let Some(ref fork_tid) = cfg.fork_from_session_id {
-            CodexThreadOpenMode::Fork(fork_tid.as_str())
-        } else if let Some(ref resume_tid) = cfg.resume_session_id {
-            CodexThreadOpenMode::Resume(resume_tid.as_str())
-        } else {
-            CodexThreadOpenMode::Start
-        };
-
-        let start_msg = build_codex_thread_open(&cfg, thread_req_id, initial_open);
-        if let Err(err) = shim.write_stdin_line(start_msg.to_string()).await {
-            let _ = evt_tx
-                .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                    message: format!("Codex thread start failed to write stdin: {err}"),
-                    recoverable: false,
-                }))
-                .await;
-            if !is_reattached {
-                let _ = shim.kill().await;
-            }
-            return;
-        }
-
-        let thread_res = match wait_codex_id_response(
-            &mut shim,
-            thread_req_id,
-            &cfg.shim_seq_tracker,
-        )
-        .await
-        {
-            Ok(v)
-                if cfg.fork_from_session_id.is_none()
-                    || v.pointer("/thread/id")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|tid| {
-                            !tid.is_empty() && cfg.fork_from_session_id.as_deref() != Some(tid)
-                        }) =>
-            {
-                if cfg.fork_from_session_id.is_none()
-                    && cfg.resume_session_id.is_none()
-                    && cfg.fallback_handoff_context.is_some()
-                {
-                    inject_handoff_on_next_prompt = true;
-                }
-                v
-            }
-            first_outcome
-                if cfg.fork_from_session_id.is_some() || cfg.resume_session_id.is_some() =>
-            {
-                let first_err = match first_outcome {
-                    Err(e) => e,
-                    Ok(_) => "upstream thread/fork did not return a distinct thread id".to_string(),
-                };
-                let is_fork = cfg.fork_from_session_id.is_some();
-                if is_fork && cfg.native_fork_only {
-                    tracing::warn!(
-                        agent_id = %cfg.agent_id,
-                        error = %first_err,
-                        "Codex native thread/fork unavailable during eager fork; deferring fresh session until first prompt"
-                    );
-                    let _ = shim.kill().await;
-                    return;
-                }
-                let mut next_i64 = next_id as i64;
-                let fallback_id = match rpc_registry.reserve_rpc_id(&mut next_i64).await {
-                    Ok(allocated) => {
-                        next_id = next_i64.max(1) as u64;
-                        allocated.max(1) as u64
-                    }
-                    Err(err) => {
-                        let op_label = if is_fork { "fork" } else { "resume" };
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                message: format!(
-                                    "Codex thread {op_label} failed ({first_err}); fallback thread start failed to reserve RPC ID: {err}"
-                                ),
-                                recoverable: false,
-                            }))
-                            .await;
-                        if !is_reattached {
-                            let _ = shim.kill().await;
-                        }
-                        return;
-                    }
-                };
-                let fallback_msg =
-                    build_codex_thread_open(&cfg, fallback_id, CodexThreadOpenMode::Start);
-                if let Err(err) = shim.write_stdin_line(fallback_msg.to_string()).await {
-                    let op_label = if is_fork { "fork" } else { "resume" };
-                    let _ = evt_tx
-                        .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                            message: format!(
-                                "Codex thread {op_label} failed ({first_err}); fallback thread start failed to write stdin: {err}"
-                            ),
-                            recoverable: false,
-                        }))
-                        .await;
-                    if !is_reattached {
-                        let _ = shim.kill().await;
-                    }
-                    return;
-                }
-                match wait_codex_id_response(&mut shim, fallback_id, &cfg.shim_seq_tracker).await {
-                    Ok(v) => {
-                        inject_handoff_on_next_prompt = true;
-                        let old_short: String = cfg
-                            .fork_from_session_id
-                            .as_deref()
-                            .or(cfg.resume_session_id.as_deref())
-                            .unwrap_or_default()
-                            .chars()
-                            .take(8)
-                            .collect();
-                        let notice_msg = if is_fork {
-                            format!(
-                                "Native Codex thread fork ({old_short}…) fell back to a fresh session with conversation context restored."
-                            )
-                        } else {
-                            format!(
-                                "Previous Codex session ({old_short}…) could not be resumed ({first_err}); started a fresh session with recent conversation context restored."
-                            )
-                        };
-                        let _ = evt_tx
-                            .send(DriverEvent::Notice {
-                                level: "info".into(),
-                                message: notice_msg,
-                            })
-                            .await;
-                        v
-                    }
-                    Err(e) => {
-                        let op_label = if is_fork { "fork" } else { "resume" };
-                        let _ = evt_tx
-                            .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                                message: format!(
-                                    "Codex thread {op_label} failed ({first_err}); fresh thread start also failed: {e}"
-                                ),
-                                recoverable: false,
-                            }))
-                            .await;
-                        if !is_reattached {
-                            let _ = shim.kill().await;
-                        }
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = evt_tx
-                    .send(DriverEvent::StatusChanged(AgentStatus::Error {
-                        message: format!("Codex thread start failed: {e}"),
-                        recoverable: false,
-                    }))
-                    .await;
-                if !is_reattached {
-                    let _ = shim.kill().await;
-                }
-                return;
-            }
-            Ok(v) => v,
-        };
-
-        let tid = thread_res
-            .pointer("/thread/id")
-            .and_then(|v| v.as_str())
-            .or(
-                if inject_handoff_on_next_prompt || cfg.fork_from_session_id.is_some() {
-                    None
-                } else {
-                    cfg.resume_session_id.as_deref()
-                },
-            )
-            .unwrap_or("unknown")
-            .to_string();
-        let requested_model = cfg
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let model = requested_model.or_else(|| {
-            thread_res
-                .get("model")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        });
-        (tid, model)
+    let Some(OpenedCodexThread {
+        thread_id,
+        resolved_model,
+        inject_handoff_on_next_prompt,
+    }) = open_codex_thread(
+        &cfg,
+        &mut shim,
+        is_reattached,
+        &mut rpc_registry,
+        &mut next_id,
+        &evt_tx,
+    )
+    .await
+    else {
+        return;
     };
     let current_effort = cfg.effort;
     let current_fast_mode = cfg.fast_mode;

@@ -831,3 +831,15 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-providers/src/codex/tests/launch.rs` | `20e933fd67cd2138a093a2110548653c166eb1d8` | 1–228 | 启动参数、Fast Mode、分叉与恢复、Plan 退出 |
 
 驱动入口由 8,803 行降至 8,560 行，生产源码合计增加 16 行。Provider 库四线程 301 项、全目标严格 Clippy 和差异检查通过。线程打开的回退与 actor 的持久化状态恢复留在后续批次。
+
+## 接手批次三十六 · Codex 线程打开与回退
+
+把启动、恢复与分叉线程的 RPC 和结果处理移入 `codex/launch.rs`。已有 shim 优先使用持久化线程 ID。请求前按原顺序持久化 RPC 编号。恢复失败时启动新线程，并把会话上下文留给下一条提示。启动器在仅允许原生分叉的路径上结束旧尝试，由首次提示触发后续启动。核对了七个失败出口、shim 终止条件、模型选择优先级和回退通知。对照迁移前后的分支，除参数借用、返回值和格式化外一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `61fd0282fb0458207a85024345be8cbcf2d5d07d` | 550–821 | actor 的 ID 初始化、线程打开和重接段落 |
+| `crates/orbit-providers/src/codex.rs` | `f94e1aacd5192b03f3cf63f8637943d9ef9c0702` | 566–601 | 新线程结果与 actor 初始化的衔接 |
+| `crates/orbit-providers/src/codex/launch.rs` | `dbf029d8cc00ed7437460fff1c3aee7ce22fcc50` | 264–495 | 比对迁移后的返回值、回退顺序及模型映射 |
+
+驱动入口由 8,560 行降至 8,361 行，生产源码合计增加 37 行。Provider 库四线程 301 项和全目标严格 Clippy 通过，涵盖恢复时的显式模型、RPC 编号持久化失败和重接时的片段隔离。

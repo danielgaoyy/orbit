@@ -1304,3 +1304,16 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-daemon/src/side_context.rs` | `2ca782e7da5a4c00605ebef1c0b4c02fb9d080af` | 283–379、565–708 | 首问、增量和交接提示，最近条目与字符上限 |
 
 Daemon 相关测试 11 项、Store 相关测试 2 项和 Daemon 全目标严格 Clippy 通过。接下来继续检查侧会话的流式汇总和游标更新。
+
+## 接手批次六十六 · 限制侧会话历史选取
+
+恢复已有历史的 worker 时，从后向前找到最近六条已完成的问答。转正式会话时保留最近八条非空问题。两条路径都将选中的条目按时间顺序写入提示，临时集合最多分别保存六条和八条引用。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_context.rs` | `2ca782e7da5a4c00605ebef1c0b4c02fb9d080af` | 1–282、380–564、709–1010 | Git 摘要、活跃进度、时间线渲染与上下文快照测试 |
+| `crates/orbit-daemon/src/side_context.rs` | `43040fcbc7d8cf37a4dba85823428a64b7d49237` | 597–609、655–668、724–809 | 有界历史选取与混合状态、空白问题、输出顺序的回归用例 |
+
+四线程上下文测试 3 项通过，格式、差异检查通过。
+
+Provider 侧会话已通过 [PR #284](https://github.com/danielgaoyy/orbit/pull/284) 合入 `main` 的 `a206c7df`。九项适用 CI 通过，三项移动端按变更范围跳过。工作区全目标严格 Clippy 通过。本地全量测试为 1,866 通过、1 失败、10 忽略，唯一失败的 Daemon 重连用例在相同提交单独复跑通过。512 个工具步骤的 Linux 回放中，100 次测量的进程 RSS 增量中位数由 778 KiB 降至 94 KiB，耗时中位数由 0.943 ms 降至 0.481 ms。发布体积复测正在进行。

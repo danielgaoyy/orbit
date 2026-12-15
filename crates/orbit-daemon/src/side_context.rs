@@ -595,11 +595,13 @@ pub fn build_warm_side_turn_prompt(
         // If a warm worker was cold-restarted mid-thread, restore prior side Q&A succinctly.
         let completed_prior: Vec<&SideQuestionEntryRecord> = prior_side_entries
             .iter()
+            .rev()
             .filter(|e| e.status == SideQuestionEntryStatus::Done && !e.answer.trim().is_empty())
+            .take(6)
             .collect();
         if !completed_prior.is_empty() {
             out.push_str("\n<PRIOR_SIDE_THREAD>\n");
-            for (idx, entry) in completed_prior.iter().rev().take(6).rev().enumerate() {
+            for (idx, entry) in completed_prior.into_iter().rev().enumerate() {
                 out.push_str(&format!(
                     "Q{}: {}\nA{}: {}\n\n",
                     idx + 1,
@@ -652,9 +654,11 @@ pub fn build_promotion_initial_prompt(
     );
     let recent: Vec<&SideQuestionEntryRecord> = entries
         .iter()
+        .rev()
         .filter(|e| !e.question.trim().is_empty())
+        .take(8)
         .collect();
-    for (idx, entry) in recent.iter().rev().take(8).rev().enumerate() {
+    for (idx, entry) in recent.into_iter().rev().enumerate() {
         out.push_str(&format!(
             "### Side Q{}\n{}\n",
             idx + 1,
@@ -716,6 +720,93 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn restored_and_promoted_prompts_keep_recent_eligible_entries_in_order() {
+        let entry = |seq, question: String, status| SideQuestionEntryRecord {
+            entry_id: format!("sq-{seq}"),
+            seq,
+            question,
+            attachments: Vec::new(),
+            quotes: Vec::new(),
+            answer: format!("answer-{seq:02}"),
+            thinking: None,
+            steps: Vec::new(),
+            write_blocks: Vec::new(),
+            status,
+            error: None,
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            provider_label: "Claude Code".into(),
+            model: None,
+            strategy: SideQuestionContextStrategy::ContextSnapshot,
+            synced_parent_seq: 0,
+            usage: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let mut entries: Vec<_> = (1..=10)
+            .map(|seq| {
+                entry(
+                    seq,
+                    format!("question-{seq:02}"),
+                    SideQuestionEntryStatus::Done,
+                )
+            })
+            .collect();
+        entries.push(entry(11, " ".into(), SideQuestionEntryStatus::Streaming));
+        entries.push(entry(
+            12,
+            "pending-question".into(),
+            SideQuestionEntryStatus::Streaming,
+        ));
+
+        let restored = build_warm_side_turn_prompt(
+            "new question",
+            SideQuestionContextStrategy::ContextSnapshot,
+            true,
+            "",
+            "",
+            &entries,
+            &[],
+        );
+        let restored_questions: Vec<_> = restored
+            .lines()
+            .filter(|line| line.contains(": question-"))
+            .collect();
+        assert_eq!(
+            restored_questions,
+            [
+                "Q1: question-05",
+                "Q2: question-06",
+                "Q3: question-07",
+                "Q4: question-08",
+                "Q5: question-09",
+                "Q6: question-10"
+            ]
+        );
+        assert!(!restored.contains("pending-question"));
+
+        let promoted = build_promotion_initial_prompt(&entries, None);
+        let promoted_questions: Vec<_> = promoted
+            .lines()
+            .filter(|line| line.starts_with("question-") || *line == "pending-question")
+            .collect();
+        assert_eq!(
+            promoted_questions,
+            [
+                "question-04",
+                "question-05",
+                "question-06",
+                "question-07",
+                "question-08",
+                "question-09",
+                "question-10",
+                "pending-question"
+            ]
+        );
+        assert_eq!(promoted.matches("### Side Q").count(), 8);
+    }
 
     #[test]
     fn daemon_context_builder_preserves_newest_turns_and_supports_incremental_delta_sync() {

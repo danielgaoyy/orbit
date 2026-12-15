@@ -774,3 +774,19 @@ Provider 库四线程全套 301 项通过，严格 Clippy、格式、文档索�
 | `crates/orbit-providers/src/claude/control.rs` | `d362f998c79503033894b7af34d4be0774998208` | 1–487 | 设置批次、计划审批回执、兼容路径和请求格式测试 |
 
 Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## 接手批次三十三 · Claude 工具权限与提问
+
+将权限请求解析、授权决定、计划审批和提问回填集中到 `claude/permissions.rs`。保留控制请求的帧序号判重。普通权限决定仍在 shim 写入成功后登记解决状态，计划批准仍等待权限模式回执。中断清理和审批后的状态选择沿用原顺序。自动对照验证请求内容与状态更新一致，三处提前结束计划审批的返回由命令入口的 `true` 移至子方法的 `return`，命令循环继续运行。入口文件由 4,554 行降至 4,093 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/claude.rs` | `1ef6954900cc7d8a19b7e1fb79093f45c1dbe0dc` | 54–74、261–326、882–1072、1209–1234、1583–1630、1870–2105 | 拆分前的权限状态、命令、帧接线和重接恢复 |
+| `crates/orbit-providers/src/claude.rs` | `dc67aa98989d9165344d6316f3bdad9e8c7b83c8` | 817–848、985–1011 | 权限命令和相关帧的分发 |
+| `crates/orbit-providers/src/claude/permissions.rs` | `15d8961e4fe2b236b35012e03b00b84061d4fbfe` | 1–513 | 请求解析、计划确认、回复和状态更新 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## Daemon 与 SQLite 恢复里程碑合入
+
+PR #273 的 13 项检查均通过，包括 Rust 全套、四组 E2E、桌面前端、macOS Tauri、Windows、Android、HarmonyOS 及两项 iOS 检查。初次运行未分配到 iOS runner，两项检查于 GitHub Actions 运行 `49541562575` 的重试通过。2026 年 12 月 15 日以 `d91f491e` 合入 `main`，合入文件树与通过 CI 的 `df063e42` 一致，均为 `ab7489ab69014288c68464d600091785b95e931f`。Claude 驱动的独立提交从该合入点继续。

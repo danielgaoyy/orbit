@@ -162,6 +162,7 @@ function QuickOpenFileInner() {
               openSelected(matches[safeIdx]);
             }
           }}
+          data-quick-open-search=""
           placeholder="Open file in Side Panel… (supports path:line)"
           className="text-foreground placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-[13px] outline-none"
         />

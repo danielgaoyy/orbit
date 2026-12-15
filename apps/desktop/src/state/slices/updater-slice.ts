@@ -56,7 +56,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
     const supportsWire = (host.daemon_protocol_version ?? 0) >= 4;
     const normApp = normalizeSemver(getState().appVersion);
     const fromVersion = normalizeSemver(host.daemon_version);
-    const before = getState().hostDetails[hostId];
+    const before = await orbitIpc.getHostDetail(hostId).catch(() => null) ?? getState().hostDetails[hostId];
     const targetVersion =
       normalizeSemver(opts?.targetVersion) ??
       resolveFleetTargetVersion(getState().appVersion, getState().releaseUpdateInfo);
@@ -104,6 +104,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
       online: boolean;
       version: string | null;
     }> => {
+      let refreshOnOnline = true;
       const result = await pollHostReconnectedVersion({
         fromVersion: normalizeSemver(before?.host.daemon_version) ?? fromVersion,
         fromRevision: before?.revision,
@@ -111,13 +112,21 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
         compareSemver,
         triggerReconnect: async () => {
           await orbitIpc.connectHost(host.host_id);
-          await orbitIpc.refreshHost(host.host_id);
+          refreshOnOnline = true;
         },
         readHostSnapshot: async () => {
           const detail = await orbitIpc.getHostDetail(hostId);
           if (!detail || detail.host.host_id !== hostId) throw new Error("Missing host snapshot");
+          const online = isHostOnline(detail.host);
+          if (!online) refreshOnOnline = true;
+          if (online && refreshOnOnline) {
+            // Refresh fans out to multiple wire requests. Nudge once per
+            // connection, then poll the local projection for evidence.
+            await orbitIpc.refreshHost(hostId);
+            refreshOnOnline = false;
+          }
           return {
-            online: isHostOnline(detail.host),
+            online,
             version: normalizeSemver(detail.host.daemon_version),
             revision: detail.revision,
           };
@@ -290,7 +299,9 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
         skipReload?: boolean;
       },
     ): Promise<HostUpgradeOutcome> {
-      return upgrades.run(hostId, () => performHostUpgrade(hostId, opts));
+      const targetVersion = normalizeSemver(opts?.targetVersion) ??
+        resolveFleetTargetVersion(getState().appVersion, getState().releaseUpdateInfo);
+      return upgrades.run(hostId, () => performHostUpgrade(hostId, { ...opts, targetVersion }), targetVersion);
     },
 
     async upgradeAllConnectedHosts(opts?: {
@@ -422,7 +433,7 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
 
         const results = await Promise.allSettled(
           hostsToUpgrade.map((host) =>
-            joining.get(host.host_id) ?? ctx.actions.upgradeHostDaemon(host.host_id, {
+            joining.get(host.host_id)?.promise ?? ctx.actions.upgradeHostDaemon(host.host_id, {
               force: true,
               silent: true,
               targetVersion,
@@ -430,11 +441,26 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
             }),
           ),
         );
-        for (const r of results) {
+        for (const [index, r] of results.entries()) {
           if (r.status === "fulfilled" && r.value.skipped && !r.value.ok) skippedOffline += 1;
           else if (r.status === "fulfilled" && r.value.ok && !r.value.skipped &&
             verifiedHostVersion({ online: true, version: r.value.version ?? null }, targetVersion, compareSemver)) succeeded += 1;
-          else failed += 1;
+          else {
+            failed += 1;
+            const host = hostsToUpgrade[index];
+            const previous = getState().hostUpgradeStates[host.host_id];
+            if (previous?.status !== "failed" || previous.toVersion !== targetVersion) {
+              setHostUpgrade(host.host_id, {
+                status: "failed",
+                mode: previous?.mode ?? "wire",
+                fromVersion: previous?.fromVersion ?? normalizeSemver(host.daemon_version),
+                toVersion: targetVersion,
+                startedAt: previous?.startedAt ?? Date.now(),
+                finishedAt: Date.now(),
+                error: t("shell.verify", { host: host.display_name, version: targetVersion ?? "Orbit" }),
+              });
+            }
+          }
         }
         await ctx.actions.reloadFleetAndHosts(false).catch(() => {});
       }

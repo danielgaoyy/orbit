@@ -1700,6 +1700,7 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
   const { startTerminal, writeTerminalInput } = orbitIpc;
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
   const confirmations: string[] = [];
+  const toasts: string[] = [];
   const writes: string[][] = [];
   const state = makeBaseState();
   const attach = (id: string, cwd: string) => {
@@ -1715,7 +1716,7 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
     orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
     const slice = createTerminalSlice({
       getState: () => state, isDisposed: () => false, getInputScopeEpoch: () => 1,
-      actions: { openTerminalTab() {} }, notifyToast() {},
+      actions: { openTerminalTab() {} }, notifyToast(message: string) { toasts.push(message); },
     });
     const first = slice.runCommandInTerminal("first", { cwd: "/a" });
     const second = slice.runCommandInTerminal("second", { cwd: "/b" });
@@ -1730,10 +1731,109 @@ it("keeps spawn requests separate and rechecks the confirmed shell before writin
     assert.deepEqual(writes, [["host-a", "first-shell", "first\r"]]);
     assert.match(confirmations[0], /second$/);
     assert.match(confirmations[1], /first$/);
+    for (const sep of ["\r", "\n", "\u2028", "\u2029", "\x1b", "\x07", "\x85"]) {
+      assert.equal(await slice.runCommandInTerminal("a" + sep + "b", { cwd: "/a" }), false);
+    }
+    assert.equal(writes.length, 1);
+    toasts.length = 0;
+    state.hostDetails["host-a"].host.home_dir = "/a";
+    orbitIpc.writeTerminalInput = async () => { throw Error("unattached"); };
+    assert.equal(await slice.runCommandInTerminal("echo ok", { cwd: "~" }), false);
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], /unattached/);
+    state.hostDetails["host-a"].host.home_dir = "C:\\Users\\Alice";
+    orbitIpc.writeTerminalInput = async (...args: string[]) => { writes.push(args); };
+    const home = slice.runCommandInTerminal("pwd", { cwd: "~/proj" });
+    attach("fallback", "C:\\Users\\Alice");
+    slice.onTerminalTabAttached("host-a", "slot", "fallback");
+    assert.equal(confirmations.length, 2);
+    attach("project", "C:\\Users\\Alice\\proj");
+    slice.onTerminalTabAttached("host-a", "slot", "project");
+    assert.equal(await home, true);
+    assert.deepEqual(writes.at(-1), ["host-a", "project", "pwd\r"]);
   } finally {
     orbitIpc.startTerminal = startTerminal;
     orbitIpc.writeTerminalInput = writeTerminalInput;
     if (previous) Object.defineProperty(globalThis, "window", previous);
     else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+it("marks an older joined upgrade failed and dispatches the fleet target on retry", async () => {
+  const { createUpdaterSlice } = await server.ssrLoadModule("/src/state/slices/updater-slice.ts");
+  const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+  const original = { ...orbitIpc };
+  let state = makeBaseState({ appVersion: "3.0.0" });
+  const host = { ...state.hostDetails["host-a"].host, is_local: false, daemon_protocol_version: 5,
+    daemon_version: "1.0.0" };
+  state.fleet = { ...state.fleet, hosts: [host] };
+  const calls: string[] = [];
+  let version = "1.0.0";
+  const refreshes: string[] = [];
+  try {
+    orbitIpc.getHostDetail = async () => ({ host: { ...host, daemon_version: version }, revision: calls.length });
+    orbitIpc.upgradeHostDaemonOverWire = async (_id: string, target: string) => {
+      calls.push(target);
+      version = target;
+    };
+    orbitIpc.connectHost = async () => {};
+    orbitIpc.refreshHost = async (id: string) => { refreshes.push(id); };
+    const actions = { reloadFleetAndHosts: async () => {} };
+    const slice = createUpdaterSlice({
+      getState: () => state,
+      setState: (update: (s: OrbitUiState) => OrbitUiState) => { state = update(state); },
+      notifyToast() {}, actions,
+    });
+    Object.assign(actions, slice, { checkFleetUpdates: async () => null });
+    const older = slice.upgradeHostDaemon("host-a", { targetVersion: "2.0.0" });
+    await slice.upgradeAllConnectedHosts({ includeDesktopApp: false });
+    assert.ok((await older).ok);
+    assert.equal(state.hostUpgradeStates["host-a"].status, "failed");
+    assert.equal(state.hostUpgradeStates["host-a"].toVersion, "3.0.0");
+    await slice.retryFailedFleetHosts();
+    assert.deepEqual(calls, ["2.0.0", "3.0.0"]);
+    assert.deepEqual(refreshes, ["host-a", "host-a"]);
+    assert.equal(state.hostUpgradeStates["host-a"].status, "done");
+  } finally { Object.assign(orbitIpc, original); }
+});
+
+it("localizes structured CLI statuses and legacy flags without displaying native messages", async () => {
+  const { cliInstallHint } = await server.ssrLoadModule("/src/components/settings/general-section.tsx");
+  const { ensureAllLocalesLoaded, getI18nHandle } = await server.ssrLoadModule("/src/lib/i18n/index.ts");
+  const dictionaries = await ensureAllLocalesLoaded();
+  for (const locale of Object.keys(dictionaries)) {
+    const { t } = getI18nHandle(locale);
+    const paths = { path: "/bin/orbit", dir: "/bin" };
+    const result = { installed_path: paths.path, bin_dir: paths.dir, message: "UNTRANSLATED" };
+    for (const [status, flags, expected] of [
+      ["installed_manual_path_required", {}, t("shell.cliManual", paths)],
+      ["already_on_path", { already_on_path: true }, t("shell.cliReady", paths)],
+      ["installed_and_added_to_path", { added_to_path: true }, t("shell.cliAdded", paths) + " " + t("shell.cliRestart")],
+    ] as const) {
+      assert.equal(cliInstallHint({ ...result, status }, t), expected);
+      assert.equal(cliInstallHint({ ...result, ...flags }, t), expected);
+    }
+  }
+});
+
+it("tracks pane, panel and terminal ownership even when React batches transitions", async () => {
+  const { terminalOwnerChanged } = await server.ssrLoadModule("/src/state/slices/terminal-slice.ts");
+  const state = makeBaseState({ activeTerminalTabKey: "tab",
+    terminalTabs: [{ key: "tab", hostId: "host-a", terminalId: "one", slot: 1, title: "sh", cwd: "/" }] });
+  assert.equal(terminalOwnerChanged(state, { ...state }), false);
+  for (const change of [{ activeTerminalTabKey: "other" }, { sidePanelOpen: !state.sidePanelOpen },
+    { activeSidePanelTabId: "other" }, { terminalTabs: [{ ...state.terminalTabs[0], terminalId: "two" }] }]) {
+    assert.equal(terminalOwnerChanged(state, { ...state, ...change }), true);
+  }
+});
+
+it("styles all independent native overflow regions in the remaining seven views", () => {
+  for (const view of ["layout/workspace-session-directory", "composer/composer-branch-pill", "side-panel/subagent-tab",
+    "artifacts/artifact-sandbox-frame", "sidebar/remote-folder-picker-dialog", "settings/host-personal-router-section",
+    "viewers/media-player"]) {
+    const source = readFileSync(new URL("../components/" + view + ".tsx", import.meta.url), "utf8");
+    const regions = source.split("\n").filter(line => /overflow-(?:[xy]-)?auto/.test(line));
+    assert.ok(regions.length);
+    for (const line of regions) assert.match(line, /orbit-native-scroll/, view);
   }
 });

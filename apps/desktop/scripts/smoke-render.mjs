@@ -217,9 +217,11 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
         case "start_terminal":
         case "send_terminal_input_slot":
         case "write_terminal_input": return;
-        case "install_cli_to_path":
-          window.__TAURI_INTERNALS__.cliInstalled = true;
-          return "orbit";
+        case "install_cli_to_path": {
+          const status = window.smokeCliStatus || "already_on_path";
+          window.__TAURI_INTERNALS__.cliInstalled = status === "already_on_path";
+          return { status, installed_path: "/mock/bin/orbit", bin_dir: "/mock/bin", message: "UNTRANSLATED" };
+        }
         case "get_desktop_shell_prefs":
         case "set_desktop_shell_prefs":
           window.__TAURI_INTERNALS__.closeToTray = args.closeToTray ?? window.__TAURI_INTERNALS__.closeToTray ?? false;
@@ -2014,7 +2016,12 @@ async function main() {
           const dispatch = (key, modifiers = {}) => chrome.dispatchEvent(
             new KeyboardEvent("keydown", { key, ...modifiers, bubbles: true, cancelable: true }),
           );
-          for (const key of ["F5", "F7", "F11", "r", "u", "p", "ArrowLeft", "ArrowRight"]) {
+          const print = new KeyboardEvent("keydown", {
+            key: "p", ctrlKey: true, bubbles: true, cancelable: true,
+          });
+          chrome.dispatchEvent(print);
+          if (!print.defaultPrevented) throw new Error("Ctrl+P leaked to browser print behind a dialog");
+          for (const key of ["F5", "F7", "F11", "r", "u", "ArrowLeft", "ArrowRight"]) {
             if (dispatch(key, { ctrlKey: key.length === 1, altKey: key.startsWith("Arrow") })) {
               throw new Error("Unblocked browser accelerator " + key);
             }
@@ -2024,6 +2031,14 @@ async function main() {
           const menu = el => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
           if (menu(chrome) || !menu(document.querySelector("textarea"))) throw new Error("Context menu ownership failed");
           if (!dispatch("p", { ctrlKey: true, keyCode: 229 })) throw new Error("Blocked composing print chord");
+          await new Promise(resolve => setTimeout(resolve, 350));
+          const quickOpen = () => document.querySelector('[role="dialog"] input[data-quick-open-search]');
+          if (quickOpen()) throw new Error("Quick Open appeared behind a dialog");
+          for (const key of ["r", "u", "p", "ArrowLeft", "ArrowRight"]) {
+            if (!dispatch(key, { ctrlKey: key.length === 1, altKey: key.startsWith("Arrow"), shiftKey: true })) {
+              throw new Error("Blocked shifted shortcut " + key);
+            }
+          }
           dialog.remove();
           const terminal = document.createElement("div");
           terminal.className = "xterm";
@@ -2042,7 +2057,7 @@ async function main() {
             key: "p", ctrlKey: true, bubbles: true, cancelable: true,
           }));
           await new Promise(resolve => setTimeout(resolve, 350));
-          if (!document.querySelector('[role="dialog"]')) throw new Error("Native print guard blocked Quick Open");
+          if (!quickOpen()) throw new Error("Native print guard blocked Quick Open");
         }),
       }),
       await runPass({

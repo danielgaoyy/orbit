@@ -1,3 +1,4 @@
+import { eventToChord, isReservedPlatformShortcut } from "./shortcut-registry";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { t } from "@/lib/i18n";
@@ -7,7 +8,8 @@ import { initialThemeReady, orbitActions } from "@/state/orbit-store";
 
 function preventBrowserPrint(event: KeyboardEvent) {
   if (isMacDesktop() || isTextInputEvent(event) || !event.ctrlKey || event.altKey ||
-      event.metaKey || event.key.toLowerCase() !== "p") return;
+      event.metaKey || event.shiftKey || event.key.toLowerCase() !== "p" ||
+      !isReservedPlatformShortcut(eventToChord(event, false) ?? "", false)) return;
   if (!(event.target instanceof Element && event.target.closest(".xterm"))) event.preventDefault();
 }
 
@@ -47,17 +49,15 @@ export function startDesktopShell() {
     const key = event.key.toLowerCase();
     const target = event.target;
     const inXterm = target instanceof Element && Boolean(target.closest(".xterm"));
+    if (!isReservedPlatformShortcut(eventToChord(event, false) ?? "", false)) return;
     if (key === "f11" && !document.querySelector('[data-orbit-shortcut-recorder="true"]')) {
       event.preventDefault();
       if (!event.repeat) void orbitIpc.toggleWindowFullscreen().catch(error => orbitActions.showToast(String(error)));
       return;
     }
+    // Print runs in bubble phase after Quick Open. Leave Ctrl+R to readline.
     if (key === "f5" || key === "f7" ||
-      (event.altKey && !event.ctrlKey && ["arrowleft", "arrowright"].includes(key)) ||
-      (event.ctrlKey && !event.altKey && !event.metaKey && (
-        key === "u" ||
-        (key === "r" && !inXterm)
-      ))) {
+        (!event.shiftKey && !event.metaKey && key !== "p" && key !== "f11" && !(key === "r" && inXterm))) {
       event.preventDefault();
     }
   }, true);

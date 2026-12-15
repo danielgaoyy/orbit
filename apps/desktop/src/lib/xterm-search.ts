@@ -189,7 +189,9 @@ export function stepXtermMatchIndex(
 export function revealXtermMatch(
   term: XtermSearchTarget,
   match: XtermSearchMatch | null,
+  { focus } = { focus: true },
 ): void {
+  if (!focus) return;
   if (!match) {
     term.clearSelection();
     return;

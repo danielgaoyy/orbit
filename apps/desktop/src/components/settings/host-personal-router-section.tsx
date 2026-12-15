@@ -492,7 +492,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
                             {copiedKey === item.key ? <Check /> : <Copy />}
                           </Button>
                         </div>
-                        <pre className="overflow-x-auto font-mono text-[11px]">{item.body}</pre>
+                        <pre className="orbit-native-scroll overflow-x-auto font-mono text-[11px]">{item.body}</pre>
                       </div>
                     ))}
                   </div>

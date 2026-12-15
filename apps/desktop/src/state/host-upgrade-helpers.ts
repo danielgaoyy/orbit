@@ -44,14 +44,14 @@ export interface PollHostReconnectedVersionDeps {
 }
 
 export function singleFlightByHost<T>() {
-  const pending = new Map<string, Promise<T>>();
+  const pending = new Map<string, { hostId: string; requestedTarget: string | null; promise: Promise<T> }>();
   return {
     pending,
-    run(host: string, task: () => Promise<T>) {
+    run(host: string, task: () => Promise<T>, requestedTarget: string | null = null) {
       const existing = pending.get(host);
-      if (existing) return existing;
+      if (existing) return existing.promise;
       const result = Promise.resolve().then(task).finally(() => pending.delete(host));
-      pending.set(host, result);
+      pending.set(host, { hostId: host, requestedTarget, promise: result });
       return result;
     },
   };
@@ -81,7 +81,7 @@ export async function pollHostReconnectedVersion(
 ): Promise<HostReconnectPollSnapshot> {
   const maxAttempts = deps.maxAttempts ?? RECONNECT_TOTAL_ATTEMPTS;
   await deps.triggerReconnect();
-  let observedDisconnect = false;
+  let baseline = deps.fromRevision;
   let latestVersion: string | null = null;
   let lastOnline = false;
   let fresh = false;
@@ -91,10 +91,13 @@ export async function pollHostReconnectedVersion(
       const snap = await deps.readHostSnapshot();
       lastOnline = snap.online;
       latestVersion = snap.version;
-      if (!snap.online) observedDisconnect = true;
-      // A cached online card alone cannot prove a same-version restart.
-      fresh = observedDisconnect || (snap.version !== deps.fromVersion &&
-        (deps.fromRevision == null || (snap.revision != null && snap.revision > deps.fromRevision)));
+      // Transport online can precede Welcome. Never reuse an offline
+      // revision, even if it already carries the requested version.
+      if (!snap.online && snap.revision != null) baseline = Math.max(baseline ?? 0, snap.revision);
+      const advanced = baseline != null && snap.revision != null && snap.revision > baseline;
+      const newer = snap.version && validSemver(snap.version) &&
+        (!deps.fromVersion || deps.compareSemver(snap.version, deps.fromVersion) > 0);
+      fresh = snap.online && Boolean(newer || (advanced && deps.targetVersion !== null));
       if (fresh && verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
         return { online: true, version: snap.version };
       }

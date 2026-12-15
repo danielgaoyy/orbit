@@ -1,3 +1,4 @@
+import { hasBlockingDialogOverlay } from "@/lib/input-guards";
 import { installPrintGuard } from "./desktop-guards";
 import { isTextInputEvent } from "./input-guards";
 import { useEffect, useRef } from "react";
@@ -188,11 +189,7 @@ export function useGlobalErgonomicKeybindings(): void {
           snap.copyCodeBlocksTarget !== null ||
           snap.handoffDialogTarget !== null ||
           snap.mediaPreviewTarget !== null ||
-          Boolean(
-            document.querySelector(
-              '[data-slot="dialog-content"], [role="dialog"], [role="alertdialog"]',
-            ),
-          );
+          hasBlockingDialogOverlay();
         const hasOpenConversation = Boolean(
           snap.workspacePanel === "conversation" &&
             snap.selectedHostId &&
@@ -286,7 +283,7 @@ export function useGlobalErgonomicKeybindings(): void {
         snap.copyCodeBlocksTarget !== null ||
         snap.handoffDialogTarget !== null ||
         snap.mediaPreviewTarget !== null ||
-        Boolean(document.querySelector('[data-slot="dialog-content"]'));
+        hasBlockingDialogOverlay();
 
       if (isModalOverlayOpen) {
         return;

@@ -1,15 +1,15 @@
 import { capturePasteScope } from "./scoped-paste.ts";
-import { canOfferDestination, matchesDestination } from "./terminal-destination.ts";
+import { resolveTerminalCwd, canOfferDestination, matchesDestination } from "./terminal-destination.ts";
 import { selectedCommand } from "./xterm-osc133.ts";
-import { encodeTerminalPaste } from "./terminal-paste.ts";
+import { encodeTerminalPaste, createInputOwnership } from "./terminal-paste.ts";
 import { isAgentInGitRepo } from "./projects.ts";
 import { workspaceEntryPath } from "./host-path.ts";
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { eventToChord, findShortcutConflicts, isOsReservedChord, matchApprovalShortcut, matchesActionChord } from "./shortcut-registry.ts";
+import { sanitizeCustomKeybindings, eventToChord, findShortcutConflicts, isOsReservedChord, matchApprovalShortcut, matchesActionChord } from "./shortcut-registry.ts";
 import { matchDesktopZoomAction } from "./typography.ts";
 import { terminalFileLinks } from "./terminal-links.ts";
-import { readLogicalLine, searchXtermBuffer } from "./xterm-search.ts";
+import { revealXtermMatch, readLogicalLine, searchXtermBuffer } from "./xterm-search.ts";
 import { createOsc133Tracker, extractOsc133BlockOutput, resolveTerminalPaneShortcut, terminalEditingAction } from "./xterm-osc133.ts";
 import { registerPasteTarget, pasteForReview } from "./terminal-paste.ts";
 import { parseOrbitLinkTarget, resolvePathAgainstBase } from "./file-links.ts";
@@ -246,4 +246,98 @@ it("shares wide wrap padding and cell offsets across search, OSC commands and ou
   assert.equal(selectedCommand([block], block.id + 1), null);
   tracker.reset();
   assert.deepEqual(tracker.getBlocks(), []);
+});
+
+it("invalidates delayed reads and queued paste across hide and restore without affecting detached windows", async () => {
+  const pane = createInputOwnership();
+  const detached = createInputOwnership();
+  pane.update(true);
+  detached.update(true);
+  const independent = detached.capture();
+  const readOwner = pane.capture();
+  const read = Promise.resolve("late").then(text => readOwner() && text);
+  const calls: string[] = [];
+  const unregister = registerPasteTarget("a", "active", {
+    modes: { bracketedPasteMode: true }, paste(text) { calls.push(text); },
+  });
+  try {
+    const queued = pasteForReview("a", "active", "queued", pane.capture());
+    pane.update(false);
+    pane.update(true);
+    assert.equal(await read, false);
+    assert.equal(await queued, false);
+    assert.deepEqual(calls, []);
+    assert.equal(independent(), true);
+    assert.ok(await pasteForReview("a", "active", "fresh", pane.capture()));
+  } finally { unregister(); }
+});
+
+it("aborts the queued batch when native terminal delivery rejects", async () => {
+  const writes: string[] = [];
+  const unregister = registerPasteTarget("a", "fail", {
+    modes: { bracketedPasteMode: true },
+    async paste(text) { writes.push(text); throw Error("unattached"); },
+  });
+  try {
+    const batch = ["one", "two"].map(text => pasteForReview("a", "fail", text));
+    await Promise.all(batch.map(p => assert.rejects(p, /unattached/)));
+    assert.deepEqual(writes, ["one"]);
+  } finally { unregister(); }
+});
+
+it("expands home only for the intended terminal and directory", () => {
+  for (const home of ["/home/alice", "C:\\Users\\Alice"]) {
+    for (const relative of ["~", "~/proj", "~\\proj"]) {
+      const cwd = home + (relative === "~" ? "" : home.startsWith("/") ? "/proj" : "\\proj");
+      const expected = resolveTerminalCwd(relative, home);
+      const tab = { hostId: "A", terminalId: "new", cwd };
+      assert.ok(matchesDestination(tab, "A", "new", expected));
+      assert.ok(!matchesDestination(tab, "B", "new", expected));
+      assert.ok(!matchesDestination(tab, "A", "other", expected));
+      assert.ok(!matchesDestination({ ...tab, cwd: "/fallback" }, "A", "new", expected));
+    }
+  }
+});
+
+it("reserves browser keys only on Windows/Linux and leaves shifted chords available", () => {
+  for (const chord of ["F5", "F7", "F11", "Mod+R", "Mod+U", "Mod+P", "Alt+ArrowLeft", "Alt+ArrowRight"]) {
+    assert.equal(isOsReservedChord(chord, false), true, chord);
+    assert.equal(isOsReservedChord(chord, true), false, chord);
+    const binding = { command_palette: chord };
+    assert.deepEqual(sanitizeCustomKeybindings(binding, false), {});
+    assert.deepEqual(sanitizeCustomKeybindings(binding, true), binding);
+    if (chord.includes("+")) assert.equal(isOsReservedChord(chord.replace("+", "+Shift+"), false), false);
+  }
+});
+
+it("discards C and D after B expires until a fresh A", () => {
+  const markers: { line: number }[] = [];
+  const tracker = createOsc133Tracker({ registerMarker(line) {
+    const marker = { line, dispose() { this.line = -1; } };
+    markers.push(marker);
+    return marker;
+  } });
+  const emit = (event: string, row: number) => tracker.handleOsc(event, { row, col: 0 }, () => "unrelated");
+  emit("A", 0);
+  emit("B", 1);
+  markers[1].line = -1;
+  tracker.getBlocks();
+  emit("C", 5);
+  emit("D;1", 6);
+  assert.deepEqual(tracker.getBlocks(), []);
+  emit("A", 7);
+  emit("C", 8);
+  assert.equal(tracker.getBlocks().length, 1);
+});
+
+it("passive Find maintenance never moves the viewport or changes a selection", () => {
+  const calls: string[] = [];
+  const term = { rows: 12, cols: 80, buffer: { active: { length: 0, getLine: () => undefined } }, scrollToLine() { calls.push("jump"); },
+    select() { calls.push("select"); }, clearSelection() { calls.push("clear"); } };
+  const hit = { row: 20, col: 1, length: 2 };
+  revealXtermMatch(term, hit, { focus: false });
+  revealXtermMatch(term, null, { focus: false });
+  assert.deepEqual(calls, []);
+  revealXtermMatch(term, hit, { focus: true });
+  assert.deepEqual(calls, ["jump", "select"]);
 });

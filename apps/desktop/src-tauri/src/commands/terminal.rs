@@ -141,8 +141,7 @@ pub fn ensure_terminal_slot(
     }
     state
         .core
-        .ensure_terminal_attached(trimmed_host, trimmed_tid)
-        .ok_or_else(|| format!("host `{trimmed_host}` not found"))
+        .ensure_terminal_attached_checked(trimmed_host, trimmed_tid)
 }
 
 /// Returns `true` ONLY when an initial write failed because the destination terminal was not
@@ -180,12 +179,7 @@ async fn write_terminal_input_impl(
             if !known_terminal {
                 return Err(err);
             }
-            if core
-                .ensure_terminal_attached(trimmed_host, trimmed_tid)
-                .is_none()
-            {
-                return Err(err);
-            }
+            core.ensure_terminal_attached_checked(trimmed_host, trimmed_tid)?;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;

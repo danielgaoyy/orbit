@@ -82,9 +82,20 @@ napi-build-ohos = "1.1"
 
 # CLI, PTY & System
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.6"
+dirs = "7.0"
+if-addrs = "0.16"
+junction = "2.1"
+keepawake = { version = "0.6", default-features = false }
 notify = "8"
+open = "5.4"
 portable-pty = "0.9"
+reflink-copy = "0.1"
+rfd = { version = "0.18", default-features = false }
+rpassword = "7.5"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 uuid = { version = "1.15", features = ["v4", "v7", "serde"] }
+win32job = "2.1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 

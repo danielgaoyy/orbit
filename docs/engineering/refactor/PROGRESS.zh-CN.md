@@ -1923,8 +1923,22 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 | --- | --- | --- | --- |
 | `apps/desktop/src/state/side-panel-scope.ts` | `bfff25cbe318f6318b07d3a5189c927a4697fd5a` | 401–514、654–716、971–1231 | 活动项、侧栏让位、缓存与两个移除路径 |
 | `apps/desktop/src/state/side-panel-scope.ts` | `3842bc38ceded04ae91122e67831bce16088d7c0` | 971–1160 | 无变化返回原状态，共享存储与当前面板的清理步骤 |
-| `apps/desktop/src/state/side-panel-scope.test.ts` | `806ecbba6b1ae00847ebebc4eecc3ac8d88f24ff` | 18、2377–2407 | 已缓存分屏的活动项、未读、已关闭、重复清理及不同主机 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `806ecbba6b1ae00847ebebc4eecc3ac8d88f24ff` | 16、2377–2407 | 已缓存分屏的活动项、未读、已关闭、重复清理及不同主机 |
 | `apps/desktop/src/state/store-types.ts` | `f7ccaa0830bbf4882ac12cc763a036c536544005` | 338–378 | 标签及快照字段的可选性 |
 | `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 432–468、1024–1044、2760–2795、3182–3247 | 本地及远端归档、批量删除、窄窗口恢复入口 |
 
 增加分屏回归后，重构前后均 67/67 通过。运行时 +67 / −138，测试 +33，无依赖变更。窗口缩小时移除最后一个标签的恢复标记留给独立复现。
+
+## 接手批次九十六 · 窄窗口归档最后一个标签后的恢复
+
+窄窗口自动折叠后，序列化与重新放宽窗口都会读取折叠标记。移除最后一个标签时一并清除此标记，仍有标签时保留。同步更正上批测试 import 的行号。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/side-panel-scope.ts` | `3842bc38ceded04ae91122e67831bce16088d7c0` | 448–481、1041–1073、1548–1617 | 当前面板状态、写入快照及空快照判定 |
+| `apps/desktop/src/state/side-panel-scope.ts` | `9fdf58a7b379816b7bc2992648c60f76b174fda5` | 1062–1067 | 移除最后一个标签才清除折叠标记 |
+| `apps/desktop/src/state/slices/fleet-slice.ts` | `43e7334ac803cc5a4a69349aec48ec7e8944d25a` | 3196–3247 | 从紧凑布局恢复时依赖折叠标记和用户主动关闭状态 |
+| `apps/desktop/src/state/slices/workspace-slice.ts` | `523cf12191ae192f420d931fa0ae5b40acbadbd7` | 515–541 | 对照手动关闭最后一个标签时的行为 |
+| `apps/desktop/src/state/side-panel-scope.test.ts` | `71ed13d7e4d6dc5b37abc1b53ebcc7317811fa47` | 2409–2432 | 空标签集合和保留提问标签两种状态 |
+
+旧实现保存了 open 为 true、tabs 为空的快照，测试 67/68。修改后 68/68，TypeScript 通过，用户主动关闭标记保持原值。待验证生产构建与浏览器场景。

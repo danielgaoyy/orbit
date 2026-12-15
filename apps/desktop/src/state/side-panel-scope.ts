@@ -1062,6 +1062,7 @@ function pruneLivePanel(
     ...s,
     sidePanelByScope: byScope,
     sidePanelOpen: nextOpen,
+    sidePanelCollapsedByResize: s.sidePanelCollapsedByResize && !pruned.closedAllTabs,
     sidePanelTabs: pruned.tabs,
     activeSidePanelTabId: pruned.activeTabId,
     sidePanelSplit: pruned.split,

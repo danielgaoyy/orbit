@@ -2405,3 +2405,28 @@ it("prunes archived children from a saved split without disturbing the live sess
   assert.deepEqual(dropSidePanelScopes(cached, new Set(["host-a::child-a1"])), next);
   assert.equal(dropSidePanelScopes(cached, new Set(["host-b::child-a1"])), cached);
 });
+
+it("does not restore an empty panel after its last tab is archived while collapsed", () => {
+  const child: SidePanelTab = {
+    id: "tab:subagent:agent:host-a:child-a1", kind: "subagent", title: "Worker",
+    hostId: "host-a", parentHostId: "host-a", parentAgentId: "agent-a", childAgentId: "child-a1",
+  };
+  const compact = makeBaseState({
+    isCompactViewport: true, sidePanelOpen: false, sidePanelCollapsedByResize: true,
+    sidePanelTabs: [child], activeSidePanelTabId: child.id,
+  });
+  const remove = (state: OrbitUiState) => dropSidePanelScopes(state, new Set(["host-a::child-a1"]));
+  const empty = remove(compact);
+  assert.equal(serializeSidePanelPersistence(empty).byScope["host-a::agent-a"], undefined);
+  assert.equal(empty.sidePanelCollapsedByResize, false);
+  assert.equal(empty.sidePanelUserDismissed, false);
+
+  const question: SidePanelTab = {
+    id: sideQuestionTabId("t1"), kind: "side_question", title: "Question",
+    hostId: "host-a", agentId: "agent-a", sideQuestionThreadKey: "t1",
+  };
+  const remaining = remove({ ...compact, sidePanelTabs: [question, child] });
+  assert.equal(remaining.sidePanelCollapsedByResize, true);
+  assert.equal(remaining.activeSidePanelTabId, question.id);
+  assert.equal(serializeSidePanelPersistence(remaining).byScope["host-a::agent-a"].open, true);
+});

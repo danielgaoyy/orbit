@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use orbit_protocol::{
-    AgentSummary, ForkTarget, ProviderKind, SessionMode, SideQuestionThreadSnapshot,
-    WorkspaceSummary, WorktreeCreateMode, canonical_side_question_scope_key_with_thread,
+    AgentSummary, ForkTarget, ProviderKind, SessionMode, SideQuestionEntryRecord,
+    SideQuestionThreadSnapshot, WorkspaceSummary, WorktreeCreateMode,
+    canonical_side_question_scope_key_with_thread,
 };
 
 use super::SideSessionManager;
@@ -41,6 +42,34 @@ impl SideSessionManager {
         })
         .await
         .map_err(|e| format!("Failed joining side thread load task: {e}"))?
+    }
+
+    /// A resident worker already holds its conversation. Only a new worker needs a replay.
+    pub(super) async fn turn_history(
+        &self,
+        scope_key: String,
+        restore: bool,
+    ) -> (String, Vec<SideQuestionEntryRecord>) {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            if restore {
+                store
+                    .get_side_question_thread_by_scope(&scope_key, 0, false)
+                    .ok()
+                    .flatten()
+                    .map(|thread| (thread.side_thread_id, thread.entries))
+            } else {
+                store
+                    .get_side_question_thread_id_by_scope(&scope_key)
+                    .ok()
+                    .flatten()
+                    .map(|id| (id, Vec::new()))
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (format!("sqt_{}", uuid::Uuid::new_v4().simple()), Vec::new()))
     }
 
     /// Reset (re-fork fresh on next turn) and optionally clear persisted history for a `/btw` scope.

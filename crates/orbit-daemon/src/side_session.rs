@@ -358,23 +358,14 @@ impl SideSessionManager {
             .as_ref()
             .is_some_and(|p| p.status.is_foreground_busy());
 
-        let existing_thread = self
-            .get_thread(
-                target.parent.as_ref().map(|p| p.agent_id.as_str()),
-                &target.cwd_str,
-                params.thread_key.as_deref(),
-            )
-            .await
-            .ok()
-            .flatten();
-        let side_thread_id = existing_thread
-            .as_ref()
-            .map(|t| t.side_thread_id.clone())
-            .unwrap_or_else(|| format!("sqt_{}", Uuid::new_v4().simple()));
-        let prior_entries = existing_thread
-            .as_ref()
-            .map(|t| t.entries.clone())
-            .unwrap_or_default();
+        let history_scope = canonical_side_question_scope_key_with_thread(
+            target.parent.as_ref().map(|p| p.agent_id.as_str()),
+            &target.cwd_str,
+            params.thread_key.as_deref(),
+        );
+        let (side_thread_id, prior_entries) = self
+            .turn_history(history_scope, is_first_turn_on_worker)
+            .await;
         let entry_id = initial_entry_id;
 
         // Capture host git status & authoritative SQLite context / delta in parallel.

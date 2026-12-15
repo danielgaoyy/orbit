@@ -1375,3 +1375,20 @@ Daemon 的 `side_` 筛选 13 项通过，全目标严格 Clippy 通过。新增�
 | `crates/orbit-daemon/src/server/runtime.rs` | `d3789e60279e4fc2ac3c5489babbfc3b36cd9241` | 666–690 | 运行时的持有关系 |
 
 新增测试在旧实现失败，修复后四线程 `side_` 筛选 14 项通过，Daemon 全目标严格 Clippy 通过。该测试验证对象释放，实机空闲唤醒与功耗仍待测。
+
+## 接手批次七十一 · 追问只读取线程 ID
+
+工作进程已保存对话，后续追问直接按原来的作用域查 ID。冷启动继续恢复历史，通过移动取出条目，省去一次完整克隆。复用写入后读取规范 ID 的 SQL，保持事务连接和 ID 回退方式。跨设备加载与提升会话仍读取完整快照。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/side_question.rs` | `78587e927f9b9fb6550ce99416edbe9aaa1f4998` | 1–614 | 模式、读取、写入、裁剪、线程隔离和级联删除 |
+| `crates/orbit-store/src/lib.rs` | `19bf7ec07445931b379b70f40bb2df43f25083f6` | 316–347 | 文件和内存数据库读取连接 |
+| `crates/orbit-store/src/side_question.rs` | `35c7ce89be1c0a9947c70a493db5bbb5b21ceb21` | 144–161、297、530–535、627–635 | 规范 ID 查询、删除后查询和同一父会话下多线程回归 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `29faccbdbd2ac75feea092d75f0e1b77f475eff3` | 1–100 | 跨设备读取、重置与提升 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `8eec9b9b9559f74b7f6d9b127d3a45f002d0f459` | 6–8、47–74 | 仅新工作进程恢复完整记录 |
+| `crates/orbit-daemon/src/side_session.rs` | `4d6f85deb9dfcf9f5781c4bc450d79fd070d3f54` | 174–238、353–380 | 父会话查找和原来的历史读取 |
+| `crates/orbit-daemon/src/side_session.rs` | `340ce3e0be74cdf15048e2add579ce21041058a0` | 361–367 | 作用域和恢复条件 |
+| `crates/orbit-daemon/src/side_context.rs` | `8cd5591dc9266d252c0cf806ecb58e58f8e1f7e2` | 563–644 | 仅新工作进程使用历史问答 |
+
+Store 122 项、Daemon 的 `side_` 14 项、两包全目标严格 Clippy 通过。Linux x86_64 Rust 1.100.1 release 单核内存 SQLite 对照，采用 Store 读写测试夹具，每条包含 4,096 字节回答、1,024 字节思考和一条读取步骤。各预热 10 次，交替先后顺序各 100 次，按升序第 50、95、99 个样本报告纳秒。完整读取加克隆与只读 ID 在 1 条时为 30,035 / 34,569 / 222,910 → 3,807 / 4,051 / 11,454。8 条时为 64,314 / 114,089 / 689,643 → 3,903 / 6,301 / 8,316。64 条时为 346,450 / 940,943 / 1,108,360 → 5,788 / 10,065 / 15,920。只测 Store 读取和取得结果，不含进程、模型响应和网络。原始数据与复算程序保存在本机 `/tmp/slim-orbit-evidence/daemon-side-metrics/`。

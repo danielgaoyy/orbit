@@ -583,3 +583,82 @@ PR #268 已以 squash 合入 `main`，主线提交为 `7991ee3b`。浏览器生�
 - 两处迁移的函数体和注释逐行一致。主文件 3,724 → 3,253 行，新增子模块 480 行，两文件合计增加 9 行。
 - 四线程定向测试 13 项通过，涵盖自然退出排空、代际游标、重接、繁忙会话输入、流式合并和有积压时的回放。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
 - 冷重接的缺口处理、SQLite 快照和恢复仍待审阅。本批的发布包体积与实机能耗未测。
+
+## 接手批次二十一 · Daemon 启动快照
+
+将启动所需的 SQLite 快照和提示投递核对移到 `driver_supervisor/boot_snapshot.rs`。启动入口先探查 shim 并持久化事件缺口，再读取已确认的游标、核对待投递记录，最后恢复活动轮次和流式片段。快照继续在 Tokio 的阻塞池内读取。生成标识和已持久化游标由 SQLite 在同一事务中读取。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 1591–3435 | 缺口验证与原子写入、旧版流式快照、发送回执、启动快照、从已确认游标恢复 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `be7742126e65a3a4d40a333658baea7ca402b9ae` | 77–114、477–585、2010–2592 | 快照结构、完整实现、调用与广播顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 72–88、452–535 | 模块导入、预检查和恢复的调用顺序 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/boot_snapshot.rs` | `9bbebe04bc7042a2703c562dc58f0671e870f656` | 1–585 | 迁移后快照类型与完整加载方法 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `53ed848025d72a9ae10fdd93383a9ce240154ab3` | 543–574、1460–1479 | SQLite 阻塞池与错误传播 |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 636–750、1260–1338、1421–1448、2100–2187、2535–2617 | 缺口事务、游标代际、兼容修复、历史流式片段 |
+| `crates/orbit-store/src/prompt_queue.rs` | `89005d82d4934d2b0ab3f4695803353da2482a73` | 492–532、864–903、1413–1450 | 待确认、已投递与延迟队列排序 |
+| `crates/orbit-shim/src/ledger.rs` | `cfdf804369c863c8c00e313a82323e13d2880d56` | 24–70、1454–1498 | 回执快照、物理实例标识和保留容量 |
+| `crates/orbit-shim/src/client.rs` | `8fb6212ac7eb54471c16f47d35381804ff2e1c94` | 607–675 | 快照截断后的定向补查和旧版回退 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 22–57、1175–1295、2505–2620 | 从截断快照之外恢复已投递和延迟提示的测试 |
+
+- 原始 supervisor 审阅累计 3,724/3,724 行。本次主文件 3,253 → 2,677 行，新增快照模块 585 行，共增加 9 行。源码对照验证快照加载方法与调用代码一致，改动为模块导入、可见性和字段换行。
+- 依赖提交 `7fd32f4e` 的 daemon 库四线程全套测试为 657 通过、1 项交互式登录跳过。快照拆分后的 8 个定向回归全部通过，覆盖已投递及延迟提示、流式片段恢复、权限记录、旧版快照、回执溢出与发送中断。Daemon 严格 Clippy、格式、文档索引、版本和差异检查通过。
+- SQLite 恢复函数及迁移的整份源码尚待审阅。本批未测发布包体积、设备内存和能耗。
+
+## 合入记录 · Driver 事件处理
+
+PR #272 的六项必需检查于 2026 年 12 月 15 日通过，提交 `970e63c0` 的代码树与受测提交 `7fd32f4e` 一致。启动快照提交移到该合并点，移植前后代码树一致。
+
+## Linux CLI 体积对照
+
+使用 x86_64 Linux GNU 目标的 Cargo release 配置。候选 `aa51f318` 以 `cargo build --locked --release -p orbit-cli` 构建，用 `stat` 读取原始体积，压缩口径为 `gzip -n -9 -c`。临时 `ORBIT_HOME` 下运行候选 `orbit doctor`，退出码为 0。
+
+| 提交 | 版本 | 原始字节 | gzip 字节 | SHA-256 |
+| --- | --- | ---: | ---: | --- |
+| `d5fd60e9` | 0.15.25 | 53,799,360 | 18,498,268 | `2d88a29b8d43684bb2ed9828ded969a42f2c0b3d3e05d39326bedf01f54afdf4` |
+| `aa51f318` | 0.15.27 | 53,915,584 | 18,551,473 | `4fe8003f39b77ce2ce5a471c91a85803b8dc45645772e0938eff8745f6bd1954` |
+
+这段提交区间包含 v0.15.26 和 v0.15.27 的上游变更。原始二进制增加 116,224 字节（0.216%），gzip 增加 53,205 字节（0.288%）。正式 Linux musl 包、其他平台发布包和设备能耗仍待对照。
+
+## 接手批次二十二 · SQLite 帧缺口写入
+
+将运行中发现的单条缺口和冷重接时发现的批量缺口交给同一个 SQLite 写入方法。两条路径共用摘要规范化、快照编码和重复记录的元数据补全。批量路径仍使用一个 IMMEDIATE 事务和同一个时间戳，只返回新增记录，写入错误向上传播。生产代码净减 30 行，SQLite 表、列和对外接口保持原样。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 1–3423（累计） | 摘要和三态快照、代际游标、缺口记录及事务化修复、活动轮次判定、流式片段恢复与回放检查点 |
+| `crates/orbit-store/src/shim_recovery.rs` | `a8ff88392bb8af4203f13857b1b143b6ba90e94d` | 571–673 | 共用写入方法、单条连接和批量事务调用 |
+| `crates/orbit-store/src/migrations.rs` | `7f01310df4a4a241ad24235ec010382f7f8b3902` | 641–740 | 旧版摘要补全、筛除重复摘要、缺口快照列与相邻迁移 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 557–682 | 运行中设置轮次写入边界、编码证据、写入缺口后才推进检查点 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 1840–1912 | 重接时先提交缺口，再进入后续恢复 |
+
+- Store 库 122 项通过。Daemon 的 R28–R32 五组定向回归通过，覆盖缺口写入失败后的恢复、同实例摘要校验和旧版流式前缀保护。两个包的严格 Clippy、格式、文档索引、版本和差异检查通过。
+- PR #273 保留为 daemon 恢复模块的草稿。新批次先在本地提交，汇总启动、重接、缺口及未完成轮次恢复的验证后一起更新 PR。
+
+## 接手批次二十三 · SQLite 恢复模块
+
+按事务职责拆出 shim 游标与进程标识、帧缺口与原子重建、回放检查点与未刷盘尾部三个模块。轮次与流式片段的查询保留在原文件。对外导出的类型和方法保留原入口。十段迁移前后的代码逐字节一致。主文件由 3,393 行减至 1,767 行，本次增加 41 行模块声明、导入及边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/shim_recovery.rs` | `a8ff88392bb8af4203f13857b1b143b6ba90e94d` | 1–3393 | 原实现与拆分前完整源块 |
+| `crates/orbit-store/src/shim_recovery.rs` | `8643a0a2b52e54d87fecf96fc498bc627365b6da` | 1–1767 | 导出与保留的轮次及片段恢复实现 |
+| `crates/orbit-store/src/shim_recovery/cursor.rs` | `bc98b84bf1c2a2eec769e9b02180d8393b41bc18` | 1–328 | 代际和进程绑定、连续游标及关联清理 |
+| `crates/orbit-store/src/shim_recovery/frame_gaps.rs` | `744f5a6c7ad4e7159ebd778dcf179a8b6a609a98` | 1–1035 | 缺口证据、持久化和原子重建 |
+| `crates/orbit-store/src/shim_recovery/replay.rs` | `b4540a65c8414611f382a0f1c101ddb113f4feef` | 1–304 | 回放检查点、清理标记、尾部补写 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `c8e86fe0abec8b356dfb42df1e0f91dc55b03bba` | 3200–3395 | 缺口恢复事务提交后才广播、解除写入边界和清理已确认日志 |
+
+- Store 库 122 项通过。Daemon 的 R14–R34 共 22 组回归通过，涵盖有积压时的退出排空、跨代际重接、发送回执缺失、旧版前缀保留、控制操作和崩溃恢复。格式、文档索引、版本和差异检查通过。
+
+## 接手批次二十四 · Daemon 启动与重接恢复
+
+将 shim 探测、回执核对、回放证据审核和驱动恢复状态组装移入 `driver_supervisor/reattach.rs`。启动入口依次调用 shim 探测、SQLite 快照加载和驱动状态恢复。重接阶段先持久化帧缺口，再核对待投递提示，最后合并流式片段并恢复游标。对照检查两个函数和三个数据类型的源码，只调整了模块可见性。启动入口的三个调用及其前后顺序逐字节一致。主文件由 2,677 行降至 896 行，本批增加 7 行模块边界。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `c6ebd8416cb23ce94a499f47381b51af13787d38` | 82–112、460–562、907–2658 | 原数据类型、启动调用和完整重接实现 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `a9be1ada88c15e9b883ce712ba83445bc49f56b0` | 77–82、434–538 | 模块入口、启动阶段排序和状态传递 |
+| `crates/orbit-daemon/src/manager/driver_supervisor/reattach.rs` | `8feb228a80ad888e556a1f8ae85abd64d29f4ae5` | 1–1788 | shim 实例校验、提示回执、帧证据、流式片段和控制状态恢复 |
+
+- Daemon 库四线程全套 657 项通过，1 项交互式登录测试跳过。Store 库 122 项通过。严格 Clippy 覆盖两个包的全部目标。格式、文档索引、版本和差异检查通过。
+- 同口径 Linux GNU CLI release 原始体积 53,913,792 字节，`gzip -n -9 -c` 为 18,552,364 字节，SHA-256 为 `f360a60935d9a019099d5caa996a36a1b25c2ff8b04ded4902141485be4d6a02`。临时 `ORBIT_HOME` 的 `orbit doctor` 退出码为 0。相对同版本启动快照候选 `aa51f318`，原始体积减少 1,792 字节，gzip 体积增加 891 字节。正式发布包、其他平台、跨版本升级和设备内存与能耗继续按计划验收。

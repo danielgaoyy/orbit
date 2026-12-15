@@ -763,6 +763,66 @@ fn initial_conpty_dsr_filter_handles_split_probes_and_preserves_later_tui_querie
     let (late_out, late_cpr) = budget.feed(b"\x1b[6n");
     assert!(!late_cpr);
     assert_eq!(late_out, b"\x1b[6n");
+
+    // 5. Detection at offsets 509..=513 is invariant to read boundaries across every split point.
+    for offset in 509..=513 {
+        let expected_intercept = offset <= 512;
+        let mut stream = vec![b'p'; offset];
+        stream.extend_from_slice(b"\x1b[6nTAIL");
+
+        for split_at in 0..=stream.len() {
+            let mut f = InitialConPtyDsrFilter::new();
+            let (out1, cpr1) = f.feed(&stream[..split_at]);
+            let (out2, cpr2) = f.feed(&stream[split_at..]);
+            let tail = f.finish();
+            let mut all_out = Vec::new();
+            all_out.extend_from_slice(&out1);
+            all_out.extend_from_slice(&out2);
+            all_out.extend_from_slice(&tail);
+
+            assert_eq!(
+                cpr1 || cpr2,
+                expected_intercept,
+                "offset={offset} split_at={split_at}"
+            );
+            assert!(!(cpr1 && cpr2), "CPR must trigger at most once");
+            if expected_intercept {
+                let mut expected_out = vec![b'p'; offset];
+                expected_out.extend_from_slice(b"TAIL");
+                assert_eq!(all_out, expected_out, "offset={offset} split_at={split_at}");
+            } else {
+                assert_eq!(all_out, stream, "offset={offset} split_at={split_at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pty_write_queue_delivers_priority_cpr_ahead_of_saturated_early_input() {
+    use crate::pty::{CONPTY_CPR_RESPONSE, PtyWriteQueue};
+
+    let queue = PtyWriteQueue::new(2);
+    assert!(queue.try_push_normal(b"early-1".to_vec()).is_ok());
+    assert!(queue.try_push_normal(b"early-2".to_vec()).is_ok());
+    // Normal lane is completely saturated and enforces backpressure.
+    assert_eq!(
+        queue.try_push_normal(b"overflow".to_vec()),
+        Err(Some(b"overflow".to_vec()))
+    );
+
+    // Startup CPR still enqueues non-blockingly and preempts queued normal writes.
+    assert!(queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(
+        queue.recv_next_blocking(),
+        Some(CONPTY_CPR_RESPONSE.to_vec())
+    );
+    assert_eq!(queue.recv_next_blocking(), Some(b"early-1".to_vec()));
+    assert_eq!(queue.recv_next_blocking(), Some(b"early-2".to_vec()));
+
+    queue.close();
+    assert_eq!(queue.recv_next_blocking(), None);
+    assert!(!queue.push_priority(CONPTY_CPR_RESPONSE.to_vec()));
+    assert_eq!(queue.try_push_normal(b"after-close".to_vec()), Err(None));
 }
 
 #[tokio::test]

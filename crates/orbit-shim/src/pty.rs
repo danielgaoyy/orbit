@@ -5,13 +5,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::frame::{ShimError, ShimFrame, ShimSpawnSpec, write_shim_frame};
 use crate::process::{
@@ -61,6 +61,9 @@ impl InitialConPtyDsrFilter {
     }
 
     /// Processes a raw PTY output chunk and returns `(filtered_bytes, should_send_cpr)`.
+    ///
+    /// The startup scan budget (`CONPTY_STARTUP_SCAN_LIMIT`) applies strictly to the candidate
+    /// start offset of `\x1b[6n` in the byte stream so detection is invariant to OS read splits.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> (Vec<u8>, bool) {
         if self.done {
             return (chunk.to_vec(), false);
@@ -86,15 +89,15 @@ impl InitialConPtyDsrFilter {
             return (out, true);
         }
 
-        if self.bytes_scanned.saturating_add(combined.len()) > CONPTY_STARTUP_SCAN_LIMIT {
-            self.done = true;
-            return (combined, false);
-        }
-
+        // Hold back only the longest trailing proper prefix of `\x1b[6n` (1..=3 bytes) whose
+        // stream start offset is still within `0..=CONPTY_STARTUP_SCAN_LIMIT`.
         let max_prefix = (CONPTY_DSR_QUERY.len() - 1).min(combined.len());
         let mut hold = 0;
         for len in (1..=max_prefix).rev() {
-            if combined.ends_with(&CONPTY_DSR_QUERY[..len]) {
+            let candidate_start = self.bytes_scanned.saturating_add(combined.len() - len);
+            if candidate_start <= CONPTY_STARTUP_SCAN_LIMIT
+                && combined.ends_with(&CONPTY_DSR_QUERY[..len])
+            {
                 hold = len;
                 break;
             }
@@ -105,6 +108,9 @@ impl InitialConPtyDsrFilter {
             combined.truncate(emit_len);
         }
         self.bytes_scanned = self.bytes_scanned.saturating_add(combined.len());
+        if hold == 0 && self.bytes_scanned > CONPTY_STARTUP_SCAN_LIMIT {
+            self.done = true;
+        }
         (combined, false)
     }
 
@@ -112,6 +118,114 @@ impl InitialConPtyDsrFilter {
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         self.done = true;
         std::mem::take(&mut self.pending)
+    }
+}
+
+struct PtyWriteQueueState {
+    priority: VecDeque<Vec<u8>>,
+    normal: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+
+/// Two-lane PTY writer queue: ordinary client input obeys bounded async backpressure
+/// (`normal_capacity`), while startup ConPTY CPR replies enqueue onto the priority lane
+/// without blocking or failing even if the normal input queue is completely saturated.
+pub(crate) struct PtyWriteQueue {
+    normal_capacity: usize,
+    state: Mutex<PtyWriteQueueState>,
+    has_data: Condvar,
+    normal_space: Notify,
+}
+
+impl PtyWriteQueue {
+    pub(crate) fn new(normal_capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            normal_capacity: normal_capacity.max(1),
+            state: Mutex::new(PtyWriteQueueState {
+                priority: VecDeque::new(),
+                normal: VecDeque::new(),
+                closed: false,
+            }),
+            has_data: Condvar::new(),
+            normal_space: Notify::new(),
+        })
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn push_priority(&self, bytes: Vec<u8>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.closed {
+            return false;
+        }
+        state.priority.push_back(bytes);
+        self.has_data.notify_one();
+        true
+    }
+
+    pub(crate) fn try_push_normal(&self, bytes: Vec<u8>) -> Result<(), Option<Vec<u8>>> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(None);
+        };
+        if state.closed {
+            return Err(None);
+        }
+        if state.normal.len() >= self.normal_capacity {
+            return Err(Some(bytes));
+        }
+        state.normal.push_back(bytes);
+        self.has_data.notify_one();
+        Ok(())
+    }
+
+    pub(crate) async fn wait_normal_space(&self) {
+        let notified = self.normal_space.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let Ok(state) = self.state.lock() else {
+                return;
+            };
+            if state.closed || state.normal.len() < self.normal_capacity {
+                return;
+            }
+        }
+        notified.await;
+    }
+
+    pub(crate) fn recv_next_blocking(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if let Some(bytes) = state.priority.pop_front() {
+                return Some(bytes);
+            }
+            if let Some(bytes) = state.normal.pop_front() {
+                drop(state);
+                self.normal_space.notify_one();
+                return Some(bytes);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.has_data.wait(state).ok()?;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.has_data.notify_all();
+        }
+        self.normal_space.notify_waiters();
+    }
+}
+
+struct CloseWriteQueueOnDrop(Arc<PtyWriteQueue>);
+
+impl Drop for CloseWriteQueueOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -269,10 +383,12 @@ pub(crate) async fn run_pty_shim(
     };
     // Decouple blocking PTY master writes onto an OS thread with generous bounded queuing so
     // large pastes apply clean async backpressure without silently dropping bytes, while `Kill`
-    // and `PtyResize` travel over `ctrl_rx` and can NEVER be starved by a stalled PTY master.
-    let (pty_write_tx, mut pty_write_rx) = mpsc::channel::<Vec<u8>>(PTY_WRITE_QUEUE_CAPACITY);
+    // and `PtyResize` travel over `ctrl_rx` and startup ConPTY CPR replies travel over the
+    // priority lane so neither can ever be starved by a saturated input queue.
+    let pty_write_queue = PtyWriteQueue::new(PTY_WRITE_QUEUE_CAPACITY);
+    let pty_write_consumer = Arc::clone(&pty_write_queue);
     std::thread::spawn(move || {
-        while let Some(bytes) = pty_write_rx.blocking_recv() {
+        while let Some(bytes) = pty_write_consumer.recv_next_blocking() {
             let _ = writer.write_all(&bytes);
             let _ = writer.flush();
         }
@@ -281,7 +397,7 @@ pub(crate) async fn run_pty_shim(
     #[cfg(windows)]
     let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
     #[cfg(windows)]
-    let dsr_write_tx = pty_write_tx.clone();
+    let dsr_write_queue = Arc::clone(&pty_write_queue);
     let out_tx_pty = out_tx.clone();
     let scrollback_reader = Arc::clone(&scrollback);
     std::thread::spawn(move || {
@@ -313,7 +429,7 @@ pub(crate) async fn run_pty_shim(
                     {
                         let (filtered, send_cpr) = dsr_filter.feed(chunk);
                         if send_cpr {
-                            let _ = dsr_write_tx.try_send(CONPTY_CPR_RESPONSE.to_vec());
+                            let _ = dsr_write_queue.push_priority(CONPTY_CPR_RESPONSE.to_vec());
                         }
                         publish(&filtered);
                     }
@@ -340,7 +456,9 @@ pub(crate) async fn run_pty_shim(
     job.watch_process_count(kill_tx.clone());
     spawn_optional_parent_watchdog(&spec, kill_tx.clone());
     let master_ctrl = Arc::downgrade(&master);
+    let router_write_queue = Arc::clone(&pty_write_queue);
     let _router_guard = AbortOnDrop(tokio::spawn(async move {
+        let _close_on_drop = CloseWriteQueueOnDrop(Arc::clone(&router_write_queue));
         let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
             tokio::select! {
@@ -363,9 +481,16 @@ pub(crate) async fn run_pty_shim(
                         }
                     }
                 }
-                Ok(permit) = pty_write_tx.reserve(), if !pending_writes.is_empty() => {
-                    if let Some(bytes) = pending_writes.pop_front() {
-                        permit.send(bytes);
+                () = router_write_queue.wait_normal_space(), if !pending_writes.is_empty() => {
+                    while let Some(bytes) = pending_writes.pop_front() {
+                        match router_write_queue.try_push_normal(bytes) {
+                            Ok(()) => {}
+                            Err(Some(b)) => {
+                                pending_writes.push_front(b);
+                                break;
+                            }
+                            Err(None) => return,
+                        }
                     }
                 }
                 maybe_bytes = input_rx.recv(), if pending_writes.len() < PTY_MAX_PENDING_WRITES => {
@@ -373,12 +498,12 @@ pub(crate) async fn run_pty_shim(
                         break;
                     };
                     if pending_writes.is_empty() {
-                        match pty_write_tx.try_send(bytes) {
+                        match router_write_queue.try_push_normal(bytes) {
                             Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(b)) => {
+                            Err(Some(b)) => {
                                 pending_writes.push_back(b);
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                            Err(None) => break,
                         }
                     } else {
                         pending_writes.push_back(bytes);

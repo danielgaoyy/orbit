@@ -778,19 +778,34 @@ function Wait-DaemonReady([int]$TimeoutSeconds) {
     return $false
 }
 
-function Get-TerminalCapturedText([string]$TerminalId) {
-    $raw = & $InstalledCli --home $OrbitHome --json terminal capture $TerminalId --lines 200 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) {
+function Parse-TerminalCapturedJson([string]$RawOutput) {
+    if ([string]::IsNullOrWhiteSpace($RawOutput)) {
         return $null
     }
     try {
-        $parsed = $raw | ConvertFrom-Json
+        $parsed = $RawOutput | ConvertFrom-Json
         if ($null -ne $parsed -and $parsed.PSObject.Properties["text"]) {
             return [string]$parsed.text
         }
     }
     catch {}
-    return $raw
+    return $null
+}
+
+function Get-TerminalCapturedText([string]$TerminalId) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $raw = (& $InstalledCli --home $OrbitHome --json terminal capture $TerminalId --lines 200 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        return $null
+    }
+    return (Parse-TerminalCapturedJson $raw)
 }
 
 function Wait-TerminalOutput([string]$TerminalId, [int]$TimeoutSeconds = 15) {
@@ -1284,6 +1299,13 @@ function Invoke-SmokeSelfTest {
     foreach ($cmd in $negativeCmds) {
         Assert-True (-not (Test-OrbitDaemonExecutionCommand $cmd)) "role matcher rejects non-daemon command: $cmd"
     }
+
+    # 5. Terminal capture JSON parser must fail closed on malformed or missing-text payloads.
+    Assert-True ((Parse-TerminalCapturedJson '{"text":"PS C:\\> "}') -eq 'PS C:\> ') 'capture parser extracts text property'
+    Assert-True ((Parse-TerminalCapturedJson '{"text":""}') -eq '') 'capture parser returns empty string for blank screen'
+    Assert-True ($null -eq (Parse-TerminalCapturedJson 'not-json error line')) 'capture parser fails closed on malformed JSON'
+    Assert-True ($null -eq (Parse-TerminalCapturedJson '{"error":"terminal not found"}')) 'capture parser fails closed when text property is absent'
+    Assert-True ($null -eq (Parse-TerminalCapturedJson '   ')) 'capture parser fails closed on whitespace-only output'
 }
 
 if ($SelfTest) {

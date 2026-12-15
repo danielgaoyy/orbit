@@ -278,13 +278,17 @@ pub async fn spawn_codex_session(
         env.insert("NO_COLOR".into(), "1".into());
         crate::shell_snapshot::merge_cached_shell_env_into_map(&mut env);
 
+        let launch = crate::resolve_executable_for_launch(&cfg.executable);
+        let codex_args = build_codex_launch_args(cfg.fast_mode, &cfg.mode);
+        let final_args = launch.build_checked_args(&codex_args)?;
+
         let spec = ShimSpawnSpec {
             sandbox: cfg.sandbox.clone(),
             egress_proxy_url: None,
             shim_id: format!("codex_{}", cfg.agent_id),
             mode: ShimMode::Stdio,
-            program: cfg.executable.to_string_lossy().to_string(),
-            args: build_codex_launch_args(cfg.fast_mode, &cfg.mode),
+            program: launch.program.to_string_lossy().to_string(),
+            args: final_args,
             cwd: cfg.cwd.clone(),
             env,
             cleanup_paths: Vec::new(),
@@ -5427,9 +5431,9 @@ pub async fn probe_codex_models(executable: Option<&Path>) -> ProviderModelCatal
     let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
         let startup_mutex = codex_startup_mutex_for(&resolve_default_codex_home());
         let _startup_guard = startup_mutex.lock().await;
-        let mut cmd = crate::headless_tokio_command(exe);
-        cmd.arg("app-server")
-            .env("NO_COLOR", "1")
+        let launch = crate::resolve_executable_for_launch(exe);
+        let mut cmd = launch.to_tokio_command(&["app-server".to_string()]);
+        cmd.env("NO_COLOR", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())

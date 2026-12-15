@@ -2282,17 +2282,184 @@ pub(super) fn extract_acp_raw_output_text(raw_out: Option<&Value>) -> Option<Str
         .map(ToOwned::to_owned)
 }
 
-pub(super) fn extract_log_path_from_text(text: &str) -> Option<String> {
-    for marker in ["Task logs are available at: file://", "Log: file://"] {
-        if let Some(idx) = text.find(marker) {
-            let rest = &text[idx + marker.len()..];
-            let path = rest
-                .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// Decode an RFC 8089 `file://` URI (or raw/quoted local path) into a native path string:
+/// - `file:///C:/Users/Alice%20Smith/log.txt` -> `C:\Users\Alice Smith\log.txt`
+/// - `file:///C%3A/Users/Alice%20Smith/log.txt` -> `C:\Users\Alice Smith\log.txt`
+/// - `file://localhost/C:/Users/Alice/log.txt` -> `C:\Users\Alice\log.txt`
+/// - `file://server/share/dir/log.txt` -> `\\server\share\dir\log.txt`
+/// - `file:////server/share/dir/log.txt` -> `\\server\share\dir\log.txt`
+/// - `file:///tmp/task-1290.log` -> `/tmp/task-1290.log`
+pub(super) fn decode_file_uri_to_path(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after_scheme = &trimmed[7..];
+        if after_scheme.is_empty() {
+            return None;
+        }
+        // RFC 8089 4-slash UNC form: `file:////server/share/dir/log.txt`
+        if let Some(unc_tail) = after_scheme.strip_prefix("//") {
+            let clean_tail = unc_tail.trim_start_matches('/');
+            if clean_tail.is_empty() {
+                return None;
+            }
+            let decoded = percent_decode_utf8(clean_tail);
+            return Some(format!(r"\\{}", decoded.replace('/', r"\")));
+        }
+        // Local authority omitted: `file:///...`
+        if after_scheme.starts_with('/') {
+            let decoded = percent_decode_utf8(after_scheme);
+            if let Some(after_slash) = decoded.strip_prefix('/')
+                && is_windows_drive_path(after_slash)
+            {
+                return Some(after_slash.replace('/', r"\"));
+            }
+            return Some(decoded);
+        }
+        // Explicit `localhost` authority: `file://localhost/...`
+        if after_scheme.len() >= 10
+            && after_scheme[..9].eq_ignore_ascii_case("localhost")
+            && after_scheme.as_bytes()[9] == b'/'
+        {
+            let local_path = &after_scheme[9..];
+            let decoded = percent_decode_utf8(local_path);
+            if let Some(after_slash) = decoded.strip_prefix('/')
+                && is_windows_drive_path(after_slash)
+            {
+                return Some(after_slash.replace('/', r"\"));
+            }
+            return Some(decoded);
+        }
+        // Informal Windows drive URI without 3rd slash: `file://C:/...` or `file://C:\...`
+        let decoded = percent_decode_utf8(after_scheme);
+        if is_windows_drive_path(&decoded) {
+            return Some(decoded.replace('/', r"\"));
+        }
+        // RFC 8089 remote authority UNC path: `file://server/share/dir/log.txt`
+        if decoded.contains('/') || decoded.contains('\\') {
+            return Some(format!(r"\\{}", decoded.replace('/', r"\")));
+        }
+        return Some(decoded);
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn extract_log_path_from_marker_rest(rest: &str) -> Option<String> {
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let line_only = trimmed.split(['\r', '\n']).next().unwrap_or("").trim();
+    if line_only.is_empty() {
+        return None;
+    }
+
+    // Quoted URI or path: preserves spaces verbatim inside matching quotes.
+    if let Some(quote) = line_only.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        let inner = &line_only[quote.len_utf8()..];
+        let token = inner.split(quote).next().unwrap_or("").trim();
+        return decode_file_uri_to_path(token);
+    }
+
+    // Check whether this is an unquoted `file://` URI (possibly containing unencoded Windows spaces).
+    if line_only.len() >= 7 && line_only[..7].eq_ignore_ascii_case("file://") {
+        let up_to_delim = line_only
+            .split(['"', '\'', ')'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.');
+        let after_scheme = &up_to_delim[7..];
+        let is_windows_unencoded_uri = !up_to_delim.contains("%20")
+            && (after_scheme
+                .strip_prefix('/')
+                .is_some_and(is_windows_drive_path)
+                || is_windows_drive_path(after_scheme)
+                || after_scheme.starts_with("//")
+                || (!after_scheme.starts_with('/') && after_scheme.contains('/')));
+        let token = if is_windows_unencoded_uri {
+            up_to_delim
+        } else {
+            up_to_delim
+                .split(char::is_whitespace)
                 .next()
                 .unwrap_or("")
-                .trim_end_matches('.');
-            if !path.is_empty() {
-                return Some(path.to_string());
+                .trim_end_matches('.')
+        };
+        return decode_file_uri_to_path(token);
+    }
+
+    // Raw filesystem path without `file://` scheme (e.g. `C:\Users\Alice Smith\task.log` or `/tmp/a.log`).
+    let up_to_delim = line_only
+        .split(['"', '\'', ')'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.');
+    if is_windows_drive_path(up_to_delim) || up_to_delim.starts_with(r"\\") {
+        return decode_file_uri_to_path(up_to_delim);
+    }
+    let token = up_to_delim
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    decode_file_uri_to_path(token)
+}
+
+pub(super) fn extract_log_path_from_text(text: &str) -> Option<String> {
+    for marker in ["Task logs are available at:", "Log:"] {
+        if let Some(idx) = text.find(marker) {
+            let rest = &text[idx + marker.len()..];
+            if let Some(decoded) = extract_log_path_from_marker_rest(rest) {
+                return Some(decoded);
             }
         }
     }
@@ -2373,15 +2540,10 @@ pub(super) fn parse_bg_task_started(
                 description = Some(truncate_preview(trimmed, 240));
             }
         } else if log_path.is_none() {
-            for log_marker in ["Task logs are available at: file://", "Log: file://"] {
+            for log_marker in ["Task logs are available at:", "Log:"] {
                 if let Some(lp) = line.strip_prefix(log_marker) {
-                    let path = lp
-                        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ')')
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches('.');
-                    if !path.is_empty() {
-                        log_path = Some(path.to_string());
+                    if let Some(decoded) = extract_log_path_from_marker_rest(lp) {
+                        log_path = Some(decoded);
                     }
                     break;
                 }
@@ -2864,7 +3026,13 @@ pub(super) async fn read_log_tail_async(path: PathBuf, max_chars: usize) -> Opti
 }
 
 pub(super) fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let decoded_storage: Option<PathBuf> = path
+        .to_str()
+        .filter(|s| s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://"))
+        .and_then(decode_file_uri_to_path)
+        .map(PathBuf::from);
+    let effective_path = decoded_storage.as_deref().unwrap_or(path);
+    let content = std::fs::read_to_string(effective_path).ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;

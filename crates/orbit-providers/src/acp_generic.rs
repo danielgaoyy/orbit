@@ -116,14 +116,17 @@ pub(crate) async fn spawn_fresh_acp_shim(
     kill_existing_shim(&cfg.shim_socket).await;
     cfg.shim_seq_tracker.store(0, Ordering::Relaxed);
 
+    let launch = crate::resolve_executable_for_launch(&resolved_bin);
+    let final_args = launch.build_checked_args(&spec.args)?;
+
     let env = build_acp_spawn_env(cfg, spec);
     let shim_spec = ShimSpawnSpec {
         sandbox: cfg.sandbox.clone(),
         egress_proxy_url: None,
         shim_id: format!("acp_{}", cfg.agent_id),
         mode: ShimMode::Stdio,
-        program: resolved_bin.to_string_lossy().to_string(),
-        args: spec.args.clone(),
+        program: launch.program.to_string_lossy().to_string(),
+        args: final_args,
         cwd: cfg.cwd.clone(),
         env,
         cleanup_paths: Vec::new(),

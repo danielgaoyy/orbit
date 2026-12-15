@@ -415,8 +415,8 @@ pub use harness_update::{
 };
 pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
 pub use readiness::{
-    PRIMARY_READINESS_PROVIDERS, ProviderAuthStatus, ProviderReadinessInfo,
-    detect_pi_wrapper_override, probe_local_provider_readiness,
+    HintTargetOs, PRIMARY_READINESS_PROVIDERS, ProviderAuthStatus, ProviderReadinessInfo,
+    detect_pi_wrapper_override, probe_local_provider_readiness, provider_hints_for_os,
 };
 pub use shell_snapshot::{
     ShellSnapshotCache, ShellSnapshotStats, apply_cached_shell_env, apply_cached_std_shell_env,
@@ -540,53 +540,453 @@ pub(crate) fn resolve_provider_executable_in(
     None
 }
 
-fn default_executable_search_dirs() -> Vec<PathBuf> {
+/// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share\...` -> `\\server\share\...`) while leaving normal paths untouched.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// Classification of how a discovered provider or tool executable should be launched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchKind {
+    /// Direct native executable (`.exe`, `.com`, ELF/Mach-O binary, or Unix shebang script).
+    Native,
+    /// Windows `.cmd`/`.bat` npm/pnpm/yarn/volta shim resolved directly to `node.exe` + JS entry
+    /// script, bypassing `cmd.exe` completely (fixes CR/LF multiline arg rejection and batch quoting).
+    NodeEntryPoint,
+    /// Unresolved Windows `.cmd`/`.bat` batch wrapper (runs via `cmd.exe`; cannot accept CR/LF args).
+    Batch,
+    /// PowerShell `.ps1` script launched via `pwsh`/`powershell -NoProfile -ExecutionPolicy Bypass -File`.
+    PowerShellScript,
+}
+
+/// Typed executable launch specification separating the actual OS program from fixed leading args.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExecutable {
+    pub program: PathBuf,
+    pub fixed_args: Vec<String>,
+    pub kind: LaunchKind,
+}
+
+impl ResolvedExecutable {
+    /// Construct a direct native launch specification with no fixed prefix arguments.
+    pub fn native(program: PathBuf) -> Self {
+        Self {
+            program,
+            fixed_args: Vec::new(),
+            kind: LaunchKind::Native,
+        }
+    }
+
+    /// Returns `true` when any argument contains CR (`\r`) or LF (`\n`), which Windows `cmd.exe`
+    /// batch execution rejects with `EINVAL`.
+    pub fn has_multiline_args(args: &[String]) -> bool {
+        args.iter().any(|a| a.contains('\r') || a.contains('\n'))
+    }
+
+    /// Combine `fixed_args` followed by `extra_args`.
+    pub fn build_args(&self, extra_args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.fixed_args.len() + extra_args.len());
+        out.extend(self.fixed_args.iter().cloned());
+        out.extend(extra_args.iter().cloned());
+        out
+    }
+
+    /// Combine `fixed_args` and `extra_args`, rejecting multiline (CR/LF) arguments when launching
+    /// an unresolved Windows `.cmd`/`.bat` wrapper with an actionable diagnostic instead of an
+    /// opaque `EINVAL` spawn crash.
+    pub fn build_checked_args(&self, extra_args: &[String]) -> Result<Vec<String>, String> {
+        if self.kind == LaunchKind::Batch
+            && (Self::has_multiline_args(&self.fixed_args) || Self::has_multiline_args(extra_args))
+        {
+            return Err(format!(
+                "Cannot pass multiline arguments (CR/LF) to Windows batch wrapper `{}`: `cmd.exe` rejects newline characters in command arguments. Install a native binary or a standard Node.js-backed CLI wrapper so Orbit can invoke it directly without `cmd.exe`.",
+                self.program.display()
+            ));
+        }
+        Ok(self.build_args(extra_args))
+    }
+
+    /// Build a headless `tokio::process::Command` with `fixed_args` and `extra_args`.
+    pub fn to_tokio_command(&self, extra_args: &[String]) -> tokio::process::Command {
+        let mut cmd = headless_tokio_command(&self.program);
+        cmd.args(&self.fixed_args);
+        cmd.args(extra_args);
+        cmd
+    }
+
+    /// Build a headless `tokio::process::Command` after validating multiline argument safety for
+    /// batch wrappers.
+    pub fn to_checked_tokio_command(
+        &self,
+        extra_args: &[String],
+    ) -> Result<tokio::process::Command, String> {
+        let checked = self.build_checked_args(extra_args)?;
+        let mut cmd = headless_tokio_command(&self.program);
+        cmd.args(&checked);
+        Ok(cmd)
+    }
+}
+
+const WINDOWS_LAUNCHABLE_EXTS: &[&str] = &[".exe", ".com", ".cmd", ".bat", ".ps1"];
+const MAX_BATCH_INSPECT_BYTES: u64 = 16 * 1024;
+#[cfg(windows)]
+const WINDOWS_REGISTRY_PATH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(windows)]
+static WINDOWS_FRESH_PATH_CACHE: OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>,
+> = OnceLock::new();
+
+/// Clear the cached Windows registry `PATH` entries so the next discovery re-queries `HKCU`/`HKLM`.
+pub fn invalidate_windows_fresh_path_cache() {
+    #[cfg(windows)]
+    if let Some(lock) = WINDOWS_FRESH_PATH_CACHE.get()
+        && let Ok(mut guard) = lock.lock()
+    {
+        *guard = None;
+    }
+}
+
+/// Parse the stdout of `reg.exe query <key> /v Path` and return the raw `Path` value string.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_reg_query_path_output(stdout: &str) -> Option<String> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with("path") {
+            continue;
+        }
+        let after_name = &line[4..];
+        if !after_name.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = after_name.trim_start();
+        for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if rest.len() >= reg_type.len() && rest[..reg_type.len()].eq_ignore_ascii_case(reg_type)
+            {
+                let after_type = &rest[reg_type.len()..];
+                if after_type.is_empty() || after_type.starts_with(char::is_whitespace) {
+                    let value = after_type.trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Expand `%VAR%` environment placeholders in a Windows PATH string using `env_lookup`
+/// (case-insensitive variable matching, preserving unknown `%VAR%` tokens intact).
+pub(crate) fn expand_windows_env_vars(
+    raw: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        let Some(end) = after_open.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let var_name = &after_open[..end];
+        if !var_name.is_empty()
+            && !var_name.contains(['\\', '/', ';', ' '])
+            && let Some(val) = env_lookup(var_name)
+                .or_else(|| env_lookup(&var_name.to_ascii_uppercase()))
+                .filter(|v| !v.is_empty())
+        {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn split_windows_path_entries(
+    raw: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let expanded = expand_windows_env_vars(raw, env_lookup);
+    expanded
+        .split(';')
+        .map(|entry| entry.trim().trim_matches('"').trim())
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+#[cfg(windows)]
+fn query_windows_registry_path_value(key: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    let reg_exe = env::var_os("SystemRoot")
+        .or_else(|| env::var_os("SYSTEMROOT"))
+        .map(PathBuf::from)
+        .map(|root| root.join("System32").join("reg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("reg.exe"));
+
+    let mut cmd = std::process::Command::new(reg_exe);
+    cmd.args(["query", key, "/v", "Path"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_reg_query_path_output(&stdout)
+}
+
+#[cfg(windows)]
+fn windows_fresh_registry_path_dirs() -> Vec<PathBuf> {
+    let lock = WINDOWS_FRESH_PATH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((fetched_at, ref cached)) = *guard
+        && fetched_at.elapsed() < WINDOWS_REGISTRY_PATH_CACHE_TTL
+    {
+        return cached.clone();
+    }
+
+    let env_lookup = |name: &str| {
+        env::var(name).ok().or_else(|| {
+            env::vars()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+    };
+    let mut dirs = Vec::new();
+    for reg_key in [
+        r"HKCU\Environment",
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ] {
+        if let Some(raw_path) = query_windows_registry_path_value(reg_key) {
+            dirs.extend(split_windows_path_entries(&raw_path, &env_lookup));
+        }
+    }
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), dirs.clone()));
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn windows_fresh_registry_path_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn push_one_level_subdirs(parent: &Path, push_unique: &mut dyn FnMut(PathBuf)) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    subdirs.sort();
+    for subdir in subdirs {
+        push_unique(subdir);
+    }
+}
+
+fn join_windows_subpath(base: &str, segments: &[&str]) -> PathBuf {
+    let mut out = PathBuf::from(base);
+    for seg in segments {
+        out.push(seg);
+    }
+    out
+}
+
+pub(crate) fn collect_executable_search_dirs_for_os(
+    is_windows: bool,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    cached_login_dirs: Vec<PathBuf>,
+    fresh_registry_dirs: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut push_unique = |dir: PathBuf| {
-        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let raw = dir.to_string_lossy();
+        let key = if is_windows {
+            let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+            if trimmed.len() == 2 && trimmed.ends_with(':') {
+                format!("{}\\", trimmed.to_ascii_lowercase())
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        } else {
+            raw.into_owned()
+        };
+        if !key.is_empty() && seen.insert(key) {
             search_dirs.push(dir);
         }
     };
 
     // Search cached login-shell PATH directories ahead of inherited PATH (consistent with `merge_paths`).
-    for dir in shell_snapshot::cached_login_shell_path_dirs() {
+    for dir in cached_login_dirs {
         push_unique(dir);
     }
 
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            push_unique(dir);
+    if let Some(paths) = env_lookup("PATH").filter(|p| !p.is_empty()) {
+        if is_windows {
+            for dir in split_windows_path_entries(&paths, env_lookup) {
+                push_unique(dir);
+            }
+        } else {
+            for dir in env::split_paths(&paths) {
+                push_unique(dir);
+            }
         }
     }
 
-    if let Some(home) = env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(PathBuf::from)
-    {
+    if is_windows {
+        for dir in fresh_registry_dirs {
+            push_unique(dir);
+        }
+
+        let user_profile = env_lookup("USERPROFILE")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| env_lookup("HOME").filter(|v| !v.trim().is_empty()));
+        let appdata = env_lookup("APPDATA").filter(|v| !v.trim().is_empty());
+        let local_appdata = env_lookup("LOCALAPPDATA").filter(|v| !v.trim().is_empty());
+
+        if let Some(ref home) = user_profile {
+            push_unique(join_windows_subpath(home, &[".local", "bin"]));
+            push_unique(join_windows_subpath(home, &[".npm-global", "bin"]));
+            push_unique(join_windows_subpath(home, &[".cargo", "bin"]));
+            push_unique(join_windows_subpath(home, &["scoop", "shims"]));
+            push_unique(join_windows_subpath(home, &[".volta", "bin"]));
+        }
+
+        if let Some(ref dir) = appdata {
+            push_unique(join_windows_subpath(dir, &["npm"]));
+        } else if let Some(ref home) = user_profile {
+            push_unique(join_windows_subpath(home, &["AppData", "Roaming", "npm"]));
+        }
+
+        if let Some(ref dir) = local_appdata {
+            push_unique(join_windows_subpath(dir, &["pnpm"]));
+            push_unique(join_windows_subpath(dir, &["Microsoft", "WinGet", "Links"]));
+            let programs = join_windows_subpath(dir, &["Programs"]);
+            push_unique(programs.clone());
+            push_one_level_subdirs(&programs, &mut push_unique);
+        } else if let Some(ref home) = user_profile {
+            push_unique(join_windows_subpath(home, &["AppData", "Local", "pnpm"]));
+            push_unique(join_windows_subpath(
+                home,
+                &["AppData", "Local", "Microsoft", "WinGet", "Links"],
+            ));
+            let programs = join_windows_subpath(home, &["AppData", "Local", "Programs"]);
+            push_unique(programs.clone());
+            push_one_level_subdirs(&programs, &mut push_unique);
+        }
+
+        if let Some(pnpm_home) = env_lookup("PNPM_HOME").filter(|v| !v.trim().is_empty()) {
+            push_unique(PathBuf::from(pnpm_home.trim()));
+        }
+        if let Some(volta_home) = env_lookup("VOLTA_HOME").filter(|v| !v.trim().is_empty()) {
+            push_unique(join_windows_subpath(volta_home.trim(), &["bin"]));
+        }
+        if let Some(scoop) = env_lookup("SCOOP").filter(|v| !v.trim().is_empty()) {
+            push_unique(join_windows_subpath(scoop.trim(), &["shims"]));
+        }
+        if let Some(choco) = env_lookup("ChocolateyInstall")
+            .or_else(|| env_lookup("CHOCOLATEYINSTALL"))
+            .filter(|v| !v.trim().is_empty())
+        {
+            push_unique(join_windows_subpath(choco.trim(), &["bin"]));
+        }
+
+        let program_files = env_lookup("ProgramFiles")
+            .or_else(|| env_lookup("PROGRAMFILES"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Program Files".to_string());
+        push_unique(join_windows_subpath(program_files.trim(), &["nodejs"]));
+
+        let program_data = env_lookup("ProgramData")
+            .or_else(|| env_lookup("PROGRAMDATA"))
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| r"C:\ProgramData".to_string());
+        push_unique(join_windows_subpath(
+            program_data.trim(),
+            &["chocolatey", "bin"],
+        ));
+    } else {
+        if let Some(home) = env_lookup("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| env_lookup("USERPROFILE").filter(|h| !h.is_empty()))
+            .map(PathBuf::from)
+        {
+            for extra in [
+                home.join(".local/bin"),
+                home.join(".npm-global/bin"),
+                home.join(".cargo/bin"),
+            ] {
+                push_unique(extra);
+            }
+        }
         for extra in [
-            home.join(".local/bin"),
-            home.join(".npm-global/bin"),
-            home.join(".cargo/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
         ] {
             push_unique(extra);
         }
-        #[cfg(windows)]
-        {
-            push_unique(home.join("AppData").join("Roaming").join("npm"));
-            push_unique(home.join("AppData").join("Local").join("Programs"));
-        }
-    }
-    #[cfg(unix)]
-    for extra in [
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ] {
-        push_unique(extra);
     }
 
     search_dirs
+}
+
+fn default_executable_search_dirs() -> Vec<PathBuf> {
+    let env_lookup = |key: &str| {
+        #[cfg(windows)]
+        {
+            env::var(key).ok().or_else(|| {
+                env::vars()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            env::var(key).ok()
+        }
+    };
+    collect_executable_search_dirs_for_os(
+        cfg!(windows),
+        &env_lookup,
+        shell_snapshot::cached_login_shell_path_dirs(),
+        windows_fresh_registry_path_dirs(),
+    )
 }
 
 /// Build ordered executable candidate filenames for Windows (`PATHEXT` / `.exe`, `.cmd`, `.bat`, `.com`).
@@ -625,27 +1025,86 @@ pub fn windows_executable_candidates(
     out
 }
 
-fn find_executable_in_dirs(binary_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let pathext = env::var("PATHEXT").ok();
+/// Returns `true` when `path` has a Windows-launchable executable extension (`.exe`, `.com`,
+/// `.cmd`, `.bat`, or `.ps1`), respecting `PATHEXT` when supplied. Extensionless POSIX npm shims
+/// and non-executable files (`.txt`, `.js`, `.sh`, `.dll`, etc.) are strictly rejected.
+pub fn is_windows_executable_path(path: &Path, pathext: Option<&str>) -> bool {
+    let Some(ext_raw) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = format!(".{}", ext_raw.to_ascii_lowercase());
+    if !WINDOWS_LAUNCHABLE_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+    // `.ps1` is supported via Orbit's `PowerShellScript` launch abstraction even when default
+    // Windows `PATHEXT` omits `.PS1`.
+    if ext == ".ps1" {
+        return true;
+    }
+    let Some(raw_pathext) = pathext.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let allowed_from_env: Vec<String> = raw_pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            if lower.starts_with('.') {
+                lower
+            } else {
+                format!(".{lower}")
+            }
+        })
+        .filter(|e| WINDOWS_LAUNCHABLE_EXTS.contains(&e.as_str()))
+        .collect();
+    if allowed_from_env.is_empty() {
+        return true;
+    }
+    allowed_from_env.iter().any(|e| e == &ext)
+}
+
+fn find_windows_executable_in_dirs(
+    binary_name: &str,
+    search_dirs: &[PathBuf],
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let lower_name = binary_name.trim().to_ascii_lowercase();
+    let has_launchable_ext = WINDOWS_LAUNCHABLE_EXTS
+        .iter()
+        .any(|ext| lower_name.ends_with(ext));
     for dir in search_dirs {
-        #[cfg(windows)]
-        {
-            for candidate in windows_executable_candidates(dir, binary_name, pathext.as_deref()) {
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
+        for candidate in windows_executable_candidates(dir, binary_name, pathext) {
+            if candidate.is_file() && is_windows_executable_path(&candidate, pathext) {
+                return Some(candidate);
             }
         }
-        #[cfg(not(windows))]
-        {
+        if !has_launchable_ext {
+            let ps1_candidate = dir.join(format!("{}.ps1", binary_name.trim()));
+            if ps1_candidate.is_file() && is_windows_executable_path(&ps1_candidate, pathext) {
+                return Some(ps1_candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_executable_in_dirs(binary_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let pathext = env::var("PATHEXT").ok();
+        find_windows_executable_in_dirs(binary_name, search_dirs, pathext.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in search_dirs {
             let candidate = dir.join(binary_name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
+        None
     }
-    None
 }
 
 pub fn find_executable(binary_name: &str) -> Option<PathBuf> {
@@ -665,10 +1124,541 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if !meta.is_file() {
+            return false;
+        }
+        let pathext = env::var("PATHEXT").ok();
+        is_windows_executable_path(path, pathext.as_deref())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         meta.is_file()
     }
+}
+
+/// Split a Windows batch line into command segments on `&`, `&&`, `||` outside double quotes.
+fn split_batch_command_segments(line: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
+            b'&' if !in_quotes => {
+                segments.push(line[start..i].trim());
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'&' {
+                    i += 1;
+                }
+                start = i;
+            }
+            b'|' if !in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                segments.push(line[start..i].trim());
+                i += 2;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(line[start..].trim());
+    segments
+}
+
+/// Tokenize a single Windows batch command segment, respecting double-quoted spans.
+fn tokenize_batch_command(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut had_token = false;
+
+    for ch in segment.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                had_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if had_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    had_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                had_token = true;
+            }
+        }
+    }
+    if had_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn batch_has_custom_set_directive(content: &str) -> bool {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim().trim_start_matches('@').trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("::")
+            || trimmed.starts_with(':')
+            || (trimmed.len() >= 3
+                && trimmed[..3].eq_ignore_ascii_case("rem")
+                && trimmed[3..].starts_with(|c: char| c.is_whitespace()))
+        {
+            continue;
+        }
+        for seg in split_batch_command_segments(trimmed) {
+            let clean = seg
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '@' || c == '(')
+                .trim();
+            if clean.len() < 4 || !clean[..3].eq_ignore_ascii_case("set") {
+                continue;
+            }
+            let after_set = &clean[3..];
+            if !after_set.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let rest = after_set.trim_start();
+            // Reject `/a` or `/p` dynamic/prompted set statements in custom wrappers.
+            if rest.starts_with('/') {
+                return true;
+            }
+            let assignment = rest.trim_start_matches('"');
+            let Some((var_name, _)) = assignment.split_once('=') else {
+                continue;
+            };
+            let var_lower = var_name.trim().to_ascii_lowercase();
+            if !matches!(var_lower.as_str(), "dp0" | "_prog" | "pathext") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_batch_dp0_path(script_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rel_after_dp0 = if lower.starts_with("%dp0%") || lower.starts_with("%~dp0") {
+        Some(&trimmed[5..])
+    } else {
+        None
+    };
+
+    if let Some(rel) = rel_after_dp0 {
+        if rel.contains('%') {
+            return None;
+        }
+        let mut out = script_dir.to_path_buf();
+        for part in rel.split(['\\', '/']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                seg => out.push(seg),
+            }
+        }
+        return Some(out);
+    }
+
+    if trimmed.contains('%') {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_absolute() {
+        Some(candidate)
+    } else {
+        let mut out = script_dir.to_path_buf();
+        for part in trimmed.split(['\\', '/']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                seg => out.push(seg),
+            }
+        }
+        Some(out)
+    }
+}
+
+fn is_batch_node_invoker(token: &str) -> bool {
+    let lower = token.trim().trim_matches('"').to_ascii_lowercase();
+    if matches!(lower.as_str(), "%_prog%" | "node" | "node.exe") {
+        return true;
+    }
+    let file_part = lower.rsplit(['\\', '/']).next().unwrap_or(lower.as_str());
+    matches!(file_part, "node" | "node.exe")
+}
+
+fn is_node_js_entrypoint_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs"))
+}
+
+fn is_batch_arg_passthrough(token: &str) -> bool {
+    let t = token.trim();
+    t == "%*"
+        || (t.len() == 2 && t.starts_with('%') && t.as_bytes()[1].is_ascii_digit())
+        || (t.len() == 3 && t.starts_with("%~") && t.as_bytes()[2].is_ascii_digit())
+}
+
+fn resolve_node_executable(
+    invoker_token: &str,
+    script_dir: &Path,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = invoker_token.trim().trim_matches('"');
+    if (trimmed.contains('\\') || trimmed.contains('/'))
+        && let Some(explicit) = expand_batch_dp0_path(script_dir, trimmed)
+        && explicit.is_file()
+    {
+        return Some(explicit);
+    }
+    for sibling_name in ["node.exe", "node"] {
+        let sibling = script_dir.join(sibling_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    for dir in search_dirs {
+        for name in ["node.exe", "node"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pf) = env::var_os("ProgramFiles").or_else(|| env::var_os("PROGRAMFILES")) {
+            let candidate = PathBuf::from(pf).join("nodejs").join("node.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_powershell_executable(search_dirs: &[PathBuf]) -> PathBuf {
+    for dir in search_dirs {
+        for name in ["pwsh.exe", "pwsh"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pf) = env::var_os("ProgramFiles").or_else(|| env::var_os("PROGRAMFILES")) {
+            let pwsh7 = PathBuf::from(pf)
+                .join("PowerShell")
+                .join("7")
+                .join("pwsh.exe");
+            if pwsh7.is_file() {
+                return pwsh7;
+            }
+        }
+    }
+    for dir in search_dirs {
+        let cand = dir.join("powershell.exe");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sr) = env::var_os("SystemRoot").or_else(|| env::var_os("SYSTEMROOT")) {
+            let ps = PathBuf::from(sr)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+            if ps.is_file() {
+                return ps;
+            }
+        }
+        PathBuf::from("powershell.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("pwsh")
+    }
+}
+
+/// Inspect the contents of a Windows `.cmd`/`.bat` npm/pnpm/yarn/volta shim and extract a direct
+/// `node.exe` + JS entry-point launch spec when safe (no custom `SET` environment mutations and
+/// verified existing JS entry script).
+pub(crate) fn parse_windows_batch_node_entrypoint(
+    batch_path: &Path,
+    content: &str,
+    search_dirs: &[PathBuf],
+) -> Option<ResolvedExecutable> {
+    let clean_content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if batch_has_custom_set_directive(clean_content) {
+        return None;
+    }
+    let script_dir = batch_path.parent()?;
+
+    for raw_line in clean_content.lines() {
+        let trimmed = raw_line.trim().trim_start_matches('@').trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("::")
+            || trimmed.starts_with(':')
+            || (trimmed.len() >= 3
+                && trimmed[..3].eq_ignore_ascii_case("rem")
+                && trimmed[3..].starts_with(|c: char| c.is_whitespace()))
+        {
+            continue;
+        }
+        for seg in split_batch_command_segments(trimmed) {
+            let clean_seg = seg
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '@' || c == '(')
+                .trim_end_matches(|c: char| c.is_whitespace() || c == ')');
+            if clean_seg.is_empty() {
+                continue;
+            }
+            let tokens = tokenize_batch_command(clean_seg);
+            if tokens.len() < 2 || !is_batch_node_invoker(&tokens[0]) {
+                continue;
+            }
+            let mut idx = 1usize;
+            let mut node_flags: Vec<String> = Vec::new();
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                let flag = &tokens[idx];
+                if flag.contains(['%', '>', '<', '|']) {
+                    break;
+                }
+                node_flags.push(flag.clone());
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+            let Some(entry_script) = expand_batch_dp0_path(script_dir, &tokens[idx]) else {
+                continue;
+            };
+            if !is_node_js_entrypoint_path(&entry_script) || !entry_script.is_file() {
+                continue;
+            }
+            idx += 1;
+
+            let mut post_args: Vec<String> = Vec::new();
+            let mut unsafe_tail = false;
+            while idx < tokens.len() {
+                let tok = &tokens[idx];
+                if is_batch_arg_passthrough(tok) {
+                    idx += 1;
+                    continue;
+                }
+                if tok.contains(['%', '>', '<', '|']) {
+                    unsafe_tail = true;
+                    break;
+                }
+                post_args.push(tok.clone());
+                idx += 1;
+            }
+            if unsafe_tail {
+                continue;
+            }
+
+            let node_program = resolve_node_executable(&tokens[0], script_dir, search_dirs)?;
+            let mut fixed_args = node_flags;
+            fixed_args.push(entry_script.to_string_lossy().into_owned());
+            fixed_args.extend(post_args);
+            return Some(ResolvedExecutable {
+                program: node_program,
+                fixed_args,
+                kind: LaunchKind::NodeEntryPoint,
+            });
+        }
+    }
+    None
+}
+
+/// Inspect a concrete executable path and classify/unwrap Windows `.cmd`/`.bat` Node shims and
+/// `.ps1` PowerShell scripts into a typed [`ResolvedExecutable`] using `search_dirs`.
+pub fn resolve_executable_for_launch_with_search_dirs(
+    path: &Path,
+    search_dirs: &[PathBuf],
+) -> ResolvedExecutable {
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext_lower.as_deref() {
+        Some("cmd" | "bat") => {
+            if let Ok(file) = std::fs::File::open(path) {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                if file
+                    .take(MAX_BATCH_INSPECT_BYTES)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && let Ok(text) = std::str::from_utf8(&buf)
+                    && let Some(node_launch) =
+                        parse_windows_batch_node_entrypoint(path, text, search_dirs)
+                {
+                    return node_launch;
+                }
+            }
+            ResolvedExecutable {
+                program: path.to_path_buf(),
+                fixed_args: Vec::new(),
+                kind: LaunchKind::Batch,
+            }
+        }
+        Some("ps1") => {
+            let ps_exe = find_powershell_executable(search_dirs);
+            ResolvedExecutable {
+                program: ps_exe,
+                fixed_args: vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    path.to_string_lossy().into_owned(),
+                ],
+                kind: LaunchKind::PowerShellScript,
+            }
+        }
+        _ => ResolvedExecutable::native(path.to_path_buf()),
+    }
+}
+
+/// Inspect a concrete executable path and classify/unwrap Windows `.cmd`/`.bat` Node shims and
+/// `.ps1` PowerShell scripts into a typed [`ResolvedExecutable`].
+pub fn resolve_executable_for_launch(path: &Path) -> ResolvedExecutable {
+    let search_dirs = default_executable_search_dirs();
+    resolve_executable_for_launch_with_search_dirs(path, &search_dirs)
+}
+
+fn resolve_command_path_for_windows_in_dirs(
+    command: &str,
+    search_dirs: &[PathBuf],
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rel) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        let home = env::var_os("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .or_else(|| env::var_os("HOME").filter(|h| !h.is_empty()))
+            .map(PathBuf::from)?;
+        let candidate = home.join(rel);
+        if candidate.is_file() && is_windows_executable_path(&candidate, pathext) {
+            return Some(candidate);
+        }
+        if let (Some(parent), Some(name)) = (
+            candidate.parent(),
+            candidate.file_name().and_then(|n| n.to_str()),
+        ) {
+            return find_windows_executable_in_dirs(name, &[parent.to_path_buf()], pathext);
+        }
+        return None;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let candidate = PathBuf::from(trimmed);
+        if candidate.is_file() && is_windows_executable_path(&candidate, pathext) {
+            return Some(candidate);
+        }
+        if let (Some(parent), Some(name)) = (
+            candidate.parent(),
+            candidate.file_name().and_then(|n| n.to_str()),
+        ) {
+            return find_windows_executable_in_dirs(name, &[parent.to_path_buf()], pathext);
+        }
+        return None;
+    }
+    find_windows_executable_in_dirs(trimmed, search_dirs, pathext)
+}
+
+pub(crate) fn resolve_command_path_in_dirs(
+    command: &str,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let pathext = env::var("PATHEXT").ok();
+        resolve_command_path_for_windows_in_dirs(command, search_dirs, pathext.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rel) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix(r"~\"))
+        {
+            let home = env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .or_else(|| env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+                .map(PathBuf::from)?;
+            let candidate = home.join(rel);
+            return is_executable_file(&candidate).then_some(candidate);
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            let candidate = PathBuf::from(trimmed);
+            return is_executable_file(&candidate).then_some(candidate);
+        }
+        find_executable_in_dirs(trimmed, search_dirs)
+    }
+}
+
+/// Resolve a bare command name or explicit path using Windows `PATHEXT` rules + Node/PowerShell
+/// unwrapping against explicit `search_dirs` (cross-platform testable).
+pub fn resolve_provider_executable_for_windows_in_dirs(
+    command: &str,
+    search_dirs: &[PathBuf],
+    pathext: Option<&str>,
+) -> Option<ResolvedExecutable> {
+    let resolved_path = resolve_command_path_for_windows_in_dirs(command, search_dirs, pathext)?;
+    Some(resolve_executable_for_launch_with_search_dirs(
+        &resolved_path,
+        search_dirs,
+    ))
+}
+
+/// Resolve a bare command name or explicit path against `search_dirs` into a typed
+/// [`ResolvedExecutable`].
+pub fn resolve_provider_executable_in_dirs(
+    command: &str,
+    search_dirs: &[PathBuf],
+) -> Option<ResolvedExecutable> {
+    let resolved_path = resolve_command_path_in_dirs(command, search_dirs)?;
+    Some(resolve_executable_for_launch_with_search_dirs(
+        &resolved_path,
+        search_dirs,
+    ))
+}
+
+/// Resolve a bare command name or explicit path (including `~/` / `~\`, Windows `PATHEXT`,
+/// npm `.cmd` Node entry-point unwrapping, and `.ps1` PowerShell wrapping) into a typed
+/// [`ResolvedExecutable`].
+pub fn resolve_provider_executable(command: &str) -> Option<ResolvedExecutable> {
+    let search_dirs = default_executable_search_dirs();
+    resolve_provider_executable_in_dirs(command, &search_dirs)
 }
 
 /// Unified session launcher dispatching to the appropriate native Rust protocol driver.
@@ -2312,5 +3302,362 @@ mod capability_tests {
         assert!(should_apply_acp_mode_update(&SessionMode::Default));
         assert!(should_apply_acp_mode_update(&SessionMode::AcceptEdits));
         assert!(should_apply_acp_mode_update(&SessionMode::Plan));
+    }
+
+    #[test]
+    fn windows_launch_abstraction_unwraps_npm_pnpm_yarn_ps1_and_guards_batch_multiline() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_win_launch_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let npm_dir = dir.join("npm");
+        let pnpm_dir = dir.join("pnpm");
+        let yarn_bin = dir.join("yarn").join("bin");
+        let yarn_global = dir
+            .join("yarn")
+            .join("global")
+            .join("node_modules")
+            .join("codex");
+        let node_dir = dir.join("nodejs");
+        std::fs::create_dir_all(npm_dir.join("node_modules/@anthropic-ai/claude-code"))
+            .expect("mkdir npm");
+        std::fs::create_dir_all(pnpm_dir.join("global/5/node_modules/@mariozechner/pi/dist"))
+            .expect("mkdir pnpm");
+        std::fs::create_dir_all(&yarn_bin).expect("mkdir yarn bin");
+        std::fs::create_dir_all(&yarn_global).expect("mkdir yarn global");
+        std::fs::create_dir_all(&node_dir).expect("mkdir nodejs");
+
+        let node_exe = node_dir.join("node.exe");
+        std::fs::write(&node_exe, "fake-node").expect("write node.exe");
+        let pwsh_exe = node_dir.join("pwsh.exe");
+        std::fs::write(&pwsh_exe, "fake-pwsh").expect("write pwsh.exe");
+
+        // 1. Standard npm cmd-shim (`claude.cmd`)
+        let claude_js = npm_dir.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        std::fs::write(&claude_js, "console.log('ok');").expect("write cli.js");
+        let claude_cmd = npm_dir.join("claude.cmd");
+        std::fs::write(
+            &claude_cmd,
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             IF EXIST \"%dp0%\\node.exe\" (\r\n\
+               SET \"_prog=%dp0%\\node.exe\"\r\n\
+             ) ELSE (\r\n\
+               SET \"_prog=node\"\r\n\
+               SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+             )\r\n\
+             endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+        )
+        .expect("write claude.cmd");
+
+        let search = vec![node_dir.clone()];
+        let resolved_claude = resolve_executable_for_launch_with_search_dirs(&claude_cmd, &search);
+        assert_eq!(resolved_claude.kind, LaunchKind::NodeEntryPoint);
+        assert_eq!(resolved_claude.program, node_exe);
+        assert_eq!(
+            resolved_claude.fixed_args,
+            vec![claude_js.to_string_lossy().to_string()]
+        );
+        // Multiline `--append-system-prompt` is now safely accepted without `cmd.exe`!
+        let checked = resolved_claude
+            .build_checked_args(&[
+                "--append-system-prompt".to_string(),
+                "Line 1\nLine 2\r\nLine 3".to_string(),
+            ])
+            .expect("NodeEntryPoint must accept multiline args");
+        assert_eq!(checked.len(), 3);
+        assert_eq!(checked[0], claude_js.to_string_lossy());
+        assert_eq!(checked[2], "Line 1\nLine 2\r\nLine 3");
+
+        // 2. pnpm `.cmd` shim with `--no-warnings` and `.mjs` entry script
+        let pi_mjs = pnpm_dir.join("global/5/node_modules/@mariozechner/pi/dist/cli.mjs");
+        std::fs::write(&pi_mjs, "export {};").expect("write cli.mjs");
+        let pi_cmd = pnpm_dir.join("pi.cmd");
+        std::fs::write(
+            &pi_cmd,
+            "@SETLOCAL\r\n\
+             @IF EXIST \"%~dp0\\node.exe\" (\r\n\
+               SET \"_prog=%~dp0\\node.exe\"\r\n\
+             ) ELSE (\r\n\
+               SET \"_prog=node\"\r\n\
+             )\r\n\
+             \"%_prog%\" --no-warnings \"%~dp0\\global\\5\\node_modules\\@mariozechner\\pi\\dist\\cli.mjs\" %*\r\n",
+        )
+        .expect("write pi.cmd");
+        let resolved_pi = resolve_executable_for_launch_with_search_dirs(&pi_cmd, &search);
+        assert_eq!(resolved_pi.kind, LaunchKind::NodeEntryPoint);
+        assert_eq!(resolved_pi.program, node_exe);
+        assert_eq!(
+            resolved_pi.fixed_args,
+            vec![
+                "--no-warnings".to_string(),
+                pi_mjs.to_string_lossy().to_string()
+            ]
+        );
+
+        // 3. yarn `.cmd` shim with `..` parent traversal relative to `%~dp0`
+        let codex_cjs = yarn_global.join("cli.cjs");
+        std::fs::write(&codex_cjs, "module.exports = {};").expect("write cli.cjs");
+        let codex_cmd = yarn_bin.join("codex.cmd");
+        std::fs::write(
+            &codex_cmd,
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n\
+               \"%~dp0\\node.exe\" \"%~dp0\\..\\global\\node_modules\\codex\\cli.cjs\" %*\r\n\
+             ) ELSE (\r\n\
+               node \"%~dp0\\..\\global\\node_modules\\codex\\cli.cjs\" %*\r\n\
+             )\r\n",
+        )
+        .expect("write codex.cmd");
+        let resolved_codex = resolve_executable_for_launch_with_search_dirs(&codex_cmd, &search);
+        assert_eq!(resolved_codex.kind, LaunchKind::NodeEntryPoint);
+        assert_eq!(resolved_codex.program, node_exe);
+        assert_eq!(
+            resolved_codex.fixed_args,
+            vec![codex_cjs.to_string_lossy().to_string()]
+        );
+
+        // 4. Custom `.cmd` wrapper with extra `SET` env var MUST stay `LaunchKind::Batch`
+        //    so custom environment mutations are never silently dropped.
+        let custom_cmd = npm_dir.join("pi-custom.cmd");
+        std::fs::write(
+            &custom_cmd,
+            "@echo off\r\n\
+             set PI_CODING_AGENT_DIR=C:\\custom\\pi\r\n\
+             node \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+        )
+        .expect("write pi-custom.cmd");
+        let resolved_custom = resolve_executable_for_launch_with_search_dirs(&custom_cmd, &search);
+        assert_eq!(resolved_custom.kind, LaunchKind::Batch);
+        assert_eq!(resolved_custom.program, custom_cmd);
+        assert!(resolved_custom.fixed_args.is_empty());
+        assert!(
+            resolved_custom
+                .build_checked_args(&["--mode".to_string(), "rpc".to_string()])
+                .is_ok()
+        );
+        let multiline_err = resolved_custom
+            .build_checked_args(&["--append-system-prompt".to_string(), "a\nb".to_string()])
+            .expect_err("Batch wrapper must reject CR/LF multiline args cleanly");
+        assert!(multiline_err.contains("cmd.exe"));
+        assert!(multiline_err.contains("multiline"));
+
+        // 5. PowerShell `.ps1` script resolves to `PowerShellScript`
+        let tool_ps1 = dir.join("helper.ps1");
+        std::fs::write(&tool_ps1, "Write-Output 'ok'\r\n").expect("write ps1");
+        let resolved_ps1 = resolve_executable_for_launch_with_search_dirs(&tool_ps1, &search);
+        assert_eq!(resolved_ps1.kind, LaunchKind::PowerShellScript);
+        assert_eq!(resolved_ps1.program, pwsh_exe);
+        assert_eq!(
+            resolved_ps1.fixed_args,
+            vec![
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &tool_ps1.to_string_lossy(),
+            ]
+        );
+        assert!(
+            resolved_ps1
+                .build_checked_args(&["line1\nline2".to_string()])
+                .is_ok()
+        );
+
+        // 6. Native binary stays `LaunchKind::Native`
+        let native_exe = node_dir.join("tool.exe");
+        std::fs::write(&native_exe, "MZ").expect("write exe");
+        let resolved_native = resolve_executable_for_launch_with_search_dirs(&native_exe, &search);
+        assert_eq!(resolved_native.kind, LaunchKind::Native);
+        assert_eq!(resolved_native.program, native_exe);
+        assert!(resolved_native.fixed_args.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_discovery_search_dirs_registry_path_and_executability_classification() {
+        // 1. Registry `reg.exe query` parsing + `%VAR%` expansion
+        let reg_out = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\.local\\bin;%APPDATA%\\npm;\"C:\\Tools\\Custom Bin\"\r\n";
+        let raw_val = parse_windows_reg_query_path_output(reg_out).expect("parse reg output");
+        assert_eq!(
+            raw_val,
+            r#"%USERPROFILE%\.local\bin;%APPDATA%\npm;"C:\Tools\Custom Bin""#
+        );
+
+        let mut env_map: HashMap<&str, String> = HashMap::new();
+        env_map.insert("PATH", r"C:\Windows\System32;C:\Tools\Existing".to_string());
+        env_map.insert("USERPROFILE", r"C:\Users\Alice".to_string());
+        env_map.insert("APPDATA", r"D:\Roaming".to_string());
+
+        let tmp_local = std::env::temp_dir().join(format!(
+            "orbit_win_localappdata_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let programs_app_dir = tmp_local.join("Programs").join("Antigravity");
+        std::fs::create_dir_all(&programs_app_dir).expect("mkdir Programs/Antigravity");
+        env_map.insert("LOCALAPPDATA", tmp_local.to_string_lossy().to_string());
+        env_map.insert("PNPM_HOME", r"D:\pnpm-store".to_string());
+        env_map.insert("VOLTA_HOME", r"D:\volta".to_string());
+        env_map.insert("SCOOP", r"D:\scoop".to_string());
+        env_map.insert("ChocolateyInstall", r"D:\choco".to_string());
+        env_map.insert("ProgramFiles", r"C:\Program Files".to_string());
+        env_map.insert("ProgramData", r"C:\ProgramData".to_string());
+
+        let lookup = |k: &str| {
+            env_map.get(k).cloned().or_else(|| {
+                env_map
+                    .iter()
+                    .find(|(ek, _)| ek.eq_ignore_ascii_case(k))
+                    .map(|(_, v)| v.clone())
+            })
+        };
+
+        let fresh_dirs = split_windows_path_entries(&raw_val, &lookup);
+        assert_eq!(
+            fresh_dirs,
+            vec![
+                PathBuf::from(r"C:\Users\Alice\.local\bin"),
+                PathBuf::from(r"D:\Roaming\npm"),
+                PathBuf::from(r"C:\Tools\Custom Bin"),
+            ]
+        );
+
+        let dirs = collect_executable_search_dirs_for_os(true, &lookup, Vec::new(), fresh_dirs);
+        let dir_strs: Vec<String> = dirs
+            .iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+            .collect();
+        for expected in [
+            r"c:\windows\system32",
+            r"c:\tools\custom bin",
+            r"c:\users\alice\.local\bin",
+            r"c:\users\alice\.cargo\bin",
+            r"c:\users\alice\scoop\shims",
+            r"c:\users\alice\.volta\bin",
+            r"d:\roaming\npm",
+            r"d:\pnpm-store",
+            r"d:\volta\bin",
+            r"d:\scoop\shims",
+            r"d:\choco\bin",
+            r"c:\program files\nodejs",
+            r"c:\programdata\chocolatey\bin",
+        ] {
+            assert!(
+                dir_strs.contains(&expected.to_string()),
+                "expected Windows search dir `{expected}` in {dir_strs:?}"
+            );
+        }
+        assert!(
+            dirs.contains(&tmp_local.join("pnpm"))
+                && dirs.contains(&tmp_local.join("Microsoft").join("WinGet").join("Links"))
+                && dirs.contains(&tmp_local.join("Programs"))
+                && dirs.contains(&programs_app_dir),
+            "expected LOCALAPPDATA subdirs (including 1-level Programs subdir) in {dirs:?}"
+        );
+
+        // 2. Executability classification on Windows rejects extensionless POSIX npm shims & arbitrary files
+        let default_pathext = Some(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.exe"),
+            default_pathext
+        ));
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.CMD"),
+            default_pathext
+        ));
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.bat"),
+            default_pathext
+        ));
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.com"),
+            default_pathext
+        ));
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.ps1"),
+            default_pathext
+        ));
+        // Extensionless POSIX npm shim MUST be rejected
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\Users\dev\AppData\Roaming\npm\claude"),
+            default_pathext
+        ));
+        // Non-launchable extensions (including `.js`/`.vbs` in default PATHEXT) MUST be rejected
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\bin\cli.js"),
+            default_pathext
+        ));
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\bin\script.vbs"),
+            default_pathext
+        ));
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\bin\readme.txt"),
+            default_pathext
+        ));
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\bin\tool.sh"),
+            default_pathext
+        ));
+        // Respects narrowed PATHEXT
+        assert!(is_windows_executable_path(
+            Path::new(r"C:\bin\claude.exe"),
+            Some(".EXE;.CMD")
+        ));
+        assert!(!is_windows_executable_path(
+            Path::new(r"C:\bin\claude.bat"),
+            Some(".EXE;.CMD")
+        ));
+
+        // 3. Discovery skips extensionless POSIX npm shim and selects `claude.cmd` -> `NodeEntryPoint`
+        let npm_bin = tmp_local.join("npm_test");
+        std::fs::create_dir_all(npm_bin.join("node_modules/claude")).expect("mkdir npm_test");
+        let posix_shim = npm_bin.join("claude");
+        let js_entry = npm_bin.join("node_modules/claude/cli.js");
+        let cmd_shim = npm_bin.join("claude.cmd");
+        let node_bin = npm_bin.join("node.exe");
+        std::fs::write(&posix_shim, "#!/bin/sh\nnode cli.js\n").expect("write posix shim");
+        std::fs::write(&js_entry, "console.log(1);").expect("write cli.js");
+        std::fs::write(&node_bin, "MZ").expect("write node.exe");
+        std::fs::write(
+            &cmd_shim,
+            "@echo off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\claude\\cli.js\" %*\r\n",
+        )
+        .expect("write claude.cmd");
+
+        let resolved = resolve_provider_executable_for_windows_in_dirs(
+            "claude",
+            std::slice::from_ref(&npm_bin),
+            default_pathext,
+        )
+        .expect("should resolve claude.cmd over extensionless POSIX shim");
+        assert_eq!(resolved.kind, LaunchKind::NodeEntryPoint);
+        assert_eq!(resolved.program, node_bin);
+        assert_eq!(
+            resolved.fixed_args,
+            vec![js_entry.to_string_lossy().to_string()]
+        );
+
+        // 4. Verbatim prefix stripping
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\dev\plan.md")),
+            PathBuf::from(r"C:\Users\dev\plan.md")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\fileserver\share\plan.md")),
+            PathBuf::from(r"\\fileserver\share\plan.md")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/plan.md")),
+            PathBuf::from("/tmp/plan.md")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_local);
     }
 }

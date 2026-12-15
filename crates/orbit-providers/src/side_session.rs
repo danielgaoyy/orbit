@@ -911,17 +911,19 @@ fn build_wrapped_side_command(
     ),
     String,
 > {
+    let launch = crate::resolve_executable_for_launch(executable);
+    let final_args = launch.build_checked_args(args)?;
     if let Some(spec) = side_sandbox {
-        let os_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let os_args: Vec<std::ffi::OsString> = final_args.iter().map(Into::into).collect();
         let plan = match forced_tier {
             Some(tier) => orbit_shim::sandbox::SideSandboxCommand::prepare_with_tier(
-                executable.as_os_str(),
+                launch.program.as_os_str(),
                 os_args,
                 spec,
                 tier,
             ),
             None => orbit_shim::sandbox::SideSandboxCommand::prepare(
-                executable.as_os_str(),
+                launch.program.as_os_str(),
                 os_args,
                 spec,
             ),
@@ -934,8 +936,8 @@ fn build_wrapped_side_command(
         plan.apply_env(&mut cmd);
         Ok((cmd, tier, Some(plan.into_guard())))
     } else {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(args);
+        let mut cmd = crate::headless_tokio_command(&launch.program);
+        cmd.args(&final_args);
         configure_side_command_stdio(&mut cmd, cwd);
         Ok((cmd, orbit_shim::sandbox::SideSandboxTier::None, None))
     }
@@ -1655,9 +1657,10 @@ pub fn build_codex_ephemeral_start_params(
 
 impl SharedCodexSideServer {
     pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
-        let mut cmd = crate::headless_tokio_command(executable);
-        cmd.args(["app-server", "--stdio"])
-            .current_dir(cwd)
+        let launch = crate::resolve_executable_for_launch(executable);
+        let mut cmd =
+            launch.to_checked_tokio_command(&["app-server".to_string(), "--stdio".to_string()])?;
+        cmd.current_dir(cwd)
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

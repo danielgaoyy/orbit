@@ -492,9 +492,9 @@ async fn run_streaming_side_command<FParse>(
 where
     FParse: Fn(&str) -> ParsedSideEvent,
 {
-    let mut cmd = crate::headless_tokio_command(&cfg.executable);
-    cmd.args(&cfg.args)
-        .current_dir(&cfg.cwd)
+    let launch = crate::resolve_executable_for_launch(&cfg.executable);
+    let mut cmd = launch.to_checked_tokio_command(&cfg.args)?;
+    cmd.current_dir(&cfg.cwd)
         .env("NO_COLOR", "1")
         .stdin(if cfg.stdin_prompt.is_some() {
             Stdio::piped()

@@ -336,10 +336,11 @@ pub fn build_daemon_side_context_from_store(
         }
     }
 
-    let (events, _) = match store.fetch_timeline_since(aid, after_seq, 2000) {
-        Ok(res) => res,
-        Err(_) => return (header_lines.join("\n\n"), latest_seq),
-    };
+    let (events, _) =
+        match store.fetch_timeline_tail_since_budgeted(aid, after_seq, 2_000, usize::MAX) {
+            Ok(res) => res,
+            Err(_) => return (header_lines.join("\n\n"), latest_seq),
+        };
 
     let observed_max_seq = events
         .iter()
@@ -942,6 +943,55 @@ mod tests {
         assert!(!delta_ctx.contains("FIRST_QUESTION_MARKER"));
         assert!(delta_ctx.contains("error[E0425]"));
         assert!(delta_ctx.contains("LATEST_ANSWER_MARKER"));
+
+        // Fill the row window, then verify both full and delta contexts retain the newest event.
+        for i in 0..2_000 {
+            store
+                .append_timeline_event(
+                    "ag_1",
+                    1,
+                    Some("t2"),
+                    TimelinePayload::Notice {
+                        level: "debug".into(),
+                        message: format!("debug event {i}"),
+                    },
+                )
+                .expect("debug event");
+        }
+        let newest = store
+            .append_timeline_event(
+                "ag_1",
+                1,
+                Some("t3"),
+                TimelinePayload::UserPrompt {
+                    message_id: "m_newest".into(),
+                    text: "NEWEST_AFTER_WINDOW".into(),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("newest event");
+        for after_seq in [0, ev1.seq, ev3.seq] {
+            let (context, synced_seq) = build_daemon_side_context_from_store(
+                &store,
+                Some("ag_1"),
+                "/tmp/repo",
+                &git,
+                after_seq,
+            );
+            assert!(context.contains("NEWEST_AFTER_WINDOW"), "after {after_seq}");
+            assert!(!context.contains("FIRST_QUESTION_MARKER"));
+            assert_eq!(synced_seq, newest.seq);
+        }
+
+        let (empty_delta, synced_seq) = build_daemon_side_context_from_store(
+            &store,
+            Some("ag_1"),
+            "/tmp/repo",
+            &git,
+            newest.seq,
+        );
+        assert!(empty_delta.is_empty());
+        assert_eq!(synced_seq, newest.seq);
     }
 
     #[test]

@@ -83,6 +83,7 @@ Implemented in `crates/orbit-daemon/src/side_session.rs`, `side_context.rs`, `cr
   - **Codex**: Shared resident `codex app-server --stdio` multiplexer (`SharedCodexSideServer`) using Codex's native `readOnly` sandbox (`networkAccess: false`, `approvalPolicy: "never"`).
   - **Antigravity / ACP**: Persistent sandboxed ACP stdio workers with `AcpCallbackHost::set_side_sandbox` (`fs.writeTextFile: false`).
   - **Pi**: `pi --mode rpc --no-session` under `SideSandboxCommand` (`bash` enabled only when kernel-enforced).
+- **Parent timeline context**: Full snapshots and incremental updates select up to 2,000 of the newest eligible SQLite events before applying the prompt character budget. Incremental updates consider only events after the worker's sync cursor and render the selected events in chronological order.
 - **Lifecycle & persistence**: Unified activity-aware `SideTurnClock` (`120 s` idle reset on deltas/tools/keepalives, `600 s` total ceiling; client watchdog `150 s` / `630 s`), non-deadlocking unsupported-request replies, SQLite `side_question_threads` / `side_question_entries` (7-day auto-prune, up to `MAX_WARM_SIDE_SESSIONS = 6` warm workers per parent via `thread_key`), zero-token pre-warming (`WarmSideSession`), PGID cancellation, and 1-click graduation (`PromoteSideQuestionToSession`).
 
 ---

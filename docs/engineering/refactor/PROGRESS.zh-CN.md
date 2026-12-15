@@ -1329,3 +1329,19 @@ Provider 侧会话已通过 [PR #284](https://github.com/danielgaoyy/orbit/pull/
 | `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 941–1046 | RPC 取消、转发、旧客户端文本和终止事件 |
 
 通过 Daemon 相关测试 12 项和全目标严格 Clippy。批次六十六的全目标严格 Clippy 也通过。分支已叠到 `70903798`，上游 HarmonyOS 改动未触及 Daemon、Provider 或 Store。HarmonyOS 改动的审阅和回归随客户端验证批次记录。
+
+## 接手批次六十八 · 修复长会话最新上下文丢失
+
+跨过 2,000 条事件后，侧会话原来读取最早一页，同时把同步游标推进到最新位置。SQLite 回归用例在旧版首次构建快照时就漏掉最后一条提问。将 Store 的尾页查询增加游标下界，倒序取最近 2,000 条符合条件的事件后恢复时间顺序。常规历史补拉继续走原有升序分页 API。无存储迁移或协议变化。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/timeline.rs` | `956ac925ed9d7a09d22ea76b87c5ef9280d82669` | 79–104、1025–1060、1419–1526、1579–1648 | 事件写入、最新游标、正反向分页和字节预算 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1585–1616 | 尾页的游标下界和查询参数 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 3489–3560 | 尾页和更早一页的边界 |
+| `crates/orbit-store/src/tests.rs` | `4190a703cb6dabe1df9006b0fabd574e2c0b246a` | 3539–3554 | 排除游标位置、字节预算和有无更早条目 |
+| `crates/orbit-daemon/src/side_context.rs` | `8cd5591dc9266d252c0cf806ecb58e58f8e1f7e2` | 339–343、946–994 | 长窗口快照与增量、最新事件之后的空增量 |
+
+回归在修复前失败于 `after 0`，修复后通过。四线程 Daemon 相关测试 12 项和 Store 全部 122 项通过。两包全目标严格 Clippy、文档索引和版本同步通过。
+
+补充 PR #284 体积对照。相同 Linux x86_64 主机、Rust 1.100.1、v0.15.29，`cargo build --locked --release -p orbit-cli`。确认重新编译 Provider、Daemon 和 CLI 后，`506c115c` 至 `737a9e38` 可执行文件 54,955,104 → 54,951,712 B，`gzip -n -9 -c` 为 18,919,058 → 18,920,106 B。可执行文件 SHA-256 分别为 `a50147983f3e41e53e7b6e0d090664c841b7b200051603c73e0ec9fd9ffccc37` 与 `0efbf0ac0014cee9c126e54803110f566ad020e98fdfd0e71bc8f993d986bb68`。独立目录运行 doctor 通过。

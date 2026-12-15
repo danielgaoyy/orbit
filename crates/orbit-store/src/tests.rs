@@ -3536,6 +3536,22 @@ fn tail_and_before_timeline_pagination_respect_limits_and_ascending_order() {
         vec![seqs[3], seqs[4]]
     );
 
+    // A sync cursor narrows both the visible tail and the range checked for older events.
+    let (fresh, more) = store
+        .fetch_timeline_tail_since_budgeted("ag_tail", seqs[2], 2, usize::MAX)
+        .expect("tail after cursor");
+    assert_eq!(
+        fresh.iter().map(|ev| ev.seq).collect::<Vec<_>>(),
+        vec![seqs[3], seqs[4]]
+    );
+    assert!(!more);
+    let (limited, more) = store
+        .fetch_timeline_tail_since_budgeted("ag_tail", seqs[0], 5, 1)
+        .expect("tail with a byte limit");
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].seq, seqs[4]);
+    assert!(more);
+
     // Backward page before tail[0] yields the next 2 older events in ascending order
     let (older1, more1) = store
         .fetch_timeline_before_budgeted("ag_tail", tail[0].seq, 2, usize::MAX)

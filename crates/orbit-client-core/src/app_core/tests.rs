@@ -24438,12 +24438,8 @@ fn open_agent_timeline_with_empty_replica_preserves_resubscription_and_cleans_on
     assert!(after_delete.is_empty());
 }
 
-#[test]
-fn timeline_gap_watchdog_resubscribes_when_agent_updated_advances_without_live_events() {
-    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    let (session, mut out) = HostSessionHandle::new_test_channel();
-    let now = Utc::now();
-    let initial_agent = AgentSummary {
+fn timeline_gap_agent(now: chrono::DateTime<Utc>) -> AgentSummary {
+    AgentSummary {
         agent_id: "ag_gap".into(),
         workspace_id: "ws_gap".into(),
         cwd: "/tmp/gap".into(),
@@ -24484,7 +24480,74 @@ fn timeline_gap_watchdog_resubscribes_when_agent_updated_advances_without_live_e
         timeline_epoch: 1,
         created_at: now,
         updated_at: now,
+    }
+}
+
+#[test]
+fn summary_reconciliation_scopes_resets_to_the_current_host_and_generation() {
+    let core = core_with_stage_turns(2);
+    let mut agent = timeline_gap_agent(Utc::now());
+    agent.agent_id = "ag_win".into();
+    agent.latest_seq = 4;
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let first = hosts.get_mut("h_win").expect("first host");
+        first.session_gen = 2;
+        let mut profile = first.profile.clone();
+        profile.host_id = "other".into();
+        let mut other = HostMemoryState::new(profile);
+        other.agents.insert(agent.agent_id.clone(), agent.clone());
+        other.timelines.insert(
+            agent.agent_id.clone(),
+            first.timelines["ag_win"].events.clone().into(),
+        );
+        hosts.insert("other".into(), other);
+    }
+    let snapshot = |host, generation, seq| {
+        let mut summary = agent.clone();
+        summary.latest_seq = seq;
+        core.handle_inbound_wire_for_gen(
+            host,
+            Some(generation),
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![summary],
+            },
+        );
+        core.replica_writer.flush_sync();
     };
+    for host in ["h_win", "other"] {
+        core.store
+            .set_replica_contiguous_seq_for_host(host, "ag_win", 4)
+            .expect("seed cursor");
+    }
+    // An obsolete generation must not consume initial hydration or clear the cursor.
+    snapshot("h_win", 1, 2);
+    assert!(!core.hosts.read().expect("hosts")["h_win"].initial_agents_hydrated);
+    snapshot("h_win", 2, 4);
+    snapshot("h_win", 2, 2);
+    // Only the first snapshot may infer a rewind from a regressed sequence alone.
+    snapshot("other", 0, 2);
+    assert_eq!(
+        core.safe_catchup_since_seq_for_host("h_win", "ag_win", 4),
+        4
+    );
+    assert_eq!(
+        core.safe_catchup_since_seq_for_host("other", "ag_win", 4),
+        0
+    );
+    let hosts = core.hosts.read().expect("hosts");
+    assert_eq!(hosts["h_win"].agents["ag_win"].latest_seq, 4);
+    assert_eq!(hosts["h_win"].timelines["ag_win"].max_seq, 4);
+    assert!(!hosts["other"].timelines.contains_key("ag_win"));
+}
+
+#[test]
+fn timeline_gap_watchdog_resubscribes_when_agent_updated_advances_without_live_events() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let (session, mut out) = HostSessionHandle::new_test_channel();
+    let now = Utc::now();
+    let initial_agent = timeline_gap_agent(now);
     {
         let mut guard = core.hosts.write().expect("lock");
         let mut mem = HostMemoryState::new(SavedHostProfile {

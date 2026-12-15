@@ -38,6 +38,52 @@ fn upsert_conditional_timer_record(
     });
 }
 
+/// Reconcile one summary under the host lock. Return whether its cached timeline
+/// was invalidated. Replica writes and subscriptions run after the lock is released.
+fn reconcile_summary_timeline(
+    state: &mut HostMemoryState,
+    agent: &mut AgentSummary,
+    prev_epoch: Option<u64>,
+    initial_hydration: bool,
+    stale_replica_agents: &mut Vec<(String, bool)>,
+    gap_watchdog_agents: &mut Vec<String>,
+) -> bool {
+    let id = &agent.agent_id;
+    let local_max_seq = state
+        .timelines
+        .get(id)
+        .map_or(0, |timeline| timeline.max_seq);
+    let epoch_advanced = prev_epoch.is_some_and(|epoch| agent.timeline_epoch > epoch);
+    // Once hydrated, a same-epoch summary can lag behind live events.
+    let seq_regressed =
+        (initial_hydration || prev_epoch.is_none()) && agent.latest_seq < local_max_seq;
+    if epoch_advanced || seq_regressed {
+        state.stash_epoch_outline_fallback(id, agent.latest_seq);
+        let had_mem = state.timelines.remove(id).is_some();
+        state.caught_up_agents.remove(id);
+        state.timeline_has_older.remove(id);
+        state.timeline_loading_older.remove(id);
+        state.pending_tail_catchups.remove(id);
+        state.mark_stage_dirty(id, 0, true);
+        state.rewound_agents.insert(id.clone());
+        stale_replica_agents.push((id.clone(), had_mem));
+        return true;
+    }
+    if let Some(epoch) = prev_epoch {
+        agent.timeline_epoch = agent.timeline_epoch.max(epoch);
+    }
+    agent.latest_seq = agent.latest_seq.max(local_max_seq);
+    if agent.latest_seq > local_max_seq
+        && state.session.is_some()
+        && state.is_timeline_subscribed(id)
+        && !state.pending_tail_catchups.contains(id)
+        && state.pending_gap_resubscribe.insert(id.clone())
+    {
+        gap_watchdog_agents.push(id.clone());
+    }
+    false
+}
+
 impl OrbitAppCore {
     #[cfg(test)]
     pub(super) fn handle_inbound_wire(self: &Arc<Self>, host_id: &str, msg: WireMessage) {
@@ -296,16 +342,13 @@ impl OrbitAppCore {
                 }
                 WireMessage::AgentsSnapshot { agents, .. } => {
                     // Keep any 0ms optimistic `opt_*` sessions while refreshing server-confirmed ones
-                    let prev_agents: HashMap<
-                        String,
-                        (u64, u64, Option<chrono::DateTime<chrono::Utc>>),
-                    > = state
+                    let prev_agents: HashMap<_, _> = state
                         .agents
                         .iter()
-                        .map(|(k, v)| {
+                        .map(|(id, agent)| {
                             (
-                                k.clone(),
-                                (v.timeline_epoch, v.latest_seq, v.last_human_prompt_at),
+                                id.clone(),
+                                (agent.timeline_epoch, agent.last_human_prompt_at),
                             )
                         })
                         .collect();
@@ -327,50 +370,22 @@ impl OrbitAppCore {
                             }
                         }
                         let prev = prev_agents.get(&ag_id).copied();
-                        if let Some((_, _, prev_human_ts)) = prev {
+                        if let Some((_, prev_human_ts)) = prev {
                             a.last_human_prompt_at =
                                 merge_monotonic_opt_utc(prev_human_ts, a.last_human_prompt_at);
                         }
-                        let local_max_seq = state
-                            .timelines
-                            .get(&ag_id)
-                            .and_then(|evs| evs.iter().map(|e| e.seq).max())
-                            .unwrap_or(0);
-                        let epoch_advanced = prev.is_some_and(|(ep, _, _)| a.timeline_epoch > ep);
-                        let seq_regressed = (is_initial_hydration || prev.is_none())
-                            && local_max_seq > 0
-                            && a.latest_seq < local_max_seq;
-                        if epoch_advanced || seq_regressed {
-                            state.stash_epoch_outline_fallback(&ag_id, a.latest_seq);
-                            let had_mem = state.timelines.remove(&ag_id).is_some();
-                            state.caught_up_agents.remove(&ag_id);
-                            state.timeline_has_older.remove(&ag_id);
-                            state.timeline_loading_older.remove(&ag_id);
-                            state.pending_tail_catchups.remove(&ag_id);
-                            state.mark_stage_dirty(&ag_id, 0, true);
-                            state.rewound_agents.insert(ag_id.clone());
-                            stale_replica_agents.push((ag_id.clone(), had_mem));
+                        if reconcile_summary_timeline(
+                            state,
+                            &mut a,
+                            prev.map(|(epoch, _)| epoch),
+                            is_initial_hydration,
+                            &mut stale_replica_agents,
+                            &mut gap_watchdog_agents,
+                        ) {
                             push_notify_timeline(ag_id.clone());
-                        } else {
-                            if let Some((prev_ep, _, _)) = prev
-                                && a.timeline_epoch < prev_ep
-                            {
-                                a.timeline_epoch = prev_ep;
-                            }
-                            if local_max_seq > a.latest_seq {
-                                a.latest_seq = local_max_seq;
-                            } else if a.latest_seq > local_max_seq
-                                && state.session.is_some()
-                                && state.is_timeline_subscribed(&ag_id)
-                                && !state.pending_tail_catchups.contains(&ag_id)
-                                && state.pending_gap_resubscribe.insert(ag_id.clone())
-                            {
-                                gap_watchdog_agents.push(ag_id.clone());
-                            }
-                            if state.stage_cache.contains_key(&ag_id) {
-                                state.mark_stage_meta_dirty(&ag_id);
-                                push_notify_timeline(ag_id.clone());
-                            }
+                        } else if state.stage_cache.contains_key(&ag_id) {
+                            state.mark_stage_meta_dirty(&ag_id);
+                            push_notify_timeline(ag_id.clone());
                         }
                         if is_initial_hydration && a.latest_seq > 0 {
                             let seed_seq = if a.read_seq == 0 && a.attention == AttentionState::None
@@ -633,45 +648,19 @@ impl OrbitAppCore {
                             || prev.attention != agent.attention
                             || prev_pending != next_pending
                     });
-                    let local_max_seq = state
-                        .timelines
-                        .get(&ag_id)
-                        .and_then(|evs| evs.iter().map(|e| e.seq).max())
-                        .unwrap_or(0);
-                    let epoch_advanced = prev_epoch.is_some_and(|ep| agent.timeline_epoch > ep);
-                    let seq_regressed = prev_epoch.is_none()
-                        && local_max_seq > 0
-                        && agent.latest_seq < local_max_seq;
-                    if epoch_advanced || seq_regressed {
-                        state.stash_epoch_outline_fallback(&ag_id, agent.latest_seq);
-                        let had_mem = state.timelines.remove(&ag_id).is_some();
-                        state.caught_up_agents.remove(&ag_id);
-                        state.timeline_has_older.remove(&ag_id);
-                        state.timeline_loading_older.remove(&ag_id);
-                        state.pending_tail_catchups.remove(&ag_id);
-                        state.mark_stage_dirty(&ag_id, 0, true);
-                        state.rewound_agents.insert(ag_id.clone());
-                        stale_replica_agents.push((ag_id.clone(), had_mem));
-                    } else {
-                        if let Some(prev_ep) = prev_epoch
-                            && agent.timeline_epoch < prev_ep
-                        {
-                            agent.timeline_epoch = prev_ep;
-                        }
-                        if local_max_seq > agent.latest_seq {
-                            agent.latest_seq = local_max_seq;
-                        } else if agent.latest_seq > local_max_seq
-                            && state.session.is_some()
-                            && state.is_timeline_subscribed(&ag_id)
-                            && !state.pending_tail_catchups.contains(&ag_id)
-                            && state.pending_gap_resubscribe.insert(ag_id.clone())
-                        {
-                            gap_watchdog_agents.push(ag_id.clone());
-                        }
-                        let router_role_changed = prev_summary
-                            .map_or(agent.is_personal_router(), |prev| {
-                                prev.is_personal_router() != agent.is_personal_router()
-                            });
+                    let router_role_changed = prev_summary
+                        .map_or(agent.is_personal_router(), |prev| {
+                            prev.is_personal_router() != agent.is_personal_router()
+                        });
+                    let timeline_reset = reconcile_summary_timeline(
+                        state,
+                        &mut agent,
+                        prev_epoch,
+                        false,
+                        &mut stale_replica_agents,
+                        &mut gap_watchdog_agents,
+                    );
+                    if !timeline_reset {
                         if router_role_changed {
                             state.mark_stage_dirty(&ag_id, 0, true);
                         } else if !stage_fields_unchanged {
@@ -721,7 +710,7 @@ impl OrbitAppCore {
                         notify_fleet = true;
                         notify_host = true;
                     }
-                    if epoch_advanced || seq_regressed || !stage_fields_unchanged {
+                    if timeline_reset || !stage_fields_unchanged {
                         push_notify_timeline(ag_id);
                     }
                 }

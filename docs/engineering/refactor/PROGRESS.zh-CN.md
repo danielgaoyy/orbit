@@ -1018,3 +1018,15 @@ Pi 入口由 4,682 行降至 4,435 行。Provider 库四线程 301 项及全目�
 | `crates/orbit-providers/src/pi/launch.rs` | `6fa402d3bb91cc5136ea534d652e6db243cce189` | 1–503 | 核对迁移内容 |
 
 Pi 入口由 4,435 行降至 3,955 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十 · Pi 工具详情
+
+将工具结果预览和时间线详情映射移入 `pi/tools.rs`，并迁移文件行范围和整数溢出的现有测试。核对工具开始、更新和结束帧沿用同一映射及缓存，受管任务和文件差异仍调用共享实现。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1080–1300、3020–3084 | 结果预览、工具详情、事件顺序及缓存 |
+| `crates/orbit-providers/src/pi.rs` | `02089e6a727a1b4d935a0fbdf095a0790d7bb513` | 2828–2873 | 文件行范围和整数溢出测试 |
+| `crates/orbit-providers/src/pi/tools.rs` | `7b6797acc1890544409375c5cf1c79eb276a8b08` | 1–277 | 核对迁移后的映射和测试 |
+
+Pi 入口由 3,955 行降至 3,690 行。映射函数经逐字比较，改动限于可见性。Provider 库四线程 301 项和全目标严格 Clippy 通过。

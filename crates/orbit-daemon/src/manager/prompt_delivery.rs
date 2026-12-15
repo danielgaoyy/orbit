@@ -1475,15 +1475,15 @@ impl AgentOrchestrator {
         // whenever the 4,096 `AttachAck` snapshot truncated so unacknowledged records beyond 4,096
         // still settle exact-once!). Cross-generation or empty-generation legacy rows ALWAYS remain
         // untouched unless backed by durable SQLite positive evidence.
-        let (live_sgen_opt, live_sinst) = {
+        let live_sgen_opt = {
             let live_guard = self.live_agents.read().await;
-            let sgen = live_guard
+            live_guard
                 .get(agent_id)
                 .filter(|e| !e.cmd_tx.is_closed())
-                .map(|e| e.shim_generation_id.clone());
-            let sinst = self.live_shim_instance_id(agent_id).await;
-            (sgen, sinst)
+                .map(|e| e.shim_generation_id.clone())
         };
+        // Drop the guard before the identity lookup acquires its own read lock.
+        let live_sinst = self.live_shim_instance_id(agent_id).await;
         let same_physical_live_shim = live_sgen_opt.as_ref().is_some_and(|live_sgen| {
             let same_gen = !row.shim_generation_id.trim().is_empty()
                 && row.shim_generation_id.trim() == live_sgen.trim();

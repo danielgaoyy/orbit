@@ -104,3 +104,29 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 | `crates/orbit-client-core/src/app_core/tests.rs` | `ca6973257a94907da24f96592e3402b4b83d7c53` | 1–10 | 确认测试模块接线 |
 
 编译两版测试并比较 `--list`，去掉新增的模块前缀后同为 389 项，列表完全一致。新模块单独运行 14 项全部通过。运行中的 workspace 复验将另记结果。
+
+## 接手批次四 · 投递重试的锁顺序
+
+已读完交接版本 `prompt_delivery.rs`。原始基线的两段迁出代码（132–207、4369–4796）此前已读，逐段核对其余行与交接版本的映射后，基线 4,944/4,944 行、交接版本 4,440/4,440 行均已读。队列路径和直接投递路径先预留 channel 容量，再写入持久化 intent，代际、channel 和等待回执标记在发送边界校验。消息回执在锁外等待，C1 提交消息，C2 严格回放，C3 清理待投递记录。冷重连及离线回放按 shim 代际和物理实例判断何时允许采用正、负证据。
+
+| 文件 | Blob | 实读行 | 边界 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `d3b57f36bd78374c94df26572962bd05f449eb75` | 1–4944 | 基线原文与迁移区间对照 |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `794e34300ec7bcecca44c262a4e91e2efe1d1027` | 1–4440 | 队列、直接投递、实例与代际校验、回执、离线回放与收尾 |
+| `crates/orbit-daemon/src/manager/driver_supervisor.rs` | `5d948e82dbbda4fb7349412fc75eb8ad01866741` | 2377–2527 | cold reattach 交叉校验、激活与确认 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `7cb531ce1603750c325fab2ebbad885ef04871d1` | 2506–2540 | shim 实例查找中的读锁与 SQLite 回退 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `af0661b2ef2c29318fe1985c23a894911fa3d9c9` | 517–567 | 接收回调与迟到确认 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `abb965e6c26717f5afdfcf9c34eea8718a8b54ed` | 66–110、1582–1603 | 模块接线与当前代际 |
+| `crates/orbit-daemon/src/manager/tests/mod.rs` | `bbff0cddb773ecc19ac5400b9552a4dd2bb925d4` | 1–130 | 管理器测试接线和夹具 |
+| `crates/orbit-daemon/src/manager/tests/p1_primitives.rs` | `352b43c7ae4f01d152b60c01cf1e412bba534855` | 1–82 | 既有锁测试模式 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `a26e2ebf745f28b979acf27cc0c203a89507125d` | 12448–12608、13482–13633 | R24 和 R25 并发出现过的断言与夹具 |
+| `crates/orbit-store/src/prompt_queue.rs` | `89005d82d4934d2b0ab3f4695803353da2482a73` | 43–82、808–877、990–1021、1416–1468 | intent 数据、写入与撤销 |
+| `crates/orbit-store/src/shim_recovery.rs` | `2e320a6a52262a9144540559281211e3d9aa68c0` | 1544–1582 | 持久化实例标识 |
+| `crates/orbit-daemon/src/manager/prompt_delivery.rs` | `18b6a0548c3be3f91d1904185fd24659fbb384cc` | 1468–1497 | 保留代际与实例判断，将查询移出持锁范围 |
+| `crates/orbit-daemon/src/manager/tests/mod.rs` | `3b97dbf512cebaa3d4a8ecf58c7558975acfc7de` | 1–8 | 注册回归测试模块 |
+| `crates/orbit-daemon/src/manager/tests/prompt_delivery.rs` | `cebd66fccd9209bf2d85306e316ba647e8d97366` | 1–48 | 用排队写者固定读锁重入的触发顺序 |
+
+分类器原来持有 `live_agents` 读锁调用会再次读同一把锁的 `live_shim_instance_id`。已排队写者会阻塞后来的读者，造成两者互等。现按同文件中队列及直接投递的做法，获取代际快照后释放锁，再查找物理实例。运行时代码 +5/−5，新增 49 行测试含接线。
+
+- 同一回归先在原代码下复现超时，修复后通过。管理器全套 123 项通过（528 项过滤）。Daemon 严格 Clippy、workspace 格式和 diff 空白检查通过。
+- `2d340502` 的 Rust workspace 四线程全量复验通过 1,825 项、失败 1 项、忽略 10 项。Daemon 649 项与 Provider 290 项通过。编排场景 11 在 B 主机已连接后未收到能力探测的成功响应。用同一编排测试二进制单独重跑通过。交接版本也出现过同一断言失败。能力探测走独立 RPC 并设 5 秒超时，仍需确认失败的具体原因。未将重跑替代全量结果。

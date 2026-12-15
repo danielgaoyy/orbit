@@ -112,7 +112,7 @@ fn install_cloud_dirty_triggers(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_under_orbit_home(dir: &Path) -> bool {
     if let Ok(explicit) = std::env::var("ORBIT_HOME") {
         let trimmed = explicit.trim();
@@ -120,7 +120,7 @@ fn is_under_orbit_home(dir: &Path) -> bool {
             return true;
         }
     }
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         && dir.starts_with(home.join(".orbit"))
@@ -136,11 +136,9 @@ pub(crate) fn harden_sqlite_parent_and_precreate(path: &Path) -> std::io::Result
 
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
+        && is_under_orbit_home(parent)
     {
-        std::fs::create_dir_all(parent)?;
-        if is_under_orbit_home(parent) {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     if !path.exists() {
         let mut opts = std::fs::OpenOptions::new();
@@ -168,6 +166,35 @@ pub(crate) fn harden_sqlite_db_and_sidecars(path: &Path) -> std::io::Result<()> 
         let sidecar_path = std::path::PathBuf::from(sidecar);
         if sidecar_path.exists() {
             std::fs::set_permissions(&sidecar_path, perms.clone())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn harden_sqlite_parent_and_precreate(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| is_under_orbit_home(p)) {
+        orbit_shim::harden_private_dir(parent)?;
+    }
+    orbit_shim::reject_if_symlink(path)?;
+    match std::fs::File::create_new(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    harden_sqlite_db_and_sidecars(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn harden_sqlite_db_and_sidecars(path: &Path) -> std::io::Result<()> {
+    orbit_shim::harden_private_file(path)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let sidecar = Path::new(&name);
+        orbit_shim::reject_if_symlink(sidecar)?;
+        if sidecar.try_exists()? {
+            orbit_shim::harden_private_file(sidecar)?;
         }
     }
     Ok(())

@@ -16,11 +16,37 @@ pub fn valid_plugin_id(id: &str) -> bool {
 }
 
 pub fn valid_plugin_relative_path(path: &str) -> bool {
+    valid_plugin_path(path, false)
+}
+
+fn valid_plugin_path(path: &str, glob: bool) -> bool {
     !path.is_empty()
         && path.len() <= 1024
-        && !path.contains(['\\', ':'])
+        && !path.contains(['\\', ':', '<', '>', '"', '|'])
+        && (glob || !path.contains(['?', '*']))
         && !path.chars().any(char::is_control)
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && path.split('/').all(|part| {
+            if part.is_empty() || part.ends_with(['.', ' ']) {
+                return false;
+            }
+            let stem = part
+                .split_once('.')
+                .map_or(part, |(stem, _)| stem)
+                .trim_end_matches(' ')
+                .to_ascii_uppercase();
+            !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|suffix| {
+                    matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,7 +161,7 @@ impl OrbitPluginManifest {
         if c.fs_read_globs.len() > 32
             || c.fs_read_globs
                 .iter()
-                .any(|g| !valid_plugin_relative_path(g) || g.len() > 256)
+                .any(|g| !valid_plugin_path(g, true) || g.len() > 256)
             || c.http_domains.len() > 32
             || c.http_domains.iter().any(|h| {
                 h.len() > 253
@@ -406,6 +432,33 @@ impl OrbitPluginUiSpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn windows_path_segments_and_capability_globs() {
+        for bad in [
+            ".git.",
+            "dir ",
+            "con",
+            "pRn.txt",
+            "AUX",
+            "NUL .txt",
+            "COM1",
+            "lpt9.wasm",
+            "COM²",
+            "<",
+            ">",
+            ":",
+            "\"",
+            "|",
+            "?",
+            "*",
+        ] {
+            assert!(!valid_plugin_relative_path(&format!("a/{bad}/b")), "{bad}");
+        }
+        assert!(valid_plugin_relative_path("COM10/console.wasm"));
+        assert!(valid_plugin_path("src/**/*.?s", true));
+        assert!(!valid_plugin_path("nul/*.rs", true));
+    }
 
     #[test]
     fn slug_relative_path_and_ui_bounds() -> Result<(), serde_json::Error> {

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::frame::{
@@ -24,16 +23,16 @@ use crate::ledger::{
     ShimWriteStatusQueryResult, WriteAckOutcome, parse_rpc_key_from_control_write_id,
 };
 use crate::process::{
-    SpawnedChildGuard, build_detached_shim_command, is_orbit_shim_process, is_pid_alive,
-    pid_file_path, read_pid_file, reap_recorded_shim_pid, reap_recorded_shim_pid_sync,
-    spawn_command_retrying_busy,
+    SpawnedChildGuard, is_orbit_shim_process, is_pid_alive, pid_file_path, read_pid_file,
+    reap_recorded_shim_pid, reap_recorded_shim_pid_sync, spawn_detached_process,
 };
+use crate::reject_if_symlink;
 use crate::stdio::STDIO_RING_CAPACITY;
+#[cfg(unix)]
+use crate::transport::validate_unix_socket_path_len;
 use crate::transport::{ShimStream, ShimWriteHalf, connect_shim_stream, ensure_shim_parent_dir};
 #[cfg(not(unix))]
 use crate::transport::{encode_shim_auth_line, read_tcp_endpoint};
-#[cfg(unix)]
-use crate::transport::{reject_if_symlink, validate_unix_socket_path_len};
 
 /// Client handle held by `orbit daemon` to interact with a running `orbit shim` over UDS.
 /// Dropping `ShimClient` only disconnects the UDS socket — the supervised child keeps running!
@@ -1936,7 +1935,6 @@ pub async fn spawn_detached_shim(
         ensure_shim_parent_dir(parent)?;
     }
     let err_sidecar = socket_path.with_extension("err");
-    #[cfg(unix)]
     {
         reject_if_symlink(socket_path)?;
         reject_if_symlink(&pid_file_path(socket_path))?;
@@ -1957,10 +1955,8 @@ pub async fn spawn_detached_shim(
     };
     let deadline = tokio::time::Instant::now() + startup_timeout;
 
-    let mut tokio_cmd = Command::from(build_detached_shim_command(orbit_exe, socket_path));
-    tokio_cmd.kill_on_drop(false);
     let mut child_guard = SpawnedChildGuard::new(
-        spawn_command_retrying_busy(&mut tokio_cmd).await?,
+        spawn_detached_process(orbit_exe, socket_path).await?,
         socket_path.to_path_buf(),
     );
 

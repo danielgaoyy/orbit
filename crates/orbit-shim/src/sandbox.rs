@@ -2075,6 +2075,11 @@ mod tests {
             return Ok(());
         }
 
+        // Keep the workspace outside the macOS writable /tmp sandbox scope even when
+        // cargo is run with TMPDIR=/tmp.
+        #[cfg(target_os = "macos")]
+        let tmp = tempfile::tempdir_in("/private/var/tmp")?;
+        #[cfg(not(target_os = "macos"))]
         let tmp = tempfile::tempdir()?;
         let fake_orbit = tmp.path().join("orbit_home");
         let worktree = fake_orbit.join("worktrees/repo-1");
@@ -2104,8 +2109,7 @@ mod tests {
 
         // 1. Test KernelReadOnly tier (always supported when kernel_enforced is true):
         let home_dir = PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/tmp".into()));
-        let probe_claude_settings =
-            home_dir.join(".claude/orbit-btw-nonexistent-settings-probe.json");
+        let probe_claude_settings = home_dir.join(".claude/settings-orbit-btw-test-probe.json");
         let ro_cmd = SideSandboxCommand::prepare_with_tier(
             "/bin/sh".as_ref(),
             vec![
@@ -2117,7 +2121,8 @@ mod tests {
                      test ! -e '{}/mcp-token'; \
                      ! touch should_fail 2>/dev/null; \
                      ! touch '{}' 2>/dev/null; \
-                     echo ok > /tmp/scratch_ro && test \"$(cat /tmp/scratch_ro)\" = 'ok'; \
+                     scratch=$(mktemp /tmp/orbit-side-ro.XXXXXXXX); \
+                     echo ok > \"$scratch\"; test \"$(cat \"$scratch\")\" = 'ok'; rm \"$scratch\"; \
                      echo 'a\nb' | wc -l >/dev/null",
                     attachments.display(),
                     fake_orbit.display(),
@@ -2128,7 +2133,7 @@ mod tests {
             &spec,
             SideSandboxTier::KernelReadOnly,
         )?;
-        let ro_out = ro_cmd.command().output().await?;
+        let ro_out = ro_cmd.command().current_dir(&worktree).output().await?;
         assert!(
             ro_out.status.success(),
             "KernelReadOnly live test failed: stderr={}",
@@ -2137,7 +2142,7 @@ mod tests {
         assert!(!worktree.join("should_fail").exists());
         assert!(
             !probe_claude_settings.exists(),
-            "KernelReadOnly must NEVER allow planting new files in provider root directory"
+            "KernelReadOnly must not allow planting settings files in the provider directory"
         );
 
         // 2. Test KernelOverlay tier when supported (Linux bwrap >= 0.8):
@@ -2162,7 +2167,7 @@ mod tests {
                 &spec,
                 SideSandboxTier::KernelOverlay,
             )?;
-            let ov_out = ov_cmd.command().output().await?;
+            let ov_out = ov_cmd.command().current_dir(&worktree).output().await?;
             assert!(
                 ov_out.status.success(),
                 "KernelOverlay live test failed: stderr={}",

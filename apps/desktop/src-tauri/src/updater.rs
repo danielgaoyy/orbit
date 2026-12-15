@@ -2086,6 +2086,32 @@ function Get-MatchingDesktopProcesses {{
   }})
 }}
 
+function Invoke-WithOriginalPsModulePath {{
+  param([scriptblock]$Action)
+  $savedCoord = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  $savedPresent = [Environment]::GetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH_PRESENT', 'Process')
+  $savedOrig = [Environment]::GetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH', 'Process')
+  $hasMarker = ($savedPresent -eq '1') -or ($savedPresent -eq '0')
+  if ($hasMarker) {{
+    [Environment]::SetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH_PRESENT', $null, 'Process')
+    [Environment]::SetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH', $null, 'Process')
+    if ($savedPresent -eq '1') {{
+      [Environment]::SetEnvironmentVariable('PSModulePath', $savedOrig, 'Process')
+    }} else {{
+      [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')
+    }}
+  }}
+  try {{
+    return (& $Action)
+  }} finally {{
+    if ($hasMarker) {{
+      [Environment]::SetEnvironmentVariable('PSModulePath', $savedCoord, 'Process')
+      [Environment]::SetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH_PRESENT', $savedPresent, 'Process')
+      [Environment]::SetEnvironmentVariable('ORBIT_ORIG_PSMODULEPATH', $savedOrig, 'Process')
+    }}
+  }}
+}}
+
 function Relaunch-OrbitDesktop {{
   if (-not (Test-Path -LiteralPath $LaunchExe)) {{
     Write-Warning ("Cannot relaunch Orbit Desktop: executable missing at $LaunchExe")
@@ -2095,7 +2121,10 @@ function Relaunch-OrbitDesktop {{
     return $true
   }}
   try {{
-    $launched = Start-Process -FilePath $LaunchExe -PassThru
+    # Ensure Start-Process is resolved under the coordinator's isolated PSModulePath
+    # before temporarily restoring the original user PSModulePath for the relaunched app.
+    $null = Get-Command Start-Process -ErrorAction SilentlyContinue
+    $launched = Invoke-WithOriginalPsModulePath {{ Start-Process -FilePath $LaunchExe -PassThru }}
     if ($null -eq $launched) {{
       Write-Warning ("Failed to relaunch Orbit Desktop: Start-Process returned null for $LaunchExe")
       return $false
@@ -2358,14 +2387,20 @@ if ($exitCode -eq 0 -or $exitCode -eq 3010) {{
         $postLifecycle = Get-WindowsLifecycleStatus $dst
         if ($null -eq $postLifecycle) {{ $postLifecycle = $lifecycleStatus }}
         if (Test-HasOrbitSupervisorOrDaemon $dst $postLifecycle) {{
-          $prevEap = $ErrorActionPreference
-          try {{
-            $ErrorActionPreference = 'Continue'
-            $upOut = (& $dst --home $OrbitHome daemon up 2>&1 | ForEach-Object {{ "$_" }}) -join '; '
-            $upCode = $LASTEXITCODE
-          }} finally {{
-            $ErrorActionPreference = $prevEap
+          $null = Get-Command ForEach-Object -ErrorAction SilentlyContinue
+          $upRes = Invoke-WithOriginalPsModulePath {{
+            $prevEap = $ErrorActionPreference
+            try {{
+              $ErrorActionPreference = 'Continue'
+              $upOut = (& $dst --home $OrbitHome daemon up 2>&1 | ForEach-Object {{ "$_" }}) -join '; '
+              $upCode = $LASTEXITCODE
+            }} finally {{
+              $ErrorActionPreference = $prevEap
+            }}
+            [pscustomobject]@{{ Out = $upOut; Code = $upCode }}
           }}
+          $upOut = $upRes.Out
+          $upCode = $upRes.Code
           if ($upCode -ne 0) {{
             $warn = "orbit daemon up exited with code $upCode"
             if (-not [string]::IsNullOrWhiteSpace($upOut)) {{ $warn = "$warn ($upOut)" }}
@@ -2469,6 +2504,27 @@ fn record_installing_status(
         retired_sidecar_path,
         coordinator_pid,
     );
+}
+
+/// Preserve the parent process's original `PSModulePath` (including its absent state) in
+/// internal marker env vars so the isolated Windows PowerShell 5.1 update coordinator can
+/// restore it specifically when launching long-lived Orbit children (`orbit-desktop.exe`,
+/// `orbit.exe daemon up`) without letting PowerShell 7 entries break the coordinator itself.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn apply_windows_coordinator_orig_ps_module_path(
+    cmd: &mut Command,
+    orig_ps_module_path: Option<&std::ffi::OsStr>,
+) {
+    match orig_ps_module_path {
+        Some(orig) => {
+            cmd.env("ORBIT_ORIG_PSMODULEPATH_PRESENT", "1")
+                .env("ORBIT_ORIG_PSMODULEPATH", orig);
+        }
+        None => {
+            cmd.env("ORBIT_ORIG_PSMODULEPATH_PRESENT", "0")
+                .env_remove("ORBIT_ORIG_PSMODULEPATH");
+        }
+    }
 }
 
 async fn update_windows_installer_and_relaunch(
@@ -2575,6 +2631,10 @@ async fn update_windows_installer_and_relaunch(
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = orbit_client_core::windows_acl::powershell5_command();
+        apply_windows_coordinator_orig_ps_module_path(
+            &mut c,
+            std::env::var_os("PSModulePath").as_deref(),
+        );
         // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         c.creation_flags(0x0000_0200 | 0x0800_0000);
         c
@@ -5614,6 +5674,146 @@ if ($ok) {{ throw 'Expected Relaunch-OrbitDesktop to return $false on immediate 
                 out.status.success(),
                 "PowerShell Relaunch-OrbitDesktop test failed: {}",
                 String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_updater_preserves_original_ps_module_path_for_relaunched_children() {
+        let env_map = |cmd: &Command| -> std::collections::HashMap<String, Option<String>> {
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        let mut cmd_present = Command::new("powershell.exe");
+        apply_windows_coordinator_orig_ps_module_path(
+            &mut cmd_present,
+            Some(std::ffi::OsStr::new(r"D:\CustomModules;C:\ExtraModules")),
+        );
+        let present = env_map(&cmd_present);
+        assert_eq!(
+            present.get("ORBIT_ORIG_PSMODULEPATH_PRESENT"),
+            Some(&Some("1".to_string()))
+        );
+        assert_eq!(
+            present.get("ORBIT_ORIG_PSMODULEPATH"),
+            Some(&Some(r"D:\CustomModules;C:\ExtraModules".to_string()))
+        );
+
+        let mut cmd_absent = Command::new("powershell.exe");
+        apply_windows_coordinator_orig_ps_module_path(&mut cmd_absent, None);
+        let absent = env_map(&cmd_absent);
+        assert_eq!(
+            absent.get("ORBIT_ORIG_PSMODULEPATH_PRESENT"),
+            Some(&Some("0".to_string()))
+        );
+        assert_eq!(absent.get("ORBIT_ORIG_PSMODULEPATH"), Some(&None));
+
+        let script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
+            parent_pid: 4242,
+            installer_path: Path::new(r"C:\Temp\setup.exe"),
+            install_kind: WindowsInstallKind::Nsis,
+            inst_dir: Path::new(r"C:\Users\Alice\AppData\Local\Orbit"),
+            launch_exe: Path::new(r"C:\Users\Alice\AppData\Local\Orbit\orbit-desktop.exe"),
+            orbit_home: Path::new(r"C:\Users\Alice\.orbit"),
+            staging_dir: Path::new(r"C:\Temp\staging"),
+            state_file: Path::new(r"C:\Users\Alice\.orbit\desktop-update-state.json"),
+            retired_sidecar: None,
+            from_version: "0.15.30",
+            target_version: "0.15.32",
+        });
+        assert!(script.contains("function Invoke-WithOriginalPsModulePath"));
+        assert!(script.contains(
+            "Invoke-WithOriginalPsModulePath { Start-Process -FilePath $LaunchExe -PassThru }"
+        ));
+        assert!(script.contains("$upRes = Invoke-WithOriginalPsModulePath {"));
+        assert!(
+            script.contains(
+                r#"$upOut = (& $dst --home $OrbitHome daemon up 2>&1 | ForEach-Object { "$_" }) -join '; '"#
+            )
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let helper_end = script
+                .find("function Cleanup-StagingDir")
+                .expect("helper functions boundary");
+            let helpers = &script[..helper_end];
+            // Inspect the actual relaunched child's environment for BOTH present and absent
+            // original PSModulePath states, and confirm the coordinator's isolated PSModulePath
+            // is restored after relaunch while marker env vars never leak to the child.
+            let ps_test = format!(
+                r#"$ErrorActionPreference = 'Stop'
+{helpers}
+$LaunchExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$outFile = [IO.Path]::GetTempFileName()
+$script:matchingCalls = 0
+function Start-Process {{
+  param([string]$FilePath, [switch]$PassThru)
+  $arg = '/v:on /c "echo PS=[!PSModulePath!] PRESENT=[!ORBIT_ORIG_PSMODULEPATH_PRESENT!] ORIG=[!ORBIT_ORIG_PSMODULEPATH!]>"' + $outFile + '""'
+  $p = Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $arg -WindowStyle Hidden -PassThru
+  $null = $p.WaitForExit(10000)
+  return $p
+}}
+function Get-MatchingDesktopProcesses {{
+  $script:matchingCalls++
+  if ($script:matchingCalls -le 1) {{ return @() }}
+  return @([pscustomobject]@{{ ProcessId = 999999 }})
+}}
+try {{
+  $coordBefore = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  $ok = Relaunch-OrbitDesktop
+  if (-not $ok) {{ throw 'Relaunch-OrbitDesktop unexpectedly returned $false' }}
+  $coordAfter = [Environment]::GetEnvironmentVariable('PSModulePath', 'Process')
+  if ($coordAfter -ne $coordBefore) {{ throw "Coordinator PSModulePath drifted: '$coordAfter' vs '$coordBefore'" }}
+  $captured = ([IO.File]::ReadAllText($outFile)).Trim()
+  if ($captured -ne $env:ORBIT_TEST_EXPECTED_LINE) {{
+    throw "Child env mismatch: got '$captured', expected '$($env:ORBIT_TEST_EXPECTED_LINE)'"
+  }}
+}} finally {{
+  if (Test-Path -LiteralPath $outFile) {{ Remove-Item -Force -LiteralPath $outFile }}
+}}
+"#
+            );
+
+            // Case 1: Original PSModulePath was present with custom modules.
+            let mut c1 = orbit_client_core::windows_acl::powershell5_command();
+            apply_windows_coordinator_orig_ps_module_path(
+                &mut c1,
+                Some(std::ffi::OsStr::new(r"D:\CustomUserModules;E:\TeamModules")),
+            );
+            let out1 = c1
+                .env(
+                    "ORBIT_TEST_EXPECTED_LINE",
+                    r"PS=[D:\CustomUserModules;E:\TeamModules] PRESENT=[] ORIG=[]",
+                )
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
+                .output()
+                .expect("run relaunch env test (present)");
+            assert!(
+                out1.status.success(),
+                "Relaunch child env test (present) failed: {}",
+                String::from_utf8_lossy(&out1.stderr)
+            );
+
+            // Case 2: Original PSModulePath was absent.
+            let mut c2 = orbit_client_core::windows_acl::powershell5_command();
+            apply_windows_coordinator_orig_ps_module_path(&mut c2, None);
+            let out2 = c2
+                .env("ORBIT_TEST_EXPECTED_LINE", "PS=[] PRESENT=[] ORIG=[]")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_test])
+                .output()
+                .expect("run relaunch env test (absent)");
+            assert!(
+                out2.status.success(),
+                "Relaunch child env test (absent) failed: {}",
+                String::from_utf8_lossy(&out2.stderr)
             );
         }
     }

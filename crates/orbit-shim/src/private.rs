@@ -124,9 +124,9 @@ fn retry_replace(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> 
 }
 
 /// Returns `<system_root>\System32\WindowsPowerShell\v1.0\Modules` so internal Windows
-/// PowerShell 5.1 subprocesses never inherit PowerShell 7 (`pwsh`) or user-writable module
-/// directories via `PSModulePath` (which breaks module auto-loading with
-/// `CouldNotAutoloadMatchingModule` for `Get-Acl` / `Microsoft.PowerShell.Security`).
+/// PowerShell 5.1 subprocesses do not inherit PowerShell 7 (`pwsh`) `PSModulePath` entries
+/// (which break module auto-loading with `CouldNotAutoloadMatchingModule` for `Get-Acl` /
+/// `Microsoft.PowerShell.Security`).
 pub fn windows_powershell5_modules_dir(system_root: &Path) -> PathBuf {
     system_root
         .join("System32")
@@ -290,7 +290,8 @@ mod tests {
             r"C:\Program Files\PowerShell\7\Modules",
             windows_powershell5_modules_dir(&root).display()
         );
-        // Negative control: raw Windows PowerShell 5.1 inheriting poisoned PSModulePath fails Get-Acl.
+        // Negative control: raw Windows PowerShell 5.1 inheriting poisoned PSModulePath fails
+        // Get-Acl with a module-loading error.
         let raw = std::process::Command::new(
             root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         )
@@ -303,9 +304,15 @@ mod tests {
             "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH",
         ])
         .output()?;
+        let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
         assert!(
-            !raw.status.success(),
-            "expected raw unisolated powershell.exe to fail under poisoned PSModulePath"
+            !raw.status.success()
+                && (raw_stderr.contains("microsoft.powershell.security")
+                    || raw_stderr.contains("couldnotautoloadmatchingmodule")
+                    || raw_stderr.contains("powershellversion")),
+            "expected raw unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
+            raw.status,
+            String::from_utf8_lossy(&raw.stderr)
         );
 
         let exe = std::env::current_exe()?;

@@ -1226,7 +1226,14 @@ fn relay_save_succeeds_with_poisoned_pwsh7_psmodulepath() -> std::io::Result<()>
         return Ok(());
     }
 
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let base = std::env::temp_dir().join(rand_hex_256());
+    let _cleanup = CleanupDir(base.clone());
     let fake_modules = base.join("fake_ps7_modules");
     let fake_sec = fake_modules.join("Microsoft.PowerShell.Security");
     let relay_dir = base.join("relay-home");
@@ -1246,6 +1253,29 @@ fn relay_save_succeeds_with_poisoned_pwsh7_psmodulepath() -> std::io::Result<()>
         root.join(r"System32\WindowsPowerShell\v1.0\Modules")
             .display()
     );
+    let probe = base.join("probe.txt");
+    std::fs::write(&probe, b"ok")?;
+    let raw =
+        std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .env("PSModulePath", &poisoned)
+            .env("ORBIT_TEST_PATH", &probe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH",
+            ])
+            .output()?;
+    let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
+    assert!(
+        !raw.status.success()
+            && (raw_stderr.contains("microsoft.powershell.security")
+                || raw_stderr.contains("couldnotautoloadmatchingmodule")
+                || raw_stderr.contains("powershellversion")),
+        "expected unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
+        raw.status,
+        String::from_utf8_lossy(&raw.stderr)
+    );
     let exe = std::env::current_exe()?;
     let child = std::process::Command::new(exe)
         .args([
@@ -1256,7 +1286,6 @@ fn relay_save_succeeds_with_poisoned_pwsh7_psmodulepath() -> std::io::Result<()>
         .env(DIR_ENV, &relay_dir)
         .env("PSModulePath", &poisoned)
         .output()?;
-    let _ = std::fs::remove_dir_all(&base);
     let stdout = String::from_utf8_lossy(&child.stdout);
     let stderr = String::from_utf8_lossy(&child.stderr);
     assert!(

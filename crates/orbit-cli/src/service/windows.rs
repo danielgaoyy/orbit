@@ -1068,6 +1068,28 @@ Probe $cmd $sid $local scm-migrate
             r"C:\Program Files\PowerShell\7\Modules",
             tool(r"WindowsPowerShell\v1.0\Modules").display()
         );
+        // Negative control: unisolated powershell.exe inheriting poisoned PSModulePath fails Get-Acl.
+        let mut raw_cmd = powershell5_cmd();
+        let raw = raw_cmd
+            .env("PSModulePath", &poisoned)
+            .env("CHECK_PATH", &target)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:CHECK_PATH",
+            ])
+            .output()?;
+        let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
+        anyhow::ensure!(
+            !raw.status.success()
+                && (raw_stderr.contains("microsoft.powershell.security")
+                    || raw_stderr.contains("couldnotautoloadmatchingmodule")
+                    || raw_stderr.contains("powershellversion")),
+            "expected unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
+            raw.status,
+            String::from_utf8_lossy(&raw.stderr)
+        );
         let exe = std::env::current_exe()?;
         let child = headless_cmd(exe)
             .args([

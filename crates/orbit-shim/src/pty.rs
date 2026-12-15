@@ -355,6 +355,9 @@ pub(crate) fn strip_inherited_ps_module_path_if_ps5(cmd: &mut CommandBuilder, pr
     if !crate::private::is_windows_powershell5_program(program) {
         return;
     }
+    // Direct `env_remove("PSModulePath")` handles non-UTF-8 values and Windows case-insensitive
+    // keys inside `portable-pty`; also remove any differently cased keys for cross-platform tests.
+    cmd.env_remove("PSModulePath");
     let keys: Vec<_> = cmd
         .iter_full_env_as_str()
         .filter(|(k, _)| k.eq_ignore_ascii_case("PSModulePath"))

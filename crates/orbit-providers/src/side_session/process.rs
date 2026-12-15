@@ -178,6 +178,26 @@ pub(super) fn build_wrapped_side_command(
     side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
     forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
 ) -> Result<(Command, Option<orbit_shim::sandbox::SideSandboxGuard>), String> {
+    build_wrapped_side_command_for_os(
+        executable,
+        args,
+        cwd,
+        extra_env,
+        side_sandbox,
+        forced_tier,
+        cfg!(windows),
+    )
+}
+
+fn build_wrapped_side_command_for_os(
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    extra_env: &HashMap<String, String>,
+    side_sandbox: Option<&orbit_shim::sandbox::SideSandboxSpec>,
+    forced_tier: Option<orbit_shim::sandbox::SideSandboxTier>,
+    is_windows: bool,
+) -> Result<(Command, Option<orbit_shim::sandbox::SideSandboxGuard>), String> {
     let launch = crate::resolve_executable_for_launch(executable);
     let final_args = launch.build_checked_args(args)?;
     if let Some(spec) = side_sandbox {
@@ -199,6 +219,7 @@ pub(super) fn build_wrapped_side_command(
         let mut cmd = crate::headless_tokio_command(Path::new(&plan.program));
         cmd.args(&plan.args);
         configure_side_command_stdio(&mut cmd, cwd);
+        crate::apply_windows_ps5_env_isolation(&mut cmd, launch.program.as_os_str(), is_windows);
         if !extra_env.is_empty() {
             cmd.envs(extra_env);
         }
@@ -208,9 +229,118 @@ pub(super) fn build_wrapped_side_command(
         let mut cmd = crate::headless_tokio_command(&launch.program);
         cmd.args(&final_args);
         configure_side_command_stdio(&mut cmd, cwd);
+        crate::apply_windows_ps5_env_isolation(&mut cmd, launch.program.as_os_str(), is_windows);
         if !extra_env.is_empty() {
             cmd.envs(extra_env);
         }
         Ok((cmd, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ps_module_path_entry(cmd: &Command) -> Option<Option<String>> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PSModulePath"))
+            .map(|(_, v)| v.map(|val| val.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn wrapped_side_command_isolates_ps5_for_unsandboxed_sandboxed_and_preserves_overrides() {
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("orbit-side-ps5-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let _cleanup = CleanupDir(dir.clone());
+        let ps5 = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        let empty = HashMap::new();
+
+        // 1. Unsandboxed direct powershell.exe removes inherited PSModulePath.
+        let (unsandboxed_ps5, _) =
+            build_wrapped_side_command_for_os(ps5, &[], &dir, &empty, None, None, true)
+                .expect("unsandboxed ps5");
+        assert_eq!(ps_module_path_entry(&unsandboxed_ps5), Some(None));
+
+        // 2. Unsandboxed explicit override wins over removal.
+        let mut override_env = HashMap::new();
+        override_env.insert("PSModulePath".to_string(), r"D:\SideOverride".to_string());
+        let (overridden_ps5, _) =
+            build_wrapped_side_command_for_os(ps5, &[], &dir, &override_env, None, None, true)
+                .expect("overridden ps5");
+        assert_eq!(
+            ps_module_path_entry(&overridden_ps5),
+            Some(Some(r"D:\SideOverride".to_string()))
+        );
+
+        // 3. Unsandboxed pwsh.exe preserves inherited PSModulePath.
+        let (unsandboxed_pwsh, _) =
+            build_wrapped_side_command_for_os(pwsh, &[], &dir, &empty, None, None, true)
+                .expect("unsandboxed pwsh");
+        assert_eq!(ps_module_path_entry(&unsandboxed_pwsh), None);
+
+        // 4. Sandboxed launch also isolates powershell.exe and preserves explicit overrides.
+        let spec = orbit_shim::sandbox::SideSandboxSpec {
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            cwd: dir.clone(),
+            extra_dirs: Vec::new(),
+            orbit_home: dir.clone(),
+            ro_expose_files: Vec::new(),
+            allow_network: true,
+            extra_denied_read_paths: Vec::new(),
+            proxy_url: None,
+            bridge_socket: None,
+            bridge_exe: None,
+        };
+        let (sandboxed_ps5, _guard) = build_wrapped_side_command_for_os(
+            ps5,
+            &[],
+            &dir,
+            &empty,
+            Some(&spec),
+            Some(orbit_shim::sandbox::SideSandboxTier::None),
+            true,
+        )
+        .expect("sandboxed ps5");
+        assert_eq!(ps_module_path_entry(&sandboxed_ps5), Some(None));
+
+        let (sandboxed_override, _guard2) = build_wrapped_side_command_for_os(
+            ps5,
+            &[],
+            &dir,
+            &override_env,
+            Some(&spec),
+            Some(orbit_shim::sandbox::SideSandboxTier::None),
+            true,
+        )
+        .expect("sandboxed override");
+        assert_eq!(
+            ps_module_path_entry(&sandboxed_override),
+            Some(Some(r"D:\SideOverride".to_string()))
+        );
+
+        let (sandboxed_pwsh, _guard3) = build_wrapped_side_command_for_os(
+            pwsh,
+            &[],
+            &dir,
+            &empty,
+            Some(&spec),
+            Some(orbit_shim::sandbox::SideSandboxTier::None),
+            true,
+        )
+        .expect("sandboxed pwsh");
+        assert_eq!(ps_module_path_entry(&sandboxed_pwsh), None);
     }
 }

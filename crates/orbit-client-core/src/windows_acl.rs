@@ -20,8 +20,9 @@ fn system_tool(name: &str) -> Command {
     command
 }
 
-/// Build a headless Windows PowerShell 5.1 (`powershell.exe`) command isolated from any
-/// inherited PowerShell 7 (`pwsh`) or user-writable `PSModulePath` entries.
+/// Build a headless Windows PowerShell 5.1 (`powershell.exe`) command that overrides
+/// `PSModulePath` to `%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules` so inherited
+/// PowerShell 7 (`pwsh`) entries cannot poison module auto-loading.
 pub fn powershell5_command() -> Command {
     let root = system_root();
     let mut command = Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
@@ -237,7 +238,14 @@ mod tests {
             return Ok(());
         }
 
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let _cleanup = CleanupDir(dir.clone());
         let fake_modules = dir.join("fake_ps7_modules");
         let fake_sec = fake_modules.join("Microsoft.PowerShell.Security");
         let home = dir.join("orbit-home");
@@ -259,7 +267,8 @@ mod tests {
                 .display()
         );
 
-        // Negative control: raw Windows PowerShell 5.1 inheriting poisoned PSModulePath fails Get-Acl.
+        // Negative control: raw Windows PowerShell 5.1 inheriting poisoned PSModulePath fails
+        // Get-Acl with a module-loading error.
         let raw = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
             .env("PSModulePath", &poisoned)
             .env("ORBIT_TEST_PATH", &pairing)
@@ -270,9 +279,15 @@ mod tests {
                 "$ErrorActionPreference='Stop'; $null = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH",
             ])
             .output()?;
+        let raw_stderr = String::from_utf8_lossy(&raw.stderr).to_ascii_lowercase();
         assert!(
-            !raw.status.success(),
-            "expected raw unisolated powershell.exe to fail under poisoned PSModulePath"
+            !raw.status.success()
+                && (raw_stderr.contains("microsoft.powershell.security")
+                    || raw_stderr.contains("couldnotautoloadmatchingmodule")
+                    || raw_stderr.contains("powershellversion")),
+            "expected raw unisolated powershell.exe to fail module auto-load under poisoned PSModulePath; status={:?}, stderr={}",
+            raw.status,
+            String::from_utf8_lossy(&raw.stderr)
         );
 
         let exe = std::env::current_exe()?;
@@ -285,7 +300,6 @@ mod tests {
             .env(HOME_ENV, &home)
             .env("PSModulePath", &poisoned)
             .output()?;
-        let _ = fs::remove_dir_all(&dir);
         let stdout = String::from_utf8_lossy(&child.stdout);
         let stderr = String::from_utf8_lossy(&child.stderr);
         assert!(

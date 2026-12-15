@@ -984,6 +984,206 @@ Claude Code 驱动的 PR #276 于 2026-12-15 13:45 UTC 合入 `main` 的 `113810
 
 同步 Harmony 模型选择修复（#278）、媒体预览（#275）和异步编排通知更新（#277），合入无冲突。这些更新未触及 Provider crate。检查了全仓、CLI 和 daemon 的新增媒体依赖，以及 `HostInfo.supports_media_preview` 在旧对端缺失时的默认值和 Core 入站消费路径。Codex 体积对照的两个构建均早于此次依赖更新。上游其他源码的逐行区间仍待登记。
 
+## 接手批次四十七 · Pi 模型列表和思考档位
+
+把备用列表、实时列表解析与探测移入 `pi/catalog.rs`，保留原有公开函数。备用列表和实时列表复用默认模型与思考档位定义。为既有表格测试补充断言，核对默认模型一致，支持思考的模型使用同一档位列表。保留表格中的模型顺序、同名标签区分和八秒失败回退。启动参数与运行时设置共用既有的思考级别映射。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 220–540、3509–3609、4921–4937 | 实时与备用列表、启动参数、设置确认与测试 |
+| `crates/orbit-providers/src/lib.rs` | `403a198dd33f82d0e48a03cab56db31f3983a281` | 750–811 | Provider 发现与 Pi 模型探测入口 |
+| `crates/orbit-providers/src/pi/catalog.rs` | `f19e7b190766871bb58428536fa867aa2cb9dd87` | 1–252 | 核对迁移和定义复用 |
+
+Pi 入口由 4,937 行降至 4,682 行。全套 Provider 库四线程 301 项及全目标严格 Clippy 通过，包括曾出现启动超时的 Pi 自动压缩测试。下一批审阅用量、启动与恢复等 actor 路径。
+
+## 接手批次四十八 · Pi 回合用量
+
+将消息用量解析、逐步累计和回合内外的用量事件移到 `pi/usage.rs`。保留兼容字段、最后一次调用的上下文占用、完整成本覆盖的判定，以及历史回放跳过重新计量的条件。核对回合完成时用量先于投递结算发送，挂起的实时回合恢复原累计值。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 616–906、2976–3019、3085–3138、4829–4919 | 流式片段恢复、消息用量、计量顺序与费用断言 |
+| `crates/orbit-providers/src/pi/usage.rs` | `ca8c7344484d4594ae7378eb5e68b65e526fbcca` | 1–266 | 模块迁移、消息入口和既有断言 |
+
+Pi 入口由 4,682 行降至 4,435 行。Provider 库四线程 301 项及全目标严格 Clippy 通过。
+
+## 接手批次四十九 · Pi 启动与握手
+
+将 Pi 的启动参数、shim 连接、MCP 配置生命周期、`get_state` 握手移入 `pi/launch.rs`。对照恢复失败的调用路径，确认旧 shim 退出、序号复位、新会话准备和交接上下文注入保持原顺序。对照启动清理调用，确认只清理由快照选出的失效配置。移入文件的生产逻辑经逐字比较，差异限于模块边界和可见性。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1–220、464–615、913–1055、1585–1750、3748–3787、4555–4706 | 配置和回收、启动参数、握手、恢复及测试 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `f084fede80096f2199de47eddb663432968f8ce5` | 1641–1677 | 启动快照、存活会话保护及回收 |
+| `crates/orbit-providers/src/pi/launch.rs` | `6fa402d3bb91cc5136ea534d652e6db243cce189` | 1–503 | 核对迁移内容 |
+
+Pi 入口由 4,435 行降至 3,955 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十 · Pi 工具详情
+
+将工具结果预览和时间线详情映射移入 `pi/tools.rs`，并迁移文件行范围和整数溢出的现有测试。核对工具开始、更新和结束帧沿用同一映射及缓存，受管任务和文件差异仍调用共享实现。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1080–1300、3020–3084 | 结果预览、工具详情、事件顺序及缓存 |
+| `crates/orbit-providers/src/pi.rs` | `02089e6a727a1b4d935a0fbdf095a0790d7bb513` | 2828–2873 | 文件行范围和整数溢出测试 |
+| `crates/orbit-providers/src/pi/tools.rs` | `7b6797acc1890544409375c5cf1c79eb276a8b08` | 1–277 | 核对迁移后的映射和测试 |
+
+Pi 入口由 3,955 行降至 3,690 行。映射函数经逐字比较，改动限于可见性。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十一 · Pi 运行时设置
+
+将模型、思考档位的请求和 RPC 确认移到 `pi/settings.rs`。提交路径直接使用 actor 中的命令编号、当前 Provider 和待确认批次，省去逐一传递这些状态的包装函数。保留设置请求的回执门控、无请求 ID 的兼容响应和重连后的确认重试。提示词与压缩失败的处理仍由原调用点执行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `f5103dbd94879506002961e050d887f87183302d` | 268–298、462–485、792–801、882–889、1264–1282、1700–1810、2412–2510、2718–2723、2920–2929 | 派发门控、设置请求、在线与重连确认、现有测试 |
+| `crates/orbit-providers/src/pi/settings.rs` | `70defb38e178d98555ef9cf8eddc8ad89ed35317` | 1–230 | 请求和响应拆分及状态归属 |
+
+Pi 入口由 3,690 行降至 3,452 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。测试覆盖配置回包缺少 ID 以及模型、Provider 和思考档位的实际 RPC 参数。
+
+## Codex 驱动合入与 v0.15.28 同步
+
+PR #280 的九项适用检查通过，Android 和两项 iOS 检查按改动范围跳过。首次编排 E2E 的空闲清理场景失败，同一提交 `41c6aae1` 的单任务重跑通过。PR 已合入 `f8f04bf9`，主线文件树与合并前预演的 `a569d78d99a66effc26463d9bc33eab5fc8c4945` 一致。Pi 分支从此合入点继续。
+
+逐行检查 `74f637bc..b2dd2455` 的差异，确认该发行提交新增 13 行发行说明，其余 17 个文件仅调整 0.15.28 的版本和构建号。
+
+| 文件 | 旧 Blob 与实读删除行 | 新 Blob 与实读新增行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `29a07ab71e35299724332617e1f337a1931f1a2d` · 无 | `556922fc60f3131b7b4de130c044ab7b47aaa6e2` · 13–25 |
+| `Cargo.lock` | `59f5537f4fb9c2093265fdf8d9e84b7ece7b2f8d` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 | `c846232fd1aa1dd6b56f0c879c8e3fb15f480fa9` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 |
+| `Cargo.toml` | `837dbeb09465051cfbfec81a5bfa84c29a3b5334` · 24 | `c927a2ce38c2dec1e4a640b9809096efd3aa9b83` · 24 |
+| `apps/android/app/build.gradle.kts` | `6b90f61717876376ec308fa960487060fdfb75ee` · 49–50 | `d6b6fe6722e7d4b0dab9b224c214716f6df449c8` · 49–50 |
+| `apps/desktop/package-lock.json` | `0730ee81fa16d331179346820cfb48fd8755e0ec` · 3、9 | `130549dd3e5705970c5ede5f3d94b21c0f863919` · 3、9 |
+| `apps/desktop/package.json` | `8779fde8b8bf91e58d57173f9f20c725e60fa92b` · 4 | `11d0813aa12adf8e7ec109b462f1680e670a366d` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `19910bcbf5757f419cf2133a7263aadf78886900` · 60、194、196 | `79a0a91d0c546202f4d647e1be33f2bf25cfd857` · 60、194、196 |
+| `apps/desktop/src-tauri/Cargo.lock` | `6f9c191ba382a049073df5f00501fe69b7e1df33` · 3250、3279、3300、3328、3340、3361、3378、3394 | `ca1346bfec40e43db3fdb0c1b2e842a7cd13f08c` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `7f01fad926ab27b582ed422d80e0765f057fa55c` · 3 | `701872679d537d49054a4e4b34a333b4d20d70fa` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `142aa3e85ce40388dcad40fe01672dbfeea6242d` · 4 | `a95b60fa50fb2851f90e4708450d183bd82ef83c` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `a2bb3ef33659175d726c8f6710777b3085761a6f` · 49 | `0630782c54dc851797902f0cfcffa33e6e79ee38` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `aca06e01cbc4e195ca1c5b85b30f690ee9615258` · 783 | `631d9ebd6ee2033c1fe43a560489855452cab0c1` · 783 |
+| `apps/docs/package-lock.json` | `2ba02a34f3bcbb98df44c416b4a8d42b9bf5ddb4` · 3、9 | `2de7628acbff51859396f9c74a7e038029b65487` · 3、9 |
+| `apps/docs/package.json` | `083555538242676d49b85037139b4065789466df` · 4 | `f2ff023faf653380e6642ecc3a4aab6719249496` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `1cb49f5f9173d7776c0ac88b7bc42d2233498681` · 3 | `ab0336cec01327ace8d466b4b84f7cec9b94fee0` · 3 |
+| `apps/harmony/AppScope/app.json5` | `c31f2471119a8025589983a93009c0f814086c09` · 5–6 | `525cf9a96856c523a772f5d1e28459cb41a83a58` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `183b49284a20fa29b27005dcc596d3988c44e2fd` · 10562 | `36924bdcf98041e91c25747a7a29e012f9981e38` · 10562 |
+| `apps/ios/project.yml` | `74458349ebd420c6c67d63540b7dfe9898904321` · 13–14 | `bb1974df05e6f74f5c27de178bb1b654c9ffb4f3` · 13–14 |
+
+## 接手批次五十二 · Pi 流式消息与重连片段
+
+将文本、思考片段和持久化片段恢复放入 `pi/stream.rs`。片段 ID 由同一函数分配，每个增量帧省去一次预先复制回合标识。恢复时保留起始帧之后的延迟装载，以及来源不明确的片段的协调路径。最终消息仍先于用量事件发出。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `760dcc22683be71ba4910a3c92fe6c4166452015` | 46–155、205–221、614–661、1732–1779、1983–2105、2816–2857 | 流式状态、恢复、文本回退、增量解析及重连续接断言 |
+| `crates/orbit-providers/src/pi/stream.rs` | `f7cf04ae377a43dbdd465158c86d357efff63e80` | 1–305 | 迁移后的流式片段处理与 ID 分配 |
+
+Pi 入口由 3,452 行降至 3,159 行。在 v0.15.28 上 Provider 库四线程 301 项和全目标严格 Clippy 通过。重连续接测试检查旧片段未重复输出、后续片段 ID 和文本准确以及游标向前推进。
+
+## 接手批次五十三 · Pi 扩展交互
+
+将扩展通知、确认对话框、提问及恢复逻辑集中到 `pi/extension_ui.rs`。确认请求仍先登记持久化路由再通知客户端。写入失败时保留待处理请求以便重试，成功后用原始帧序号记录确认，再发出交付回执与状态更新。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `ab698d9d94d9d0b04c2f4dc694e0501d44a20736` | 49–63、97–134、527–559、1025–1058、1095–1220、1692–1709、1796–1980 | 挂起请求、启动恢复、取消、决策、通知与交付 |
+| `crates/orbit-providers/src/driver/types.rs` | `88e4492ff72c95901093988348b69727528d6310` | 276–290、617–639 | 持久化路由与回执类型 |
+| `crates/orbit-providers/src/driver/receipts.rs` | `1e400e6e9ea694664c0ff91a745338927d522588` | 10–91 | 已确认请求的序号匹配及 shim 写入回执 |
+| `crates/orbit-providers/src/pi/extension_ui.rs` | `9962e27103039b0343b75dc2d7930f16387687e0` | 1–374 | 请求、决策、恢复与状态更新的迁移 |
+
+Pi 入口由 3,159 行降至 2,819 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十四 · Pi 驱动测试
+
+将七项驱动测试与夹具迁至 `pi/tests.rs`。对照迁移前后的断言和脚本内容，差异限于导入、平台条件与格式。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `b273a2d2e06ee4e69cc5329c3367ada91f63ea56` | 1641–1790、2183–2224、2546–2698 | 测试夹具、启动配置、重连断言和 MCP 清理 |
+| `crates/orbit-providers/src/pi/tests.rs` | `783b71ee482e79c8f8c7d606d77a6609f765a604` | 1–25 | 测试导入、平台条件和脚本夹具 |
+
+Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 全目标严格 Clippy 通过。
+
+## 接手批次五十五 · Pi 命令与排队优先级
+
+将 RPC 命令处理迁入 `pi/commands.rs`。普通排队、被扩展请求阻塞的插话、中断替换共用一次入队，排队回执和实际入队都采用 `deferred_priority_for`。保留未确认写入的独立排队路径、即时插话的原回合归属、取消对话和中断失败的先后顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `b273a2d2e06ee4e69cc5329c3367ada91f63ea56` | 59–279、639–1102 | 交接上下文、命令构造、队列、控制回执 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 42–70、424–526 | 优先级、去重、即时插话、队列和回执 |
+| `crates/orbit-providers/src/driver/runtime.rs` | `3bb2142f5e7078b13fbefd973ef38ccc79a9e056` | 290–328 | 先激活、再运行、最后通知交付 |
+| `crates/orbit-providers/src/driver/types.rs` | `88e4492ff72c95901093988348b69727528d6310` | 860–895 | 激活事件与帧边界 |
+| `crates/orbit-providers/src/pi/commands.rs` | `85320b986de55e4cdab16a7189f41d597c79d81d` | 1–462 | 迁移与合并后的命令处理 |
+| `crates/orbit-providers/src/pi/tests.rs` | `7386f999c7965170be499adce8e3607013f27413` | 1–22 | 命令夹具和导入 |
+
+入口由 1,642 行降至 1,141 行。以是否有活动回合、是否有待处理扩展请求、三种发送行为和两类来源枚举 24 种组合，新旧分支的调度结果一致。迁移和合并分支后分别通过 Provider 四线程 301 项和全目标严格 Clippy。
+
+## 接手批次五十六 · Pi 入站事件与重连回放
+
+将帧归属、历史回合切换和 Pi 事件路由迁入 `pi/frames.rs`。共用压缩成功后的通知和上下文清零。工具启动、进度、收尾在 `pi/tools.rs` 共用解析和事件发送，仍在启动时结束上一个文本片段，完成时从缓存取走详情。保留回放期的用量隔离、前台回合恢复、队列等待和退出时冲刷帧边界的顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `145b21541d258879c4aa9e54401e4512ac08f7c9` | 1–604 | 状态、恢复、启动失败回退、优先处理回放与重试定时器 |
+| `crates/orbit-providers/src/pi.rs` | `e3128939086a7bc9f52d255b9983c7dad5da6b57` | 1106–1642 | 迁移前的入站处理 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 896–950 | 未确认写入的帧归属，回放队列持有原始行 |
+| `crates/orbit-providers/src/pi/frames.rs` | `d5bd933e79d3a8c7ecafa263e1e09dc941093a4b` | 1–475 | 回放、控制回执、流式事件、结算和压缩 |
+| `crates/orbit-providers/src/pi/tools.rs` | `51f5f56ddf7f4acfb1d04e2bec0e23d419391d38` | 1–70 | 工具缓存更新与终态发送 |
+
+入口由 1,141 行降至 596 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## Pi 驱动模块复核
+
+核对 `f8f04bf9` 的 `pi.rs`。批次四十七至五十六在原始文件直接读过 2,000 行。用 Python `difflib.SequenceMatcher(autojunk=False)` 去掉行首缩进后，按连续至少 4 行的相同块，将各批实读区间和下表的完整测试文件映射回原文件。另有 2,918 行已在迁移前后的对应代码中读过。余下 19 行逐行补读，重点核对中断前的扩展请求取消和压缩通知计数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi/tests.rs` | `05bae1d78da989dc6960a70ece47f61ccfe01f32` | 1–1179 | 启动参数、流式思考与工具、配置确认、重连游标、投递顺序、MCP 配置清理与压缩通知 |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1317、1362–1363、1557、1989–1990、2188、3341、3610–3616、3699、4796–4798 | 补齐所有未映射行 |
+| `crates/orbit-providers/src/pi.rs` | `26300071f39ef94bcfe02cc5dc3fbdc8f50eadaa` | 1–53、84–85、240–257 | 核对最终导入和模块声明，确认异常退出前先结束消息，复查测试用入口 |
+| `crates/orbit-providers/src/pi/tools.rs` | `51f5f56ddf7f4acfb1d04e2bec0e23d419391d38` | 94 | 工具详情映射仅在模块内使用 |
+
+对照整份差异，`d5fd60e9` 的 `crates/orbit-providers/src/pi.rs`（`2eeaccad5e135fc9a4fac301fb683cff447904cb`）到 `f8f04bf9` 只新增第 809–810、826、4866–4867、4875–4876 行的用量字段与断言。结合上述映射，原始基线中 Pi 驱动覆盖 1/1 文件、4,930/4,930 行，模块起点覆盖 4,937/4,937 行。最终入口相对批次五十六已读的前 604 行仅调整导入、模块声明和退出函数内联。工具文件后半段相对批次五十的已读实现只缩小了函数可见性。
+
+按 `wc -l` 统计 `pi.rs` 和 `pi/*.rs`，入口由 4,937 行变为 596 行，模块合计 4,970 行（+33）。两侧均将 Unix 专用的 18 行测试入口、测试模块声明和测试正文计入测试，测试由 1,347 行变为 1,372 行（+25），其余代码由 3,590 行变为 3,598 行（+8）。共用队列优先级判断、工具事件组装和压缩成功后的通知路径，未增加运行时依赖。原有十项 Pi 测试全部保留，含之前出现过启动超时的自动压缩测试。
+
+### Linux CLI 对照
+
+同一 Linux x86_64 主机、Rust 1.100.1、v0.15.28，分别在 `f8f04bf9` 和 `968d7818` 执行 `cargo build --locked --release -p orbit-cli`。以 `wc -c`、`gzip -n -9 -c` 和 `sha256sum` 统计。临时文件系统空间不足中断了首次候选构建和整仓测试编译。迁移缓存并限制构建并发后候选构建通过，独立数据目录下的候选版 `orbit doctor` 正常退出。
+
+| 提交 | 二进制字节 | gzip 字节 | 二进制 SHA-256 |
+| --- | ---: | ---: | --- |
+| `f8f04bf9` | 54,981,664 | 18,931,839 | `da1b6a5700d14f3d5064a770b0d8fe60b6c414e73e49ad18a5db30f33571431d` |
+| `968d7818` | 54,981,440 | 18,929,506 | `c1fc7f565951f743d29a2facb1e029138e1a9a097e6a62ec1c7dac809965f879` |
+
+可执行文件减少 224 字节，压缩后减少 2,333 字节。这次测量仅涵盖 Linux CLI，实际会话的内存、延迟和实机能耗待测。
+
+## 上游同步 · v0.15.29
+
+`02f7d0da` 合入 `7ddc77b3`。逐行复核 `f8f04bf9..7ddc77b3` 的差异。发行说明补入子代理异步唤醒和 Codex 驱动调整，另 17 个文件仅同步版本和构建号。
+
+| 文件 | 旧 Blob 与实读删除行 | 新 Blob 与实读新增行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `556922fc60f3131b7b4de130c044ab7b47aaa6e2` · 无 | `1608998bd7936940fef429e5a2136b653b4da4d2` · 13–22 |
+| `Cargo.lock` | `c846232fd1aa1dd6b56f0c879c8e3fb15f480fa9` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 | `94f8dfe0e081c44a413faae031ef4fb3618d4973` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 |
+| `Cargo.toml` | `c927a2ce38c2dec1e4a640b9809096efd3aa9b83` · 24 | `81369571c1a00930874822c38b23320af23b604d` · 24 |
+| `apps/android/app/build.gradle.kts` | `d6b6fe6722e7d4b0dab9b224c214716f6df449c8` · 49–50 | `5484584de86f913a0c29476746145b40c9238519` · 49–50 |
+| `apps/desktop/package-lock.json` | `130549dd3e5705970c5ede5f3d94b21c0f863919` · 3、9 | `233fbfe49415ee8e79600e7cffd9cfad92a64e42` · 3、9 |
+| `apps/desktop/package.json` | `11d0813aa12adf8e7ec109b462f1680e670a366d` · 4 | `c32d98efb0e28cb9afbb1612771e6ca69c76fb0f` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `79a0a91d0c546202f4d647e1be33f2bf25cfd857` · 60、194、196 | `bfc107fd0fc45d6193834d73951a967df9259085` · 60、194、196 |
+| `apps/desktop/src-tauri/Cargo.lock` | `ca1346bfec40e43db3fdb0c1b2e842a7cd13f08c` · 3250、3279、3300、3328、3340、3361、3378、3394 | `9bf2bfb1465399fe0b2e78adaaca187a1d4b9e7c` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `701872679d537d49054a4e4b34a333b4d20d70fa` · 3 | `f07cd032b12e931e87aa190ac0028d2616b8977b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `a95b60fa50fb2851f90e4708450d183bd82ef83c` · 4 | `bcce8d712d33f1b5b6514cd2886609d62bc2dd84` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `0630782c54dc851797902f0cfcffa33e6e79ee38` · 49 | `596163ffb43ec7ef186134bea082d7e1007468c5` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `631d9ebd6ee2033c1fe43a560489855452cab0c1` · 783 | `e56caf5ba71913e41b42497a9ef97b4523841b3b` · 783 |
+| `apps/docs/package-lock.json` | `2de7628acbff51859396f9c74a7e038029b65487` · 3、9 | `995a86463275320c8da0354e821e95b01561178e` · 3、9 |
+| `apps/docs/package.json` | `f2ff023faf653380e6642ecc3a4aab6719249496` · 4 | `76ff151d25c4eca7c8d7383444186b1ddb78bc44` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `ab0336cec01327ace8d466b4b84f7cec9b94fee0` · 3 | `74af7c0c964d5f0c4a6e4827636b5e4ea2f2615e` · 3 |
+| `apps/harmony/AppScope/app.json5` | `525cf9a96856c523a772f5d1e28459cb41a83a58` · 5–6 | `da901f37732201850d8968118a66914bef8eb5b4` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `36924bdcf98041e91c25747a7a29e012f9981e38` · 10562 | `8156b3c113b15a14531159fac1513e9acdaf74f9` · 10562 |
+| `apps/ios/project.yml` | `bb1974df05e6f74f5c27de178bb1b654c9ffb4f3` · 13–14 | `7b232bd243b9aa1e778d7b35c86f3096dc9a29f0` · 13–14 |
+
 ## 接手批次五十七 · 侧会话计时与取消
 
 将 `/btw` 的空闲期限、总时长和取消宽限期归到 `side_session/clock.rs`。Claude、Codex、ACP、Pi 各自的循环都从取消截止时间读取取消状态，去掉四个局部布尔值。保留各自的中断指令、先发中断再开始计时和原有事件优先顺序。Codex 通知任务仍用独立的回合状态处理异步回包。

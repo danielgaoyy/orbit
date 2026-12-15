@@ -52,3 +52,7 @@ bash scripts/check-docs-index.sh
 2. 按队列、投递确认、失败重试与 cold reattach 继续读 daemon。梳理各阶段的锁、持久化和 shim 恢复边界。Provider 后续从 Claude 结果用量及 Codex 剩余 actor 状态着手。见 [投递入口](../../../crates/orbit-daemon/src/manager/prompt_delivery.rs)、[Daemon 与 Shim](../../architecture/daemon-and-shim.md)、[Provider 契约](../../architecture/providers-and-routing.md)。
 3. 按方案推进 Desktop/Tauri、Web/WASM 和三个移动端 Store，沿现有 reducer、订阅及生命周期划分职责。随后覆盖其余 crate、脚本、生成物和发布链路，并补齐同输入的视觉、性能、实机能耗及发布资产对照。见 [重构方案](PLAN.zh-CN.md)、[测试与 CI](../testing-and-ci.md)。
 4. 每批记录原路径、blob 和实际阅读区间。拆分、重命名和上游变更都要更新映射。分批同步 `origin/main` 并复验受影响范围，按实际风险选用已有测试。保持现有 UI、交互、端到端功能及协议和存储兼容，最终通过 PR 流程进入主线。见 [审阅台账](PROGRESS.zh-CN.md)、[发布流程](../release-workflow.md)、[工程约束](../../../AGENTS.md)。
+
+## 第一个合入里程碑
+
+接手后已完成 Core 入站与 Stage 两个文件的基线逐行审阅，以及投递模块的离线回放拆分。首个里程碑包含交接历史和接手批次一至五。后续在每个具备独立验证的里程碑发起 PR，按仓库必需检查和触及的平台检查合入。检查、已读行和未决项继续记入同一台账，保留原始审阅基线。下一轮沿 Daemon 回执与 shim 恢复调用者继续审阅，同时推进 Claude 结果用量。见 [审阅台账](PROGRESS.zh-CN.md)。

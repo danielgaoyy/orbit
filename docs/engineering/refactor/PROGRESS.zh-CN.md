@@ -173,3 +173,28 @@ Codex 在独立 worktree 检出 `f68f6e4c`。按 `git ls-tree -rzl d5fd60e9` 复
 - Node 22 Desktop TypeScript 检查、599 项单测和生产构建通过。Linux 的 Chrome CDP Smoke 7 项通过，各场景控制台错误为 0。
 - 用未修改的 `OrbitIosLogic.swift` 编译并运行两项上游新增或扩展用例，提纲退场及 Stage 活动与滚动逻辑均通过。环境为 Linux Swift 6.3。iOS 模拟器渲染和设备验收待做。
 - HarmonyOS 的源码 guard、d.ts 同步、DTO 及三语资源检查通过。Hypium 及实机交互待做。
+
+## 上游增量 · `d8900673` 的版本同步
+
+`c4af871d` 合入上游 v0.15.26 版本同步，无冲突。对照 `48d635ae..d8900673` 的新增和删除行，覆盖版本号、发布说明、应用回退版本和 Smoke 夹具。16 处发布版本同步检查通过。
+
+| 文件 | 合入前 blob · 实读行 | 上游 blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `99403534148cc51512a36c1a97b14afbbecd93bd` · — | `b29cd7421ea20cf12eb5c947cd434614e4e02127` · 13–21 |
+| `Cargo.lock` | `862ed7e464ed1b58ba9b9b7ddb0538b6028314ad` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 | `5b935e96f1fab2953bf93836d82daa99a7551df9` · 2437、2470、2499、2512、2533、2584、2604、2619、2631、2652、2670、2687、2703、2722 |
+| `Cargo.toml` | `fd1fdb9f3930aabcb69faf864fb69b989c259925` · 24 | `ab45519689ec9acc8bda9a32336774e5cf88c190` · 24 |
+| `apps/android/app/build.gradle.kts` | `bcd24300625a0dcdcb63011d03143e3984d3f614` · 49–50 | `f9ac46d4cc48e135e33b413dfbef07fa597cf4a6` · 49–50 |
+| `apps/desktop/package-lock.json` | `483d340452cab7ad8e8bab029111b6ef69d448b3` · 3、9 | `3c62ef3267a26cda01f7ce9897d4a0f13f6bb9be` · 3、9 |
+| `apps/desktop/package.json` | `8e322f4093bdb0f0bc1c8d17e5206dcee86c62f2` · 4 | `885840c82ddd621c068108f75122740c3cf39fcd` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `b1107e9c94e4a4122a389901fdc4aac2adc7f7ee` · 79、213、215 | `fda7048b7162c65d757ea578b8c2edccb345deaf` · 79、213、215 |
+| `apps/desktop/src-tauri/Cargo.lock` | `892ac8233b344f695d1ad320a2987de700df7dc0` · 3250、3279、3300、3328、3340、3361、3378、3394 | `97c363a77d6e5a59757dd884010d455f7e79aef3` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `656a8f4a8699a257cbb34ac650d4af1629aee221` · 3 | `8dda09d000880a9832577e60c42d027d70899260` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `88690ad056c8bc8b48259c034a02aaeedee132d6` · 4 | `8db2024362f004e53b23662fd72da4da112ba8a1` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `3791de539659725f8f3c2eaae444151bd4c48317` · 49 | `01c327d73b060f2d16c0b7b031adb87381f9749d` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `ac5a9e196a15061e5f4625b36762a62b08aa3baa` · 783 | `4ead211bd6ce3abaf6a9ffdf740cc993e2568381` · 783 |
+| `apps/docs/package-lock.json` | `fbbd62b912fe6744a59593d6da744ecb77d1dd6f` · 3、9 | `d347d26b5f6ce6556e48b812c9a6ae7fac20165f` · 3、9 |
+| `apps/docs/package.json` | `522254892eaafb91e469868fcc622583fd983efe` · 4 | `542a5c76273c5201fe3587a7e719fb6796794f2f` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `d38aec02fb3cc41da9b0749f35a8204bc26c14df` · 3 | `2347bd5dc72bef944f6ead421a7ff25744801f2a` · 3 |
+| `apps/harmony/AppScope/app.json5` | `3b19bd7b4f423122d7b89b2bce914901e5c2f126` · 5–6 | `726d0a05fe8f0941f2d29f423ef1e6b791f5d8cb` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `77bad1943c9bf90c3d5129052c30ccb27b8ea952` · 10556 | `da981274cacafcd6bc03a79bdea24f4efd50822b` · 10556 |
+| `apps/ios/project.yml` | `3e59bf7bdaa3271e2a7b8999098847e5b9c965da` · 13–14 | `daa25b40db7dd6752e02ae7612b14d0155f7a41e` · 13–14 |

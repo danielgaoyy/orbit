@@ -721,3 +721,19 @@ Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索�
 | `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4159–4230 | 槽位迁移决策、回退与存储更新 |
 
 Provider 库四线程全套 301 项通过，含迁移回归。严格 Clippy、格式、文档索引、版本和差异检查通过。
+
+## 接手批次二十九 · Claude 账号与配额
+
+将只读账号识别、凭证读取、配额探测和钥匙串回退缓存集中到 `claude/account.rs`。账号识别复用配额和凭证监听已有的默认配置目录解析函数。对照两个旧目录解析分支，环境变量、用户目录和当前目录的回退顺序一致。生产代码其余部分逐字节匹配，原测试的两处调用在移动后由格式化工具重新换行。主文件由 6,200 行降至 5,619 行，模块与导入共增加 5 行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `d5fd60e9:crates/orbit-providers/src/claude.rs` | `2686d565d2e3fdd0e4cdbded1b505cfe478dbec1` | 4945–5270、5486–5593、8857–9005 | 基线账号和配额实现、凭证测试 |
+| `crates/orbit-providers/src/claude.rs` | `7f205ce9f34992885c3ed12a8221318344faf6c5` | 3241–3675、5693–5841 | 原账号识别、配置目录解析、配额探测、钥匙串策略和测试 |
+| `crates/orbit-providers/src/claude.rs` | `90aed75dcbacb83fb8f484670d1d53d5ec5929a8` | 31–43、3254–3261 | 模块接线、原入口和测试导入 |
+| `crates/orbit-providers/src/claude/account.rs` | `6fd2b86eaa49a5eff0f702c3fb64a88095e0dc78` | 1–436 | 账号身份和只读配额探测 |
+| `crates/orbit-providers/src/claude/account/tests.rs` | `3d86377d9df1e759bef0a5d69f46b915404217d6` | 1–150 | 本地凭证优先、钥匙串启用条件、失败退避及失效 |
+| `crates/orbit-providers/src/auth_fingerprint.rs` | `04a5d650c830bc8cadd05be27c1e65c165ebd028` | 412–437 | 默认凭证身份指纹和监听目录 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `8b064e24db00703fcbdb1abdb694d8151ff828c2` | 1038–1062 | 默认身份变化后清理配额和模型缓存 |
+
+Provider 库四线程全套 301 项通过。严格 Clippy、格式、文档索引、版本和差异检查通过。真实账号、macOS 钥匙串及电量对照留给整体验收。

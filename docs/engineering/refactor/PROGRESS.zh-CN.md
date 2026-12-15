@@ -926,3 +926,14 @@ Claude Code 驱动的 PR #276 于 2026-12-15 13:45 UTC 合入 `main` 的 `113810
 | `crates/orbit-providers/src/codex/subagents.rs` | `379c50297d4449dc77d5aabf1bc08d6f5207d737` | 21–145、224–383 | 核对迁移后的状态、分流和旧版工具处理 |
 
 驱动入口由 5,639 行降至 5,554 行。首次严格 Clippy 报告入口残留的未使用导入，移除后复跑 Provider 库四线程 301 项和全目标严格 Clippy，均通过。
+
+## 接手批次四十四 · Codex 回合投递
+
+将即时发送、队列发送与中断请求的 shim 投递集中到 `codex/dispatch.rs`。即时与队列发送共用 actor 的投递方法，直接读取同一个会话状态。核对 RPC 绑定在写入前持久化，写入确认前不发投递回执，确认超时保留待判定的 RPC，确认失败回滚。即时发送仍保留失败分类，队列发送仍按调用方指定的策略决定是否退出 actor。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/codex.rs` | `cdaec08c927cf74f14d86366a55b7dd23e34a200` | 64–145、234–365、732–967、1006–1142、1780–2016 | 回放状态、即时和队列投递、RPC 托管与回执 |
+| `crates/orbit-providers/src/codex/dispatch.rs` | `c24123dbb18436949c89c13118b61a53adc49ef8` | 1–254 | 对照调用参数、请求、回退和事件顺序 |
+
+驱动入口由 5,554 行降至 5,241 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。

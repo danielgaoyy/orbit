@@ -23,6 +23,7 @@ use crate::driver::{
 
 mod account;
 mod catalog;
+mod dispatch;
 mod launch;
 mod notifications;
 mod permissions;
@@ -40,6 +41,7 @@ pub use catalog::{
     codex_model_supports_fast_mode, fallback_codex_models, format_codex_display_name,
     probe_codex_models,
 };
+use dispatch::TurnDelivery;
 pub(crate) use launch::resolve_default_codex_home;
 pub use launch::spawn_codex_session;
 use launch::{OpenedCodexThread, open_codex_thread};
@@ -52,7 +54,6 @@ use permissions::{
     cancel_pending_codex_approvals_and_questions, emit_codex_post_gate_status,
     handle_codex_server_request,
 };
-use requests::build_codex_turn_start_params;
 use subagents::CodexCollabSubagentTracker;
 pub use transfer::{CodexTransferReport, transfer_codex_rollout};
 use usage::CodexTurnUsageTracker;
@@ -178,21 +179,6 @@ impl CodexActorState {
         .await;
     }
 
-    async fn send_turn_interrupt(&mut self, nat_tid: &str) {
-        let _ = send_codex_control_rpc(
-            &self.shim,
-            &mut self.next_id,
-            &mut self.core.rpc_registry,
-            &self.evt_tx,
-            "turn/interrupt",
-            json!({
-                "threadId": self.thread_id,
-                "turnId": nat_tid
-            }),
-        )
-        .await;
-    }
-
     fn apply_settings(
         &mut self,
         new_mode: Option<SessionMode>,
@@ -300,65 +286,6 @@ impl CodexActorState {
         self.reattach_guard = suspended.reattach_guard;
         self.deferred_open_segments = suspended.deferred_open_segments;
         emit_turn_activated(&self.evt_tx, &suspended.client_turn_id, None).await;
-    }
-
-    /// Dispatches a queued prompt to Codex. Returns `false` if the actor must break & exit.
-    async fn dispatch_queued_turn(
-        &mut self,
-        next_q: QueuedDriverPrompt,
-        fatal_on_err: bool,
-    ) -> bool {
-        self.pending_interrupt_on_turn_started = false;
-        self.core.active_turn_message_ids = next_q.message_ids;
-        if dispatch_codex_turn(
-            &self.cfg,
-            &self.thread_id,
-            &self.mode,
-            &mut self.had_plan_collaboration_mode,
-            &self.resolved_model,
-            self.current_effort,
-            self.current_fast_mode,
-            self.service_tier_explicitly_controlled,
-            &next_q.turn_id,
-            &next_q.prompt,
-            &mut self.next_id,
-            &mut self.core.rpc_registry,
-            &mut self.pending_turn_start_rpc_id,
-            &mut self.client_turn_id,
-            &mut self.msg_accum,
-            &mut self.thought_accum,
-            &self.shim,
-            &self.evt_tx,
-            next_q.message_id.clone(),
-            Some(next_q.message_id),
-        )
-        .await
-        .is_err()
-        {
-            let dropped = std::mem::take(&mut self.core.active_turn_message_ids);
-            emit_prompt_delivery(
-                &self.evt_tx,
-                &next_q.turn_id,
-                &dropped,
-                AgentMessageDeliveryStatus::Dropped,
-                None,
-            )
-            .await;
-            if fatal_on_err {
-                self.core.drop_queued_prompts(&self.evt_tx).await;
-                return false;
-            }
-            return true;
-        }
-        emit_prompt_delivery(
-            &self.evt_tx,
-            &next_q.turn_id,
-            &self.core.active_turn_message_ids,
-            AgentMessageDeliveryStatus::Dispatched,
-            None,
-        )
-        .await;
-        true
     }
 }
 
@@ -1033,33 +960,20 @@ async fn handle_codex_driver_command(state: &mut CodexActorState, cmd: DriverCom
             state.thread_observed_active_for_turn = false;
             state.pending_fallback_settlement = None;
             state.core.active_turn_message_ids = message_ids;
-            if let Err(err) = dispatch_codex_turn_inner(
-                &state.cfg,
-                &state.thread_id,
-                &state.mode,
-                &mut state.had_plan_collaboration_mode,
-                &state.resolved_model,
-                state.current_effort,
-                state.current_fast_mode,
-                state.service_tier_explicitly_controlled,
-                &turn_id,
-                &prompt,
-                &mut state.next_id,
-                &mut state.core.rpc_registry,
-                &mut state.pending_turn_start_rpc_id,
-                &mut state.client_turn_id,
-                &mut state.msg_accum,
-                &mut state.thought_accum,
-                &state.shim,
-                &state.evt_tx,
-                message_id.clone(),
-                None,
-                delivery_receipt.as_ref(),
-                reused_rpc_id,
-                Some(&mut attempted_rpc_id),
-                Some(&mut attempted_plan_collab),
-            )
-            .await
+            if let Err(err) = state
+                .dispatch_turn(
+                    &turn_id,
+                    &prompt,
+                    TurnDelivery {
+                        shim_idempotency_key: message_id.clone(),
+                        delivery_receipt: delivery_receipt.as_ref(),
+                        reused_rpc_id,
+                        out_rpc_id: Some(&mut attempted_rpc_id),
+                        out_next_plan_collab: Some(&mut attempted_plan_collab),
+                        ..TurnDelivery::default()
+                    },
+                )
+                .await
             {
                 let dropped = std::mem::take(&mut state.core.active_turn_message_ids);
                 if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
@@ -1784,238 +1698,11 @@ async fn handle_codex_stdout_line(
     true
 }
 
-/// Unified pre-write persistence + send path for Codex runtime control RPCs (`turn/interrupt`,
-/// etc.) (`R36-03`): atomically reserves a monotonic ID in `shim_rpc_id_watermarks` and persists a
-/// `Control` row in `shim_rpc_bindings` BEFORE writing any bytes to `shim.stdin`.
-async fn send_codex_control_rpc(
-    shim: &orbit_shim::ShimClient,
-    next_id: &mut u64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-    method: &str,
-    params: Value,
-) -> Result<u64, String> {
-    let mut next_i64 = (*next_id).max(1) as i64;
-    let (alloc_id, rpc_key) = match rpc_registry
-        .allocate_and_persist_control_rpc(&mut next_i64, method)
-        .await
-    {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = evt_tx
-                .send(DriverEvent::Notice {
-                    level: "error".into(),
-                    message: format!("Failed to persist Codex {method} RPC binding: {err}"),
-                })
-                .await;
-            return Err(err);
-        }
-    };
-    *next_id = next_i64.max(1) as u64;
-    let req_id = alloc_id.max(1) as u64;
-    let req = json!({
-        "id": req_id,
-        "method": method,
-        "params": params,
-    });
-    if let Err(err) = shim.write_stdin_line(req.to_string()).await {
-        if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-            rpc_registry.rollback_control_rpc(&rpc_key).await;
-        }
-        let msg = format!("Failed to send Codex {method} to shim stdin: {err}");
-        let _ = evt_tx
-            .send(DriverEvent::Notice {
-                level: "error".into(),
-                message: msg.clone(),
-            })
-            .await;
-        return Err(msg);
-    }
-    Ok(req_id)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_codex_turn(
-    cfg: &SessionLaunchConfig,
-    thread_id: &str,
-    mode: &SessionMode,
-    had_plan_collaboration_mode: &mut bool,
-    resolved_model: &Option<String>,
-    current_effort: Option<ReasoningEffort>,
-    fast_mode: bool,
-    service_tier_explicitly_controlled: bool,
-    turn_id: &str,
-    prompt: &str,
-    next_id: &mut u64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    pending_turn_start_rpc_id: &mut Option<u64>,
-    client_turn_id: &mut Option<String>,
-    msg_accum: &mut HashMap<String, String>,
-    thought_accum: &mut HashMap<String, String>,
-    shim: &orbit_shim::ShimClient,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-    shim_idempotency_key: Option<String>,
-    emit_turn_activated_message_id: Option<Option<String>>,
-) -> Result<(), ()> {
-    dispatch_codex_turn_inner(
-        cfg,
-        thread_id,
-        mode,
-        had_plan_collaboration_mode,
-        resolved_model,
-        current_effort,
-        fast_mode,
-        service_tier_explicitly_controlled,
-        turn_id,
-        prompt,
-        next_id,
-        rpc_registry,
-        pending_turn_start_rpc_id,
-        client_turn_id,
-        msg_accum,
-        thought_accum,
-        shim,
-        evt_tx,
-        shim_idempotency_key,
-        emit_turn_activated_message_id,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
-    .map_err(|_| ())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_codex_turn_inner(
-    cfg: &SessionLaunchConfig,
-    thread_id: &str,
-    mode: &SessionMode,
-    had_plan_collaboration_mode: &mut bool,
-    resolved_model: &Option<String>,
-    current_effort: Option<ReasoningEffort>,
-    fast_mode: bool,
-    service_tier_explicitly_controlled: bool,
-    turn_id: &str,
-    prompt: &str,
-    next_id: &mut u64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    pending_turn_start_rpc_id: &mut Option<u64>,
-    client_turn_id: &mut Option<String>,
-    msg_accum: &mut HashMap<String, String>,
-    thought_accum: &mut HashMap<String, String>,
-    shim: &orbit_shim::ShimClient,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-    shim_idempotency_key: Option<String>,
-    emit_turn_activated_message_id: Option<Option<String>>,
-    delivery_receipt: Option<&crate::driver::PromptDeliveryReceipt>,
-    reused_rpc_id: Option<u64>,
-    out_rpc_id: Option<&mut Option<u64>>,
-    out_next_plan_collab: Option<&mut bool>,
-) -> Result<(), orbit_shim::ShimError> {
-    let input_items =
-        build_codex_input_items_async(prompt.to_string(), cfg.attachments_dir.clone()).await;
-
-    let explicit_default_collab =
-        *had_plan_collaboration_mode && !matches!(mode, SessionMode::Plan);
-    let mut next_had_plan_collab = *had_plan_collaboration_mode;
-    if matches!(mode, SessionMode::Plan) {
-        next_had_plan_collab = true;
-    }
-
-    let method_str = if prompt.trim() == "/compact" {
-        "thread/compact/start"
-    } else {
-        "turn/start"
-    };
-    let mut next_i64 = (*next_id).max(1) as i64;
-    let (allocated_i64, req_rpc_key) = rpc_registry
-        .allocate_or_reuse_prompt_rpc(
-            &mut next_i64,
-            reused_rpc_id.map(|id| id as i64),
-            turn_id,
-            method_str,
-        )
-        .await
-        .map_err(|e| orbit_shim::ShimError::Io(std::io::Error::other(e)))?;
-    *next_id = next_i64.max(1) as u64;
-    let req_id: u64 = allocated_i64.max(1) as u64;
-    if let Some(slot) = out_rpc_id {
-        *slot = Some(req_id);
-    }
-    let req_line = if prompt.trim() == "/compact" {
-        json!({"id":req_id,"method":"thread/compact/start","params":{"threadId":thread_id}})
-            .to_string()
-    } else {
-        let params = build_codex_turn_start_params(
-            cfg,
-            thread_id,
-            mode,
-            explicit_default_collab,
-            resolved_model,
-            current_effort,
-            fast_mode,
-            service_tier_explicitly_controlled,
-            Value::Array(input_items),
-        );
-        if explicit_default_collab && params.get("collaborationMode").is_some() {
-            next_had_plan_collab = false;
-        }
-        json!({
-            "id": req_id,
-            "method": "turn/start",
-            "params": params
-        })
-        .to_string()
-    };
-    if let Some(slot) = out_next_plan_collab {
-        *slot = next_had_plan_collab;
-    }
-
-    // R15-01 / R16-01 / R22-01: Write the JSON-RPC prompt to the shim with stable
-    // `idempotency_key` AND child-pipe confirmation STRICTLY BEFORE acknowledging
-    // `delivery_receipt` or emitting `TurnActivated` / `StatusChanged(Running)`.
-    if let Err(err) = crate::driver::write_prompt_to_shim(
-        shim,
-        req_line,
-        shim_idempotency_key.clone(),
-        Some(turn_id.to_string()),
-    )
-    .await
-    {
-        if !matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
-            rpc_registry
-                .rollback_prompt_rpc(turn_id, &req_rpc_key)
-                .await;
-        }
-        return Err(err);
-    }
-
-    *had_plan_collaboration_mode = next_had_plan_collab;
-    *pending_turn_start_rpc_id = Some(req_id);
-    *client_turn_id = Some(turn_id.to_string());
-    msg_accum.clear();
-    thought_accum.clear();
-    if let Some(receipt) = delivery_receipt {
-        receipt
-            .acknowledge_on(shim_idempotency_key, evt_tx, turn_id)
-            .await;
-    } else if let Some(msg_id_opt) = emit_turn_activated_message_id {
-        emit_turn_activated(evt_tx, turn_id, msg_id_opt).await;
-    }
-    let _ = evt_tx
-        .send(DriverEvent::StatusChanged(AgentStatus::Running {
-            turn_id: turn_id.to_string(),
-        }))
-        .await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codex::launch::codex_startup_mutex_for;
+    use crate::codex::requests::build_codex_turn_start_params;
     use crate::driver::PromptOrigin;
     use orbit_protocol::ProviderKind;
     use std::path::PathBuf;

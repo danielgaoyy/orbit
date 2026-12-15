@@ -1132,3 +1132,54 @@ Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 
 | `crates/orbit-providers/src/pi/tools.rs` | `51f5f56ddf7f4acfb1d04e2bec0e23d419391d38` | 1–70 | 工具缓存更新与终态发送 |
 
 入口由 1,141 行降至 596 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## Pi 驱动模块复核
+
+核对 `f8f04bf9` 的 `pi.rs`。批次四十七至五十六在原始文件直接读过 2,000 行。用 Python `difflib.SequenceMatcher(autojunk=False)` 去掉行首缩进后，按连续至少 4 行的相同块，将各批实读区间和下表的完整测试文件映射回原文件。另有 2,918 行已在迁移前后的对应代码中读过。余下 19 行逐行补读，重点核对中断前的扩展请求取消和压缩通知计数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi/tests.rs` | `05bae1d78da989dc6960a70ece47f61ccfe01f32` | 1–1179 | 启动参数、流式思考与工具、配置确认、重连游标、投递顺序、MCP 配置清理与压缩通知 |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1317、1362–1363、1557、1989–1990、2188、3341、3610–3616、3699、4796–4798 | 补齐所有未映射行 |
+| `crates/orbit-providers/src/pi.rs` | `26300071f39ef94bcfe02cc5dc3fbdc8f50eadaa` | 1–53、84–85、240–257 | 核对最终导入和模块声明，确认异常退出前先结束消息，复查测试用入口 |
+| `crates/orbit-providers/src/pi/tools.rs` | `51f5f56ddf7f4acfb1d04e2bec0e23d419391d38` | 94 | 工具详情映射仅在模块内使用 |
+
+对照整份差异，`d5fd60e9` 的 `crates/orbit-providers/src/pi.rs`（`2eeaccad5e135fc9a4fac301fb683cff447904cb`）到 `f8f04bf9` 只新增第 809–810、826、4866–4867、4875–4876 行的用量字段与断言。结合上述映射，原始基线中 Pi 驱动覆盖 1/1 文件、4,930/4,930 行，模块起点覆盖 4,937/4,937 行。最终入口相对批次五十六已读的前 604 行仅调整导入、模块声明和退出函数内联。工具文件后半段相对批次五十的已读实现只缩小了函数可见性。
+
+按 `wc -l` 统计 `pi.rs` 和 `pi/*.rs`，入口由 4,937 行变为 596 行，模块合计 4,970 行（+33）。两侧均将 Unix 专用的 18 行测试入口、测试模块声明和测试正文计入测试，测试由 1,347 行变为 1,372 行（+25），其余代码由 3,590 行变为 3,598 行（+8）。共用队列优先级判断、工具事件组装和压缩成功后的通知路径，未增加运行时依赖。原有十项 Pi 测试全部保留，含之前出现过启动超时的自动压缩测试。
+
+### Linux CLI 对照
+
+同一 Linux x86_64 主机、Rust 1.100.1、v0.15.28，分别在 `f8f04bf9` 和 `968d7818` 执行 `cargo build --locked --release -p orbit-cli`。以 `wc -c`、`gzip -n -9 -c` 和 `sha256sum` 统计。临时文件系统空间不足中断了首次候选构建和整仓测试编译。迁移缓存并限制构建并发后候选构建通过，独立数据目录下的候选版 `orbit doctor` 正常退出。
+
+| 提交 | 二进制字节 | gzip 字节 | 二进制 SHA-256 |
+| --- | ---: | ---: | --- |
+| `f8f04bf9` | 54,981,664 | 18,931,839 | `da1b6a5700d14f3d5064a770b0d8fe60b6c414e73e49ad18a5db30f33571431d` |
+| `968d7818` | 54,981,440 | 18,929,506 | `c1fc7f565951f743d29a2facb1e029138e1a9a097e6a62ec1c7dac809965f879` |
+
+可执行文件减少 224 字节，压缩后减少 2,333 字节。这次测量仅涵盖 Linux CLI，实际会话的内存、延迟和实机能耗待测。
+
+## 上游同步 · v0.15.29
+
+`02f7d0da` 合入 `7ddc77b3`。逐行复核 `f8f04bf9..7ddc77b3` 的差异。发行说明补入子代理异步唤醒和 Codex 驱动调整，另 17 个文件仅同步版本和构建号。
+
+| 文件 | 旧 Blob 与实读删除行 | 新 Blob 与实读新增行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `556922fc60f3131b7b4de130c044ab7b47aaa6e2` · 无 | `1608998bd7936940fef429e5a2136b653b4da4d2` · 13–22 |
+| `Cargo.lock` | `c846232fd1aa1dd6b56f0c879c8e3fb15f480fa9` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 | `94f8dfe0e081c44a413faae031ef4fb3618d4973` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 |
+| `Cargo.toml` | `c927a2ce38c2dec1e4a640b9809096efd3aa9b83` · 24 | `81369571c1a00930874822c38b23320af23b604d` · 24 |
+| `apps/android/app/build.gradle.kts` | `d6b6fe6722e7d4b0dab9b224c214716f6df449c8` · 49–50 | `5484584de86f913a0c29476746145b40c9238519` · 49–50 |
+| `apps/desktop/package-lock.json` | `130549dd3e5705970c5ede5f3d94b21c0f863919` · 3、9 | `233fbfe49415ee8e79600e7cffd9cfad92a64e42` · 3、9 |
+| `apps/desktop/package.json` | `11d0813aa12adf8e7ec109b462f1680e670a366d` · 4 | `c32d98efb0e28cb9afbb1612771e6ca69c76fb0f` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `79a0a91d0c546202f4d647e1be33f2bf25cfd857` · 60、194、196 | `bfc107fd0fc45d6193834d73951a967df9259085` · 60、194、196 |
+| `apps/desktop/src-tauri/Cargo.lock` | `ca1346bfec40e43db3fdb0c1b2e842a7cd13f08c` · 3250、3279、3300、3328、3340、3361、3378、3394 | `9bf2bfb1465399fe0b2e78adaaca187a1d4b9e7c` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `701872679d537d49054a4e4b34a333b4d20d70fa` · 3 | `f07cd032b12e931e87aa190ac0028d2616b8977b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `a95b60fa50fb2851f90e4708450d183bd82ef83c` · 4 | `bcce8d712d33f1b5b6514cd2886609d62bc2dd84` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `0630782c54dc851797902f0cfcffa33e6e79ee38` · 49 | `596163ffb43ec7ef186134bea082d7e1007468c5` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `631d9ebd6ee2033c1fe43a560489855452cab0c1` · 783 | `e56caf5ba71913e41b42497a9ef97b4523841b3b` · 783 |
+| `apps/docs/package-lock.json` | `2de7628acbff51859396f9c74a7e038029b65487` · 3、9 | `995a86463275320c8da0354e821e95b01561178e` · 3、9 |
+| `apps/docs/package.json` | `f2ff023faf653380e6642ecc3a4aab6719249496` · 4 | `76ff151d25c4eca7c8d7383444186b1ddb78bc44` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `ab0336cec01327ace8d466b4b84f7cec9b94fee0` · 3 | `74af7c0c964d5f0c4a6e4827636b5e4ea2f2615e` · 3 |
+| `apps/harmony/AppScope/app.json5` | `525cf9a96856c523a772f5d1e28459cb41a83a58` · 5–6 | `da901f37732201850d8968118a66914bef8eb5b4` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `36924bdcf98041e91c25747a7a29e012f9981e38` · 10562 | `8156b3c113b15a14531159fac1513e9acdaf74f9` · 10562 |
+| `apps/ios/project.yml` | `bb1974df05e6f74f5c27de178bb1b654c9ffb4f3` · 13–14 | `7b232bd243b9aa1e778d7b35c86f3096dc9a29f0` · 13–14 |

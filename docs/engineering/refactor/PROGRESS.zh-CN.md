@@ -1103,3 +1103,18 @@ Pi 入口由 3,159 行降至 2,819 行。Provider 库四线程 301 项和全目�
 | `crates/orbit-providers/src/pi/tests.rs` | `783b71ee482e79c8f8c7d606d77a6609f765a604` | 1–25 | 测试导入、平台条件和脚本夹具 |
 
 Pi 入口由 2,819 行降至 1,642 行。四线程 Pi 模块 10 项与 Provider 全目标严格 Clippy 通过。
+
+## 接手批次五十五 · Pi 命令与排队优先级
+
+将 RPC 命令处理迁入 `pi/commands.rs`。普通排队、被扩展请求阻塞的插话、中断替换共用一次入队，排队回执和实际入队都采用 `deferred_priority_for`。保留未确认写入的独立排队路径、即时插话的原回合归属、取消对话和中断失败的先后顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `b273a2d2e06ee4e69cc5329c3367ada91f63ea56` | 59–279、639–1102 | 交接上下文、命令构造、队列、控制回执 |
+| `crates/orbit-providers/src/driver/actor_common.rs` | `439e94eb24609c9564c80c5d73b567fa51760e93` | 42–70、424–526 | 优先级、去重、即时插话、队列和回执 |
+| `crates/orbit-providers/src/driver/runtime.rs` | `3bb2142f5e7078b13fbefd973ef38ccc79a9e056` | 290–328 | 先激活、再运行、最后通知交付 |
+| `crates/orbit-providers/src/driver/types.rs` | `88e4492ff72c95901093988348b69727528d6310` | 860–895 | 激活事件与帧边界 |
+| `crates/orbit-providers/src/pi/commands.rs` | `85320b986de55e4cdab16a7189f41d597c79d81d` | 1–462 | 迁移与合并后的命令处理 |
+| `crates/orbit-providers/src/pi/tests.rs` | `7386f999c7965170be499adce8e3607013f27413` | 1–22 | 命令夹具和导入 |
+
+入口由 1,642 行降至 1,141 行。以是否有活动回合、是否有待处理扩展请求、三种发送行为和两类来源枚举 24 种组合，新旧分支的调度结果一致。迁移和合并分支后分别通过 Provider 四线程 301 项和全目标严格 Clippy。

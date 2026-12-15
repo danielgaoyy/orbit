@@ -1,15 +1,15 @@
-
+use super::commands::prepend_handoff_context;
 use super::*;
 use crate::driver::OrbitMcpLaunchSpec;
 #[cfg(unix)]
 use crate::driver::PromptOrigin;
 #[cfg(unix)]
-use orbit_protocol::ToolCallDetail;
+use orbit_protocol::{ActiveTurnBehavior, ToolCallDetail};
 use orbit_protocol::{ProviderKind, ReasoningEffort};
 #[cfg(unix)]
 use orbit_shim::ShimSpawnSpec;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 #[cfg(unix)]

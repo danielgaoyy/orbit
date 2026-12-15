@@ -1939,6 +1939,8 @@ pub(crate) async fn read_authorized_media_range_direct(
             "Access denied: `{display_label}` is not owned by the current user"
         ));
     }
+    #[cfg(not(unix))]
+    let _ = is_temp_file;
 
     let size_bytes = meta.len();
     if size_bytes > orbit_protocol::MAX_MEDIA_STREAM_FILE_BYTES {

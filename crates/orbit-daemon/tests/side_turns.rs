@@ -26,6 +26,7 @@ async fn dropping_a_streaming_turn_unregisters_it_before_the_worker_is_reused() 
 while IFS= read -r line; do
   case "$line" in
     *'"type":"abort"'*) printf '%s\n' '{"type":"agent_end"}' ;;
+    *'orbit_side_question_mode'*'follow-up'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"duplicate initial context"}}' '{"type":"agent_end"}' ;;
     *'follow-up'*) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"done"}}' '{"type":"agent_end"}' ;;
     *) printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial"}}' ;;
   esac
@@ -101,6 +102,18 @@ done
         };
         if explicit {
             assert_eq!(thread_id, id);
+            // Keep the first accepted turn open while the follow-up waits for the worker.
+            let next = DaemonAskSideQuestionParams {
+                request_id: Uuid::new_v4(),
+                question: "follow-up".into(),
+                ..params.clone()
+            };
+            let (tx, mut events) = mpsc::channel(8);
+            let mut follow_up = Box::pin(manager.ask_side_question(next, tx));
+            tokio::select! {
+                result = &mut follow_up => panic!("follow-up interleaved with first turn: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+            }
             assert!(manager.cancel_request(params.request_id).await);
             assert!(!manager.cancel_request(params.request_id).await);
             let cancelled = tokio::time::timeout(Duration::from_secs(10), &mut ask)
@@ -109,6 +122,25 @@ done
                 .expect("cancelled turn");
             assert!(cancelled.cancelled);
             assert_eq!(cancelled.full_text, "partial");
+            let outcome = tokio::time::timeout(Duration::from_secs(10), &mut follow_up)
+                .await
+                .expect("worker accepted next turn")
+                .expect("follow-up");
+            assert_eq!(outcome.side_thread_id, thread_id);
+            assert_eq!(outcome.full_text, "done");
+            assert!(!outcome.cancelled);
+            assert!(matches!(
+                events.recv().await,
+                Some((
+                    _,
+                    _,
+                    _,
+                    SideQuestionEventPayload::SessionMeta {
+                        warm_reused: true,
+                        ..
+                    }
+                ))
+            ));
         } else {
             thread_id = id;
         }
@@ -118,31 +150,5 @@ done
             "dropped turn is still registered"
         );
     }
-    let next = DaemonAskSideQuestionParams {
-        request_id: Uuid::new_v4(),
-        question: "follow-up".into(),
-        ..params
-    };
-    let (tx, mut events) = mpsc::channel(8);
-    let outcome =
-        tokio::time::timeout(Duration::from_secs(10), manager.ask_side_question(next, tx))
-            .await
-            .expect("worker accepted next turn")
-            .expect("follow-up");
-    assert_eq!(outcome.side_thread_id, thread_id);
-    assert_eq!(outcome.full_text, "done");
-    assert!(!outcome.cancelled);
-    assert!(matches!(
-        events.recv().await,
-        Some((
-            _,
-            _,
-            _,
-            SideQuestionEventPayload::SessionMeta {
-                warm_reused: true,
-                ..
-            }
-        ))
-    ));
     manager.shutdown_all().await;
 }

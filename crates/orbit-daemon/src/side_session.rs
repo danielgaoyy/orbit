@@ -247,19 +247,31 @@ impl SideSessionManager {
             )
             .await;
 
-        let (handle, turn_lock, prev_synced_seq, warm_reused, is_first_turn_on_worker) = self
+        let preparation_error = |error| SideAskFailure {
+            scope_key: target.scope_key.clone(),
+            side_thread_id: String::new(),
+            entry_id: initial_entry_id.clone(),
+            partial_text: String::new(),
+            error,
+        };
+        let (handle, turn_lock, _, warm_reused) = self
             .get_or_spawn_worker(&target, params.force_fresh_fork)
             .await
-            .map_err(|err| SideAskFailure {
-                scope_key: target.scope_key.clone(),
-                side_thread_id: String::new(),
-                entry_id: initial_entry_id.clone(),
-                partial_text: String::new(),
-                error: err,
-            })?;
+            .map_err(preparation_error)?;
 
-        // Serialize turns within the same scope so multi-turn stdin frames never interleave.
+        // A preceding turn may finish while we wait. Read its committed cursor only
+        // after acquiring the worker, and never reuse a replacement worker's history.
         let _turn_guard = turn_lock.lock().await;
+        let (prev_synced_seq, is_first_turn_on_worker) = {
+            let pool = self.sessions.lock().await;
+            let entry = pool
+                .get(&target.scope_key)
+                .filter(|entry| Arc::ptr_eq(&entry.handle, &handle))
+                .ok_or_else(|| {
+                    preparation_error("Warm side session closed before accepting turn".into())
+                })?;
+            (entry.synced_parent_seq, entry.turns_completed == 0)
+        };
 
         // Load prior side-thread entries (for persistence & recovery if worker respawned).
         let now_ms = Utc::now().timestamp_millis();

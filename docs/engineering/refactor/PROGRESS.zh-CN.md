@@ -1440,3 +1440,19 @@ Linux 上修复前失败于 `dropped turn is still registered`。修复后 `carg
 | `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 1–19 | 三种上下文策略 |
 
 Daemon 的 `side_` 筛选 15 项与全目标严格 Clippy 通过。覆盖首轮、增量、无更新、原生分叉和忙碌窗口。未用省掉的进程数推断设备耗电。同一工作进程排队时读取游标的时序正在独立核查。
+
+## 接手批次七十五 · 排队追问按上一轮完成后的进度同步
+
+在模拟 Pi 输出部分文本后，令同线程另一条追问排队，再取消前一轮。原先选取工作进程时就复制了首轮标志和游标，排队结束后仍向已用过的进程重复发送首轮说明。现在拿到轮次锁后才从池中读取进度，校验仍是原进程。池锁在读取后释放，不跨历史查询、模型执行和流式发送。预热查询继续直接返回当前进度。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `00261db47c4666acd6d8dafc49dfe7cf4eed0452` | 52–79、128–226、239–282、350–434、483–529 | 登记、等待、进度更新与完成顺序 |
+| `crates/orbit-daemon/src/side_session.rs` | `81653da7530bad2fd163b2c09ef969a83ac5b325` | 249–286 | 轮次锁后的身份与进度检查 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `374ad0f34aec079419725d005a7b5a0f4b44959c` | 55–150、257–294、317–371、490–649 | 复用、替换、回收、预热与锁 |
+| `crates/orbit-daemon/src/side_session/worker_pool.rs` | `5fb55116e4e064b8b7e7668e49aa6512c5304b3a` | 265–274、316–339、526–534、552–566 | 选取进程时不再决定首轮 |
+| `crates/orbit-providers/src/side_session.rs` | `a45ff4f6f602e1623c04407bea74db65491be992` | 217–322 | 子进程存活、串行请求与取消 |
+| `crates/orbit-daemon/tests/side_turns.rs` | `4e68282a2e6114c27ddb90e0c574614c1a4ff08c` | 1–148 | 原串行场景 |
+| `crates/orbit-daemon/tests/side_turns.rs` | `df44394727cc4273f3cd3ea427839319542cc673` | 17–35、100–154 | 追问排队与首次提示词去重 |
+
+修复前用例在第 130 行收到 `duplicate initial context`，修复后 `cargo test --locked -p orbit-daemon --test side_turns` 通过，同一二进制连续复跑 5 次均通过。模拟进程检查发送内容、部分回复、重复取消与复用。350 ms 用于发起等待，未测真实模型时延。整仓四线程与发布构建另行记录。

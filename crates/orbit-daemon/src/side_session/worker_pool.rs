@@ -266,16 +266,7 @@ impl SideSessionManager {
         &self,
         target: &ResolvedSideTarget,
         force_fresh: bool,
-    ) -> Result<
-        (
-            Arc<WarmSideSessionHandle>,
-            Arc<AsyncMutex<()>>,
-            u64,
-            bool,
-            bool,
-        ),
-        String,
-    > {
+    ) -> Result<(Arc<WarmSideSessionHandle>, Arc<AsyncMutex<()>>, u64, bool), String> {
         let parent_mode = target
             .parent
             .as_ref()
@@ -334,13 +325,11 @@ impl SideSessionManager {
             if let Some(entry) = pool.get_mut(&target.scope_key) {
                 if !force_fresh && entry.handle.is_alive() && entry.worker_key == key {
                     entry.last_used = Instant::now();
-                    let is_first = entry.turns_completed == 0;
                     return Ok((
                         Arc::clone(&entry.handle),
                         Arc::clone(&entry.turn_lock),
                         entry.synced_parent_seq,
                         true,
-                        is_first,
                     ));
                 }
                 if let Some(old) = pool.remove(&target.scope_key) {
@@ -538,7 +527,7 @@ impl SideSessionManager {
             }
         }
 
-        Ok((handle, turn_lock, synced_seq, false, true))
+        Ok((handle, turn_lock, synced_seq, false))
     }
 
     /// Predictive zero-token pre-warm triggered when the user opens `/btw` or types `/btw `.
@@ -566,7 +555,7 @@ impl SideSessionManager {
                 fast_mode,
             )
             .await;
-        let (handle, _, synced_seq, _, _) = self.get_or_spawn_worker(&target, false).await?;
+        let (handle, _, synced_seq, _) = self.get_or_spawn_worker(&target, false).await?;
         Ok(WarmSideResult {
             scope_key: target.scope_key,
             strategy: handle.meta.strategy,

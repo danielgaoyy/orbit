@@ -1006,3 +1006,15 @@ Pi 入口由 4,937 行降至 4,682 行。全套 Provider 库四线程 301 项及
 | `crates/orbit-providers/src/pi/usage.rs` | `ca8c7344484d4594ae7378eb5e68b65e526fbcca` | 1–266 | 模块迁移、消息入口和既有断言 |
 
 Pi 入口由 4,682 行降至 4,435 行。Provider 库四线程 301 项及全目标严格 Clippy 通过。
+
+## 接手批次四十九 · Pi 启动与握手
+
+将 Pi 的启动参数、shim 连接、MCP 配置生命周期、`get_state` 握手移入 `pi/launch.rs`。对照恢复失败的调用路径，确认旧 shim 退出、序号复位、新会话准备和交接上下文注入保持原顺序。对照启动清理调用，确认只清理由快照选出的失效配置。移入文件的生产逻辑经逐字比较，差异限于模块边界和可见性。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `8677c5fb19c701226be0dee35a265af925a0707d` | 1–220、464–615、913–1055、1585–1750、3748–3787、4555–4706 | 配置和回收、启动参数、握手、恢复及测试 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `f084fede80096f2199de47eddb663432968f8ce5` | 1641–1677 | 启动快照、存活会话保护及回收 |
+| `crates/orbit-providers/src/pi/launch.rs` | `6fa402d3bb91cc5136ea534d652e6db243cce189` | 1–503 | 核对迁移内容 |
+
+Pi 入口由 4,435 行降至 3,955 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。

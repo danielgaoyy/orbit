@@ -1,22 +1,29 @@
 <#
 .SYNOPSIS
   Windows release gate: NSIS install -> live daemon + shim -> reinstall over the live install ->
-  survival checks -> clean uninstall. Runs in .github/workflows/release.yml (`windows-release-smoke`)
-  and blocks `publish-github-release`.
+  survival checks -> clean NSIS uninstall -> MSI install/upgrade/uninstall smoke.
+  Runs in .github/workflows/release.yml (`windows-release-smoke`) and blocks `publish-github-release`.
 
 .DESCRIPTION
-  Phase 1 (N-1 -> N, legacy lock): when a previous GitHub release ships `Orbit-Windows-x64-setup.exe`,
-  install it, keep a process running straight from `%LOCALAPPDATA%\Orbit\orbit.exe` (the legacy
-  file-lock layout), then silently install the new build over it. The installer must exit 0 and the
-  installed `orbit.exe --version` must report the new version (proving the locked file was replaced).
+  Phase 1 (Conditional N-1 -> N, legacy lock): when a previous GitHub release ships
+  `Orbit-Windows-x64-setup.exe`, install it, keep a process running straight from
+  `%LOCALAPPDATA%\Orbit\orbit.exe` (the legacy file-lock layout), then silently install the new
+  build over it. The installer must exit 0 and the installed `orbit.exe --version` must report the
+  new version (proving the locked file was replaced). Skipped with a notice if no prior release
+  ships that asset.
 
-  Phase 2 (N -> N over a live install): `orbit daemon up`, create a live detached PTY terminal (shim),
-  then re-run the installer. It must exit 0 with zero file-write-lock failures, the daemon must keep
-  running from a runtime OUTSIDE `%LOCALAPPDATA%\Orbit`, and the same shim processes / terminal must
-  survive and stay interactive.
+  Phase 2 (Mandatory N -> N over a live install): requires `orbit daemon up` supervisor setup and
+  readiness to succeed (no detached fallback), creates a live detached PTY terminal (shim), then
+  re-runs the installer. It must exit 0 with zero file-write-lock failures, the daemon must keep
+  running from a runtime OUTSIDE `%LOCALAPPDATA%\Orbit`, and the same shim processes / terminal
+  must survive and stay interactive.
 
-  Phase 3: silent uninstall must remove binaries, shortcuts, and the uninstall registry entry while
-  preserving user data in `%USERPROFILE%\.orbit`.
+  Phase 3 (Mandatory NSIS clean uninstall): silent uninstall must remove binaries, shortcuts, and
+  the uninstall registry entry while preserving user data in `%USERPROFILE%\.orbit`.
+
+  Phase 4 (Mandatory MSI install -> upgrade -> uninstall when `-MsiInstaller` is provided):
+  verifies silent MSI installation, in-place upgrade/reinstall, version/layout/registry checks,
+  and clean MSI uninstall while preserving `%USERPROFILE%\.orbit`.
 #>
 [CmdletBinding()]
 param(
@@ -24,8 +31,10 @@ param(
     [string]$Installer,
     [Parameter(Mandatory = $true)]
     [string]$ExpectedVersion,
+    [string]$MsiInstaller = "",
     [string]$CliAsset = "",
     [string]$InstallDir = "",
+    [string]$MsiInstallDir = "",
     [string]$DiagnosticsDir = "",
     [string]$Repo = $env:ORBIT_SMOKE_REPO,
     [string]$CurrentTag = $env:ORBIT_SMOKE_TAG,
@@ -37,19 +46,25 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if (-not $IsWindows) {
+# PowerShell 5.1+ compatible Windows platform check (do not rely on PS7-only `$IsWindows`).
+if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
     throw "windows-release-smoke.ps1 must run on Windows."
 }
 
 $ExpectedVersion = $ExpectedVersion.Trim().TrimStart("v")
 if ([string]::IsNullOrWhiteSpace($InstallDir)) { $InstallDir = Join-Path $env:LOCALAPPDATA "Orbit" }
+if ([string]::IsNullOrWhiteSpace($MsiInstallDir)) { $MsiInstallDir = Join-Path $env:ProgramFiles "Orbit" }
 if ([string]::IsNullOrWhiteSpace($DiagnosticsDir)) { $DiagnosticsDir = Join-Path ([IO.Path]::GetTempPath()) "orbit-release-smoke" }
 $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
 $WorkDir = Join-Path $TempRoot "orbit-release-smoke-work"
 New-Item -ItemType Directory -Force -Path $WorkDir, $DiagnosticsDir | Out-Null
 
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
+if (-not [string]::IsNullOrWhiteSpace($MsiInstaller)) {
+    $MsiInstaller = (Resolve-Path -LiteralPath $MsiInstaller).Path
+}
 $OrbitHome = if ($env:ORBIT_HOME) { $env:ORBIT_HOME } else { Join-Path $env:USERPROFILE ".orbit" }
+$DefaultOrbitHome = Join-Path $env:USERPROFILE ".orbit"
 $InstalledCli = Join-Path $InstallDir "orbit.exe"
 $InstalledDesktop = Join-Path $InstallDir "orbit-desktop.exe"
 $script:BackgroundProcesses = New-Object System.Collections.Generic.List[System.Diagnostics.Process]
@@ -70,11 +85,38 @@ function Assert-True([bool]$Condition, [string]$Message) {
     Write-Host "[ok] $Message"
 }
 
+function Normalize-WindowsPath([string]$RawPath) {
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return "" }
+    $trimmed = $RawPath.Trim().Trim('"')
+    try {
+        return [IO.Path]::GetFullPath($trimmed).TrimEnd('\')
+    }
+    catch {
+        return $trimmed.Replace('/', '\').TrimEnd('\')
+    }
+}
+
 function Test-UnderDirectory([string]$Child, [string]$Parent) {
-    if ([string]::IsNullOrWhiteSpace($Child)) { return $false }
-    $c = [IO.Path]::GetFullPath($Child).TrimEnd('\') + '\'
-    $p = [IO.Path]::GetFullPath($Parent).TrimEnd('\') + '\'
+    if ([string]::IsNullOrWhiteSpace($Child) -or [string]::IsNullOrWhiteSpace($Parent)) { return $false }
+    $c = (Normalize-WindowsPath $Child) + '\'
+    $p = (Normalize-WindowsPath $Parent) + '\'
     return $c.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Stop-ProcessTree([System.Diagnostics.Process]$Process) {
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            # PS 5.1-compatible process-tree termination (avoids .NET Core-only `Process.Kill($true)`).
+            & taskkill.exe /PID $Process.Id /T /F 2>$null | Out-Null
+            if (-not $Process.HasExited) {
+                $Process.Kill()
+            }
+        }
+    }
+    catch {
+        Write-Host "cleanup: $($_.Exception.Message)"
+    }
 }
 
 function Invoke-Native([string]$Exe, [string[]]$Arguments, [switch]$AllowFailure) {
@@ -99,11 +141,23 @@ function Invoke-SilentInstaller([string]$Path, [string]$Label, [string[]]$Argume
     # Wait for the installer process only (NOT its descendants): installer hooks may legitimately
     # (re)start a detached daemon that must outlive the installer.
     if (-not $proc.WaitForExit($InstallerTimeoutSeconds * 1000)) {
-        try { $proc.Kill() } catch { Write-Host "Failed to kill hung installer: $($_.Exception.Message)" }
+        Stop-ProcessTree $proc
         Fail "$Label did not finish within ${InstallerTimeoutSeconds}s (possible hidden file-in-use prompt)"
     }
-    $code = $proc.ExitCode
+    $code = [int]$proc.ExitCode
     Assert-True ($code -eq 0) "$Label exited with code 0 (got $code)"
+}
+
+function Invoke-MsiExec([string]$ArgumentString, [string]$Label) {
+    Write-Host "Running ${Label}: msiexec.exe $ArgumentString"
+    $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList $ArgumentString -PassThru
+    $null = $proc.Handle
+    if (-not $proc.WaitForExit($InstallerTimeoutSeconds * 1000)) {
+        Stop-ProcessTree $proc
+        Fail "$Label did not finish within ${InstallerTimeoutSeconds}s"
+    }
+    $code = [int]$proc.ExitCode
+    Assert-True ($code -eq 0 -or $code -eq 3010) "$Label exited with code 0 or 3010 (got $code)"
 }
 
 function Get-OrbitProcesses {
@@ -114,21 +168,64 @@ function Test-ProcessAlive([int]$ProcessId) {
     return [bool](Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)
 }
 
+function Parse-DaemonPidRecord([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $firstToken = ($Raw.Trim() -split '\s+')[0]
+    $parts = @($firstToken -split ':', 2)
+    $daemonPid = 0
+    if (-not [int]::TryParse($parts[0], [ref]$daemonPid) -or $daemonPid -le 0) {
+        return $null
+    }
+    $startTime = $null
+    if ($parts.Count -ge 2 -and -not [string]::IsNullOrWhiteSpace($parts[1])) {
+        $parsedStart = [uint64]0
+        if ([uint64]::TryParse($parts[1], [ref]$parsedStart) -and $parsedStart -gt 0) {
+            $startTime = $parsedStart
+        }
+    }
+    return [pscustomobject]@{
+        Pid = $daemonPid
+        StartTime = $startTime
+    }
+}
+
+function Test-DaemonProcessMatchesHome($Proc, [string]$ExpectedHome) {
+    if ($null -eq $Proc) { return $false }
+    $exe = [string]$Proc.ExecutablePath
+    if ([string]::IsNullOrWhiteSpace($exe) -or -not $exe.EndsWith("\orbit.exe", [StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+    $cmd = [string]$Proc.CommandLine
+    if ([string]::IsNullOrWhiteSpace($cmd)) { return $false }
+    if ($cmd -notmatch '(?i)(?:^|\s)(daemon|service-run)(?:\s|$)') { return $false }
+    if ($cmd -match '(?i)\sdaemon\s+(up|down|status|restart|windows-lifecycle)\b') { return $false }
+
+    $expectedNorm = Normalize-WindowsPath $ExpectedHome
+    $defaultNorm = Normalize-WindowsPath $DefaultOrbitHome
+    $homeMatch = [regex]::Match($cmd, '(?i)--home(?:=|\s+)(?:"([^"]+)"|(\S+))')
+    if ($homeMatch.Success) {
+        $actualHome = if ($homeMatch.Groups[1].Success) { $homeMatch.Groups[1].Value } else { $homeMatch.Groups[2].Value }
+        return (Normalize-WindowsPath $actualHome).Equals($expectedNorm, [StringComparison]::OrdinalIgnoreCase)
+    }
+    return $expectedNorm.Equals($defaultNorm, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-DaemonProcess {
     $pidFile = Join-Path $OrbitHome "daemon.pid"
     if (Test-Path -LiteralPath $pidFile) {
-        $raw = (Get-Content -LiteralPath $pidFile -Raw).Trim()
-        $daemonPid = 0
-        if ([int]::TryParse(($raw -split '\s+')[0], [ref]$daemonPid) -and $daemonPid -gt 0) {
-            $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $daemonPid" -ErrorAction SilentlyContinue
-            if ($proc) { return $proc }
+        $raw = (Get-Content -LiteralPath $pidFile -Raw)
+        $parsed = Parse-DaemonPidRecord $raw
+        if ($null -ne $parsed) {
+            $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $($parsed.Pid)" -ErrorAction SilentlyContinue
+            if (Test-DaemonProcessMatchesHome -Proc $proc -ExpectedHome $OrbitHome) {
+                return $proc
+            }
         }
     }
-    $candidates = Get-OrbitProcesses | Where-Object {
-        $_.CommandLine -match '(?i)\s(daemon|service-run)(\s|$)' -and
-        $_.CommandLine -notmatch '(?i)\sdaemon\s+(up|down|status|restart)\b' -and
+    $candidates = @(Get-OrbitProcesses | Where-Object {
+        (Test-DaemonProcessMatchesHome -Proc $_ -ExpectedHome $OrbitHome) -and
         $_.CommandLine -notmatch '127\.0\.0\.1:16868'
-    }
+    })
     return ($candidates | Select-Object -First 1)
 }
 
@@ -172,25 +269,39 @@ function Get-UninstallEntries {
         Where-Object { $_.PSObject.Properties["DisplayName"] -and $_.DisplayName -eq "Orbit" })
 }
 
+function Get-MsiUninstallEntries {
+    return @(Get-UninstallEntries | Where-Object {
+        $_.PSObject.Properties["WindowsInstaller"] -and $_.WindowsInstaller -eq 1
+    })
+}
+
 function Get-OrbitShortcuts {
     $dirs = @(
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
-        [Environment]::GetFolderPath("Desktop")
-    )
+        (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"),
+        [Environment]::GetFolderPath("Desktop"),
+        [Environment]::GetFolderPath("CommonDesktopDirectory")
+    ) | Select-Object -Unique
     $found = @()
     foreach ($dir in $dirs) {
         if ($dir -and (Test-Path -LiteralPath $dir)) {
             $found += @(Get-ChildItem -LiteralPath $dir -Recurse -Depth 2 -Filter "Orbit.lnk" -ErrorAction SilentlyContinue)
         }
     }
-    return $found
+    return @($found)
+}
+
+function Assert-LayoutAt([string]$TargetDir, [string]$Label) {
+    $cli = Join-Path $TargetDir "orbit.exe"
+    $desktop = Join-Path $TargetDir "orbit-desktop.exe"
+    Assert-True (Test-Path -LiteralPath $cli) "${Label}: $cli exists"
+    Assert-True (Test-Path -LiteralPath $desktop) "${Label}: $desktop exists"
+    $ver = Invoke-Native -Exe $cli -Arguments @("--version")
+    Assert-True ($ver.Output.Contains($ExpectedVersion)) "${Label}: installed orbit.exe reports version $ExpectedVersion"
 }
 
 function Assert-InstalledLayout([string]$Label) {
-    Assert-True (Test-Path -LiteralPath $InstalledCli) "${Label}: $InstalledCli exists"
-    Assert-True (Test-Path -LiteralPath $InstalledDesktop) "${Label}: $InstalledDesktop exists"
-    $ver = Invoke-Orbit @("--version")
-    Assert-True ($ver.Output.Contains($ExpectedVersion)) "${Label}: installed orbit.exe reports version $ExpectedVersion"
+    Assert-LayoutAt -TargetDir $InstallDir -Label $Label
 }
 
 function Save-Diagnostics {
@@ -209,6 +320,7 @@ function Save-Diagnostics {
         if (Test-Path -LiteralPath $InstalledCli) {
             & $InstalledCli daemon status *>&1 | Out-String | Set-Content -LiteralPath (Join-Path $DiagnosticsDir "daemon-status.txt")
         }
+        & schtasks.exe /Query /FO LIST /V 2>&1 | Out-String | Set-Content -LiteralPath (Join-Path $DiagnosticsDir "schtasks.txt")
     }
     catch {
         Write-Host "Failed to collect diagnostics: $($_.Exception.Message)"
@@ -223,16 +335,16 @@ function Stop-SmokeProcesses {
         $null = & $InstalledCli daemon down 2>&1
     }
     foreach ($proc in $script:BackgroundProcesses) {
-        try { if (-not $proc.HasExited) { $proc.Kill($true) } } catch { Write-Host "cleanup: $($_.Exception.Message)" }
+        Stop-ProcessTree $proc
     }
     $script:BackgroundProcesses.Clear()
 }
 
 # --------------------------------------------------------------------------------------------
-# Phase 1: N-1 -> N upgrade while a legacy `%LOCALAPPDATA%\Orbit\orbit.exe` process holds the lock
+# Phase 1 (Conditional): N-1 -> N upgrade while a legacy `%LOCALAPPDATA%\Orbit\orbit.exe` process holds the lock
 # --------------------------------------------------------------------------------------------
 function Invoke-PreviousReleaseUpgrade {
-    Write-Phase "Phase 1: N-1 -> N upgrade over a live legacy %LOCALAPPDATA%\Orbit\orbit.exe lock"
+    Write-Phase "Phase 1 (Conditional): N-1 -> N upgrade over a live legacy %LOCALAPPDATA%\Orbit\orbit.exe lock"
     if ($SkipPreviousRelease) {
         Write-Host "::notice::Skipping N-1 upgrade phase (-SkipPreviousRelease)."
         return $false
@@ -277,39 +389,29 @@ function Invoke-PreviousReleaseUpgrade {
     }
     else {
         Write-Host "Legacy N-1 process kept running; its locked image was replaced without a write-lock error."
-        try { $legacy.Kill($true) } catch { Write-Host "cleanup: $($_.Exception.Message)" }
+        Stop-ProcessTree $legacy
     }
     return $true
 }
 
 # --------------------------------------------------------------------------------------------
-# Phase 2: live daemon + shim, reinstall N over the live installation, survival checks
+# Phase 2 (Mandatory): live supervisor daemon + shim, reinstall N over the live installation, survival checks
 # --------------------------------------------------------------------------------------------
 function Invoke-LiveReinstall([bool]$AlreadyInstalled) {
-    Write-Phase "Phase 2: live daemon + detached shim, reinstall over the live installation"
+    Write-Phase "Phase 2 (Mandatory): live supervisor daemon + detached shim, NSIS reinstall survival"
     if (-not $AlreadyInstalled) {
         Invoke-SilentInstaller -Path $Installer -Label "N ($ExpectedVersion) fresh NSIS install"
     }
     Assert-InstalledLayout "fresh install"
 
-    $up = Invoke-Orbit @("daemon", "up") -AllowFailure
-    $ready = ($up.Code -eq 0) -and (Wait-DaemonReady $ReadyTimeoutSeconds)
-    if (-not $ready) {
-        # GitHub-hosted runners may not start interactive-token Task Scheduler tasks. Fall back to a
-        # detached daemon running from a runtime copy outside the install dir (the migrated layout).
-        Write-Host "::warning::'orbit daemon up' did not produce a reachable daemon on this runner (exit $($up.Code)); falling back to a detached runtime daemon outside $InstallDir."
-        $runtimeDir = Join-Path $WorkDir "runtime"
-        New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
-        $runtimeExe = Join-Path $runtimeDir "orbit.exe"
-        $source = if ($CliAsset -and (Test-Path -LiteralPath $CliAsset)) { $CliAsset } else { $InstalledCli }
-        Copy-Item -LiteralPath $source -Destination $runtimeExe -Force
-        $null = Start-DetachedProcess -Exe $runtimeExe -Arguments @("daemon")
-        Assert-True (Wait-DaemonReady $ReadyTimeoutSeconds) "fallback runtime daemon became reachable"
-    }
+    # Mandatory release gate: `orbit daemon up` supervisor installation and readiness MUST succeed.
+    # Never bypass a broken Task Scheduler / SCM registration with a detached fallback here.
+    $null = Invoke-Orbit @("daemon", "up")
+    Assert-True (Wait-DaemonReady $ReadyTimeoutSeconds) "supervised daemon started by 'orbit daemon up' became reachable within ${ReadyTimeoutSeconds}s"
 
     $daemon = Get-DaemonProcess
-    Assert-True ($null -ne $daemon) "located the live daemon process"
-    Write-Host "Daemon pid=$($daemon.ProcessId) image=$($daemon.ExecutablePath)"
+    Assert-True ($null -ne $daemon) "located and verified live daemon process for home $OrbitHome"
+    Write-Host "Daemon pid=$($daemon.ProcessId) image=$($daemon.ExecutablePath) cmd=$($daemon.CommandLine)"
     Assert-True (-not (Test-UnderDirectory $daemon.ExecutablePath $InstallDir)) "daemon runs from a runtime OUTSIDE $InstallDir (no installer file lock)"
 
     $created = Invoke-Orbit @("--json", "terminal", "create", "--title", "orbit-release-smoke", "--cwd", $WorkDir)
@@ -341,39 +443,85 @@ function Invoke-LiveReinstall([bool]$AlreadyInstalled) {
 }
 
 # --------------------------------------------------------------------------------------------
-# Phase 3: clean uninstall
+# Phase 3 (Mandatory): clean NSIS silent uninstall
 # --------------------------------------------------------------------------------------------
 function Invoke-CleanUninstall {
-    Write-Phase "Phase 3: clean silent uninstall"
+    Write-Phase "Phase 3 (Mandatory): clean NSIS silent uninstall"
     Stop-SmokeProcesses
     $uninstaller = Join-Path $InstallDir "uninstall.exe"
     Assert-True (Test-Path -LiteralPath $uninstaller) "uninstaller exists at $uninstaller"
-    Assert-True ((Get-UninstallEntries).Count -gt 0) "uninstall registry entry exists before uninstall"
+    Assert-True (@(Get-UninstallEntries).Count -gt 0) "uninstall registry entry exists before uninstall"
 
     Invoke-SilentInstaller -Path $uninstaller -Label "NSIS silent uninstall"
     # The NSIS uninstaller re-launches itself from %TEMP%; wait for the files to disappear.
     $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
         if (-not (Test-Path -LiteralPath $InstalledCli) -and -not (Test-Path -LiteralPath $InstalledDesktop) -and
-            (Get-UninstallEntries).Count -eq 0) { break }
+            @(Get-UninstallEntries).Count -eq 0) { break }
         Start-Sleep -Seconds 2
     }
     Assert-True (-not (Test-Path -LiteralPath $InstalledCli)) "uninstall removed $InstalledCli"
     Assert-True (-not (Test-Path -LiteralPath $InstalledDesktop)) "uninstall removed $InstalledDesktop"
-    Assert-True ((Get-UninstallEntries).Count -eq 0) "uninstall removed the 'Orbit' uninstall registry entry"
-    Assert-True ((Get-OrbitShortcuts).Count -eq 0) "uninstall removed Orbit Start Menu / Desktop shortcuts"
+    Assert-True (@(Get-UninstallEntries).Count -eq 0) "uninstall removed the 'Orbit' uninstall registry entry"
+    Assert-True (@(Get-OrbitShortcuts).Count -eq 0) "uninstall removed Orbit Start Menu / Desktop shortcuts"
     Assert-True (Test-Path -LiteralPath $OrbitHome) "user data in $OrbitHome is preserved after uninstall"
+}
+
+# --------------------------------------------------------------------------------------------
+# Phase 4 (Mandatory when -MsiInstaller is supplied): MSI install -> upgrade -> uninstall
+# --------------------------------------------------------------------------------------------
+function Invoke-MsiLifecycleSmoke {
+    if ([string]::IsNullOrWhiteSpace($MsiInstaller)) {
+        Write-Host "::notice::Skipping MSI lifecycle phase (no -MsiInstaller supplied)."
+        return
+    }
+    Write-Phase "Phase 4 (Mandatory): MSI silent install -> in-place upgrade -> clean uninstall"
+    $installLog = Join-Path $DiagnosticsDir "msi-install.log"
+    $upgradeLog = Join-Path $DiagnosticsDir "msi-upgrade.log"
+    $uninstallLog = Join-Path $DiagnosticsDir "msi-uninstall.log"
+
+    Invoke-MsiExec -ArgumentString ('/i "' + $MsiInstaller + '" /qn /norestart /l*v "' + $installLog + '"') -Label "MSI ($ExpectedVersion) silent install"
+
+    $msiEntries = @(Get-MsiUninstallEntries)
+    Assert-True ($msiEntries.Count -gt 0) "MSI install registered an 'Orbit' WindowsInstaller uninstall entry"
+    $detectedMsiDir = $MsiInstallDir
+    foreach ($entry in $msiEntries) {
+        if ($entry.PSObject.Properties["InstallLocation"] -and -not [string]::IsNullOrWhiteSpace([string]$entry.InstallLocation)) {
+            $candidate = ([string]$entry.InstallLocation).Trim().TrimEnd('\')
+            if (Test-Path -LiteralPath (Join-Path $candidate "orbit-desktop.exe")) {
+                $detectedMsiDir = $candidate
+                break
+            }
+        }
+    }
+    Assert-LayoutAt -TargetDir $detectedMsiDir -Label "MSI fresh install"
+
+    Invoke-MsiExec -ArgumentString ('/i "' + $MsiInstaller + '" REINSTALL=ALL REINSTALLMODE=vomus /qn /norestart /l*v "' + $upgradeLog + '"') -Label "MSI ($ExpectedVersion) in-place upgrade/reinstall"
+    Assert-LayoutAt -TargetDir $detectedMsiDir -Label "MSI in-place upgrade"
+
+    Invoke-MsiExec -ArgumentString ('/x "' + $MsiInstaller + '" /qn /norestart /l*v "' + $uninstallLog + '"') -Label "MSI ($ExpectedVersion) silent uninstall"
+    $msiCli = Join-Path $detectedMsiDir "orbit.exe"
+    $msiDesktop = Join-Path $detectedMsiDir "orbit-desktop.exe"
+    Assert-True (-not (Test-Path -LiteralPath $msiCli)) "MSI uninstall removed $msiCli"
+    Assert-True (-not (Test-Path -LiteralPath $msiDesktop)) "MSI uninstall removed $msiDesktop"
+    Assert-True (@(Get-MsiUninstallEntries).Count -eq 0) "MSI uninstall removed the 'Orbit' MSI uninstall registry entry"
+    Assert-True (@(Get-OrbitShortcuts).Count -eq 0) "MSI uninstall removed Orbit Start Menu / Desktop shortcuts"
+    Assert-True (Test-Path -LiteralPath $OrbitHome) "user data in $OrbitHome is preserved after MSI uninstall"
 }
 
 $succeeded = $false
 try {
-    Write-Host "Installer:        $Installer"
+    Write-Host "NSIS Installer:   $Installer"
+    if (-not [string]::IsNullOrWhiteSpace($MsiInstaller)) {
+        Write-Host "MSI Installer:    $MsiInstaller"
+    }
     Write-Host "Expected version: $ExpectedVersion"
-    Write-Host "Install dir:      $InstallDir"
+    Write-Host "NSIS Install dir: $InstallDir"
     Write-Host "Orbit home:       $OrbitHome"
     $upgraded = Invoke-PreviousReleaseUpgrade
     Invoke-LiveReinstall -AlreadyInstalled $upgraded
     Invoke-CleanUninstall
+    Invoke-MsiLifecycleSmoke
     $succeeded = $true
 }
 finally {
@@ -382,5 +530,5 @@ finally {
 }
 
 Write-Host ""
-Write-Host "[windows-release-smoke] PASS: install, live daemon/shim reinstall survival, and clean uninstall verified for $ExpectedVersion."
+Write-Host "[windows-release-smoke] PASS: NSIS install, live daemon/shim survival, clean NSIS uninstall, and MSI lifecycle verified for $ExpectedVersion."
 exit 0

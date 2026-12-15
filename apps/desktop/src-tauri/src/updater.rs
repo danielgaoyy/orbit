@@ -20,12 +20,13 @@ use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const UPDATE_STATE_FILENAME: &str = "desktop-update-state.json";
+pub const UPDATE_STAGING_MARKER_FILENAME: &str = ".orbit-update-staging";
 const STALE_UPDATE_STAGING_MAX_AGE: Duration = Duration::from_secs(3600);
 const STALE_INSTALLING_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateTransactionStatus {
-    /// "installing" | "completed" | "failed" | "cancelled"
+    /// "installing" | "verifying" | "completed" | "failed" | "cancelled"
     pub state: String,
     pub from_version: String,
     pub target_version: String,
@@ -33,6 +34,10 @@ pub struct UpdateTransactionStatus {
     pub package_kind: String,
     pub message: Option<String>,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_sidecar_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,8 +552,11 @@ fn build_github_release_download_client(
 }
 
 /// Create a private `0700` unique staging directory inside `std::env::temp_dir()` using atomic
-/// `mkdir` (never follows pre-existing symlinks or reuses predictable PID-named directories).
+/// `mkdir` (never follows pre-existing symlinks or reuses predictable PID-named directories),
+/// and stamp it with an Orbit-owned `.orbit-update-staging` marker file.
 fn create_private_update_staging_dir() -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
     let base = std::env::temp_dir();
     for _ in 0..16 {
         let rand_hex =
@@ -563,7 +571,27 @@ fn create_private_update_staging_dir() -> Result<PathBuf, String> {
             builder.mode(0o700);
         }
         match builder.create(&candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                let marker_path = candidate.join(UPDATE_STAGING_MARKER_FILENAME);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let write_marker = opts
+                    .open(&marker_path)
+                    .and_then(|mut f| f.write_all(b"orbit-update-staging\n"));
+                if let Err(e) = write_marker {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                    return Err(format!(
+                        "Failed to write update staging marker file {}: {e}",
+                        marker_path.display()
+                    ));
+                }
+                return Ok(candidate);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(format!(
@@ -679,13 +707,26 @@ pub fn reconcile_update_transaction(
     current_version: &str,
     now_ms: u64,
 ) -> (UpdateTransactionStatus, bool) {
-    if status.state != "installing" {
+    if status.state != "installing" && status.state != "verifying" {
         return (status, false);
     }
     if compare_semver(current_version, &status.target_version) != Ordering::Less {
         status.state = "completed".to_string();
         status.message = Some(format!("Updated Orbit Desktop to v{current_version}."));
         status.updated_at_ms = now_ms;
+        status.staging_dir = None;
+        status.retired_sidecar_path = None;
+        return (status, true);
+    }
+    if status.state == "verifying" {
+        status.state = "failed".to_string();
+        status.message = Some(format!(
+            "Update verification failed: installer completed, but Orbit Desktop relaunched as v{} instead of v{}.",
+            current_version, status.target_version
+        ));
+        status.updated_at_ms = now_ms;
+        status.staging_dir = None;
+        status.retired_sidecar_path = None;
         return (status, true);
     }
     if now_ms.saturating_sub(status.updated_at_ms) >= STALE_INSTALLING_TIMEOUT_MS {
@@ -695,6 +736,8 @@ pub fn reconcile_update_transaction(
             status.target_version, current_version
         ));
         status.updated_at_ms = now_ms;
+        status.staging_dir = None;
+        status.retired_sidecar_path = None;
         return (status, true);
     }
     (status, false)
@@ -708,10 +751,23 @@ pub fn reconcile_update_transaction_on_startup() {
     let Some(status) = load_update_transaction_status(&path) else {
         return;
     };
+    let prev_retired = status.retired_sidecar_path.clone();
     let (reconciled, changed) =
         reconcile_update_transaction(status, CURRENT_APP_VERSION, now_epoch_ms());
-    if changed && let Err(err) = save_update_transaction_status(&path, &reconciled) {
-        tracing::warn!(error = %err, "Failed to save reconciled desktop update status");
+    if changed {
+        if let Some(ref retired_str) = prev_retired {
+            let retired_path = Path::new(retired_str);
+            if let Some(inst_dir) = retired_path.parent() {
+                if reconciled.state == "failed" {
+                    let _ = restore_retired_sidecar(inst_dir, retired_path);
+                } else if reconciled.state == "completed" && inst_dir.join("orbit.exe").is_file() {
+                    let _ = std::fs::remove_file(retired_path);
+                }
+            }
+        }
+        if let Err(err) = save_update_transaction_status(&path, &reconciled) {
+            tracing::warn!(error = %err, "Failed to save reconciled desktop update status");
+        }
     }
 }
 
@@ -722,8 +778,44 @@ pub fn get_last_update_status_impl() -> Result<Option<UpdateTransactionStatus>, 
     Ok(load_update_transaction_status(&path))
 }
 
-/// Sweep stale `orbit-update-*` staging directories older than `max_age` inside `base_dir`.
-pub fn sweep_stale_update_staging_dirs_in(base_dir: &Path, max_age: Duration) -> usize {
+/// Returns `true` only for exact `orbit-update-<24 lowercase hex chars>` directory names
+/// generated by `create_private_update_staging_dir`.
+pub fn is_valid_update_staging_dir_name(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix("orbit-update-") else {
+        return false;
+    };
+    hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn paths_match_for_staging(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    normalize_win_path_prefix(&a.to_string_lossy())
+        == normalize_win_path_prefix(&b.to_string_lossy())
+}
+
+/// Sweep stale Orbit-owned `orbit-update-<24hex>` staging directories older than `max_age`
+/// inside `base_dir`, requiring an `.orbit-update-staging` regular-file marker, rejecting
+/// symlinks / reparse points, and skipping any active transaction staging directory.
+pub fn sweep_stale_update_staging_dirs_with_active(
+    base_dir: &Path,
+    max_age: Duration,
+    active_staging_dir: Option<&Path>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(base_dir) else {
         return 0;
     };
@@ -732,17 +824,32 @@ pub fn sweep_stale_update_staging_dirs_in(base_dir: &Path, max_age: Duration) ->
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !name_str.starts_with("orbit-update-") {
+        if !is_valid_update_staging_dir_name(&name_str) {
             continue;
         }
         let path = entry.path();
-        if !path.is_dir() {
+        if active_staging_dir.is_some_and(|active| paths_match_for_staging(&path, active)) {
             continue;
         }
-        let is_stale = entry
-            .metadata()
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || is_reparse_point(&meta) {
+            continue;
+        }
+        let marker = path.join(UPDATE_STAGING_MARKER_FILENAME);
+        let Ok(marker_meta) = std::fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        if marker_meta.file_type().is_symlink()
+            || !marker_meta.file_type().is_file()
+            || is_reparse_point(&marker_meta)
+        {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
             .ok()
-            .and_then(|m| m.modified().ok())
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= max_age);
         if is_stale && std::fs::remove_dir_all(&path).is_ok() {
@@ -755,7 +862,16 @@ pub fn sweep_stale_update_staging_dirs_in(base_dir: &Path, max_age: Duration) ->
 /// Sweep stale `%TEMP%\orbit-update-*` staging directories older than 1 hour on startup (`W-P2-03`).
 pub fn sweep_stale_update_staging_dirs() {
     let base = std::env::temp_dir();
-    let removed = sweep_stale_update_staging_dirs_in(&base, STALE_UPDATE_STAGING_MAX_AGE);
+    let active_staging = default_update_state_path()
+        .and_then(|p| load_update_transaction_status(&p))
+        .filter(|s| s.state == "installing" || s.state == "verifying")
+        .and_then(|s| s.staging_dir)
+        .map(PathBuf::from);
+    let removed = sweep_stale_update_staging_dirs_with_active(
+        &base,
+        STALE_UPDATE_STAGING_MAX_AGE,
+        active_staging.as_deref(),
+    );
     if removed > 0 {
         tracing::info!(
             removed,
@@ -1126,25 +1242,52 @@ fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Proactively retires `$INSTDIR\orbit.exe` aside (`orbit.exe.old.<pid>.<seq>`) before running
-/// the Windows installer so mapped running daemon/shim images never block file writes (`W-P0-01`).
-pub fn retire_bundled_sidecar_before_update(inst_dir: &Path) -> Option<PathBuf> {
+/// Encodes a PowerShell script as UTF-8 with BOM (`EF BB BF`) so Windows PowerShell 5.1
+/// decodes non-ASCII / Unicode paths cleanly instead of using the legacy system code page.
+pub fn encode_utf8_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(3 + text.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+/// Proactively retires `$INSTDIR\orbit.exe` aside to `retired_path` before running the
+/// Windows installer so mapped running daemon/shim images never block file writes (`W-P0-01`).
+pub fn retire_bundled_sidecar_to(inst_dir: &Path, retired_path: &Path) -> Option<PathBuf> {
     let sidecar = inst_dir.join("orbit.exe");
     if !sidecar.is_file() {
         return None;
     }
-    let retired = inst_dir.join(format!("orbit.exe.old.{}", next_unique_temp_suffix()));
-    match std::fs::rename(&sidecar, &retired) {
-        Ok(()) => Some(retired),
+    match std::fs::rename(&sidecar, retired_path) {
+        Ok(()) => Some(retired_path.to_path_buf()),
         Err(err) => {
             tracing::warn!(
                 path = %sidecar.display(),
+                target = %retired_path.display(),
                 error = %err,
-                "Could not pre-retire bundled orbit.exe before Windows update; NSIS hook will retry"
+                "Could not pre-retire bundled orbit.exe before Windows update; coordinator/NSIS hook will retry"
             );
             None
         }
     }
+}
+
+/// Proactively retires `$INSTDIR\orbit.exe` aside (`orbit.exe.old.<pid>.<seq>`) before running
+/// the Windows installer so mapped running daemon/shim images never block file writes (`W-P0-01`).
+#[cfg(test)]
+pub fn retire_bundled_sidecar_before_update(inst_dir: &Path) -> Option<PathBuf> {
+    let retired = inst_dir.join(format!("orbit.exe.old.{}", next_unique_temp_suffix()));
+    retire_bundled_sidecar_to(inst_dir, &retired)
+}
+
+/// Restores a previously retired sidecar backup back to `$INSTDIR\orbit.exe` if the
+/// installation failed, was cancelled, or failed to spawn its coordinator.
+pub fn restore_retired_sidecar(inst_dir: &Path, retired_path: &Path) -> std::io::Result<()> {
+    let sidecar = inst_dir.join("orbit.exe");
+    if sidecar.exists() || !retired_path.is_file() {
+        return Ok(());
+    }
+    std::fs::rename(retired_path, &sidecar)
 }
 
 struct WindowsCoordinatorParams<'a> {
@@ -1153,8 +1296,10 @@ struct WindowsCoordinatorParams<'a> {
     install_kind: WindowsInstallKind,
     inst_dir: &'a Path,
     launch_exe: &'a Path,
+    orbit_home: &'a Path,
     staging_dir: &'a Path,
     state_file: &'a Path,
+    retired_sidecar: Option<&'a Path>,
     from_version: &'a str,
     target_version: &'a str,
 }
@@ -1163,35 +1308,47 @@ fn build_windows_update_coordinator_script(p: &WindowsCoordinatorParams<'_>) -> 
     let ps_installer = ps_single_quote(&p.installer_path.to_string_lossy());
     let ps_inst_dir = ps_single_quote(&p.inst_dir.to_string_lossy());
     let ps_launch_exe = ps_single_quote(&p.launch_exe.to_string_lossy());
+    let ps_orbit_home = ps_single_quote(&p.orbit_home.to_string_lossy());
     let ps_staging = ps_single_quote(&p.staging_dir.to_string_lossy());
     let ps_state_file = ps_single_quote(&p.state_file.to_string_lossy());
+    let ps_retired_sidecar = ps_single_quote(
+        p.retired_sidecar
+            .map(|path| path.to_string_lossy().into_owned())
+            .as_deref()
+            .unwrap_or(""),
+    );
     let ps_from = ps_single_quote(p.from_version);
     let ps_target = ps_single_quote(p.target_version);
     let ps_kind = ps_single_quote(p.install_kind.as_str());
     let is_msi = matches!(p.install_kind, WindowsInstallKind::Msi);
 
     let install_invocation = if is_msi {
-        r#"$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $InstallerPath, '/passive', '/norestart') -Wait -PassThru"#
+        r#"$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList ('/i "' + $InstallerPath + '" /passive /norestart') -PassThru"#
     } else {
-        r#"$proc = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -Wait -PassThru"#
+        r#"$proc = Start-Process -FilePath $InstallerPath -ArgumentList @('/S') -PassThru"#
     };
 
     format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
+        r#"$ErrorActionPreference = 'Stop'
 $ParentPid = {parent_pid}
 $InstallerPath = {ps_installer}
 $InstDir = {ps_inst_dir}
 $LaunchExe = {ps_launch_exe}
+$OrbitHome = {ps_orbit_home}
 $StagingDir = {ps_staging}
 $StateFile = {ps_state_file}
+$RetiredSidecar = {ps_retired_sidecar}
 $FromVer = {ps_from}
 $TargetVer = {ps_target}
 $PkgKind = {ps_kind}
+$InstallerTimeoutSec = 600
 
 function Write-UpdateState([string]$State, [string]$Message) {{
   try {{
     $parent = Split-Path -Parent $StateFile
-    if ($parent -and -not (Test-Path $parent)) {{ New-Item -ItemType Directory -Force -Path $parent | Out-Null }}
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {{
+      New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }}
     $obj = [ordered]@{{
       state = $State
       from_version = $FromVer
@@ -1200,80 +1357,214 @@ function Write-UpdateState([string]$State, [string]$Message) {{
       message = $Message
       updated_at_ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     }}
+    if ($State -eq 'installing' -or $State -eq 'verifying') {{
+      $obj['staging_dir'] = $StagingDir
+      if (-not [string]::IsNullOrWhiteSpace($RetiredSidecar)) {{
+        $obj['retired_sidecar_path'] = $RetiredSidecar
+      }}
+    }}
     $json = $obj | ConvertTo-Json -Compress
     $tmp = "$StateFile.tmp.$PID"
     [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
-    Move-Item -Force $tmp $StateFile
-  }} catch {{}}
+    Move-Item -Force -LiteralPath $tmp -Destination $StateFile
+  }} catch {{
+    Write-Warning ("Failed to persist update state: " + $_.Exception.Message)
+  }}
 }}
 
-# 1. Wait up to 30s for orbit-desktop.exe parent process to exit cleanly.
+function Restore-RetiredSidecar {{
+  $sidecar = Join-Path $InstDir 'orbit.exe'
+  if (-not [string]::IsNullOrWhiteSpace($RetiredSidecar) -and (Test-Path -LiteralPath $RetiredSidecar) -and -not (Test-Path -LiteralPath $sidecar)) {{
+    try {{
+      Move-Item -Force -LiteralPath $RetiredSidecar -Destination $sidecar
+    }} catch {{
+      Write-Warning ("Failed to restore retired orbit.exe: " + $_.Exception.Message)
+    }}
+  }}
+}}
+
+function Relaunch-OrbitDesktop {{
+  if (Test-Path -LiteralPath $LaunchExe) {{
+    $alreadyRunning = Get-Process -Name 'orbit-desktop' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne $ParentPid }}
+    if (-not $alreadyRunning) {{
+      try {{
+        Start-Process -FilePath $LaunchExe | Out-Null
+      }} catch {{
+        Write-Warning ("Failed to relaunch Orbit Desktop: " + $_.Exception.Message)
+      }}
+    }}
+  }}
+}}
+
+function Cleanup-StagingDir {{
+  Start-Sleep -Seconds 2
+  if (Test-Path -LiteralPath $StagingDir) {{
+    try {{ Remove-Item -Recurse -Force -LiteralPath $StagingDir -ErrorAction Stop }} catch {{}}
+  }}
+}}
+
+function Find-OrbitScheduledTasks {{
+  $names = @()
+  try {{
+    $csv = & schtasks.exe /Query /FO CSV /NH 2>$null
+    foreach ($line in $csv) {{
+      if ($line -match '^"\\?(Orbit-Daemon-[^"]+|OrbitDaemon)"') {{
+        $names += $Matches[1]
+      }}
+    }}
+  }} catch {{}}
+  return @($names | Select-Object -Unique)
+}}
+
+function Test-IsWindowsDevDaemon([string]$CliPath) {{
+  if (-not [string]::IsNullOrWhiteSpace($CliPath) -and (Test-Path -LiteralPath $CliPath)) {{
+    try {{
+      $devOut = (& $CliPath --home $OrbitHome daemon windows-lifecycle dev-check 2>$null) -join "`n"
+      if ($LASTEXITCODE -eq 0 -and ($devOut -match '(?i)^\s*(true|dev)\s*$' -or $devOut -match '(?i)"is_dev"\s*:\s*true' -or $devOut -match '(?i)[\\/]target[\\/]debug[\\/]')) {{
+        return $true
+      }}
+    }} catch {{}}
+  }}
+  foreach ($svc in @('orbit-daemon', 'OrbitDaemon')) {{
+    try {{
+      $qc = (& sc.exe qc $svc 2>$null) -join "`n"
+      if ($LASTEXITCODE -eq 0 -and $qc -match '(?i)[\\/]target[\\/]debug[\\/]') {{
+        return $true
+      }}
+    }} catch {{}}
+  }}
+  foreach ($tn in @(Find-OrbitScheduledTasks)) {{
+    try {{
+      $xml = (& schtasks.exe /Query /TN $tn /XML 2>$null) -join "`n"
+      if ($LASTEXITCODE -eq 0 -and $xml -match '(?i)[\\/]target[\\/]debug[\\/]') {{
+        return $true
+      }}
+    }} catch {{}}
+  }}
+  return $false
+}}
+
+function Test-HasOrbitSupervisorOrDaemon {{
+  if (Test-Path -LiteralPath (Join-Path $OrbitHome 'daemon.pid')) {{ return $true }}
+  if (@(Find-OrbitScheduledTasks).Count -gt 0) {{ return $true }}
+  foreach ($svc in @('orbit-daemon', 'OrbitDaemon')) {{
+    try {{
+      $null = & sc.exe query $svc 2>$null
+      if ($LASTEXITCODE -eq 0) {{ return $true }}
+    }} catch {{}}
+  }}
+  return $false
+}}
+
+# 1. Wait up to 30s for orbit-desktop.exe parent process to exit cleanly; fail explicitly on timeout.
+$parentExited = $false
 for ($i = 0; $i -lt 120; $i++) {{
-  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {{ break }}
+  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {{
+    $parentExited = $true
+    break
+  }}
   Start-Sleep -Milliseconds 250
 }}
-
-# 2. Proactively rename $InstDir\orbit.exe aside so mapped running shims never block installation.
-$sidecar = Join-Path $InstDir 'orbit.exe'
-if (Test-Path $sidecar) {{
-  try {{
-    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    Rename-Item -Force -Path $sidecar -NewName "orbit.exe.old.$PID.$ts"
-  }} catch {{}}
+if (-not $parentExited) {{
+  Restore-RetiredSidecar
+  Write-UpdateState 'failed' ("Timed out waiting for Orbit Desktop (PID $ParentPid) to exit before installation.")
+  Cleanup-StagingDir
+  exit 1
 }}
 
-# 3. Execute passive/silent installer matching current package provenance ({pkg_kind}).
+# 2. If $InstDir\orbit.exe was not already pre-retired, rename it aside and track its backup path.
+$sidecar = Join-Path $InstDir 'orbit.exe'
+if (Test-Path -LiteralPath $sidecar) {{
+  try {{
+    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $retiredName = "orbit.exe.old.$PID.$ts"
+    Rename-Item -Force -LiteralPath $sidecar -NewName $retiredName
+    $RetiredSidecar = Join-Path $InstDir $retiredName
+  }} catch {{
+    Write-UpdateState 'failed' ("Failed to retire bundled orbit.exe before installation: " + $_.Exception.Message)
+    Relaunch-OrbitDesktop
+    Cleanup-StagingDir
+    exit 1
+  }}
+}}
+
+# 3. Execute passive/silent installer matching current package provenance ({pkg_kind}) with bounded timeout.
 $exitCode = -1
 try {{
   {install_invocation}
-  if ($null -ne $proc) {{ $exitCode = [int]$proc.ExitCode }}
+  if ($null -eq $proc) {{
+    throw 'Start-Process returned null process handle.'
+  }}
+  $null = $proc.Handle
+  if (-not $proc.WaitForExit($InstallerTimeoutSec * 1000)) {{
+    try {{ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
+    Restore-RetiredSidecar
+    Write-UpdateState 'failed' ("Windows installer timed out after ${{InstallerTimeoutSec}}s.")
+    Relaunch-OrbitDesktop
+    Cleanup-StagingDir
+    exit 1
+  }}
+  $exitCode = [int]$proc.ExitCode
 }} catch {{
-  Write-UpdateState 'failed' ("Failed to launch installer: " + $_.Exception.Message)
+  Restore-RetiredSidecar
+  Write-UpdateState 'failed' ("Failed to execute Windows installer: " + $_.Exception.Message)
+  Relaunch-OrbitDesktop
+  Cleanup-StagingDir
   exit 1
 }}
 
 if ($exitCode -eq 0 -or $exitCode -eq 3010) {{
-  Write-UpdateState 'completed' ("Updated Orbit Desktop from v$FromVer to v$TargetVer.")
+  if (-not (Test-Path -LiteralPath $LaunchExe)) {{
+    Restore-RetiredSidecar
+    Write-UpdateState 'failed' ("Windows installer exited with code $exitCode, but $LaunchExe was not found after installation.")
+    Cleanup-StagingDir
+    exit 1
+  }}
+
+  # Leave verification to the relaunched Desktop process (`reconcile_update_transaction_on_startup`)
+  # so a no-op or mismatched installation can never falsely report `completed`.
+  Write-UpdateState 'verifying' ("Installer finished (code $exitCode); verifying Orbit Desktop v$TargetVer on relaunch.")
+
   # 4. Sync bundled orbit.exe to %USERPROFILE%\.local\bin\orbit.exe and reconcile local daemon if configured.
-  $orbitHome = Join-Path $env:USERPROFILE '.orbit'
   $newSidecar = Join-Path $InstDir 'orbit.exe'
-  if ((Test-Path $orbitHome) -and (Test-Path $newSidecar)) {{
-    $taskXml = (& schtasks.exe /Query /TN OrbitDaemon /XML 2>$null) -join "`n"
-    $isDev = $taskXml -and ($taskXml -match '[\\/]target[\\/]debug[\\/]')
-    if (-not $isDev) {{
+  if ((Test-Path -LiteralPath $OrbitHome) -and (Test-Path -LiteralPath $newSidecar)) {{
+    if (-not (Test-IsWindowsDevDaemon $newSidecar)) {{
+      try {{
+        $null = & $newSidecar --home $OrbitHome daemon windows-lifecycle migrate --install-dir $InstDir 2>$null
+      }} catch {{}}
       try {{
         $binDir = Join-Path $env:USERPROFILE '.local\bin'
         New-Item -ItemType Directory -Force -Path $binDir | Out-Null
         $dst = Join-Path $binDir 'orbit.exe'
         $tmp = Join-Path $binDir ("orbit.new.$PID.exe")
-        Copy-Item -Force $newSidecar $tmp
-        if (Test-Path $dst) {{
-          try {{ Rename-Item -Force $dst ("orbit.exe.old.$PID") }} catch {{}}
+        Copy-Item -Force -LiteralPath $newSidecar -Destination $tmp
+        if (Test-Path -LiteralPath $dst) {{
+          try {{ Rename-Item -Force -LiteralPath $dst -NewName ("orbit.exe.old.$PID") }} catch {{}}
         }}
-        Move-Item -Force $tmp $dst
-        if ($taskXml -or (Test-Path (Join-Path $orbitHome 'daemon.pid'))) {{
-          & $dst daemon up *>$null
+        Move-Item -Force -LiteralPath $tmp -Destination $dst
+        if (Test-HasOrbitSupervisorOrDaemon) {{
+          & $dst --home $OrbitHome daemon up *>$null
         }}
-      }} catch {{}}
+      }} catch {{
+        Write-Warning ("Post-install local daemon sync encountered an error: " + $_.Exception.Message)
+      }}
     }}
   }}
 
   # 5. Relaunch Orbit Desktop exactly once (skip if installer already relaunched it).
-  if (Test-Path $LaunchExe) {{
-    $alreadyRunning = Get-Process -Name 'orbit-desktop' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne $ParentPid }}
-    if (-not $alreadyRunning) {{
-      Start-Process -FilePath $LaunchExe | Out-Null
-    }}
-  }}
+  Relaunch-OrbitDesktop
 }} elseif ($exitCode -eq 1602 -or $exitCode -eq 1223) {{
+  Restore-RetiredSidecar
   Write-UpdateState 'cancelled' 'Windows update was cancelled by user.'
+  Relaunch-OrbitDesktop
 }} else {{
+  Restore-RetiredSidecar
   Write-UpdateState 'failed' ("Windows installer exited with code $exitCode.")
+  Relaunch-OrbitDesktop
 }}
 
 # 6. Clean staging directory best-effort.
-Start-Sleep -Seconds 2
-try {{ Remove-Item -Recurse -Force $StagingDir }} catch {{}}
+Cleanup-StagingDir
 "#,
         parent_pid = p.parent_pid,
         pkg_kind = p.install_kind.as_str(),
@@ -1287,22 +1578,45 @@ fn prepare_for_updater_exit(app: &AppHandle) {
     tauri_plugin_single_instance::destroy(app);
 }
 
-fn record_installing_status(target_version: &str, package_kind: &str) {
+fn record_update_transaction_state(
+    state: &str,
+    target_version: &str,
+    package_kind: &str,
+    message: String,
+    staging_dir: Option<&Path>,
+    retired_sidecar_path: Option<&Path>,
+) {
     if let Some(path) = default_update_state_path() {
         let status = UpdateTransactionStatus {
-            state: "installing".to_string(),
+            state: state.to_string(),
             from_version: CURRENT_APP_VERSION.to_string(),
             target_version: target_version.to_string(),
             package_kind: package_kind.to_string(),
-            message: Some(format!(
-                "Installing Orbit Desktop v{target_version} ({package_kind})…"
-            )),
+            message: Some(message),
             updated_at_ms: now_epoch_ms(),
+            staging_dir: staging_dir.map(|p| p.to_string_lossy().into_owned()),
+            retired_sidecar_path: retired_sidecar_path.map(|p| p.to_string_lossy().into_owned()),
         };
         if let Err(err) = save_update_transaction_status(&path, &status) {
             tracing::warn!(error = %err, "Failed to persist desktop update transaction status");
         }
     }
+}
+
+fn record_installing_status(
+    target_version: &str,
+    package_kind: &str,
+    staging_dir: Option<&Path>,
+    retired_sidecar_path: Option<&Path>,
+) {
+    record_update_transaction_state(
+        "installing",
+        target_version,
+        package_kind,
+        format!("Installing Orbit Desktop v{target_version} ({package_kind})…"),
+        staging_dir,
+        retired_sidecar_path,
+    );
 }
 
 async fn update_windows_installer_and_relaunch(
@@ -1336,8 +1650,45 @@ async fn update_windows_installer_and_relaunch(
         .parent()
         .ok_or_else(|| "Failed to determine Orbit installation directory".to_string())?
         .to_path_buf();
+    let orbit_home = resolve_orbit_home_dir()
+        .or_else(|| resolve_user_home_dir().map(|h| h.join(".orbit")))
+        .unwrap_or_else(|| staging_dir.join(".orbit"));
     let state_file =
         default_update_state_path().unwrap_or_else(|| staging_dir.join(UPDATE_STATE_FILENAME));
+
+    // Plan the retired sidecar backup path before generating the coordinator,
+    // but DO NOT retire $INSTDIR\orbit.exe until after the coordinator script is written and validated.
+    let planned_retired_sidecar = inst_dir
+        .join("orbit.exe")
+        .is_file()
+        .then(|| inst_dir.join(format!("orbit.exe.old.{}", next_unique_temp_suffix())));
+
+    let script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
+        parent_pid: std::process::id(),
+        installer_path: &installer_path,
+        install_kind,
+        inst_dir: &inst_dir,
+        launch_exe: &cur_exe,
+        orbit_home: &orbit_home,
+        staging_dir: &staging_dir,
+        state_file: &state_file,
+        retired_sidecar: planned_retired_sidecar.as_deref(),
+        from_version: CURRENT_APP_VERSION,
+        target_version,
+    });
+    let coordinator_path = staging_dir.join("orbit-update-coordinator.ps1");
+    let script_bytes = encode_utf8_with_bom(&script);
+    if let Err(err) = std::fs::write(&coordinator_path, &script_bytes) {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(format!("Failed to write Windows update coordinator: {err}"));
+    }
+    if std::fs::metadata(&coordinator_path)
+        .map(|m| m.len() as usize != script_bytes.len())
+        .unwrap_or(true)
+    {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err("Failed to validate written Windows update coordinator script".to_string());
+    }
 
     emit_progress(
         on_progress,
@@ -1350,25 +1701,15 @@ async fn update_windows_installer_and_relaunch(
     );
 
     crate::window_state::flush_on_exit(app);
-    record_installing_status(target_version, install_kind.as_str());
-    let _ = retire_bundled_sidecar_before_update(&inst_dir);
-
-    let script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
-        parent_pid: std::process::id(),
-        installer_path: &installer_path,
-        install_kind,
-        inst_dir: &inst_dir,
-        launch_exe: &cur_exe,
-        staging_dir: &staging_dir,
-        state_file: &state_file,
-        from_version: CURRENT_APP_VERSION,
+    let retired_sidecar = planned_retired_sidecar
+        .as_deref()
+        .and_then(|dst| retire_bundled_sidecar_to(&inst_dir, dst));
+    record_installing_status(
         target_version,
-    });
-    let coordinator_path = staging_dir.join("orbit-update-coordinator.ps1");
-    if let Err(err) = std::fs::write(&coordinator_path, script.as_bytes()) {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(format!("Failed to write Windows update coordinator: {err}"));
-    }
+        install_kind.as_str(),
+        Some(&staging_dir),
+        retired_sidecar.as_deref(),
+    );
 
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -1391,6 +1732,17 @@ async fn update_windows_installer_and_relaunch(
         cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     }
     if let Err(e) = cmd.spawn() {
+        if let Some(ref retired) = retired_sidecar {
+            let _ = restore_retired_sidecar(&inst_dir, retired);
+        }
+        record_update_transaction_state(
+            "failed",
+            target_version,
+            install_kind.as_str(),
+            format!("Failed to launch Windows update coordinator: {e}"),
+            None,
+            None,
+        );
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(format!("Failed to launch Windows update coordinator: {e}"));
     }
@@ -1412,21 +1764,43 @@ fn build_macos_dmg_updater_script(
     let sq_mount = shell_single_quote(&mount_dir.to_string_lossy());
     let sq_staging = shell_single_quote(&staging_dir.to_string_lossy());
 
-    // Atomic bundle swap (M-P1-01): stage into "$DEST.new", move "$DEST" -> "$DEST.prev",
-    // promote "$DEST.new" -> "$DEST", roll back "$DEST.prev" -> "$DEST" on any error,
-    // and only delete "$DEST.prev" after the new bundle is live.
+    // Atomic bundle swap (M-P1-01 / R1-#17):
+    // 1. Recover an existing valid `.prev` backup if `$TARGET` is missing before starting.
+    // 2. Stage into unique `"$TARGET.new.$$"` and verify `Contents/Info.plist` exists.
+    // 3. Move `"$TARGET"` -> unique `"$TARGET.prev.$$"`, promote `"$TARGET.new.$$"` -> `"$TARGET"`,
+    //    verify the promoted bundle, roll back `"$TARGET.prev.$$"` -> `"$TARGET"` on any error,
+    //    and delete `"$TARGET.prev.$$"` ONLY after verified promotion.
+    // 4. Treat failed primary + fallback installs as terminal errors without launching a broken bundle.
     format!(
         "(
           for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
             kill -0 {my_pid} 2>/dev/null || break
             sleep 0.25
           done
+          recover_existing_backup() {{
+            TARGET=\"$1\"
+            if [ -f \"$TARGET/Contents/Info.plist\" ]; then
+              return 0
+            fi
+            for CAND in \"$TARGET.prev\" \"$TARGET.prev.\"* ; do
+              if [ -f \"$CAND/Contents/Info.plist\" ]; then
+                rm -rf \"$TARGET\" 2>/dev/null || true
+                mv \"$CAND\" \"$TARGET\" 2>/dev/null && return 0
+              fi
+            done
+            return 0
+          }}
           install_app_atomically() {{
             TARGET=\"$1\"
-            NEW=\"$TARGET.new\"
-            PREV=\"$TARGET.prev\"
-            rm -rf \"$NEW\" \"$PREV\"
+            NEW=\"$TARGET.new.$$\"
+            PREV=\"$TARGET.prev.$$\"
+            recover_existing_backup \"$TARGET\"
+            rm -rf \"$NEW\"
             if ! ditto {sq_src_app} \"$NEW\" 2>/dev/null; then
+              rm -rf \"$NEW\"
+              return 1
+            fi
+            if [ ! -d \"$NEW/Contents\" ] || [ ! -f \"$NEW/Contents/Info.plist\" ]; then
               rm -rf \"$NEW\"
               return 1
             fi
@@ -1436,7 +1810,8 @@ fn build_macos_dmg_updater_script(
                 return 1
               fi
             fi
-            if ! mv \"$NEW\" \"$TARGET\" 2>/dev/null; then
+            if ! mv \"$NEW\" \"$TARGET\" 2>/dev/null || [ ! -f \"$TARGET/Contents/Info.plist\" ]; then
+              rm -rf \"$TARGET\" 2>/dev/null || true
               if [ -e \"$PREV\" ]; then
                 mv \"$PREV\" \"$TARGET\" 2>/dev/null || true
               fi
@@ -1447,13 +1822,28 @@ fn build_macos_dmg_updater_script(
             return 0
           }}
           DEST={sq_target}
-          if ! install_app_atomically \"$DEST\"; then
+          INSTALL_OK=0
+          if install_app_atomically \"$DEST\"; then
+            INSTALL_OK=1
+          else
             mkdir -p \"$HOME/Applications\"
-            DEST=\"$HOME/Applications/Orbit.app\"
-            install_app_atomically \"$DEST\" || true
+            FALLBACK_DEST=\"$HOME/Applications/Orbit.app\"
+            if [ \"$FALLBACK_DEST\" != \"$DEST\" ] && install_app_atomically \"$FALLBACK_DEST\"; then
+              DEST=\"$FALLBACK_DEST\"
+              INSTALL_OK=1
+            fi
+          fi
+          if [ \"$INSTALL_OK\" != 1 ]; then
+            hdiutil detach {sq_mount} -quiet 2>/dev/null || hdiutil detach {sq_mount} -force -quiet 2>/dev/null || true
+            rm -rf {sq_staging}
+            if [ -f {sq_target}/Contents/Info.plist ]; then
+              open {sq_target}
+            fi
+            exit 1
           fi
           xattr -dr com.apple.quarantine \"$DEST\" 2>/dev/null || true
-          if [ -x \"$DEST/Contents/MacOS/orbit\" ] && [ -d \"$HOME/.orbit\" ]; then
+          ORBIT_HOME_DIR=\"${{ORBIT_HOME:-$HOME/.orbit}}\"
+          if [ -x \"$DEST/Contents/MacOS/orbit\" ] && [ -d \"$ORBIT_HOME_DIR\" ]; then
             PLIST=\"$HOME/Library/LaunchAgents/dev.orbit.daemon.plist\"
             if [ ! -f \"$PLIST\" ] || ! grep -q '/target/debug/' \"$PLIST\" 2>/dev/null; then
               mkdir -p \"$HOME/.local/bin\"
@@ -1570,7 +1960,7 @@ async fn update_macos_dmg_and_relaunch(
     );
 
     let target_version = tag_name.trim_start_matches(['v', 'V']);
-    record_installing_status(target_version, "dmg");
+    record_installing_status(target_version, "dmg", Some(&staging_dir), None);
     let updater_script =
         build_macos_dmg_updater_script(my_pid, &target_app, &src_app, &mount_dir, &staging_dir);
 
@@ -1711,7 +2101,7 @@ async fn update_linux_deb_and_relaunch(
     );
 
     let target_version = tag_name.trim_start_matches(['v', 'V']);
-    record_installing_status(target_version, "deb");
+    record_installing_status(target_version, "deb", Some(&staging_dir), None);
     if let Err(e) = spawn_detached_shell(&updater_script) {
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(e);
@@ -1771,26 +2161,157 @@ pub fn is_dev_daemon_config_text(content: &str) -> bool {
     normalized.contains("/target/debug/")
 }
 
+/// Decodes `schtasks.exe` / Windows CLI output that may be UTF-16LE (with or without BOM) or UTF-8.
+#[cfg(any(target_os = "windows", test))]
+pub fn decode_windows_cli_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.contains(&0) {
+        let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+        let units: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// Extracts all Orbit scheduled task names (`Orbit-Daemon-{sid}-{home_hash}` and legacy `OrbitDaemon`)
+/// from `schtasks.exe /Query /FO CSV /NH` output.
+#[cfg(any(target_os = "windows", test))]
+pub fn extract_orbit_scheduled_task_names(csv_output: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in csv_output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some((first_col, _)) = rest.split_once('"') else {
+            continue;
+        };
+        let clean = first_col.trim().trim_start_matches('\\');
+        let lower = clean.to_ascii_lowercase();
+        let is_orbit_task = lower == "orbitdaemon" || lower.starts_with("orbit-daemon-");
+        if is_orbit_task
+            && !names
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(clean))
+        {
+            names.push(clean.to_string());
+        }
+    }
+    names
+}
+
+/// Parses output from `orbit daemon windows-lifecycle dev-check`.
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_windows_dev_check_output(stdout: &str) -> Option<bool> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_dev_daemon_config_text(trimmed) {
+        return Some(true);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "true"
+        || lower == "dev"
+        || lower.contains("\"is_dev\":true")
+        || lower.contains("\"is_dev\": true")
+    {
+        return Some(true);
+    }
+    if lower == "false"
+        || lower == "prod"
+        || lower == "release"
+        || lower.contains("\"is_dev\":false")
+        || lower.contains("\"is_dev\": false")
+    {
+        return Some(false);
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn is_windows_dev_daemon_configured() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let probes: [(&str, &[&str]); 2] = [
-        ("schtasks.exe", &["/Query", "/TN", "OrbitDaemon", "/XML"]),
-        ("sc.exe", &["qc", "OrbitDaemon"]),
-    ];
-    for (bin, args) in probes {
-        if let Ok(out) = Command::new(bin)
-            .args(args)
+    // 1. Prefer the native CLI single-source-of-truth check honoring ORBIT_HOME.
+    let mut cli_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(sidecar) = bundled_orbit_sidecar_path() {
+        cli_candidates.push(sidecar);
+    }
+    if let Some(home) = resolve_user_home_dir() {
+        let standalone = home.join(".local").join("bin").join("orbit.exe");
+        if standalone.is_file() {
+            cli_candidates.push(standalone);
+        }
+    }
+    let orbit_home = resolve_orbit_home_dir();
+    for cli in cli_candidates {
+        let mut cmd = Command::new(&cli);
+        if let Some(ref home) = orbit_home {
+            cmd.arg("--home").arg(home);
+        }
+        if let Ok(out) = cmd
+            .args(["daemon", "windows-lifecycle", "dev-check"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             && out.status.success()
         {
-            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = decode_windows_cli_output(&out.stdout);
+            if parse_windows_dev_check_output(&stdout) == Some(true) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Directly inspect both the real `orbit-daemon` SCM service and legacy `OrbitDaemon`.
+    for svc_name in ["orbit-daemon", "OrbitDaemon"] {
+        if let Ok(out) = Command::new("sc.exe")
+            .args(["qc", svc_name])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            && out.status.success()
+        {
+            let stdout = decode_windows_cli_output(&out.stdout);
             if is_dev_daemon_config_text(&stdout) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Enumerate real `Orbit-Daemon-{sid}-{home_hash}` (and legacy `OrbitDaemon`) scheduled tasks.
+    let mut task_names: Vec<String> = Vec::new();
+    if let Ok(list_out) = Command::new("schtasks.exe")
+        .args(["/Query", "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        && list_out.status.success()
+    {
+        let csv = decode_windows_cli_output(&list_out.stdout);
+        task_names = extract_orbit_scheduled_task_names(&csv);
+    }
+    for task_name in task_names {
+        if let Ok(out) = Command::new("schtasks.exe")
+            .args(["/Query", "/TN", &task_name, "/XML"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            && out.status.success()
+        {
+            let xml = decode_windows_cli_output(&out.stdout);
+            if is_dev_daemon_config_text(&xml) {
                 return true;
             }
         }
@@ -2876,6 +3397,10 @@ mod tests {
             package_kind: "nsis".to_string(),
             message: Some("Installing…".to_string()),
             updated_at_ms: 1_000,
+            staging_dir: Some(r"C:\Temp\orbit-update-0123456789abcdef01234567".to_string()),
+            retired_sidecar_path: Some(
+                r"C:\Users\Alice\AppData\Local\Orbit\orbit.exe.old.1".to_string(),
+            ),
         };
         save_update_transaction_status(&path, &installing).expect("save status");
         assert_eq!(
@@ -2883,10 +3408,34 @@ mod tests {
             Some(installing.clone())
         );
 
-        // Upgraded version marks transaction completed.
+        // Upgraded version marks transaction completed and clears transient paths.
         let (done, changed) = reconcile_update_transaction(installing.clone(), "0.15.26", 5_000);
         assert!(changed);
         assert_eq!(done.state, "completed");
+        assert_eq!(done.staging_dir, None);
+        assert_eq!(done.retired_sidecar_path, None);
+
+        // Verifying state transitions to completed when relaunched on target version.
+        let verifying = UpdateTransactionStatus {
+            state: "verifying".to_string(),
+            ..installing.clone()
+        };
+        let (verified_ok, changed) =
+            reconcile_update_transaction(verifying.clone(), "0.15.26", 5_000);
+        assert!(changed);
+        assert_eq!(verified_ok.state, "completed");
+
+        // Verifying state fails IMMEDIATELY when relaunched on old version (no false success!).
+        let (verified_fail, changed) = reconcile_update_transaction(verifying, "0.15.25", 5_000);
+        assert!(changed);
+        assert_eq!(verified_fail.state, "failed");
+        assert!(
+            verified_fail
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("verification failed")
+        );
 
         // Fresh installing state while still on old version stays installing.
         let (still, changed) = reconcile_update_transaction(installing.clone(), "0.15.25", 10_000);
@@ -2909,35 +3458,68 @@ mod tests {
     fn windows_update_coordinator_script_handles_nsis_msi_sidecar_and_daemon_sync() {
         let nsis_script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
             parent_pid: 4242,
-            installer_path: Path::new(r"C:\Temp\orbit-update-1\installer.exe"),
+            installer_path: Path::new(
+                r"C:\Users\Alice 张\AppData\Local\Temp\orbit-update-1\installer.exe",
+            ),
             install_kind: WindowsInstallKind::Nsis,
-            inst_dir: Path::new(r"C:\Users\Alice\AppData\Local\Orbit"),
-            launch_exe: Path::new(r"C:\Users\Alice\AppData\Local\Orbit\orbit-desktop.exe"),
-            staging_dir: Path::new(r"C:\Temp\orbit-update-1"),
-            state_file: Path::new(r"C:\Users\Alice\.orbit\desktop-update-state.json"),
+            inst_dir: Path::new(r"C:\Users\Alice 张\AppData\Local\Orbit"),
+            launch_exe: Path::new(r"C:\Users\Alice 张\AppData\Local\Orbit\orbit-desktop.exe"),
+            orbit_home: Path::new(r"D:\Custom Orbit Home\.orbit"),
+            staging_dir: Path::new(r"C:\Users\Alice 张\AppData\Local\Temp\orbit-update-1"),
+            state_file: Path::new(r"D:\Custom Orbit Home\.orbit\desktop-update-state.json"),
+            retired_sidecar: Some(Path::new(
+                r"C:\Users\Alice 张\AppData\Local\Orbit\orbit.exe.old.4242.1",
+            )),
             from_version: "0.15.25",
             target_version: "0.15.26",
         });
-        assert!(nsis_script.contains("ArgumentList @('/S')"));
+        assert!(nsis_script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(!nsis_script.contains("$ErrorActionPreference = 'SilentlyContinue'"));
+        assert!(nsis_script.contains("ArgumentList @('/S') -PassThru"));
+        assert!(!nsis_script.contains(" -Wait "));
+        assert!(nsis_script.contains("WaitForExit($InstallerTimeoutSec * 1000)"));
+        assert!(nsis_script.contains("Timed out waiting for Orbit Desktop"));
+        assert!(nsis_script.contains("Restore-RetiredSidecar"));
+        assert!(nsis_script.contains("Relaunch-OrbitDesktop"));
         assert!(nsis_script.contains("orbit.exe.old."));
+        assert!(nsis_script.contains("Orbit-Daemon-"));
+        assert!(nsis_script.contains("'orbit-daemon'"));
+        assert!(nsis_script.contains("windows-lifecycle dev-check"));
+        assert!(nsis_script.contains("windows-lifecycle migrate"));
         assert!(nsis_script.contains("daemon up"));
-        assert!(nsis_script.contains("Write-UpdateState 'completed'"));
+        assert!(nsis_script.contains(r"$OrbitHome = 'D:\Custom Orbit Home\.orbit'"));
+        assert!(nsis_script.contains("Write-UpdateState 'verifying'"));
+        assert!(!nsis_script.contains("Write-UpdateState 'completed'"));
         assert!(nsis_script.contains("Write-UpdateState 'cancelled'"));
         assert!(nsis_script.contains("Write-UpdateState 'failed'"));
 
+        // UTF-8 BOM encoding preserves CJK / Unicode paths cleanly for Windows PowerShell 5.1.
+        let bom_bytes = encode_utf8_with_bom(&nsis_script);
+        assert_eq!(&bom_bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(
+            std::str::from_utf8(&bom_bytes[3..]).expect("utf8"),
+            nsis_script
+        );
+
         let msi_script = build_windows_update_coordinator_script(&WindowsCoordinatorParams {
             parent_pid: 4242,
-            installer_path: Path::new(r"C:\Temp\orbit-update-2\installer.msi"),
+            installer_path: Path::new(
+                r"C:\Users\Alice Smith\AppData\Local\Temp\orbit-update-2\installer.msi",
+            ),
             install_kind: WindowsInstallKind::Msi,
             inst_dir: Path::new(r"C:\Program Files\Orbit"),
             launch_exe: Path::new(r"C:\Program Files\Orbit\orbit-desktop.exe"),
-            staging_dir: Path::new(r"C:\Temp\orbit-update-2"),
-            state_file: Path::new(r"C:\Users\Alice\.orbit\desktop-update-state.json"),
+            orbit_home: Path::new(r"C:\Users\Alice Smith\.orbit"),
+            staging_dir: Path::new(r"C:\Users\Alice Smith\AppData\Local\Temp\orbit-update-2"),
+            state_file: Path::new(r"C:\Users\Alice Smith\.orbit\desktop-update-state.json"),
+            retired_sidecar: None,
             from_version: "0.15.25",
             target_version: "0.15.26",
         });
         assert!(msi_script.contains("msiexec.exe"));
-        assert!(msi_script.contains("'/passive', '/norestart'"));
+        assert!(msi_script.contains(
+            r#"ArgumentList ('/i "' + $InstallerPath + '" /passive /norestart') -PassThru"#
+        ));
     }
 
     #[test]
@@ -2949,11 +3531,19 @@ mod tests {
             Path::new("/tmp/mount"),
             Path::new("/tmp/staging"),
         );
-        assert!(script.contains("NEW=\"$TARGET.new\""));
-        assert!(script.contains("PREV=\"$TARGET.prev\""));
+        assert!(script.contains("recover_existing_backup"));
+        assert!(script.contains("NEW=\"$TARGET.new.$$\""));
+        assert!(script.contains("PREV=\"$TARGET.prev.$$\""));
+        assert!(script.contains("Contents/Info.plist"));
         assert!(script.contains("mv \"$TARGET\" \"$PREV\""));
         assert!(script.contains("mv \"$NEW\" \"$TARGET\""));
         assert!(script.contains("mv \"$PREV\" \"$TARGET\""));
+        assert!(script.contains("if [ \"$INSTALL_OK\" != 1 ]; then"));
+        assert!(script.contains("exit 1"));
+        assert!(
+            !script.contains("rm -rf \"$NEW\" \"$PREV\""),
+            "must never unconditionally delete an existing backup before verifying/swapping"
+        );
         assert!(
             !script.contains("rm -rf \"$DEST\" && ditto"),
             "must never destructively delete existing app bundle before copying"
@@ -2974,6 +3564,36 @@ mod tests {
         assert!(!is_dev_daemon_config_text(
             r"<Command>C:\Users\dev\.local\bin\orbit.exe</Command>"
         ));
+
+        let csv = "\"\\Orbit-Daemon-S-1-5-21-1001-a1b2c3d4e5f60718\",\"N/A\",\"Ready\"\r\n\"\\Microsoft\\Windows\\Update\",\"N/A\",\"Ready\"\r\n\"\\OrbitDaemon\",\"N/A\",\"Ready\"\r\n";
+        assert_eq!(
+            extract_orbit_scheduled_task_names(csv),
+            vec![
+                "Orbit-Daemon-S-1-5-21-1001-a1b2c3d4e5f60718".to_string(),
+                "OrbitDaemon".to_string()
+            ]
+        );
+
+        // UTF-16LE decoding with BOM matches schtasks /XML output.
+        let xml = "<Task><Command>C:\\repo\\target\\debug\\orbit.exe</Command></Task>";
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let decoded = decode_windows_cli_output(&utf16);
+        assert_eq!(decoded, xml);
+        assert!(is_dev_daemon_config_text(&decoded));
+
+        assert_eq!(parse_windows_dev_check_output("true\n"), Some(true));
+        assert_eq!(
+            parse_windows_dev_check_output("{\"is_dev\": true}"),
+            Some(true)
+        );
+        assert_eq!(parse_windows_dev_check_output("false\n"), Some(false));
+        assert_eq!(
+            parse_windows_dev_check_output("{\"is_dev\": false}"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -2984,23 +3604,92 @@ mod tests {
         ));
         std::fs::create_dir_all(&base).expect("mkdir");
 
-        // Sidecar retirement renames orbit.exe aside cleanly.
+        // Sidecar retirement renames orbit.exe aside cleanly and restores on failure.
         let sidecar = base.join("orbit.exe");
         std::fs::write(&sidecar, b"fake-exe").expect("write sidecar");
         let retired = retire_bundled_sidecar_before_update(&base).expect("retire sidecar");
         assert!(!sidecar.exists());
         assert!(retired.is_file());
+        restore_retired_sidecar(&base, &retired).expect("restore retired sidecar");
+        assert!(sidecar.is_file());
+        assert!(!retired.exists());
 
-        // Staging sweep cleans orbit-update-* dirs older than max_age (0s removes immediately)
-        // and leaves unrelated directories untouched.
-        let stale_dir = base.join("orbit-update-abcdef123456");
+        // Staging sweep cleans ONLY exact 24-hex orbit-update-* dirs with `.orbit-update-staging`
+        // marker, never symlinks, never short/non-hex names, and never the active staging dir.
+        let valid_stale = base.join("orbit-update-0123456789abcdef01234567");
+        let active_dir = base.join("orbit-update-fedcba9876543210fedcba98");
+        let no_marker_dir = base.join("orbit-update-aaaaaaaaaaaaaaaaaaaaaaaa");
+        let bad_name_dir = base.join("orbit-update-abcdef123456");
         let keep_dir = base.join("unrelated-dir");
-        std::fs::create_dir_all(&stale_dir).expect("mkdir stale");
-        std::fs::create_dir_all(&keep_dir).expect("mkdir keep");
-        let removed = sweep_stale_update_staging_dirs_in(&base, Duration::ZERO);
-        assert_eq!(removed, 1);
-        assert!(!stale_dir.exists());
-        assert!(keep_dir.is_dir());
+        for d in [
+            &valid_stale,
+            &active_dir,
+            &no_marker_dir,
+            &bad_name_dir,
+            &keep_dir,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(
+            valid_stale.join(UPDATE_STAGING_MARKER_FILENAME),
+            b"orbit-update-staging\n",
+        )
+        .expect("write marker");
+        std::fs::write(
+            active_dir.join(UPDATE_STAGING_MARKER_FILENAME),
+            b"orbit-update-staging\n",
+        )
+        .expect("write active marker");
+        std::fs::write(
+            bad_name_dir.join(UPDATE_STAGING_MARKER_FILENAME),
+            b"orbit-update-staging\n",
+        )
+        .expect("write bad-name marker");
+
+        #[cfg(unix)]
+        {
+            let symlink_target = base.join("symlink-target");
+            std::fs::create_dir_all(&symlink_target).expect("mkdir symlink target");
+            std::fs::write(
+                symlink_target.join(UPDATE_STAGING_MARKER_FILENAME),
+                b"orbit-update-staging\n",
+            )
+            .expect("write target marker");
+            let symlink_dir = base.join("orbit-update-bbbbbbbbbbbbbbbbbbbbbbbb");
+            std::os::unix::fs::symlink(&symlink_target, &symlink_dir).expect("symlink");
+
+            let removed = sweep_stale_update_staging_dirs_with_active(
+                &base,
+                Duration::ZERO,
+                Some(&active_dir),
+            );
+            assert_eq!(removed, 1);
+            assert!(!valid_stale.exists());
+            assert!(active_dir.is_dir(), "active staging dir must be preserved");
+            assert!(no_marker_dir.is_dir(), "unmarked dir must be preserved");
+            assert!(bad_name_dir.is_dir(), "non-24-hex dir must be preserved");
+            assert!(
+                symlink_dir.symlink_metadata().is_ok(),
+                "symlink must not be removed"
+            );
+            assert!(symlink_target.is_dir(), "symlink target must remain intact");
+            assert!(keep_dir.is_dir());
+        }
+
+        #[cfg(not(unix))]
+        {
+            let removed = sweep_stale_update_staging_dirs_with_active(
+                &base,
+                Duration::ZERO,
+                Some(&active_dir),
+            );
+            assert_eq!(removed, 1);
+            assert!(!valid_stale.exists());
+            assert!(active_dir.is_dir());
+            assert!(no_marker_dir.is_dir());
+            assert!(bad_name_dir.is_dir());
+            assert!(keep_dir.is_dir());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

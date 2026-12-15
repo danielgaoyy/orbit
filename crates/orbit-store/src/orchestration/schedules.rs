@@ -18,6 +18,16 @@ const SELECT_SCHEDULE: &str =
             created_by_agent, created_at, updated_at, mesh_scope_json
      FROM schedules";
 
+fn parse_schedule_target(json: &str) -> ScheduleTarget {
+    serde_json::from_str(json).unwrap_or_else(|_| ScheduleTarget::ExistingAgent {
+        agent_id: String::new(),
+    })
+}
+
+fn targets_agent(json: &str, agent_id: &str) -> bool {
+    matches!(parse_schedule_target(json), ScheduleTarget::ExistingAgent { agent_id: id } if id == agent_id)
+}
+
 fn map_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleSpec> {
     let kind_s: String = row.get(1)?;
     let status_s: String = row.get(6)?;
@@ -30,10 +40,7 @@ fn map_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleSpec> {
     let created_s: String = row.get(14)?;
     let updated_s: String = row.get(15)?;
     let mesh_scope_opt: Option<String> = row.get(16)?;
-    let target: ScheduleTarget =
-        serde_json::from_str(&target_s).unwrap_or_else(|_| ScheduleTarget::ExistingAgent {
-            agent_id: String::new(),
-        });
+    let target = parse_schedule_target(&target_s);
     let mesh_scope = mesh_scope_opt
         .as_deref()
         .and_then(|s| serde_json::from_str::<MeshScope>(s).ok());
@@ -178,16 +185,29 @@ impl OrbitStore {
     }
 
     pub fn delete_heartbeats_for_agent(&self, agent_id: &str) -> Result<Vec<String>, StoreError> {
-        let all = self.list_schedules(true)?;
+        let mut conn = self.write_conn()?;
+        // Keep the target check and removal together. Callers broadcast only the returned IDs.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut removed = Vec::new();
-        for s in all {
-            if s.kind == ScheduleKind::Heartbeat
-                && matches!(&s.target, ScheduleTarget::ExistingAgent { agent_id: aid } if aid == agent_id)
-            {
-                self.delete_schedule(&s.schedule_id)?;
-                removed.push(s.schedule_id);
+        {
+            let mut stmt = tx.prepare(
+                "SELECT schedule_id, target_json FROM schedules
+                 WHERE kind = 'heartbeat' ORDER BY created_at DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if targets_agent(&row.get::<_, String>(1)?, agent_id) {
+                    removed.push(row.get::<_, String>(0)?);
+                }
             }
         }
+        if !removed.is_empty() {
+            let mut delete = tx.prepare("DELETE FROM schedules WHERE schedule_id = ?1")?;
+            for id in &removed {
+                delete.execute([id])?;
+            }
+        }
+        tx.commit()?;
         Ok(removed)
     }
 

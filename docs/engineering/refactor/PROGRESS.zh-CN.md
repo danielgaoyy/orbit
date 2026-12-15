@@ -2354,3 +2354,16 @@ Python 逐行比对了 77 行类型、467 行操作和 51 行映射，265 行测
 | `crates/orbit-store/src/orchestration/schedules/tests.rs` | `ff6dbd809b609d4507b29fafcda63ecbd35f7b11` | 1–75 | 保留范围、完成过滤和运行日志测试 |
 
 三处 SELECT 展开后逐条核对仅空白不同，增加一次查询字符串构造。Store 128 项通过，全目标 Clippy 严格检查通过。心跳判断和清理仍会取回所有计划，下批继续核对。
+
+## 接手批次一百二十三 · 清理心跳失败时回滚整组删除
+
+归档和删除代理都按存储层返回的 ID 广播计划删除。注入第二条删除失败时，原实现已提交第一条，调用方只得到错误，无法广播先前的删除。现在在一次立即事务内筛选心跳、确认目标、按原时间顺序删除，提交成功后才返回 ID。保留现有目标 JSON 回退。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `dbcd46b9b7c5720833210cad4dece65b55ea8714` | 21–49、180–201 | 原始目标解析和逐条提交 |
+| `crates/orbit-store/src/orchestration/schedules.rs` | `ad8170eca96d27ffc9a0ea4123b8f4649a0a90af` | 21–45、187–214 | 事务内筛选、重用删除语句和统一提交 |
+| `crates/orbit-store/src/orchestration/schedules/tests.rs` | `e0e05e104f364d70b42793e41688ad95aeda81e2` | 76–97 | 触发器中断第二次删除、回滚及重试顺序 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4309–4369、4562–4603 | 归档与删除完成后的通知调用 |
+
+旧实现下 `heartbeat_cleanup_rolls_back_all_deletes_on_error` 预期余下 2 行，实际 1 行。修改后该例与其余 Store 测试共 129 项通过，全目标 Clippy 严格检查通过。一次清理占用写锁直到事务提交，避免并发修改目标后误删。原有上层尽力清理策略未动，整次归档与心跳清理仍是不同事务。

@@ -73,3 +73,25 @@ fn finishing_a_run_keeps_its_agent_and_workspace_until_schedule_deletion() -> Re
     assert!(store.list_schedule_runs("hb", 1)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn heartbeat_cleanup_rolls_back_all_deletes_on_error() -> Result<(), StoreError> {
+    let store = OrbitStore::open_in_memory()?;
+    let mut older = heartbeat("old", "agent");
+    older.status = ScheduleStatus::Completed;
+    let mut newer = heartbeat("new", "agent");
+    newer.created_at = older.created_at + chrono::Duration::minutes(1);
+    for schedule in [&older, &newer] {
+        store.upsert_schedule(schedule)?;
+    }
+    store.execute_raw_sql_batch(
+        "CREATE TRIGGER reject_old BEFORE DELETE ON schedules WHEN OLD.schedule_id = 'old'
+         BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+    )?;
+    assert!(store.delete_heartbeats_for_agent("agent").is_err());
+    let remaining = store.list_schedules(true)?;
+    assert_eq!(remaining.len(), 2);
+    store.execute_raw_sql_batch("DROP TRIGGER reject_old")?;
+    assert_eq!(store.delete_heartbeats_for_agent("agent")?, ["new", "old"]);
+    Ok(())
+}

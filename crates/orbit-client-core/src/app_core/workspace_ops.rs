@@ -74,6 +74,35 @@ struct OwnedLocalReadScope {
 }
 
 impl OrbitAppCore {
+    /// Resolve tilde against this host's own directory listing.
+    pub async fn resolve_host_home_dir(&self, host_id: &str) -> Result<String, String> {
+        if let Some(home) = self
+            .hosts
+            .read()
+            .map_err(|_| "host unavailable")?
+            .get(host_id)
+            .ok_or("unknown host")?
+            .authoritative_home_dir()
+            .filter(|home| !home.trim().is_empty())
+        {
+            return Ok(home);
+        }
+        let home = self
+            .list_directory_confirmed(host_id, None)
+            .await?
+            .current_path;
+        if home.trim().is_empty() {
+            return Err("host home unavailable".into());
+        }
+        self.hosts
+            .write()
+            .map_err(|_| "host unavailable")?
+            .get_mut(host_id)
+            .ok_or("host removed")?
+            .authoritative_home_dir = Some(home.clone());
+        Ok(home)
+    }
+
     pub fn list_directory(self: &Arc<Self>, host_id: &str, path: Option<String>) {
         self.dispatch_wire_queued(
             host_id,

@@ -171,7 +171,7 @@ impl AccountLoginManager {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         crate::platform::configure_isolated_process_group(&mut cmd);
-        orbit_providers::apply_cached_shell_env(&mut cmd);
+        prepare_login_env(&mut cmd);
 
         // Prepend browser-interceptor shim directory to PATH and set BROWSER so CLIs never open
         // a broken browser under an isolated HOME; instead they emit `ORBIT_AUTH_URL=<url>`.
@@ -742,6 +742,11 @@ async fn apply_login_output_line(
     }
 }
 
+fn prepare_login_env(cmd: &mut tokio::process::Command) {
+    orbit_providers::apply_cached_shell_env(cmd);
+    orbit_shim::sandbox::scrub_child_env(cmd);
+}
+
 #[allow(clippy::type_complexity)]
 fn build_login_command(
     slots_mgr: &AccountSlotsManager,
@@ -980,6 +985,45 @@ pub fn parse_device_code_from_line(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_child_only_receives_explicit_browser_settings() -> std::io::Result<()> {
+        const KEYS: &[&str] = &[
+            "ORBIT_SYNC_PASSPHRASE",
+            "ORBIT_DEVICE_LINK_URI",
+            "ORBIT_PAIRING_SECRET",
+            "ORBIT_MCP_TOKEN",
+            "ORBIT_RELAY_URL",
+            "ORBIT_SERVER",
+            "ORBIT_UNKNOWN",
+            "OPENAI_API_KEY",
+        ];
+        if std::env::var_os("TEST_LOGIN_CHILD").is_some() {
+            for key in KEYS {
+                assert!(std::env::var_os(key).is_none(), "{key}");
+            }
+            assert_eq!(std::env::var("BROWSER").as_deref(), Ok("intercept"));
+            assert_eq!(
+                std::env::var("ORBIT_INTERNAL_BROWSER_INTERCEPT").as_deref(),
+                Ok("1")
+            );
+            return Ok(());
+        }
+        let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+        for key in KEYS {
+            cmd.env(key, "canary");
+        }
+        prepare_login_env(&mut cmd);
+        cmd.env("BROWSER", "intercept")
+            .env("ORBIT_INTERNAL_BROWSER_INTERCEPT", "1")
+            .env("TEST_LOGIN_CHILD", "1")
+            .args([
+                "--exact",
+                "account_login::tests::login_child_only_receives_explicit_browser_settings",
+            ]);
+        assert!(cmd.as_std_mut().status()?.success());
+        Ok(())
+    }
 
     #[test]
     fn parses_agy_and_codex_oauth_urls_and_device_codes() {

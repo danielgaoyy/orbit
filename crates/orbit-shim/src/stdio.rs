@@ -516,14 +516,7 @@ pub(crate) async fn run_stdio_shim(
     );
 
     let mut cmd = Command::new(&spec.program);
-    #[cfg(windows)]
-    {
-        for (k, _) in std::env::vars_os() {
-            if crate::sandbox::sensitive_env(&k.to_string_lossy()) {
-                cmd.env_remove(k);
-            }
-        }
-    }
+    crate::sandbox::scrub_session_env(&mut cmd);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .envs(&spec.env)

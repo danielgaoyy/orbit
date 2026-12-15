@@ -69,10 +69,11 @@ impl OrbitAppCore {
         let permit = handle
             .reserve_wire_permit()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "terminal attachment changed")?;
         let hosts = self.hosts.read().map_err(|_| "host unavailable")?;
         let (current, current_slot, current_gen) =
-            destination(hosts.get(host_id).ok_or("host removed")?)?;
+            destination(hosts.get(host_id).ok_or("terminal attachment changed")?)
+                .map_err(|_| "terminal attachment changed")?;
         if generation != current_gen
             || current_slot != slot
             || !current.same_channel(&handle)
@@ -102,7 +103,9 @@ impl OrbitAppCore {
         if data.is_empty() {
             return Err("empty terminal input".into());
         }
-        let slot = slot.max(1);
+        if slot == 0 {
+            return Err("invalid terminal slot".into());
+        }
         let queue = {
             let mut queues = SLOT_QUEUES
                 .lock()
@@ -130,15 +133,18 @@ impl OrbitAppCore {
             {
                 return Err("terminal slot unavailable".into());
             }
-            if h.slot_terminal_ids.contains_key(&slot)
-                && h.slot_confirmed_gen.get(&slot) != Some(&h.session_gen)
+            if !h.slot_terminal_ids.contains_key(&slot)
+                || h.slot_confirmed_gen.get(&slot) != Some(&h.session_gen)
             {
                 return Err("terminal not attached".into());
             }
             Ok((
                 h.session.clone().ok_or("no live session")?,
                 h.session_gen,
-                h.slot_terminal_ids.get(&slot).cloned(),
+                h.slot_terminal_ids
+                    .get(&slot)
+                    .ok_or("terminal not attached")?
+                    .clone(),
             ))
         };
         let (handle, generation, bound_tid) = {
@@ -149,10 +155,11 @@ impl OrbitAppCore {
         let permit = handle
             .reserve_wire_permit()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "terminal attachment changed")?;
         let hosts = self.hosts.read().map_err(|_| "host unavailable")?;
         let (current, current_gen, current_tid) =
-            destination(hosts.get(host_id).ok_or("host removed")?)?;
+            destination(hosts.get(host_id).ok_or("terminal attachment changed")?)
+                .map_err(|_| "terminal attachment changed")?;
         if generation != current_gen
             || current_tid != bound_tid
             || !current.same_channel(&handle)
@@ -515,13 +522,13 @@ impl OrbitAppCore {
                 }
                 existing_slot
             } else {
-                let slot = (1u8..=250u8)
-                    .find(|s| {
-                        !h.slot_terminal_ids.contains_key(s)
-                            && !h.suppressed_legacy_temp_slots.contains_key(s)
-                    })
-                    .or_else(|| (1u8..=250u8).find(|s| !h.slot_terminal_ids.contains_key(s)))
-                    .unwrap_or(1u8);
+                let slot = (1u8..=250u8).find(|s| {
+                    !h.slot_terminal_ids.contains_key(s)
+                        && !h.pending_slot_create_by_slot.contains_key(s)
+                        && !h.pending_slot_attach_by_slot.contains_key(s)
+                        && !h.blocked_terminal_slots.contains(s)
+                        && !h.suppressed_legacy_temp_slots.contains_key(s)
+                })?;
                 let req_id = Uuid::new_v4();
                 h.emulator_slot_mut(slot).clear();
                 h.pending_slot_frames.remove(&slot);

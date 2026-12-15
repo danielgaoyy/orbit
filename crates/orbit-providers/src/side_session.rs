@@ -47,42 +47,14 @@ use crate::driver::{
 };
 use crate::side_question::validate_cli_model_name;
 
+mod clock;
+
+use clock::SideTurnClock;
+pub use clock::{DEFAULT_SIDE_TURN_IDLE_TIMEOUT, DEFAULT_SIDE_TURN_MAX_TIMEOUT, SideTurnTimeouts};
+
 const MAX_STDERR_BYTES: usize = 24 * 1024;
 const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
-pub const DEFAULT_SIDE_TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-pub const DEFAULT_SIDE_TURN_MAX_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Activity-aware timeout configuration for a `/btw` side turn.
-///
-/// Each streaming delta, tool lifecycle event, control request, or keepalive frame
-/// resets the `idle` timer, while `max_total` bounds overall turn duration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SideTurnTimeouts {
-    pub idle: Duration,
-    pub max_total: Duration,
-}
-
-impl SideTurnTimeouts {
-    pub fn new(idle: Duration, max_total: Duration) -> Self {
-        let clamped_idle = idle.max(Duration::from_millis(1));
-        let clamped_max = max_total.max(clamped_idle);
-        Self {
-            idle: clamped_idle,
-            max_total: clamped_max,
-        }
-    }
-}
-
-impl Default for SideTurnTimeouts {
-    fn default() -> Self {
-        Self {
-            idle: DEFAULT_SIDE_TURN_IDLE_TIMEOUT,
-            max_total: DEFAULT_SIDE_TURN_MAX_TIMEOUT,
-        }
-    }
-}
 
 static AGY_SIDE_STARTUP_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
@@ -668,87 +640,6 @@ fn fallback_side_strategy(has_parent_agent: bool) -> SideQuestionContextStrategy
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SideTurnDeadlineReason {
-    CancelGrace,
-    Idle,
-    MaxTotal,
-}
-
-struct SideTurnClock {
-    idle_duration: Duration,
-    max_duration: Duration,
-    idle_deadline: tokio::time::Instant,
-    hard_deadline: tokio::time::Instant,
-    cancel_deadline: Option<tokio::time::Instant>,
-}
-
-impl SideTurnClock {
-    fn start(timeouts: SideTurnTimeouts) -> Self {
-        Self::start_at(timeouts, tokio::time::Instant::now())
-    }
-
-    fn start_at(timeouts: SideTurnTimeouts, now: tokio::time::Instant) -> Self {
-        let normalized = SideTurnTimeouts::new(timeouts.idle, timeouts.max_total);
-        Self {
-            idle_duration: normalized.idle,
-            max_duration: normalized.max_total,
-            idle_deadline: now + normalized.idle,
-            hard_deadline: now + normalized.max_total,
-            cancel_deadline: None,
-        }
-    }
-
-    fn note_activity(&mut self) {
-        self.note_activity_at(tokio::time::Instant::now());
-    }
-
-    fn note_activity_at(&mut self, now: tokio::time::Instant) {
-        if self.cancel_deadline.is_none() {
-            self.idle_deadline = now + self.idle_duration;
-        }
-    }
-
-    fn start_cancel_grace(&mut self, grace: Duration) {
-        self.cancel_deadline = Some(tokio::time::Instant::now() + grace);
-    }
-
-    fn next_deadline(&self) -> (tokio::time::Instant, SideTurnDeadlineReason) {
-        let (turn_dl, turn_reason) = if self.idle_deadline <= self.hard_deadline {
-            (self.idle_deadline, SideTurnDeadlineReason::Idle)
-        } else {
-            (self.hard_deadline, SideTurnDeadlineReason::MaxTotal)
-        };
-        match self.cancel_deadline {
-            Some(cd) if cd <= turn_dl => (cd, SideTurnDeadlineReason::CancelGrace),
-            _ => (turn_dl, turn_reason),
-        }
-    }
-
-    fn format_timeout_error(
-        &self,
-        provider_prefix: &str,
-        reason: SideTurnDeadlineReason,
-        steps: usize,
-    ) -> String {
-        let step_suffix = match steps {
-            0 => String::new(),
-            1 => " (after 1 step)".to_string(),
-            n => format!(" (after {n} steps)"),
-        };
-        match reason {
-            SideTurnDeadlineReason::MaxTotal => format!(
-                "{provider_prefix} reached the {}s maximum duration{step_suffix}",
-                self.max_duration.as_secs()
-            ),
-            SideTurnDeadlineReason::Idle | SideTurnDeadlineReason::CancelGrace => format!(
-                "{provider_prefix} timed out after {}s without activity{step_suffix}",
-                self.idle_duration.as_secs()
-            ),
-        }
-    }
-}
-
 /// Build an error `control_response` for non-`can_use_tool` Claude `control_request` subtypes
 /// so Claude Code CLI never blocks waiting for an unanswered control RPC.
 pub fn build_claude_side_unsupported_control_response(req_id: &str, subtype: &str) -> Value {
@@ -1239,7 +1130,6 @@ async fn run_claude_single_turn(
     let mut fallback_final: Option<String> = None;
     let mut usage: Option<SideQuestionUsage> = None;
     let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
-    let mut cancelled = false;
     let mut clock = SideTurnClock::start(timeouts);
 
     loop {
@@ -1249,20 +1139,19 @@ async fn run_claude_single_turn(
 
         tokio::select! {
             biased;
-            _ = cancel_notify.notified(), if !cancelled => {
-                cancelled = true;
+            _ = cancel_notify.notified(), if !clock.cancel_requested() => {
                 send_claude_interrupt(stdin, ctrl_seq).await;
-                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
+                clock.start_cancel_grace();
             }
             _ = &mut sleep_fut => {
-                if cancelled {
+                if clock.cancel_requested() {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage });
                 }
                 send_claude_interrupt(stdin, ctrl_seq).await;
                 return Err(clock.format_timeout_error("Side question", deadline_reason, active_steps.len()));
             }
             next = stdout_lines.next_line() => {
-                let v = match parse_side_stdout_next(next, cancelled, &accumulated, usage.clone(), "Claude") {
+                let v = match parse_side_stdout_next(next, clock.cancel_requested(), &accumulated, usage.clone(), "Claude") {
                     SideStdoutLineAction::Json(v) => v,
                     SideStdoutLineAction::Skip => continue,
                     SideStdoutLineAction::Finish(res) => return res,
@@ -1487,7 +1376,7 @@ async fn run_claude_single_turn(
                     }
                     "result" => {
                         usage = parse_claude_usage(&v);
-                        if v.get("is_error").and_then(Value::as_bool) == Some(true) && !cancelled {
+                        if v.get("is_error").and_then(Value::as_bool) == Some(true) && !clock.cancel_requested() {
                             let msg = v
                                 .get("result")
                                 .and_then(Value::as_str)
@@ -1509,7 +1398,7 @@ async fn run_claude_single_turn(
                         }
                         return Ok(SideTurnOutcome {
                             full_text: accumulated,
-                            cancelled,
+                            cancelled: clock.cancel_requested(),
                             usage,
                         });
                     }
@@ -2212,7 +2101,6 @@ async fn spawn_codex_warm_side_session(
                     }
 
                     let mut clock = SideTurnClock::start(req.timeouts);
-                    let mut cancel_sent = false;
 
                     let outcome = loop {
                         let (dl, deadline_reason) = clock.next_deadline();
@@ -2221,10 +2109,9 @@ async fn spawn_codex_warm_side_session(
 
                         tokio::select! {
                             biased;
-                            _ = cancel_bg.notified(), if !cancel_sent => {
-                                cancel_sent = true;
+                            _ = cancel_bg.notified(), if !clock.cancel_requested() => {
                                 srv_bg.interrupt_turn(&tid_bg).await;
-                                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
+                                clock.start_cancel_grace();
                             }
                             _ = activity_notify.notified() => {
                                 clock.note_activity();
@@ -2237,7 +2124,7 @@ async fn spawn_codex_warm_side_session(
                             }
                             _ = &mut timer => {
                                 let removed = srv_bg.active_turns.lock().await.remove(&tid_bg);
-                                if cancel_sent {
+                                if clock.cancel_requested() {
                                     break Ok(SideTurnOutcome {
                                         full_text: removed
                                             .map(|s| s.accumulated)
@@ -2703,7 +2590,6 @@ async fn run_acp_single_turn(
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
     let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
-    let mut cancelled = false;
     let mut clock = SideTurnClock::start(timeouts);
 
     loop {
@@ -2713,24 +2599,23 @@ async fn run_acp_single_turn(
 
         tokio::select! {
             biased;
-            _ = cancel_notify.notified(), if !cancelled => {
-                cancelled = true;
+            _ = cancel_notify.notified(), if !clock.cancel_requested() => {
                 send_acp_cancel(stdin, session_id).await;
-                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
+                clock.start_cancel_grace();
             }
             Some(cb_reply) = cb_rx.recv() => {
                 clock.note_activity();
                 let _ = write_ndjson_line(stdin, &cb_reply).await;
             }
             _ = &mut sleep_fut => {
-                if cancelled {
+                if clock.cancel_requested() {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
                 send_acp_cancel(stdin, session_id).await;
                 return Err(clock.format_timeout_error("ACP side question", deadline_reason, active_steps.len()));
             }
             next = stdout_lines.next_line() => {
-                let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "ACP") {
+                let v = match parse_side_stdout_next(next, clock.cancel_requested(), &accumulated, None, "ACP") {
                     SideStdoutLineAction::Json(v) => v,
                     SideStdoutLineAction::Skip => continue,
                     SideStdoutLineAction::Finish(res) => return res,
@@ -2739,7 +2624,7 @@ async fn run_acp_single_turn(
                 if v.get("id").and_then(Value::as_i64) == Some(prompt_rpc_id)
                     && v.get("method").is_none()
                 {
-                    if let Some(err) = v.get("error") && !cancelled {
+                    if let Some(err) = v.get("error") && !clock.cancel_requested() {
                         let msg = err
                             .get("message")
                             .and_then(Value::as_str)
@@ -2749,7 +2634,7 @@ async fn run_acp_single_turn(
                     }
                     return Ok(SideTurnOutcome {
                         full_text: accumulated,
-                        cancelled,
+                        cancelled: clock.cancel_requested(),
                         usage: None,
                     });
                 }
@@ -3186,7 +3071,6 @@ async fn run_pi_single_turn(
 ) -> Result<SideTurnOutcome, String> {
     let mut accumulated = String::new();
     let mut step_count = 0usize;
-    let mut cancelled = false;
     let mut clock = SideTurnClock::start(timeouts);
 
     loop {
@@ -3196,20 +3080,19 @@ async fn run_pi_single_turn(
 
         tokio::select! {
             biased;
-            _ = cancel_notify.notified(), if !cancelled => {
-                cancelled = true;
+            _ = cancel_notify.notified(), if !clock.cancel_requested() => {
                 send_pi_abort(stdin).await;
-                clock.start_cancel_grace(INTERRUPT_GRACE_TIMEOUT);
+                clock.start_cancel_grace();
             }
             _ = &mut sleep_fut => {
-                if cancelled {
+                if clock.cancel_requested() {
                     return Ok(SideTurnOutcome { full_text: accumulated, cancelled: true, usage: None });
                 }
                 send_pi_abort(stdin).await;
                 return Err(clock.format_timeout_error("Pi side question", deadline_reason, step_count));
             }
             next = stdout_lines.next_line() => {
-                let v = match parse_side_stdout_next(next, cancelled, &accumulated, None, "Pi") {
+                let v = match parse_side_stdout_next(next, clock.cancel_requested(), &accumulated, None, "Pi") {
                     SideStdoutLineAction::Json(v) => v,
                     SideStdoutLineAction::Skip => continue,
                     SideStdoutLineAction::Finish(res) => return res,
@@ -3284,12 +3167,12 @@ async fn run_pi_single_turn(
                     "agent_end" => {
                         return Ok(SideTurnOutcome {
                             full_text: accumulated,
-                            cancelled,
+                            cancelled: clock.cancel_requested(),
                             usage: None,
                         });
                     }
                     "response"
-                        if !cancelled
+                        if !clock.cancel_requested()
                             && v.get("success").and_then(Value::as_bool) == Some(false) =>
                     {
                         let msg = v
@@ -3561,54 +3444,6 @@ mod tests {
         assert!(
             saw_unsubscribe,
             "Drop for WarmSideSessionHandle must invoke codex_cleanup thread/unsubscribe"
-        );
-    }
-
-    #[test]
-    fn side_turn_clock_extends_idle_on_activity_and_enforces_hard_cap() {
-        let start = tokio::time::Instant::now();
-        let mut clock = SideTurnClock::start_at(
-            SideTurnTimeouts::new(Duration::from_secs(120), Duration::from_secs(300)),
-            start,
-        );
-
-        let (dl0, reason0) = clock.next_deadline();
-        assert_eq!(reason0, SideTurnDeadlineReason::Idle);
-        assert_eq!(dl0, start + Duration::from_secs(120));
-
-        // Simulate active tool/delta progress at t=80s (pushes idle to t=200s < 300s cap).
-        clock.note_activity_at(start + Duration::from_secs(80));
-        let (dl1, reason1) = clock.next_deadline();
-        assert_eq!(reason1, SideTurnDeadlineReason::Idle);
-        assert_eq!(dl1, start + Duration::from_secs(200));
-
-        // Simulate more progress at t=160s (> original 120s window! idle pushes to t=280s <= 300s).
-        clock.note_activity_at(start + Duration::from_secs(160));
-        let (dl2, reason2) = clock.next_deadline();
-        assert_eq!(reason2, SideTurnDeadlineReason::Idle);
-        assert_eq!(dl2, start + Duration::from_secs(280));
-
-        // Progress at t=210s would push idle to 330s -> must clamp to hard 300s ceiling!
-        clock.note_activity_at(start + Duration::from_secs(210));
-        let (dl3, reason3) = clock.next_deadline();
-        assert_eq!(reason3, SideTurnDeadlineReason::MaxTotal);
-        assert_eq!(dl3, start + Duration::from_secs(300));
-
-        assert_eq!(
-            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 0),
-            "Side question timed out after 120s without activity"
-        );
-        assert_eq!(
-            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 1),
-            "Side question timed out after 120s without activity (after 1 step)"
-        );
-        assert_eq!(
-            clock.format_timeout_error("Side question", SideTurnDeadlineReason::Idle, 9),
-            "Side question timed out after 120s without activity (after 9 steps)"
-        );
-        assert_eq!(
-            clock.format_timeout_error("Side question", SideTurnDeadlineReason::MaxTotal, 3),
-            "Side question reached the 300s maximum duration (after 3 steps)"
         );
     }
 

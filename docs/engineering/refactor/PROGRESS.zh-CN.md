@@ -1030,3 +1030,41 @@ Pi 入口由 4,435 行降至 3,955 行。Provider 库四线程 301 项和全目�
 | `crates/orbit-providers/src/pi/tools.rs` | `7b6797acc1890544409375c5cf1c79eb276a8b08` | 1–277 | 核对迁移后的映射和测试 |
 
 Pi 入口由 3,955 行降至 3,690 行。映射函数经逐字比较，改动限于可见性。Provider 库四线程 301 项和全目标严格 Clippy 通过。
+
+## 接手批次五十一 · Pi 运行时设置
+
+将模型、思考档位的请求和 RPC 确认移到 `pi/settings.rs`。提交路径直接使用 actor 中的命令编号、当前 Provider 和待确认批次，省去逐一传递这些状态的包装函数。保留设置请求的回执门控、无请求 ID 的兼容响应和重连后的确认重试。提示词与压缩失败的处理仍由原调用点执行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-providers/src/pi.rs` | `f5103dbd94879506002961e050d887f87183302d` | 268–298、462–485、792–801、882–889、1264–1282、1700–1810、2412–2510、2718–2723、2920–2929 | 派发门控、设置请求、在线与重连确认、现有测试 |
+| `crates/orbit-providers/src/pi/settings.rs` | `70defb38e178d98555ef9cf8eddc8ad89ed35317` | 1–230 | 请求和响应拆分及状态归属 |
+
+Pi 入口由 3,690 行降至 3,452 行。Provider 库四线程 301 项和全目标严格 Clippy 通过。测试覆盖配置回包缺少 ID 以及模型、Provider 和思考档位的实际 RPC 参数。
+
+## Codex 驱动合入与 v0.15.28 同步
+
+PR #280 的九项适用检查通过，Android 和两项 iOS 检查按改动范围跳过。首次编排 E2E 的空闲清理场景失败，同一提交 `41c6aae1` 的单任务重跑通过。PR 已合入 `f8f04bf9`，主线文件树与合并前预演的 `a569d78d99a66effc26463d9bc33eab5fc8c4945` 一致。Pi 分支从此合入点继续。
+
+逐行检查 `74f637bc..b2dd2455` 的差异，确认该发行提交新增 13 行发行说明，其余 17 个文件仅调整 0.15.28 的版本和构建号。
+
+| 文件 | 旧 Blob 与实读删除行 | 新 Blob 与实读新增行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `29a07ab71e35299724332617e1f337a1931f1a2d` · 无 | `556922fc60f3131b7b4de130c044ab7b47aaa6e2` · 13–25 |
+| `Cargo.lock` | `59f5537f4fb9c2093265fdf8d9e84b7ece7b2f8d` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 | `c846232fd1aa1dd6b56f0c879c8e3fb15f480fa9` · 2528、2562、2591、2604、2625、2677、2697、2712、2724、2745、2763、2780、2796、2815 |
+| `Cargo.toml` | `837dbeb09465051cfbfec81a5bfa84c29a3b5334` · 24 | `c927a2ce38c2dec1e4a640b9809096efd3aa9b83` · 24 |
+| `apps/android/app/build.gradle.kts` | `6b90f61717876376ec308fa960487060fdfb75ee` · 49–50 | `d6b6fe6722e7d4b0dab9b224c214716f6df449c8` · 49–50 |
+| `apps/desktop/package-lock.json` | `0730ee81fa16d331179346820cfb48fd8755e0ec` · 3、9 | `130549dd3e5705970c5ede5f3d94b21c0f863919` · 3、9 |
+| `apps/desktop/package.json` | `8779fde8b8bf91e58d57173f9f20c725e60fa92b` · 4 | `11d0813aa12adf8e7ec109b462f1680e670a366d` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `19910bcbf5757f419cf2133a7263aadf78886900` · 60、194、196 | `79a0a91d0c546202f4d647e1be33f2bf25cfd857` · 60、194、196 |
+| `apps/desktop/src-tauri/Cargo.lock` | `6f9c191ba382a049073df5f00501fe69b7e1df33` · 3250、3279、3300、3328、3340、3361、3378、3394 | `ca1346bfec40e43db3fdb0c1b2e842a7cd13f08c` · 3250、3279、3300、3328、3340、3361、3378、3394 |
+| `apps/desktop/src-tauri/Cargo.toml` | `7f01fad926ab27b582ed422d80e0765f057fa55c` · 3 | `701872679d537d49054a4e4b34a333b4d20d70fa` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `142aa3e85ce40388dcad40fe01672dbfeea6242d` · 4 | `a95b60fa50fb2851f90e4708450d183bd82ef83c` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `a2bb3ef33659175d726c8f6710777b3085761a6f` · 49 | `0630782c54dc851797902f0cfcffa33e6e79ee38` · 49 |
+| `apps/desktop/src/lib/ipc/client.ts` | `aca06e01cbc4e195ca1c5b85b30f690ee9615258` · 783 | `631d9ebd6ee2033c1fe43a560489855452cab0c1` · 783 |
+| `apps/docs/package-lock.json` | `2ba02a34f3bcbb98df44c416b4a8d42b9bf5ddb4` · 3、9 | `2de7628acbff51859396f9c74a7e038029b65487` · 3、9 |
+| `apps/docs/package.json` | `083555538242676d49b85037139b4065789466df` · 4 | `f2ff023faf653380e6642ecc3a4aab6719249496` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `1cb49f5f9173d7776c0ac88b7bc42d2233498681` · 3 | `ab0336cec01327ace8d466b4b84f7cec9b94fee0` · 3 |
+| `apps/harmony/AppScope/app.json5` | `c31f2471119a8025589983a93009c0f814086c09` · 5–6 | `525cf9a96856c523a772f5d1e28459cb41a83a58` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `183b49284a20fa29b27005dcc596d3988c44e2fd` · 10562 | `36924bdcf98041e91c25747a7a29e012f9981e38` · 10562 |
+| `apps/ios/project.yml` | `74458349ebd420c6c67d63540b7dfe9898904321` · 13–14 | `bb1974df05e6f74f5c27de178bb1b654c9ffb4f3` · 13–14 |

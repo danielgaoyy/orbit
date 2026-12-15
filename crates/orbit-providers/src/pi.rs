@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, QuestionItem, ReasoningEffort,
-    SessionMode, ToolCallDetail, ToolCallStatus,
+    ActiveTurnBehavior, AgentMessageDeliveryStatus, AgentStatus, QuestionItem, SessionMode,
+    ToolCallDetail, ToolCallStatus,
 };
 use orbit_shim::{ShimClient, ShimFrame, spawn_detached_shim};
 use serde_json::{Value, json};
@@ -18,17 +18,17 @@ use tracing::{debug, warn};
 
 use crate::attachments::build_pi_prompt_payload_async;
 use crate::driver::{
-    ActorRuntimeCore, ConfirmUncertainStep, ControlCommandOutcome, ControlCommandReceipt,
-    ControlOpWireKind, DeferredPromptPriority, DriverCommand, DriverEvent, EofAttributionStep,
-    FrameAttributionStep, FrameUncertainStep, NextShimFrameAction, PendingControlBatch,
-    PlannedControlStep, PromptOrigin, QueuedDriverPrompt, SessionLaunchConfig,
-    UncertainPreSendResolution, UncertainPromptDispatch, UncertainWakeStep, deferred_priority_for,
-    emit_prompt_delivery, emit_turn_activated, emit_turn_running_dispatched,
-    handle_query_write_status, submit_planned_control_batch, wait_deadline,
+    ActorRuntimeCore, ConfirmUncertainStep, ControlCommandOutcome, DeferredPromptPriority,
+    DriverCommand, DriverEvent, EofAttributionStep, FrameAttributionStep, FrameUncertainStep,
+    NextShimFrameAction, PendingControlBatch, PromptOrigin, QueuedDriverPrompt,
+    SessionLaunchConfig, UncertainPreSendResolution, UncertainPromptDispatch, UncertainWakeStep,
+    deferred_priority_for, emit_prompt_delivery, emit_turn_activated, emit_turn_running_dispatched,
+    handle_query_write_status, wait_deadline,
 };
 
 mod catalog;
 mod launch;
+mod settings;
 mod tools;
 mod usage;
 
@@ -36,6 +36,7 @@ use launch::{
     boot_pi_get_state, build_pi_spawn_spec, kill_and_wait_shim, write_pi_mcp_config_file,
 };
 pub use launch::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files, spawn_pi_session};
+use settings::{PiSettingEffect, apply_settled_pi_field};
 use tools::map_pi_tool_detail;
 use usage::PiTurnUsageAccumulator;
 
@@ -265,20 +266,6 @@ async fn finalize_and_emit_unexpected_exit(
     let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
 }
 
-fn apply_settled_pi_field(
-    active_pi_provider: &mut Option<String>,
-    tf: &str,
-    tv: &str,
-) -> Option<SessionMode> {
-    if tf == "model"
-        && let Some((prov, _)) = tv.split_once('/')
-        && !prov.trim().is_empty()
-    {
-        *active_pi_provider = Some(prov.trim().to_string());
-    }
-    None
-}
-
 struct PiActorState {
     cfg: SessionLaunchConfig,
     shim: ShimClient,
@@ -457,31 +444,6 @@ impl PiActorState {
         )
         .await;
         true
-    }
-
-    async fn start_runtime_settings(
-        &mut self,
-        new_mode: Option<SessionMode>,
-        model: Option<String>,
-        effort: Option<ReasoningEffort>,
-        ack: Option<ControlCommandReceipt>,
-    ) {
-        if ack.as_ref().is_none_or(|tx| tx.try_begin_dispatch()) {
-            start_pi_runtime_settings(
-                &self.shim,
-                &self.evt_tx,
-                &mut self.next_cmd_id,
-                &mut self.core.rpc_registry,
-                &mut self.mode,
-                &mut self.active_pi_provider,
-                &mut self.pending_control_batches,
-                new_mode,
-                model,
-                effort,
-                ack,
-            )
-            .await;
-        }
     }
 }
 
@@ -1700,107 +1662,7 @@ async fn handle_pi_stdout_line(
         "response" => {
             let cmd_name = val.get("command").and_then(Value::as_str).unwrap_or("");
             let ok = val.get("success").and_then(Value::as_bool).unwrap_or(true);
-            let parsed_rpc_key = val
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|cid| cid.strip_prefix("pi_cmd_"))
-                .and_then(|n| n.parse::<i64>().ok())
-                .map(|n| crate::driver::RpcId::Num(n).as_key());
-            let matched_batch_key = parsed_rpc_key
-                .as_ref()
-                .filter(|k| state.pending_control_batches.contains_key(*k))
-                .cloned()
-                .or_else(|| {
-                    if parsed_rpc_key.is_none()
-                        && matches!(cmd_name, "set_model" | "set_thinking_level")
-                    {
-                        state
-                            .pending_control_batches
-                            .iter()
-                            .find(|(_, b)| b.current.method == cmd_name)
-                            .map(|(k, _)| k.clone())
-                    } else {
-                        None
-                    }
-                });
-            if let Some(bkey) = matched_batch_key
-                && let Some(batch) = state.pending_control_batches.remove(&bkey)
-            {
-                let response_error = if ok {
-                    None
-                } else {
-                    let raw_err = val
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Pi RPC command failed");
-                    Some(format!("{} rejected: {raw_err}", batch.current.method))
-                };
-                let prov_ref = &mut state.active_pi_provider;
-                let res = crate::driver::settle_online_control_batch(
-                    "Pi",
-                    &state.shim,
-                    &state.evt_tx,
-                    &mut state.core.rpc_registry,
-                    &mut state.pending_control_batches,
-                    &mut state.core.failed_control_settlements,
-                    &mut state.core.pending_frame_boundary,
-                    batch,
-                    response_error,
-                    false,
-                    |effect, applied_to_agent, applied| {
-                        if !applied_to_agent {
-                            return None;
-                        }
-                        match effect {
-                            PiSettingEffect::Model {
-                                raw_model,
-                                new_provider,
-                            } => {
-                                if let Some(p) = new_provider {
-                                    *prov_ref = Some(p);
-                                }
-                                applied.model = Some(raw_model);
-                            }
-                            PiSettingEffect::Effort(eff) => {
-                                applied.effort = Some(eff);
-                            }
-                        }
-                        None
-                    },
-                )
-                .await;
-                if let Some((Some(md), _)) = res.completed_local_only {
-                    state.mode = md;
-                }
-                return true;
-            }
-            if let Some(ref bkey) = parsed_rpc_key
-                && state.core.rpc_registry.has_control_rpc(bkey)
-            {
-                let response_error = if ok {
-                    None
-                } else {
-                    Some(
-                        val.get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Pi RPC command failed")
-                            .to_string(),
-                    )
-                };
-                let can_resume_now = state.core.can_resume_control_now();
-                let prov_ref = &mut state.active_pi_provider;
-                crate::driver::settle_detached_control_rpc(
-                    &state.shim,
-                    &state.evt_tx,
-                    &mut state.core.rpc_registry,
-                    &mut state.core.failed_control_settlements,
-                    &mut state.core.pending_frame_boundary,
-                    can_resume_now,
-                    bkey,
-                    response_error,
-                    |tf, tv| apply_settled_pi_field(prov_ref, tf, tv),
-                )
-                .await;
+            if state.handle_settings_response(&val, cmd_name, ok).await {
                 return true;
             }
             if !ok {
@@ -2409,113 +2271,13 @@ async fn handle_pi_extension_ui_request(
     }
 }
 
-enum PiSettingEffect {
-    Model {
-        raw_model: String,
-        new_provider: Option<String>,
-    },
-    Effort(ReasoningEffort),
-}
-
-/// Non-blocking, pipe-confirmed, response-confirmed settings update for Pi (`R36-01` / `R36-02` /
-/// `R37-01` / `R37-02`).
-#[allow(clippy::too_many_arguments)]
-async fn start_pi_runtime_settings(
-    shim: &ShimClient,
-    evt_tx: &mpsc::Sender<DriverEvent>,
-    next_cmd_id: &mut u64,
-    rpc_registry: &mut crate::driver::SessionRpcRegistry,
-    mode: &mut SessionMode,
-    active_pi_provider: &mut Option<String>,
-    pending_control_batches: &mut HashMap<
-        String,
-        crate::driver::PendingControlBatch<PiSettingEffect>,
-    >,
-    new_mode: Option<SessionMode>,
-    model: Option<String>,
-    effort: Option<ReasoningEffort>,
-    ack: Option<crate::driver::ControlCommandReceipt>,
-) {
-    let mut planned: Vec<PlannedControlStep<PiSettingEffect>> = Vec::new();
-    if let Some(m) = model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-    {
-        let new_prov = m
-            .split_once('/')
-            .map(|(p, _)| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-        let obj = if let Some((prov, mid)) = m.split_once('/') {
-            json!({ "type": "set_model", "provider": prov.trim(), "modelId": mid.trim() })
-        } else if let Some(ref cp) = *active_pi_provider {
-            json!({ "type": "set_model", "provider": cp, "modelId": m })
-        } else {
-            json!({ "type": "set_model", "modelId": m })
-        };
-        planned.push(PlannedControlStep {
-            method: "set_model".to_string(),
-            target_field: "model",
-            target_value: m.to_string(),
-            payload_template: obj.to_string(),
-            effect: PiSettingEffect::Model {
-                raw_model: m.to_string(),
-                new_provider: new_prov,
-            },
-        });
-    }
-    if let Some(eff) = effort {
-        let tv = serde_json::to_string(&eff).unwrap_or_default();
-        planned.push(PlannedControlStep {
-            method: "set_thinking_level".to_string(),
-            target_field: "effort",
-            target_value: tv,
-            payload_template: json!({
-                "type": "set_thinking_level",
-                "level": pi_thinking_level(eff),
-            })
-            .to_string(),
-            effect: PiSettingEffect::Effort(eff),
-        });
-    }
-    let mut next_i64 = (*next_cmd_id).max(1) as i64;
-    let apply_local = submit_planned_control_batch(
-        "Pi",
-        ControlOpWireKind::Pi,
-        shim,
-        evt_tx,
-        &mut next_i64,
-        rpc_registry,
-        pending_control_batches,
-        planned,
-        ack,
-        new_mode.clone(),
-        false,
-        false,
-        |_key, effect| {
-            if let PiSettingEffect::Model {
-                new_provider: Some(p),
-                ..
-            } = effect
-            {
-                *active_pi_provider = Some(p);
-            }
-        },
-    )
-    .await;
-    *next_cmd_id = next_i64.max(1) as u64;
-    if apply_local && let Some(md) = new_mode {
-        *mode = md;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::driver::OrbitMcpLaunchSpec;
     #[cfg(unix)]
     use crate::driver::PromptOrigin;
-    use orbit_protocol::ProviderKind;
+    use orbit_protocol::{ProviderKind, ReasoningEffort};
     use orbit_shim::ShimSpawnSpec;
     use std::collections::HashSet;
     use std::path::PathBuf;

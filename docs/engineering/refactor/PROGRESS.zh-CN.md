@@ -1290,3 +1290,17 @@ Linux x86_64、Rust 1.100.1。提取 `7ddc77b3` 与本批的 `upsert_side_step`�
 | `crates/orbit-providers/src/side_session/acp.rs` | `6154a59ee3e57187f823ed7d8a23441c3f1c98b9` | 853–934 | fork 失败后的握手顺序、上下文策略和流式输出 |
 
 侧会话 17 项及 Provider 全目标严格 Clippy 通过。八批达到 Provider 侧会话完整模块的合入范围。待在同步后的代码运行完整 Rust 工作区验证，并核对发布体积。
+
+## 接手批次六十五 · Daemon 侧会话历史
+
+把跨设备加载、重置和转正式会话集中在 `side_session/history.rs`。保留 RPC 路径、SQLite 线程查询和删除调用。先释放会话池和启动锁，再执行停止 worker 或 SQLite 操作。转正式会话沿用有父会话时 fork 和草稿时新建的两条路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `eec4a433bb6f1a91ce1229dc1d7c88b17f5b76a2` | 126–423、525–1096、1489–1568 | 失效条件、池锁与回收、上下文解析、会话复用、历史与转正式会话 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `29faccbdbd2ac75feea092d75f0e1b77f475eff3` | 1–14 | 依赖和模块路径，方法实现逐段与原文件 857–1017 对照后迁移 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `1d2130e876b90be027412d6156206386c24ad60a` | 207–209 | 加载、重置、转正式会话的 RPC |
+| `crates/orbit-store/src/side_question.rs` | `78587e927f9b9fb6550ce99416edbe9aaa1f4998` | 146–237、412–441、571–606 | 历史顺序、删除范围和按线程隔离的断言 |
+| `crates/orbit-daemon/src/side_context.rs` | `2ca782e7da5a4c00605ebef1c0b4c02fb9d080af` | 283–379、565–708 | 首问、增量和交接提示，最近条目与字符上限 |
+
+Daemon 相关测试 11 项、Store 相关测试 2 项和 Daemon 全目标严格 Clippy 通过。接下来继续检查侧会话的流式汇总和游标更新。

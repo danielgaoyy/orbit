@@ -1692,3 +1692,18 @@ Daemon 模块最终代码 `21d4a2e0` 的四线程整仓复验 1,877 通过、0 �
 | `apps/desktop/src/state/side-question.test.ts` | `43f9de274c320fdedebb049445cddc2541bf6fdd` | 207–244 | 旧模型晚到、配置变化、相同配置去重、清空后旧回复 |
 
 先复现旧模型 slow 覆盖 current 和清空后元数据复活，修复后 Desktop TypeScript、侧提问 9 项通过。仍需检查重置回执与新提问交错。
+
+## 接手批次八十三 · 隔离同一讨论的清空与后续操作
+
+旧重置回执可能删掉点击清空后新发的问题，并将其他主机同名标签重置。点击时同步更新对应作用域，远端重置按讨论串行。后续发送、恢复和预热等待同线程重置完成，再核对各自是否已取消。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `f019f47f37bfd4d53f3f0f6925dfb431187d0c76` | 599–671、806–810、1021–1039 | 先等待再清空与首轮判断 |
+| `apps/desktop/src/state/slices/side-question-slice.ts` | `42dedc0eb065ae9e6c3808e75484a9e94d047d29` | 35–38、311–321、466–472、614–683、1033–1044 | 按作用域排序、取消和首轮发送 |
+| `apps/desktop/src/state/side-question.test.ts` | `d9c0b70c8d4736f54496c76f1d6cff5f37a02f19` | 246–288 | 连续清空、等待中的新问题与另一主机的同键标签 |
+| `apps/desktop/src/components/side-panel/side-question-tab.tsx` | `cce9fd33fc6452e082b8d397576834e98971a77c` | 390–410、469–563 | 打开、发送、自动刷新和清空入口 |
+| `crates/orbit-daemon/src/side_session/history.rs` | `8eec9b9b9559f74b7f6d9b127d3a45f002d0f459` | 76–102 | 远端取消与删除顺序 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e56caf5ba71913e41b42497a9ef97b4523841b3b` | 756–757 | 重置调用签名 |
+
+修改前新问题为 undefined，另一个标签标题变为 Side Question。修复后 TypeScript、侧提问 12 项通过，含第二次重置取消排队问题的用例。远端失败沿用原有本地清理策略。

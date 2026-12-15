@@ -242,3 +242,47 @@ it("does not restore old worker metadata after the thread is cleared", async (t)
   await pending;
   assert.equal(store.getState().sideQuestionMetaByScope[scope], undefined);
 });
+
+it("keeps the first question sent while a clear is waiting for its reply", async (t) => {
+  const store = setup();
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async (..._args: Parameters<Ask>) => "req");
+  t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  await store.submit();
+  t.mock.method(orbitIpc, "cancelSideQuestion", async () => {});
+  const clearing = store.resetSideQuestionThread(true, scope, target);
+  const next = store.submitSideQuestion("new", {
+    ...target, scopeKey: scope, isDraftNewSession: false, workspaceCwd: target.cwd,
+  });
+  assert.equal(ask.mock.callCount(), 1);
+  await Promise.all([clearing, next]);
+  assert.deepEqual(store.getState().sideQuestionsByScope[scope]?.map((e) => e.question), ["new"]);
+  assert.equal(ask.mock.calls[1].arguments[0].forceFreshFork, true);
+  assert.equal(store.getState().sidePanelTabs[0].title, "new");
+});
+
+it("clearing a background thread leaves a same-key tab on another host alone", async (t) => {
+  const store = setup();
+  t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  store.setState((s) => ({
+    ...s, selectedHostId: "h2", selectedAgentId: "a2",
+    sidePanelTabs: s.sidePanelTabs.map((tab) => ({ ...tab, hostId: "h2", agentId: "a2", title: "keep" })),
+  }));
+  await store.resetSideQuestionThread(true, scope, target);
+  assert.equal(store.getState().sidePanelTabs[0].title, "keep");
+});
+
+it("cancels a queued turn and skips obsolete warming on a second reset", async (t) => {
+  const store = setup();
+  const ask = t.mock.method(orbitIpc, "askSideQuestion", async () => "req");
+  const reset = t.mock.method(orbitIpc, "resetSideQuestionThread", async () => {});
+  const warm = t.mock.method(store.actions, "warmSideQuestionSession", async () => {});
+  const refresh = store.resetSideQuestionThread(false, scope, target);
+  const queued = store.submit();
+  const clear = store.resetSideQuestionThread(true, scope, target);
+  assert.equal(reset.mock.callCount(), 1);
+  await Promise.all([refresh, queued, clear]);
+  assert.equal(reset.mock.callCount(), 2);
+  assert.equal(warm.mock.callCount(), 0);
+  assert.equal(ask.mock.callCount(), 0);
+  assert.equal(store.getState().sideQuestionsByScope[scope], undefined);
+});

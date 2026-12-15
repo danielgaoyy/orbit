@@ -34,6 +34,7 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
   const { draftPersistence, getState, notifyToast, setState } = ctx;
   const cancelByEntryId = new Map<string, () => void>();
   const warmByScope = new Map<string, { key: string; at: number }>();
+  const pendingReset = new Map<string, Promise<void>>();
   const pendingHistory = new Map<string, { cwd: string }>();
 
   function resolveSideTarget(
@@ -312,6 +313,9 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       const initialEntries = resolved.snap.sideQuestionsByScope[scope];
       const initialMeta = resolved.snap.sideQuestionMetaByScope[scope];
       try {
+        const reset = pendingReset.get(scope);
+        if (reset) await reset;
+        if (pendingHistory.get(scope) !== read) return;
         const thread = await orbitIpc.getSideQuestionThread(
           resolved.hostId,
           resolved.agentId,
@@ -460,6 +464,9 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       }
 
       try {
+        const reset = pendingReset.get(scope);
+        if (reset) await reset;
+        if (warmByScope.get(scope) !== request) return;
         const res = await orbitIpc.warmSideSession({
           hostId: resolved.hostId,
           agentId: resolved.agentId,
@@ -611,17 +618,18 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       pendingHistory.delete(scope);
       warmByScope.delete(scope);
       cancelStreamingInScope(scope);
-      if (resolved.hostId && resolved.hostCard?.supports_rich_side_sessions) {
-        await orbitIpc
-          .resetSideQuestionThread(
-            resolved.hostId,
-            resolved.agentId,
-            resolved.cwd,
-            clearHistory,
-            resolved.threadKey,
-          )
-          .catch(() => {});
-      }
+      const { hostId, agentId, cwd, threadKey } = resolved;
+      const previous = pendingReset.get(scope);
+      const reset = async () => {
+        if (previous) await previous;
+        if (hostId && resolved.hostCard?.supports_rich_side_sessions) {
+          await orbitIpc.resetSideQuestionThread(hostId, agentId, cwd, clearHistory, threadKey)
+            .catch(() => {});
+        }
+      };
+      const pending = reset();
+      pendingReset.set(scope, pending);
+
       const resetTabId = sideQuestionTabId(resolved.threadKey);
       setState((s) => {
         const nextEntries = { ...s.sideQuestionsByScope };
@@ -644,7 +652,8 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
         if (clearHistory) {
           let changedTab = false;
           nextTabs = s.sidePanelTabs.map((tab) => {
-            if (tab.id !== resetTabId || tab.kind !== "side_question") return tab;
+            if (tab.id !== resetTabId || tab.kind !== "side_question" ||
+                sideQuestionTabStateKey(tab) !== scope) return tab;
             if (tab.title === "Side Question" && tab.sideQuestionEntryId === undefined) return tab;
             changedTab = true;
             return {
@@ -664,7 +673,10 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
           sideQuestionMetaByScope: nextMeta,
         };
       });
-      if (!clearHistory) {
+      await pending;
+      if (pendingReset.get(scope) !== pending) return;
+      pendingReset.delete(scope);
+      if (!clearHistory && !getState().sideQuestionsByScope[scope]?.some((e) => e.status === "streaming")) {
         void ctx.actions.warmSideQuestionSession(scope, targetOverride);
         notifyToast(t("sideQuestion.refreshedToast"));
       }
@@ -1019,6 +1031,10 @@ export function createSideQuestionSlice(ctx: OrbitStoreContext) {
       });
 
       try {
+        // A clear deletes the remote thread. Start the new turn only after deletion finishes.
+        const reset = pendingReset.get(scope);
+        if (reset) await reset;
+        if (cancelled) return;
         const reqId = await orbitIpc.askSideQuestion(
           {
             hostId,

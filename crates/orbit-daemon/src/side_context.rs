@@ -387,22 +387,16 @@ fn format_timeline_entries_recency_first(
         return String::new();
     }
 
-    let mut rendered: Vec<String> = Vec::with_capacity(events.len().min(256));
-    for ev in events {
-        if let Some(chunk) = format_single_event(ev, cwd) {
-            rendered.push(chunk);
-        }
-    }
-    if rendered.is_empty() {
-        return String::new();
-    }
-
     // Pack from newest backward so recent turns and errors are NEVER truncated away.
     let mut kept_rev: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped_earlier = 0usize;
 
-    for chunk in rendered.into_iter().rev() {
+    for chunk in events
+        .iter()
+        .rev()
+        .filter_map(|ev| format_single_event(ev, cwd))
+    {
         let len = chunk.chars().count() + 2;
         if used + len <= budget_chars {
             used += len;

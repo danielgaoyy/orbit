@@ -23,11 +23,9 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::manager::AgentOrchestrator;
-use crate::side_context::{
-    build_daemon_side_context_from_store, build_live_progress_snapshot,
-    build_warm_side_turn_prompt, capture_workspace_git_brief,
-};
+use crate::side_context::build_warm_side_turn_prompt;
 
+mod context;
 mod history;
 mod stream;
 mod worker_pool;
@@ -191,125 +189,6 @@ impl SideSessionManager {
         mgr
     }
 
-    /// Resolve effective `(cwd, provider, acp_agent_id, model, effort, fast_mode, parent_summary, parent_persistence_ref)`
-    /// for a side session, inheriting missing fields cleanly from the parent agent when present.
-    #[allow(clippy::too_many_arguments)]
-    async fn resolve_target_context(
-        &self,
-        agent_id: Option<&str>,
-        requested_cwd: &str,
-        thread_key: Option<&str>,
-        requested_provider: ProviderKind,
-        requested_acp_agent_id: Option<&str>,
-        requested_model: Option<&str>,
-        requested_effort: Option<ReasoningEffort>,
-        requested_fast_mode: Option<bool>,
-    ) -> ResolvedSideTarget {
-        let store = Arc::clone(&self.store);
-        let aid_owned = agent_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let (parent, parent_pref, parent_extra_dirs) = tokio::task::spawn_blocking(move || {
-            let Some(ref aid) = aid_owned else {
-                return (None, None, Vec::new());
-            };
-            let ag = store.get_agent(aid).ok().flatten();
-            let pref = store
-                .get_persistence_ref(aid)
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let extra = store.get_agent_extra_dirs(aid).unwrap_or_default();
-            (ag, pref, extra)
-        })
-        .await
-        .unwrap_or((None, None, Vec::new()));
-
-        let effective_cwd_str = parent
-            .as_ref()
-            .map(|a| a.cwd.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| requested_cwd.to_string());
-        let resolved_cwd = crate::expand_host_path(&effective_cwd_str);
-
-        let effective_provider = requested_provider;
-        let effective_acp = requested_acp_agent_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                parent
-                    .as_ref()
-                    .filter(|p| p.provider == effective_provider)
-                    .and_then(|p| p.acp_agent_id.clone())
-            });
-
-        let same_provider_as_parent = parent
-            .as_ref()
-            .is_some_and(|p| p.provider == effective_provider && p.acp_agent_id == effective_acp);
-
-        let effective_model = requested_model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                if same_provider_as_parent {
-                    parent.as_ref().and_then(|p| p.model.clone())
-                } else {
-                    None
-                }
-            });
-
-        let effective_effort = requested_effort.or_else(|| {
-            if same_provider_as_parent {
-                parent.as_ref().and_then(|p| p.effort)
-            } else {
-                None
-            }
-        });
-        let effective_fast_mode = requested_fast_mode.unwrap_or_else(|| {
-            same_provider_as_parent && parent.as_ref().is_some_and(|p| p.fast_mode)
-        });
-
-        // Native upstream session fork is eligible whenever the side session targets the SAME
-        // provider/ACP-agent as the parent AND the parent holds an upstream `persistence_ref`.
-        let fork_from_session_id = if same_provider_as_parent {
-            parent_pref
-        } else {
-            None
-        };
-
-        let mut extra_dirs: Vec<PathBuf> = parent_extra_dirs
-            .into_iter()
-            .map(|d| crate::expand_host_path(&d))
-            .collect();
-        let attachments_dir = self.home_dir.join("attachments");
-        if attachments_dir.is_dir() && !extra_dirs.contains(&attachments_dir) {
-            extra_dirs.push(attachments_dir);
-        }
-
-        let scope_key = canonical_side_question_scope_key_with_thread(
-            parent.as_ref().map(|p| p.agent_id.as_str()).or(agent_id),
-            &effective_cwd_str,
-            thread_key,
-        );
-
-        ResolvedSideTarget {
-            scope_key,
-            parent,
-            cwd_str: effective_cwd_str,
-            cwd_path: resolved_cwd,
-            extra_dirs,
-            provider: effective_provider,
-            acp_agent_id: effective_acp,
-            model: effective_model,
-            effort: effective_effort,
-            fast_mode: effective_fast_mode,
-            fork_from_session_id,
-        }
-    }
-
     /// Real end-to-end cancellation of an active `/btw` turn (stops upstream provider immediately).
     pub async fn cancel_request(&self, target_request_id: Uuid) -> bool {
         // Consume the registration so a subsequent disconnect cannot cancel the next turn.
@@ -385,10 +264,6 @@ impl SideSessionManager {
         // Load prior side-thread entries (for persistence & recovery if worker respawned).
         let now_ms = Utc::now().timestamp_millis();
         let parent_latest_seq = target.parent.as_ref().map(|p| p.latest_seq).unwrap_or(0);
-        let parent_busy = target
-            .parent
-            .as_ref()
-            .is_some_and(|p| p.status.is_foreground_busy());
 
         let history_scope = canonical_side_question_scope_key_with_thread(
             target.parent.as_ref().map(|p| p.agent_id.as_str()),
@@ -400,83 +275,10 @@ impl SideSessionManager {
             .await;
         let entry_id = initial_entry_id;
 
-        // Capture host git status & authoritative SQLite context / delta in parallel.
-        let git_brief = capture_workspace_git_brief(&target.cwd_path).await;
         let strategy = handle.meta.strategy;
-        let store_ctx = Arc::clone(&self.store);
-        let aid_ctx = target.parent.as_ref().map(|p| p.agent_id.clone());
-        let cwd_ctx = target.cwd_str.clone();
-        let git_for_ctx = git_brief.clone();
-
-        let (full_context_block, delta_block, new_synced_seq) =
-            tokio::task::spawn_blocking(move || {
-                if strategy == SideQuestionContextStrategy::NativeFork {
-                    // On native fork: pack live delta when parent moved past fork point or is busy,
-                    // plus live subagent/goal/board progress whenever present.
-                    let has_parent_delta =
-                        prev_synced_seq > 0 && parent_latest_seq > prev_synced_seq;
-                    let include_busy_window = parent_busy && is_first_turn_on_worker;
-                    let (mut delta, max_s) = if has_parent_delta {
-                        build_daemon_side_context_from_store(
-                            &store_ctx,
-                            aid_ctx.as_deref(),
-                            &cwd_ctx,
-                            &git_for_ctx,
-                            prev_synced_seq,
-                        )
-                    } else if include_busy_window {
-                        let after = parent_latest_seq.saturating_sub(24);
-                        build_daemon_side_context_from_store(
-                            &store_ctx,
-                            aid_ctx.as_deref(),
-                            &cwd_ctx,
-                            &git_for_ctx,
-                            after,
-                        )
-                    } else {
-                        (String::new(), parent_latest_seq.max(prev_synced_seq))
-                    };
-
-                    if let Some(ref aid) = aid_ctx {
-                        let include_parent_meta = has_parent_delta || include_busy_window;
-                        if include_parent_meta || is_first_turn_on_worker {
-                            let live =
-                                build_live_progress_snapshot(&store_ctx, aid, include_parent_meta);
-                            if !live.is_empty() {
-                                delta = if delta.trim().is_empty() {
-                                    live
-                                } else {
-                                    format!("{live}\n\n{delta}")
-                                };
-                            }
-                        }
-                    }
-
-                    (String::new(), delta, max_s)
-                } else if is_first_turn_on_worker {
-                    let (full, max_s) = build_daemon_side_context_from_store(
-                        &store_ctx,
-                        aid_ctx.as_deref(),
-                        &cwd_ctx,
-                        &git_for_ctx,
-                        0,
-                    );
-                    (full, String::new(), max_s)
-                } else if parent_latest_seq > prev_synced_seq {
-                    let (delta, max_s) = build_daemon_side_context_from_store(
-                        &store_ctx,
-                        aid_ctx.as_deref(),
-                        &cwd_ctx,
-                        &git_for_ctx,
-                        prev_synced_seq,
-                    );
-                    (String::new(), delta, max_s)
-                } else {
-                    (String::new(), String::new(), prev_synced_seq)
-                }
-            })
-            .await
-            .unwrap_or_else(|_| (String::new(), String::new(), parent_latest_seq));
+        let (full_context_block, delta_block, new_synced_seq) = self
+            .turn_context(&target, strategy, is_first_turn_on_worker, prev_synced_seq)
+            .await;
 
         let provider_label = if handle.meta.effective_provider == ProviderKind::Acp {
             handle

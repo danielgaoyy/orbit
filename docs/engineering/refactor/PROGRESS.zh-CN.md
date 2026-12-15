@@ -1425,3 +1425,18 @@ Linux 上修复前失败于 `dropped turn is still registered`。修复后 `carg
 | `crates/orbit-daemon/src/server/tests.rs` | `cf865cda977d35edc75c2787b415ff14c04687ce` | 3870–3940 | 已完成任务释放、撤销时中断 |
 
 四线程侧会话与任务追踪 15 项、Daemon 全目标严格 Clippy 通过。Linux x86_64 上单独复现遗忘取消句柄引起的 RSS 增长。以 release Tokio 单线程执行器、容量 256 的通道回放每次一条整数事件并校验接收结果与通道关闭，两个版本各独立运行三次。按每万次记录相对初始 VmRSS 的中位数，旧路径为 4,612 / 9,212 / 13,780 / 18,344 / 22,956 KiB，改后为 12 / 64 / 124 / 124 / 124 KiB。只覆盖转发机制，未测完整守护进程或真机耗电。程序和采样见本机 `daemon-side-metrics/{abort,forward}.{rs,csv}`。
+
+## 接手批次七十四 · 按需采集侧会话父上下文
+
+把启动配置继承、原生分叉与快照的选择移至 context。复用同一个时间线入口，只有起始序号为零、会包含工作区标题时才执行 Git 探测。未推进的追问跳过阻塞任务，保留原生分叉首轮的实时进度和忙碌窗口。时间线从末尾逐条格式化，去掉暂存所有渲染文本的数组，保留展示顺序和省略计数。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/side_session.rs` | `c7a4c9742023b7d075535482baa8d15860bd3c20` | 194–312、365–485、718–728 | 原配置、四处分支调用及游标 |
+| `crates/orbit-daemon/src/side_session.rs` | `00261db47c4666acd6d8dafc49dfe7cf4eed0452` | 25–79、239–282、350–434 | 调用、元数据与成功后更新 |
+| `crates/orbit-daemon/src/side_session/context.rs` | `110454e16d46763f2aab9e4f81c08e2e24fcbcb1` | 1–232 | 配置、上下文与三种策略测试 |
+| `crates/orbit-daemon/src/side_context.rs` | `8cd5591dc9266d252c0cf806ecb58e58f8e1f7e2` | 18–94、278–556、563–644、683–736 | Git 工作区头部、时间线、提示词与测试 |
+| `crates/orbit-daemon/src/side_context.rs` | `c7a28ba000d460a64d63085535632fc49d4886bf` | 383–418、554–632 | 逆序预算与首轮条件 |
+| `crates/orbit-protocol/src/side_question.rs` | `f18430dd41445cf444905c8dca0dfd07adc305c3` | 1–19 | 三种上下文策略 |
+
+Daemon 的 `side_` 筛选 15 项与全目标严格 Clippy 通过。覆盖首轮、增量、无更新、原生分叉和忙碌窗口。未用省掉的进程数推断设备耗电。同一工作进程排队时读取游标的时序正在独立核查。

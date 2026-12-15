@@ -332,14 +332,25 @@ pub(super) async fn execute_tool_inner_collab(
                     })
                 })
                 .collect();
-            Ok(json!({
+            let mut res = json!({
                 "workspace": ws, "peers": peer_cards, "shared_checkout_peers": shared_checkout_peers,
                 "board_revision": board.as_ref().map(|b| b.revision).unwrap_or(0),
                 "board_path": board.as_ref().and_then(|b| b.board_path.clone()),
                 "workspace_edited_files": workspace_edited_files,
                 "active_conflicts": active_conflicts,
                 "recent_events": events,
-            }))
+            });
+            attach_roster_inspection_guidance(
+                rt,
+                ctx.caller_id,
+                ctx.is_side_read_only,
+                None,
+                None,
+                &peers,
+                &mut res,
+            )
+            .await;
+            Ok(res)
         }
 
         "message_peer" => {
@@ -368,6 +379,7 @@ pub(super) async fn execute_tool_inner_collab(
                 .map(|c| if c.is_personal_router() { c.title.clone() } else { format!("@{sender_handle}") })
                 .unwrap_or_else(|| format!("@{sender_handle}"));
             let mut delivered = Vec::new();
+            let mut any_subscribed = false;
             for peer in targets {
                 let baseline = Some(local_agent_max_seq(rt, &peer));
                 let qmsg = QueuedAgentMessage {
@@ -387,8 +399,7 @@ pub(super) async fn execute_tool_inner_collab(
                 if notify_on_finish
                     && let Some(cid) = ctx.caller_id
                     && cid != peer.agent_id
-                {
-                    let _ = rt
+                    && rt
                         .finish_subs
                         .register_with_baseline(
                             cid.to_string(),
@@ -398,7 +409,10 @@ pub(super) async fn execute_tool_inner_collab(
                             baseline,
                             Some(ack_rx),
                         )
-                        .await;
+                        .await
+                        .is_ok()
+                {
+                    any_subscribed = true;
                 }
                 let peer_h = peer.handle.clone().unwrap_or_else(|| "peer".into());
                 if let Ok(ws_ev) = rt.store.append_workspace_event(
@@ -413,7 +427,11 @@ pub(super) async fn execute_tool_inner_collab(
                 }
                 delivered.push(entry);
             }
-            Ok(json!({ "ok": true, "workspace_id": ws_id, "delivered": delivered, "notify_on_finish": notify_on_finish }))
+            let mut res = json!({ "ok": true, "workspace_id": ws_id, "delivered": delivered, "notify_on_finish": any_subscribed });
+            if any_subscribed {
+                attach_next_step(&mut res, ASYNC_MULTI_DISPATCH_NEXT_STEP);
+            }
+            Ok(res)
         }
 
         "read_peer_context" => {
@@ -433,12 +451,27 @@ pub(super) async fn execute_tool_inner_collab(
             }
             let entries: Vec<Value> = events[events.len().saturating_sub(limit)..].iter().map(summarize_timeline_event).collect();
             let last_summary = rt.store.last_assistant_message_text(&peer.agent_id)?.map(|s| truncate_chars(&s, 2000));
-            Ok(json!({
+            let has_pending_async = rt.orchestrator.cached_has_pending_async_work(&peer);
+            let mut res = json!({
                 "workspace_id": ws_id, "agent_id": peer.agent_id, "handle": peer.handle.as_deref().unwrap_or("peer"),
                 "title": peer.title, "task_summary": peer.task_summary,
                 "provider": peer.provider, "cwd": peer.cwd, "status": peer.status,
                 "edited_files": edited_files, "last_summary": last_summary, "recent_entries": entries,
-            }))
+            });
+            attach_active_inspection_guidance(
+                rt,
+                ctx.caller_id,
+                ctx.is_side_read_only,
+                None,
+                None,
+                &peer.agent_id,
+                &peer.status,
+                peer.archived_at.is_some(),
+                has_pending_async,
+                &mut res,
+            )
+            .await;
+            Ok(res)
         }
 
         "workspace_board_read" => {
@@ -476,6 +509,7 @@ pub(super) async fn execute_tool_inner_collab(
             let ws = rt.store.get_workspace(&ws_id)?.ok_or_else(|| anyhow::anyhow!("workspace `{ws_id}` not found"))?;
             let cfg = ctx.resolve_spawn_config(args, false, Some(Some(&ws.cwd)), true).await?;
             let initial_prompt = opt_str_any(args, &["initial_prompt", "prompt"]).unwrap_or_default();
+            let has_initial_prompt = !initial_prompt.trim().is_empty();
             let (wait, explicit_notify, mut notify_on_finish) = resolve_wait_notify(args, ctx.caller_id);
             let cwd = opt_str(args, "cwd").or_else(|| ws.source_cwd.clone()).unwrap_or_else(|| ws.cwd.clone());
             let peer_labels = ctx.spawn_labels(creates_primary, true, cfg.task_route_decision.as_ref());
@@ -497,16 +531,33 @@ pub(super) async fn execute_tool_inner_collab(
                 peer_labels,
             ))
             .await?;
-            if notify_on_finish && let Some(cid) = ctx.caller_id {
-                let _ = rt.finish_subs.register(cid.to_string(), peer.agent_id.clone(), None, false).await;
-            }
+            notify_on_finish = if has_initial_prompt
+                && notify_on_finish
+                && let Some(cid) = ctx.caller_id
+            {
+                rt.finish_subs
+                    .register_with_baseline(
+                        cid.to_string(),
+                        peer.agent_id.clone(),
+                        None,
+                        false,
+                        Some(0),
+                        None,
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
             let mut res = json!({
                 "ok": true, "workspace_id": ws_id, "agent_id": peer.agent_id,
                 "handle": peer.handle, "cwd": peer.cwd, "agent": peer, "notify_on_finish": notify_on_finish,
             });
             if wait {
                 let local_ctx = ToolCtx { mesh: None, host: None, ..ctx };
-                local_ctx.attach_inline_wait(&peer.agent_id, None, None, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
+                local_ctx.attach_inline_wait(&peer.agent_id, has_initial_prompt.then_some(0), None, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
+            } else if notify_on_finish || has_initial_prompt {
+                attach_async_dispatch_next_step(&mut res, notify_on_finish, ctx.caller_id.is_some(), &peer.agent_id, None, None);
             }
             Ok(res)
         })
@@ -526,6 +577,9 @@ pub(super) async fn execute_tool_inner_collab(
             let (title, initial_prompt, notify_on_finish) = (
                 opt_str(args, "title"), opt_str_any(args, &["initial_prompt", "prompt"]), bool_or(args, "notify_on_finish", false),
             );
+            let has_initial_prompt = initial_prompt
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
             let caller_is_router = ctx.is_router();
             let fork_as_subagent = ctx.caller_id.is_some() && !caller_is_router;
             if let Some(cid) = ctx.caller_id {
@@ -583,15 +637,36 @@ pub(super) async fn execute_tool_inner_collab(
                 .await?;
                 (outcome.agent, outcome.workspace)
             };
-            if notify_on_finish && ctx.host.is_none() && let Some(cid) = ctx.caller_id {
-                let _ = rt.finish_subs.register(cid.to_string(), agent.agent_id.clone(), None, false).await;
-            }
-            Ok(json!({
+            let subscribed = if has_initial_prompt
+                && notify_on_finish
+                && ctx.host.is_none()
+                && let Some(cid) = ctx.caller_id
+            {
+                let baseline = Some(agent.latest_seq.saturating_sub(1));
+                rt.finish_subs
+                    .register_with_baseline(
+                        cid.to_string(),
+                        agent.agent_id.clone(),
+                        None,
+                        false,
+                        baseline,
+                        None,
+                    )
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            let mut res = json!({
                 "ok": true, "agent_id": agent.agent_id, "handle": agent.handle, "workspace_id": agent.workspace_id,
                 "cwd": agent.cwd, "worktree_branch": agent.labels.get("orbit.worktree_branch"),
                 "forked_from_agent_id": agent.forked_from_agent_id, "forked_at_seq": agent.forked_at_seq,
-                "agent": agent, "workspace": workspace,
-            }))
+                "agent": agent, "workspace": workspace, "notify_on_finish": subscribed,
+            });
+            if subscribed || has_initial_prompt {
+                attach_async_dispatch_next_step(&mut res, subscribed, ctx.caller_id.is_some(), &agent.agent_id, ctx.host, ctx.mesh);
+            }
+            Ok(res)
         }
 
         "move_agent_to_workspace" => {

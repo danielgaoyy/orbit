@@ -3015,3 +3015,891 @@ async fn subagent_depth_guard_enforces_limit_and_allows_unlimited_zero() {
 
     let _ = std::fs::remove_dir_all(&tmp_home);
 }
+
+#[test]
+fn effective_system_prompt_injects_reactive_orbit_contract_only_for_antigravity_mcp() {
+    use crate::manager::{
+        ORBIT_MCP_REACTIVE_WAKEUP_PROMPT, resolve_effective_system_prompt_append,
+    };
+
+    // Antigravity with MCP enabled receives the static reactive wakeup contract.
+    let agy_default =
+        resolve_effective_system_prompt_append(ProviderKind::Antigravity, true, false, None, None)
+            .expect("antigravity with MCP must inject reactive prompt");
+    assert_eq!(agy_default, ORBIT_MCP_REACTIVE_WAKEUP_PROMPT);
+    assert!(agy_default.contains("NEVER poll"));
+    assert!(agy_default.contains("end your turn"));
+
+    // Antigravity with MCP enabled + custom profile combines both cleanly.
+    let agy_profile = resolve_effective_system_prompt_append(
+        ProviderKind::Antigravity,
+        true,
+        false,
+        None,
+        Some("  Focus on Rust safety.  ".into()),
+    )
+    .expect("combined prompt");
+    assert!(agy_profile.starts_with(ORBIT_MCP_REACTIVE_WAKEUP_PROMPT));
+    assert!(agy_profile.ends_with("Focus on Rust safety."));
+
+    // Antigravity without MCP enabled does not inject the MCP prompt.
+    assert_eq!(
+        resolve_effective_system_prompt_append(ProviderKind::Antigravity, false, false, None, None),
+        None
+    );
+
+    // PersonalRouter keeps its own router prompt without duplicating `<orbit_mcp_orchestration>`.
+    let router = resolve_effective_system_prompt_append(
+        ProviderKind::Antigravity,
+        true,
+        true,
+        Some("Router constitution".into()),
+        Some("Extra profile".into()),
+    )
+    .expect("router prompt");
+    assert_eq!(router, "Router constitution\n\nExtra profile");
+
+    // Claude Code, Codex, Pi, and ACP stay untouched (preserving Claude `/btw` prompt-cache parity).
+    for prov in [
+        ProviderKind::ClaudeCode,
+        ProviderKind::Codex,
+        ProviderKind::Pi,
+        ProviderKind::Acp,
+    ] {
+        assert_eq!(
+            resolve_effective_system_prompt_append(prov, true, false, None, None),
+            None,
+            "{prov:?} must not inject default Antigravity MCP prompt"
+        );
+        assert_eq!(
+            resolve_effective_system_prompt_append(
+                prov,
+                true,
+                false,
+                None,
+                Some("  Profile note  ".into()),
+            ),
+            Some("  Profile note  ".into()),
+            "{prov:?} must preserve explicit profile prompt verbatim"
+        );
+    }
+
+    // Host/mesh-aware wait call formatting for local and remote targets.
+    assert_eq!(
+        format_wait_call(&["ag_1"], None, None),
+        "orbit_agent(action=\"wait\", agent_ids=[\"ag_1\"])"
+    );
+    assert_eq!(
+        format_wait_call(&["ag_1", "ag_2"], Some("host_b"), None),
+        "orbit_agent(action=\"wait\", host_id=\"host_b\", agent_ids=[\"ag_1\",\"ag_2\"])"
+    );
+    assert_eq!(
+        format_wait_call(&["ag_1"], Some("host_b"), Some("mesh_1")),
+        "orbit_agent(action=\"wait\", host_id=\"host_b\", mesh_id=\"mesh_1\", agent_ids=[\"ag_1\"])"
+    );
+}
+
+#[tokio::test]
+async fn async_dispatch_tools_return_accurate_notify_and_non_polling_next_step() {
+    let exe = if cfg!(windows) {
+        std::path::PathBuf::from("C:\\Windows\\System32\\cmd.exe")
+    } else {
+        std::path::PathBuf::from("/bin/true")
+    };
+    orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, exe);
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "orbit-tools-async-next-step-{}",
+        Uuid::new_v4().simple()
+    ));
+    let ws_dir = tmp_home.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+
+    let rt = DaemonRuntime::bootstrap(&tmp_home)
+        .await
+        .expect("bootstrap runtime");
+    let now = Utc::now();
+    rt.store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_async".into(),
+            title: "Async WS".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+
+    let insert_agent = |id: &str, handle: Option<&str>, status: AgentStatus| {
+        rt.store
+            .upsert_agent(
+                &orbit_protocol::AgentSummary {
+                    agent_id: id.into(),
+                    workspace_id: "ws_async".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: id.into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::AcceptEdits,
+                    status,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: std::collections::HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: handle.map(ToOwned::to_owned),
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                    foreground_phase: None,
+                },
+                None,
+            )
+            .expect("upsert agent");
+    };
+    insert_agent("ag_parent", Some("parent"), AgentStatus::Idle);
+    insert_agent("ag_peer", Some("codex"), AgentStatus::Idle);
+
+    // 1. Managed caller `create_agent` defaults to `notify_on_finish=true` with reactive end-turn guidance.
+    let managed = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": ws_dir.to_string_lossy(),
+            "initial_prompt": "do work"
+        }),
+    )
+    .await;
+    assert!(
+        !managed.is_error,
+        "managed create_agent failed: {}",
+        managed.text
+    );
+    assert_eq!(managed.structured["notify_on_finish"], json!(true));
+    let managed_step = managed.structured["next_step"]
+        .as_str()
+        .expect("managed next_step");
+    assert!(managed_step.contains("Do NOT poll"));
+    assert!(managed_step.contains("end your turn"));
+    let child_id = managed.structured["agent_id"]
+        .as_str()
+        .expect("child agent_id")
+        .to_string();
+    assert!(
+        rt.finish_subs
+            .has_active_watch("ag_parent", &child_id, None)
+            .await
+    );
+
+    // 2. Standalone external caller (`caller_id=None`) reports honest `notify_on_finish=false`
+    //    even if `notify_on_finish: true` was passed, and directs caller to single `wait` call.
+    let external = execute_tool(
+        &rt,
+        None,
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": ws_dir.to_string_lossy(),
+            "initial_prompt": "external work",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !external.is_error,
+        "external create_agent failed: {}",
+        external.text
+    );
+    assert_eq!(external.structured["notify_on_finish"], json!(false));
+    let ext_step = external.structured["next_step"]
+        .as_str()
+        .expect("external next_step");
+    assert!(ext_step.contains("Standalone MCP caller"));
+    assert!(ext_step.contains("action=\"wait\""));
+
+    // 3. Managed caller with explicit `notify_on_finish: false` advises `orbit_agent(action="wait")`.
+    let opt_out = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": ws_dir.to_string_lossy(),
+            "initial_prompt": "batch worker",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !opt_out.is_error,
+        "opt_out create_agent failed: {}",
+        opt_out.text
+    );
+    assert_eq!(opt_out.structured["notify_on_finish"], json!(false));
+    let opt_out_step = opt_out.structured["next_step"]
+        .as_str()
+        .expect("opt_out next_step");
+    assert!(opt_out_step.contains("disabled"));
+    assert!(opt_out_step.contains("action=\"wait\""));
+
+    // 4. `send_agent_prompt` to peer registers finish sub + returns reactive `next_step`,
+    //    while self-send reports `notify_on_finish=false` with no self-wait `next_step`.
+    let sent = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "send_agent_prompt",
+        json!({ "agent_id": "ag_peer", "prompt": "follow up" }),
+    )
+    .await;
+    assert!(!sent.is_error, "send_agent_prompt failed: {}", sent.text);
+    assert_eq!(sent.structured["notify_on_finish"], json!(true));
+    assert!(
+        sent.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll") && s.contains("end your turn"))
+    );
+
+    let self_send = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "send_agent_prompt",
+        json!({ "agent_id": "ag_parent", "prompt": "self note" }),
+    )
+    .await;
+    assert!(!self_send.is_error, "self send failed: {}", self_send.text);
+    assert_eq!(self_send.structured["notify_on_finish"], json!(false));
+    assert!(self_send.structured.get("next_step").is_none());
+
+    // 5. `spawn_workspace_peer` and `message_peer` honor the same guidance contract.
+    let peer_spawn = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "spawn_workspace_peer",
+        json!({
+            "workspace_id": "ws_async",
+            "provider": "claude_code",
+            "handle": "helper",
+            "initial_prompt": "assist"
+        }),
+    )
+    .await;
+    assert!(
+        !peer_spawn.is_error,
+        "spawn_workspace_peer failed: {}",
+        peer_spawn.text
+    );
+    assert_eq!(peer_spawn.structured["notify_on_finish"], json!(true));
+    assert!(
+        peer_spawn.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll"))
+    );
+
+    let msg_default = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "message_peer",
+        json!({
+            "workspace_id": "ws_async",
+            "handle": "@codex",
+            "message": "fyi"
+        }),
+    )
+    .await;
+    assert!(
+        !msg_default.is_error,
+        "message_peer default failed: {}",
+        msg_default.text
+    );
+    assert_eq!(msg_default.structured["notify_on_finish"], json!(false));
+    assert!(msg_default.structured.get("next_step").is_none());
+
+    let msg_notify = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "message_peer",
+        json!({
+            "workspace_id": "ws_async",
+            "handle": "@codex",
+            "message": "ping me when done",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !msg_notify.is_error,
+        "message_peer notify failed: {}",
+        msg_notify.text
+    );
+    assert_eq!(msg_notify.structured["notify_on_finish"], json!(true));
+    assert!(
+        msg_notify.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll") && s.contains("end your turn"))
+    );
+
+    // 6. Promptless `fork_agent(notify_on_finish=true)` must NOT register a watch or promise a wakeup.
+    let promptless_fork = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({
+            "action": "fork",
+            "agent_id": "ag_parent",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(
+        !promptless_fork.is_error,
+        "promptless fork failed: {}",
+        promptless_fork.text
+    );
+    assert_eq!(promptless_fork.structured["notify_on_finish"], json!(false));
+    assert!(promptless_fork.structured.get("next_step").is_none());
+    let forked_id = promptless_fork.structured["agent_id"]
+        .as_str()
+        .expect("forked agent_id");
+    assert!(
+        !rt.finish_subs
+            .has_active_watch("ag_parent", forked_id, None)
+            .await,
+        "promptless fork must not register a finish watch"
+    );
+
+    // 7. Inline `wait=true` timeout fallback keeps outer `next_step` and `wait_result.next_step` consistent.
+    let inline_timeout = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "create_agent",
+        json!({
+            "provider": "claude_code",
+            "cwd": ws_dir.to_string_lossy(),
+            "initial_prompt": "slow inline child",
+            "wait": true,
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    assert!(
+        !inline_timeout.is_error,
+        "inline wait create_agent failed: {}",
+        inline_timeout.text
+    );
+    if inline_timeout.structured["timed_out"] == json!(true)
+        && inline_timeout.structured["wait_result"]["pending_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    {
+        assert_eq!(inline_timeout.structured["notify_on_finish"], json!(true));
+        let outer_step = inline_timeout.structured["next_step"]
+            .as_str()
+            .expect("outer next_step");
+        let inner_step = inline_timeout.structured["wait_result"]["next_step"]
+            .as_str()
+            .expect("wait_result next_step");
+        assert_eq!(
+            outer_step, inner_step,
+            "outer next_step and wait_result.next_step must not contradict each other"
+        );
+        assert!(outer_step.contains("end your turn"));
+    }
+
+    rt.finish_subs.cancel_for_caller("ag_parent").await;
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}
+
+#[tokio::test]
+async fn active_inspection_detects_repeated_polling_and_clears_on_settlement_or_permission() {
+    let tmp_home = std::env::temp_dir().join(format!(
+        "orbit-tools-poll-detect-{}",
+        Uuid::new_v4().simple()
+    ));
+    let ws_dir = tmp_home.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+
+    let rt = DaemonRuntime::bootstrap(&tmp_home)
+        .await
+        .expect("bootstrap runtime");
+    let now = Utc::now();
+    rt.store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_poll".into(),
+            title: "Poll WS".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+
+    let upsert = |id: &str, parent: Option<&str>, handle: Option<&str>, status: AgentStatus| {
+        rt.store
+            .upsert_agent(
+                &orbit_protocol::AgentSummary {
+                    agent_id: id.into(),
+                    workspace_id: "ws_poll".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: id.into(),
+                    provider: ProviderKind::Codex,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::AcceptEdits,
+                    status,
+                    parent_agent_id: parent.map(ToOwned::to_owned),
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: std::collections::HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: handle.map(ToOwned::to_owned),
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    has_pending_async_work: false,
+                    waiting_on: None,
+                    foreground_started_at_ms: None,
+                    foreground_phase: None,
+                },
+                None,
+            )
+            .expect("upsert agent");
+    };
+
+    upsert(
+        "ag_parent",
+        None,
+        Some("gemini"),
+        AgentStatus::Running {
+            turn_id: "t_parent".into(),
+        },
+    );
+    upsert(
+        "ag_codex",
+        Some("ag_parent"),
+        Some("codex"),
+        AgentStatus::Running {
+            turn_id: "t_codex".into(),
+        },
+    );
+    rt.finish_subs
+        .register("ag_parent".into(), "ag_codex".into(), None, true)
+        .await
+        .expect("register finish sub");
+
+    // 1. Self-inspection never emits polling guidance.
+    let self_status = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_parent" }),
+    )
+    .await;
+    assert!(!self_status.is_error);
+    assert!(self_status.structured.get("next_step").is_none());
+    assert!(self_status.structured.get("polling_detected").is_none());
+
+    // 2. First active inspection (`status`) emits non-polling guidance without `polling_detected`.
+    let first = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(!first.is_error);
+    assert_eq!(first.structured["notify_on_finish"], json!(true));
+    assert!(first.structured.get("polling_detected").is_none());
+    assert!(
+        first.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll") && s.contains("end your turn"))
+    );
+
+    // 3. Second active inspection (`activity`) escalates to `polling_detected: true` (#2).
+    let second = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "activity", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(!second.is_error);
+    assert_eq!(second.structured["notify_on_finish"], json!(true));
+    assert_eq!(second.structured["polling_detected"], json!(true));
+    assert_eq!(second.structured["poll_count"], json!(2));
+    assert!(
+        second.structured["next_step"].as_str().is_some_and(
+            |s| s.contains("STOP POLLING") && s.contains("queues finish notifications")
+        )
+    );
+
+    // 4. `workspace_peers(handle="@codex")` shares the same poll tracker (#3).
+    let third = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "workspace_peers",
+        json!({ "workspace_id": "ws_poll", "handle": "@codex" }),
+    )
+    .await;
+    assert!(!third.is_error, "workspace_peers failed: {}", third.text);
+    assert_eq!(third.structured["polling_detected"], json!(true));
+    assert_eq!(third.structured["poll_count"], json!(3));
+
+    // 5. `orbit_agent(action="list")` and `workspace_peers` (no handle) share the per-target poll
+    //    tracker and escalate cleanly instead of bypassing poll detection.
+    let listed = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "list", "workspace_id": "ws_poll" }),
+    )
+    .await;
+    assert!(!listed.is_error);
+    assert_eq!(listed.structured["notify_on_finish"], json!(true));
+    assert_eq!(listed.structured["polling_detected"], json!(true));
+    assert_eq!(listed.structured["poll_count"], json!(4));
+    assert!(
+        listed.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("STOP POLLING") && s.contains("End your turn"))
+    );
+
+    // Give `ag_codex` the workspace_helper label so `workspace_peers` roster includes it.
+    let mut codex_ag = rt
+        .store
+        .get_agent("ag_codex")
+        .expect("get codex")
+        .expect("codex exists");
+    codex_ag
+        .labels
+        .insert("orbit.workspace_helper".into(), "1".into());
+    rt.store
+        .upsert_agent(&codex_ag, None)
+        .expect("upsert label");
+    let peers_roster = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "workspace_peers",
+        json!({ "workspace_id": "ws_poll" }),
+    )
+    .await;
+    assert!(
+        !peers_roster.is_error,
+        "workspace_peers roster failed: {}",
+        peers_roster.text
+    );
+    assert_eq!(peers_roster.structured["notify_on_finish"], json!(true));
+    assert_eq!(peers_roster.structured["polling_detected"], json!(true));
+    assert_eq!(peers_roster.structured["poll_count"], json!(5));
+
+    // 5b. `/btw` side read-only calls (`is_side_read_only=true`) must neither bump parent's poll
+    //     counter nor receive parent wakeup instructions.
+    let side_status = execute_tool_with_scope_and_context(
+        &rt,
+        Some("ag_parent"),
+        true,
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+        &crate::hooks::HookOriginContext::default(),
+    )
+    .await;
+    assert!(!side_status.is_error);
+    assert!(side_status.structured.get("next_step").is_none());
+    assert!(side_status.structured.get("polling_detected").is_none());
+    let after_side = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert_eq!(
+        after_side.structured["poll_count"],
+        json!(6),
+        "/btw side read-only inspection must not increment parent poll count"
+    );
+
+    // 6. Entering `AwaitingPermission` clears the poll counter and returns permission guidance.
+    upsert(
+        "ag_codex",
+        Some("ag_parent"),
+        Some("codex"),
+        AgentStatus::AwaitingPermission {
+            turn_id: "t_codex".into(),
+            request_id: "perm_1".into(),
+        },
+    );
+    let perm_check = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(!perm_check.is_error);
+    assert!(perm_check.structured.get("polling_detected").is_none());
+    assert!(
+        perm_check.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("respond_permission"))
+    );
+
+    // 7. Back to `Running`: first status check starts fresh at #1, and calling `wait` resets it again.
+    upsert(
+        "ag_codex",
+        Some("ag_parent"),
+        Some("codex"),
+        AgentStatus::Running {
+            turn_id: "t_codex".into(),
+        },
+    );
+    let fresh = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(fresh.structured.get("polling_detected").is_none());
+
+    let wait_timeout = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "wait", "agent_ids": ["ag_codex"], "timeout_seconds": 1 }),
+    )
+    .await;
+    assert!(!wait_timeout.is_error);
+    assert_eq!(wait_timeout.structured["timed_out"], json!(true));
+    assert!(
+        wait_timeout.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("end your turn"))
+    );
+    let after_wait = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(
+        after_wait.structured.get("polling_detected").is_none(),
+        "wait must clear prior poll count"
+    );
+
+    // 8. Standalone external caller (`caller_id=None`) without finish sub also gets poll escalation advising `wait`.
+    let ext_1 = execute_tool(
+        &rt,
+        None,
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert_eq!(ext_1.structured["notify_on_finish"], json!(false));
+    assert!(ext_1.structured.get("polling_detected").is_none());
+    assert!(
+        ext_1.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("action=\"wait\""))
+    );
+    let ext_2 = execute_tool(
+        &rt,
+        None,
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert_eq!(ext_2.structured["polling_detected"], json!(true));
+    assert_eq!(ext_2.structured["poll_count"], json!(2));
+    assert!(
+        ext_2.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("STOP POLLING") && s.contains("action=\"wait\""))
+    );
+
+    // 8b. `wait_mode="all"` timeout with mixed coverage (1 watched + 1 unwatched) reports per-target
+    //     `notify_on_finish` and directs follow-up `wait` specifically to the uncovered target.
+    upsert(
+        "ag_unwatched",
+        Some("ag_parent"),
+        Some("unwatched"),
+        AgentStatus::Running {
+            turn_id: "t_unwatched".into(),
+        },
+    );
+    let mixed_wait = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({
+            "action": "wait",
+            "agent_ids": ["ag_codex", "ag_unwatched"],
+            "wait_mode": "all",
+            "timeout_seconds": 1
+        }),
+    )
+    .await;
+    assert!(!mixed_wait.is_error);
+    assert_eq!(mixed_wait.structured["timed_out"], json!(true));
+    let mixed_results = mixed_wait.structured["results"]
+        .as_array()
+        .expect("mixed wait results");
+    let watched_entry = mixed_results
+        .iter()
+        .find(|r| r["agent_id"] == json!("ag_codex"))
+        .expect("ag_codex entry");
+    let unwatched_entry = mixed_results
+        .iter()
+        .find(|r| r["agent_id"] == json!("ag_unwatched"))
+        .expect("ag_unwatched entry");
+    assert_eq!(watched_entry["notify_on_finish"], json!(true));
+    assert_eq!(unwatched_entry["notify_on_finish"], json!(false));
+    let mixed_step = mixed_wait.structured["next_step"]
+        .as_str()
+        .expect("mixed next_step");
+    assert!(mixed_step.contains("partial finish notification coverage"));
+    assert!(mixed_step.contains("ag_unwatched"));
+    assert!(mixed_step.contains("agent_ids=[\"ag_unwatched\"]"));
+
+    // 8c. Idle agent with active child (`has_pending_async_work=true`) serializes hydrated
+    //     `agent.has_pending_async_work=true` matching the active inspection guidance.
+    upsert(
+        "ag_grandchild",
+        Some("ag_codex"),
+        Some("grandchild"),
+        AgentStatus::Running {
+            turn_id: "t_gc".into(),
+        },
+    );
+    upsert(
+        "ag_codex",
+        Some("ag_parent"),
+        Some("codex"),
+        AgentStatus::Idle,
+    );
+    rt.orchestrator
+        .refresh_ancestors_async_work_flag("ag_codex")
+        .await;
+    let idle_with_async = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(!idle_with_async.is_error);
+    assert_eq!(
+        idle_with_async.structured["agent"]["has_pending_async_work"],
+        json!(true),
+        "serialized agent summary must hydrate cached has_pending_async_work"
+    );
+    assert!(
+        idle_with_async.structured["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("Do NOT poll"))
+    );
+    upsert(
+        "ag_grandchild",
+        Some("ag_codex"),
+        Some("grandchild"),
+        AgentStatus::Idle,
+    );
+    rt.orchestrator
+        .refresh_ancestors_async_work_flag("ag_codex")
+        .await;
+
+    // 9. Settling to `Idle` clears all polling warnings across `status`, `activity`, and `list`.
+    rt.finish_subs
+        .cancel_for_pair("ag_parent", "ag_codex", None)
+        .await;
+    upsert(
+        "ag_codex",
+        Some("ag_parent"),
+        Some("codex"),
+        AgentStatus::Idle,
+    );
+    let settled_status = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "status", "agent_id": "ag_codex" }),
+    )
+    .await;
+    assert!(settled_status.structured.get("next_step").is_none());
+    assert!(settled_status.structured.get("polling_detected").is_none());
+
+    let settled_list = execute_tool(
+        &rt,
+        Some("ag_parent"),
+        "orbit_agent",
+        json!({ "action": "list", "workspace_id": "ws_poll" }),
+    )
+    .await;
+    assert!(settled_list.structured.get("next_step").is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}

@@ -83,6 +83,10 @@ mod workspaces;
 use slots::{AgentSlots, BoundedKeyRing, ControlSettlementFence, WeakLockHandle, WeakLockMap};
 
 use async_work::{AsyncWorkCache, StatusCommitMeta};
+#[cfg(test)]
+pub(crate) use driver_supervisor::{
+    ORBIT_MCP_REACTIVE_WAKEUP_PROMPT, resolve_effective_system_prompt_append,
+};
 use driver_supervisor::{
     pending_attribution_journal_prefix, validate_shim_control_response_records_against_store,
 };

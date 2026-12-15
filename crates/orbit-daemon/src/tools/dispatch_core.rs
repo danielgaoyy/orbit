@@ -21,6 +21,7 @@ use super::*;
 pub(super) async fn execute_tool_inner(
     rt: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
+    is_side_read_only: bool,
     name: &str,
     args: &Value,
 ) -> anyhow::Result<Value> {
@@ -65,6 +66,7 @@ pub(super) async fn execute_tool_inner(
         scope: caller_scope.as_ref(),
         mesh: resolved_target.as_ref().map(|(m, _)| m.as_str()),
         host: resolved_target.as_ref().map(|(_, h)| h.as_str()),
+        is_side_read_only,
     };
 
     match name {
@@ -276,11 +278,14 @@ pub(super) async fn execute_tool_inner(
                 })
             };
 
-            if notify_on_finish && let Some(cid) = ctx.caller_id {
+            notify_on_finish = if notify_on_finish && let Some(cid) = ctx.caller_id {
                 rt.finish_subs
                     .register(cid.to_string(), created_agent.agent_id.clone(), ctx.host.map(ToOwned::to_owned), true)
                     .await?;
-            }
+                true
+            } else {
+                false
+            };
             let mut result = json!({
                 "agent_id": created_agent.agent_id, "workspace_id": created_agent.workspace_id,
                 "host_id": ctx.host_id(), "cwd": created_agent.cwd, "title": created_agent.title,
@@ -289,6 +294,8 @@ pub(super) async fn execute_tool_inner(
             });
             if wait {
                 ctx.attach_inline_wait(&created_agent.agent_id, None, None, explicit_notify, true, true, args, &mut notify_on_finish, &mut result).await?;
+            } else {
+                attach_async_dispatch_next_step(&mut result, notify_on_finish, ctx.caller_id.is_some(), &created_agent.agent_id, ctx.host, ctx.mesh);
             }
             if let Some(ref idem) = idempotency_key {
                 let _ = rt.store.commit_receipt("create_agent", idem, &result.to_string());
@@ -311,7 +318,7 @@ pub(super) async fn execute_tool_inner(
             let (wait, explicit_notify, mut notify_on_finish) = resolve_wait_notify(args, ctx.caller_id);
             let message_id = opt_str(args, "message_id").unwrap_or_else(|| format!("am_{}", Uuid::new_v4().simple()));
 
-            let (baseline_latest_seq, final_message_id, wait_delivery_ack) = if let Some(remote) = ctx.host {
+            let (baseline_latest_seq, final_message_id, wait_delivery_ack, registered_notify) = if let Some(remote) = ctx.host {
                 let needs_baseline = wait || (notify_on_finish && ctx.caller_id.is_some());
                 let baseline = if needs_baseline {
                     Some(fetch_remote_agent_summary(rt, ctx.mesh, remote, &agent_id).await?.latest_seq)
@@ -332,7 +339,7 @@ pub(super) async fn execute_tool_inner(
                 {
                     anyhow::bail!("remote send_agent_prompt failed: {message}");
                 }
-                if notify_on_finish && let Some(cid) = ctx.caller_id {
+                let reg = if notify_on_finish && let Some(cid) = ctx.caller_id {
                     rt.finish_subs
                         .register_with_baseline(
                             cid.to_string(),
@@ -343,8 +350,11 @@ pub(super) async fn execute_tool_inner(
                             None,
                         )
                         .await?;
-                }
-                (baseline, message_id, None)
+                    true
+                } else {
+                    false
+                };
+                (baseline, message_id, None, reg)
             } else {
                 let target_agent = rt.store.get_agent(&agent_id)?.ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
                 let baseline = Some(local_agent_max_seq(rt, &target_agent));
@@ -377,7 +387,7 @@ pub(super) async fn execute_tool_inner(
                     (false, true) => (None, Some(ack_rx)),
                     (false, false) => (None, None),
                 };
-                if wants_sub && let Some(cid) = ctx.caller_id {
+                let reg = if wants_sub && let Some(cid) = ctx.caller_id {
                     rt.finish_subs
                         .register_with_baseline(
                             cid.to_string(),
@@ -388,9 +398,13 @@ pub(super) async fn execute_tool_inner(
                             sub_ack,
                         )
                         .await?;
-                }
-                (baseline, queued_id, wait_ack)
+                    true
+                } else {
+                    false
+                };
+                (baseline, queued_id, wait_ack, reg)
             };
+            notify_on_finish = registered_notify;
 
             let mut res = json!({
                 "status": "queued", "agent_id": agent_id, "host_id": ctx.host_id(),
@@ -398,6 +412,8 @@ pub(super) async fn execute_tool_inner(
             });
             if wait {
                 ctx.attach_inline_wait(&agent_id, baseline_latest_seq, wait_delivery_ack, explicit_notify, false, false, args, &mut notify_on_finish, &mut res).await?;
+            } else if ctx.host.is_some() || ctx.caller_id != Some(agent_id.as_str()) {
+                attach_async_dispatch_next_step(&mut res, notify_on_finish, ctx.caller_id.is_some(), &agent_id, ctx.host, ctx.mesh);
             }
             Ok(res)
         })
@@ -414,7 +430,7 @@ pub(super) async fn execute_tool_inner(
                 targets.push(WaitTargetSpec { agent_id: single, min_settled_seq: None, delivery_ack: None });
             }
             let opts = WaitBarrierOptions::from_args(args, true)?;
-            await_agents_barrier(rt, ctx.caller_id, ctx.mesh, ctx.host, targets, &opts).await
+            await_agents_barrier(rt, ctx.caller_id, ctx.is_side_read_only, ctx.mesh, ctx.host, targets, &opts).await
         })
         .await,
 
@@ -422,15 +438,46 @@ pub(super) async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             if let Some(remote) = ctx.host {
                 let ag = fetch_remote_agent_summary(rt, ctx.mesh, remote, &agent_id).await?;
-                return Ok(json!({ "host_id": remote, "agent": ag }));
+                let mut res = json!({ "host_id": remote, "agent": ag });
+                attach_active_inspection_guidance(
+                    rt,
+                    ctx.caller_id,
+                    ctx.is_side_read_only,
+                    Some(remote),
+                    ctx.mesh,
+                    &agent_id,
+                    &ag.status,
+                    ag.archived_at.is_some(),
+                    ag.has_pending_async_work,
+                    &mut res,
+                )
+                .await;
+                return Ok(res);
             }
-            let ag = rt.store.get_agent(&agent_id)?.ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
+            let mut ag = rt.store.get_agent(&agent_id)?.ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
             let pending_perms = rt.orchestrator.list_pending_permissions(Some(&agent_id)).await;
             let last_msg = rt.store.last_assistant_message_text(&agent_id)?;
-            Ok(json!({
+            let (has_pending_async, waiting_on) = rt.orchestrator.cached_async_work_snapshot(&ag);
+            ag.has_pending_async_work = has_pending_async;
+            ag.waiting_on = waiting_on;
+            let mut res = json!({
                 "host_id": rt.host_info.host_id, "agent": ag, "pending_permissions": pending_perms,
                 "last_assistant_message": last_msg.map(|s| truncate_chars(&s, 2000)),
-            }))
+            });
+            attach_active_inspection_guidance(
+                rt,
+                ctx.caller_id,
+                ctx.is_side_read_only,
+                None,
+                None,
+                &agent_id,
+                &ag.status,
+                ag.archived_at.is_some(),
+                has_pending_async,
+                &mut res,
+            )
+            .await;
+            Ok(res)
         }
 
         "get_agent_activity" => {
@@ -448,7 +495,42 @@ pub(super) async fn execute_tool_inner(
                 rt.store.fetch_timeline_since(&agent_id, since_seq, 500)?.0
             };
             let summary: Vec<Value> = events[events.len().saturating_sub(limit)..].iter().map(summarize_timeline_event).collect();
-            Ok(json!({ "agent_id": agent_id, "host_id": ctx.host_id(), "count": summary.len(), "entries": summary }))
+            let mut res = json!({ "agent_id": agent_id, "host_id": ctx.host_id(), "count": summary.len(), "entries": summary });
+            if let Some(remote) = ctx.host {
+                if !ctx.is_side_read_only
+                    && let Ok(ag) = fetch_remote_agent_summary(rt, ctx.mesh, remote, &agent_id).await
+                {
+                    attach_active_inspection_guidance(
+                        rt,
+                        ctx.caller_id,
+                        ctx.is_side_read_only,
+                        Some(remote),
+                        ctx.mesh,
+                        &agent_id,
+                        &ag.status,
+                        ag.archived_at.is_some(),
+                        ag.has_pending_async_work,
+                        &mut res,
+                    )
+                    .await;
+                }
+            } else if let Some(ag) = rt.store.get_agent(&agent_id)? {
+                let has_pending_async = rt.orchestrator.cached_has_pending_async_work(&ag);
+                attach_active_inspection_guidance(
+                    rt,
+                    ctx.caller_id,
+                    ctx.is_side_read_only,
+                    None,
+                    None,
+                    &agent_id,
+                    &ag.status,
+                    ag.archived_at.is_some(),
+                    has_pending_async,
+                    &mut res,
+                )
+                .await;
+            }
+            Ok(res)
         }
 
         "list_agents" => {
@@ -466,7 +548,18 @@ pub(super) async fn execute_tool_inner(
             };
             if let Some(ref c) = cwd_filter { agents.retain(|a| a.cwd == *c); }
             if let Some(sc) = ctx.scope { agents.retain(|a| a.mesh_scope().is_some_and(|m| m.mesh_id == sc.mesh_id)); }
-            Ok(json!({ "host_id": ctx.host_id(), "agents": agents }))
+            let mut res = json!({ "host_id": ctx.host_id(), "agents": agents });
+            attach_roster_inspection_guidance(
+                rt,
+                ctx.caller_id,
+                ctx.is_side_read_only,
+                ctx.host,
+                ctx.mesh,
+                &agents,
+                &mut res,
+            )
+            .await;
+            Ok(res)
         }
 
         "cancel_agent" => {

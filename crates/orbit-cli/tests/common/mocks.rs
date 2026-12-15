@@ -981,6 +981,7 @@ while True:
         if method == "session/load" and params.get("sessionId"):
             SESSION_ID = params["sessionId"]
         configure_mcp(params.get("mcpServers"))
+        log_trace({"method": method, "meta": params.get("_meta")})
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": SESSION_ID}})
         continue
 

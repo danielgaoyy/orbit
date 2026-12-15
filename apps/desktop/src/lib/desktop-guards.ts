@@ -8,8 +8,7 @@ import { initialThemeReady, orbitActions } from "@/state/orbit-store";
 
 function preventBrowserPrint(event: KeyboardEvent) {
   if (isMacDesktop() || isTextInputEvent(event) || !event.ctrlKey || event.altKey ||
-      event.metaKey || event.shiftKey || event.key.toLowerCase() !== "p" ||
-      !isReservedPlatformShortcut(eventToChord(event, false) ?? "", false)) return;
+      event.metaKey || event.shiftKey || event.key.toLowerCase() !== "p" || event.defaultPrevented) return;
   if (!(event.target instanceof Element && event.target.closest(".xterm"))) event.preventDefault();
 }
 
@@ -55,7 +54,7 @@ export function startDesktopShell() {
       if (!event.repeat) void orbitIpc.toggleWindowFullscreen().catch(error => orbitActions.showToast(String(error)));
       return;
     }
-    // Print runs in bubble phase after Quick Open. Leave Ctrl+R to readline.
+    // Print runs in bubble phase after app shortcuts. Leave Ctrl+R to readline.
     if (key === "f5" || key === "f7" ||
         (!event.shiftKey && !event.metaKey && key !== "p" && key !== "f11" && !(key === "r" && inXterm))) {
       event.preventDefault();

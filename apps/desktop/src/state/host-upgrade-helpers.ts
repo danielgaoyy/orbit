@@ -28,6 +28,7 @@ export function formatWireAndSshFallbackError(wireErr: unknown, sshErr: unknown)
 
 export interface HostReconnectPollSnapshot {
   revision?: number;
+  connectionState?: string;
   online: boolean;
   version: string | null;
 }
@@ -81,6 +82,7 @@ export async function pollHostReconnectedVersion(
 ): Promise<HostReconnectPollSnapshot> {
   const maxAttempts = deps.maxAttempts ?? RECONNECT_TOTAL_ATTEMPTS;
   await deps.triggerReconnect();
+  let cooldownMs = 10_000;
   let baseline = deps.fromRevision;
   let latestVersion: string | null = null;
   let lastOnline = false;
@@ -101,7 +103,10 @@ export async function pollHostReconnectedVersion(
       if (fresh && verifiedHostVersion(snap, deps.targetVersion, deps.compareSemver)) {
         return { online: true, version: snap.version };
       }
-      if (!snap.online && attempt > 0 && attempt % 3 === 0) {
+      // connectHost cancels any in-flight handshake. Only retry explicit failures.
+      if (!snap.online && cooldownMs <= 0 &&
+          ["disconnected", "offline", "error"].includes(snap.connectionState ?? "")) {
+        cooldownMs = 10_000;
         try {
           await deps.triggerReconnect();
         } catch {
@@ -114,7 +119,9 @@ export async function pollHostReconnectedVersion(
     }
 
     if (attempt + 1 < maxAttempts) {
-      await deps.sleep(reconnectPollDelayMs(attempt));
+      const delay = reconnectPollDelayMs(attempt);
+      await deps.sleep(delay);
+      cooldownMs -= delay;
     }
   }
 

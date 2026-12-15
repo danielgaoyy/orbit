@@ -459,6 +459,8 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
 
     setCustomKeybindings(next: Record<string, string>): void {
+      // Reject the entire swap if either assignment would be discarded.
+      if (Object.values(next).some(chord => !normalizeChord(chord) || isOsReservedChord(chord))) return;
       const sanitized = sanitizeCustomKeybindings(next);
       setState((s) => ({ ...s, customKeybindings: sanitized }), true);
       void pushUiPrefPatch({ custom_keybindings: sanitized });

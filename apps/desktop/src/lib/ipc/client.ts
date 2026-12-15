@@ -298,6 +298,8 @@ export const orbitIpc = {
   reorderPinnedAgents: (orderedKeys: string[]): Promise<string[]> => invokeTry("reorder_pinned_agents", () => orderedKeys, { orderedKeys }),
   inspectGitRepos: (hostId: string, path: string, extraDirs?: string[]): Promise<T.GitReposInspectionView> =>
     invokeOrFallback("inspect_git_repos", () => ({ path, is_git_repo: false, git_branch: null, nested_git_repos: [] }), { hostId, path, extraDirs: extraDirs ?? [] }),
+  resolveHostHomeDir: (hostId: string): Promise<string | null> =>
+    invokeNullable<string>("resolve_host_home_dir", { hostId }),
   listDirectory: (hostId: string, path: string | null): Promise<void> => invokeVoid("list_directory", { hostId, path }),
   removeHost: hostVoid("remove_host"),
   updateHostRelay: (hostId: string, relayUrl: string | null): Promise<void> => invokeVoid("update_host_relay", { hostId, relayUrl }),

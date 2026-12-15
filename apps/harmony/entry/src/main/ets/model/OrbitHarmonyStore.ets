@@ -248,6 +248,14 @@ import {
   OrbitSideQuestionStore
 } from './stores/OrbitSideQuestionStore';
 import {
+  LocalModelTriggerSelection,
+  resolveActiveModelSpec,
+  resolveLocalModelTriggerSelection,
+  resolveLocalSupportedEffort,
+  sanitizeModelSlugForProvider,
+  stripAgyEffortSuffix
+} from '../components/composer/ModelPickerLogic';
+import {
   OrbitSettingsExtensionsHost,
   OrbitSettingsExtensionsService
 } from './stores/OrbitSettingsExtensionsService';
@@ -671,8 +679,16 @@ class OrbitStoreStageDeltaAdapter implements OrbitStageDeltaAppliedCallback {
     this.owner = owner;
   }
 
-  onDeltaApplied(session: OrbitStageSession, delta: AgentStageDeltaDto): void {
-    this.owner.handleStageDeltaAppliedFromStore(session, delta);
+  onDeltaApplied(
+    session: OrbitStageSession,
+    delta: AgentStageDeltaDto,
+    startedConfigWriteSeq?: number
+  ): void {
+    this.owner.handleStageDeltaAppliedFromStore(session, delta, startedConfigWriteSeq);
+  }
+
+  getAgentConfigWriteSeq(hostId: string, agentId: string): number {
+    return this.owner.getAgentConfigWriteSeqForScope(hostId, agentId);
   }
 }
 
@@ -750,7 +766,18 @@ class OrbitStoreSideQuestionHostAdapter implements OrbitSideQuestionHost {
   resolveCurrentScopeTuple(): [string, string | null, string] { return this.owner.resolveCurrentSideQuestionScopeTuple(); }
   resolveModelSnapshotForScope(hostId: string, agentId: string | null): [string, string | null] { return this.owner.resolveModelSnapshotForScope(hostId, agentId); }
   resolveExecutionDefaultsForScope(hostId: string, agentId: string | null): [string, string | null, string, boolean] { return this.owner.resolveExecutionDefaultsForScope(hostId, agentId); }
-  resolveModelSelectionForHost(hostId: string, provider: string, desiredModel: string, desiredEffort: string): ResolvedModelSelectionDto | null { return this.owner.resolveModelSelectionFromCore(provider, desiredModel, desiredEffort, hostId); }
+  resolveModelSelectionForHost(
+    hostId: string,
+    provider: string,
+    desiredModel: string,
+    desiredEffort: string,
+    agentId?: string | null
+  ): ResolvedModelSelectionDto | null {
+    if (provider.trim().toLowerCase() === 'acp') {
+      return this.owner.resolveAcpModelSelectionForHost(hostId, agentId ?? null, desiredModel, desiredEffort);
+    }
+    return this.owner.resolveModelSelectionFromCore(provider, desiredModel, desiredEffort, hostId);
+  }
   providerModelSupportsFastModeForHost(hostId: string, provider: string, modelId: string): boolean { return this.owner.providerModelSupportsFastMode(provider, modelId, hostId); }
   reloadHostAfterPromote(hostId: string): void { this.owner.reloadHost(hostId); }
   selectAgentAfterPromote(agentId: string): void { this.owner.selectAgent(agentId); }
@@ -1075,6 +1102,7 @@ export class OrbitHarmonyStore {
   @Trace public composerMode: string = 'accept_edits';
   @Trace public defaultPermissionMode: string = 'accept_edits';
   private defaultPermissionModeUpdatedAtMs: number = 0;
+  private agentConfigWriteSeqByScope: Map<string, number> = new Map<string, number>();
   @Trace public composerBadges: PromptBadgeDto[] = [];
   @Trace public stagedAttachments: ComposerAttachmentItem[] = [];
   @Trace public inlineMentions: InlineMentionRegistration[] = [];
@@ -2451,23 +2479,62 @@ export class OrbitHarmonyStore {
     }
   }
 
+  private agentConfigScopeKey(hostId: string, agentId: string): string {
+    return `${hostId.trim()}::${agentId.trim()}`;
+  }
+
+  public getAgentConfigWriteSeqForScope(hostId: string, agentId: string): number {
+    if (hostId.trim().length === 0 || agentId.trim().length === 0) {
+      return 0;
+    }
+    return this.agentConfigWriteSeqByScope.get(this.agentConfigScopeKey(hostId, agentId)) ?? 0;
+  }
+
+  private bumpAgentConfigWriteSeq(hostId: string, agentId: string): void {
+    if (hostId.trim().length === 0 || agentId.trim().length === 0) {
+      return;
+    }
+    const key = this.agentConfigScopeKey(hostId, agentId);
+    this.agentConfigWriteSeqByScope.set(key, (this.agentConfigWriteSeqByScope.get(key) ?? 0) + 1);
+  }
+
+  private snapshotAgentConfigWriteSeqs(): Map<string, number> {
+    const copy: Map<string, number> = new Map<string, number>();
+    this.agentConfigWriteSeqByScope.forEach((seq: number, key: string): void => {
+      copy.set(key, seq);
+    });
+    return copy;
+  }
+
   private applyAuthoritativeAgentConfigToComposer(
     agent: AgentCardDto,
-    forceModelSync: boolean
+    forceModelSync: boolean,
+    skipComposerConfigSync: boolean = false
   ): boolean {
     const prevAgent = this.currentAgent;
     const incomingModel = (agent.model ?? '').trim();
     const incomingEffort = (agent.effort ?? '').trim();
+    const preserveInFlightConfig =
+      skipComposerConfigSync &&
+      !forceModelSync &&
+      this.selectedAgentId === agent.agent_id;
+    if (preserveInFlightConfig) {
+      agent.provider = this.composerProvider;
+      agent.model = this.composerModel.trim().length > 0 ? this.composerModel.trim() : null;
+      agent.effort = this.composerEffort.trim().length > 0 ? this.composerEffort.trim() : null;
+      agent.fast_mode = this.composerFastMode;
+    }
     const modelChanged =
-      forceModelSync ||
-      prevAgent === null ||
-      prevAgent.agent_id !== agent.agent_id ||
-      prevAgent.provider !== agent.provider ||
-      prevAgent.model !== agent.model ||
-      prevAgent.effort !== agent.effort ||
-      this.composerProvider !== agent.provider ||
-      (incomingModel.length > 0 && this.composerModel !== incomingModel) ||
-      (incomingEffort.length > 0 && this.composerEffort !== incomingEffort);
+      !preserveInFlightConfig &&
+      (forceModelSync ||
+        prevAgent === null ||
+        prevAgent.agent_id !== agent.agent_id ||
+        prevAgent.provider !== agent.provider ||
+        prevAgent.model !== agent.model ||
+        prevAgent.effort !== agent.effort ||
+        this.composerProvider !== agent.provider ||
+        (incomingModel.length > 0 && this.composerModel !== incomingModel) ||
+        (incomingEffort.length > 0 && this.composerEffort !== incomingEffort));
     const agentCardChanged = !agentCardsEquivalent(prevAgent, agent);
     if (agentCardChanged) {
       this.currentAgent = agent;
@@ -2508,17 +2575,23 @@ export class OrbitHarmonyStore {
     if (this.composerMode !== nextMode) {
       this.composerMode = nextMode;
     }
-    const nextFast =
-      agent.fast_mode === true &&
-      this.providerModelSupportsFastMode(this.composerProvider, this.composerModel);
-    if (this.composerFastMode !== nextFast) {
-      this.composerFastMode = nextFast;
+    if (!preserveInFlightConfig) {
+      const nextFast =
+        agent.fast_mode === true &&
+        this.providerModelSupportsFastMode(this.composerProvider, this.composerModel);
+      if (this.composerFastMode !== nextFast) {
+        this.composerFastMode = nextFast;
+      }
     }
     return agentCardChanged;
   }
 
-  public handleStageDeltaAppliedFromStore(session: OrbitStageSession, delta: AgentStageDeltaDto): void {
-    this.onStageDeltaApplied(session, delta);
+  public handleStageDeltaAppliedFromStore(
+    session: OrbitStageSession,
+    delta: AgentStageDeltaDto,
+    startedConfigWriteSeq: number = -1
+  ): void {
+    this.onStageDeltaApplied(session, delta, startedConfigWriteSeq);
   }
 
   // Facade accessors delegating cleanly to domain sub-stores
@@ -5432,13 +5505,20 @@ export class OrbitHarmonyStore {
       return;
     }
     const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
+    const configWriteSeqSnapshot = this.snapshotAgentConfigWriteSeqs();
     this.fleetStore.reloadHostAsync(hostId).then((detail: HostDetailDto | null): void => {
       if (detail === null) {
         return;
       }
       this.applyReplacedOptimisticMappings(hostId, detail);
       if (hostId === this.selectedHostId) {
-        this.onHostDetailLoaded(hostId, detail, autoSelectFirstAgent, goalReadStart);
+        this.onHostDetailLoaded(
+          hostId,
+          detail,
+          autoSelectFirstAgent,
+          goalReadStart,
+          configWriteSeqSnapshot
+        );
       }
       if (this.isHostVisibleInSidePanel(hostId)) {
         this.panelDataRevision += 1;
@@ -5510,7 +5590,8 @@ export class OrbitHarmonyStore {
     hostId: string,
     detail: HostDetailDto,
     autoSelectFirstAgent: boolean = true,
-    goalReadStart: GoalReadStartSnapshot | null = null
+    goalReadStart: GoalReadStartSnapshot | null = null,
+    configWriteSeqSnapshot: Map<string, number> | null = null
   ): void {
     if (this.bridge === null) {
       return;
@@ -5572,9 +5653,14 @@ export class OrbitHarmonyStore {
           this.currentAgent = null;
         } else if (!this.isNewSessionDraft && hostId === this.selectedHostId) {
           const prevSeq = this.currentAgent?.latest_seq ?? -1;
+          const scopeKey = this.agentConfigScopeKey(hostId, matchedAgent.agent_id);
+          const skipComposerConfigSync =
+            configWriteSeqSnapshot !== null &&
+            (configWriteSeqSnapshot.get(scopeKey) ?? 0) !==
+              this.getAgentConfigWriteSeqForScope(hostId, matchedAgent.agent_id);
           // Let `applyAuthoritativeAgentConfigToComposer` diff against the prior `this.currentAgent`
           // BEFORE updating `this.currentAgent`, so remote provider/model/effort changes apply live (P0-4).
-          this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false);
+          this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false, skipComposerConfigSync);
           this.bridge.markAgentSeen(hostId, this.selectedAgentId, matchedAgent.latest_seq);
           if (!matchedAgent.is_running && matchedAgent.latest_seq !== prevSeq) {
             void this.refreshContextOccupancy();
@@ -6399,7 +6485,11 @@ export class OrbitHarmonyStore {
     }
   }
 
-  private onStageDeltaApplied(session: OrbitStageSession, delta: AgentStageDeltaDto): void {
+  private onStageDeltaApplied(
+    session: OrbitStageSession,
+    delta: AgentStageDeltaDto,
+    startedConfigWriteSeq: number = -1
+  ): void {
     if (this.bridge === null) {
       return;
     }
@@ -6429,7 +6519,14 @@ export class OrbitHarmonyStore {
       return;
     }
     if (delta.agent !== null) {
-      const agentCardChanged = this.applyAuthoritativeAgentConfigToComposer(delta.agent, false);
+      const skipComposerConfigSync =
+        startedConfigWriteSeq >= 0 &&
+        startedConfigWriteSeq !== this.getAgentConfigWriteSeqForScope(session.hostId, session.agentId);
+      const agentCardChanged = this.applyAuthoritativeAgentConfigToComposer(
+        delta.agent,
+        false,
+        skipComposerConfigSync
+      );
       if (this.activeCwd !== delta.agent.cwd || this.activeCwdHostId !== this.selectedHostId.trim()) {
         this.activeCwd = delta.agent.cwd;
         const activeHost = this.selectedHostId.trim();
@@ -6729,6 +6826,7 @@ export class OrbitHarmonyStore {
       this.fleetStore.removeCachedHost(hostId);
       this.disposeAllDraftExtrasForHost(hostId);
       this.evictStoreScopedCachesForHost(hostId);
+      evictMapByHost(this.agentConfigWriteSeqByScope, hostId);
       if (this.selectedHostId === hostId) {
         this.sessionUsageReqSeq += 1;
         this.inspectedFileReqSeq += 1;
@@ -7344,17 +7442,9 @@ export class OrbitHarmonyStore {
     return '';
   }
 
-  private applyFastModeSlashAction(action: string): void {
-    const clean = action.trim().toLowerCase();
-    let next: boolean = !this.composerFastMode;
-    if (clean === 'enable' || clean === 'on') {
-      next = true;
-    } else if (clean === 'disable' || clean === 'off') {
-      next = false;
-    }
-    if (next && !this.currentModelSupportsFastMode()) {
-      this.showToastResource($r('app.string.slash_unsupported_toast', '/fast'), false);
-      return;
+  private applyFastModeChange(next: boolean): boolean {
+    if (next && (this.isActiveAgentPersonalAgent() || !this.currentModelSupportsFastMode())) {
+      return false;
     }
     this.composerFastMode = next;
     if (
@@ -7363,6 +7453,7 @@ export class OrbitHarmonyStore {
       this.selectedAgentId.length > 0 &&
       !this.isNewSessionDraft
     ) {
+      this.bumpAgentConfigWriteSeq(this.selectedHostId, this.selectedAgentId);
       try {
         this.bridge.setAgentFastMode(this.selectedHostId, this.selectedAgentId, next);
       } catch (err) {
@@ -7370,6 +7461,21 @@ export class OrbitHarmonyStore {
       }
     } else if (this.bridge !== null && this.selectedHostId.length > 0) {
       this.publishLiveComposerDraft(this.composerText, true);
+    }
+    return true;
+  }
+
+  private applyFastModeSlashAction(action: string): void {
+    const clean = action.trim().toLowerCase();
+    let next: boolean = !this.composerFastMode;
+    if (clean === 'enable' || clean === 'on') {
+      next = true;
+    } else if (clean === 'disable' || clean === 'off') {
+      next = false;
+    }
+    if (!this.applyFastModeChange(next)) {
+      this.showToastResource($r('app.string.slash_unsupported_toast', '/fast'), false);
+      return;
     }
     this.showToastResource($r('app.string.slash_fast_toggled_toast'), false);
     this.triggerHapticPreset('selection');
@@ -8210,8 +8316,11 @@ export class OrbitHarmonyStore {
     this.setSessionMode(nextMode);
   }
 
-  public catalogForProvider(provider: string): ProviderModelCatalogDto | null {
-    const detail = this.currentHostDetail;
+  private resolveCatalogFromHostDetail(
+    detail: HostDetailDto | null,
+    provider: string,
+    memoryOnly: boolean = false
+  ): ProviderModelCatalogDto | null {
     if (detail !== null) {
       for (let i = 0; i < detail.provider_catalogs.length; i++) {
         if (detail.provider_catalogs[i].provider === provider && detail.provider_catalogs[i].models.length > 0) {
@@ -8219,20 +8328,91 @@ export class OrbitHarmonyStore {
         }
       }
     }
-    return this.fallbackCatalogForProvider(provider);
+    return this.fallbackCatalogForProvider(provider, memoryOnly);
   }
 
-  private fallbackCatalogForProvider(provider: string): ProviderModelCatalogDto | null {
+  private resolveModelsFromHostDetail(
+    detail: HostDetailDto | null,
+    provider: string,
+    activeAcpId: string,
+    memoryOnly: boolean = false
+  ): ProviderModelSpecDto[] {
+    if (provider === 'acp') {
+      const acpAgents = detail?.acp_agents ?? [];
+      const cleanAcpId = activeAcpId.trim();
+      if (cleanAcpId.length > 0) {
+        for (let i = 0; i < acpAgents.length; i++) {
+          if (acpAgents[i].spec.id === cleanAcpId) {
+            return acpAgents[i].available_models ?? [];
+          }
+        }
+        return [];
+      }
+      for (let i = 0; i < acpAgents.length; i++) {
+        if (acpAgents[i].installed && (acpAgents[i].available_models?.length ?? 0) > 0) {
+          return acpAgents[i].available_models ?? [];
+        }
+      }
+      return [];
+    }
+    const cat = this.resolveCatalogFromHostDetail(detail, provider, memoryOnly);
+    if (cat !== null && cat.models.length > 0) {
+      return cat.models;
+    }
+    if (detail !== null) {
+      let legacy: ModelOptionDto[] | undefined = undefined;
+      if (provider === 'antigravity') {
+        legacy = detail.models_by_provider.antigravity;
+      } else if (provider === 'codex') {
+        legacy = detail.models_by_provider.codex;
+      } else if (provider === 'claude_code') {
+        legacy = detail.models_by_provider.claude_code;
+      }
+      if (legacy !== undefined && legacy.length > 0) {
+        const mapped: ProviderModelSpecDto[] = [];
+        for (let i = 0; i < legacy.length; i++) {
+          const item = legacy[i];
+          const spec: ProviderModelSpecDto = {
+            id: item.id,
+            label: item.label,
+            description: item.description ?? '',
+            is_default: item.is_default,
+            default_effort: 'high',
+            thinking_options: []
+          };
+          mapped.push(spec);
+        }
+        return mapped;
+      }
+    }
+    return [];
+  }
+
+  public catalogForProvider(
+    provider: string,
+    memoryOnly: boolean = false
+  ): ProviderModelCatalogDto | null {
+    return this.resolveCatalogFromHostDetail(this.currentHostDetail, provider, memoryOnly);
+  }
+
+  private fallbackCatalogForProvider(
+    provider: string,
+    memoryOnly: boolean = false
+  ): ProviderModelCatalogDto | null {
     for (let i = 0; i < this.cachedFallbackCatalogs.length; i++) {
       if (this.cachedFallbackCatalogs[i].provider === provider) {
         return this.cachedFallbackCatalogs[i];
       }
     }
-    if (this.bridge !== null) {
+    if (!memoryOnly && this.bridge !== null) {
       try {
-        return JSON.parse(
+        const parsed = JSON.parse(
           this.bridge.fallbackProviderCatalogJson(provider)
-        ) as ProviderModelCatalogDto;
+        ) as ProviderModelCatalogDto | null;
+        if (parsed !== null && parsed.provider.length > 0) {
+          this.cachedFallbackCatalogs.push(parsed);
+          return parsed;
+        }
       } catch (err) {
         orbitLogWarn('OrbitStore', 'fallbackProviderCatalogJson failed', err as Object);
       }
@@ -8244,24 +8424,57 @@ export class OrbitHarmonyStore {
    * Returns the ProviderModelCatalog strictly scoped to `hostId`.
    * When `hostId` differs from `selectedHostId`, NEVER reads `this.currentHostDetail`.
    */
-  public catalogForHostProvider(hostId: string, provider: string): ProviderModelCatalogDto | null {
+  public catalogForHostProvider(
+    hostId: string,
+    provider: string,
+    memoryOnly: boolean = false
+  ): ProviderModelCatalogDto | null {
     const cleanHost = hostId.trim();
     if (cleanHost.length === 0) {
-      return this.catalogForProvider(provider);
+      return this.catalogForProvider(provider, memoryOnly);
     }
     const detail = this.hostDetailFor(cleanHost);
     if (detail !== null) {
-      for (let i = 0; i < detail.provider_catalogs.length; i++) {
-        if (detail.provider_catalogs[i].provider === provider) {
-          return detail.provider_catalogs[i];
-        }
-      }
-      return null;
+      return this.resolveCatalogFromHostDetail(detail, provider, memoryOnly);
     }
     if (cleanHost === this.selectedHostId.trim()) {
-      return this.catalogForProvider(provider);
+      return this.catalogForProvider(provider, memoryOnly);
     }
-    return this.fallbackCatalogForProvider(provider);
+    return this.fallbackCatalogForProvider(provider, memoryOnly);
+  }
+
+  public resolveAcpModelSelectionForHost(
+    hostId: string,
+    agentId: string | null,
+    desiredModel: string,
+    desiredEffort: string
+  ): ResolvedModelSelectionDto {
+    const models = this.modelsForHostProvider(hostId, 'acp', agentId, true);
+    const catalog: ProviderModelCatalogDto = {
+      provider: 'acp',
+      configured_default_model: null,
+      configured_default_effort: null,
+      models: models
+    };
+    const resolved = resolveLocalModelTriggerSelection(
+      'acp',
+      models,
+      catalog,
+      desiredModel,
+      desiredEffort,
+      'ACP Agent'
+    );
+    const activeSpec = resolveActiveModelSpec('acp', models, resolved.modelId);
+    return {
+      provider: 'acp',
+      catalog: catalog,
+      selected_model_id: resolved.modelId.length > 0 ? resolved.modelId : null,
+      selected_model_label: resolved.modelLabel,
+      selected_effort: resolved.effortSlug.length > 0 ? resolved.effortSlug : null,
+      selected_effort_label: resolved.effortLabel.length > 0 ? resolved.effortLabel : null,
+      thinking_options: activeSpec !== null ? activeSpec.thinking_options : [],
+      supports_fast_mode: false
+    };
   }
 
   public resolveModelSelectionFromCore(
@@ -8336,7 +8549,8 @@ export class OrbitHarmonyStore {
   ): DraftModelSelection {
     const cleanHost = hostId !== undefined ? hostId.trim() : '';
     const useHostOverride = cleanHost.length > 0 && cleanHost !== this.selectedHostId.trim();
-    if (!useHostOverride) {
+    const cleanProvider = provider.trim().toLowerCase();
+    if (!useHostOverride && cleanProvider !== 'acp') {
       const fromCore = this.resolveModelSelectionFromCore(provider, desiredModel, desiredEffort);
       if (fromCore !== null) {
         return {
@@ -8352,74 +8566,32 @@ export class OrbitHarmonyStore {
     const catalog = cleanHost.length > 0
       ? this.catalogForHostProvider(cleanHost, provider)
       : this.catalogForProvider(provider);
+    const configuredDefault = catalog !== null ? catalog.configured_default_model : null;
+    const catalogDefaultEffort = catalog !== null ? catalog.configured_default_effort : null;
+    const cleanDesiredModel = sanitizeModelSlugForProvider(provider, desiredModel, models);
+    const spec = resolveActiveModelSpec(provider, models, cleanDesiredModel);
 
     let resolvedModel = '';
-    if (desiredModel.trim().length > 0) {
-      const cleanDesired = desiredModel.trim();
-      const existsInCatalog = models.length === 0 || models.some((m: ProviderModelSpecDto) => m.id === cleanDesired);
-      if (existsInCatalog) {
-        resolvedModel = cleanDesired;
-      }
-    }
-    if (
-      resolvedModel.length === 0 &&
-      catalog !== null &&
-      catalog.configured_default_model !== null &&
-      catalog.configured_default_model.trim().length > 0
-    ) {
-      const configuredDefault = catalog.configured_default_model.trim();
-      const validOnTarget = models.length === 0 || models.some((m: ProviderModelSpecDto) => m.id === configuredDefault);
-      if (validOnTarget) {
-        resolvedModel = configuredDefault;
-      }
-    }
-    if (resolvedModel.length === 0) {
-      for (let i = 0; i < models.length; i++) {
-        if (models[i].is_default) {
-          resolvedModel = models[i].id;
-          break;
-        }
-      }
-    }
-    if (resolvedModel.length === 0 && models.length > 0) {
-      resolvedModel = models[0].id;
+    if (spec !== null) {
+      resolvedModel = spec.id;
+    } else if (cleanDesiredModel.length > 0) {
+      resolvedModel = cleanDesiredModel;
+    } else if (configuredDefault !== null && configuredDefault.trim().length > 0) {
+      resolvedModel = configuredDefault.trim();
     }
 
-    let spec: ProviderModelSpecDto | null = null;
-    for (let i = 0; i < models.length; i++) {
-      if (models[i].id === resolvedModel) {
-        spec = models[i];
-        break;
-      }
-    }
-    if (spec === null && models.length > 0) {
-      spec = models[0];
+    let cleanDesiredEffort = desiredEffort.trim();
+    if (cleanDesiredEffort.length === 0 && cleanProvider === 'antigravity' && cleanDesiredModel.length > 0) {
+      cleanDesiredEffort = stripAgyEffortSuffix(cleanDesiredModel).inferredEffort;
     }
 
-    const cleanDesiredEffort = desiredEffort.trim();
-    const options = spec !== null ? spec.thinking_options : [];
-    if (options.length === 0) {
-      if (cleanDesiredEffort.length > 0) {
-        return { model: resolvedModel, effort: cleanDesiredEffort };
-      }
-      const fallbackEff = (spec !== null && spec.default_effort !== undefined && spec.default_effort !== null)
-        ? spec.default_effort
-        : '';
-      return { model: resolvedModel, effort: fallbackEff };
-    }
-    if (cleanDesiredEffort.length > 0) {
-      for (let o = 0; o < options.length; o++) {
-        if (options[o].effort === cleanDesiredEffort) {
-          return { model: resolvedModel, effort: cleanDesiredEffort };
-        }
-      }
-    }
-    for (let o = 0; o < options.length; o++) {
-      if (options[o].is_default) {
-        return { model: resolvedModel, effort: options[o].effort };
-      }
-    }
-    return { model: resolvedModel, effort: options[0].effort };
+    const resolvedEffort = resolveLocalSupportedEffort(
+      spec,
+      cleanDesiredEffort,
+      catalogDefaultEffort,
+      cleanProvider !== 'acp'
+    );
+    return { model: resolvedModel, effort: resolvedEffort };
   }
 
   public syncDefaultModelAndEffort(provider?: string): void {
@@ -8623,24 +8795,60 @@ export class OrbitHarmonyStore {
     this.applyProviderModelEffort(this.composerProvider, this.composerModel, effort, hostId);
   }
 
-  public modelsForHostProvider(hostId: string, provider: string): ProviderModelSpecDto[] {
+  private resolveAcpAgentIdForHost(
+    detail: HostDetailDto | null,
+    cleanHost: string,
+    agentIdOverride?: string | null
+  ): string {
+    const targetAgentId = agentIdOverride !== undefined && agentIdOverride !== null
+      ? agentIdOverride.trim()
+      : '';
+    if (targetAgentId.length > 0) {
+      if (detail !== null) {
+        for (let i = 0; i < detail.agents.length; i++) {
+          if (detail.agents[i].agent_id === targetAgentId) {
+            return (detail.agents[i].acp_agent_id ?? '').trim();
+          }
+        }
+      }
+      if (
+        cleanHost === this.selectedHostId.trim() &&
+        this.currentAgent !== null &&
+        this.currentAgent.agent_id === targetAgentId
+      ) {
+        return (this.currentAgent.acp_agent_id ?? '').trim();
+      }
+      return '';
+    }
+    if (
+      cleanHost === this.selectedHostId.trim() &&
+      !this.isNewSessionDraft &&
+      this.currentAgent !== null
+    ) {
+      return (this.currentAgent.acp_agent_id ?? '').trim();
+    }
+    return '';
+  }
+
+  public modelsForHostProvider(
+    hostId: string,
+    provider: string,
+    agentIdOverride?: string | null,
+    memoryOnly: boolean = false
+  ): ProviderModelSpecDto[] {
     const cleanHost = hostId.trim();
     if (cleanHost.length === 0) {
-      return this.modelsForProvider(provider);
+      return this.modelsForProvider(provider, memoryOnly);
     }
     const detail = this.hostDetailFor(cleanHost);
     if (detail !== null) {
-      for (let i = 0; i < detail.provider_catalogs.length; i++) {
-        if (detail.provider_catalogs[i].provider === provider) {
-          return detail.provider_catalogs[i].models;
-        }
-      }
-      return [];
+      const activeAcpId = this.resolveAcpAgentIdForHost(detail, cleanHost, agentIdOverride);
+      return this.resolveModelsFromHostDetail(detail, provider, activeAcpId, memoryOnly);
     }
     if (cleanHost === this.selectedHostId.trim()) {
-      return this.modelsForProvider(provider);
+      return this.modelsForProvider(provider, memoryOnly);
     }
-    const fallback = this.fallbackCatalogForProvider(provider);
+    const fallback = this.fallbackCatalogForProvider(provider, memoryOnly);
     return fallback !== null ? fallback.models : [];
   }
 
@@ -8723,125 +8931,77 @@ export class OrbitHarmonyStore {
       this.selectedAgentId.length > 0 &&
       !this.isNewSessionDraft
     ) {
+      this.bumpAgentConfigWriteSeq(this.selectedHostId, this.selectedAgentId);
       const modelOpt = resolved.model.trim().length > 0 ? resolved.model.trim() : null;
       const effortOpt = resolved.effort.trim().length > 0 ? resolved.effort.trim() : null;
-      if (prevProvider !== provider) {
-        this.bridge.switchAgentProvider(
-          this.selectedHostId,
-          this.selectedAgentId,
-          provider,
-          modelOpt,
-          effortOpt,
-          null
-        );
-      } else {
-        this.bridge.setAgentConfig(this.selectedHostId, this.selectedAgentId, modelOpt, effortOpt);
-      }
-      if (fastModeCleared) {
-        this.bridge.setAgentFastMode(this.selectedHostId, this.selectedAgentId, false);
+      try {
+        if (prevProvider !== provider) {
+          this.bridge.switchAgentProvider(
+            this.selectedHostId,
+            this.selectedAgentId,
+            provider,
+            modelOpt,
+            effortOpt,
+            null
+          );
+        } else {
+          this.bridge.setAgentConfig(
+            this.selectedHostId,
+            this.selectedAgentId,
+            modelOpt,
+            effortOpt,
+            fastModeCleared ? false : null
+          );
+        }
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'applyProviderModelEffort bridge call failed', err as Object);
       }
     }
     this.triggerHapticPreset('action');
   }
 
-  public currentModelDisplayLabel(): string {
-    const resolved = this.resolveModelSelectionFromCore(
+  private currentModelTriggerSelection(): LocalModelTriggerSelection {
+    return resolveLocalModelTriggerSelection(
       this.composerProvider,
+      this.modelsForProvider(this.composerProvider, true),
+      this.catalogForProvider(this.composerProvider, true),
       this.composerModel,
-      this.composerEffort
+      this.composerEffort,
+      'Default'
     );
-    let modelLabel = resolved !== null
-      ? resolved.selected_model_label
-      : this.composerModel.trim();
-    if (modelLabel.length === 0) {
-      const specs = this.modelsForProvider(this.composerProvider);
-      modelLabel = specs.length > 0 ? specs[0].label : 'Default';
-    }
-    if (this.composerProvider === 'claude_code' && modelLabel.startsWith('Claude ')) {
-      modelLabel = modelLabel.substring('Claude '.length).trim();
-    }
-    return modelLabel;
+  }
+
+  public currentModelDisplayLabel(): string {
+    return this.currentModelTriggerSelection().modelLabel;
   }
 
   public currentEffortDisplayLabel(): string {
-    const resolved = this.resolveModelSelectionFromCore(
-      this.composerProvider,
-      this.composerModel,
-      this.composerEffort
-    );
-    if (resolved !== null) {
-      return resolved.selected_effort_label ?? '';
-    }
-    return '';
+    return this.currentModelTriggerSelection().effortLabel;
   }
 
   public currentModelPillLabel(): string {
-    const modelLabel = this.currentModelDisplayLabel();
-    const effortTag = this.currentEffortDisplayLabel();
-    return effortTag.length > 0 ? `${modelLabel} ${effortTag}` : modelLabel;
+    return this.currentModelTriggerSelection().pillLabel;
   }
 
   public currentModePillLabel(): string {
     return formatModeLabel(this.composerMode);
   }
 
-  public modelsForProvider(provider: string): ProviderModelSpecDto[] {
-    if (provider === 'acp') {
-      const detail = this.currentHostDetail;
-      const acpAgents = detail?.acp_agents ?? [];
-      const activeAcpId = (
-        (!this.isNewSessionDraft && this.currentAgent !== null ? this.currentAgent.acp_agent_id : null) ??
-        ''
-      ).trim();
-      if (activeAcpId.length > 0) {
-        for (let i = 0; i < acpAgents.length; i++) {
-          if (acpAgents[i].spec.id === activeAcpId && (acpAgents[i].available_models?.length ?? 0) > 0) {
-            return acpAgents[i].available_models ?? [];
-          }
-        }
-      }
-      for (let i = 0; i < acpAgents.length; i++) {
-        if (acpAgents[i].installed && (acpAgents[i].available_models?.length ?? 0) > 0) {
-          return acpAgents[i].available_models ?? [];
-        }
-      }
-      return [];
-    }
-    const cat = this.catalogForProvider(provider);
-    if (cat !== null && cat.models.length > 0) {
-      return cat.models;
-    }
-    const detail = this.currentHostDetail;
-    if (detail !== null) {
-      let legacy: ModelOptionDto[] | undefined = undefined;
-      if (provider === 'antigravity') {
-        legacy = detail.models_by_provider.antigravity;
-      } else if (provider === 'codex') {
-        legacy = detail.models_by_provider.codex;
-      } else if (provider === 'claude_code') {
-        legacy = detail.models_by_provider.claude_code;
-      }
-      if (legacy !== undefined && legacy.length > 0) {
-        const mapped: ProviderModelSpecDto[] = [];
-        for (let i = 0; i < legacy.length; i++) {
-          const item = legacy[i];
-          const spec: ProviderModelSpecDto = {
-            id: item.id,
-            label: item.label,
-            description: item.description ?? '',
-            is_default: item.is_default,
-            default_effort: 'high',
-            thinking_options: []
-          };
-          mapped.push(spec);
-        }
-        return mapped;
-      }
-    }
-    return [];
+  public modelsForProvider(
+    provider: string,
+    memoryOnly: boolean = false
+  ): ProviderModelSpecDto[] {
+    const activeAcpId =
+      !this.isNewSessionDraft && this.currentAgent !== null
+        ? (this.currentAgent.acp_agent_id ?? '')
+        : '';
+    return this.resolveModelsFromHostDetail(this.currentHostDetail, provider, activeAcpId, memoryOnly);
   }
 
   public isActiveAgentPersonalAgent(): boolean {
+    if (this.isCurrentSessionPersonalAgent()) {
+      return true;
+    }
     if (this.isNewSessionDraft || this.selectedAgentId.length === 0 || this.currentAgent === null) {
       return false;
     }
@@ -8860,44 +9020,9 @@ export class OrbitHarmonyStore {
     const cleanProvider = provider.trim();
     const cleanHost = hostIdOverride !== undefined ? hostIdOverride.trim() : '';
     const models = cleanHost.length > 0
-      ? this.modelsForHostProvider(cleanHost, cleanProvider)
-      : this.modelsForProvider(cleanProvider);
-    const catalog = cleanHost.length > 0
-      ? this.catalogForHostProvider(cleanHost, cleanProvider)
-      : this.catalogForProvider(cleanProvider);
-    const cleanModel = modelId.trim();
-    let activeSpec: ProviderModelSpecDto | null = null;
-    if (cleanModel.length > 0) {
-      for (let i = 0; i < models.length; i++) {
-        if (models[i].id === cleanModel) {
-          activeSpec = models[i];
-          break;
-        }
-      }
-    } else {
-      const configuredId = catalog !== null && catalog.configured_default_model !== null
-        ? catalog.configured_default_model.trim()
-        : '';
-      if (configuredId.length > 0) {
-        for (let i = 0; i < models.length; i++) {
-          if (models[i].id === configuredId) {
-            activeSpec = models[i];
-            break;
-          }
-        }
-      }
-      if (activeSpec === null) {
-        for (let i = 0; i < models.length; i++) {
-          if (models[i].is_default) {
-            activeSpec = models[i];
-            break;
-          }
-        }
-      }
-      if (activeSpec === null && models.length > 0) {
-        activeSpec = models[0];
-      }
-    }
+      ? this.modelsForHostProvider(cleanHost, cleanProvider, null, true)
+      : this.modelsForProvider(cleanProvider, true);
+    const activeSpec = resolveActiveModelSpec(cleanProvider, models, modelId);
     return modelSupportsFastMode(cleanProvider, activeSpec);
   }
 
@@ -10128,6 +10253,7 @@ export class OrbitHarmonyStore {
       return;
     }
     const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
+    const configWriteSeqSnapshot = this.snapshotAgentConfigWriteSeqs();
     try {
       const detail = await this.fleetStore.reloadHostAsync(hostId);
       if (detail === null) {
@@ -10135,7 +10261,13 @@ export class OrbitHarmonyStore {
       }
       this.applyReplacedOptimisticMappings(hostId, detail);
       if (hostId === this.selectedHostId) {
-        this.onHostDetailLoaded(hostId, detail, autoSelectFirstAgent, goalReadStart);
+        this.onHostDetailLoaded(
+          hostId,
+          detail,
+          autoSelectFirstAgent,
+          goalReadStart,
+          configWriteSeqSnapshot
+        );
       }
       if (this.isHostVisibleInSidePanel(hostId)) {
         this.panelDataRevision += 1;
@@ -11387,23 +11519,8 @@ export class OrbitHarmonyStore {
 
   public toggleFastMode(): void {
     const next = !this.composerFastMode;
-    if (next && !this.currentModelSupportsFastMode()) {
+    if (!this.applyFastModeChange(next)) {
       return;
-    }
-    this.composerFastMode = next;
-    if (
-      this.bridge !== null &&
-      this.selectedHostId.length > 0 &&
-      this.selectedAgentId.length > 0 &&
-      !this.isNewSessionDraft
-    ) {
-      try {
-        this.bridge.setAgentFastMode(this.selectedHostId, this.selectedAgentId, next);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'setAgentFastMode failed', err as Object);
-      }
-    } else if (this.bridge !== null && this.selectedHostId.length > 0) {
-      this.publishLiveComposerDraft(this.composerText, true);
     }
     this.triggerHapticPreset('selection');
   }

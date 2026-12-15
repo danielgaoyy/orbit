@@ -71,6 +71,7 @@ import {
   OrbitProviderBrandIcon,
   localizedShortEffortResource
 } from './ModelPickerSheet';
+import { resolveLocalModelTriggerSelection } from './ModelPickerLogic';
 
 const MENTION_RANK_DEBOUNCE_MS: number = 80;
 const POST_SUBMIT_DOUBLE_TAP_COOLDOWN_MS: number = 500;
@@ -515,53 +516,38 @@ export struct OmniComposer {
 
   @Computed
   get modelTriggerSnapshot(): ComposerModelTriggerSnapshot {
-    const hostId = this.fleetStore.selectedHostId;
-    const rev = this.fleetStore.hostDetailRevision;
-    const detail = this.fleetStore.currentHostDetail;
+    void this.fleetStore.selectedHostId;
+    void this.fleetStore.hostDetailRevision;
+    void this.fleetStore.currentHostDetail;
+    void this.store.selectedAgentId;
+    void this.store.currentAgent;
     const provider = this.store.composerProvider;
     const model = this.store.composerModel;
     const effort = this.store.composerEffort;
-    if (rev < 0 && hostId.length < 0 && detail === null) {
-      return {
-        modelLabel: 'Default',
-        effortSlug: '',
-        effortLabel: '',
-        effortShortLabel: '',
-        hasEffort: false,
-        pillLabel: 'Default',
-        supportsFastMode: false
-      };
-    }
-    const resolved = this.store.resolveModelSelectionFromCore(provider, model, effort);
-    let modelLabel = resolved !== null
-      ? resolved.selected_model_label
-      : model.trim();
-    if (modelLabel.length === 0) {
-      const specs = this.store.modelsForProvider(provider);
-      modelLabel = specs.length > 0 ? specs[0].label : 'Default';
-    }
-    if (provider === 'claude_code' && modelLabel.startsWith('Claude ')) {
-      modelLabel = modelLabel.substring('Claude '.length).trim();
-    }
-    const effortSlug = resolved !== null ? (resolved.selected_effort ?? '') : effort.trim();
-    const effortLabel = resolved !== null ? (resolved.selected_effort_label ?? '') : '';
-    const hasEffort = effortSlug.length > 0 || effortLabel.length > 0;
-    const effortShortLabel: ResourceStr = hasEffort
+    const models = this.store.modelsForProvider(provider, true);
+    const catalog = this.store.catalogForProvider(provider, true);
+    const resolved = resolveLocalModelTriggerSelection(
+      provider,
+      models,
+      catalog,
+      model,
+      effort,
+      'Default'
+    );
+    const effortShortLabel: ResourceStr = resolved.hasEffort
       ? localizedShortEffortResource(
-          effortSlug.length > 0 ? effortSlug : effortLabel,
-          effortLabel
+          resolved.effortSlug.length > 0 ? resolved.effortSlug : resolved.effortLabel,
+          resolved.effortLabel
         )
       : '';
-    const pillLabel = effortLabel.length > 0 ? `${modelLabel} ${effortLabel}` : modelLabel;
-    const supportsFastMode = this.store.providerModelSupportsFastMode(provider, model);
     return {
-      modelLabel: modelLabel,
-      effortSlug: effortSlug,
-      effortLabel: effortLabel,
+      modelLabel: resolved.modelLabel,
+      effortSlug: resolved.effortSlug,
+      effortLabel: resolved.effortLabel,
       effortShortLabel: effortShortLabel,
-      hasEffort: hasEffort,
-      pillLabel: pillLabel,
-      supportsFastMode: supportsFastMode
+      hasEffort: resolved.hasEffort,
+      pillLabel: resolved.pillLabel,
+      supportsFastMode: resolved.supportsFastMode
     };
   }
 
@@ -3122,46 +3108,22 @@ export struct OmniComposer {
             });
           })
 
-          // Model + Effort Trigger (shrink-wrapped to content width with fixed-width ghost anchor)
-          Stack({ alignContent: Alignment.Start }) {
-            Row()
-              .width(124)
-              .constraintSize({ maxWidth: '100%' })
-              .height(OrbitTokens.HIT_COMPACT)
-              .hitTestBehavior(HitTestMode.None)
-              .bindPopup(this.store.showModelPickerSheet, {
-                builder: this.buildModelPickerSheet(),
-                placement: Placement.Top,
-                enableArrow: false,
-                targetSpace: OrbitTokens.SPACE_SM,
-                radius: OrbitTokens.HEADER_MENU_RADIUS,
-                shadow: ShadowStyle.OUTER_DEFAULT_MD,
-                backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                mask: true,
-                autoCancel: true,
-                focusable: true,
-                onStateChange: (event): void => {
-                  if (!event.isVisible) {
-                    this.store.showModelPickerSheet = false;
-                  }
-                }
-              })
-
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
+          // Model + Effort Trigger (shrink-wrapped pill with left-anchored popover)
+          Row() {
+            Button({ type: ButtonType.Normal, stateEffect: false }) {
               Row({ space: OrbitTokens.SPACE_XS }) {
                 OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 14 })
                 Text(this.modelTriggerSnapshot.modelLabel)
                   .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ minWidth: 0 })
                   .flexShrink(1)
                 if (this.modelTriggerSnapshot.hasEffort) {
                   Text(this.modelTriggerSnapshot.effortShortLabel)
                     .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Normal))
                     .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ minWidth: 22 })
-                    .flexShrink(2)
+                    .flexShrink(0)
                 }
                 SymbolGlyph($r('sys.symbol.chevron_down'))
                   .fontSize(11)
@@ -3171,11 +3133,11 @@ export struct OmniComposer {
                   .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                   .flexShrink(0)
               }
-              .constraintSize({ maxWidth: '100%' })
+              .constraintSize({ minWidth: 0, maxWidth: '100%' })
               .justifyContent(FlexAlign.Start)
               .alignItems(VerticalAlign.Center)
             }
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
+            .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
             .padding({
               left: OrbitTokens.SPACE_SM,
               right: OrbitTokens.SPACE_SM,
@@ -3188,6 +3150,23 @@ export struct OmniComposer {
             .accessibilityText(
               $r('app.string.a11y_model_selector', this.modelTriggerSnapshot.pillLabel)
             )
+            .bindPopup(this.store.showModelPickerSheet, {
+              builder: this.buildModelPickerSheet(),
+              placement: Placement.TopLeft,
+              enableArrow: false,
+              targetSpace: OrbitTokens.SPACE_SM,
+              radius: OrbitTokens.HEADER_MENU_RADIUS,
+              shadow: ShadowStyle.OUTER_DEFAULT_MD,
+              backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+              mask: true,
+              autoCancel: true,
+              focusable: true,
+              onStateChange: (event): void => {
+                if (!event.isVisible) {
+                  this.store.showModelPickerSheet = false;
+                }
+              }
+            })
             .onClick((): void => {
               this.store.triggerHapticPreset('selection');
               if (this.store.showModelPickerSheet) {
@@ -3197,18 +3176,20 @@ export struct OmniComposer {
               }
               this.runAfterKeyboardDismiss((): void => {
                 this.store.showModelPickerSheet = true;
-                if (this.store.modelsForProvider(this.store.composerProvider).length === 0) {
-                  this.store.refreshModelsAndQuotas(false);
-                }
               });
             })
           }
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .constraintSize({ minWidth: 0, minHeight: OrbitTokens.HIT_COMPACT })
+          .justifyContent(FlexAlign.Start)
+          .alignItems(VerticalAlign.Center)
           .layoutWeight(1)
           .clip(true)
 
-          // Fast Mode Toggle Button (Desktop parity: hidden for Gemini/Antigravity & unsupported models)
-          if (this.modelTriggerSnapshot.supportsFastMode || this.store.composerFastMode) {
+          // Fast Mode Toggle Button (Desktop/iOS parity: hidden for Gemini/Antigravity, Personal Agent & unsupported models)
+          if (
+            !this.store.isActiveAgentPersonalAgent() &&
+            (this.modelTriggerSnapshot.supportsFastMode || this.store.composerFastMode)
+          ) {
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               SymbolGlyph(
                 this.store.composerFastMode

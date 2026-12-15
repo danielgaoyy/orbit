@@ -24,15 +24,11 @@ import {
   orbitEffortTierVisualSpec
 } from './OrbitEffortSlider';
 import { normalizeEffortSliderSlug } from './OrbitEffortSliderLogic';
-
-interface ModelPickerRowModel {
-  spec: ProviderModelSpecDto;
-  cleanLabel: string;
-  effortSlug: string;
-  effortLabel: ResourceStr;
-  hasEffort: boolean;
-  isSelected: boolean;
-}
+import {
+  formatCleanModelLabel,
+  resolveActiveModelSpec,
+  resolveLocalSupportedEffort
+} from './ModelPickerLogic';
 
 function normalizeEffortSlug(raw: string): string {
   return normalizeEffortSliderSlug(raw);
@@ -114,54 +110,6 @@ function resolveProviderMonogram(provider: string): string {
   return 'AI';
 }
 
-function findMatchingThinkingEffort(
-  options: ThinkingOptionSpecDto[],
-  candidate: string | null | undefined
-): string {
-  if (candidate === null || candidate === undefined) {
-    return '';
-  }
-  const clean = normalizeEffortSlug(candidate);
-  if (clean.length === 0) {
-    return '';
-  }
-  for (let i = 0; i < options.length; i++) {
-    if (normalizeEffortSlug(options[i].effort) === clean) {
-      return options[i].effort;
-    }
-  }
-  return '';
-}
-
-/**
- * Pure local mirror of Rust `catalog::resolve_supported_effort_for_model`:
- * `desired` -> `spec.default_effort` -> `catalog.configured_default_effort` -> `thinking_options[0]`.
- * Eliminates synchronous N-API FFI + full-catalog JSON parsing inside `ModelPickerSheet.build()`.
- */
-function resolveLocalSupportedEffort(
-  spec: ProviderModelSpecDto,
-  desiredEffort: string,
-  catalogDefaultEffort: string | null
-): string {
-  const options = spec.thinking_options;
-  if (options.length === 0) {
-    return '';
-  }
-  const matchedDesired = findMatchingThinkingEffort(options, desiredEffort);
-  if (matchedDesired.length > 0) {
-    return matchedDesired;
-  }
-  const matchedSpecDefault = findMatchingThinkingEffort(options, spec.default_effort);
-  if (matchedSpecDefault.length > 0) {
-    return matchedSpecDefault;
-  }
-  const matchedCatalogDefault = findMatchingThinkingEffort(options, catalogDefaultEffort);
-  if (matchedCatalogDefault.length > 0) {
-    return matchedCatalogDefault;
-  }
-  return options[0].effort;
-}
-
 @ComponentV2
 export struct OrbitProviderBrandIcon {
   @Param provider: string = 'antigravity';
@@ -238,6 +186,7 @@ export struct OrbitProviderBrandIcon {
 export struct ModelPickerSheet {
   @Param customMode: boolean = false;
   @Param customHostId: string = '';
+  @Param customAgentId: string = '';
   @Param customProvider: string = '';
   @Param customModel: string = '';
   @Param customEffort: string = '';
@@ -310,7 +259,17 @@ export struct ModelPickerSheet {
 
   aboutToAppear(): void {
     this.sheetMounted = true;
-    this.ensureAutoRevalidate().setVisible(true);
+    const ctrl = this.ensureAutoRevalidate();
+    ctrl.update({ scopeKey: `model_picker:${this.effectiveHostId}` });
+    ctrl.setVisible(true);
+  }
+
+  @Monitor('effectiveHostId')
+  onEffectiveHostIdChanged(): void {
+    if (!this.sheetMounted || this.autoRevalidate === null) {
+      return;
+    }
+    this.autoRevalidate.update({ scopeKey: `model_picker:${this.effectiveHostId}` });
   }
 
   aboutToDisappear(): void {
@@ -326,11 +285,10 @@ export struct ModelPickerSheet {
 
   @Computed
   get detectedProviders(): string[] {
-    const _rev = this.fleetStore.hostDetailRevision;
-    const targetHost = this.effectiveHostId;
-    const detail = _rev >= 0
-      ? (this.customMode ? this.store.getScopedHostDetail(targetHost) : this.store.currentHostDetail)
-      : (this.customMode ? this.store.getScopedHostDetail(targetHost) : this.store.currentHostDetail);
+    void this.fleetStore.hostDetailRevision;
+    const detail = this.customMode
+      ? this.store.getScopedHostDetail(this.effectiveHostId)
+      : this.store.currentHostDetail;
     if (detail !== null && detail.host.available_providers.length > 0) {
       const unique: string[] = [];
       for (let i = 0; i < detail.host.available_providers.length; i++) {
@@ -353,45 +311,34 @@ export struct ModelPickerSheet {
 
   @Computed
   get activeCatalog(): ProviderModelCatalogDto | null {
-    const _rev = this.fleetStore.hostDetailRevision;
-    const hostId = this.effectiveHostId;
-    if (_rev < 0 && hostId.length < 0) {
-      return null;
-    }
+    void this.fleetStore.hostDetailRevision;
     if (this.customMode) {
-      return this.store.catalogForHostProvider(hostId, this.effectiveProvider);
+      return this.store.catalogForHostProvider(this.effectiveHostId, this.effectiveProvider, true);
     }
-    return this.store.catalogForProvider(this.effectiveProvider);
+    return this.store.catalogForProvider(this.effectiveProvider, true);
   }
 
   @Computed
   get providerModels(): ProviderModelSpecDto[] {
-    const _rev = this.fleetStore.hostDetailRevision;
-    const hostId = this.effectiveHostId;
-    if (_rev < 0 && hostId.length < 0) {
-      return [];
-    }
+    void this.fleetStore.hostDetailRevision;
     if (this.customMode) {
-      return this.store.modelsForHostProvider(hostId, this.effectiveProvider);
+      return this.store.modelsForHostProvider(
+        this.effectiveHostId,
+        this.effectiveProvider,
+        this.customAgentId,
+        true
+      );
     }
-    return this.store.modelsForProvider(this.effectiveProvider);
+    return this.store.modelsForProvider(this.effectiveProvider, true);
   }
 
   @Computed
   get activeModelSpec(): ProviderModelSpecDto | null {
-    const models = this.providerModels;
-    const selectedModelId = this.effectiveModel;
-    for (let i = 0; i < models.length; i++) {
-      if (models[i].id === selectedModelId) {
-        return models[i];
-      }
-    }
-    for (let i = 0; i < models.length; i++) {
-      if (models[i].is_default) {
-        return models[i];
-      }
-    }
-    return models.length > 0 ? models[0] : null;
+    return resolveActiveModelSpec(
+      this.effectiveProvider,
+      this.providerModels,
+      this.effectiveModel
+    );
   }
 
   @Computed
@@ -406,54 +353,34 @@ export struct ModelPickerSheet {
   @Computed
   get activeEffortSlug(): string {
     const active = this.activeModelSpec;
-    if (active !== null) {
-      const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
-      return normalizeEffortSlug(
-        resolveLocalSupportedEffort(active, this.effectiveEffort, catalogDefault)
-      );
-    }
-    const efforts = this.availableEfforts;
-    if (efforts.length === 0) {
+    if (active === null) {
       return '';
     }
-    return normalizeEffortSlug(efforts[0].effort);
+    const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
+    return normalizeEffortSlug(
+      resolveLocalSupportedEffort(active, this.effectiveEffort, catalogDefault)
+    );
   }
 
-  @Computed
-  get modelRows(): ModelPickerRowModel[] {
+  private liveModelSpec(specId: string, fallback: ProviderModelSpecDto): ProviderModelSpecDto {
     const models = this.providerModels;
-    const active = this.activeModelSpec;
-    const activeId = active !== null ? active.id : this.effectiveModel;
-    const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
-    const desiredActiveEffort = this.effectiveEffort;
-    const provider = this.effectiveProvider;
-    const out: ModelPickerRowModel[] = [];
+    const cleanId = specId.trim().toLowerCase();
     for (let i = 0; i < models.length; i++) {
-      const spec = models[i];
-      const isSelected = activeId === spec.id;
-      const effortSlug = resolveLocalSupportedEffort(
-        spec,
-        isSelected ? desiredActiveEffort : '',
-        catalogDefault
-      );
-      const hasEffort = effortSlug.length > 0;
-      let label = spec.label;
-      if (provider === 'claude_code' && label.startsWith('Claude ')) {
-        const stripped = label.substring('Claude '.length).trim();
-        if (stripped.length > 0) {
-          label = stripped;
-        }
+      if (models[i].id.trim().toLowerCase() === cleanId) {
+        return models[i];
       }
-      out.push({
-        spec: spec,
-        cleanLabel: label,
-        effortSlug: effortSlug,
-        effortLabel: hasEffort ? localizedShortEffortResource(effortSlug) : '',
-        hasEffort: hasEffort,
-        isSelected: isSelected
-      });
     }
-    return out;
+    return fallback;
+  }
+
+  private isModelSpecSelected(specId: string): boolean {
+    const active = this.activeModelSpec;
+    return active !== null && active.id.trim().toLowerCase() === specId.trim().toLowerCase();
+  }
+
+  private resolvedEffortForModelSpec(spec: ProviderModelSpecDto): string {
+    const catalogDefault = this.activeCatalog !== null ? this.activeCatalog.configured_default_effort : null;
+    return resolveLocalSupportedEffort(spec, this.effectiveEffort, catalogDefault);
   }
 
   private isSelectedProvider(provider: string): boolean {
@@ -593,6 +520,7 @@ export struct ModelPickerSheet {
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ minWidth: 0 })
           .flexShrink(1)
       }
       .width('100%')
@@ -603,7 +531,7 @@ export struct ModelPickerSheet {
       // Compact Native Model List
       Scroll() {
         Column({ space: OrbitTokens.SPACE_MICRO }) {
-          if (this.modelRows.length === 0) {
+          if (this.providerModels.length === 0) {
             Text($r('app.string.settings_agents_no_models'))
               .fontSize(11)
               .fontWeight(FontWeight.Normal)
@@ -617,36 +545,36 @@ export struct ModelPickerSheet {
                 bottom: OrbitTokens.SPACE_SM
               })
           } else {
-            Repeat<ModelPickerRowModel>(this.modelRows)
-              .each((ri: RepeatItem<ModelPickerRowModel>) => {
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Repeat<ProviderModelSpecDto>(this.providerModels)
+              .each((ri: RepeatItem<ProviderModelSpecDto>) => {
+                Button({ type: ButtonType.Normal, stateEffect: false }) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     Row({ space: OrbitTokens.SPACE_XS }) {
-                      Text(ri.item.cleanLabel)
+                      Text(formatCleanModelLabel(this.effectiveProvider, this.liveModelSpec(ri.item.id, ri.item).label))
                         .fontSize(13)
-                        .fontWeight(ri.item.isSelected ? FontWeight.Medium : FontWeight.Normal)
+                        .fontWeight(this.isModelSpecSelected(ri.item.id) ? FontWeight.Medium : FontWeight.Normal)
                         .fontColor(ORBIT_COLOR.fgPrimary)
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ minWidth: 0 })
                         .flexShrink(1)
 
-                      if (ri.item.hasEffort) {
-                        Text(ri.item.effortLabel)
+                      if (this.resolvedEffortForModelSpec(this.liveModelSpec(ri.item.id, ri.item)).length > 0) {
+                        Text(localizedShortEffortResource(this.resolvedEffortForModelSpec(this.liveModelSpec(ri.item.id, ri.item))))
                           .fontSize(11)
                           .fontWeight(FontWeight.Normal)
                           .fontColor(ORBIT_COLOR.fgMuted)
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          .constraintSize({ minWidth: 20 })
-                          .flexShrink(2)
+                          .flexShrink(0)
                       }
                     }
+                    .constraintSize({ minWidth: 0 })
                     .layoutWeight(1)
                     .alignItems(VerticalAlign.Center)
 
-                    if (ri.item.isSelected) {
+                    if (this.isModelSpecSelected(ri.item.id)) {
                       SymbolGlyph($r('sys.symbol.checkmark'))
                         .fontSize(13)
                         .minFontScale(1)
@@ -671,15 +599,15 @@ export struct ModelPickerSheet {
                 .borderRadius(10)
                 .attributeModifier(
                   orbitInteractiveRowBg(
-                    ri.item.isSelected ? ORBIT_COLOR.subtleSurface : Color.Transparent,
+                    this.isModelSpecSelected(ri.item.id) ? ORBIT_COLOR.subtleSurface : Color.Transparent,
                     ORBIT_COLOR.headerBtnPressed
                   )
                 )
                 .hoverEffect(HoverEffect.Highlight)
-                .accessibilitySelected(ri.item.isSelected)
+                .accessibilitySelected(this.isModelSpecSelected(ri.item.id))
                 .onClick((): void => {
-                  const row = ri.item;
-                  if (row.isSelected) {
+                  const spec = this.liveModelSpec(ri.item.id, ri.item);
+                  if (this.isModelSpecSelected(spec.id)) {
                     this.store.triggerHapticPreset('selection');
                     if (this.customMode) {
                       this.onRequestClose();
@@ -688,28 +616,29 @@ export struct ModelPickerSheet {
                     }
                     return;
                   }
+                  const nextEffort = this.resolvedEffortForModelSpec(spec);
                   if (this.customMode) {
                     this.onSelectModelEffort(
                       this.effectiveProvider,
-                      row.spec.id,
-                      row.effortSlug
+                      spec.id,
+                      nextEffort
                     );
-                    if (row.spec.thinking_options.length === 0) {
+                    if (spec.thinking_options.length === 0) {
                       this.onRequestClose();
                     }
                   } else {
                     this.store.applyProviderModelEffort(
                       this.store.composerProvider,
-                      row.spec.id,
-                      row.effortSlug
+                      spec.id,
+                      nextEffort
                     );
-                    if (row.spec.thinking_options.length === 0) {
+                    if (spec.thinking_options.length === 0) {
                       this.store.showModelPickerSheet = false;
                     }
                   }
                 })
               })
-              .key((row: ModelPickerRowModel): string => `${this.effectiveProvider}_${row.spec.id}`)
+              .key((spec: ProviderModelSpecDto): string => `${this.effectiveProvider}_${spec.id}`)
           }
         }
         .width('100%')

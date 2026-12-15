@@ -207,7 +207,8 @@ export interface OrbitSideQuestionHost {
     hostId: string,
     provider: string,
     desiredModel: string,
-    desiredEffort: string
+    desiredEffort: string,
+    agentId?: string | null
   ): ResolvedModelSelectionDto | null;
   providerModelSupportsFastModeForHost(
     hostId: string,
@@ -412,7 +413,7 @@ export class OrbitSideQuestionStore {
       provider: state.provider,
       model: state.model,
       effort: state.effort.trim().length > 0 ? state.effort.trim() : null,
-      fast_mode: state.fastMode ? true : null
+      fast_mode: state.hasModelOverride ? state.fastMode : (state.fastMode ? true : null)
     };
     bridge.warmSideSessionJson(JSON.stringify(warmReq)).catch((_err: Object): void => {
       // Best-effort 0-token pre-warm
@@ -493,7 +494,7 @@ export class OrbitSideQuestionStore {
       return;
     }
     const cur = this.getState(scopeKey, hostId, agentId, cwd);
-    const resolved = this.host.resolveModelSelectionForHost(hostId, cleanProvider, '', '');
+    const resolved = this.host.resolveModelSelectionForHost(hostId, cleanProvider, '', '', agentId);
     const nextModel: string | null =
       resolved !== null && resolved.selected_model_id !== null && resolved.selected_model_id.trim().length > 0
         ? resolved.selected_model_id.trim()
@@ -535,7 +536,8 @@ export class OrbitSideQuestionStore {
       hostId,
       cleanProvider,
       cleanModel,
-      cleanEffort
+      cleanEffort,
+      agentId
     );
     const finalModel: string | null =
       resolved !== null && resolved.selected_model_id !== null && resolved.selected_model_id.trim().length > 0
@@ -574,7 +576,8 @@ export class OrbitSideQuestionStore {
       hostId,
       cur.provider,
       cur.model ?? '',
-      cleanEffort
+      cleanEffort,
+      agentId
     );
     const finalEffort =
       resolved !== null && resolved.selected_effort !== null
@@ -1407,7 +1410,7 @@ export class OrbitSideQuestionStore {
       provider: effectiveProvider,
       model: effectiveModel,
       effort: effectiveEffort.trim().length > 0 ? effectiveEffort.trim() : null,
-      fast_mode: effectiveFastMode ? true : null,
+      fast_mode: prev.hasModelOverride ? effectiveFastMode : (effectiveFastMode ? true : null),
       question: cleanQ,
       context_summary: ctxSummary.length > 0 ? ctxSummary : null,
       attachments: wireAttachments.length > 0 ? wireAttachments : undefined,

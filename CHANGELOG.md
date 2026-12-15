@@ -10,6 +10,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.29] - 2026-12-15
+
+### Added
+- Made reactive async subagent wakeup the default orchestration experience and added anti-polling guards across Orbit MCP: Antigravity sessions with Orbit MCP enabled now receive a compact static `<orbit_mcp_orchestration>` directive via `_meta.antigravity.systemPrompt.append`, async dispatch tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`, `message_peer`, `fork_agent`) and wait timeouts return honest `notify_on_finish` and host/mesh-aware `next_step` guidance, and active inspection tools (`get_agent_status`, `get_agent_activity`, `read_peer_context`, `list_agents`, `workspace_peers`) track consecutive active polls and escalate with `polling_detected: true` (`poll_count >= 2`) while excluding `/btw` read-only side tokens ([#277](https://github.com/danielgaoyy/orbit/pull/277)).
+
+### Changed
+- Modularized the Codex app-server driver into cohesive submodules ([#280](https://github.com/danielgaoyy/orbit/pull/280)).
+
+---
+
+## [0.15.28] - 2026-12-15
+
+### Added
+- Ultra-fast remote image & video preview and streaming over standard zero-knowledge E2EE Relay with zero user setup and full backward compatibility: split `SecureChannel` onto lock-free full-duplex `SecureSender`/`SecureReceiver` (`StatelessTransportState`), raised SSH Relay flow-control window to `16 MiB`, added `HostInfo::supports_media_preview` / `ReadMediaPreview` (`ImageThumbnail`, `VideoPoster`, `VideoFastStream`) / `CancelMediaStream` / `orbit-media-lane`, added short-TTL daemon media authorization caching + pure-Rust EXIF-aware image downscaling (`image`, zero C deps) + pure-Rust MP4 layout inspection + opportunistic `ffmpeg` video poster and `+faststart`/720p proxy caching (32 MiB RAM + 512 MiB `0600` disk LRU) behind a 3-tier biased priority writer (`Wire`/`Terminal` > fast media > bulk media), upgraded `orbit-client-core` with a lazy 2-lane dedicated Relay E2EE media tunnel pool, `256 KiB` 10-way pipelined single-flight streaming, 96 MiB RAM + 512 MiB persistent file & chunk disk LRU cache, MP4 tail `moov` speculative prefetch, RAII stream cancellation, and HTTP/1.1 Keep-Alive, and delivered progressive instant-preview → full-res lightbox upgrades, click-to-play video poster cards, and a `Fast` / `Original` playback toggle across Desktop (`en`/`zh-CN`/`ja`), iOS, Android, and HarmonyOS ([#275](https://github.com/danielgaoyy/orbit/pull/275)).
+
+### Fixed
+- Fixed HarmonyOS composer model picker live UI refresh, layout alignment, ACP/`/btw` parity, and concurrent selection race guards ([#278](https://github.com/danielgaoyy/orbit/pull/278)).
+
+### Changed
+- Modularized the Claude Code driver, daemon shim reattachment & turn recovery, driver event persistence/shutdown, and frontend Chrome smoke lifecycle with offline PWA verification ([#271](https://github.com/danielgaoyy/orbit/pull/271), [#272](https://github.com/danielgaoyy/orbit/pull/272), [#273](https://github.com/danielgaoyy/orbit/pull/273), [#276](https://github.com/danielgaoyy/orbit/pull/276)).
+
+---
+
 ## [0.15.27] - 2026-12-15
 
 ### Fixed

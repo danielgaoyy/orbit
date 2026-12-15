@@ -61,6 +61,87 @@ use self::session::{
 
 pub(crate) const DIRECT_BIN_ZSTD_WIRE: u8 = 0x00;
 
+/// Header carrying the host pairing secret for loopback-only internal control RPCs
+/// (`POST /internal/shutdown`) issued by the local `orbit` CLI / service manager.
+pub(crate) const PAIRING_SECRET_HEADER: &str = "x-orbit-pairing-secret";
+
+/// Per-runtime latch fired by the authenticated `POST /internal/shutdown` RPC. Awaited by
+/// [`run_daemon_until_with_web`] alongside the caller-provided shutdown future so the full
+/// graceful sequence (cursor flush, browser/LSP/keep-awake teardown) runs even on Windows,
+/// where service managers cannot deliver `SIGTERM`.
+#[derive(Clone)]
+pub(crate) struct GracefulShutdownTrigger {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for GracefulShutdownTrigger {
+    fn default() -> Self {
+        Self {
+            tx: Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
+}
+
+impl GracefulShutdownTrigger {
+    /// Fire the latch (idempotent). Also wakes the process-wide signal waiter used by
+    /// [`wait_daemon_shutdown_signal`].
+    pub(crate) fn trigger(&self) {
+        self.tx.send_replace(true);
+        request_process_graceful_shutdown();
+    }
+
+    pub(crate) fn is_triggered(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolve once [`Self::trigger`] has been called (immediately if it already was).
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        if rx.wait_for(|fired| *fired).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+static PROCESS_GRACEFUL_SHUTDOWN: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+fn request_process_graceful_shutdown() {
+    PROCESS_GRACEFUL_SHUTDOWN.send_replace(true);
+}
+
+async fn wait_process_graceful_shutdown() {
+    let mut rx = PROCESS_GRACEFUL_SHUTDOWN.subscribe();
+    if rx.wait_for(|fired| *fired).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Authorize a loopback internal control request: `Authorization: Bearer <mcp-token>` OR
+/// `X-Orbit-Pairing-Secret: <pairing-secret>`, both compared in constant time and failing
+/// closed on empty secrets or duplicated headers.
+pub(crate) fn authorize_internal_control(
+    headers: &HeaderMap,
+    mcp_token: &str,
+    pairing_secret: Option<&str>,
+) -> bool {
+    if verify_bearer_token(headers, mcp_token) {
+        return true;
+    }
+    let Some(expected) = pairing_secret.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut values = headers.get_all(PAIRING_SECRET_HEADER).iter();
+    let (Some(first), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Ok(provided) = first.to_str() else {
+        return false;
+    };
+    let provided = provided.trim();
+    !provided.is_empty() && orbit_crypto::constant_time_eq(expected.as_bytes(), provided.as_bytes())
+}
+
 pub const DAEMON_ADDR_FILENAME: &str = "daemon.addr";
 pub const DAEMON_LOCK_FILENAME: &str = "daemon.lock";
 pub const DAEMON_PID_FILENAME: &str = "daemon.pid";
@@ -209,6 +290,7 @@ pub(crate) fn build_http_router(runtime: Arc<DaemonRuntime>, web: Option<Router>
             "/internal/pre-tool-use",
             post(internal_pre_tool_use_handler),
         )
+        .route("/internal/shutdown", post(internal_shutdown_handler))
         .route(
             "/webhooks/{trigger_id}",
             post(crate::triggers::webhook_ingress_handler).layer(DefaultBodyLimit::max(
@@ -368,13 +450,19 @@ pub async fn run_daemon_until_with_web(
     }
 
     let runtime_shutdown = runtime.clone();
+    let internal_trigger = runtime.graceful_shutdown.clone();
     let app = build_http_router(runtime, web);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown.await;
+        tokio::select! {
+            () = shutdown => {}
+            () = internal_trigger.wait() => {
+                info!("Graceful daemon shutdown requested via loopback /internal/shutdown RPC");
+            }
+        }
         runtime_shutdown.shutdown_outbound_relay().await;
         runtime_shutdown.orchestrator.flush_all_shim_cursors().await;
         runtime_shutdown.orchestrator.shutdown_worktree_pool().await;
@@ -396,9 +484,14 @@ pub async fn run_daemon_until_with_web(
     Ok(())
 }
 
+/// Resolve on the first OS shutdown signal OR an internal graceful-shutdown RPC.
+///
+/// Unix: `SIGTERM` / `SIGINT`. Windows: `Ctrl+C`, `Ctrl+Break`, console close, system
+/// shutdown/logoff (`CTRL_SHUTDOWN_EVENT`) and the authenticated `POST /internal/shutdown`
+/// trigger (the only graceful path available to Task Scheduler / SCM, which cannot send signals).
 pub async fn wait_daemon_shutdown_signal() {
     #[cfg(unix)]
-    {
+    let os_signals = async {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         let mut sigint = signal(SignalKind::interrupt()).ok();
@@ -419,10 +512,56 @@ pub async fn wait_daemon_shutdown_signal() {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
+    };
+    #[cfg(windows)]
+    let os_signals = async {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        let mut brk = ctrl_break().ok();
+        let mut close = ctrl_close().ok();
+        let mut shutdown = ctrl_shutdown().ok();
+        let ctrl_c_fut = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let brk_fut = async {
+            match brk.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let close_fut = async {
+            match close.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let shutdown_fut = async {
+            match shutdown.as_mut() {
+                Some(s) => {
+                    let _ = s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            () = ctrl_c_fut => info!("Received Ctrl+C; shutting down daemon gracefully"),
+            () = brk_fut => info!("Received Ctrl+Break; shutting down daemon gracefully"),
+            () = close_fut => info!("Received console close; shutting down daemon gracefully"),
+            () = shutdown_fut => info!("Received system shutdown; shutting down daemon gracefully"),
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let os_signals = async {
         let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::select! {
+        () = os_signals => {}
+        () = wait_process_graceful_shutdown() => {}
     }
 }
 
@@ -491,6 +630,28 @@ async fn internal_pre_tool_use_handler(
         .into_response();
     }
     axum::Json(serde_json::json!({ "decision": "allow" })).into_response()
+}
+
+/// `POST /internal/shutdown`: loopback-only, authenticated graceful shutdown RPC used by the
+/// local CLI / Windows service wrapper instead of `taskkill /F` (which skips cursor flushing).
+async fn internal_shutdown_handler(
+    State(rt): State<Arc<DaemonRuntime>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let pairing_secret = rt.active_pairing_secret();
+    if !peer.ip().is_loopback()
+        || validate_request_origin(&headers).is_err()
+        || !authorize_internal_control(&headers, &rt.mcp_token, pairing_secret.as_deref())
+    {
+        warn!(peer = %peer, "Rejected unauthorized /internal/shutdown request");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !rt.graceful_shutdown.is_triggered() {
+        info!(peer = %peer, "Accepted authenticated /internal/shutdown request");
+    }
+    rt.graceful_shutdown.trigger();
+    axum::Json(serde_json::json!({ "ok": true, "shutting_down": true })).into_response()
 }
 
 async fn metrics_handler(

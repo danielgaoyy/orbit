@@ -2436,7 +2436,7 @@ async fn wait_until_canceled(mut rx: watch::Receiver<bool>) {
 async fn resolve_git_head_oid(cwd: &Path) -> Option<String> {
     let out = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::process::Command::new("git")
+        crate::platform::headless_tokio_command("git")
             .current_dir(cwd)
             .args(["rev-parse", "--verify", "HEAD"])
             .stdin(Stdio::null())
@@ -2469,7 +2469,7 @@ async fn compute_git_diff_stats(cwd: &Path, base_head: Option<&str>) -> (u32, u3
 
     if let Ok(Ok(out)) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::process::Command::new("git")
+        crate::platform::headless_tokio_command("git")
             .current_dir(cwd)
             .args([
                 "-c",
@@ -2515,7 +2515,7 @@ async fn compute_git_diff_stats(cwd: &Path, base_head: Option<&str>) -> (u32, u3
     // Count untracked non-ignored files (capped at MAX_UNTRACKED_DIFF_FILES to bound I/O).
     if let Ok(Ok(out)) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::process::Command::new("git")
+        crate::platform::headless_tokio_command("git")
             .current_dir(cwd)
             .args(["ls-files", "--others", "--exclude-standard", "-z"])
             .stdin(Stdio::null())

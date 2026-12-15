@@ -50,6 +50,8 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     enforce_unix_permissions(dir, 0o700)?;
+    #[cfg(windows)]
+    crate::platform::harden_private_dir_best_effort(dir);
     Ok(())
 }
 
@@ -81,6 +83,12 @@ fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result
     drop(file);
     #[cfg(unix)]
     if let Err(err) = enforce_unix_permissions(&tmp_path, 0o600) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    // Windows: protected DACL (current user + SYSTEM + Administrators) before publishing.
+    #[cfg(windows)]
+    if let Err(err) = crate::platform::harden_private_file_logged(&tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -136,6 +144,11 @@ pub fn load_or_create_pairing_secret(home_dir: &Path) -> anyhow::Result<String> 
             enforce_unix_permissions(home_dir, 0o700)?;
             enforce_unix_permissions(&secret_path, 0o600)?;
         }
+        #[cfg(windows)]
+        {
+            crate::platform::harden_private_dir_best_effort(home_dir);
+            crate::platform::harden_private_file_best_effort(&secret_path);
+        }
         return Ok(existing);
     }
 
@@ -160,7 +173,9 @@ pub fn rotate_pairing_secret(home_dir: &Path) -> anyhow::Result<String> {
     let generated = orbit_crypto::generate_pairing_secret();
     let tmp_path = write_temp_secret_file_0600(home_dir, &generated)?;
     let target = home_dir.join(PAIRING_SECRET_FILENAME);
-    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+    if let Err(err) = crate::platform::reject_link_or_reparse_point(&target)
+        .and_then(|()| crate::platform::atomic_replace_file(&tmp_path, &target))
+    {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }

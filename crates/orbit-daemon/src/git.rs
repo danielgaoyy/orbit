@@ -435,20 +435,19 @@ pub async fn create_isolated_worktree(
 /// Fast repository file listing (`git ls-files`) for `@` context mention autocomplete across local & remote hosts.
 pub async fn list_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
     if let Ok(out) = git_cmd()
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(cwd)
         .output()
         .await
         && out.status.success()
     {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(limit)
-            .map(ToOwned::to_owned)
-            .collect();
+        return parse_nul_separated_git_paths(&out.stdout, limit);
     }
 
     let cwd_owned = cwd.to_path_buf();
@@ -459,6 +458,17 @@ pub async fn list_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Parse NUL-separated `git ls-files -z` output verbatim: no C-style `core.quotePath` escaping,
+/// so filenames with spaces, backslashes, quotes, newlines or Unicode survive intact.
+fn parse_nul_separated_git_paths(stdout: &[u8], limit: usize) -> Vec<String> {
+    stdout
+        .split(|b| *b == 0)
+        .filter(|chunk| !chunk.is_empty())
+        .take(limit)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect()
 }
 
 fn collect_shallow_files_sync(
@@ -604,7 +614,7 @@ fn canonicalize_existing_prefix_sync(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut cur = path;
     loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
+        if let Ok(canon) = crate::platform::canonicalize_clean(cur) {
             let mut out = canon;
             for seg in missing.into_iter().rev() {
                 out.push(seg);
@@ -623,7 +633,7 @@ fn strip_worktree_rel_with_skip(
     root: &Path,
     skip_leading_segments: usize,
 ) -> Option<PathBuf> {
-    let canon_root = std::fs::canonicalize(root).ok();
+    let canon_root = crate::platform::canonicalize_clean(root).ok();
     let tail = candidate
         .strip_prefix(root)
         .ok()
@@ -705,7 +715,7 @@ fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<Path
         let dot_git = cur.join(".git");
         if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
             if meta.is_dir() {
-                return std::fs::canonicalize(&dot_git).ok();
+                return crate::platform::canonicalize_clean(&dot_git).ok();
             }
             if meta.is_file() {
                 let raw = std::fs::read_to_string(&dot_git).ok()?;
@@ -725,7 +735,7 @@ fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<Path
                         cur.join(p)
                     }
                 };
-                let canon_gitdir = std::fs::canonicalize(&gitdir_path).ok()?;
+                let canon_gitdir = crate::platform::canonicalize_clean(&gitdir_path).ok()?;
                 let commondir_file = canon_gitdir.join("commondir");
                 if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
                     let common_trim = common_raw.trim();
@@ -738,7 +748,7 @@ fn resolve_git_common_dir(start: &Path, stop_root: Option<&Path>) -> Option<Path
                                 canon_gitdir.join(p)
                             }
                         };
-                        return std::fs::canonicalize(&common_path).ok();
+                        return crate::platform::canonicalize_clean(&common_path).ok();
                     }
                 }
                 return Some(canon_gitdir);
@@ -792,15 +802,64 @@ fn is_sensitive_secret_filename(lower_name: &str) -> bool {
 /// `.env` secrets, and private keys, while permitting files strictly inside `$ORBIT_HOME/worktrees`
 /// or `$ORBIT_HOME/attachments`.
 fn is_sensitive_read_only_path(canonical: &Path, home: Option<&Path>) -> bool {
-    let norm = canonical
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
+    let canon_home =
+        home.map(|h| crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf()));
+    let orbit_home = std::env::var_os("ORBIT_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| home.map(|h| h.join(".orbit")))
+        .map(|oh| crate::platform::canonicalize_clean(&oh).unwrap_or(oh));
+    is_sensitive_read_only_path_with(
+        canonical,
+        canon_home.as_deref(),
+        orbit_home.as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// Normalize a path into a prefix-comparison key: strips Windows `\\?\` / `\\?\UNC\` verbatim
+/// prefixes, unifies `\` -> `/`, trims trailing separators, and lowercases when
+/// `case_insensitive` (Windows NTFS semantics) so `\\?\C:\Users\Alice` == `c:/users/alice`.
+fn sensitive_path_key(path: &Path, case_insensitive: bool) -> String {
+    let stripped = crate::platform::strip_windows_verbatim_prefix_str(&path.to_string_lossy());
+    let mut key = stripped.replace('\\', "/");
+    while key.len() > 1 && key.ends_with('/') && !key.ends_with(":/") {
+        key.pop();
+    }
+    if case_insensitive {
+        key = key.to_lowercase();
+    }
+    key
+}
+
+/// Component-aware prefix test on normalized keys (`/a/b` contains `/a/b/c`, not `/a/bc`).
+fn sensitive_key_has_prefix(path_key: &str, prefix_key: &str) -> bool {
+    if prefix_key.is_empty() {
+        return false;
+    }
+    path_key == prefix_key
+        || (path_key.starts_with(prefix_key)
+            && (prefix_key.ends_with('/')
+                || path_key.as_bytes().get(prefix_key.len()) == Some(&b'/')))
+}
+
+/// Pure core of [`is_sensitive_read_only_path`] with injectable home / `ORBIT_HOME` and case
+/// sensitivity so the Windows verbatim + case-insensitive bypass is regression-testable on any
+/// host. `home` / `orbit_home` should already be canonicalized (verbatim prefixes are
+/// stripped here regardless).
+fn is_sensitive_read_only_path_with(
+    canonical: &Path,
+    home: Option<&Path>,
+    orbit_home: Option<&Path>,
+    case_insensitive: bool,
+) -> bool {
+    let norm = sensitive_path_key(canonical, true);
     if norm == "/etc/shadow" || norm == "/etc/sudoers" {
         return true;
     }
+    let target_key = sensitive_path_key(canonical, case_insensitive);
     if let Some(h) = home {
-        let canon_home = crate::platform::canonicalize_clean(h).unwrap_or_else(|_| h.to_path_buf());
+        let home_key = sensitive_path_key(h, case_insensitive);
         for rel in [
             ".ssh",
             ".aws",
@@ -816,34 +875,32 @@ fn is_sensitive_read_only_path(canonical: &Path, home: Option<&Path>) -> bool {
             ".git-credentials",
             ".docker/config.json",
         ] {
-            let blocked = canon_home.join(rel);
-            if canonical == blocked || canonical.starts_with(&blocked) {
+            let rel_key = if case_insensitive {
+                rel.to_lowercase()
+            } else {
+                rel.to_string()
+            };
+            let blocked = format!("{}/{rel_key}", home_key.trim_end_matches('/'));
+            if sensitive_key_has_prefix(&target_key, &blocked) {
                 return true;
             }
         }
     }
-    let orbit_home = std::env::var_os("ORBIT_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| home.map(|h| h.join(".orbit")));
     if let Some(oh) = orbit_home {
-        let canon_oh = crate::platform::canonicalize_clean(&oh).unwrap_or(oh);
-        if canonical == canon_oh || canonical.starts_with(&canon_oh) {
-            let wt = canon_oh.join("worktrees");
-            let att = canon_oh.join("attachments");
-            let in_safe_orbit_subdir = canonical.starts_with(&wt) || canonical.starts_with(&att);
+        let oh_key = sensitive_path_key(oh, case_insensitive);
+        if sensitive_key_has_prefix(&target_key, &oh_key) {
+            let base = oh_key.trim_end_matches('/');
+            let wt = format!("{base}/worktrees");
+            let att = format!("{base}/attachments");
+            let in_safe_orbit_subdir = sensitive_key_has_prefix(&target_key, &wt)
+                || sensitive_key_has_prefix(&target_key, &att);
             if !in_safe_orbit_subdir {
                 return true;
             }
         }
     }
-    if let Some(name) = canonical.file_name().and_then(|s| s.to_str()) {
-        let lower_name = name.to_ascii_lowercase();
-        if is_sensitive_secret_filename(&lower_name) {
-            return true;
-        }
-    }
-    false
+    let file_name = target_key.rsplit('/').next().unwrap_or_default();
+    !file_name.is_empty() && is_sensitive_secret_filename(&file_name.to_ascii_lowercase())
 }
 
 /// Verify that `canonical_target` belongs to the exact same Git repository (identical
@@ -858,10 +915,10 @@ fn is_same_repo_worktree_file(
     worktree_roots: &ManagedWorktreeRoots,
     home: Option<&Path>,
 ) -> bool {
-    let Ok(raw_canon_cwd) = std::fs::canonicalize(canonical_cwd) else {
+    let Ok(raw_canon_cwd) = crate::platform::canonicalize_clean(canonical_cwd) else {
         return false;
     };
-    let Ok(raw_canon_target) = std::fs::canonicalize(canonical_target) else {
+    let Ok(raw_canon_target) = crate::platform::canonicalize_clean(canonical_target) else {
         return false;
     };
     if is_sensitive_read_only_path(&raw_canon_target, home) {
@@ -876,7 +933,7 @@ fn is_same_repo_worktree_file(
         return false;
     }
     for wt_root in worktree_roots.all_roots() {
-        let Ok(canon_wt_root) = std::fs::canonicalize(wt_root) else {
+        let Ok(canon_wt_root) = crate::platform::canonicalize_clean(wt_root) else {
             continue;
         };
         if !raw_canon_target.starts_with(&canon_wt_root) {
@@ -2995,6 +3052,106 @@ pub async fn reverse_apply_file_edit_diffs_filtered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensitive_read_only_path_blocks_windows_verbatim_and_case_variants() {
+        let home = Path::new(r"C:\Users\alice");
+        let orbit_home = Path::new(r"\\?\C:\Users\alice\.orbit");
+        let blocked = [
+            r"\\?\C:\Users\alice\.ssh\id_rsa",
+            r"c:\users\alice\.orbit\pairing-secret",
+            r"\\?\C:\USERS\ALICE\.AWS\config",
+            r"c:/users/alice/.config/GH/hosts.yml",
+            r"C:\Users\alice\.orbit\orbit.db",
+            r"\\?\c:\users\alice\.orbit",
+        ];
+        for raw in blocked {
+            assert!(
+                is_sensitive_read_only_path_with(
+                    Path::new(raw),
+                    Some(home),
+                    Some(orbit_home),
+                    true
+                ),
+                "{raw} must be blocked"
+            );
+        }
+        let allowed = [
+            r"\\?\C:\Users\alice\.orbit\worktrees\wt1\src\main.rs",
+            r"c:\users\alice\.orbit\attachments\a.png",
+            r"C:\Users\alice\code\orbit\README.md",
+            r"C:\Users\alice\.sshconfig-notes.txt",
+        ];
+        for raw in allowed {
+            assert!(
+                !is_sensitive_read_only_path_with(
+                    Path::new(raw),
+                    Some(home),
+                    Some(orbit_home),
+                    true
+                ),
+                "{raw} must stay readable"
+            );
+        }
+        // POSIX keeps case-sensitive semantics.
+        let unix_home = Path::new("/home/alice");
+        assert!(is_sensitive_read_only_path_with(
+            Path::new("/home/alice/.ssh/config"),
+            Some(unix_home),
+            Some(Path::new("/home/alice/.orbit")),
+            false
+        ));
+        assert!(!is_sensitive_read_only_path_with(
+            Path::new("/home/alice/.SSH-notes/readme.md"),
+            Some(unix_home),
+            Some(Path::new("/home/alice/.orbit")),
+            false
+        ));
+        assert!(is_sensitive_read_only_path_with(
+            Path::new("/etc/shadow"),
+            None,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn parse_nul_separated_git_paths_preserves_special_filenames() {
+        let raw =
+            "src/a b.rs\0docs/\u{4e2d}\u{6587}.md\0weird\\back\"quote.txt\0line\nbreak.txt\0\0";
+        let parsed = parse_nul_separated_git_paths(raw.as_bytes(), 10);
+        assert_eq!(
+            parsed,
+            vec![
+                "src/a b.rs".to_string(),
+                "docs/\u{4e2d}\u{6587}.md".to_string(),
+                "weird\\back\"quote.txt".to_string(),
+                "line\nbreak.txt".to_string(),
+            ]
+        );
+        assert_eq!(parse_nul_separated_git_paths(raw.as_bytes(), 1).len(), 1);
+        assert!(parse_nul_separated_git_paths(b"", 5).is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_workspace_files_returns_unquoted_unicode_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok = tokio::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return; // git unavailable in this environment
+        }
+        std::fs::write(dir.path().join("\u{4e2d}\u{6587} file.txt"), b"x").expect("write");
+        let files = list_workspace_files(dir.path(), 50).await;
+        assert!(
+            files.iter().any(|f| f == "\u{4e2d}\u{6587} file.txt"),
+            "unexpected listing: {files:?}"
+        );
+    }
 
     #[tokio::test]
     async fn read_workspace_file_handles_text_image_binary_and_truncation() {

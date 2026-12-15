@@ -353,7 +353,8 @@ impl AgentOrchestrator {
                 .map(|cwd| cwd.join(&dir))
                 .unwrap_or(dir)
         };
-        std::fs::canonicalize(&abs).unwrap_or(abs)
+        crate::platform::canonicalize_clean(&abs)
+            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(&abs))
     }
 
     /// Resolve a Unix Domain Socket path guaranteed to fit within platform `sun_path` limits

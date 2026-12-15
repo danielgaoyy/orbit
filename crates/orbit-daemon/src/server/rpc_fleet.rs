@@ -73,6 +73,9 @@ fn spawn_account_slot_mutation<
             .map_err(|e| e.to_string());
         match outcome {
             Ok(()) => {
+                rt.side_sessions
+                    .invalidate_account_workers(None, None)
+                    .await;
                 let _ = rt
                     .orchestrator
                     .broadcast_tx

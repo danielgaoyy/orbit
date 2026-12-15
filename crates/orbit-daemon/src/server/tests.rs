@@ -715,15 +715,112 @@ mod self_upgrade_tests {
         let exe = Path::new(r"C:\Users\O'Connor\.local\bin\orbit.exe");
         let default_script = build_windows_self_upgrade_ps_script(exe, None, 17890, false);
         assert!(default_script.starts_with("Start-Sleep -Milliseconds 400; "));
-        assert!(default_script.contains(r"'C:\Users\O''Connor\.local\bin\orbit.exe'"));
-        assert!(default_script.contains("@('daemon', 'up', '--port', '17890')"));
-        assert!(!default_script.contains("'relay', 'up'"));
+        // cmd line embedded as a PowerShell single-quoted literal (`'` doubled).
+        assert!(default_script.contains(
+            r#"'/d /s /c ""C:\Users\O''Connor\.local\bin\orbit.exe" daemon up --port 17890 >nul 2>&1"'"#
+        ));
+        assert!(!default_script.contains("relay up"));
+        assert!(!default_script.contains("*>$null"));
 
         let custom_home = Path::new(r"C:\Orbit's Home");
         let full_script = build_windows_self_upgrade_ps_script(exe, Some(custom_home), 0, true);
-        assert!(full_script.contains(r"'--home', 'C:\Orbit''s Home', 'daemon', 'up'"));
-        assert!(!full_script.contains("'--port'"));
-        assert!(full_script.contains(r"'--home', 'C:\Orbit''s Home', 'relay', 'up'"));
+        assert!(full_script.contains(r#"--home "C:\Orbit''s Home" daemon up >nul 2>&1"#));
+        assert!(!full_script.contains("--port"));
+        assert!(full_script.contains(r#"--home "C:\Orbit''s Home" relay up >nul 2>&1"#));
+        assert!(full_script.contains("if ($__orbitProc.ExitCode -ne 0) { break }"));
+    }
+
+    #[test]
+    fn windows_self_upgrade_script_passes_live_listen_and_appends_daemon_log_without_relay_argv() {
+        let exe = Path::new(r"C:\Program Files\Orbit Runtime\orbit.exe");
+        let log = Path::new(r"C:\Users\alice\.orbit\logs\daemon.log");
+        let script =
+            build_windows_self_upgrade_ps_script_with_opts(&WindowsSelfUpgradeScriptOpts {
+                install_path: exe,
+                custom_home: None,
+                listen_addr: Some("0.0.0.0:6870".parse().expect("addr")),
+                port: 6870,
+                restart_relay: true,
+                log_path: Some(log),
+            });
+        assert!(script.contains(
+            r#"daemon up --listen 0.0.0.0:6870 >> "C:\Users\alice\.orbit\logs\daemon.log" 2>&1"#
+        ));
+        assert!(!script.contains("--port"));
+        assert!(script.contains(r#"relay up >> "C:\Users\alice\.orbit\logs\daemon.log" 2>&1"#));
+        assert!(!script.contains("--relay"));
+        assert!(!script.contains("$null"));
+        // The script round-trips through -EncodedCommand without quoting hazards.
+        let encoded = crate::platform::encode_powershell_command(&script);
+        assert!(
+            encoded
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        );
+    }
+
+    #[test]
+    fn self_upgrade_install_path_respects_service_and_stable_runtime() {
+        let home = Path::new(r"C:\Users\alice");
+        let stable = home.join(".local").join("bin").join("orbit.exe");
+        // Interactive Windows user running the NSIS bundle exe -> stable user runtime.
+        assert_eq!(
+            resolve_self_upgrade_install_path(
+                home,
+                Some(Path::new(r"C:\Users\alice\AppData\Local\Orbit\orbit.exe")),
+                true,
+                false
+            ),
+            stable
+        );
+        // Already in the stable runtime -> unchanged.
+        assert_eq!(
+            resolve_self_upgrade_install_path(home, Some(&stable), true, true),
+            stable
+        );
+        // LocalService with a managed runtime exe -> upgrade that exe in place.
+        let svc_home = Path::new(r"C:\Windows\ServiceProfiles\LocalService");
+        let managed = Path::new(r"C:\ProgramData\OrbitRuntime\orbit.exe");
+        assert_eq!(
+            resolve_self_upgrade_install_path(svc_home, Some(managed), true, true),
+            managed.to_path_buf()
+        );
+        // Temp-dir executables are never upgraded in place.
+        assert_eq!(
+            resolve_self_upgrade_install_path(
+                svc_home,
+                Some(Path::new(r"C:\Windows\Temp\orbit.exe")),
+                true,
+                true
+            ),
+            svc_home.join(".local").join("bin").join("orbit.exe")
+        );
+        // Unix is unchanged.
+        assert_eq!(
+            resolve_self_upgrade_install_path(
+                Path::new("/home/alice"),
+                Some(Path::new("/opt/orbit/orbit")),
+                false,
+                true
+            ),
+            PathBuf::from("/home/alice/.local/bin/orbit")
+        );
+        assert!(crate::platform::is_windows_service_profile(
+            Some(r"C:\Windows\ServiceProfiles\LocalService"),
+            Some("LOCAL SERVICE")
+        ));
+        assert!(crate::platform::is_windows_service_profile(
+            Some(r"C:\Windows\system32\config\systemprofile"),
+            None
+        ));
+        assert!(crate::platform::is_windows_service_profile(
+            None,
+            Some("DESKTOP-1$")
+        ));
+        assert!(!crate::platform::is_windows_service_profile(
+            Some(r"C:\Users\alice"),
+            Some("alice")
+        ));
     }
 
     #[tokio::test]
@@ -4083,5 +4180,171 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
 
         let _ = ws.close(None).await;
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn authorize_internal_control_accepts_mcp_bearer_or_pairing_header_only() {
+        use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+        let mcp = "mcp-token-0123456789abcdef0123456789abcdef";
+        let secret = "pairing-secret-0123456789abcdef0123456789ab";
+        let mut h = HeaderMap::new();
+        assert!(!authorize_internal_control(&h, mcp, Some(secret)));
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {mcp}")).expect("hdr"),
+        );
+        assert!(authorize_internal_control(&h, mcp, None));
+        let mut h = HeaderMap::new();
+        h.insert(
+            PAIRING_SECRET_HEADER,
+            HeaderValue::from_str(secret).expect("hdr"),
+        );
+        assert!(authorize_internal_control(&h, mcp, Some(secret)));
+        // Pairing header without a configured secret, empty secrets, or wrong values fail closed.
+        assert!(!authorize_internal_control(&h, mcp, None));
+        assert!(!authorize_internal_control(&h, mcp, Some("")));
+        let mut wrong = HeaderMap::new();
+        wrong.insert(PAIRING_SECRET_HEADER, HeaderValue::from_static("nope"));
+        assert!(!authorize_internal_control(&wrong, mcp, Some(secret)));
+        // Duplicated pairing headers are rejected.
+        let mut dup = HeaderMap::new();
+        dup.append(
+            PAIRING_SECRET_HEADER,
+            HeaderValue::from_str(secret).expect("hdr"),
+        );
+        dup.append(
+            PAIRING_SECRET_HEADER,
+            HeaderValue::from_str(secret).expect("hdr"),
+        );
+        assert!(!authorize_internal_control(&dup, mcp, Some(secret)));
+        // Bearer pairing secret is NOT accepted as an mcp token substitute.
+        let mut bearer_secret = HeaderMap::new();
+        bearer_secret.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {secret}")).expect("hdr"),
+        );
+        assert!(!authorize_internal_control(
+            &bearer_secret,
+            mcp,
+            Some(secret)
+        ));
+        assert!(!authorize_internal_control(&HeaderMap::new(), "", None));
+    }
+
+    #[tokio::test]
+    async fn internal_shutdown_rpc_requires_auth_and_fires_graceful_trigger() {
+        let home = std::env::temp_dir().join(format!("orbit_internal_shutdown_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let (addr, runtime) = spawn_embedded_daemon(home.clone(), None)
+            .await
+            .expect("spawn daemon");
+        let url = format!("http://{addr}/internal/shutdown");
+        let client = reqwest::Client::new();
+
+        let resp = client.post(&url).send().await.expect("post unauth");
+        assert_eq!(resp.status().as_u16(), 401);
+        let resp = client
+            .post(&url)
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .expect("post wrong");
+        assert_eq!(resp.status().as_u16(), 401);
+        let resp = client
+            .post(&url)
+            .bearer_auth(&runtime.mcp_token)
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .expect("post evil origin");
+        assert_eq!(resp.status().as_u16(), 401);
+        assert!(!runtime.graceful_shutdown.is_triggered());
+
+        let resp = client
+            .post(&url)
+            .header(PAIRING_SECRET_HEADER, runtime.pairing_secret.as_str())
+            .send()
+            .await
+            .expect("post pairing secret");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({ "ok": true, "shutting_down": true })
+        );
+        assert!(runtime.graceful_shutdown.is_triggered());
+        tokio::time::timeout(Duration::from_secs(1), runtime.graceful_shutdown.wait())
+            .await
+            .expect("trigger latch resolves after firing");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn internal_shutdown_rpc_runs_full_graceful_daemon_shutdown() {
+        let home = std::env::temp_dir().join(format!("orbit_graceful_rpc_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let config = DaemonConfig {
+            home_dir: home.clone(),
+            listen_addr: "127.0.0.1:0".parse().expect("addr"),
+            relay_url: None,
+        };
+        // Caller-provided shutdown future never fires: only the RPC can stop the daemon.
+        let daemon = tokio::spawn(run_daemon_until(config, None, std::future::pending()));
+        let mut addr = None;
+        for _ in 0..200 {
+            if let Some(a) = read_live_daemon_addr(&home) {
+                addr = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let addr = addr.expect("daemon publishes daemon.addr");
+        let mcp_token = std::fs::read_to_string(home.join("mcp-token")).expect("mcp token");
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/internal/shutdown"))
+            .bearer_auth(mcp_token.trim())
+            .send()
+            .await
+            .expect("post shutdown");
+        assert_eq!(resp.status().as_u16(), 200);
+        let result = tokio::time::timeout(Duration::from_secs(20), daemon)
+            .await
+            .expect("daemon exits after graceful shutdown RPC")
+            .expect("join daemon task");
+        assert!(
+            result.is_ok(),
+            "graceful shutdown returned error: {result:?}"
+        );
+        // Instance lock guard dropped -> pid file removed by the graceful path.
+        assert!(!home.join(DAEMON_PID_FILENAME).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn if_addrs_lan_filter_keeps_lan_and_tailscale_across_platform_iface_names() {
+        use crate::server::runtime::collect_lan_ipv4s_from_interfaces;
+        use std::net::Ipv4Addr;
+        let ifaces: Vec<(&str, Ipv4Addr)> = vec![
+            ("lo", Ipv4Addr::new(127, 0, 0, 1)),
+            ("Loopback Pseudo-Interface 1", Ipv4Addr::new(127, 0, 0, 1)),
+            ("Ethernet", Ipv4Addr::new(192, 168, 1, 20)),
+            ("Wi-Fi", Ipv4Addr::new(10, 0, 0, 7)),
+            ("Tailscale", Ipv4Addr::new(100, 101, 102, 103)),
+            ("vEthernet (WSL)", Ipv4Addr::new(172, 25, 160, 1)),
+            ("docker0", Ipv4Addr::new(172, 17, 0, 1)),
+            ("Ethernet 2", Ipv4Addr::new(169, 254, 3, 4)),
+            ("mihomo", Ipv4Addr::new(198, 18, 0, 1)),
+            ("Wi-Fi", Ipv4Addr::new(10, 0, 0, 7)),
+        ];
+        assert_eq!(
+            collect_lan_ipv4s_from_interfaces(ifaces),
+            vec!["192.168.1.20", "10.0.0.7", "100.101.102.103"]
+        );
+        // Live enumeration never panics and never yields loopback endpoints when LAN IPs exist.
+        let live = discover_lan_ws_endpoints(6868);
+        assert!(!live.is_empty());
+        if live.len() > 1 {
+            assert!(live.iter().all(|e| !e.contains("127.0.0.1")));
+        }
     }
 }

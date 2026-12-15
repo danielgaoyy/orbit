@@ -186,17 +186,15 @@ pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
     {
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 32 {
+            crate::platform::harden_private_file_best_effort(&token_path);
             return Ok(trimmed);
         }
     }
     std::fs::create_dir_all(home_dir)?;
     let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    std::fs::write(&token_path, &generated)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-    }
+    // Temp file + 0600 / protected Windows DACL + atomic rename: no world-readable window and
+    // never writes through a pre-planted symlink / junction.
+    crate::platform::write_private_file_atomic(&token_path, generated.as_bytes())?;
     Ok(generated)
 }
 

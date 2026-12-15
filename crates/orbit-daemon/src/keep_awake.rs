@@ -12,16 +12,18 @@
 //!   with a piped stdin handle so closing stdin (or daemon `SIGKILL`) cleanly sends EOF to `cat`
 //!   and lets `systemd-inhibit` release the lock and exit with zero orphaned child processes,
 //!   with graceful no-op fallback on headless/non-systemd hosts.
-//! - **Windows**: spawns a hidden `powershell.exe` / `pwsh.exe` helper with piped stdin that calls
-//!   `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` and blocks on
-//!   `[Console]::In.ReadLine()`, so closing stdin (or daemon termination) automatically clears the
-//!   execution state and exits cleanly with zero Rust `unsafe` code.
+//! - **Windows**: in-process `keepawake` (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`)
+//!   pinned to a dedicated lightweight OS thread so the per-thread execution state is set and
+//!   cleared on the exact same thread — zero subprocesses, zero `powershell.exe` / `csc.exe`
+//!   invocations, works cleanly under WDAC / AppLocker / Constrained Language Mode.
 //! - **Other**: clean no-op stub behind the `SleepInhibitorBackend` trait.
 
 use std::collections::HashMap;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -204,9 +206,90 @@ pub trait SleepInhibitorBackend: Send + Sync + 'static {
     fn acquire(&self) -> std::io::Result<Option<KeepAwakeGuard>>;
 }
 
+/// Thread-pinned in-process sleep inhibitor handle.
+///
+/// Windows `SetThreadExecutionState` is per-thread, so acquiring and releasing on different
+/// Tokio blocking worker threads would leak the execution state. Spawning a lightweight
+/// dedicated OS thread that holds the RAII resource until dropped guarantees both calls run
+/// on the exact same thread with zero subprocesses.
+#[cfg(any(target_os = "windows", test))]
+struct ThreadPinnedInhibitorHandle {
+    stop_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ThreadPinnedInhibitorHandle {
+    fn spawn<R, F>(thread_name: &str, acquire: F) -> std::io::Result<Self>
+    where
+        R: 'static,
+        F: FnOnce() -> std::io::Result<R> + Send + 'static,
+    {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let alive = Arc::new(AtomicBool::new(false));
+        let alive_bg = Arc::clone(&alive);
+
+        let join = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let resource = match acquire() {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                alive_bg.store(true, Ordering::Release);
+                let _ = ready_tx.send(Ok(()));
+                // Park until the handle is dropped, then drop `resource` on THIS exact thread.
+                let _ = stop_rx.recv();
+                drop(resource);
+                alive_bg.store(false, Ordering::Release);
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+                alive,
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(std::io::Error::other(
+                    "keep-awake worker thread terminated before acquiring assertion",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl InhibitorHandle for ThreadPinnedInhibitorHandle {
+    fn is_alive(&mut self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for ThreadPinnedInhibitorHandle {
+    fn drop(&mut self) {
+        drop(self.stop_tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
 /// Default cross-platform OS sleep-inhibitor backend using safe native OS helpers.
 pub struct OsSleepInhibitorBackend {
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     binary: Option<PathBuf>,
 }
 
@@ -230,23 +313,7 @@ impl OsSleepInhibitorBackend {
             });
             Self { binary }
         }
-        #[cfg(target_os = "windows")]
-        {
-            let binary = find_in_path("powershell.exe")
-                .or_else(|| find_in_path("pwsh.exe"))
-                .or_else(|| {
-                    std::env::var_os("SystemRoot").and_then(|root| {
-                        let fallback = PathBuf::from(root)
-                            .join("System32")
-                            .join("WindowsPowerShell")
-                            .join("v1.0")
-                            .join("powershell.exe");
-                        fallback.is_file().then_some(fallback)
-                    })
-                });
-            Self { binary }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             Self {}
         }
@@ -279,11 +346,7 @@ impl SleepInhibitorBackend for OsSleepInhibitorBackend {
         }
         #[cfg(target_os = "windows")]
         {
-            if self.binary.is_some() {
-                "windows-powershell"
-            } else {
-                "noop"
-            }
+            "windows-execution-state"
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
@@ -331,36 +394,13 @@ impl SleepInhibitorBackend for OsSleepInhibitorBackend {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            let Some(ref bin) = self.binary else {
-                return Ok(None);
-            };
-            // Pure safe Rust: delegates `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
-            // to a hidden PowerShell helper that blocks until stdin closes (EOF on guard drop or
-            // daemon crash), then clears the assertion cleanly.
-            const PS_KEEP_AWAKE_SCRIPT: &str = concat!(
-                "$sig = '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);';",
-                "$t = Add-Type -MemberDefinition $sig -Name 'OrbitKeepAwake' -Namespace 'Orbit' -PassThru;",
-                "$null = $t::SetThreadExecutionState(2147483649);",
-                "try { [Console]::In.ReadLine() | Out-Null } finally { $null = $t::SetThreadExecutionState(2147483648) }"
-            );
-            let child = Command::new(bin)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    PS_KEEP_AWAKE_SCRIPT,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(crate::platform::WIN_CREATE_NO_WINDOW)
-                .spawn()?;
-            Ok(Some(KeepAwakeGuard::new(Box::new(
-                ProcessInhibitorHandle::new(child),
-            ))))
+            let handle = ThreadPinnedInhibitorHandle::spawn("orbit-keep-awake", || {
+                keepawake::Builder::default()
+                    .idle(true)
+                    .create()
+                    .map_err(|err| std::io::Error::other(err.to_string()))
+            })?;
+            Ok(Some(KeepAwakeGuard::new(Box::new(handle))))
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
@@ -369,7 +409,7 @@ impl SleepInhibitorBackend for OsSleepInhibitorBackend {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -1500,5 +1540,47 @@ mod tests {
         assert!(!mgr.status().active);
         assert_eq!(mgr.status().active_agents, 0);
         assert_eq!(backend.releases(), 1);
+    }
+
+    #[test]
+    fn thread_pinned_inhibitor_acquires_and_drops_on_same_os_thread() {
+        let acquired_tid = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+        let dropped_tid = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+        let acq_bg = Arc::clone(&acquired_tid);
+        let drop_bg = Arc::clone(&dropped_tid);
+
+        struct SameThreadGuard {
+            dropped_tid: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+        impl Drop for SameThreadGuard {
+            fn drop(&mut self) {
+                *self.dropped_tid.lock().expect("lock") = Some(std::thread::current().id());
+            }
+        }
+
+        let mut handle = ThreadPinnedInhibitorHandle::spawn("test-keep-awake", move || {
+            *acq_bg.lock().expect("lock") = Some(std::thread::current().id());
+            Ok(SameThreadGuard {
+                dropped_tid: drop_bg,
+            })
+        })
+        .expect("spawn thread-pinned inhibitor");
+
+        assert!(handle.is_alive());
+        assert_ne!(
+            *acquired_tid.lock().expect("lock"),
+            Some(std::thread::current().id())
+        );
+        drop(handle);
+        assert_eq!(
+            *acquired_tid.lock().expect("lock"),
+            *dropped_tid.lock().expect("lock"),
+            "Windows SetThreadExecutionState resource MUST be dropped on the acquiring thread"
+        );
+
+        let err = ThreadPinnedInhibitorHandle::spawn::<(), _>("test-keep-awake-err", || {
+            Err(std::io::Error::other("simulated power api failure"))
+        });
+        assert!(err.is_err());
     }
 }

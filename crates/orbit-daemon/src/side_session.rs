@@ -65,10 +65,29 @@ impl SideReadOnlyPolicy for GuardianSideReadOnlyPolicy {
     }
 }
 
+fn normalize_account_slot_id(slot_id: Option<&str>) -> Option<String> {
+    slot_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)
+        .map(ToOwned::to_owned)
+}
+
+fn sorted_env_pairs(env: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> =
+        env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    pairs.sort();
+    pairs
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WarmWorkerKey {
     provider: ProviderKind,
     acp_agent_id: Option<String>,
+    /// Normalized active account slot ID (`None` for the default OS account, `Some(id)` for an
+    /// isolated slot), guaranteeing `/btw` workers never cross-contaminate credentials.
+    account_slot_id: Option<String>,
+    /// Deterministic sorted snapshot of `slot_env_for` overrides for this worker.
+    account_env: Vec<(String, String)>,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
@@ -78,6 +97,9 @@ struct WarmWorkerKey {
     /// unnecessarily churn warm OS-sandboxed workers.
     fallback_parent_mode: Option<SessionMode>,
 }
+
+/// Pool key for shared Codex `/btw` app-servers: strictly isolated by `(account_slot_id, exe)`.
+type CodexSidePoolKey = (Option<String>, PathBuf);
 
 struct WarmPoolEntry {
     worker_key: WarmWorkerKey,
@@ -194,7 +216,9 @@ pub struct SideSessionManager {
     orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
     spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    shared_codex: RwLock<Option<Arc<SharedCodexSideServer>>>,
+    /// Account-slot-isolated pool of warm Codex `app-server` multiplexers keyed by
+    /// `(normalized_account_slot_id, executable_path)`.
+    shared_codex: RwLock<HashMap<CodexSidePoolKey, Arc<SharedCodexSideServer>>>,
     shared_codex_init: AsyncMutex<()>,
     in_flight: AsyncMutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
 }
@@ -224,12 +248,93 @@ impl SideSessionManager {
             orch_config,
             sessions: AsyncMutex::new(HashMap::new()),
             spawn_locks: AsyncMutex::new(HashMap::new()),
-            shared_codex: RwLock::new(None),
+            shared_codex: RwLock::new(HashMap::new()),
             shared_codex_init: AsyncMutex::new(()),
             in_flight: AsyncMutex::new(HashMap::new()),
         });
         Self::spawn_idle_reaper(Arc::clone(&mgr));
+        Self::spawn_account_invalidation_listener(Arc::clone(&mgr));
         mgr
+    }
+
+    /// Listen for account login/logout/default-switch/failover broadcasts and promptly evict
+    /// affected warm `/btw` workers & pooled Codex side servers so credentials never go stale.
+    fn spawn_account_invalidation_listener(mgr: Arc<Self>) {
+        let mut rx = mgr.orchestrator.broadcast_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(crate::manager::DaemonBroadcast::AccountSlotsUpdated) => {
+                        mgr.invalidate_account_workers(None, None).await;
+                    }
+                    Ok(crate::manager::DaemonBroadcast::ConversationFailoverUpdated(state)) => {
+                        mgr.invalidate_account_workers(Some(state.provider), None)
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        mgr.invalidate_account_workers(None, None).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    /// Evict and cleanly shut down warm side workers and pooled Codex app-servers matching
+    /// `(provider, slot_id)`. Passing `None` acts as a wildcard.
+    pub async fn invalidate_account_workers(
+        &self,
+        provider: Option<ProviderKind>,
+        slot_id: Option<&str>,
+    ) {
+        let norm_slot = slot_id.map(|s| normalize_account_slot_id(Some(s)));
+        let mut evicted_workers: Vec<Arc<WarmSideSessionHandle>> = Vec::new();
+        {
+            let mut pool = self.sessions.lock().await;
+            let keys: Vec<String> = pool
+                .iter()
+                .filter(|(_, entry)| {
+                    let prov_match = provider.is_none_or(|p| entry.worker_key.provider == p);
+                    let slot_match = norm_slot
+                        .as_ref()
+                        .is_none_or(|s| entry.worker_key.account_slot_id == *s);
+                    prov_match && slot_match
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some(entry) = pool.remove(&k) {
+                    evicted_workers.push(entry.handle);
+                }
+            }
+        }
+        for handle in evicted_workers {
+            handle.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(handle) {
+                owned.shutdown().await;
+            }
+        }
+
+        if provider.is_none_or(|p| p == ProviderKind::Codex) {
+            let mut evicted_codex: Vec<Arc<SharedCodexSideServer>> = Vec::new();
+            {
+                let mut guard = self.shared_codex.write().await;
+                let keys: Vec<CodexSidePoolKey> = guard
+                    .keys()
+                    .filter(|(k_slot, _)| norm_slot.as_ref().is_none_or(|s| k_slot == s))
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    if let Some(srv) = guard.remove(&k) {
+                        evicted_codex.push(srv);
+                    }
+                }
+            }
+            for srv in evicted_codex {
+                srv.shutdown_now();
+            }
+        }
     }
 
     fn spawn_idle_reaper(mgr: Arc<Self>) {
@@ -264,21 +369,32 @@ impl SideSessionManager {
             }
         }
 
-        // Reap idle host-shared Codex side app-server when no Codex side sessions remain.
-        let has_codex = {
+        // Reap idle pooled Codex side app-servers per account slot when no live Codex side
+        // sessions remain for that slot.
+        let active_codex_slots: HashSet<Option<String>> = {
             let pool = self.sessions.lock().await;
             pool.values()
-                .any(|e| e.worker_key.provider == ProviderKind::Codex && e.handle.is_alive())
+                .filter(|e| e.worker_key.provider == ProviderKind::Codex && e.handle.is_alive())
+                .map(|e| e.worker_key.account_slot_id.clone())
+                .collect()
         };
-        if !has_codex {
-            let candidate = self.shared_codex.read().await.clone();
-            if let Some(srv) = candidate
-                && (!srv.is_alive() || srv.last_used_elapsed().await > IDLE_ACTIVE_TTL)
-            {
+        let candidates: Vec<(CodexSidePoolKey, Arc<SharedCodexSideServer>)> = {
+            let guard = self.shared_codex.read().await;
+            guard
+                .iter()
+                .filter(|((slot_id, _), _)| !active_codex_slots.contains(slot_id))
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for (pool_key, srv) in candidates {
+            if !srv.is_alive() || srv.last_used_elapsed().await > IDLE_ACTIVE_TTL {
                 let mut guard = self.shared_codex.write().await;
-                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &srv)) {
+                if guard
+                    .get(&pool_key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &srv))
+                {
+                    guard.remove(&pool_key);
                     srv.shutdown_now();
-                    *guard = None;
                 }
             }
         }
@@ -406,6 +522,33 @@ impl SideSessionManager {
             thread_key,
         );
 
+        // Resolve active account slot ID + isolated env overrides from parent agent or provider
+        // default so `/btw` side sessions inherit the exact account slot cleanly.
+        let (account_slot_id, account_env) =
+            if let Some(mgr) = self.orchestrator.account_slots().await {
+                let inherited = if same_provider_as_parent {
+                    parent
+                        .as_ref()
+                        .and_then(|p| p.account_slot_id())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                };
+                let raw_slot = match inherited {
+                    Some(s) => Some(s),
+                    None => mgr.default_slot_for(effective_provider).await,
+                };
+                let norm_slot = normalize_account_slot_id(raw_slot.as_deref());
+                let slot_env = if let Some(ref sid) = norm_slot {
+                    mgr.slot_env_for(effective_provider, sid).await
+                } else {
+                    HashMap::new()
+                };
+                (norm_slot, slot_env)
+            } else {
+                (None, HashMap::new())
+            };
+
         ResolvedSideTarget {
             scope_key,
             parent,
@@ -414,6 +557,8 @@ impl SideSessionManager {
             extra_dirs,
             provider: effective_provider,
             acp_agent_id: effective_acp,
+            account_slot_id,
+            account_env,
             model: effective_model,
             effort: effective_effort,
             fast_mode: effective_fast_mode,
@@ -423,13 +568,19 @@ impl SideSessionManager {
 
     async fn get_or_spawn_codex_server(
         &self,
+        account_slot_id: Option<&str>,
         executable: &Path,
         cwd: &Path,
+        _account_env: &HashMap<String, String>,
     ) -> Result<Arc<SharedCodexSideServer>, String> {
+        let pool_key: CodexSidePoolKey = (
+            normalize_account_slot_id(account_slot_id),
+            executable.to_path_buf(),
+        );
         // Fast path: concurrent readers never block on `shared_codex_init`.
         {
             let guard = self.shared_codex.read().await;
-            if let Some(ref existing) = *guard
+            if let Some(existing) = guard.get(&pool_key)
                 && existing.is_alive()
             {
                 return Ok(Arc::clone(existing));
@@ -439,14 +590,19 @@ impl SideSessionManager {
         let _init_guard = self.shared_codex_init.lock().await;
         {
             let guard = self.shared_codex.read().await;
-            if let Some(ref existing) = *guard
+            if let Some(existing) = guard.get(&pool_key)
                 && existing.is_alive()
             {
                 return Ok(Arc::clone(existing));
             }
         }
+        // Integration hookup: once `orbit-providers::side_session::SharedCodexSideServer::spawn_with_env`
+        // accepts `_account_env`, swap `spawn(executable, cwd)` -> `spawn_with_env(executable, cwd, _account_env)`.
         let fresh = Arc::new(SharedCodexSideServer::spawn(executable, cwd).await?);
-        *self.shared_codex.write().await = Some(Arc::clone(&fresh));
+        self.shared_codex
+            .write()
+            .await
+            .insert(pool_key, Arc::clone(&fresh));
         Ok(fresh)
     }
 
@@ -487,7 +643,8 @@ impl SideSessionManager {
         })
         .to_string();
 
-        let abs_dir = std::fs::canonicalize(&runtime_dir).unwrap_or(runtime_dir);
+        let abs_dir = crate::platform::canonicalize_clean(&runtime_dir)
+            .unwrap_or_else(|_| crate::platform::strip_windows_verbatim_prefix(&runtime_dir));
         let path = abs_dir.join(format!("claude-side-mcp-{}.json", Uuid::new_v4().simple()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -519,6 +676,9 @@ impl SideSessionManager {
             self.side_mcp_tokens.revoke(&scoped_token);
             return None;
         }
+        drop(file);
+        #[cfg(windows)]
+        let _ = crate::platform::harden_private_file_logged(&path);
         Some((path, scoped_token))
     }
 
@@ -582,6 +742,8 @@ impl SideSessionManager {
         let key = WarmWorkerKey {
             provider: target.provider,
             acp_agent_id: target.acp_agent_id.clone(),
+            account_slot_id: target.account_slot_id.clone(),
+            account_env: sorted_env_pairs(&target.account_env),
             model: target.model.clone(),
             effort: target.effort,
             fast_mode: target.fast_mode,
@@ -672,7 +834,12 @@ impl SideSessionManager {
 
         let codex_srv = if target.provider == ProviderKind::Codex {
             match self
-                .get_or_spawn_codex_server(&executable, &target.cwd_path)
+                .get_or_spawn_codex_server(
+                    target.account_slot_id.as_deref(),
+                    &executable,
+                    &target.cwd_path,
+                    &target.account_env,
+                )
                 .await
             {
                 Ok(srv) => Some(srv),
@@ -1495,7 +1662,7 @@ impl SideSessionManager {
                 owned.shutdown().await;
             }
         }
-        if let Some(srv) = self.shared_codex.write().await.take() {
+        for (_, srv) in self.shared_codex.write().await.drain() {
             srv.shutdown_now();
         }
     }
@@ -1509,6 +1676,8 @@ struct ResolvedSideTarget {
     extra_dirs: Vec<PathBuf>,
     provider: ProviderKind,
     acp_agent_id: Option<String>,
+    account_slot_id: Option<String>,
+    account_env: HashMap<String, String>,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
     fast_mode: bool,
@@ -1564,5 +1733,44 @@ mod tests {
         assert_eq!(steps[0].status, SideQuestionStepStatus::Completed);
         assert_eq!(steps[1].status, SideQuestionStepStatus::Blocked);
         assert_eq!(steps[2].status, SideQuestionStepStatus::Failed);
+    }
+
+    #[test]
+    fn warm_worker_key_isolates_account_slots_and_env_overrides() {
+        assert_eq!(normalize_account_slot_id(None), None);
+        assert_eq!(normalize_account_slot_id(Some("")), None);
+        assert_eq!(
+            normalize_account_slot_id(Some(orbit_protocol::DEFAULT_ACCOUNT_SLOT_ID)),
+            None
+        );
+        assert_eq!(
+            normalize_account_slot_id(Some("  slot_work  ")),
+            Some("slot_work".to_string())
+        );
+
+        let mut env_a = HashMap::new();
+        env_a.insert("CODEX_HOME".to_string(), "/orbit/slots/a".to_string());
+        let mut env_b = HashMap::new();
+        env_b.insert("CODEX_HOME".to_string(), "/orbit/slots/b".to_string());
+
+        let base = WarmWorkerKey {
+            provider: ProviderKind::Codex,
+            acp_agent_id: None,
+            account_slot_id: Some("slot_a".to_string()),
+            account_env: sorted_env_pairs(&env_a),
+            model: Some("gpt-5".to_string()),
+            effort: None,
+            fast_mode: false,
+            cwd: PathBuf::from("/repo"),
+            sandbox_tier: orbit_shim::sandbox::SideSandboxTier::None,
+            fallback_parent_mode: Some(SessionMode::Default),
+        };
+        let mut diff_slot = base.clone();
+        diff_slot.account_slot_id = Some("slot_b".to_string());
+        assert_ne!(base, diff_slot);
+
+        let mut diff_env = base.clone();
+        diff_env.account_env = sorted_env_pairs(&env_b);
+        assert_ne!(base, diff_env);
     }
 }

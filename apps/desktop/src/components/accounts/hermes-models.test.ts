@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ProviderAccountSlot } from "../../lib/ipc/types.ts";
+import type {
+  ProviderAccountSlot,
+  ProviderMultiAccountCapability,
+} from "../../lib/ipc/types.ts";
 import {
   formatHermesModelDisplay,
   formatHermesSourceLabel,
@@ -9,6 +12,7 @@ import {
   hermesSources,
   isHermesAccountSlot,
   parseHermesSlotId,
+  resolveHermesLoginMethods,
 } from "./hermes-models.ts";
 
 test("Hermes groups model IDs by source without rewriting the selection", () => {
@@ -153,4 +157,75 @@ test("Hermes account slots parse, filter, and group by pool with priority orderi
   );
   assert.equal(groups[1].pool, "openrouter");
   assert.equal(groups[1].credentials[0].slot_id, "hermes:openrouter:99aa11");
+});
+
+test("resolveHermesLoginMethods prefers daemon-discovered Hermes methods including Gemini & custom endpoints", () => {
+  const caps: ProviderMultiAccountCapability[] = [
+    {
+      provider: "acp",
+      supported: true,
+      max_slots: 0,
+      isolation_kind: "env_dir",
+      reason: null,
+      alternatives: [],
+      login_methods: [
+        {
+          id: "google-ai-ultra",
+          label: "Google AI Ultra plan",
+          isolation_kind: "env_dir",
+          accepts_code_input: true,
+          requires_plugin: "google",
+        },
+        {
+          id: "xai-oauth",
+          label: "xAI Grok OAuth (SuperGrok / Premium+)",
+          isolation_kind: "env_dir",
+          accepts_code_input: false,
+        },
+        {
+          id: "custom:lumina",
+          label: "LUMINA Opus 5.5",
+          isolation_kind: "api_key",
+          accepts_code_input: true,
+          is_custom: true,
+        },
+        {
+          id: "myproxy",
+          label: "My Proxy",
+          isolation_kind: "api_key",
+          accepts_code_input: true,
+          is_custom: true,
+        },
+        {
+          id: "gemini",
+          label: "Gemini API key",
+          isolation_kind: "api_key",
+          accepts_code_input: true,
+          requires_plugin: "google",
+        },
+      ],
+    },
+  ];
+  const resolved = resolveHermesLoginMethods(caps);
+  assert.equal(resolved.length, 5);
+  assert.equal(resolved[0].id, "google-ai-ultra");
+  assert.equal(resolved[0].key, false);
+  assert.equal(resolved[0].shortName, "Gemini");
+  assert.equal(resolved[0].requiresPlugin, "google");
+  assert.equal(resolved[1].shortName, "Grok");
+  assert.equal(resolved[2].isCustom, true);
+  assert.equal(resolved[2].shortName, "lumina");
+  assert.equal(resolved[3].isCustom, true);
+  assert.equal(resolved[4].id, "gemini");
+  assert.equal(resolved[4].key, true);
+
+  assert.equal(
+    formatHermesModelDisplay(
+      { id: "google-ai-ultra:gemini-4-neon", label: "Google AI Ultra plan · gemini-4-neon" },
+      resolved,
+    ).shortSource,
+    "Gemini",
+  );
+  assert.equal(formatHermesSourceLabel("custom:lumina", false, resolved), "LUMINA Opus 5.5");
+  assert.equal(formatHermesSourceLabel("custom:myproxy", false, resolved), "My Proxy");
 });

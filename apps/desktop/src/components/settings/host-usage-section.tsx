@@ -5,6 +5,7 @@ import { HermesCredentialsSection } from "@/components/accounts/hermes-credentia
 import {
   isHermesAccountSlot,
   isStandardHermesSpec,
+  resolveHermesLoginMethods,
   type HermesLoginMethod,
 } from "@/components/accounts/hermes-models";
 import {
@@ -45,7 +46,9 @@ import {
   type AcpAgentAvailability,
   type AccountIsolationKind,
   type AccountSlotsSnapshotView,
+  type ProviderAccountSlot,
   type ProviderKind,
+  type ProviderMultiAccountCapability,
   type ProviderQuotaSnapshot,
   type QuotaDepletionForecast,
   type UsageDailyPoint,
@@ -63,6 +66,8 @@ type BreakdownView = "provider" | "model" | "project";
 
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
+const EMPTY_ACCOUNT_SLOTS: readonly ProviderAccountSlot[] = [];
+const EMPTY_ACCOUNT_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
 const DEFAULT_VISIBLE_ROWS = 5;
 const QUOTA_PROBE_TTL_MS = 6_000;
 const lastQuotaProbeByHost = new Map<string, number>();
@@ -177,6 +182,12 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
   const { t } = useI18n();
   const quotas = useOrbitSelector((s) => s.hostDetails[hostId]?.quotas ?? EMPTY_QUOTAS);
   const acpAgents = useOrbitSelector((s) => s.hostDetails[hostId]?.acp_agents ?? EMPTY_ACP_AGENTS);
+  const storeAccountSlots = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.account_slots ?? EMPTY_ACCOUNT_SLOTS,
+  );
+  const storeAccountCapabilities = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.account_capabilities ?? EMPTY_ACCOUNT_CAPABILITIES,
+  );
   const hermesAgent = useMemo(
     () => acpAgents.find((a) => a.spec.id === "hermes") ?? null,
     [acpAgents],
@@ -352,21 +363,35 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     { value: "project", label: t("usage.byProject") },
   ];
   const { nativeSlots, hermesSlots } = useMemo(() => {
-    const all = slotsView?.slots ?? [];
+    const all =
+      storeAccountSlots.length > 0 ? storeAccountSlots : (slotsView?.slots ?? []);
     return {
       nativeSlots: all.filter((s) => !isHermesAccountSlot(s)),
       hermesSlots: all.filter((s) => isHermesAccountSlot(s)),
     };
-  }, [slotsView?.slots]);
+  }, [slotsView?.slots, storeAccountSlots]);
+  const effectiveCapabilities = useMemo(() => {
+    const storeHasAcp = storeAccountCapabilities.some(
+      (c) => c.provider === "acp" && (c.login_methods?.length ?? 0) > 0,
+    );
+    if (storeHasAcp) return storeAccountCapabilities;
+    if (slotsView?.capabilities && slotsView.capabilities.length > 0) return slotsView.capabilities;
+    return storeAccountCapabilities;
+  }, [slotsView?.capabilities, storeAccountCapabilities]);
+  const hermesLoginMethods = useMemo(
+    () => resolveHermesLoginMethods(effectiveCapabilities),
+    [effectiveCapabilities],
+  );
   const showHermesAccounts = Boolean(hermesAgent?.installed || hermesSlots.length > 0);
   const allowHermesLogin = isStandardHermesSpec(hermesAgent?.spec);
 
   const atAccountCap = Boolean(
-    slotsView && countExtraManagedSlots(nativeSlots, newProvider) >= 3,
+    (slotsView || storeAccountSlots.length > 0) &&
+      countExtraManagedSlots(nativeSlots, newProvider) >= 3,
   );
   const selectedProviderCapability = useMemo(
-    () => slotsView?.capabilities.find((c) => c.provider === newProvider) ?? null,
-    [newProvider, slotsView?.capabilities],
+    () => effectiveCapabilities.find((c) => c.provider === newProvider) ?? null,
+    [newProvider, effectiveCapabilities],
   );
   const oneClickDisabled =
     slotBusy ||
@@ -920,6 +945,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
         <>
           <HermesCredentialsSection
             slots={hermesSlots}
+            loginMethods={hermesLoginMethods}
             allowLogin={allowHermesLogin}
             busy={slotBusy}
             onSelectLoginMethod={(method) => setHermesLogin(method)}

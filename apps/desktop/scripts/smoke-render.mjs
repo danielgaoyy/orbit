@@ -1069,11 +1069,31 @@ const MOCK_TAURI_MULTI_HOST_INIT_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
 const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
   const invoke = window.__TAURI_INTERNALS__.invoke;
   window.smokeUpdates = [];
+  window.smokeHarnessCalls = [];
   window.smokeHermesSwitch = null;
   window.smokeHermesDelete = null;
   let coreEvents;
   let hermesSignedIn = false;
   let hermesBusy = false;
+  const hermesDynamicCapability = {
+    provider: "acp",
+    supported: true,
+    max_slots: 0,
+    isolation_kind: "env_dir",
+    supported_isolation_kinds: ["env_dir", "api_key"],
+    reason: null,
+    alternatives: [],
+    login_methods: [
+      { id: "openai-codex", label: "ChatGPT or Codex Subscription", isolation_kind: "env_dir", accepts_code_input: false },
+      { id: "nous", label: "Nous Portal", isolation_kind: "env_dir", accepts_code_input: false },
+      { id: "google-ai-ultra", label: "Google AI Ultra", isolation_kind: "env_dir", accepts_code_input: true, requires_plugin: "google" },
+      { id: "xai-oauth", label: "xAI Grok OAuth", isolation_kind: "env_dir", accepts_code_input: false },
+      { id: "custom:lumina", label: "LUMINA Opus 5.5", isolation_kind: "api_key", accepts_code_input: true, is_custom: true },
+      { id: "openrouter", label: "OpenRouter", isolation_kind: "api_key", accepts_code_input: true },
+      { id: "gemini", label: "Google Gemini", isolation_kind: "api_key", accepts_code_input: true, requires_plugin: "google" },
+      { id: "deepseek", label: "DeepSeek", isolation_kind: "api_key", accepts_code_input: true },
+    ],
+  };
   let hermesSlots = [
     {
       slot_id: "hermes:openai-codex:01c227",
@@ -1107,6 +1127,10 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
   const makeAccountSlotsSnap = (base) => ({
     ...base,
     slots: [...(base?.slots ?? []), ...hermesSlots.map((s) => ({ ...s }))],
+    capabilities: [
+      ...(base?.capabilities ?? []).filter((c) => c.provider !== "acp"),
+      hermesDynamicCapability,
+    ],
   });
   window.smokeSetHermesBusy = (busy) => {
     hermesBusy = busy;
@@ -1145,7 +1169,10 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
       return "ok";
     }
     if (cmd === "set_agent_config") window.smokeSession = args;
-    if (cmd === "update_cli_harnesses") window.smokeHarness = args;
+    if (cmd === "update_cli_harnesses") {
+      window.smokeHarness = args;
+      window.smokeHarnessCalls.push(args);
+    }
     if (cmd === "cancel_account_slot_login") window.smokeCancelled = args.sessionId;
     if (cmd === "start_account_slot_login") {
       window.smokeLogin = [args.hostId, args.provider, args.slotId, args.isolationKind];
@@ -1169,13 +1196,20 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
         activity_state: hermesBusy ? "working" : "idle", is_running: hermesBusy,
       });
     }
-    if (cmd === "get_host_detail") result.acp_agents = [{
-      installed: true, spec: { id: "hermes", name: "Hermes Agent", command: "hermes", args: ["acp"], enabled: true },
-      available_models: [
-        { id: "openai-codex:gpt-6.3-astra", label: "ChatGPT or Codex Subscription · gpt-6.3-astra" },
-        { id: "nous:hermes-4-405b", label: "Nous Portal · hermes-4-405b" },
-      ],
-    }];
+    if (cmd === "get_host_detail") {
+      result.account_slots = [...(result.account_slots ?? []), ...hermesSlots.map((s) => ({ ...s }))];
+      result.account_capabilities = [
+        ...(result.account_capabilities ?? []).filter((c) => c.provider !== "acp"),
+        hermesDynamicCapability,
+      ];
+      result.acp_agents = [{
+        installed: true, spec: { id: "hermes", name: "Hermes Agent", command: "hermes", args: ["acp"], enabled: true },
+        available_models: [
+          { id: "openai-codex:gpt-6.3-astra", label: "ChatGPT or Codex Subscription · gpt-6.3-astra" },
+          { id: "nous:hermes-4-405b", label: "Nous Portal · hermes-4-405b" },
+        ],
+      }];
+    }
     if (cmd === "get_host_detail" && hermesSignedIn) {
       result.revision = 101;
       result.active_account_logins = [{session_id: "alogin_smoke", status: "completed", needs_code_input: false}];

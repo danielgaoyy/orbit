@@ -1,17 +1,20 @@
-import { useEffect, useState } from "react";
-import type { AcpAgentSpec } from "@/lib/orbit-ipc";
+import { useEffect, useMemo, useState } from "react";
+import type { AcpAgentSpec, ProviderMultiAccountCapability } from "@/lib/orbit-ipc";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
-import { orbitActions } from "@/state/orbit-store";
+import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 import { AccountLoginDialog } from "./account-login-dialog";
 import { HermesAddLoginMenu } from "./hermes-credentials-card";
 import {
   formatHermesSourceLabel,
   hermesSources,
   isStandardHermesSpec,
+  resolveHermesLoginMethods,
   type HermesLoginMethod,
 } from "./hermes-models";
+
+const EMPTY_ACCOUNT_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
 
 export function HermesSourceSelect({
   hostId,
@@ -31,10 +34,17 @@ export function HermesSourceSelect({
   spec?: AcpAgentSpec | null;
 }) {
   const { t } = useI18n();
+  const hostAccountCapabilities = useOrbitSelector(
+    (s) => s.hostDetails[hostId]?.account_capabilities ?? EMPTY_ACCOUNT_CAPABILITIES,
+  );
+  const loginMethods = useMemo(
+    () => resolveHermesLoginMethods(hostAccountCapabilities),
+    [hostAccountCapabilities],
+  );
   const [login, setLogin] = useState<HermesLoginMethod>();
   const [added, setAdded] = useState("");
   const allowLogin = isStandardHermesSpec(spec);
-  const sources = hermesSources(models);
+  const sources = hermesSources(models, loginMethods);
   const loading = Boolean(added && added === value && !sources.some((s) => s.value === added));
 
   useEffect(() => {
@@ -46,8 +56,8 @@ export function HermesSourceSelect({
   if (value && !sources.some((s) => s.value === value)) {
     sources.push({
       value,
-      label: formatHermesSourceLabel(value, false),
-      shortLabel: formatHermesSourceLabel(value, true),
+      label: formatHermesSourceLabel(value, false, loginMethods),
+      shortLabel: formatHermesSourceLabel(value, true, loginMethods),
     });
   }
 
@@ -68,6 +78,7 @@ export function HermesSourceSelect({
         />
         {allowLogin && (
           <HermesAddLoginMenu
+            loginMethods={loginMethods}
             size={compact ? "xs" : "sm"}
             variant="outline"
             disabled={disabled}

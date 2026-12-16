@@ -88,7 +88,9 @@ describe("PopoverContent frameless surface & composer model picker", () => {
     const source = readFileSync(new URL("./composer-model-picker.tsx", import.meta.url), "utf8");
     // Hermes / ACP rows strip verbose prefixes via formatHermesModelDisplay, truncate safely,
     // expose full id in native tooltip, and never render the old ACP Registry footer clutter.
-    assert.match(source, /formatHermesModelDisplay\(spec\)/);
+    assert.match(source, /formatHermesModelDisplay\(spec,\s*hermesLoginMethods\)/);
+    assert.match(source, /account_slots/);
+    assert.match(source, /account_capabilities/);
     assert.match(source, /"min-w-0 flex-1 truncate text-\[13px\]"/);
     assert.match(source, /title=\{`\$\{display\.name\} \(\$\{spec\.id\}\)`\}/);
     assert.doesNotMatch(source, /composer\.manageAcpAgents|composer\.acpAgents/);

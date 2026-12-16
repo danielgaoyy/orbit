@@ -148,6 +148,28 @@ pub enum AccountIsolationKind {
     WrapperPinnedUnsupported,
 }
 
+/// One dynamically discovered sub-provider login option advertised by a host runtime
+/// (for example, Hermes's live provider catalog, official model plugins, and custom endpoints).
+/// Contains zero secrets or local filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginMethodOption {
+    /// Canonical sub-provider pool identifier (e.g. `"openai-codex"`, `"google-ai-ultra"`, `"gemini"`, `"custom:lumina"`).
+    pub id: String,
+    /// Human-readable display label reported by the runtime.
+    pub label: String,
+    /// Login isolation mechanism (`EnvDir` = guided OAuth/browser/device sign-in, `ApiKey` = masked API key).
+    pub isolation_kind: AccountIsolationKind,
+    /// True when the login flow can accept a pasted authorization code or remote callback URL.
+    #[serde(default)]
+    pub accepts_code_input: bool,
+    /// Optional official catalog plugin identifier that Orbit must install/enable before signing in (e.g. `"google"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_plugin: Option<String>,
+    /// True when this login targets a user-configured custom endpoint (`custom:<slug>`).
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
 /// Honest per-provider multi-account capability descriptor shown in Settings -> Usage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMultiAccountCapability {
@@ -161,6 +183,8 @@ pub struct ProviderMultiAccountCapability {
     pub reason: Option<String>,
     #[serde(default)]
     pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_methods: Vec<ProviderLoginMethodOption>,
 }
 
 /// Observed readiness/quota state for an individual account slot.
@@ -395,6 +419,39 @@ mod tests {
         let login_dec: AccountLoginSession =
             serde_json::from_str(&login_raw).expect("roundtrip login");
         assert_eq!(login_dec, login);
+
+        // Backward-compatible capability deserialization (omitted login_methods) and roundtrip.
+        let legacy_cap_json = r#"{"provider":"codex","supported":true,"max_slots":3,"isolation_kind":"env_dir","alternatives":[]}"#;
+        let legacy_cap: ProviderMultiAccountCapability =
+            serde_json::from_str(legacy_cap_json).expect("legacy capability");
+        assert!(legacy_cap.login_methods.is_empty());
+
+        let acp_cap = ProviderMultiAccountCapability {
+            provider: ProviderKind::Acp,
+            supported: true,
+            max_slots: 0,
+            isolation_kind: AccountIsolationKind::EnvDir,
+            supported_isolation_kinds: vec![
+                AccountIsolationKind::EnvDir,
+                AccountIsolationKind::ApiKey,
+            ],
+            reason: None,
+            alternatives: Vec::new(),
+            login_methods: vec![ProviderLoginMethodOption {
+                id: "google-ai-ultra".into(),
+                label: "Google AI Ultra plan".into(),
+                isolation_kind: AccountIsolationKind::EnvDir,
+                accepts_code_input: true,
+                requires_plugin: Some("google".into()),
+                is_custom: false,
+            }],
+        };
+        let acp_raw = serde_json::to_string(&acp_cap).expect("serialize acp capability");
+        assert!(!acp_raw.contains("token"));
+        assert!(!acp_raw.contains("path"));
+        let acp_dec: ProviderMultiAccountCapability =
+            serde_json::from_str(&acp_raw).expect("roundtrip acp capability");
+        assert_eq!(acp_dec, acp_cap);
     }
 
     #[test]

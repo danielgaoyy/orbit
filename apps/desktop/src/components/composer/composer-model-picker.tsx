@@ -6,6 +6,7 @@ import {
   hermesSources,
   isHermesAccountSlot,
   isStandardHermesSpec,
+  resolveHermesLoginMethods,
   type HermesLoginMethod,
 } from "@/components/accounts/hermes-models";
 import {
@@ -49,6 +50,7 @@ import {
   type ProviderAccountSlot,
   type ProviderKind,
   type ProviderModelCatalog,
+  type ProviderMultiAccountCapability,
   type ReasoningEffort,
   isAgentTurnBusy,
   orbitIpc,
@@ -69,6 +71,8 @@ const EMPTY_PROVIDERS: readonly ProviderKind[] = [];
 const EMPTY_CATALOGS: readonly ProviderModelCatalog[] = [];
 const EMPTY_PROFILES: readonly AgentProfile[] = [];
 const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
+const EMPTY_ACCOUNT_SLOTS: readonly ProviderAccountSlot[] = [];
+const EMPTY_ACCOUNT_CAPABILITIES: readonly ProviderMultiAccountCapability[] = [];
 
 /**
  * Isolated Agent + Model + Thinking Mode Selector (`[ProviderIcon Model Effort ⚡ ▾]`).
@@ -115,6 +119,16 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     s.selectedHostId
       ? (s.hostDetails[s.selectedHostId]?.provider_catalogs ?? EMPTY_CATALOGS)
       : EMPTY_CATALOGS,
+  );
+  const hostAccountSlots = useOrbitSelector((s) =>
+    s.selectedHostId
+      ? (s.hostDetails[s.selectedHostId]?.account_slots ?? EMPTY_ACCOUNT_SLOTS)
+      : EMPTY_ACCOUNT_SLOTS,
+  );
+  const hostAccountCapabilities = useOrbitSelector((s) =>
+    s.selectedHostId
+      ? (s.hostDetails[s.selectedHostId]?.account_capabilities ?? EMPTY_ACCOUNT_CAPABILITIES)
+      : EMPTY_ACCOUNT_CAPABILITIES,
   );
 
   // Single primitive-serialized selector replaces repeated `.agents.find(...)` scans
@@ -173,7 +187,10 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const [hermesFilter, setHermesFilter] = useState("");
   const [acpModelQuery, setAcpModelQuery] = useState("");
   const [hermesAccountsOpen, setHermesAccountsOpen] = useState(false);
-  const [hermesSlots, setHermesSlots] = useState<ProviderAccountSlot[]>([]);
+  const [fetchedHermesSlots, setFetchedHermesSlots] = useState<ProviderAccountSlot[] | null>(null);
+  const [fetchedAccountCaps, setFetchedAccountCaps] = useState<
+    ProviderMultiAccountCapability[] | null
+  >(null);
   const [hermesSlotBusy, setHermesSlotBusy] = useState(false);
   const [hermesLogin, setHermesLogin] = useState<HermesLoginMethod | null>(null);
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
@@ -304,25 +321,48 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   );
   const isBrowsedHermes = browsedAcpAgentId === "hermes";
   const allowHermesLogin = isBrowsedHermes && isStandardHermesSpec(browsedAcpSpec);
+  // Subscribe reactively to hostDetails.account_slots & account_capabilities so background
+  // AccountSlotsUpdated broadcasts immediately hydrate credentials and dynamic login methods.
+  const storeHermesSlots = useMemo(
+    () => hostAccountSlots.filter((s) => isHermesAccountSlot(s)),
+    [hostAccountSlots],
+  );
+  const hermesSlots = useMemo(
+    () => (storeHermesSlots.length > 0 ? storeHermesSlots : (fetchedHermesSlots ?? [])),
+    [storeHermesSlots, fetchedHermesSlots],
+  );
+  const hermesLoginMethods = useMemo(() => {
+    const storeHasAcp = hostAccountCapabilities.some(
+      (c) => c.provider === "acp" && (c.login_methods?.length ?? 0) > 0,
+    );
+    const caps = storeHasAcp
+      ? hostAccountCapabilities
+      : (fetchedAccountCaps ?? hostAccountCapabilities);
+    return resolveHermesLoginMethods(caps);
+  }, [hostAccountCapabilities, fetchedAccountCaps]);
   const hermesSourceList = useMemo(
-    () => (isBrowsedHermes ? hermesSources(browsedAcpModels) : []),
-    [isBrowsedHermes, browsedAcpModels],
+    () => (isBrowsedHermes ? hermesSources(browsedAcpModels, hermesLoginMethods) : []),
+    [isBrowsedHermes, browsedAcpModels, hermesLoginMethods],
   );
   const sourceFilter = isBrowsedHermes ? hermesFilter : "";
   useEffect(() => {
     setHermesFilter("");
     setHermesAccountsOpen(false);
+    setFetchedHermesSlots(null);
+    setFetchedAccountCaps(null);
   }, [selectedHostId, selectedAgentId, browsedAcpAgentId]);
 
   const refreshHermesSlots = useCallback(async () => {
     if (!selectedHostId) {
-      setHermesSlots([]);
+      setFetchedHermesSlots(null);
+      setFetchedAccountCaps(null);
       return;
     }
     try {
       const snap = await orbitIpc.listAccountSlots(selectedHostId);
       if (snap) {
-        setHermesSlots(snap.slots.filter((s) => isHermesAccountSlot(s)));
+        setFetchedHermesSlots(snap.slots.filter((s) => isHermesAccountSlot(s)));
+        setFetchedAccountCaps(snap.capabilities);
       }
     } catch {
       // Non-fatal: Hermes models remain usable even if slot probe fails
@@ -336,7 +376,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       : browsedAcpModels;
     if (!q) return candidates;
     return candidates.filter((m) => {
-      const display = formatHermesModelDisplay(m);
+      const display = formatHermesModelDisplay(m, hermesLoginMethods);
       return (
         m.id.toLowerCase().includes(q) ||
         m.label.toLowerCase().includes(q) ||
@@ -345,7 +385,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         (m.description ?? "").toLowerCase().includes(q)
       );
     });
-  }, [browsedAcpModels, acpModelQuery, sourceFilter]);
+  }, [browsedAcpModels, acpModelQuery, sourceFilter, hermesLoginMethods]);
 
   const catalogsArray = providerCatalogs as ProviderModelCatalog[];
   const activeCatalog = useMemo(
@@ -609,13 +649,19 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   }, [modelPopoverOpen, effectiveBrowsedProvider, isBrowsedHermes, refreshHermesSlots]);
 
   const handleHermesSlotMutation = useCallback(
-    async (op: () => Promise<{ slots: ProviderAccountSlot[] } | null>) => {
+    async (
+      op: () => Promise<{
+        slots: ProviderAccountSlot[];
+        capabilities?: ProviderMultiAccountCapability[];
+      } | null>,
+    ) => {
       if (hermesSlotBusy) return;
       setHermesSlotBusy(true);
       try {
         const next = await op();
         if (next) {
-          setHermesSlots(next.slots.filter((s) => isHermesAccountSlot(s)));
+          setFetchedHermesSlots(next.slots.filter((s) => isHermesAccountSlot(s)));
+          if (next.capabilities) setFetchedAccountCaps(next.capabilities);
         } else {
           await refreshHermesSlots();
         }
@@ -1070,6 +1116,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                   {isBrowsedHermes && hermesAccountsOpen && selectedHostId ? (
                     <HermesAccountsInlinePanel
                       slots={hermesSlots}
+                      loginMethods={hermesLoginMethods}
                       allowLogin={allowHermesLogin}
                       busy={hermesSlotBusy}
                       onSelectLoginMethod={(method) => {
@@ -1168,7 +1215,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                           ) : (
                             filteredAcpModels.map((spec) => {
                               const display = isBrowsedHermes
-                                ? formatHermesModelDisplay(spec)
+                                ? formatHermesModelDisplay(spec, hermesLoginMethods)
                                 : { name: spec.label || spec.id, source: "", sourceLabel: "", shortSource: "" };
                               const isSelectedModel =
                                 activeProvider === "acp" &&

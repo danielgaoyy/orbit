@@ -602,6 +602,15 @@ export interface ProviderAccountSlotDto {
   last_used_at?: string | null;
 }
 
+export interface ProviderLoginMethodOptionDto {
+  id: string;
+  label: string;
+  isolation_kind: string;
+  accepts_code_input?: boolean;
+  requires_plugin?: string | null;
+  is_custom?: boolean;
+}
+
 export interface ProviderMultiAccountCapabilityDto {
   provider: string;
   supported: boolean;
@@ -610,6 +619,7 @@ export interface ProviderMultiAccountCapabilityDto {
   supported_isolation_kinds?: string[];
   reason?: string | null;
   alternatives: string[];
+  login_methods?: ProviderLoginMethodOptionDto[];
 }
 
 export interface AccountFailoverPolicyDto {

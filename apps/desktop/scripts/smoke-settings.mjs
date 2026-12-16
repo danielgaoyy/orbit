@@ -687,10 +687,17 @@ export async function exerciseHermesAndUpdates(cdp) {
   assert.equal(popoverText.includes("ACP Agents"), false, "ACP Agents heading must be removed");
   assert.equal(popoverText.includes("Manage ACP agents"), false, "Manage ACP agents footer must be removed");
 
-  // Inline Hermes accounts: view credentials, switch active credential, and launch + cancel sign-in dialog safely
+  // Inline Hermes accounts: view credentials, dynamic Gemini/custom login methods, switch active credential, and launch + cancel sign-in dialog safely
   await click('[data-hermes-accounts-toggle="true"]');
   await waitFor("inline Hermes accounts list", () =>
     document.querySelector('[data-hermes-inline-slot="hermes:openai-codex:43bd2b"]'),
+  );
+  await waitFor("dynamic Gemini & custom Hermes login options", () =>
+    Boolean(
+      document.querySelector('[data-hermes-inline-add="google-ai-ultra"]') &&
+        document.querySelector('[data-hermes-inline-add="gemini"]') &&
+        document.querySelector('[data-hermes-inline-add="custom:lumina"]'),
+    ),
   );
   await click('[data-hermes-inline-slot="hermes:openai-codex:43bd2b"] button', "Use");
   await waitFor("active Hermes credential switched", () => window.smokeHermesSwitch === "hermes:openai-codex:43bd2b");
@@ -720,8 +727,11 @@ export async function exerciseHermesAndUpdates(cdp) {
   await click('button[title="hermes update --yes"]');
   await waitFor("Hermes update", () => window.smokeHarness);
   assert.deepEqual(await evaluate(() => window.smokeHarness.harnessIds), ["acp:hermes"]);
+  await evaluate(() => { window.smokeHarnessCalls = []; });
   await click('[data-setting-id="settings.agentInstalledClis"] button', "Update all");
-  await waitFor("all installed CLIs including Hermes", () => window.smokeHarness.includeAcp && !window.smokeHarness.harnessIds.length);
+  await waitFor("parallel per-CLI updates including Hermes without hidden ACP registry", () =>
+    window.smokeHarnessCalls.some((c) => c.harnessIds?.includes("acp:hermes") && c.includeAcp === false),
+  );
   await click('[aria-label="Hermes sign-in"]');
   await click('[data-slot="select-item"]', "Nous Portal");
   await click('[data-setting-id="settings.personalAgentModelLabel"] button');

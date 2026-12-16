@@ -3154,3 +3154,14 @@ Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy
 | `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `1637d3ae073af29a32775088bc3a79b50ad8dcf1` | 1–123 | 模块入口与五个搬移的方法 |
 
 Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。对照脚本确认实现只改动模块位置和两处方法可见性。Web 生产构建及在线、离线冒烟测试通过，缓存 102 项资源，打包后的 Wasm 为 12,958,092 字节。
+
+## 接手批次一百六十二 · 独立打开较早历史时的 Stage 回合构建
+
+从 Stage 缓存刷新中拆出全量回合构建。向上翻页时依旧检查已渲染的历史尾段和回合边界，条件满足时复用已有回合。否则沿用完整投影。主机锁外的调用位置、回合索引和缓存发布顺序保持一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0d13efada16ce9b6803f20a46a2febd56ce72106` | 237–1125 | 输入快照、全量与增量构建、缓存发布 |
+| `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `49f7d2d7bcf3a38c7a93271cffd4db7064e30793` | 1–82 | 回合投影和已加载尾段复用 |
+
+Core 四线程测试通过 406 项，忽略 1 项。已有回归覆盖向前分页、回合索引、历史尾段复用和并发实时更新。包级全目标严格 Clippy、格式及 diff 检查通过。

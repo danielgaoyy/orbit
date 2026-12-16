@@ -2,7 +2,7 @@
 //! session insights derivation, and work-summary bucketing shared across Desktop, iOS (SwiftUI),
 //! Android (Compose), and HarmonyOS (ArkUI V2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use orbit_protocol::{TimelineOutlinePrompt, ToolCallStatus};
 use serde::{Deserialize, Serialize};
@@ -525,6 +525,38 @@ impl SessionInsightsView {
         self.outline_prompts.dedup_by_key(|prompt| prompt.seq);
     }
 
+    /// Removes outline anchors for loaded `AgentMessage` events that were classified as non-visible
+    /// in the current session (e.g. `peer_message` items returned in catchup outlines from older
+    /// daemons before session-aware filtering).
+    pub fn prune_outline_seqs(&mut self, excluded_seqs: &HashSet<u64>) {
+        if excluded_seqs.is_empty() {
+            return;
+        }
+        self.outline_prompts
+            .retain(|prompt| !excluded_seqs.contains(&prompt.seq));
+    }
+}
+
+/// Collects sequence numbers of loaded `AgentMessage` items whose visibility is not
+/// `DirectPromptBubble`, so stale daemon catchup outlines never re-introduce hidden peer chatter
+/// onto the chat outline rail.
+pub fn collect_hidden_agent_message_seqs<T: std::borrow::Borrow<TimelineItemView>>(
+    items: &[T],
+) -> HashSet<u64> {
+    items
+        .iter()
+        .filter_map(|entry| match entry.borrow() {
+            TimelineItemView::AgentMessage {
+                seq, visibility, ..
+            } if *seq > 0 && *visibility != AgentMessageVisibility::DirectPromptBubble => {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+impl SessionInsightsView {
     /// Enrich `subagents` and `ancestor_lineage` with cycle-safe, depth-bounded (max depth 8)
     /// recursive multi-level lineage across all connected hosts in the fleet.
     pub fn apply_fleet_subagent_lineage(
@@ -902,7 +934,8 @@ mod tool_describe;
 mod turns;
 
 pub use envelopes::{
-    OrbitSystemEnvelopeMeta, classify_agent_message, clean_user_prompt_presentation,
+    AgentMessageRenderContext, OrbitSystemEnvelopeMeta, classify_agent_message,
+    classify_agent_message_in_session, clean_user_prompt_presentation,
     clean_user_prompt_presentation_with_badges, extract_clean_agent_message_body,
     parse_orbit_system_envelope_meta,
 };

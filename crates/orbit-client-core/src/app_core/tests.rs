@@ -25031,3 +25031,276 @@ fn reconnect_preserves_full_slots_and_pending_creation() {
         }
     }
 }
+
+#[test]
+fn app_core_hides_peer_messages_on_main_stage_prunes_stale_outline_and_refreshes_on_detach() {
+    let (core, host_id, _out) = setup_connected_git_test_core();
+    let now = Utc::now();
+
+    let mk_agent = |id: &str, parent: Option<&str>| AgentSummary {
+        agent_id: id.into(),
+        workspace_id: "ws_foundry".into(),
+        cwd: "/repo".into(),
+        title: id.into(),
+        provider: ProviderKind::Codex,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::FullAccess,
+        status: AgentStatus::Idle,
+        parent_agent_id: parent.map(ToOwned::to_owned),
+        parent_host_id: None,
+        latest_seq: 10,
+        timeline_epoch: 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels: HashMap::new(),
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: Some(now),
+        queued_prompts: Vec::new(),
+        read_seq: 0,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::new_v4(),
+            agents: vec![
+                mk_agent("ag_main", None),
+                mk_agent("ag_p2_backend", Some("ag_main")),
+            ],
+        },
+    );
+
+    let main_events = vec![
+        TimelineEvent {
+            seq: 1,
+            epoch: 0,
+            agent_id: "ag_main".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u1".into(),
+                text: "Kick off Foundry V3".into(),
+                badges: Vec::new(),
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 0,
+            agent_id: "ag_main".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "a1".into(),
+                text: "Dispatched backend and worker.".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 3,
+            epoch: 0,
+            agent_id: "ag_main".into(),
+            turn_id: Some("t_peer".into()),
+            timestamp: now,
+            payload: TimelinePayload::AgentMessage {
+                message_id: "pm_be".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_p2_backend".into()),
+                source_host_id: Some(host_id.clone()),
+                source_title: Some("@p2-backend".into()),
+                event: Some("peer_message".into()),
+                text: "后端对齐：PlatformBridge.V3Repo".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: Some("t_peer".into()),
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        },
+    ];
+
+    // Simulate an older daemon (v0.15.34) that still sent seq 3 in catchup `outline_prompts`.
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: "ag_main".into(),
+            events: main_events,
+            has_more: false,
+            has_older_history: false,
+            outline_prompts: vec![
+                TimelineOutlinePrompt {
+                    seq: 1,
+                    preview: "Kick off Foundry V3".into(),
+                },
+                TimelineOutlinePrompt {
+                    seq: 3,
+                    preview: "后端对齐：PlatformBridge.V3Repo".into(),
+                },
+            ],
+        },
+    );
+
+    let main_stage = core.agent_stage(&host_id, "ag_main");
+    assert_eq!(
+        main_stage.turns.len(),
+        1,
+        "peer_message must stay inline on main stage"
+    );
+    let main_display = main_stage.turns[0]
+        .display_segments
+        .as_deref()
+        .expect("display_segments coalesced");
+    assert!(
+        main_display
+            .iter()
+            .all(|seg| !matches!(seg, stage::TurnLiveSegmentView::AgentMessage { .. })),
+        "hidden peer_message must not appear in main stage display_segments"
+    );
+    assert_eq!(
+        main_stage
+            .insights
+            .outline_prompts
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "stale daemon catchup outline entry for hidden peer_message must be pruned"
+    );
+
+    // Child subagent timeline keeps both its initial_prompt and peer_message visible.
+    let sub_events = vec![
+        TimelineEvent {
+            seq: 1,
+            epoch: 0,
+            agent_id: "ag_p2_backend".into(),
+            turn_id: Some("ct1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AgentMessage {
+                message_id: "init_be".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_main".into()),
+                source_host_id: Some(host_id.clone()),
+                source_title: Some("@lead".into()),
+                event: Some("initial_prompt".into()),
+                text: "Implement V3Repository".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        },
+        TimelineEvent {
+            seq: 2,
+            epoch: 0,
+            agent_id: "ag_p2_backend".into(),
+            turn_id: Some("ct1".into()),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "ca1".into(),
+                text: "Started implementation.".into(),
+                streaming: false,
+            },
+        },
+        TimelineEvent {
+            seq: 3,
+            epoch: 0,
+            agent_id: "ag_p2_backend".into(),
+            turn_id: Some("ct2".into()),
+            timestamp: now,
+            payload: TimelinePayload::AgentMessage {
+                message_id: "pm_w".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_p2_worker".into()),
+                source_host_id: Some(host_id.clone()),
+                source_title: Some("@p2-worker".into()),
+                event: Some("peer_message".into()),
+                text: "Please confirm compiler enum".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: Some("ct2".into()),
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        },
+    ];
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::TimelineCatchup {
+            request_id: Uuid::new_v4(),
+            agent_id: "ag_p2_backend".into(),
+            events: sub_events,
+            has_more: false,
+            has_older_history: false,
+            outline_prompts: Vec::new(),
+        },
+    );
+
+    let sub_stage = core.agent_stage(&host_id, "ag_p2_backend");
+    assert_eq!(
+        sub_stage.turns.len(),
+        2,
+        "subagent shows both initial_prompt and peer_message turns"
+    );
+    assert!(matches!(
+        &sub_stage.turns[0].agent_message,
+        Some(TimelineItemView::AgentMessage {
+            visibility: stage::AgentMessageVisibility::DirectPromptBubble,
+            ..
+        })
+    ));
+    assert!(matches!(
+        &sub_stage.turns[1].agent_message,
+        Some(TimelineItemView::AgentMessage {
+            visibility: stage::AgentMessageVisibility::DirectPromptBubble,
+            ..
+        })
+    ));
+
+    // Detaching promotes the subagent into a primary conversation: its initial_prompt stays
+    // visible while peer_message becomes hidden and collapses inline.
+    core.detach_agent(&host_id, "ag_p2_backend");
+    let detached_stage = core.agent_stage(&host_id, "ag_p2_backend");
+    assert_eq!(detached_stage.turns.len(), 1);
+    assert!(matches!(
+        &detached_stage.turns[0].agent_message,
+        Some(TimelineItemView::AgentMessage {
+            visibility: stage::AgentMessageVisibility::DirectPromptBubble,
+            ..
+        })
+    ));
+    let detached_display = detached_stage.turns[0]
+        .display_segments
+        .as_deref()
+        .expect("detached display_segments strips hidden peer_message");
+    assert!(
+        detached_display
+            .iter()
+            .all(|seg| !matches!(seg, stage::TurnLiveSegmentView::AgentMessage { .. }))
+    );
+}

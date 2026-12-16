@@ -416,20 +416,42 @@ it("renders readable direct messages as sourced user bubbles while hiding routin
     assert.deepEqual(result.segments, [finish]);
   }
 
-  // Real direct messages (including <orbit-system> wrapped) render via shared UserPromptBubble
+  // Top-down direct dispatches (initial_prompt, workspace_broadcast, external trigger, Personal Router)
+  // render via shared UserPromptBubble even on primary conversations
   for (const directItem of [
-    report,
+    message(1, "direct_message", { event: "initial_prompt", source_title: "Reviewer", text: "Please inspect stage.rs" }),
     message(5, "direct_message", { source_title: "Personal Router", text: "Fix the folding logic" }),
-    message(6, "direct_message", {
-      source_title: "@backend",
-      text: '<orbit-system version="1" kind="agent-message" source-agent-id="ag_be">\nSchema updated\n</orbit-system>',
-    }),
+    message(7, "direct_message", { event: "workspace_broadcast", source_title: "Workspace @all", text: "Rebase now" }),
+    message(8, "direct_message", { source_agent_id: null, source_title: "GitHub Trigger: CI", event: "push", text: "Check build" }),
   ]) {
     assert.equal(isDirectAgentPromptBubble(directItem), true);
     assert.equal(isTimelineAgentMessageHidden(directItem), false);
     const seg = segment(directItem);
     const result = coalescePeerFinishes(null, [work(2), seg, work(4)], "local");
     assert.equal(result.segments.length, 3);
+  }
+
+  // On primary conversations, peer_message chatter and non-router agent follow-ups stay hidden and
+  // rejoin adjacent step groups; inside delegated subagent sessions they remain visible bubbles.
+  for (const peerItem of [
+    report,
+    message(6, "direct_message", {
+      source_title: "@backend",
+      event: "peer_message",
+      text: '<orbit-system version="1" kind="agent-message" source-agent-id="ag_be" event="peer_message">\nSchema updated\n</orbit-system>',
+    }),
+  ]) {
+    assert.equal(isDirectAgentPromptBubble(peerItem), false);
+    assert.equal(isTimelineAgentMessageHidden(peerItem), true);
+    const primaryResult = coalescePeerFinishes(null, [work(2), segment(peerItem), work(4)], "local");
+    assert.equal(primaryResult.segments.length, 1);
+
+    assert.equal(isDirectAgentPromptBubble(peerItem, { isDelegatedSession: true }), true);
+    assert.equal(isTimelineAgentMessageHidden(peerItem, { isDelegatedSession: true }), false);
+    const delegatedResult = coalescePeerFinishes(null, [work(2), segment(peerItem), work(4)], "local", {
+      isDelegatedSession: true,
+    });
+    assert.equal(delegatedResult.segments.length, 3);
   }
 
   // Routine/queued finish notifications and pure protocol noise remain suppressed

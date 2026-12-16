@@ -449,3 +449,57 @@ fn stage_delta_fast_path_skips_reprojection_when_revision_unchanged() {
     assert!(noop2.changed_turns.is_empty());
     assert_eq!(noop2.total_turn_count, 2);
 }
+
+#[test]
+fn wasm_stage_hides_peer_messages_on_primary_conversation_and_prunes_stale_outline() {
+    let mut host = test_host();
+    send(
+        &mut host,
+        json!({
+            "op": "timeline_catchup",
+            "request_id": "00000000-0000-0000-0000-000000000021",
+            "agent_id": "ag_main",
+            "events": [
+                user_prompt_event("ag_main", 1, 0, "Build Foundry V3"),
+                {
+                    "seq": 2,
+                    "epoch": 0,
+                    "agent_id": "ag_main",
+                    "timestamp": "2026-12-09T09:00:02Z",
+                    "payload": {
+                        "type": "agent_message",
+                        "message_id": "pm_1",
+                        "kind": "direct_message",
+                        "source_agent_id": "ag_backend",
+                        "source_title": "@p2-backend",
+                        "event": "peer_message",
+                        "text": "PlatformBridge.V3Repo aligned"
+                    }
+                }
+            ],
+            "has_more": false,
+            "has_older_history": false,
+            "outline_prompts": [
+                { "seq": 1, "preview": "Build Foundry V3" },
+                { "seq": 2, "preview": "PlatformBridge.V3Repo aligned" }
+            ]
+        }),
+    );
+
+    let stage = host.project_stage("ag_main");
+    assert_eq!(stage.turns.len(), 1);
+    let display = stage.turns[0]
+        .display_segments
+        .as_deref()
+        .expect("display_segments strips hidden peer_message");
+    assert!(display.is_empty());
+    assert_eq!(
+        stage
+            .insights
+            .outline_prompts
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+}

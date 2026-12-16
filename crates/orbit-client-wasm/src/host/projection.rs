@@ -172,7 +172,11 @@ impl WasmHost {
         self.projection_count.set(self.projection_count.get() + 1);
         let agent = self.detail.agents.iter().find(|a| a.agent_id == agent_id);
         let cwd = agent.map(|a| a.cwd.as_str());
-        let items = project_timeline_items(&self.event_list(agent_id), cwd);
+        let items = project_timeline_items_for_agent(
+            &self.event_list(agent_id),
+            agent,
+            &self.detail.agents,
+        );
         let subs = self
             .detail
             .provider_subagents
@@ -204,6 +208,7 @@ impl WasmHost {
         );
         if let Some(t) = self.timelines.get(agent_id) {
             insights.merge_outline(&t.outline);
+            insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(&items));
         }
         let split_finish_reports = agent.is_some_and(|a| {
             a.labels

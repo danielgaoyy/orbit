@@ -4904,3 +4904,192 @@ fn resolved_permission_at_step_group_tail_does_not_regress_live_status_to_workin
     let standalone = super::tool_describe::summarize_work_items(&items[1..], None);
     assert_eq!(standalone.live_label, "Thinking…");
 }
+
+#[test]
+fn primary_conversation_hides_peer_messages_inline_and_coalesces_adjacent_work() {
+    let primary_ctx = super::AgentMessageRenderContext {
+        session_kind: orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+        routed_by_agent_id: Some("ag_router".into()),
+        personal_router_ids: vec!["ag_router".into()],
+    };
+    let delegated_ctx = super::AgentMessageRenderContext::delegated();
+
+    // 1. Primary conversation suppresses peer_message and non-router follow-ups, while keeping
+    //    initial_prompt, workspace_broadcast, external triggers, and Personal Router directives.
+    let (peer_vis, peer_clean) = super::classify_agent_message_in_session(
+        AgentMessageKind::DirectMessage,
+        "后端对齐：PlatformBridge.V3Repo",
+        Some("peer_message"),
+        Some("ag_p2_backend"),
+        Some("@p2-backend"),
+        false,
+        &primary_ctx,
+    );
+    assert_eq!(peer_vis, AgentMessageVisibility::Hidden);
+    assert_eq!(
+        peer_clean.as_deref(),
+        Some("后端对齐：PlatformBridge.V3Repo")
+    );
+
+    let (non_router_vis, _) = super::classify_agent_message_in_session(
+        AgentMessageKind::DirectMessage,
+        "Worker ping",
+        None,
+        Some("ag_p2_worker"),
+        Some("@p2-worker"),
+        false,
+        &primary_ctx,
+    );
+    assert_eq!(non_router_vis, AgentMessageVisibility::Hidden);
+
+    for (event, src_id, src_title) in [
+        (
+            Some("initial_prompt"),
+            Some("ag_router"),
+            Some("Personal Router"),
+        ),
+        (
+            Some("workspace_broadcast"),
+            Some("ag_lead"),
+            Some("Workspace @all"),
+        ),
+        (Some("push"), None, Some("GitHub Trigger: CI")),
+        (None, Some("ag_router"), Some("Custom Router Title")),
+    ] {
+        let (vis, _) = super::classify_agent_message_in_session(
+            AgentMessageKind::DirectMessage,
+            "Important directive",
+            event,
+            src_id,
+            src_title,
+            false,
+            &primary_ctx,
+        );
+        assert_eq!(
+            vis,
+            AgentMessageVisibility::DirectPromptBubble,
+            "primary conversation must preserve ({event:?}, {src_id:?}, {src_title:?})"
+        );
+    }
+
+    // Delegated subagent keeps peer_message visible when inspecting the worker.
+    let (sub_peer_vis, _) = super::classify_agent_message_in_session(
+        AgentMessageKind::DirectMessage,
+        "Please fix go.mod",
+        Some("peer_message"),
+        Some("ag_p2_backend"),
+        Some("@p2-backend"),
+        false,
+        &delegated_ctx,
+    );
+    assert_eq!(sub_peer_vis, AgentMessageVisibility::DirectPromptBubble);
+
+    // 2. Hidden peer messages arriving after a settled human turn stay inline inside the open turn,
+    //    vanish from display_segments, rejoin split StepGroups, and omit outline prompts.
+    let items = vec![
+        TimelineItemView::UserPrompt {
+            seq: 1,
+            turn_id: Some("t1".into()),
+            message_id: "u1".into(),
+            text: "Build Foundry V3".into(),
+            display_text: "Build Foundry V3".into(),
+            slash_directive: None,
+            badges: Vec::new(),
+            inferred_badges: Vec::new(),
+            blocks: Vec::new(),
+            timestamp_ms: Some(1_000),
+        },
+        make_tool(
+            2,
+            ToolCallStatus::Completed,
+            "Read repo",
+            ToolCallDetail::FileRead {
+                path: "/repo/a.go".into(),
+                start_line: None,
+                end_line: None,
+            },
+            Vec::new(),
+            2_000,
+        ),
+        TimelineItemView::AgentMessage {
+            seq: 3,
+            turn_id: Some("t_peer_1".into()),
+            message_id: "pm_1".into(),
+            kind: AgentMessageKind::DirectMessage,
+            source_agent_id: Some("ag_p2_backend".into()),
+            source_host_id: Some("devbox".into()),
+            source_title: Some("@p2-backend".into()),
+            event: Some("peer_message".into()),
+            display_source_agent_id: Some("ag_p2_backend".into()),
+            display_source_host_id: Some("devbox".into()),
+            display_source_title: Some("@p2-backend".into()),
+            display_event: Some("peer_message".into()),
+            text: "后端对齐：V3Repo".into(),
+            permission_context: None,
+            delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+            delivery_turn_id: Some("t_peer_1".into()),
+            blocking_turn_id: None,
+            queued_at_ms: None,
+            dispatched_at_ms: Some(3_000),
+            settled_at_ms: Some(3_100),
+            visibility: AgentMessageVisibility::Hidden,
+            clean_text: Some("后端对齐：V3Repo".into()),
+            blocks: Vec::new(),
+            timestamp_ms: Some(3_000),
+        },
+        make_tool(
+            4,
+            ToolCallStatus::Completed,
+            "Edit repo",
+            ToolCallDetail::FileEdit {
+                path: "/repo/b.go".into(),
+                unified_diff: Some(String::new()),
+            },
+            Vec::new(),
+            4_000,
+        ),
+        TimelineItemView::AssistantMessage {
+            seq: 5,
+            turn_id: Some("t_peer_1".into()),
+            item_id: "a1".into(),
+            text: "All aligned.".into(),
+            streaming: false,
+            blocks: Vec::new(),
+            timestamp_ms: Some(5_000),
+        },
+    ];
+
+    let (turns, _, _, _) = process_timeline_for_stage(&items, Some("/repo"));
+    let insights = derive_session_insights(&items, Some("/repo"), None, &[], &[]);
+    assert_eq!(
+        turns.len(),
+        1,
+        "hidden peer_message must stay inline instead of splitting into a new turn"
+    );
+    let display = turns[0]
+        .display_segments
+        .as_deref()
+        .expect("display_segments should strip hidden peer_message");
+    assert_eq!(
+        display.len(),
+        2,
+        "adjacent StepGroups must coalesce across hidden peer_message"
+    );
+    assert!(matches!(
+        &display[0],
+        TurnLiveSegmentView::StepGroup { items, .. } if items.len() == 2
+    ));
+    assert!(matches!(
+        &display[1],
+        TurnLiveSegmentView::AssistantMessage { .. }
+    ));
+    assert_eq!(
+        insights
+            .outline_prompts
+            .iter()
+            .map(|p| p.seq)
+            .collect::<Vec<_>>(),
+        vec![1],
+        "hidden peer_message must not create an outline rail anchor"
+    );
+}

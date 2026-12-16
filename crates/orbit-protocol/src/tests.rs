@@ -199,6 +199,123 @@ fn outline_previews_unwrap_wire_sections_and_bound_unicode() {
 }
 
 #[test]
+fn session_aware_direct_agent_message_visibility_and_outline_rules() {
+    // Primary conversation hides peer_message (explicit or envelope) and non-router follow-ups.
+    assert!(!should_show_direct_agent_message_in_session(
+        AgentMessageSessionKind::PrimaryConversation,
+        Some("peer_message"),
+        Some("ag_backend"),
+        Some("@p2-backend"),
+        false,
+    ));
+    assert!(!should_show_direct_agent_message_in_session(
+        AgentMessageSessionKind::PrimaryConversation,
+        None,
+        Some("ag_worker"),
+        Some("@p2-worker"),
+        false,
+    ));
+    assert!(
+        TimelineOutlinePrompt::from_agent_message_in_session(
+            20,
+            AgentMessageKind::DirectMessage,
+            "后端对齐：PlatformBridge.V3Repo",
+            Some("peer_message"),
+            Some("ag_backend"),
+            Some("@p2-backend"),
+            false,
+            AgentMessageSessionKind::PrimaryConversation,
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        TimelineOutlinePrompt::from_agent_message_in_session(
+            21,
+            AgentMessageKind::DirectMessage,
+            "<orbit-system version=\"1\" kind=\"agent-message\" source-agent-id=\"ag_be\" source-agent-title=\"@p2-backend\" event=\"peer_message\">\nSchema aligned\n</orbit-system>",
+            None,
+            None,
+            None,
+            false,
+            AgentMessageSessionKind::PrimaryConversation,
+            false,
+        )
+        .is_none()
+    );
+
+    // Primary conversation preserves initial_prompt, workspace_broadcast, external triggers,
+    // and Personal Router follow-up dispatches.
+    for (event, src_id, src_title, src_router) in [
+        (
+            Some("initial_prompt"),
+            Some("ag_router"),
+            Some("Personal Router"),
+            true,
+        ),
+        (
+            Some("workspace_broadcast"),
+            Some("ag_lead"),
+            Some("Workspace @all"),
+            false,
+        ),
+        (Some("push"), None, Some("GitHub Trigger: CI"), false),
+        (None, Some("ag_router"), Some("Personal Agent"), false),
+        (None, Some("ag_router_custom"), Some("Chief of Staff"), true),
+    ] {
+        assert!(
+            should_show_direct_agent_message_in_session(
+                AgentMessageSessionKind::PrimaryConversation,
+                event,
+                src_id,
+                src_title,
+                src_router,
+            ),
+            "expected primary conversation to show ({event:?}, {src_id:?}, {src_title:?}, {src_router})"
+        );
+        assert!(
+            TimelineOutlinePrompt::from_agent_message_in_session(
+                22,
+                AgentMessageKind::DirectMessage,
+                "Dispatch directive",
+                event,
+                src_id,
+                src_title,
+                false,
+                AgentMessageSessionKind::PrimaryConversation,
+                src_router,
+            )
+            .is_some()
+        );
+    }
+
+    // Delegated child/subagent sessions keep initial_prompt, send_agent_prompt, and peer_message visible.
+    for event in [Some("initial_prompt"), None, Some("peer_message")] {
+        assert!(should_show_direct_agent_message_in_session(
+            AgentMessageSessionKind::DelegatedSession,
+            event,
+            Some("ag_peer"),
+            Some("@p2-worker"),
+            false,
+        ));
+        assert!(
+            TimelineOutlinePrompt::from_agent_message_in_session(
+                23,
+                AgentMessageKind::DirectMessage,
+                "Worker prompt",
+                event,
+                Some("ag_peer"),
+                Some("@p2-worker"),
+                false,
+                AgentMessageSessionKind::DelegatedSession,
+                false,
+            )
+            .is_some()
+        );
+    }
+}
+
+#[test]
 fn zstd_wire_roundtrip() {
     let msg = WireMessage::CreateAgent(Box::new(CreateAgentRequest {
         request_id: Uuid::new_v4(),

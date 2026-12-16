@@ -39,6 +39,7 @@ fn starts_stage_turn_with_options(
         TimelineItemView::UserPrompt { .. } => true,
         TimelineItemView::AgentMessage {
             kind,
+            visibility,
             delivery_status,
             blocking_turn_id,
             permission_context,
@@ -61,11 +62,11 @@ fn starts_stage_turn_with_options(
                 && (matches!(
                     kind,
                     AgentMessageKind::FinishNotification | AgentMessageKind::Heartbeat
-                ) || (matches!(
-                    delivery_status,
-                    Some(orbit_protocol::AgentMessageDeliveryStatus::Queued)
-                ) && (blocking_turn_id.is_some()
-                    || !current_turn_has_settled_assistant))
+                ) || matches!(visibility, AgentMessageVisibility::Hidden)
+                    || (matches!(
+                        delivery_status,
+                        Some(orbit_protocol::AgentMessageDeliveryStatus::Queued)
+                    ) && (blocking_turn_id.is_some() || !current_turn_has_settled_assistant))
                     || (delivery_status.is_some() && !current_turn_has_settled_assistant));
             !stay_inline
         }

@@ -428,14 +428,138 @@ pub fn extract_clean_agent_message_body(raw: &str) -> String {
     text.trim().to_string()
 }
 
-/// Classifies an incoming `AgentMessage` into its 3 visibility states and cleaned display text,
-/// mirroring `isDirectAgentPromptBubble` / `isTimelineAgentMessageHidden` in
-/// `apps/desktop/src/lib/turn-delegation-split.ts:71-103`.
+/// Recipient session context controlling whether incoming non-permission
+/// `AgentMessageKind::DirectMessage` events surface as delegated prompt bubbles or stay hidden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMessageRenderContext {
+    pub session_kind: orbit_protocol::AgentMessageSessionKind,
+    pub routed_by_agent_id: Option<String>,
+    pub personal_router_ids: Vec<String>,
+}
+
+impl Default for AgentMessageRenderContext {
+    fn default() -> Self {
+        Self::primary_conversation()
+    }
+}
+
+impl AgentMessageRenderContext {
+    pub fn primary_conversation() -> Self {
+        Self {
+            session_kind: orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+            routed_by_agent_id: None,
+            personal_router_ids: Vec::new(),
+        }
+    }
+
+    pub fn delegated() -> Self {
+        Self {
+            session_kind: orbit_protocol::AgentMessageSessionKind::DelegatedSession,
+            routed_by_agent_id: None,
+            personal_router_ids: Vec::new(),
+        }
+    }
+
+    pub fn from_summary_iter<'a>(
+        agent: Option<&orbit_protocol::AgentSummary>,
+        host_agents: impl IntoIterator<Item = &'a orbit_protocol::AgentSummary>,
+    ) -> Self {
+        let session_kind = agent.map_or(
+            orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+            |ag| orbit_protocol::AgentMessageSessionKind::from_session_tier(ag.session_tier()),
+        );
+        let routed_by_agent_id = agent
+            .and_then(|ag| ag.routed_by_agent_id())
+            .map(ToOwned::to_owned);
+        let mut personal_router_ids: Vec<String> = host_agents
+            .into_iter()
+            .filter(|a| a.is_personal_router())
+            .map(|a| a.agent_id.clone())
+            .collect();
+        personal_router_ids.sort();
+        personal_router_ids.dedup();
+        Self {
+            session_kind,
+            routed_by_agent_id,
+            personal_router_ids,
+        }
+    }
+
+    pub fn from_agent_card(
+        agent: Option<&crate::viewmodel::AgentCardView>,
+        host_agents: &[crate::viewmodel::AgentCardView],
+    ) -> Self {
+        let session_kind = agent.map_or(
+            orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+            |ag| orbit_protocol::AgentMessageSessionKind::from_session_tier(ag.session_tier()),
+        );
+        let routed_by_agent_id = agent
+            .and_then(|ag| ag.routed_by_agent_id())
+            .map(ToOwned::to_owned);
+        let mut personal_router_ids: Vec<String> = host_agents
+            .iter()
+            .filter(|a| {
+                a.session_tier() == orbit_protocol::SessionTier::PersonalRouter
+                    || a.handle
+                        .as_deref()
+                        .is_some_and(|h| h.trim().eq_ignore_ascii_case("router"))
+            })
+            .map(|a| a.agent_id.clone())
+            .collect();
+        personal_router_ids.sort();
+        personal_router_ids.dedup();
+        Self {
+            session_kind,
+            routed_by_agent_id,
+            personal_router_ids,
+        }
+    }
+
+    pub fn is_source_personal_router(&self, source_agent_id: Option<&str>) -> bool {
+        let Some(src) = source_agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.routed_by_agent_id.as_deref() == Some(src)
+            || self.personal_router_ids.iter().any(|id| id == src)
+    }
+}
+
+/// Classifies an incoming `AgentMessage` into its 3 visibility states and cleaned display text
+/// in a delegated/stateless context. Prefer [`classify_agent_message_in_session`] whenever the
+/// recipient agent session metadata is available.
 pub fn classify_agent_message(
     kind: AgentMessageKind,
     raw_text: &str,
     event: Option<&str>,
     has_permission_context: bool,
+) -> (AgentMessageVisibility, Option<String>) {
+    classify_agent_message_in_session(
+        kind,
+        raw_text,
+        event,
+        None,
+        None,
+        has_permission_context,
+        &AgentMessageRenderContext::delegated(),
+    )
+}
+
+/// Session-aware classification of an incoming `AgentMessage` into its 3 visibility states and
+/// cleaned display text, shared across Desktop, Web WASM, iOS, Android, and HarmonyOS.
+///
+/// On a primary conversation (`SessionTier::Conversation`), inter-agent `peer_message` chatter
+/// and follow-up direct messages from non-router agents classify as `Hidden` so subagent/peer
+/// replies never clutter the human chat with right-aligned user-style bubbles, while top-down
+/// dispatches (`initial_prompt`, `workspace_broadcast`, external triggers, Personal Router
+/// directives) and delegated subagent timelines keep their `DirectPromptBubble` attribution.
+pub fn classify_agent_message_in_session(
+    kind: AgentMessageKind,
+    raw_text: &str,
+    event: Option<&str>,
+    source_agent_id: Option<&str>,
+    source_title: Option<&str>,
+    has_permission_context: bool,
+    ctx: &AgentMessageRenderContext,
 ) -> (AgentMessageVisibility, Option<String>) {
     let clean_body = extract_clean_agent_message_body(raw_text);
     let clean_body_opt = (!clean_body.is_empty()).then_some(clean_body.clone());
@@ -475,10 +599,32 @@ pub fn classify_agent_message(
     if kind == AgentMessageKind::DirectMessage {
         let (clean_direct, is_noise) = extract_direct_agent_message_clean_text(raw_text, event);
         if !is_noise && !clean_direct.is_empty() {
-            return (
-                AgentMessageVisibility::DirectPromptBubble,
-                Some(clean_direct),
-            );
+            let env_meta = parse_orbit_system_envelope_meta(raw_text);
+            let eff_event = event
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| env_meta.as_ref().and_then(|m| m.event.as_deref()));
+            let eff_source_agent_id = source_agent_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| env_meta.as_ref().and_then(|m| m.source_agent_id.as_deref()));
+            let eff_source_title = source_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| env_meta.as_ref().and_then(|m| m.source_title.as_deref()));
+            if orbit_protocol::should_show_direct_agent_message_in_session(
+                ctx.session_kind,
+                eff_event,
+                eff_source_agent_id,
+                eff_source_title,
+                ctx.is_source_personal_router(eff_source_agent_id),
+            ) {
+                return (
+                    AgentMessageVisibility::DirectPromptBubble,
+                    Some(clean_direct),
+                );
+            }
+            return (AgentMessageVisibility::Hidden, Some(clean_direct));
         }
         return (AgentMessageVisibility::Hidden, None);
     }

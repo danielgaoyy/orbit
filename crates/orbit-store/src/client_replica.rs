@@ -956,6 +956,42 @@ impl OrbitStore {
         Ok(events)
     }
 
+    fn resolve_replica_outline_session(
+        conn: &rusqlite::Connection,
+        host_id: Option<&str>,
+        agent_id: &str,
+    ) -> Result<(orbit_protocol::AgentMessageSessionKind, Option<String>), StoreError> {
+        let raw_json: Option<String> = match host_id {
+            Some(hid) => conn
+                .query_row(
+                    "SELECT payload_json FROM client_replica_agents WHERE host_id = ?1 AND agent_id = ?2",
+                    params![hid, agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT payload_json FROM client_replica_agents WHERE agent_id = ?1 LIMIT 1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        let Some(ag) = raw_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<AgentSummary>(raw).ok())
+        else {
+            return Ok((
+                orbit_protocol::AgentMessageSessionKind::PrimaryConversation,
+                None,
+            ));
+        };
+        let session_kind =
+            orbit_protocol::AgentMessageSessionKind::from_session_tier(ag.session_tier());
+        let routed_by = ag.routed_by_agent_id().map(ToOwned::to_owned);
+        Ok((session_kind, routed_by))
+    }
+
     /// Read user-prompt and visible direct-agent-dispatch anchors from the local client replica
     /// in chronological order so tail-hydrated stages retain pre-tail outline anchors.
     pub fn fetch_replica_outline_prompts(
@@ -963,11 +999,18 @@ impl OrbitStore {
         agent_id: &str,
     ) -> Result<Vec<TimelineOutlinePrompt>, StoreError> {
         let conn = self.read_conn()?;
+        let (session_kind, routed_by_agent_id) =
+            Self::resolve_replica_outline_session(&conn, None, agent_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, payload_json FROM client_replica_events
              WHERE agent_id = ?1 AND event_type IN ('user_prompt', 'agent_message') ORDER BY seq ASC",
         )?;
-        Self::collect_outline_prompts(&mut stmt, params![agent_id])
+        Self::collect_outline_prompts(
+            &mut stmt,
+            params![agent_id],
+            session_kind,
+            routed_by_agent_id.as_deref(),
+        )
     }
 
     /// Host-scoped variant of [`OrbitStore::fetch_replica_outline_prompts`].
@@ -977,11 +1020,18 @@ impl OrbitStore {
         agent_id: &str,
     ) -> Result<Vec<TimelineOutlinePrompt>, StoreError> {
         let conn = self.read_conn()?;
+        let (session_kind, routed_by_agent_id) =
+            Self::resolve_replica_outline_session(&conn, Some(host_id), agent_id)?;
         let mut stmt = conn.prepare_cached(
             "SELECT seq, payload_json FROM client_replica_events
              WHERE host_id = ?1 AND agent_id = ?2 AND event_type IN ('user_prompt', 'agent_message') ORDER BY seq ASC",
         )?;
-        Self::collect_outline_prompts(&mut stmt, params![host_id, agent_id])
+        Self::collect_outline_prompts(
+            &mut stmt,
+            params![host_id, agent_id],
+            session_kind,
+            routed_by_agent_id.as_deref(),
+        )
     }
 
     pub fn upsert_replica_workspaces(

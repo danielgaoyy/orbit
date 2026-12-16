@@ -20,6 +20,7 @@ import {
   type TimelineItemView,
 } from "@/lib/orbit-ipc";
 import { isAgentActivityWaiting } from "@/lib/agent-status";
+import { isSubagentCard } from "@/lib/session-tier";
 import {
   type ResolvedSubagentItem,
   type SubagentNameMatcher,
@@ -572,6 +573,12 @@ export const TurnStageSection = memo(function TurnStageSection({
   );
   const lastRawSeg = rawSegments[rawSegments.length - 1] ?? null;
 
+  const isDelegatedSession = useOrbitSelector((s) => {
+    if (isProviderSubagent || agentParentSource) return true;
+    const ag = s.hostDetails?.[hostId]?.agents?.find((a) => a.agent_id === agentId);
+    if (!ag) return false;
+    return isSubagentCard(ag) || Boolean(ag.background);
+  });
   const { segments, finishStatuses, clientFilteredWakeupOrPlan } = useMemo(() => {
     const coreDisplaySegments =
       !isPersonalAgentSession && turn.display_segments != null ? turn.display_segments : null;
@@ -608,9 +615,10 @@ export const TurnStageSection = memo(function TurnStageSection({
     }
     const coalesced = coalescePeerFinishes(turn.agent_message, out, hostId, {
       preserveFinishReports: isPersonalAgentSession,
+      isDelegatedSession,
     });
     return { ...coalesced, clientFilteredWakeupOrPlan: filteredAny };
-  }, [rawSegments, turn.display_segments, turn.live_segments, turn.agent_message, hostId, hasPlanSteps, isPersonalAgentSession]);
+  }, [rawSegments, turn.display_segments, turn.live_segments, turn.agent_message, hostId, hasPlanSteps, isPersonalAgentSession, isDelegatedSession]);
 
   const isWaitingOnlyOnBackgroundTasks =
     isAgentActivityWaiting(agentActivityState) ||
@@ -793,14 +801,14 @@ export const TurnStageSection = memo(function TurnStageSection({
   const openingDirectBubble =
     !isPersonalAgentSession &&
     turn.agent_message?.item_type === "agent_message" &&
-    isDirectAgentPromptBubble(turn.agent_message)
+    isDirectAgentPromptBubble(turn.agent_message, { isDelegatedSession })
       ? turn.agent_message
       : null;
   const visibleOpeningMessage =
     !personalAgentReport &&
     !openingDirectBubble &&
     turn.agent_message?.item_type === "agent_message" &&
-    !isTimelineAgentMessageHidden(turn.agent_message)
+    !isTimelineAgentMessageHidden(turn.agent_message, { isDelegatedSession })
       ? turn.agent_message
       : null;
   const footer = getTurnFooter(turn, { isActive: isTurnActive, isLastTurn, canFork: !!onRequestFork, timing });
@@ -968,7 +976,10 @@ export const TurnStageSection = memo(function TurnStageSection({
                       </div>
                     );
                   }
-                  if (!isPersonalAgentSession && isDirectAgentPromptBubble(seg.item)) {
+                  if (
+                    !isPersonalAgentSession &&
+                    isDirectAgentPromptBubble(seg.item, { isDelegatedSession })
+                  ) {
                     return (
                       <div key={seg.key} className="-mx-[10px]">
                         <DelegatedDirectiveCard

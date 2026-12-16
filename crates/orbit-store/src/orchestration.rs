@@ -1622,6 +1622,27 @@ impl OrbitStore {
         .map_err(Into::into)
     }
 
+    /// A late Welcome must never restore a deleted registration or undo a user edit.
+    /// Keep the last known values if a peer omitted its hostname or providers.
+    pub fn update_connected_host_cache(
+        &self,
+        registration_id: &str,
+        host_id: &str,
+        hostname: &str,
+        providers: &[ProviderKind],
+    ) -> Result<(), StoreError> {
+        let providers_json = serde_json::to_string(providers)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE connected_hosts
+             SET cached_hostname = COALESCE(NULLIF(?1, ''), cached_hostname),
+                 cached_providers_json = COALESCE(NULLIF(?2, '[]'), cached_providers_json)
+             WHERE registration_id = ?3 AND host_id = ?4 AND enabled = 1",
+            params![hostname, providers_json, registration_id, host_id],
+        )?;
+        Ok(())
+    }
+
     pub fn pin_connected_host_id(
         &self,
         registration_id: &str,
@@ -3267,12 +3288,9 @@ mod tests {
         assert_eq!(healed_again, 0);
     }
 
-    #[test]
-    fn scoped_connected_hosts_tombstones_and_mesh_tokens_lifecycle() {
-        let store = OrbitStore::open_in_memory().expect("open store");
+    fn connected_host(reg: &str, mesh: &str, hid: &str, label: &str) -> StoredConnectedHost {
         let now = Utc::now();
-
-        let mk_host = |reg: &str, mesh: &str, hid: &str, label: &str| StoredConnectedHost {
+        StoredConnectedHost {
             registration_id: reg.into(),
             mesh_id: mesh.into(),
             host_id: Some(hid.into()),
@@ -3290,13 +3308,65 @@ mod tests {
             enabled: true,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn connected_host_cache_preserves_edits_and_cannot_recreate_a_peer() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let mut row = connected_host("reg", "mesh", "peer", "Old");
+        store.upsert_connected_host(&row).expect("register");
+        let read = || store.get_connected_host("reg").expect("read");
+        let refresh = || {
+            store
+                .update_connected_host_cache("reg", "peer", "new", &[ProviderKind::Codex])
+                .expect("cache")
         };
+        row.label = "Edited".into();
+        row.updated_at_ms += 1;
+        store.upsert_connected_host(&row).expect("rename");
+        refresh();
+        row.cached_hostname = Some("new".into());
+        row.cached_providers = vec![ProviderKind::Codex];
+        assert_eq!(read().as_ref(), Some(&row));
+        store
+            .update_connected_host_cache("reg", "peer", "", &[])
+            .expect("empty");
+        store
+            .update_connected_host_cache("reg", "other", "unrelated", &[])
+            .expect("other peer");
+        assert_eq!(read().as_ref(), Some(&row));
+
+        row.enabled = false;
+        row.cached_hostname = Some("offline".into());
+        store.upsert_connected_host(&row).expect("disable");
+        refresh();
+        assert_eq!(read().as_ref(), Some(&row));
+        store.delete_connected_host("reg").expect("remove");
+        refresh();
+        assert!(read().is_none());
+    }
+
+    #[test]
+    fn scoped_connected_hosts_tombstones_and_mesh_tokens_lifecycle() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
 
         store
-            .upsert_connected_host(&mk_host("ch_a", "mesh_alice", "host_mac_a", "MacBook Pro"))
+            .upsert_connected_host(&connected_host(
+                "ch_a",
+                "mesh_alice",
+                "host_mac_a",
+                "MacBook Pro",
+            ))
             .expect("alice host");
         store
-            .upsert_connected_host(&mk_host("ch_b", "mesh_bob", "host_mac_b", "MacBook Pro"))
+            .upsert_connected_host(&connected_host(
+                "ch_b",
+                "mesh_bob",
+                "host_mac_b",
+                "MacBook Pro",
+            ))
             .expect("bob host");
 
         assert_eq!(

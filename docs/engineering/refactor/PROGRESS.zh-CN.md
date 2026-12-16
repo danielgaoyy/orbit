@@ -1986,3 +1986,244 @@ Chrome 的 runPass 以 1512×850、倍率 1、UTC、固定 Date.now 为 17973360
 WASM 都为 12,955,321 字节，SHA-256 `99975116ff713afac88ddeb5174f742acb3f883d4f8546249d2671d98398f3a7`。两个主题的空提问面板截图各 0 像素差。展开历史后浅色差 1,842 像素、深色差 1,832 像素，检查差异区域为结束后工具状态图标和文字高亮，深色另有少量标题边缘差异。4 条记录中仅流式记录的工具仍显示进行中。
 
 Desktop TypeScript、680 项测试、生产构建、9 个 Chrome 场景（零控制台错误）、Web 构建与在线离线配对界面（102 个缓存资源）、真实 Desktop demo 与 docs 21 页构建通过。文档索引、16 文件版本、Desktop / Windows / Mobile guard、Tauri fmt 通过。Vite 仍报告大分块，wasm-bindgen 提示缺少 target_features。Linux 缺少 GTK3 和 WebKitGTK，原生 Tauri Clippy 和测试由 CI 验证。模拟 IPC 不涵盖实机多机交互和能耗。
+
+## 接手批次九十八 · 跨主机 RPC 的等待项随调用释放
+
+本地对端上线超时的排查中，另用在线主机和容量 1 的发送通道复现两个请求登记问题。旧版发出后丢弃调用会残留等待项，同一连接同时使用相同请求 ID 时还会替换原来的接收者。改为在注册时取得等待项，调用结束或取消时同步清理。取出发送端后再交付回复，旧调用析构时保留同 ID 的新等待项。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 1–1705、1876–1896、2197–2199 | 注册、同步、状态广播、连接与请求生命周期，直连和中继收发及测试入口。与原始基线同 blob |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `0a7c197ded5df5cbcf8c64d55d36fcc175e221c2` | 19–40、70–75、858–874、893–907、926–932、994–1000、1035–1040、1871–1879 | 接入登记表，保留其余链路中的异步锁 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `c585d71551b59d9d2f4457eb37b1b1bec32ff090` | 1–68 | 每个连接单独登记，锁内仅修改映射，回复和批量释放在锁外 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `e99eab11f05611478a0f5c194f21a4cef99e1c2e` | 1–96 | 取消、并发重复 ID、旧请求结束后 ID 复用 |
+| `crates/orbit-daemon/src/tools/mod.rs` | `b59ac1a7edd3472565771977613a49f548cedb0e` | 920–1008 | 跨主机调用者 |
+| `crates/orbit-daemon/src/side_session.rs` | `3012a80ca20149ae6d255c7b6b072a4837e0df0e` | 135–185 | 对照取消时的同步清理 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 163–238 | 客户端请求与清理路径 |
+| `crates/orbit-client-core/src/app_core/rpc_mux.rs` | `934f56f50b473369471248c830bd9b682d4e5009` | 42–133 | 客户端请求复用与等待 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 548–560、682–706 | 测试消息类型 |
+| `crates/orbit-cli/tests/common/daemon.rs` | `bc12ba4595de2bed37b1e7ebbd6c2aa3015e1e1a` | 1–120、185–226、281–348 | 嵌入式守护进程、建链与等待上线 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `dee82edd23c5be776f8af6e7e9e582d1c5f093eb` | 1996–2024、2411–2433、2534–2591 | 场景 15、16 建链位置 |
+| `crates/orbit-daemon/src/server/mod.rs` | `13325f288602c35480487c5580bfea71412b6c90` | 635–739 | 启动顺序 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 866–911 | 运行时初始化 |
+| `crates/orbit-daemon/src/server/rpc_workspace.rs` | `1859a5a9c528a824ca94e800d4a38b70ce938206` | 261–328 | 对端握手路径 |
+
+`cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 通过 14 项（含 3 个新用例），`git diff --check` 通过。队列满时发送阶段可超时滞留，已单独复现，下一批处理。
+
+此前 `c4751b99` 的四线程 Rust 整仓三次依次为 1,965/1/10、1,965/1/10、1,966/0/10（通过、失败、忽略）。前两次分别为场景 16 和 15 等待对端上线 10 秒超时，独立复验 3/3、1/1，编排整组 20/20。上线失败发生在 RPC 之前，根因仍未确认。
+
+## 接手批次九十九 · 将跨主机 RPC 入队纳入超时
+
+在 `5b1b078e` 用容量 1 的队列保留第一条消息，第二条调用预算为 20 ms，旧版 1 秒后仍未返回。沿用初始建链等待窗口，连接就绪后的剩余预算同时约束排队和收取回复。队列等待被取消时，消息不会在腾出容量后补发。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `0a7c197ded5df5cbcf8c64d55d36fcc175e221c2` | 846–874 | 原超时从发送完成后才开始 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `79e40b772bb31ea739fa9051839b129dbd6acb29` | 859–874 | 发送和回复共享剩余预算，分别报告写端关闭和断链 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `84248c941abdcab8e9c0446d023a344ec7ed087e` | 95–147 | 验证第一条请求仍能完成、超时请求没有补发、写端关闭及无回复清理 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `69fa7581859a448920ee71c6cd7f3d146d1658c2` | 1427–1511 | 检查 Welcome 的主机信息来源和中继地址读写 |
+
+`cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 16 项通过，`git diff --check` 通过。生产路径 +12 / −12 行，测试 +51 行，无新增依赖或协议变更。下一批验证连接被替换时已经发出和等待入队的请求。
+
+## 接手批次一百 · 停用或替换对端时释放请求
+
+旧版在移除链接时只取消后台任务，跳过普通断线清理。用持久化记录和在线测试通道调用 update_registration 停用主机，已经发出的请求仍处于等待态。由链接统一承担任务和等待项的清理，在同一把写锁内发布替代链接。请求在读取链接时登记，等候发送时也响应关闭信号。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `79e40b772bb31ea739fa9051839b129dbd6acb29` | 142–150、345–440、516–525、791–815、856–925 | 检查启动、用户停用、显式移除、同步删除、重连与发送 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `8f2b5c3a55d1a471fb55982dc0c0d2165d116130` | 77–87、146–163、431–445、516–529、793–812、864–879、883–904 | 移除三处重复的任务取消，合并启停初始化 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `d174359d27deeaf105c76abb6b1fa9a457c47782` | 2–6、19–23、27–31、48–58 | 等待对象仅持有登记表，离开链接读锁后等待 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `8def72fbaf49d71bde40c7172aa5239a4c81cc02` | 80、146–200 | 保留写端接收器，断言已发送和待入队的两个请求立即失败，未补发 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 47–72、1466–1525 | 核对启用状态及主机元数据写入 |
+
+旧版新用例在停用后第一次轮询失败。修改后 `connected_hosts::` 四线程 17 项通过，`git diff --check` 通过。生产路径 +52 / −71 行，测试净增 53 行。普通断线与旧任务状态回写的交错仍待验证。
+
+## 接手批次一百零一 · 分离对端升级和连接测试
+
+按需升级自行建立短连接，订阅和请求复用常驻连接。升级报告、版本比较、并发调用和版本用例放在 upgrade.rs，从原模块重新导出四个公开符号。其他内联测试移入 tests.rs，保持外部调用和测试断言。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 1706–1875、1897–2196、2200–2413 | 接续基线审阅至文件结尾，核对升级响应、RPC 提取、同名主机、删除重放和旧版默认网格 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `8f2b5c3a55d1a471fb55982dc0c0d2165d116130` | 1665–1675、1850–1880 | 确认拆分边界与测试模块声明 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `9989e103d3d6b7a355608056b717dee407852d95` | 36–52 | 原路径重新导出升级接口 |
+| `crates/orbit-daemon/src/connected_hosts/upgrade.rs` | `ef73e91ac0f847312b37b93f39f96fc0b344e4e1` | 1–211 | 按原始 blob 逐行核对 9–210 与基线 1693–1894 完全相同，另核对导入和末尾花括号 |
+| `crates/orbit-daemon/src/connected_hosts/tests.rs` | `74f64578791e9a6e4944a13931bda56e4bcb6c86` | 1–518 | 基线 1896–2412 去除模块缩进，核对 rustfmt 的闭包换行并比较全部非空白字符 |
+| `crates/orbit-cli/src/service.rs` | `e4952e4e09cbf4752b9283847067dfd667ec7e08` | 1355–1433 | 命令行按网格调用升级并展示四种结果 |
+
+`connected_hosts::` 四线程 17 项、`cargo check --locked -p orbit-cli`、`git diff --check` 通过。连接主文件 2,395 → 1,679 行，含子模块净增 13 行，无依赖变化。未对真实对端触发升级。
+
+Daemon #285 和 Desktop/Web #288 已分别经必需检查合入 `a4dafafc` 与 `87a2cdbc`。`87a2cdbc` 与本分支起点 `96462b75` 的 Git 树均为 `8ece2d1ad3e62407e9d672dd11c69ad604d39523`。#285 两次 iOS 设备任务因运行器容量取消，另查合入后 CI。
+
+## 接手批次一百零二 · 不完整的新成员不能撤销删除
+
+删除时刻为 200，缺少必要字段的新成员时间为 300，随后重放时间为 150 的完整旧记录。修复前分别用已保存删除和同次同步删除复现旧主机重新出现。先保留删除记录，等新成员校验并写入成功后才清理。已有成员仍可沿用已保存的字段。合并创建与更新的写入、按需重连和通知路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `9989e103d3d6b7a355608056b717dee407852d95` | 488–559、616–692 | 查明同时收到移除和新增、已有删除标记时的两处先后顺序 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `a82b27f910dd126dad539a54b1abf50791618087` | 515–528、546–555、569–575、638–645、667–688 | 删除优先级、完成写入后清理和复用主机通知 |
+| `crates/orbit-daemon/src/connected_hosts/tests.rs` | `b8e51d13c4bc865d7a2556867fdfa78777a0aecb` | 519–584 | 分两个网格检查旧记录重放、保存删除时间和合法重新加入 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1625–1699 | 按主机与网格读取、单调写入和删除标记 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 652–679 | 同步成员字段与默认值 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 309–353 | 同步结果与移除通知 |
+
+按两种排列验证旧版在新用例的重放断言失败。修复后 `connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。运行时 +27 / −24 行、测试 +66 行。没有改动数据库模式或线上协议。尚未覆盖多个同步调用并发写入。
+
+## 接手批次一百零三 · 单独维护主机连接循环
+
+将启动、重试、在线处理、通知和状态变更移入 link.rs。把在线收发与重连分开，保持原有 15 秒心跳与 50 秒无入站消息的断开设置。协议事件已经用 Box 包装，转发时直接移交所有权，移除两处重新装箱。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `a82b27f910dd126dad539a54b1abf50791618087` | 893–1103 | 启动到状态回写，核对首次上线、断开和退避 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `6b8ecabb6edebbb88cce80056eeda5cfea88520e` | 29–45、885–901 | 声明连接模块，保留主机摘要映射 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `c4efa8492af410ce1ba523c7155e503d327c19e8` | 1–245 | 常驻连接循环、事件类型、RPC 交付与心跳等待 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1129–1138、1389–1398 | 确认两种事件的 Box 类型 |
+
+`connected_hosts::` 四线程 18 项通过，`git diff --check` 通过。主文件 1,682 → 1,475 行，含子模块净增 38 行，无测试和依赖变动。下一步用填满的写队列核对心跳、入站回复和断开通知。
+
+## 接手批次一百零四 · 心跳拥塞时继续接收回复
+
+容量 1 的发送通道被业务消息占满时，第一次心跳会让旧版停止读取。即使已收到回复并关闭入站通道，1 秒后仍未退出。心跳改为尝试发送，队列忙时跳过本次心跳，写端关闭则断线。保留正常发送频率和无入站消息的超时设置。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `c4efa8492af410ce1ba523c7155e503d327c19e8` | 186–245 | 心跳发送在 select 分支内等待，其他分支无法继续执行 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `aa538eb39d245bfde4c3534b4bc25ed73e2fcfc4` | 229–237、248–307 | 队列占满下的回复和断开、正常心跳与写端关闭回归 |
+
+新用例修复前 1 秒超时，修复后 `connected_hosts::` 四线程 20 项通过，`git diff --check` 通过。生产路径净增 2 行，测试 +60 行。未在实机测量弱网下的心跳和重连。
+
+## 接手批次一百零五 · 关闭管理器后停止后台重连
+
+以无可用端点的主机进入重试退避，丢弃最后一个外部管理器引用。旧版弱引用仍能升级，连接任务一直保留管理器及存储。后台任务改用 Weak 引用，在更新状态或首次确认主机时临时取得所有者。拨号、在线等待及退避期间只持有任务需要的数据。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `aa538eb39d245bfde4c3534b4bc25ed73e2fcfc4` | 18–57、78–85、106–119、154–185 | 连接循环和状态更新的引用期限 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `16a8f29f8a74b2f223af193ff038e45b3ab34d4a` | 3、29–58、90–100、121–134、169–205 | 连接任务弱引用及短时访问 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `7390d54b72a4e13414f7a86e1db6f18f5a11f16a` | 148–205 | 共用主机记录，在第一次连接失败进入退避时检查管理器释放 |
+
+新用例原先在弱引用升级断言失败，修改后 `connected_hosts::` 四线程 21 项通过，`git diff --check` 通过。运行时净增 20 行，测试净增 29 行。管理器释放不等价于进程驻留内存测量。
+
+## 接手批次一百零六 · 拒绝已替换任务的迟到状态
+
+停用后手动交付原连接的迟到错误。旧版只按注册 ID 找到新链接，Disabled 被改成 Error。新任务复用本代独有的 RPC 表作为身份标识，状态更新与广播前各自核实归属，首次确认主机也在第一道检查后执行。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `16a8f29f8a74b2f223af193ff038e45b3ab34d4a` | 31–46、57–101、154–204 | 旧任务写回状态和通知的边界 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `9f7256d34fc0e41067ff2a467301a2e03d47b3bf` | 30–67、92–105、168–222、289–323 | 核对登记表身份、状态发布和旧任务单元测试 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `8a451a45f050241f8057429d7ba40f1ee2e63be7` | 3、149 | 供同模块测试复用主机样本 |
+
+新用例修复前实际为 Error，期望 Disabled。修复后 `connected_hosts::` 四线程 22 项通过，`git diff --check` 通过。生产路径净增 17 行，测试净增 32 行。另已复现普通断线等待写锁期间仍能登记 RPC 的问题。
+
+## 接手批次一百零七 · 断线交接时清理最后登记的请求
+
+复现了先清等待表、后撤下写端的空隙。此时进入的请求仍能登记，断线后却等不到答复。现将清表和撤下写端置于同一个连接表写锁内，离锁后只在确实撤下写端时通知一次，再广播状态。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `9f7256d34fc0e41067ff2a467301a2e03d47b3bf` | 130–142、176–180、191–197 | 旧版断线清理与换代检查 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `e02e0154803e52a1ca6f9e306a4dbffd952552bb` | 167–171、182–205、329–369 | 写端交接、事件顺序和最后登记的请求 |
+
+旧实现定向测试在接收端仍未关闭处失败。修复后 `cargo test --locked -p orbit-daemon --lib connected_hosts:: -- --test-threads=4` 23 项通过，覆盖一次断线通知、主机和网格归属及重进连接中状态。跨主机编排和整仓验证待汇总。
+
+## 接手批次一百零八 · 分离对端传输和登记管理
+
+把拨号、SSH 转发资源、直连和中继收发集中到 `transport.rs`。保留会话使用的桥接入口和升级共用的对端连接函数。原文件 936–1475 行与迁移后 25–564 行逐行差异仅限三处内部可见性。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `6b8ecabb6edebbb88cce80056eeda5cfea88520e` | 8–49、936–943、996–1019、1112–1129、1256–1289、1313–1329、1397–1412 | 模块依赖、连接入口与两条传输的握手 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `bad4f2288dc34dc8564ce20fce1bfd6817ed27a8` | 1–42 | 保留公开路径，内部按职责分发 |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `959a00078fe69c79594c290b06f86066e8ee663e` | 1–32、83–117、201–223、315–432、484–503 | 资源归属、两类连接入口和帧收发 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 1704–1743 | PeerBridgeOpened 发送和 SSH 守卫保活 |
+
+定向 23 项通过。对端选择、超时参数与认证过程保持原样。后续核对两份 Hello 和直连解码逻辑，真实公网和 SSH 链路尚未作对照。
+
+## 接手批次一百零九 · 统一对端握手和直连收帧
+
+直连和中继复用同一份 Hello 构造逻辑，网格空值和首尾空格规则一致。直连在等待 Welcome 和在线收帧时均只接受文本 JSON 或带直连标识的 Zstd，并复用服务端标识。保留在线 Close 退出分支和中继独立的封装。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `959a00078fe69c79594c290b06f86066e8ee663e` | 23、337–380、399–425、484–503 | 原两处握手及直连解码 |
+| `crates/orbit-daemon/src/connected_hosts/transport.rs` | `1bea46b119fb4316465d3d2111516edbcf89d36d` | 21–25、315–338、368–391、404–434、484–493、556–608 | 共用构造与两个接收点，验证两种格式和不支持的输入 |
+| `crates/orbit-daemon/src/server/mod.rs` | `13325f288602c35480487c5580bfea71412b6c90` | 55–68、1082–1107 | 服务端直连帧头 |
+| `crates/orbit-daemon/src/server/session.rs` | `4080eb9814fadb47590c207440e44f44b6f225fe` | 109–149 | 直连和中继分开编码 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 3997–4067 | JSON、Zstd 和中继编解码契约 |
+
+连接模块 25 项通过，新增 2 项检查缺省、空白、具名网格的两种编码往返及直连解码范围。跨主机与中继端到端复验待汇总。
+
+## 接手批次一百一十 · 请求登记、握手等待和超时归入 RPC 模块
+
+调用入口与等待表放在一起。用显式的在线、仍在连接和失败路径替换嵌套 Result，保留先订阅、再持读锁查找和登记、离锁后等待的次序。握手仍最多占用总时限一半且不超过三秒，通知落后和到期后都重新查表。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `bad4f2288dc34dc8564ce20fce1bfd6817ed27a8` | 769–849、851–886 | 原请求路径、计时及失败文案 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `123453476fc141a13c765c1dd380bd4fda92dbe4` | 763–776 | 登记和摘要边界 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `d174359d27deeaf105c76abb6b1fa9a457c47782` | 1–68 | 原等待表的清理和复用 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–14、73–171 | 统一请求入口与时间预算 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `73437e125c60d3a026077e1998e434f9c362e713` | 233–283 | 同名主机在另一网格上线和同网格其他主机上线均不抢发 |
+
+26 项定向通过。新用例在发布通知前先将连接表置为就绪，逐次检查无关通知未导致入队，匹配的通知只发出目标请求。`origin/main` 仍为 `87a2cdbc`。整仓和端到端复验待汇总。
+
+## 上游增量 · Windows 无界面终端启动
+
+`aebb6493` 无冲突合入 `f313043f`（#287）。按 `87a2cdbc..f313043f` 对照了三份文件的新增和删除行。检查首次光标询问跨读拆分、512 字节起点边界、优先写入和普通写入的等待与关闭，以及旧版升级回退只用于旧终端。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-shim/src/pty.rs` | `e8f9c02e6190dd2bac71f3d7170922737993e218` | 8–9、14、200–205、208–210、215、228–237、262–264、272、274、277 | 原输出和写入队列 |
+| `crates/orbit-shim/src/pty.rs` | `11bc728d4263d5c2d4a5cda26d6c893947decffc` | 8–9、14、37–286、439–457、460–461、465–482、489–495、497、499–500、505–509、523–526、528、551–560、568、570、573 | 首次响应、普通队列背压和启动握手 |
+| `crates/orbit-shim/src/tests.rs` | `43cb962df467cede4ad27e4763609b6bd1b55615` | 724–998 | 拆帧、队列关闭、延迟释放和无前端终端输出 |
+| `scripts/windows-release-smoke.ps1` | `15a39da7dfee2c07482b54ff9e581185368a4c1e` | 784–785、918–919、991–992 | 旧版终端捕获断言 |
+| `scripts/windows-release-smoke.ps1` | `cde20ba40c161b1f6954e4f5f9b1c19b02e414f6` | 781–820、824–825、831–861、928–931、993、1065、1302–1309 | 按 JSON 文本判断输出、冷启动重试及新旧版升级 |
+
+`node scripts/check-windows-guards.mjs` 已通过。Linux 整仓复验中，Windows 原生终端与真实安装升级仍需对应运行器。前一轮后端 #285 的合入点 `a4dafafc` 主线 CI 49637465784 已全部成功，包含 iOS 设备 Release 构建和模拟器启动。
+
+## 接手批次一百一十一 · 连续取消对端请求的等待表占用
+
+复算用 `bash docs/engineering/refactor/evidence/peer-cancellation.sh f8020b33`，以 `87a2cdbc` 的工作区和依赖为共同输入，只替换 `connected_hosts` 代码。两版各复用一个内存通道和临时数据库，按固定 ID 依次调用实际的 `send_rpc_in_mesh`。每次确认请求已经从发送队列取出，再丢弃调用方，不回包也不重连。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `4d55453605fda1f67bf2713a2275a178dd6afac5` | 1–45 | 临时源码副本、相同夹具与四个计数点 |
+| `docs/engineering/refactor/evidence/peer-cancellation-linux-x86_64.csv` | `bee3f72a5cc7010eb87c783959e52b2df5a54a2f` | 1–9 | 两个提交各四行原始数据 |
+| `crates/orbit-daemon/src/connected_hosts/rpc_tests.rs` | `73437e125c60d3a026077e1998e434f9c362e713` | 1–46 | 共用连接和 ListModels 请求夹具 |
+| `crates/orbit-daemon/src/connected_hosts.rs` | `361023851b8e707eabd62dbe12e809e8f5544627` | 62–79、846–878 | 旧版等待表插入和清除时机 |
+
+Linux x86_64 的 1、16、128、1024 次取消后，旧版分别留有 1、16、128、1024 个等待项，候选均为 0。仅量化存活条目，不据此推算 RSS 或实机能耗。脚本语法、CSV 八条断言和文档检查通过。对照构建与整仓共用构建目录时，首轮整仓 1981 项通过、10 忽略，但四个文档目标找不到 rlib。对照已结束，后续单独复验。
+
+## 接手批次一百一十二 · 防止旧连接的缓存写入恢复已删除主机
+
+用原表和原 UPSERT 语句在内存 SQLite 依次执行读取、用户改名和停用、旧快照回写。标签、更新时间、启用位由 `Edited/200/0` 退回 `Original/100/1`。删除后再回写还会新增一行。现在仅对登记 ID、主机 ID 都匹配且启用的行更新缓存两列，空值沿用上次的主机名和提供方。数据库结构及登记的更新时间不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 1–76、210–241、296–343、1445–1720、2803–2839、3261–3360 | 表、迁移、读写字段次序、删除与网格测试 |
+| `crates/orbit-store/src/orchestration.rs` | `382b1c40e031b7a47d91c525083210a7c1f37198` | 1625–1647、3291–3378 | 定向 UPDATE 以及改名、空值、其他主机、停用和删除测试 |
+| `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 319–351 | 内存库回退和独立读写锁 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `e02e0154803e52a1ca6f9e306a4dbffd952552bb` | 166–229 | 原缓存用完整登记行回写 |
+| `crates/orbit-daemon/src/connected_hosts/link.rs` | `95c69eb2386af4db2974390cdc0b8fc81c0cc28b` | 204–231 | 仅更新有效且变化的字段，保留状态摘要查表次序 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `fa150eca62e67a488d4f64b561908bdd73ec2afe` | 15–21 | 复算时一并取候选版本依赖的 Store 实现，批次一百一十一两版所用的该文件相同 |
+
+同一组 SQL 重新执行，改名、停用和版本保留，删除后为零行。合入 `f313043f` 后，四线程整仓编出的 Store `connected_host` 3 项、Daemon `connected_hosts::` 26 项单独通过。脚本语法通过。整仓与平台检查待汇总。
+
+## 接手批次一百一十三 · 连接管理模块复验和复算脚本
+
+连接管理基线 `connected_hosts.rs` 2413/2413 行已读。登记入口现为 808 行。以首个文件级内联 `#[cfg(test)] mod tests {` 为分界，单独测试文件整份计入测试，入口处的测试导入和小型夹具方法留在实现侧。七份文件合计 3089 行，实现侧 1875 → 2021，测试侧 538 → 1068。Store 另增 21 行实现和净增 49 行测试。这次减少了单文件职责和取消后残留的等待项，源码总量有增加。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/architecture/daemon-and-shim.md` | `b49435718dfa5e7fd20666fd6da2c5af9cffbf4e` | 87–92 | 说明连接等待、排队、取消、掉线、心跳和缓存写回约束 |
+| `docs/README.md` | `c3f260d5bafe60b4065e93f6fbb94e0d1eeffa2f` | 35、65 | 架构索引与复算入口 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `fa150eca62e67a488d4f64b561908bdd73ec2afe` | 1–45 | 复现候选加载旧库构建产物 |
+| `docs/engineering/refactor/evidence/peer-cancellation.sh` | `25fbf7bb057323dbf87118d7d92bc661f1a8f423` | 1–47 | 解包用当前时间，保证 Store 随候选重新编译 |
+| `docs/engineering/refactor/evidence/peer-cancellation-linux-x86_64.csv` | `bb5e7b7cf47feefb45ea2b3d09959e6cc6c1c132` | 1–9 | 同输入复算两版各四组取消后的等待项 |
+| `crates/orbit-daemon/src/connected_hosts/rpc.rs` | `370159507c4b6dd3de38802ec05bc11beb64dcce` | 1–171 | 核对登记、重复 ID、重连通知及剩余预算 |
+
+`bfd4afff` 对 `87a2cdbc` 复算时，首次因归档保留旧时间戳导致 Cargo 沿用旧 Store。修正后，独立构建目录内两次编译和测试成功，八行 CSV 校验通过，取消 1024 次后旧版保留 1024 项，候选 0 项。`TMPDIR=/tmp cargo test --locked --workspace -- --test-threads=4` 1987 通过、0 失败、10 忽略，含编排 20、网格 7、Relay 与 PTY 12、回归 23、工作区 8。独立复跑所有文档测试成功。全仓格式、Clippy 全目标拒绝警告、doctor、文档索引、版本同步、Windows guard 和差异检查通过。平台 CI、实机峰值内存和能耗另验。

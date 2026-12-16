@@ -72,7 +72,22 @@ pub fn reject_links(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        let wide = path.as_os_str().encode_wide();
+        let clean: Vec<_> = match prefix.kind() {
+            Prefix::VerbatimDisk(_) => wide.skip(4).collect(),
+            Prefix::VerbatimUNC(_, _) => r"\\".encode_utf16().chain(wide.skip(8)).collect(),
+            _ => return path.to_owned(),
+        };
+        return std::ffi::OsString::from_wide(&clean).into();
+    }
+    path.to_owned()
+}
+
+fn validate_service_role(service: &str) -> io::Result<()> {
     if !matches!(
         service,
         "" | "orbit-daemon"
@@ -83,14 +98,19 @@ pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
     ) {
         return Err(io::Error::other("invalid Orbit service role"));
     }
-    let path = std::path::absolute(path)?;
-    reject_links(&path)?;
-    let meta = path.symlink_metadata()?;
-    if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
-        return Err(io::Error::other("unexpected private path type"));
-    }
-    let out = powershell5_command()
-        .env("ORBIT_ACL_PATH", &path)
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct AclBatchEntry<'a> {
+    path: &'a str,
+    dir: bool,
+}
+
+fn run_private_acl_single(mut cmd: Command, path: &Path, service: &str) -> io::Result<()> {
+    let out = cmd
+        .env_remove("ORBIT_ACL_PATHS_B64")
+        .env("ORBIT_ACL_PATH", path)
         .env("ORBIT_ACL_SERVICE", service)
         .args([
             "-NoProfile",
@@ -109,6 +129,116 @@ pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
     Ok(())
 }
 
+const ACL_BATCH_CHUNK_SIZE: usize = 128;
+
+fn run_private_acl_entries(entries: &[(&Path, bool)], service: &str) -> io::Result<()> {
+    use base64::Engine as _;
+    validate_service_role(service)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut validated: Vec<(PathBuf, bool)> = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for &(raw_path, dir) in entries {
+        let abs = strip_verbatim_prefix(&std::path::absolute(raw_path)?);
+        reject_links(&abs)?;
+        let meta = abs.symlink_metadata()?;
+        if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+            return Err(io::Error::other("unexpected private path type"));
+        }
+        // Deduplicate exact normalized PathBuf values only (never ASCII-lowercase) so distinct
+        // files on case-sensitive Windows directories can never be silently omitted.
+        if seen.insert(abs.clone()) {
+            validated.push((abs, dir));
+        }
+    }
+    for chunk in validated.chunks(ACL_BATCH_CHUNK_SIZE) {
+        if chunk.len() == 1 {
+            run_private_acl_single(powershell5_command(), &chunk[0].0, service)?;
+            continue;
+        }
+        let mut batch_entries = Vec::with_capacity(chunk.len());
+        let mut all_utf8 = true;
+        for (path, dir) in chunk {
+            match path.to_str() {
+                Some(text) => batch_entries.push(AclBatchEntry {
+                    path: text,
+                    dir: *dir,
+                }),
+                None => {
+                    all_utf8 = false;
+                    break;
+                }
+            }
+        }
+        if !all_utf8 {
+            for (path, _) in chunk {
+                run_private_acl_single(powershell5_command(), path, service)?;
+            }
+            continue;
+        }
+        let json = serde_json::to_vec(&batch_entries).map_err(io::Error::other)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+        let mut child = powershell5_command()
+            .env_remove("ORBIT_ACL_PATH")
+            .env("ORBIT_ACL_PATHS_B64", "stdin")
+            .env("ORBIT_ACL_SERVICE", service)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("../../orbit-shim/src/private_acl.ps1"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin pipe for ACL hardening"))?;
+        let (write_res, out_res) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let res = stdin.write_all(encoded.as_bytes());
+                drop(stdin);
+                res
+            });
+            let out = child.wait_with_output();
+            let write = writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("ACL stdin writer panicked")));
+            (write, out)
+        });
+        let out = out_res?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot secure {} private path(s): {}",
+                chunk.len(),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        write_res?;
+    }
+    Ok(())
+}
+
+pub fn restrict_path(path: &Path, dir: bool, service: &str) -> io::Result<()> {
+    validate_service_role(service)?;
+    let path = strip_verbatim_prefix(&std::path::absolute(path)?);
+    reject_links(&path)?;
+    let meta = path.symlink_metadata()?;
+    if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+        return Err(io::Error::other("unexpected private path type"));
+    }
+    run_private_acl_single(powershell5_command(), &path, service)
+}
+
+/// Apply the private service-aware Windows DACL to multiple directories/files in one isolated
+/// Windows PowerShell 5.1 invocation.
+pub fn restrict_paths(entries: &[(&Path, bool)], service: &str) -> io::Result<()> {
+    run_private_acl_entries(entries, service)
+}
+
 pub fn restrict_file(path: &Path, service: bool) -> io::Result<()> {
     restrict_path(
         path,
@@ -122,13 +252,19 @@ pub fn restrict_file(path: &Path, service: bool) -> io::Result<()> {
 }
 
 pub fn secure_identity(home: &Path) -> io::Result<()> {
+    let mut existing = Vec::new();
     for name in ["pairing-secret", "host-keypair.json", "mcp-token"] {
         let path = home.join(name);
+        reject_links(&path)?;
         if path.try_exists()? {
-            restrict_file(&path, true)?;
+            existing.push(path);
         }
     }
-    Ok(())
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<(&Path, bool)> = existing.iter().map(|p| (p.as_path(), false)).collect();
+    restrict_paths(&entries, "registered-orbit-daemon")
 }
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -221,20 +357,22 @@ mod tests {
             );
             secure_identity(&home)?;
             write_private(&home.join("cloud-sync.json"), b"ok")?;
-            let check = powershell5_command()
-                .env("ORBIT_TEST_PATH", home.join("pairing-secret"))
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "$ErrorActionPreference='Stop'; if (!(Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).AreAccessRulesProtected) { exit 1 }",
-                ])
-                .output()?;
-            assert!(
-                check.status.success(),
-                "Get-Acl verification failed: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
+            for name in ["pairing-secret", "host-keypair.json", "mcp-token"] {
+                let check = powershell5_command()
+                    .env("ORBIT_TEST_PATH", home.join(name))
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "$ErrorActionPreference='Stop'; if (!(Get-Acl -LiteralPath $env:ORBIT_TEST_PATH).AreAccessRulesProtected) { exit 1 }",
+                    ])
+                    .output()?;
+                assert!(
+                    check.status.success(),
+                    "Get-Acl verification failed for {name}: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
             return Ok(());
         }
 
@@ -256,7 +394,11 @@ mod tests {
             "@{ GUID = 'a94c8c7e-9810-47c0-b8af-65d89c14031f'; ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); RootModule = 'Microsoft.PowerShell.Security.NonExistent.dll'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }\r\n",
         )?;
         let pairing = home.join("pairing-secret");
+        let keypair = home.join("host-keypair.json");
+        let mcp_token = home.join("mcp-token");
         fs::write(&pairing, b"secret")?;
+        fs::write(&keypair, b"{}")?;
+        fs::write(&mcp_token, b"token")?;
 
         let root = system_root();
         let poisoned = format!(
@@ -306,6 +448,69 @@ mod tests {
             child.status.success() && stdout.contains("1 passed"),
             "isolated secure_identity child failed under poisoned PSModulePath:\nstdout: {stdout}\nstderr: {stderr}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn restrict_paths_batches_mixed_dirs_and_files_and_rejects_mismatches() -> io::Result<()> {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let _cleanup = CleanupDir(dir.clone());
+        let sub = dir.join("shims");
+        fs::create_dir_all(&sub)?;
+        let files = [
+            dir.join("pairing-secret"),
+            dir.join("host-keypair.json"),
+            dir.join("mcp-token"),
+        ];
+        for path in &files {
+            fs::write(path, b"secret")?;
+            let grant = system_tool("icacls.exe")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:F"])
+                .output()?;
+            assert!(grant.status.success());
+        }
+        restrict_paths(
+            &[
+                (dir.as_path(), true),
+                (sub.as_path(), true),
+                (files[0].as_path(), false),
+                (files[1].as_path(), false),
+                (files[2].as_path(), false),
+            ],
+            "registered-orbit-daemon",
+        )?;
+        for target in [
+            dir.as_path(),
+            sub.as_path(),
+            files[0].as_path(),
+            files[1].as_path(),
+            files[2].as_path(),
+        ] {
+            let check = powershell5_command()
+                .env("ORBIT_TEST_PATH", target)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+                ])
+                .output()?;
+            assert!(
+                check.status.success(),
+                "batched restrict_paths failed verification for {}: {}",
+                target.display(),
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        assert!(restrict_paths(&[(files[0].as_path(), true)], "registered-orbit-daemon").is_err());
+        assert!(restrict_paths(&[(sub.as_path(), false)], "registered-orbit-daemon").is_err());
         Ok(())
     }
 }

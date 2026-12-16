@@ -180,21 +180,98 @@ impl McpAuthScope {
 
 /// Load or create the 256-bit local MCP Bearer token (`$ORBIT_HOME/mcp-token`, mode `0600`).
 pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
+    load_or_create_mcp_token_with_hardened(home_dir, false, false)
+}
+
+fn write_temp_mcp_token_file_0600(
+    home_dir: &Path,
+    token: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    crate::platform::reject_link_or_reparse_point(home_dir)?;
+    let tmp_path = home_dir.join(format!(".mcp-token.tmp.{}", Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = crate::platform::harden_private_file(&tmp_path)
+        .and_then(|()| file.write_all(token.as_bytes()))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    Ok(tmp_path)
+}
+
+pub(crate) fn load_or_create_mcp_token_with_hardened(
+    home_dir: &Path,
+    dir_hardened: bool,
+    file_hardened: bool,
+) -> anyhow::Result<String> {
     let token_path = home_dir.join("mcp-token");
-    crate::platform::ensure_private_dir_hardened(home_dir)?;
+    let dir_hardened = if !dir_hardened {
+        #[cfg(not(windows))]
+        {
+            orbit_shim::ensure_private_dir(home_dir)?;
+            true
+        }
+        #[cfg(windows)]
+        {
+            crate::platform::reject_link_or_reparse_point(home_dir)?;
+            std::fs::create_dir_all(home_dir)?;
+            false
+        }
+    } else {
+        true
+    };
     crate::platform::reject_link_or_reparse_point(&token_path)?;
+    let mut existed = false;
     if token_path.try_exists()? {
-        crate::platform::harden_private_file(&token_path)?;
+        existed = true;
+        match (dir_hardened, file_hardened) {
+            (false, false) => {
+                orbit_shim::harden_private_paths(&[(home_dir, true), (&token_path, false)])?;
+            }
+            (false, true) => crate::platform::harden_private_dir(home_dir)?,
+            (true, false) => crate::platform::harden_private_file(&token_path)?,
+            (true, true) => {}
+        }
         let existing = std::fs::read_to_string(&token_path)?;
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 32 {
             return Ok(trimmed);
         }
+    } else if !dir_hardened {
+        crate::platform::harden_private_dir(home_dir)?;
     }
-    std::fs::create_dir_all(home_dir)?;
     let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    // Temp file + 0600 / protected Windows DACL + atomic rename: no world-readable window and
-    // never writes through a pre-planted symlink / junction.
+    if !existed {
+        // Exclusive hard_link publication so concurrent first-time bootstraps converge on one token.
+        let tmp_path = write_temp_mcp_token_file_0600(home_dir, &generated)?;
+        let link_res = std::fs::hard_link(&tmp_path, &token_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => return Ok(generated),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::platform::reject_link_or_reparse_point(&token_path)?;
+                crate::platform::harden_private_file(&token_path)?;
+                let existing = std::fs::read_to_string(&token_path)?;
+                let trimmed = existing.trim().to_string();
+                if trimmed.len() >= 32 {
+                    return Ok(trimmed);
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    // Existing file was invalid/truncated: replace atomically with a hardened temp file.
     crate::platform::write_private_file_atomic(&token_path, generated.as_bytes())?;
     Ok(generated)
 }

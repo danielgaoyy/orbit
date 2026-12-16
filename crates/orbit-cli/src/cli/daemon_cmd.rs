@@ -198,10 +198,6 @@ pub async fn cmd_daemon(
             "--serve-web is only supported when running `orbit daemon` in the foreground"
         );
     }
-    #[cfg(windows)]
-    if matches!(&action, None | Some(DaemonAction::Up { .. })) {
-        secure_identity(&home_dir)?;
-    }
     match action {
         #[cfg(windows)]
         Some(DaemonAction::WindowsLifecycle {
@@ -215,8 +211,6 @@ pub async fn cmd_daemon(
                 .unwrap_or_else(default_daemon_listen);
             let effective_relay = relay.or(persisted.relay_url);
             let home_for_cleanup = home_dir.clone();
-            #[cfg(windows)]
-            let ready_home = home_dir.clone();
             run_daemon_until_with_web(
                 DaemonConfig {
                     home_dir,
@@ -225,16 +219,7 @@ pub async fn cmd_daemon(
                 },
                 exporter,
                 serve_web.map(web_assets::router).transpose()?,
-                async move {
-                    #[cfg(windows)]
-                    {
-                        if let Err(err) = secure_identity(&ready_home) {
-                            tracing::error!(%err,"failed to protect daemon credentials");
-                            return;
-                        }
-                    }
-                    orbit_daemon::wait_daemon_shutdown_signal().await;
-                },
+                orbit_daemon::wait_daemon_shutdown_signal(),
             )
             .await?;
             cleanup_live_addr_files(&home_for_cleanup);
@@ -248,8 +233,6 @@ pub async fn cmd_daemon(
             let runtime = DaemonRuntime::bootstrap(&home_dir).await?;
             let expected_host_id = runtime.host_info.host_id.clone();
             drop(runtime);
-            #[cfg(windows)]
-            secure_identity(&home_dir)?;
 
             let mut persisted = DaemonPersistedConfig::load(&home_dir);
             let live_addr = orbit_daemon::read_live_daemon_addr(&home_dir);

@@ -44,8 +44,9 @@ use crate::push::PushManager;
 use crate::sandbox;
 use crate::scheduler::ScheduleEngine;
 use crate::server::auth::{
-    MeshTokenRevocationEvent, PairingSecretCache, load_or_create_pairing_secret,
-    read_pairing_secret_strict, rotate_pairing_secret, spawn_pairing_secret_watcher,
+    MeshTokenRevocationEvent, PAIRING_SECRET_FILENAME, PairingSecretCache,
+    load_or_create_pairing_secret_with_hardened, read_pairing_secret_strict, rotate_pairing_secret,
+    spawn_pairing_secret_watcher,
 };
 use crate::server::catalog_cache::{
     load_fresh_model_catalog_cache, remove_model_catalog_cache, save_model_catalog_cache,
@@ -111,11 +112,15 @@ impl DaemonPersistedConfig {
             Err(e) => return Err(e),
         };
         edit(&mut cfg);
-        cfg.save(home)
+        cfg.save_without_reharden(home)
     }
 
     pub fn save(&self, home_dir: &Path) -> std::io::Result<()> {
         ensure_private_dir(home_dir)?;
+        self.save_without_reharden(home_dir)
+    }
+
+    fn save_without_reharden(&self, home_dir: &Path) -> std::io::Result<()> {
         let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let config_path = home_dir.join("config.json");
         use std::io::Write;
@@ -385,6 +390,65 @@ pub struct DaemonRuntime {
     pub(crate) graceful_shutdown: crate::server::GracefulShutdownTrigger,
 }
 
+fn write_temp_keypair_file_0600(home_dir: &Path, raw: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    crate::platform::reject_link_or_reparse_point(home_dir)?;
+    let tmp_path = home_dir.join(format!(
+        ".host-keypair.json.tmp.{}",
+        Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = crate::platform::harden_private_file(&tmp_path)
+        .and_then(|()| file.write_all(raw.as_bytes()))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    Ok(tmp_path)
+}
+
+fn load_or_create_host_keypair_with_hardened(
+    home_dir: &Path,
+    file_hardened: bool,
+) -> anyhow::Result<HostIdentityKeypair> {
+    let keypair_path = home_dir.join("host-keypair.json");
+    crate::platform::reject_link_or_reparse_point(&keypair_path)?;
+    if keypair_path.try_exists()? {
+        if !file_hardened {
+            crate::platform::harden_private_file(&keypair_path)?;
+        }
+        let raw = std::fs::read_to_string(&keypair_path)?;
+        return Ok(serde_json::from_str::<HostIdentityKeypair>(&raw)?);
+    }
+    let generated = HostIdentityKeypair::generate()?;
+    let raw = serde_json::to_string_pretty(&generated)?;
+    // Temp file + 0600 / protected DACL + exclusive hard_link publication so concurrent
+    // first-time bootstraps converge on a single host identity with zero overwrite race.
+    let tmp_path = write_temp_keypair_file_0600(home_dir, &raw)?;
+    let link_res = std::fs::hard_link(&tmp_path, &keypair_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(generated),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::platform::reject_link_or_reparse_point(&keypair_path)?;
+            crate::platform::harden_private_file(&keypair_path)?;
+            let winning = std::fs::read_to_string(&keypair_path)?;
+            Ok(serde_json::from_str::<HostIdentityKeypair>(&winning)?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn open_signed_store(
     home_dir: &Path,
     keypair: &HostIdentityKeypair,
@@ -517,30 +581,64 @@ impl DaemonRuntime {
     /// shim recovery, connected hosts, finish subscriptions, scheduler, and idle cleanup.
     pub async fn bootstrap(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
         orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
-        ensure_private_dir(home_dir)?;
-        ensure_private_dir(&home_dir.join("shims"))?;
-        ensure_private_dir(&home_dir.join("runtime"))?;
-        orbit_providers::set_snapshot_orbit_home(home_dir);
+        let shims_dir = home_dir.join("shims");
+        let runtime_dir = home_dir.join("runtime");
+        #[cfg(not(windows))]
+        {
+            ensure_private_dir(home_dir)?;
+            ensure_private_dir(&shims_dir)?;
+            ensure_private_dir(&runtime_dir)?;
+        }
+        #[cfg(windows)]
+        {
+            for dir in [home_dir, shims_dir.as_path(), runtime_dir.as_path()] {
+                crate::platform::reject_link_or_reparse_point(dir)?;
+                std::fs::create_dir_all(dir)?;
+            }
+        }
 
         let keypair_path = home_dir.join("host-keypair.json");
-        let keypair = if keypair_path.exists() {
-            crate::platform::harden_private_file(&keypair_path)?;
-            let raw = std::fs::read_to_string(&keypair_path)?;
-            serde_json::from_str::<HostIdentityKeypair>(&raw)?
-        } else {
-            let generated = HostIdentityKeypair::generate()?;
-            let raw = serde_json::to_string_pretty(&generated)?;
-            // Temp file + 0600 / protected DACL + atomic rename (no readable window, no
-            // writing through a pre-planted symlink / junction).
-            crate::platform::write_private_file_atomic(&keypair_path, raw.as_bytes())?;
-            generated
-        };
+        let pairing_path = home_dir.join(PAIRING_SECRET_FILENAME);
+        let mcp_path = home_dir.join("mcp-token");
+        for cred in [
+            keypair_path.as_path(),
+            pairing_path.as_path(),
+            mcp_path.as_path(),
+        ] {
+            crate::platform::reject_link_or_reparse_point(cred)?;
+        }
+        let keypair_exists = keypair_path.try_exists()?;
+        let pairing_exists = pairing_path.try_exists()?;
+        let mcp_exists = mcp_path.try_exists()?;
+
+        let mut bootstrap_batch: Vec<(&Path, bool)> = Vec::with_capacity(6);
+        #[cfg(windows)]
+        {
+            bootstrap_batch.push((home_dir, true));
+            bootstrap_batch.push((shims_dir.as_path(), true));
+            bootstrap_batch.push((runtime_dir.as_path(), true));
+        }
+        if keypair_exists {
+            bootstrap_batch.push((keypair_path.as_path(), false));
+        }
+        if pairing_exists {
+            bootstrap_batch.push((pairing_path.as_path(), false));
+        }
+        if mcp_exists {
+            bootstrap_batch.push((mcp_path.as_path(), false));
+        }
+        orbit_shim::harden_private_paths(&bootstrap_batch)?;
+        orbit_providers::set_snapshot_orbit_home(home_dir);
+
+        let keypair = load_or_create_host_keypair_with_hardened(home_dir, keypair_exists)?;
 
         let persisted = DaemonPersistedConfig::load(home_dir);
-        let pairing_secret = load_or_create_pairing_secret(home_dir)?;
+        let pairing_secret =
+            load_or_create_pairing_secret_with_hardened(home_dir, true, pairing_exists)?;
         let pairing_secret_cache =
             PairingSecretCache::new(home_dir.to_path_buf(), pairing_secret.clone());
-        let mcp_token = crate::mcp::load_or_create_mcp_token(home_dir)?;
+        let mcp_token =
+            crate::mcp::load_or_create_mcp_token_with_hardened(home_dir, true, mcp_exists)?;
         let listen_port = Arc::new(RwLock::new(
             persisted.listen_addr.map(|a| a.port()).unwrap_or(0),
         ));
@@ -1705,4 +1803,368 @@ where
         auth_fingerprints: current_auth_fp,
     });
     (snapshots, true)
+}
+
+#[cfg(test)]
+mod concurrent_bootstrap_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_bootstrap_converges_on_single_host_id() {
+        // 1. High-contention direct credential initialization on a completely empty home.
+        let empty_dir = tempfile::tempdir().expect("empty tempdir");
+        let empty_home = empty_dir.path().to_path_buf();
+        let cred_barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut cred_tasks = Vec::new();
+        for _ in 0..8 {
+            let h = empty_home.clone();
+            let b = Arc::clone(&cred_barrier);
+            cred_tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let kp = load_or_create_host_keypair_with_hardened(&h, false)
+                    .expect("concurrent keypair");
+                let sec = load_or_create_pairing_secret_with_hardened(&h, false, false)
+                    .expect("concurrent pairing secret");
+                let mcp = crate::mcp::load_or_create_mcp_token_with_hardened(&h, false, false)
+                    .expect("concurrent mcp token");
+                (kp.host_id().expect("host_id"), sec, mcp)
+            }));
+        }
+        let mut cred_results = Vec::new();
+        for t in cred_tasks {
+            cred_results.push(t.await.expect("join cred task"));
+        }
+        let persisted_empty_kp: HostIdentityKeypair = serde_json::from_str(
+            &std::fs::read_to_string(empty_home.join("host-keypair.json"))
+                .expect("read empty-home keypair"),
+        )
+        .expect("parse empty-home keypair");
+        let expected_empty_id = persisted_empty_kp.host_id().expect("empty-home host_id");
+        let expected_empty_sec =
+            read_pairing_secret_strict(&empty_home).expect("read empty-home pairing secret");
+        let expected_empty_mcp = std::fs::read_to_string(empty_home.join("mcp-token"))
+            .expect("read empty-home mcp token")
+            .trim()
+            .to_string();
+        for (hid, sec, mcp) in cred_results {
+            assert_eq!(hid, expected_empty_id);
+            assert_eq!(sec, expected_empty_sec);
+            assert_eq!(mcp, expected_empty_mcp);
+        }
+
+        // 2. Full concurrent `DaemonRuntime::bootstrap` with missing identity files
+        //    (pre-create schema-migrated `orbit.db` so SQLite's non-transactional column
+        //    migration does not obscure identity convergence testing).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        drop(OrbitStore::open(home.join("orbit.db")).expect("init schema"));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let h = home.clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let rt = DaemonRuntime::bootstrap(&h)
+                    .await
+                    .expect("concurrent bootstrap");
+                (
+                    rt.host_info.host_id.clone(),
+                    rt.active_pairing_secret(),
+                    rt.mcp_token.clone(),
+                )
+            }));
+        }
+        let mut results = Vec::new();
+        for t in tasks {
+            results.push(t.await.expect("join bootstrap task"));
+        }
+        let persisted_raw = std::fs::read_to_string(home.join("host-keypair.json"))
+            .expect("read persisted keypair");
+        let persisted_kp: HostIdentityKeypair =
+            serde_json::from_str(&persisted_raw).expect("parse persisted keypair");
+        let persisted_host_id = persisted_kp.host_id().expect("persisted host_id");
+        let persisted_secret =
+            read_pairing_secret_strict(&home).expect("read persisted pairing secret");
+        let persisted_mcp = std::fs::read_to_string(home.join("mcp-token"))
+            .expect("read persisted mcp token")
+            .trim()
+            .to_string();
+        for (host_id, secret, mcp_token) in results {
+            assert_eq!(
+                host_id, persisted_host_id,
+                "all concurrent bootstrap callers must converge on the persisted host_id"
+            );
+            assert_eq!(
+                secret.as_deref(),
+                Some(persisted_secret.as_str()),
+                "all concurrent bootstrap callers must converge on the persisted pairing secret"
+            );
+            assert_eq!(
+                mcp_token, persisted_mcp,
+                "all concurrent bootstrap callers must converge on the persisted mcp token"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bootstrap_protects_nested_dirs_and_early_failure_under_permissive_umask() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const STAGE_ENV: &str = "ORBIT_TEST_UNIX_BOOTSTRAP_UMASK_STAGE";
+        const ROOT_ENV: &str = "ORBIT_TEST_UNIX_BOOTSTRAP_UMASK_ROOT";
+
+        if std::env::var(STAGE_ENV).as_deref() == Ok("child") {
+            let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("missing test root"));
+
+            // 1. Recursively created intermediate + private directories must all be 0700 under umask 0000.
+            let intermediate = root.join("nested_parent");
+            let nested_home = intermediate.join("orbit_home");
+            let rt = DaemonRuntime::bootstrap(&nested_home)
+                .await
+                .expect("nested bootstrap");
+            drop(rt);
+            for dir in [
+                intermediate.as_path(),
+                nested_home.as_path(),
+                nested_home.join("shims").as_path(),
+                nested_home.join("runtime").as_path(),
+            ] {
+                let mode = std::fs::symlink_metadata(dir)
+                    .expect("stat dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o700,
+                    "expected 0700 on {} under umask 0000, got {:o}",
+                    dir.display(),
+                    mode
+                );
+            }
+
+            // 2. Premature credential validation failure (symlink at pairing-secret) must leave
+            //    every created/existing private directory at 0700 under umask 0000.
+            let fail_home = root.join("fail_home");
+            std::fs::create_dir(&fail_home).expect("create fail_home");
+            symlink("/dev/null", fail_home.join(PAIRING_SECRET_FILENAME))
+                .expect("plant pairing-secret symlink");
+            let err = DaemonRuntime::bootstrap(&fail_home)
+                .await
+                .err()
+                .expect("symlinked pairing-secret must fail bootstrap");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("symlink")
+                    || err.to_string().to_ascii_lowercase().contains("reparse"),
+                "unexpected bootstrap error: {err}"
+            );
+            for dir in [
+                fail_home.as_path(),
+                fail_home.join("shims").as_path(),
+                fail_home.join("runtime").as_path(),
+            ] {
+                let mode = std::fs::symlink_metadata(dir)
+                    .expect("stat fail_home dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o700,
+                    "expected 0700 on {} after early bootstrap failure, got {:o}",
+                    dir.display(),
+                    mode
+                );
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 0000 && exec \"$1\" --exact server::runtime::concurrent_bootstrap_tests::unix_bootstrap_protects_nested_dirs_and_early_failure_under_permissive_umask",
+                "sh",
+            ])
+            .arg(&exe)
+            .env(STAGE_ENV, "child")
+            .env(ROOT_ENV, dir.path())
+            .output()
+            .expect("spawn umask 0000 child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "umask 0000 child test failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_bootstrap_hardens_identity_and_serves_healthz_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_path_buf();
+        let keypair = HostIdentityKeypair::generate().expect("generate keypair");
+        let expected_host_id = keypair.host_id().expect("host_id");
+        std::fs::write(
+            home.join("host-keypair.json"),
+            serde_json::to_string_pretty(&keypair).expect("serialize keypair"),
+        )
+        .expect("write keypair");
+        std::fs::write(
+            home.join(PAIRING_SECRET_FILENAME),
+            orbit_crypto::generate_pairing_secret(),
+        )
+        .expect("write pairing secret");
+        std::fs::write(
+            home.join("mcp-token"),
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        )
+        .expect("write mcp token");
+
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let icacls = root.join(r"System32\icacls.exe");
+            for name in ["host-keypair.json", "pairing-secret", "mcp-token"] {
+                let grant = std::process::Command::new(&icacls)
+                    .arg(home.join(name))
+                    .args(["/grant", "*S-1-1-0:F"])
+                    .output()
+                    .expect("run icacls");
+                assert!(grant.status.success(), "icacls grant failed for {name}");
+            }
+        }
+
+        // First bootstrap (mirrors `orbit daemon up` pre-flight).
+        let pre = DaemonRuntime::bootstrap(&home)
+            .await
+            .expect("bootstrap pre-flight");
+        assert_eq!(pre.host_info.host_id, expected_host_id);
+        drop(pre);
+
+        // Start daemon on ephemeral loopback port and verify `/healthz` responds promptly
+        // without blocking on redundant post-bind ACL work.
+        let startup_started = std::time::Instant::now();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let home_for_server = home.clone();
+        let server_task = tokio::spawn(async move {
+            crate::server::run_daemon_until_with_web(
+                crate::server::DaemonConfig {
+                    home_dir: home_for_server,
+                    listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    relay_url: None,
+                },
+                None,
+                None,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let startup_budget = Duration::from_secs(15);
+        let bound_addr = loop {
+            if server_task.is_finished() {
+                let res = server_task.await.expect("join exited daemon task");
+                panic!("daemon exited before publishing live listen address: {res:?}");
+            }
+            assert!(
+                startup_started.elapsed() < startup_budget,
+                "daemon did not publish live listen address within {:?}",
+                startup_budget
+            );
+            if let Some(addr) = crate::server::read_live_daemon_addr(&home) {
+                break addr;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .expect("build loopback http client");
+        let healthz_url = format!("http://{bound_addr}/healthz");
+        let post_bind_budget = Duration::from_secs(5);
+        let post_bind_started = std::time::Instant::now();
+        let mut verified = false;
+        while post_bind_started.elapsed() < post_bind_budget {
+            if let Ok(resp) = client.get(&healthz_url).send().await
+                && resp.status().is_success()
+                && let Ok(body) = resp.text().await
+                && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
+                && json.get("host_id").and_then(|v| v.as_str()) == Some(expected_host_id.as_str())
+            {
+                verified = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            verified && post_bind_started.elapsed() < post_bind_budget,
+            "daemon /healthz did not pass identity check on {bound_addr} within post-bind budget {:?} (elapsed {:?})",
+            post_bind_budget,
+            post_bind_started.elapsed()
+        );
+        assert!(
+            startup_started.elapsed() < startup_budget,
+            "daemon boot + /healthz exceeded startup budget {:?}: {:?}",
+            startup_budget,
+            startup_started.elapsed()
+        );
+
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+            let ps_mods = orbit_shim::windows_powershell5_modules_dir(&root);
+            for rel in [
+                "",
+                "shims",
+                "runtime",
+                "host-keypair.json",
+                "pairing-secret",
+                "mcp-token",
+                "orbit.db",
+            ] {
+                let target = if rel.is_empty() {
+                    home.clone()
+                } else {
+                    home.join(rel)
+                };
+                let check = std::process::Command::new(&ps_exe)
+                    .env("PSModulePath", &ps_mods)
+                    .env("ORBIT_TEST_PATH", &target)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+                    ])
+                    .output()
+                    .expect("run Get-Acl check");
+                assert!(
+                    check.status.success(),
+                    "expected protected ACL without Everyone on {}: {}",
+                    target.display(),
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
+
+        let _ = shutdown_tx.send(());
+        server_task
+            .await
+            .expect("join daemon task")
+            .expect("daemon clean shutdown");
+    }
 }

@@ -703,6 +703,21 @@ function collectWindowsPs5IsolationErrors(sources) {
         "crates/orbit-client-core/src/windows_acl.rs::restrict_path must invoke powershell5_command(), not system_tool()",
       );
     }
+    const batchRestrictBody = extractRustFnBody(
+      sources.winAclRs,
+      /\bfn\s+run_private_acl_entries\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !batchRestrictBody ||
+      !batchRestrictBody.includes("powershell5_command()") ||
+      /system_tool\s*\(\s*r#?"WindowsPowerShell\\v1\.0\\powershell\.exe"#?\s*\)/.test(
+        batchRestrictBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-client-core/src/windows_acl.rs::run_private_acl_entries must invoke powershell5_command(), not system_tool()",
+      );
+    }
   }
 
   if (sources.winServiceRs != null) {
@@ -888,6 +903,22 @@ if (ps5Sources.updaterRs && ps5Sources.winServiceRs && ps5Sources.relayLibRs) {
   );
   if (collectWindowsPs5IsolationErrors({ updaterRs: commentedUpdaterOrig }).length === 0) {
     errors.push("Section 8 self-check failed: block-commented updater original PSModulePath capture was not rejected");
+  }
+  if (ps5Sources.winAclRs) {
+    const mutatedBatchAcl = ps5Sources.winAclRs.replace(
+      /fn\s+run_private_acl_entries\b[\s\S]*?let\s+mut\s+child\s*=\s*powershell5_command\(\)/,
+      (m) =>
+        m.replace(
+          "let mut child = powershell5_command()",
+          'let mut child = system_tool(r"WindowsPowerShell\\v1.0\\powershell.exe")',
+        ),
+    );
+    if (
+      mutatedBatchAcl === ps5Sources.winAclRs ||
+      collectWindowsPs5IsolationErrors({ winAclRs: mutatedBatchAcl }).length === 0
+    ) {
+      errors.push("Section 8 self-check failed: batched windows_acl run_private_acl_entries regression was not rejected");
+    }
   }
 }
 

@@ -86,8 +86,12 @@ pub use workspace_sync::{
 };
 
 pub(crate) use migrations::{ColumnCache, ensure_table_column};
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 pub(crate) use migrations::{harden_sqlite_db_and_sidecars, harden_sqlite_parent_and_precreate};
+#[cfg(windows)]
+pub(crate) use migrations::{
+    harden_sqlite_parent_and_precreate_batched, harden_sqlite_post_open_sidecars,
+};
 pub(crate) use prompt_queue::{load_all_queued_prompts_grouped, load_queued_prompts_for_agent};
 pub(crate) use timeline::{
     coalesce_key, find_user_prompt_by_message_id_conn, patch_agent_message_delivery_in_table,
@@ -296,23 +300,27 @@ impl OrbitStore {
         key: Option<[u8; 32]>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        #[cfg(windows)]
+        let mut created_parent = false;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(windows)]
             orbit_shim::reject_if_symlink(parent)?;
             #[cfg(windows)]
-            let new_dir = !parent.try_exists()?;
-            std::fs::create_dir_all(parent)?;
-            #[cfg(windows)]
-            if new_dir {
-                orbit_shim::harden_private_dir(parent)?;
+            {
+                created_parent = !parent.try_exists()?;
             }
+            std::fs::create_dir_all(parent)?;
         }
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         harden_sqlite_parent_and_precreate(path)?;
+        #[cfg(windows)]
+        harden_sqlite_parent_and_precreate_batched(path, created_parent)?;
         let conn = Connection::open(path)?;
         let store = Self::init_connection(conn, key, Some(path.to_path_buf()))?;
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
+        #[cfg(windows)]
+        harden_sqlite_post_open_sidecars(path)?;
         Ok(store)
     }
 
@@ -389,5 +397,107 @@ fn opens_new_nested_database_path() -> Result<(), StoreError> {
     assert!(path.is_file());
     drop(store);
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_open_hardens_permissive_parent_before_create_and_secures_replaced_sidecars()
+-> Result<(), StoreError> {
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let icacls = root.join(r"System32\icacls.exe");
+    let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps_mods = orbit_shim::windows_powershell5_modules_dir(&root);
+
+    let assert_protected = |target: &Path| {
+        let check = std::process::Command::new(&ps_exe)
+            .env("PSModulePath", &ps_mods)
+            .env("ORBIT_TEST_PATH", target)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+            ])
+            .output()
+            .expect("run Get-Acl check");
+        assert!(
+            check.status.success(),
+            "expected protected ACL without Everyone on {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    };
+
+    let tmp_root = std::env::temp_dir().join(format!("orbit-store-acl-{}", uuid::Uuid::new_v4()));
+    let _cleanup = CleanupDir(tmp_root.clone());
+    std::fs::create_dir_all(&tmp_root)?;
+    // Grant inheritable Everyone:F on tmp_root so newly created child directories would inherit it
+    // unless OrbitStore hardens the parent before creating orbit.db.
+    let grant_root = std::process::Command::new(&icacls)
+        .arg(&tmp_root)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+        .output()?;
+    assert!(grant_root.status.success(), "icacls grant on root failed");
+
+    // 1. First-time creation inside a new child directory under permissive inheritable parent.
+    let child_dir = tmp_root.join("fresh-home");
+    let db_path = child_dir.join("orbit.db");
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+    let store = OrbitStore::open(&db_path)?;
+    assert_protected(&child_dir);
+    assert_protected(&db_path);
+    assert!(
+        wal_path.exists() && shm_path.exists(),
+        "expected WAL and SHM sidecars to exist while store is open"
+    );
+    assert_protected(&wal_path);
+    assert_protected(&shm_path);
+    drop(store);
+
+    // 2. Replace/create permissive -wal, -shm, and -journal sidecars before reopen and verify
+    //    the unconditional post-open hardening secures every surviving/recreated sidecar.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_owned();
+        s.push(suffix);
+        let sidecar = std::path::PathBuf::from(s);
+        if !sidecar.exists() {
+            std::fs::write(&sidecar, b"")?;
+        }
+        let grant = std::process::Command::new(&icacls)
+            .arg(&sidecar)
+            .args(["/grant", "*S-1-1-0:F"])
+            .output()?;
+        assert!(
+            grant.status.success(),
+            "icacls grant failed for {}",
+            sidecar.display()
+        );
+    }
+    let reopened = OrbitStore::open(&db_path)?;
+    assert_protected(&db_path);
+    assert!(
+        wal_path.exists() && shm_path.exists(),
+        "expected WAL and SHM sidecars to exist while reopened store is open"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = db_path.as_os_str().to_owned();
+        s.push(suffix);
+        let sidecar = std::path::PathBuf::from(s);
+        if sidecar.exists() {
+            assert_protected(&sidecar);
+        }
+    }
+    drop(reopened);
     Ok(())
 }

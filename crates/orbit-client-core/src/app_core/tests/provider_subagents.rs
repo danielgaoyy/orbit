@@ -878,3 +878,79 @@ fn provider_subagent_render_releases_hosts_while_waiting_for_markdown() {
     assert_eq!(turns.len(), 1);
     assert!(turns[0].terminal_reply.is_some());
 }
+
+#[test]
+fn provider_subagent_retry_projection_preserves_boundaries_and_raw_history() {
+    let core = core_with_stage_turns(0);
+    let notice = |level: &str, message: &str| TimelinePayload::Notice {
+        level: level.into(),
+        message: message.into(),
+    };
+    let payloads = [
+        notice("error", "API error (attempt 1/5): busy"),
+        notice("info", "Retrying (attempt 2): timeout"),
+        notice("info", "ordinary notice"),
+        TimelinePayload::AssistantMessage {
+            item_id: "answer".into(),
+            text: "ready".into(),
+            streaming: false,
+        },
+        notice("error", "API error (attempt 1/4): offline"),
+        TimelinePayload::UserPrompt {
+            message_id: "new".into(),
+            text: "again".into(),
+            badges: vec![],
+        },
+        notice("warning", "Retrying (attempt 1): wait"),
+        notice("error", "stopped"),
+    ];
+    let now = Utc::now();
+    let key = ("ag_win".to_owned(), "child".to_owned());
+    let events = payloads
+        .into_iter()
+        .enumerate()
+        .map(|(index, payload)| ProviderSubagentEvent {
+            seq: index as u64 + 1,
+            parent_agent_id: key.0.clone(),
+            subagent_id: key.1.clone(),
+            timestamp: now + chrono::Duration::seconds(index as i64),
+            payload,
+        })
+        .collect();
+    core.hosts
+        .write()
+        .expect("hosts")
+        .get_mut("h_win")
+        .expect("host")
+        .provider_subagent_timelines
+        .insert(key.clone(), events);
+
+    let projected = core.provider_subagent_timeline("h_win", &key.0, &key.1);
+    assert_eq!(
+        projected.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(projected[0].timestamp, now + chrono::Duration::seconds(1));
+    for (index, expected_level, expected_message) in [
+        (
+            0,
+            "warning",
+            "API error (recovered after 2 retries): timeout",
+        ),
+        (1, "info", "ordinary notice"),
+        (3, "error", "API error (attempt 1/4): offline"),
+        (5, "warning", "API error (attempt 1): wait"),
+        (6, "error", "stopped"),
+    ] {
+        assert!(
+            matches!(&projected[index].payload, TimelinePayload::Notice { level, message }
+            if level == expected_level && message == expected_message),
+            "{:?}",
+            projected[index]
+        );
+    }
+    let hosts = core.hosts.read().expect("hosts");
+    let raw = &hosts["h_win"].provider_subagent_timelines[&key];
+    assert_eq!(raw.len(), 8);
+    assert_eq!(raw[0].timestamp, now);
+}

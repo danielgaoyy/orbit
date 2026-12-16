@@ -2840,3 +2840,16 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `f2dbc59a7fbbb2ba2d3f380834bc915562b1f7d1` | 830–880 | 阻塞缓存时可写，最终保留回复 |
 
 原代码测试在 5.08 秒时失败。修复后 15 项主会话与子代理用例共 0.71 秒通过，Client Core Clippy 通过。测试中的五秒是竞争检测上限，不代表实际页面延时。
+
+## 接手批次一百四十三 · 复用子代理历史的读取快照
+
+保留主机读锁内生成的独立快照，在锁外原地压缩相邻重试。只在出现合并空位后移动后续事件，保留首条序号、最后时间戳、最高尝试次数与恢复判据。原始缓存不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `5a4cce569fe197d52a2dcf71dd6ce561bd878046` | 1–145 | 快照后再次逐条复制 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `2860cc33002915451e816cb36b9aea13d30188b7` | 1–111 | 原地压缩与恢复分界 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `1964c1d9e39a79d63f44bb5469e061988e115236` | 882–956 | 普通通知、重试、用户输入、错误、原始顺序与时间戳 |
+| `crates/orbit-protocol/src/runtime_notice.rs` | `b704833dd244abca03b1863873282337f829010a` | 1–105、285–314 | 既有通知语法与格式化 |
+
+新增对照用例在原实现和候选上均通过，主会话重试与子代理相关 16 项和 Client Core Clippy 通过。下一步单独测量快照与查找开销。

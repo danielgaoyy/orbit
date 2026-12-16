@@ -3,124 +3,90 @@
 use super::*;
 
 fn coalesce_provider_subagent_retry_events(
-    events: &[ProviderSubagentEvent],
+    mut events: Vec<ProviderSubagentEvent>,
 ) -> Vec<ProviderSubagentEvent> {
-    if events.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(events.len());
-    let mut idx = 0;
-
-    while idx < events.len() {
-        let ev = &events[idx];
-        let TimelinePayload::Notice { level, message } = &ev.payload else {
-            out.push(ev.clone());
-            idx += 1;
-            continue;
-        };
-        let Some(first_parsed) = orbit_protocol::parse_api_retry_notice(message) else {
-            out.push(ev.clone());
-            idx += 1;
-            continue;
-        };
-
-        let mut max_attempt = first_parsed.attempt;
-        let mut max_attempts = first_parsed.max_attempts;
-        let mut merged_count = 1u32;
-        let mut any_error_level = level == "error";
-        let mut any_already_recovered = first_parsed.already_recovered;
-        let mut latest_detail = first_parsed.detail;
-        let mut latest_ts = ev.timestamp;
-
-        let mut scan = idx + 1;
-        while scan < events.len() {
-            if let TimelinePayload::Notice {
-                level: l2,
-                message: m2,
-            } = &events[scan].payload
-                && let Some(next_parsed) = orbit_protocol::parse_api_retry_notice(m2)
-            {
-                merged_count = merged_count.saturating_add(1);
-                if next_parsed.attempt >= max_attempt {
-                    max_attempt = next_parsed.attempt;
-                    if !next_parsed.detail.is_empty() {
-                        latest_detail = next_parsed.detail;
-                    }
-                }
-                if next_parsed.max_attempts.is_some() {
-                    max_attempts = next_parsed.max_attempts;
-                }
-                if l2 == "error" {
-                    any_error_level = true;
-                }
-                if next_parsed.already_recovered {
-                    any_already_recovered = true;
-                }
-                latest_ts = events[scan].timestamp;
-                scan += 1;
-                continue;
-            }
-            break;
+    // Compact the caller's snapshot. Only move an event after a previous run left a gap.
+    let mut kept = 0;
+    let mut read = 0;
+    while let Some((event, rest)) = events[read..].split_first_mut() {
+        let consumed = merge_retry_run(event, rest);
+        if kept != read {
+            events.swap(kept, read);
         }
+        kept += 1;
+        read += consumed;
+    }
+    events.truncate(kept);
+    events
+}
 
-        let recovered = any_already_recovered || {
-            let mut progressed = false;
-            for later in &events[scan..] {
-                match &later.payload {
-                    TimelinePayload::UserPrompt { .. } => break,
-                    TimelinePayload::Notice { level: l, .. } if l == "error" => break,
-                    TimelinePayload::AssistantThinking { .. }
-                    | TimelinePayload::ToolCall { .. }
-                    | TimelinePayload::PermissionRequest { .. }
-                    | TimelinePayload::QuestionRequest { .. } => {
-                        progressed = true;
-                        break;
-                    }
-                    TimelinePayload::AssistantMessage {
-                        text, streaming, ..
-                    } if *streaming || !text.trim().is_empty() => {
-                        progressed = true;
-                        break;
-                    }
-                    TimelinePayload::Notice { level: l, .. }
-                        if l == "wakeup" || l == "compaction" =>
-                    {
-                        progressed = true;
-                        break;
-                    }
-                    _ => {}
-                }
+/// Fold adjacent retries into the first event, preserving its sequence and the last timestamp.
+fn merge_retry_run(first: &mut ProviderSubagentEvent, rest: &[ProviderSubagentEvent]) -> usize {
+    let TimelinePayload::Notice { level, message } = &mut first.payload else {
+        return 1;
+    };
+    let Some(mut retry) = orbit_protocol::parse_api_retry_notice(message) else {
+        return 1;
+    };
+
+    let mut consumed = 1;
+    let mut following = rest;
+    while let Some((event, tail)) = following.split_first()
+        && let TimelinePayload::Notice {
+            level: next_level,
+            message: next_message,
+        } = &event.payload
+        && let Some(next) = orbit_protocol::parse_api_retry_notice(next_message)
+    {
+        if next.attempt >= retry.attempt {
+            retry.attempt = next.attempt;
+            if !next.detail.is_empty() {
+                retry.detail = next.detail;
             }
-            progressed
-        };
-        let effective_level = if recovered {
-            "warning".to_string()
-        } else if any_error_level {
-            "error".to_string()
-        } else {
-            level.clone()
-        };
-        let clean_msg = orbit_protocol::format_api_retry_notice_message(
-            max_attempt,
-            max_attempts,
-            merged_count,
-            recovered,
-            &latest_detail,
-        );
-        out.push(ProviderSubagentEvent {
-            seq: ev.seq,
-            parent_agent_id: ev.parent_agent_id.clone(),
-            subagent_id: ev.subagent_id.clone(),
-            timestamp: latest_ts,
-            payload: TimelinePayload::Notice {
-                level: effective_level,
-                message: clean_msg,
-            },
-        });
-        idx = scan;
+        }
+        retry.max_attempts = next.max_attempts.or(retry.max_attempts);
+        retry.already_recovered |= next.already_recovered;
+        if next_level == "error" {
+            level.clone_from(next_level);
+        }
+        first.timestamp = event.timestamp;
+        consumed += 1;
+        following = tail;
     }
 
-    out
+    let recovered = retry.already_recovered || progressed_after_retry(following);
+    if recovered {
+        "warning".clone_into(level);
+    }
+    *message = orbit_protocol::format_api_retry_notice_message(
+        retry.attempt,
+        retry.max_attempts,
+        u32::try_from(consumed).unwrap_or(u32::MAX),
+        recovered,
+        &retry.detail,
+    );
+    consumed
+}
+
+fn progressed_after_retry(events: &[ProviderSubagentEvent]) -> bool {
+    for event in events {
+        match &event.payload {
+            TimelinePayload::UserPrompt { .. } => return false,
+            TimelinePayload::Notice { level, .. } if level == "error" => return false,
+            TimelinePayload::AssistantThinking { .. }
+            | TimelinePayload::ToolCall { .. }
+            | TimelinePayload::PermissionRequest { .. }
+            | TimelinePayload::QuestionRequest { .. } => return true,
+            TimelinePayload::AssistantMessage {
+                text, streaming, ..
+            } if *streaming || !text.trim().is_empty() => return true,
+            TimelinePayload::Notice { level, .. } if level == "wakeup" || level == "compaction" => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl OrbitAppCore {
@@ -141,7 +107,7 @@ impl OrbitAppCore {
                     .cloned()
             })
             .unwrap_or_default();
-        coalesce_provider_subagent_retry_events(&raw)
+        coalesce_provider_subagent_retry_events(raw)
     }
 
     /// Projects a provider-native subagent's `TimelinePayload` stream through the exact same

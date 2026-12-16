@@ -738,20 +738,26 @@ async fn handle_wire_rpc_fleet_inner(
             parent_agent_id,
             subagent_id,
             since_seq,
+            after_seq,
         } => {
+            let page = orbit_protocol::ProviderSubagentPageCursor {
+                since_seq,
+                after_seq: after_seq.unwrap_or_default(),
+            };
             subscribed_provider_subagents.insert((parent_agent_id.clone(), subagent_id.clone()));
             let (paid, sid) = (parent_agent_id.clone(), subagent_id.clone());
             rpc_store_map(
                 &runtime.store,
                 request_id,
                 "store_error",
-                move |s| s.fetch_provider_subagent_events_since(&paid, &sid, since_seq, 1000),
+                move |s| s.fetch_provider_subagent_page(&paid, &sid, page, 1000),
                 |(events, has_more)| WireMessage::ProviderSubagentTimelineCatchup {
                     request_id,
                     parent_agent_id,
                     subagent_id,
                     events,
                     has_more,
+                    page: has_more.then_some(page),
                 },
             )
             .await

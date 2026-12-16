@@ -129,7 +129,7 @@ impl OrbitAppCore {
         let mut auto_subscribe_agent: Option<String> = None;
         let mut continue_catchup: Option<(String, u64)> = None;
         let mut gap_watchdog_agents: Vec<String> = Vec::new();
-        let mut continue_subagent_catchup: Option<(String, String, u64)> = None;
+        let mut continue_subagent_catchup = None;
         let mut host_to_persist: Option<StoredHostProfile> = None;
         let mut rewound_files_restored_cwd: Option<String> = None;
         let mut stale_replica_agents: Vec<(String, bool)> = Vec::new();
@@ -1048,6 +1048,7 @@ impl OrbitAppCore {
                     subagent_id,
                     events,
                     has_more,
+                    page,
                     ..
                 } => {
                     let key = (parent_agent_id, subagent_id);
@@ -1104,12 +1105,21 @@ impl OrbitAppCore {
                     }
                     list.sort_by_key(|e| e.seq);
                     if has_more
-                        && let Some(next_since) = batch_max_seq
-                        && next_since > 0
-                        && (advanced || inserted_any)
+                        && let Some(page_end) = batch_max_seq
+                        && page_end > 0
                     {
-                        continue_subagent_catchup =
-                            Some((key.0.clone(), key.1.clone(), next_since));
+                        // A whole page can replace cached rows without growing the timeline.
+                        // Old daemons only understand a single cursor and may repeat a page.
+                        let next = match page {
+                            Some(p) if page_end > p.after_seq => {
+                                Some((p.since_seq, Some(page_end)))
+                            }
+                            None if advanced || inserted_any => Some((page_end, None)),
+                            _ => None,
+                        };
+                        if let Some((since_seq, after_seq)) = next {
+                            continue_subagent_catchup = Some((key.clone(), since_seq, after_seq));
+                        }
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
@@ -2947,7 +2957,9 @@ impl OrbitAppCore {
         for gap_agent_id in gap_watchdog_agents {
             self.schedule_timeline_gap_watchdog(host_id.to_string(), gap_agent_id);
         }
-        if let Some((parent_agent_id, subagent_id, since_seq)) = continue_subagent_catchup {
+        if let Some(((parent_agent_id, subagent_id), since_seq, after_seq)) =
+            continue_subagent_catchup
+        {
             self.dispatch_wire_queued(
                 host_id,
                 WireMessage::SubscribeProviderSubagent {
@@ -2955,6 +2967,7 @@ impl OrbitAppCore {
                     parent_agent_id,
                     subagent_id,
                     since_seq,
+                    after_seq,
                 },
             );
         }

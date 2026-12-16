@@ -7559,6 +7559,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         host_id,
         WireMessage::ProviderSubagentTimelineCatchup {
             request_id: Uuid::new_v4(),
+            page: None,
             parent_agent_id: "ag_p1".into(),
             subagent_id: "sub_a".into(),
             events: vec![
@@ -7610,11 +7611,64 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         assert_eq!(resubs, vec![("ag_p1".into(), "sub_a".into(), 2)]);
     }
 
+    // A reconnect may return only in-place changes below the cached maximum.
+    // The next page must retain the original filter, even when no event was inserted.
+    let replay = |page| WireMessage::ProviderSubagentTimelineCatchup {
+        request_id: Uuid::new_v4(),
+        parent_agent_id: "ag_p1".into(),
+        subagent_id: "sub_a".into(),
+        events: vec![ProviderSubagentEvent {
+            seq: 1,
+            parent_agent_id: "ag_p1".into(),
+            subagent_id: "sub_a".into(),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "m1".into(),
+                text: "edited".into(),
+                streaming: false,
+            },
+        }],
+        has_more: true,
+        page,
+    };
+    let mut page = orbit_protocol::ProviderSubagentPageCursor {
+        since_seq: 2,
+        after_seq: 0,
+    };
+    core.handle_inbound_wire(host_id, replay(Some(page)));
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let h = hosts.get_mut(host_id).expect("host");
+        assert!(h.transient_requests.iter().any(|m| matches!(
+            m,
+            WireMessage::SubscribeProviderSubagent {
+                since_seq: 2,
+                after_seq: Some(1),
+                ..
+            }
+        )));
+        h.transient_requests.clear();
+    }
+    // Neither a nonadvancing cursor nor a repeated legacy page should loop.
+    page.after_seq = 1;
+    core.handle_inbound_wire(host_id, replay(Some(page)));
+    core.handle_inbound_wire(host_id, replay(None));
+    assert!(
+        core.hosts
+            .read()
+            .expect("hosts")
+            .get(host_id)
+            .expect("host")
+            .transient_requests
+            .is_empty()
+    );
+
     // 4. Empty catchup with `has_more = true` must NOT infinite-loop
     core.handle_inbound_wire(
         host_id,
         WireMessage::ProviderSubagentTimelineCatchup {
             request_id: Uuid::new_v4(),
+            page: None,
             parent_agent_id: "ag_p1".into(),
             subagent_id: "sub_a".into(),
             events: Vec::new(),
@@ -7689,6 +7743,7 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         host_id,
         WireMessage::ProviderSubagentTimelineCatchup {
             request_id: Uuid::new_v4(),
+            page: None,
             parent_agent_id: "ag_p1".into(),
             subagent_id: "sub_a".into(),
             events: vec![

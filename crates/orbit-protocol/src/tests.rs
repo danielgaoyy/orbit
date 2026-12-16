@@ -4207,3 +4207,19 @@ fn cli_harness_update_and_recommended_routing_wire_roundtrip() {
         other => panic!("unexpected variant: {other:?}"),
     }
 }
+
+#[test]
+fn provider_subagent_legacy_pages_round_trip_without_cursor_fields() -> Result<(), serde_json::Error>
+{
+    let id = Uuid::new_v4();
+    for legacy in [
+        serde_json::json!({"op":"subscribe_provider_subagent","request_id":id,
+            "parent_agent_id":"p","subagent_id":"s","since_seq":12}),
+        serde_json::json!({"op":"provider_subagent_timeline_catchup","request_id":id,
+            "parent_agent_id":"p","subagent_id":"s","events":[],"has_more":false}),
+    ] {
+        let message: WireMessage = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(message)?, legacy);
+    }
+    Ok(())
+}

@@ -3212,3 +3212,69 @@ async fn scenario_18_antigravity_reactive_subagent_wakeup_and_anti_polling() {
 
 #[path = "plugins/lifecycle.rs"]
 mod plugin_lifecycle;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_subagent_reconnect_pages_past_a_thousand_in_place_edits() {
+    ensure_mock_claude_installed();
+    let home = new_temp_dir("psub_page");
+    let repo = new_temp_dir("psub_repo");
+    init_git_repo(&repo);
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("daemon");
+    let client = connect_direct_daemon(addr, &rt).await;
+    let parent = create_agent_rpc(
+        &client,
+        &repo.to_string_lossy(),
+        "[MOCK:ECHO] parent",
+        SessionMode::AcceptEdits,
+        None,
+        None,
+        false,
+    )
+    .await;
+    // Seed one complete page of previously seen items, then an unseen tail.
+    // The earlier items were all edited after the tail was appended.
+    let payload = serde_json::to_string(&TimelinePayload::AssistantThinking {
+        item_id: "item".into(),
+        text: "expanded".into(),
+    })
+    .expect("payload");
+    rt.store.execute_raw_sql_batch(&format!(
+        "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 1001)
+         INSERT INTO provider_subagent_events (seq, parent_agent_id, subagent_id, timestamp, payload_json, updated_seq)
+         SELECT i, '{}', 'worker', '2026-01-01T00:00:00Z', json_set('{}', '$.item_id', 'item-' || i),
+                CASE WHEN i <= 1000 THEN i+1001 ELSE i END FROM ids",
+        parent.agent_id, payload
+    )).expect("seed provider history");
+    let mut after_seq = None;
+    for expected in [1..=1000, 1001..=1001] {
+        let id = Uuid::new_v4();
+        let response = client.request(
+            WireMessage::SubscribeProviderSubagent {
+                request_id: id, parent_agent_id: parent.agent_id.clone(),
+                subagent_id: "worker".into(), since_seq: 1000, after_seq,
+            },
+            Duration::from_secs(15),
+            |msg| matches!(msg, WireMessage::ProviderSubagentTimelineCatchup { request_id, .. } if *request_id == id),
+        ).await.expect("catchup response");
+        let WireMessage::ProviderSubagentTimelineCatchup {
+            page,
+            events,
+            has_more,
+            ..
+        } = response
+        else {
+            panic!("unexpected reply");
+        };
+        assert!(events.iter().map(|e| e.seq).eq(expected));
+        assert_eq!(has_more, after_seq.is_none());
+        if has_more {
+            let cursor = page.expect("page bounds");
+            assert_eq!((cursor.since_seq, cursor.after_seq), (1000, 0));
+            after_seq = events.last().map(|e| e.seq);
+        } else {
+            assert!(page.is_none());
+        }
+    }
+}

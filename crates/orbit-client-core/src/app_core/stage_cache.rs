@@ -1668,6 +1668,7 @@ impl OrbitAppCore {
                 parent_agent_id: parent_agent_id.to_string(),
                 subagent_id: subagent_id.to_string(),
                 since_seq,
+                after_seq: None,
             },
         );
     }
@@ -1726,6 +1727,7 @@ impl OrbitAppCore {
                     parent_agent_id: parent_agent_id.to_string(),
                     subagent_id: subagent_id.to_string(),
                     since_seq,
+                    after_seq: None,
                 },
             );
         }

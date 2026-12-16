@@ -2741,3 +2741,31 @@ CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限�
 | `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 155–173 | 事件表、顺序索引和旧库兼容列 |
 
 首轮单测第一页得到 []，预期 [3]。修复后第二页返回 [4]，Store 140 项通过，全部目标 Clippy 无警告。连续无效记录会延长扫描，缓存仅保留当前页。另已提取旧 SQL 复现更新后重读第一页问题，后续独立处理。上一模块 05d06eab 的 Linux 整仓四线程测试 2,004 项通过、10 忽略，排除五个已计入父测试的子进程结果，临时目录 doctor 通过。
+
+## 接手批次一百三十八 · 让子代理时间线读过整页原位更新
+
+用旧查询构造 1,001 条事件，前 1,000 条随后更新。首次读到 1–1,000，再传 1,000 仍读到 1–1,000，客户端发现没有新增即停止。现将初始更新过滤值与顺序翻页位置分开，复用现有索引。新服务端在还有下一页时回显本页边界。客户端在主机锁内判断本页是否前进，锁外按同一主机、父代理、子代理请求下一页。无分页字段时沿用旧版防重复逻辑。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `f477988fc847be821fcca57900f9bc5ad3176ad9` | 320–357 | 原单游标读取 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `ec2fd386dc56cb6e5ab74bf9fd18c4efe255cf96` | 1–5、320–381 | 旧接口和顺序翻页 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `1dd93d07b7222b1731b94522e657aa8443a93eda` | 559–591 | 逆序原位更新、跳过未修改行、尾部新增 |
+| `crates/orbit-protocol/src/wire.rs` | `fd8459076b2cfd2cfb67c35c6b7f3702a6054c3b` | 1768–1796 | 原订阅和回复 |
+| `crates/orbit-protocol/src/wire.rs` | `785d6a24aae690f5b78ff00adcafd485da47acba` | 1781–1802 | 默认省略的续页字段 |
+| `crates/orbit-protocol/src/orchestration.rs` | `0e44a5ae5fad942cc83336e086ddf62b10e82651` | 282–297 | 边界和事件 |
+| `crates/orbit-protocol/src/tests.rs` | `a3ff11e90223aff74d6ead1b6e68adb45cedf2aa` | 4210–4225 | 原版 JSON 往返 |
+| `crates/orbit-daemon/src/server/policy.rs` | `fdb39c487a19b5ee646197440248ae19ec365706` | 88–102 | 订阅父代理范围 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `85c994af6486b8e6b634398f9f2bd93821880e9c` | 736–758 | 原 RPC |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `0aebbd81d2de5283c82055e9d5c6b9f73717371a` | 736–764 | 按页查询与响应 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `fcf105261c5535ff4f7b04c5060ec63f02b57999` | 31–47、3215–3280 | 实际 RPC 的 1,001 行用例 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d91d8edcabf054c3f921db0b272e589df00378f1` | 132、1046–1150、2950–2960 | 原入站逻辑和补拉 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `51863944d581780319ebea5012fcf919969a3d45` | 132、1051、1106–1123、2960–2973 | 新旧分页判定与锁外请求 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `ef799e2f47aaeb6275ebcc2ec332c060f09048d3` | 267–287、1640–1735 | 打开、预热和重连起点 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 877–890 | 首次订阅不带位置 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `37ba4ff3f5be87138882f3b45367843e47b50e36` | 7545–7665、7671、7746 | 旧版、缓存全命中及不前进页 |
+| `docs/architecture/daemon-and-shim.md` | `b4d47bf48e4fab3ec7d5f2b12002d16be5827d4b` | 71–73 | 服务端翻页 |
+| `docs/architecture/client-bridge.md` | `2144af756556a224dbf83ac6a64784be01ca77ee` | 13–15 | 客户端回退 |
+| `docs/README.md` | `54e18d80ca9a427d3f6245f22c17d8f4743db7af` | 35–37 | 索引 |
+
+Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入式守护进程千行更新 RPC 用例均通过。用 git archive e30b743f 的原协议编译解码器，确认新请求和响应均可解码。整仓 Clippy、WASM 目标、Desktop / Mobile / Windows 守卫、文档和版本检查通过。双游标需要两端都更新，混用旧端仍受旧分页限制。跨掉线与实时事件交错的连续性继续审阅。

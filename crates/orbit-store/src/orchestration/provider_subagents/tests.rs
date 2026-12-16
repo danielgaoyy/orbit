@@ -556,3 +556,36 @@ fn catchup_counts_readable_events_across_incompatible_payloads() -> Result<(), S
     assert!(!more);
     Ok(())
 }
+
+#[test]
+fn catchup_pages_advance_past_updated_rows_and_keep_the_original_filter() -> Result<(), StoreError>
+{
+    let store = OrbitStore::open_in_memory()?;
+    let write = |id: &str, text: &str| {
+        store.append_provider_subagent_event(
+            "parent",
+            "worker",
+            TimelinePayload::AssistantThinking {
+                item_id: id.into(),
+                text: text.into(),
+            },
+        )
+    };
+    let a = write("a", "old")?;
+    let b = write("b", "old")?;
+    let seen = write("unchanged", "cached")?;
+    let tail = write("tail", "new")?;
+    assert_eq!(write("b", "expanded")?.seq, b.seq);
+    assert_eq!(write("a", "expanded")?.seq, a.seq);
+    let mut page = orbit_protocol::ProviderSubagentPageCursor {
+        since_seq: seen.seq,
+        after_seq: 0,
+    };
+    for expected in [a.seq, b.seq, tail.seq] {
+        let (events, more) = store.fetch_provider_subagent_page("parent", "worker", page, 1)?;
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [expected]);
+        assert_eq!(more, expected != tail.seq);
+        page.after_seq = expected;
+    }
+    Ok(())
+}

@@ -882,6 +882,7 @@ impl OrbitAppCore {
                             parent_agent_id,
                             subagent_id,
                             since_seq,
+                            after_seq: None,
                         })
                         .await;
                 }

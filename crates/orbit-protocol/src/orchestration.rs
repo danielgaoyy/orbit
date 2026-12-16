@@ -279,6 +279,13 @@ pub struct ProviderSubagentDescriptor {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The update filter stays fixed across pages. Only the chronological position advances.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProviderSubagentPageCursor {
+    pub since_seq: u64,
+    pub after_seq: u64,
+}
+
 /// Sequenced read-only timeline entry belonging to a provider-native subagent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderSubagentEvent {

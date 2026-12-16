@@ -1783,6 +1783,9 @@ pub enum WireMessage {
         parent_agent_id: String,
         subagent_id: String,
         since_seq: u64,
+        /// Exclusive event position for subsequent pages of this catchup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
     },
     ProviderSubagentTimelineCatchup {
         request_id: Uuid,
@@ -1790,6 +1793,9 @@ pub enum WireMessage {
         subagent_id: String,
         events: Vec<ProviderSubagentEvent>,
         has_more: bool,
+        /// Bounds used to read this page. Absent on older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<ProviderSubagentPageCursor>,
     },
     ProviderSubagentTimelineLive {
         event: Box<ProviderSubagentEvent>,

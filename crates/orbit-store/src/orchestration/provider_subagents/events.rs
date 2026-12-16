@@ -1,7 +1,7 @@
 //! Provider timeline writes, replay checkpoints and incremental catchup.
 
 use chrono::Utc;
-use orbit_protocol::{ProviderSubagentEvent, TimelinePayload};
+use orbit_protocol::{ProviderSubagentEvent, ProviderSubagentPageCursor, TimelinePayload};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{OrbitStore, StoreError, parse_ts};
@@ -324,6 +324,24 @@ impl OrbitStore {
         since_seq: u64,
         limit: usize,
     ) -> Result<(Vec<ProviderSubagentEvent>, bool), StoreError> {
+        self.fetch_provider_subagent_page(
+            parent_agent_id,
+            subagent_id,
+            ProviderSubagentPageCursor {
+                since_seq,
+                after_seq: 0,
+            },
+            limit,
+        )
+    }
+
+    pub fn fetch_provider_subagent_page(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        page: ProviderSubagentPageCursor,
+        limit: usize,
+    ) -> Result<(Vec<ProviderSubagentEvent>, bool), StoreError> {
         let conn = self.read_conn()?;
         // Read in index order until we have one *decodable* event beyond the page.
         // Older binaries can encounter payload variants written by a newer daemon.
@@ -333,9 +351,15 @@ impl OrbitStore {
              WHERE parent_agent_id = ?1
                AND subagent_id = ?2
                AND COALESCE(updated_seq, seq) > ?3
+               AND seq > ?4
              ORDER BY seq ASC",
         )?;
-        let mut rows = stmt.query(params![parent_agent_id, subagent_id, since_seq as i64])?;
+        let mut rows = stmt.query(params![
+            parent_agent_id,
+            subagent_id,
+            page.since_seq,
+            page.after_seq
+        ])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
             let raw: String = row.get(2)?;

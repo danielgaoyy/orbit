@@ -3443,3 +3443,32 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 | --- | --- | --- | --- |
 | `crates/orbit-client-core/src/composer.rs` | `cfc2e4786a0cf7319036ba590831fad76eea9ec8` | 40–59、203–391、1065–1106、1220–1910 | 权限等待的调度、引用格式、命令和附件用例 |
 | `crates/orbit-client-core/src/composer/tests.rs` | `d27def86d210c69032de8e5819f1c0a1b0cd4ea9` | 迁移对照 | 复用前两批已读测试区间，未重复计入覆盖 |
+
+## Composer 合入前复验与版本同步
+
+[侧栏 PR #305](https://github.com/danielgaoyy/orbit/pull/305) 的 13 项检查均通过，合入提交 `652e86d4` 的树与在 `398e1654` 上通过 git merge-tree 计算的 `2c5bc5bb946f21879ea129439e5431a21fe2d1fb` 一致。Composer 十批重放到这个合入点，仅台账末尾追加冲突。和重放前的 `e57c6f5e` 对照，整个 Client Core 目录相同。
+
+[版本同步 #304](https://github.com/danielgaoyy/orbit/pull/304) 把 0.15.34 改为 0.15.35，构建号为 15035。核对了发布说明、桌面模拟主机和各平台版本回退值。下表仅记录实际阅读的差异行。
+
+| 路径 | 851d0def 原 Blob 与行号 | 398e1654 新 Blob 与行号 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `078b748c0f1dab092f9326d44f09ec5f3996b335` · 256 | `550a77b1f76b72362b005a3dc23b4ac6b6d97585` · 13–25、269–270 |
+| `Cargo.lock` | `5e5bdc60916f5eb051f7e027cbe1cbec1bc16a61` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `4307d260da688484521511b59f8ab897ede2f6af` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `608b75ca5c15c1b69799858fda3d41af293a5b68` · 24 | `b6a1e08abc102405336a0f4d4bd00cc2d789f6c4` · 24 |
+| `apps/android/app/build.gradle.kts` | `bbf361057d2f98b133fe4a98445c9c03baa26750` · 49–50 | `76157aac331f6e29e81ea24ccfb9b69718592402` · 49–50 |
+| `apps/desktop/package-lock.json` | `72473838bd9aacf79b3dae23428811a91361385a` · 3、9 | `a1f8a03ca83b03ea038fcf6af1dd51a91309e994` · 3、9 |
+| `apps/desktop/package.json` | `6145642d6c521741feab52cdd83803d9b492eb83` · 4 | `0f488b7c262dbe5d3589c3d97c4061df8afaf741` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `4919b5eb8c8dbf699e10d108c7e81996a3054e20` · 60、223、227 | `4a3753f7043a26c998d604561de8c02d608aeac8` · 60、223、227 |
+| `apps/desktop/src-tauri/Cargo.lock` | `7b0654a39110dc77798c5f489f7bf1908606bf8d` · 3890、3922、3943、3979、3991、4012、4029、4047 | `5434bcc0252ad4964e42b81324d3aeaf129f4c17` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `e3587465ae5bbf81d5f7720b1c346d501e17ad43` · 3 | `cfb43b7b5884e2c8d484093308ba1a624d50a390` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `329295f9f5b1a19cc69002a935b2827f4cbf7d0d` · 4 | `33cba994b7b28aefda2ccc42bf144a6ae74c8682` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `7bfb9f1097542303d1b108fc9143895cc53cdd53` · 51 | `fbe79bd007dd5e98da16b1a1c47cef793a3fec44` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `fe96faf2624682e8d68587a71fefaaea096ef338` · 840 | `59e4020018c7e43858924e1441dcd9fc7c092c42` · 840 |
+| `apps/docs/package-lock.json` | `e583b916b2dd22d85b3975ff67ca2da460e8ac12` · 3、9 | `8f45b512135ec689b5f8433f0faa952af67a9706` · 3、9 |
+| `apps/docs/package.json` | `e0516354f774eff506c169a09b50a9c50c1cd06c` · 4 | `03c3a782312d4b5d83d18f6d198dd3d9b6a07cb3` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `8c5b75c77942185a441c210196af53de3ef18b7d` · 3 | `ee0951a5258b6566b44375ebb8a185063220f055` · 3 |
+| `apps/harmony/AppScope/app.json5` | `4f9c69e38062263a83b7901089af6cac01d8948e` · 5–6 | `9093838f7be9da3440a5cbdc9b6d3e75625fe838` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `115169f26e698d2e320eba1c4e7df43f80ba39b6` · 10585 | `0806424cb876bc6177a4b4fc2e8e3f43f2f43efa` · 10585 |
+| `apps/ios/project.yml` | `2f397169d5d7759d710415547d53fcfa56852146` · 13–14 | `76171536ac160bce2b756e91f0879b18367a2ef9` · 13–14 |
+
+在 `652e86d4` 上复验，Core 407、WASM 7、HarmonyOS 27、UniFFI 12 项通过，1 项忽略。此前失败的混合版本组网用例连续两轮通过。工作区全目标严格 Clippy 与 wasm32 编译通过。

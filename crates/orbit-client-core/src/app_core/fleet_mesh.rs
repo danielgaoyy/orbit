@@ -3481,7 +3481,7 @@ impl OrbitAppCore {
                 let Some(core) = weak_core.upgrade() else {
                     break;
                 };
-                if core.app_in_background.load(Ordering::Relaxed)
+                if core.notifications.app_in_background.load(Ordering::Relaxed)
                     || !core.network_online.load(Ordering::Relaxed)
                     || !core.cloud_sync_poll_eligible.load(Ordering::Relaxed)
                 {

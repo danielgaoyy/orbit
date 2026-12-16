@@ -3566,3 +3566,31 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 | `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 102–118 | HarmonyOS 发送入口 |
 | `crates/orbit-client-core/src/app_core/outbox.rs` | `ff2846019e8c64154cc65c4548429b321f180f49` | 5–32、87–100、276–306 | 复用失败清理和锁外通知 |
 | `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `986c98e20c681f18d35af06e67b532eeec27554c` | 266–323 | 容量达到上限的发送测试 |
+
+### 发件箱与普通通知共用派发逻辑
+
+异步发件箱回滚和主线程通知原来分开维护版本号、后台抑制及订阅回调。现在两者共用 CoreNotifications，保留在后台递增版本、前台补同步和释放订阅锁后调用的顺序。刷新任务只克隆一个通知句柄，原有四个单独克隆及装箱回调移除。新增与替换订阅复用同一包装逻辑。Core 411 通过、1 忽略，严格 Clippy、差异与文档索引通过。运行时净增 8 行，测试行数不变。未据此推算实机收益。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` | 119–181、560–635、991–1055、1190–1292 | 订阅、初始化和派发 |
+| `crates/orbit-client-core/src/app_core/notifications.rs` | `92f7c569912ed1be2460f62e084929941f03ccf3` | 1–68、415–492 | 合并事件及终端字节策略 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `b7f6156275cd0e57939255373cc9a655f34cf1a9` | 24010–24092 | 后台抑制、前台补发 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `e5c88d8439885e08c561a451b95652856753e6e2` | 185–350、1518–1600、1780–2083 | 移动端刷新和追赶准备 |
+| `crates/orbit-client-core/src/app_core/timeline_sync.rs` | `60c0a919d3a8516746bd483553e9cc0bf30417b1` | 1–146 | 主机游标、旧副本回退 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 83–103、360–398 | 传输测试句柄 |
+| `crates/orbit-client-core/src/app_core/fleet_mesh.rs` | `1166642f8fd7f026204bdd134c6dfae55a3b46f2` | 3484 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/fleet_mesh.rs` | `d16d54aba47d6a4edb56dc4d3460d88421467a2e` | 3484 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/git_review.rs` | `e8a2d819572d8d302d9cd97a6fd62440b792448a` | 272 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/git_review.rs` | `7281b1104b2fce8700a0d4f46595e4f168407c56` | 272 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` | 599、602、625–626、1024、1027、1050–1051、1192–1254、1259–1275、1312、1332、1424、1664、1734 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `81b7068d93aa2521be75390a9bc697f4101b59b1` | 599、1021、1226、1246、1338、1578、1648 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/notifications.rs` | `1b6ad2af244e1877f884e64965c6bd51c99dde34` | 432–535 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/outbox.rs` | `ff2846019e8c64154cc65c4548429b321f180f49` | 65–68、71–85、96–100、103–109 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/outbox.rs` | `f8d123456dea5743223dbf71800bb7a554aacf7c` | 65、78–81、84–88 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `92a3fe9e76e7e0fe52d8d20a99b3cb3af0a2f3b3` | 139 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `35cb19e4e8baaa2a151b4233a74189a048f07c3f` | 139 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `b7f6156275cd0e57939255373cc9a655f34cf1a9` | 24047、24063、24066–24067、24087、24090 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `66de1376fb434d82fc9f2e2058e90968b911643c` | 24047、24063、24066–24067、24087、24090 | 通知派发和调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `e5c88d8439885e08c561a451b95652856753e6e2` | 519、876、1314、1330、1807–1808、1947、1980 | 通知派发和调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 519、876–880、1318、1334、1811–1817、1956–1958、1991 | 通知派发和调用点 · 新增 |

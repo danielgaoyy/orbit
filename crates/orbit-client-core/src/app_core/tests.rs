@@ -24044,7 +24044,7 @@ fn mobile_background_suppresses_non_critical_emissions_and_resyncs_on_foreground
         .insert(host_id.clone(), state);
 
     core.on_app_background();
-    assert!(core.app_in_background.load(Ordering::Acquire));
+    assert!(core.notifications.app_in_background.load(Ordering::Acquire));
 
     core.emit(|revision| CoreNotification::FleetChanged { revision });
     core.emit(|revision| CoreNotification::HostChanged {
@@ -24060,11 +24060,11 @@ fn mobile_background_suppresses_non_critical_emissions_and_resyncs_on_foreground
         capture.0.lock().expect("lock").is_empty(),
         "background mode must suppress routine UI notifications"
     );
-    assert!(core.pending_bg_resync.load(Ordering::Acquire));
+    assert!(core.notifications.pending_bg_resync.load(Ordering::Acquire));
 
     core.on_app_foreground();
-    assert!(!core.app_in_background.load(Ordering::Acquire));
-    assert!(!core.pending_bg_resync.load(Ordering::Acquire));
+    assert!(!core.notifications.app_in_background.load(Ordering::Acquire));
+    assert!(!core.notifications.pending_bg_resync.load(Ordering::Acquire));
     let events = capture.0.lock().expect("lock");
     assert!(
         events
@@ -24084,10 +24084,10 @@ fn mobile_background_suppresses_non_critical_emissions_and_resyncs_on_foreground
 fn mobile_replica_flush_cannot_reenter_background_after_foreground() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
     core.mark_app_background();
-    assert!(core.app_in_background.load(Ordering::Acquire));
+    assert!(core.notifications.app_in_background.load(Ordering::Acquire));
     core.on_app_foreground();
     core.flush_mobile_replica();
-    assert!(!core.app_in_background.load(Ordering::Acquire));
+    assert!(!core.notifications.app_in_background.load(Ordering::Acquire));
 }
 
 #[test]

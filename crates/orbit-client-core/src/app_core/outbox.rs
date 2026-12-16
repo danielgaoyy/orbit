@@ -62,27 +62,9 @@ impl OrbitAppCore {
         };
         let hosts = Arc::clone(&self.hosts);
         let store = Arc::clone(&self.store);
-        let subscribers = Arc::clone(&self.subscribers);
-        let revision = Arc::clone(&self.revision);
-        let app_in_background = Arc::clone(&self.app_in_background);
-        let pending_bg_resync = Arc::clone(&self.pending_bg_resync);
+        let notifications = Arc::clone(&self.notifications);
         let host_id = host_id.to_owned();
         self.runtime.spawn(async move {
-            let emit_ev = |make_event: Box<dyn FnOnce(u64) -> CoreNotification + Send>| {
-                let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
-                if app_in_background.load(Ordering::Relaxed) {
-                    pending_bg_resync.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let ev = make_event(rev);
-                let subs = subscribers
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                for s in subs {
-                    s.on_notification(ev.clone());
-                }
-            };
             let rollback_evicted_send_prompt = |request_id: Uuid,
                                                 agent_id: &str,
                                                 message_id: Option<&str>,
@@ -93,20 +75,17 @@ impl OrbitAppCore {
                     h.reject_outbox_prompt(request_id, agent_id, message_id, reason)
                 };
                 if mutated_host {
-                    let hid = host_id.clone();
-                    emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
-                        revision: rev,
-                        host_id: hid,
-                    }));
+                    notifications.emit(|revision| CoreNotification::HostChanged {
+                        revision,
+                        host_id: host_id.clone(),
+                    });
                 }
                 if mutated_timeline {
-                    let hid = host_id.clone();
-                    let aid = agent_id.to_string();
-                    emit_ev(Box::new(move |rev| CoreNotification::TimelineChanged {
-                        revision: rev,
-                        host_id: hid,
-                        agent_id: aid,
-                    }));
+                    notifications.emit(|revision| CoreNotification::TimelineChanged {
+                        revision,
+                        host_id: host_id.clone(),
+                        agent_id: agent_id.to_owned(),
+                    });
                 }
             };
             let _guard = writer.lock().await;

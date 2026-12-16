@@ -269,7 +269,7 @@ impl OrbitAppCore {
         path: Option<&str>,
         staged: bool,
     ) -> GitReviewView {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         let norm_path = canonical_git_rel_path(path);
         let (
             cache_key,

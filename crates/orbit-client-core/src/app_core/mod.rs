@@ -596,10 +596,9 @@ pub struct OrbitAppCore {
     project_order: Arc<RwLock<Vec<String>>>,
     thread_prefs: Arc<RwLock<HashMap<(String, String), ClientThreadPref>>>,
     pin_order_seq: Arc<AtomicU64>,
-    subscribers: Arc<Mutex<Vec<Arc<dyn CoreEventSubscriber>>>>,
+    notifications: Arc<CoreNotifications>,
     terminal_binary_subscribers: Arc<Mutex<Vec<TerminalBinarySubscriberEntry>>>,
     terminal_binary_sub_seq: Arc<AtomicU64>,
-    revision: Arc<AtomicU64>,
     sidebar_mutation_epoch: Arc<AtomicU64>,
     sidebar_cache: Mutex<SidebarViewCache>,
     git_review_cache: Mutex<GitReviewViewCache>,
@@ -622,8 +621,6 @@ pub struct OrbitAppCore {
     client_instance_id: String,
     draft_coalescer: Arc<ComposerDraftCoalescer>,
     media_server: Arc<crate::media_server::MediaServerState>,
-    app_in_background: Arc<AtomicBool>,
-    pending_bg_resync: Arc<AtomicBool>,
     network_online: Arc<AtomicBool>,
     network_is_cellular: Arc<AtomicBool>,
     last_route_was_relay: Arc<RwLock<HashMap<String, bool>>>,
@@ -1021,10 +1018,9 @@ impl OrbitAppCore {
             project_order: Arc::new(RwLock::new(initial_project_order)),
             thread_prefs: Arc::new(RwLock::new(initial_prefs)),
             pin_order_seq: Arc::new(AtomicU64::new(max_pin_order.saturating_add(1))),
-            subscribers: Arc::new(Mutex::new(Vec::new())),
+            notifications: Arc::new(CoreNotifications::new()),
             terminal_binary_subscribers: Arc::new(Mutex::new(Vec::new())),
             terminal_binary_sub_seq: Arc::new(AtomicU64::new(1)),
-            revision: Arc::new(AtomicU64::new(1)),
             sidebar_mutation_epoch: Arc::new(AtomicU64::new(0)),
             sidebar_cache: Mutex::new(SidebarViewCache::default()),
             git_review_cache: Mutex::new(GitReviewViewCache::default()),
@@ -1047,8 +1043,6 @@ impl OrbitAppCore {
             client_instance_id: format!("cli_{}", Uuid::new_v4().simple()),
             draft_coalescer: Arc::new(ComposerDraftCoalescer::default()),
             media_server: Arc::new(crate::media_server::MediaServerState::new(media_cache_dir)),
-            app_in_background: Arc::new(AtomicBool::new(false)),
-            pending_bg_resync: Arc::new(AtomicBool::new(false)),
             network_online: Arc::new(AtomicBool::new(true)),
             network_is_cellular: Arc::new(AtomicBool::new(false)),
             last_route_was_relay: Arc::new(RwLock::new(HashMap::new())),
@@ -1189,88 +1183,8 @@ impl OrbitAppCore {
         Ok(core)
     }
 
-    pub fn subscribe(&self, sub: Arc<dyn CoreEventSubscriber>) {
-        self.subscribe_with_options(SubscribeOptions::default(), sub);
-    }
-
-    pub fn subscribe_coalesced(&self, min_interval_ms: u64, sub: Arc<dyn CoreEventSubscriber>) {
-        self.subscribe_with_options(
-            SubscribeOptions {
-                min_interval_ms,
-                include_terminal_raw_bytes: false,
-            },
-            sub,
-        );
-    }
-
-    pub fn subscribe_with_options(
-        &self,
-        options: SubscribeOptions,
-        sub: Arc<dyn CoreEventSubscriber>,
-    ) {
-        let wrapped: Arc<dyn CoreEventSubscriber> = if options.min_interval_ms == 0 {
-            if options.include_terminal_raw_bytes {
-                sub
-            } else {
-                Arc::new(StripTerminalBytesSubscriber { downstream: sub })
-            }
-        } else {
-            Arc::new(CoalescingSubscriber::new(
-                sub,
-                self.runtime.clone(),
-                Duration::from_millis(options.min_interval_ms),
-                options.include_terminal_raw_bytes,
-            ))
-        };
-        if let Ok(mut guard) = self.subscribers.lock() {
-            guard.push(wrapped);
-        }
-    }
-
-    pub fn replace_subscribers(
-        &self,
-        options: SubscribeOptions,
-        sub: Arc<dyn CoreEventSubscriber>,
-    ) {
-        let wrapped: Arc<dyn CoreEventSubscriber> = if options.min_interval_ms == 0 {
-            if options.include_terminal_raw_bytes {
-                sub
-            } else {
-                Arc::new(StripTerminalBytesSubscriber { downstream: sub })
-            }
-        } else {
-            Arc::new(CoalescingSubscriber::new(
-                sub,
-                self.runtime.clone(),
-                Duration::from_millis(options.min_interval_ms),
-                options.include_terminal_raw_bytes,
-            ))
-        };
-        if let Ok(mut guard) = self.subscribers.lock() {
-            guard.clear();
-            guard.push(wrapped);
-        }
-    }
-
     pub fn discover_local_daemon_uri(&self) -> Option<String> {
         discover_local_daemon_pairing_uri()
-    }
-
-    fn emit(&self, make_event: impl FnOnce(u64) -> CoreNotification) {
-        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.app_in_background.load(Ordering::Relaxed) {
-            self.pending_bg_resync.store(true, Ordering::Relaxed);
-            return;
-        }
-        let ev = make_event(rev);
-        let subs = self
-            .subscribers
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        for s in subs {
-            s.on_notification(ev.clone());
-        }
     }
 
     /// Reclaim Rust-side in-memory caches in response to OS memory pressure (`0` = moderate,
@@ -1309,7 +1223,7 @@ impl OrbitAppCore {
     }
 
     pub fn fleet_overview(&self) -> FleetOverviewView {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         let cards = self
             .hosts
             .read()
@@ -1329,7 +1243,7 @@ impl OrbitAppCore {
     }
 
     pub fn host_detail(&self, host_id: &str) -> Option<HostDetailView> {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         let guard = self.hosts.read().ok()?;
         let state = guard.get(host_id)?;
         let prefs_guard = self.thread_prefs.read().ok();
@@ -1421,7 +1335,7 @@ impl OrbitAppCore {
         active_agent_id: Option<&str>,
         active_cwd: Option<&str>,
     ) -> crate::sidebar::FleetSidebarView {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         let sidebar_mutation_epoch = self.sidebar_mutation_epoch.load(Ordering::Acquire);
         let now_ms = unix_ms_now();
         let conflict_time_bucket = now_ms / 30_000;
@@ -1661,7 +1575,7 @@ impl OrbitAppCore {
             },
         );
         // Only cache when state revisions did not advance while building outside locks.
-        if self.revision.load(Ordering::SeqCst) == rev
+        if self.notifications.revision() == rev
             && self.sidebar_mutation_epoch.load(Ordering::Acquire) == sidebar_mutation_epoch
             && let Ok(mut cache) = self.sidebar_cache.lock()
         {
@@ -1731,7 +1645,7 @@ impl OrbitAppCore {
 
     /// Returns the strongly-typed cross-device UI preference view backed by SQLite + dual-path sync.
     pub fn ui_preferences(&self) -> orbit_protocol::ClientUiPreferencesView {
-        let rev = self.revision.load(Ordering::SeqCst);
+        let rev = self.notifications.revision();
         self.ui_prefs
             .read()
             .map(|g| g.to_view(rev))

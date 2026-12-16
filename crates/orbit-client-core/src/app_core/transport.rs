@@ -516,7 +516,7 @@ impl OrbitAppCore {
                 .unwrap_or(false);
         let smart_options = crate::native::ConnectSmartOptions {
             prefer_relay_immediately,
-            app_in_background: Some(Arc::clone(&self.app_in_background)),
+            app_in_background: Some(Arc::clone(&self.notifications.app_in_background)),
         };
 
         let connect_fut = async {
@@ -873,7 +873,11 @@ impl OrbitAppCore {
                         target_env = "ohos"
                     )) {
                         tokio::time::sleep(Duration::from_millis(320)).await;
-                        if tier2_core.app_in_background.load(Ordering::Relaxed) {
+                        if tier2_core
+                            .notifications
+                            .app_in_background
+                            .load(Ordering::Relaxed)
+                        {
                             return;
                         }
                         let still_same_gen = tier2_core
@@ -1311,7 +1315,7 @@ impl OrbitAppCore {
     }
 
     pub(super) fn schedule_reconnect(self: &Arc<Self>, host_id: String, delay_ms: u64) {
-        if self.app_in_background.load(Ordering::Relaxed)
+        if self.notifications.app_in_background.load(Ordering::Relaxed)
             || !self.network_online.load(Ordering::Relaxed)
         {
             return;
@@ -1327,7 +1331,7 @@ impl OrbitAppCore {
         let core = Arc::clone(self);
         self.runtime.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let paused = core.app_in_background.load(Ordering::Relaxed)
+            let paused = core.notifications.app_in_background.load(Ordering::Relaxed)
                 || !core.network_online.load(Ordering::Relaxed);
             let still_disconnected = core
                 .hosts
@@ -1804,8 +1808,13 @@ impl OrbitAppCore {
     pub fn on_app_foreground(self: &Arc<Self>) {
         type ConnectedRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
 
-        self.app_in_background.store(false, Ordering::Release);
-        let had_bg_changes = self.pending_bg_resync.swap(false, Ordering::AcqRel);
+        self.notifications
+            .app_in_background
+            .store(false, Ordering::Release);
+        let had_bg_changes = self
+            .notifications
+            .pending_bg_resync
+            .swap(false, Ordering::AcqRel);
         let is_online = self.network_online.load(Ordering::Relaxed);
 
         let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
@@ -1944,7 +1953,9 @@ impl OrbitAppCore {
     }
 
     pub fn mark_app_background(&self) {
-        self.app_in_background.store(true, Ordering::Release);
+        self.notifications
+            .app_in_background
+            .store(true, Ordering::Release);
     }
 
     pub fn flush_mobile_replica(&self) {
@@ -1977,7 +1988,7 @@ impl OrbitAppCore {
             .network_is_cellular
             .swap(is_cellular, Ordering::Relaxed);
         self.network_online.store(is_online, Ordering::Release);
-        if !is_online || self.app_in_background.load(Ordering::Relaxed) {
+        if !is_online || self.notifications.app_in_background.load(Ordering::Relaxed) {
             return;
         }
         let bearer_changed = prev_cellular != is_cellular;

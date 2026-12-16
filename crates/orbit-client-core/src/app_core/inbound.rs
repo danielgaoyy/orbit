@@ -752,23 +752,7 @@ impl OrbitAppCore {
                     state.pending_gap_resubscribe.remove(&agent_id);
                     state.conditional_timers.retain(|t| t.agent_id != agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
-                    state.provider_subagents.remove(&agent_id);
-                    state
-                        .provider_subagent_timelines
-                        .retain(|(pid, _), _| pid != &agent_id);
-                    state
-                        .provider_subagent_access_order
-                        .retain(|(pid, _)| pid != &agent_id);
-                    if state
-                        .active_provider_subagent
-                        .as_ref()
-                        .is_some_and(|(pid, _)| pid == &agent_id)
-                    {
-                        state.active_provider_subagent = None;
-                    }
-                    state
-                        .subscribed_provider_subagents
-                        .retain(|(pid, _), _| pid != &agent_id);
+                    state.remove_provider_subagent_history(&agent_id);
                     state.stage_cache.remove(&agent_id);
                     state.stage_access_order.retain(|id| id != &agent_id);
                     state.stage_dirty.remove(&agent_id);
@@ -1052,6 +1036,9 @@ impl OrbitAppCore {
                     ..
                 } => {
                     let key = (parent_agent_id, subagent_id);
+                    if !state.wants_provider_subagent(&key) {
+                        return;
+                    }
                     let list = state
                         .provider_subagent_timelines
                         .entry(key.clone())
@@ -1135,14 +1122,13 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains_key(&key)
-                    {
-                        notify_host = true;
-                    }
+                    notify_host = true;
                 }
                 WireMessage::ProviderSubagentTimelineLive { event } => {
                     let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
+                    if !state.wants_provider_subagent(&key) {
+                        return;
+                    }
                     let list = state
                         .provider_subagent_timelines
                         .entry(key.clone())
@@ -1163,11 +1149,7 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    if state.active_provider_subagent.as_ref() == Some(&key)
-                        || state.subscribed_provider_subagents.contains_key(&key)
-                    {
-                        notify_host = true;
-                    }
+                    notify_host = true;
                 }
                 WireMessage::RewindPreviewResult {
                     request_id,

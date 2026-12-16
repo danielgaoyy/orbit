@@ -721,6 +721,26 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         );
     }
 
+    // The daemon can still stream events for tabs evicted from this client.
+    let late = |subagent_id: &str| WireMessage::ProviderSubagentTimelineLive {
+        event: Box::new(ProviderSubagentEvent {
+            seq: 14,
+            parent_agent_id: "ag_p1".into(),
+            subagent_id: subagent_id.into(),
+            timestamp: now,
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "late".into(),
+                text: "late frame".into(),
+                streaming: false,
+            },
+        }),
+    };
+    core.handle_inbound_wire(host_id, late("sub_evict_0"));
+    assert!(
+        core.provider_subagent_timeline(host_id, "ag_p1", "sub_evict_0")
+            .is_empty()
+    );
+
     // 7. AgentDeleted must prune subagent timelines, active subagent, subscriptions, caches, and sets
     core.handle_inbound_wire(
         host_id,
@@ -728,10 +748,21 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
             agent_id: "ag_p1".into(),
         },
     );
+    core.handle_inbound_wire(host_id, late("sub_a"));
+    core.handle_inbound_wire(
+        host_id,
+        replay(Some(orbit_protocol::ProviderSubagentPageCursor {
+            since_seq: 0,
+            after_seq: 0,
+        })),
+    );
     {
         let hosts = core.hosts.read().expect("hosts");
         let h = hosts.get(host_id).expect("host");
         assert!(h.provider_subagent_timelines.is_empty());
+        assert!(!h.transient_requests.iter().any(|request| matches!(request,
+            WireMessage::SubscribeProviderSubagent { parent_agent_id, .. } if parent_agent_id == "ag_p1"
+        )));
         assert!(h.provider_subagent_access_order.is_empty());
         assert!(h.active_provider_subagent.is_none());
         assert!(h.subscribed_provider_subagents.is_empty());

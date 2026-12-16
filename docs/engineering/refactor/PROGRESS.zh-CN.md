@@ -2853,3 +2853,17 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-protocol/src/runtime_notice.rs` | `b704833dd244abca03b1863873282337f829010a` | 1–105、285–314 | 既有通知语法与格式化 |
 
 新增对照用例在原实现和候选上均通过，主会话重试与子代理相关 16 项和 Client Core Clippy 通过。下一步单独测量快照与查找开销。
+
+## 接手批次一百四十四 · 阻止迟到的历史和实时消息重建已淘汰的子代理缓存
+
+模拟守护进程在客户端 LRU 淘汰后继续投递，原实现立即重建了 sub_evict_0。现在先检查该主机的当前标签和订阅，再插入事件或继续翻页。删除父代理时同时清理尚未发送的列表及历史请求，其他主机与其他父代理不受影响。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `d024699e980226c4edde1bef8b567a6a6d464683` | 728–778、1046–1170 | 删除和插入时序 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4e3a7b794f4e0e5d2c8af9a4d0ffd77c36a1300a` | 755、1030–1046、1117–1153 | 先判断订阅再修改缓存 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `5a1212429b97f92b1b7f6e4472c8a1a360e12a92` | 42–72 | 父代理清理及订阅判定 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `ab3f5fe67c30fce4e8f480b87c764145cec4295c` | 676–770 | 淘汰后迟到、父代理删除后再投递 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1326–1333 | 会话仍会向已订阅方广播事件 |
+
+原测试加迟到帧后在 739 行失败。修复后 15 项相关测试与 Client Core Clippy 通过。继续核对主机快照先于子代理描述到达的情况。

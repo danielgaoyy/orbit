@@ -39,6 +39,37 @@ pub(super) fn collect_provider_subagent_resubscriptions(
 }
 
 impl HostMemoryState {
+    // The daemon can still deliver queued pages and live frames after local eviction.
+    pub(super) fn wants_provider_subagent(&self, key: &(String, String)) -> bool {
+        self.active_provider_subagent.as_ref() == Some(key)
+            || self.subscribed_provider_subagents.contains_key(key)
+    }
+
+    pub(super) fn remove_provider_subagent_history(&mut self, agent_id: &str) {
+        self.provider_subagents.remove(agent_id);
+        self.provider_subagent_timelines
+            .retain(|(pid, _), _| pid != agent_id);
+        self.provider_subagent_access_order
+            .retain(|(pid, _)| pid != agent_id);
+        if self
+            .active_provider_subagent
+            .as_ref()
+            .is_some_and(|(pid, _)| pid == agent_id)
+        {
+            self.active_provider_subagent = None;
+        }
+        self.subscribed_provider_subagents
+            .retain(|(pid, _), _| pid != agent_id);
+        self.transient_requests.retain(|request| {
+            !matches!(
+                request,
+                WireMessage::SubscribeProviderSubagent { parent_agent_id, .. }
+                    | WireMessage::ListProviderSubagents { parent_agent_id, .. }
+                    if parent_agent_id == agent_id
+            )
+        });
+    }
+
     pub(super) fn touch_provider_subagent_lru(&mut self, key: &(String, String)) {
         if let Some(pos) = self
             .provider_subagent_access_order

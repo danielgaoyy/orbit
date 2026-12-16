@@ -3039,3 +3039,23 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 - Linux、Node 26、生产 WASM 与模拟 WebSocket。旧游标 5000，回退到 4096，内联 1–96，插入实时 4097，补至 2096 后断开。重连从 2096 续至 4096，最后重放 4097。核对 4097 条连续事件和 4097 个 Stage 回合，无多余请求。
 - 真实 orbit 0.15.33 前台 daemon，临时独立 HOME 与 ORBIT_HOME，仅监听回环。SQLite 中一条 Idle 会话，序号 1–4500，每条 user_prompt 正文为十进制序号、空格和 2048 个 x。Node 加载生产 WASM 与 Web 后端，两条独立连接。第一条打开尾页 4201–4500，第二条发送 rewind_agent，to_before_seq 为 4097，不恢复文件。响应内联 1872 条，接收端最终 4096 条，逐项检查序号和全部正文一致。已关闭临时 daemon。
 - Desktop 681 项、生产构建、IPC 守卫、Chrome 9 项，Web 构建、在线和离线配对检查均通过。Tauri 本机依赖限制同上一批。删除后的迟到页是否仍写回模型需要单独验证。
+
+## 接手批次一百五十五 · Web 重连后恢复其他设备回退过的会话
+
+复用上一批的临时 daemon 和两条独立配对连接。第一端打开 4201–4500 后断线，第二端回退到 4096。修复前第一端重连仍显示截至 4500 的旧消息。现在每台主机跟踪摘要中的 timeline_epoch，版本提高时清除该会话旧历史和 Stage 缓存，Web 对失去游标的订阅重取尾页。保留的事件本身可能仍标注旧 epoch，不能据此判断整个会话的版本。没有新增协议、持久化字段或 UI 状态。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `91a6a41fb579031aabeb3c47e44fbdfd739ccfd5` | 17–98、120–190、210–252、476–486、499–912、914–925、1158–1185 | 版本、卡片、投影、缓存及测试 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8a539a214f369780837470ce09eeac2ecfa64854` | 843–918、922–971、976–1027、1044–1072 | 主机、会话和早期历史调用 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8311f75e6931df00514626844da22d600ba6a417` | 551–619 | 握手、快照及重新订阅 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 38–97、352–428 | 原生快照对照 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 234–288 | 卡片字段 |
+| `crates/orbit-daemon/src/server/rpc_agents.rs` | `738ddb5ba1a1a85056d131f81cf2bb95d724aedc` | 102–139 | 会话列表 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4958–4994 | 回退结果与广播 |
+| `apps/desktop/src/state/slices/stage-stream-slice.ts` | `8ab38573705e779d641619c8e4948267b400111d` | 671–756 | 历史加载 |
+| `apps/web/scripts/build.mjs` | `d4305d079b5022fa6295eb1892b0255ba40cdcca` | 1–78 | 生产绑定与构建 |
+
+- 修复后尾页为 3797–4096，向前取 13 页，逐条验证 4096 条序号和正文。再次断开重连并刷新列表，仍保留 4096 条。Rust 测试另覆盖回退后最新序号超过旧值和版本不变的刷新。
+- WASM 6 项、严格 Clippy、Desktop 681 项、两端生产构建、IPC 检查、Chrome 9 项、PWA 在线与离线配对均通过。WASM 12,954,958 字节，较上一批增加 3,358 字节。构建提示和本机 Tauri 依赖限制同前。
+- 上批删除后迟到页仅由测试手动倒置响应和广播顺序产生，未在实际 daemon 路径复现，不增加防御分支。上游 12550d5e 涉及 Windows 及启动流程，待同步审阅。

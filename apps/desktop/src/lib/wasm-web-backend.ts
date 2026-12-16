@@ -576,7 +576,18 @@ export class WasmWebBackend implements OrbitTransportBackend {
           awaitingPongSince = null;
           if (phase === "welcome" && msg.op !== "welcome")
             throw new Error("Expected authenticated host welcome");
+          const loaded = msg.op === "agents_snapshot"
+            ? [...h.subscriptions.keys()].filter((id) => h.model.cursor(id) > 0)
+            : null;
           const changed = h.model.receive(json);
+          // A rewind on another device while offline invalidates the old cursor.
+          if (loaded) {
+            for (const id of loaded) {
+              if (h.model.cursor(id) !== 0) continue;
+              h.subscriptions.set(id, {});
+              void this.timeline(h, id).catch(() => undefined);
+            }
+          }
           if (msg.op === "agent_rewound" && msg.agent) {
             const { agent_id, latest_seq } = msg.agent;
             if (h.subscriptions.has(agent_id)) {

@@ -52,6 +52,8 @@ struct CachedStage {
 pub struct WasmHost {
     detail: HostDetailView,
     timelines: HashMap<String, Timeline>,
+    // Summary revisions can change without changing the epoch of retained events.
+    timeline_epochs: HashMap<String, u64>,
     git_statuses: HashMap<String, orbit_protocol::GitStatusSnapshot>,
     git_diffs: HashMap<(String, Option<String>), String>,
     synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
@@ -83,6 +85,7 @@ impl WasmHost {
         Ok(Self {
             detail,
             timelines: HashMap::new(),
+            timeline_epochs: HashMap::new(),
             git_statuses: HashMap::new(),
             git_diffs: HashMap::new(),
             synced_composer_drafts: HashMap::new(),
@@ -209,6 +212,16 @@ impl WasmHost {
                 }
             }
             AgentsSnapshot { agents, .. } => {
+                for agent in &agents {
+                    let id = &agent.agent_id;
+                    let previous = self
+                        .timeline_epochs
+                        .insert(id.clone(), agent.timeline_epoch);
+                    if previous.is_some_and(|epoch| agent.timeline_epoch > epoch) {
+                        self.timelines.remove(id);
+                        self.stage_cache.borrow_mut().remove(id);
+                    }
+                }
                 h.agents = agents
                     .iter()
                     .map(|a| project_agent_card(a, 0, false, false, false, false))
@@ -222,11 +235,15 @@ impl WasmHost {
                 });
             }
             AgentCreated { agent, .. } | AgentUpdated { agent } | AgentForked { agent, .. } => {
+                self.timeline_epochs
+                    .entry(agent.agent_id.clone())
+                    .or_insert(agent.timeline_epoch);
                 h.agents.retain(|a| a.agent_id != agent.agent_id);
                 h.agents
                     .push(project_agent_card(&agent, 0, false, false, false, false));
             }
             AgentDeleted { agent_id } => {
+                self.timeline_epochs.remove(&agent_id);
                 h.agents.retain(|a| a.agent_id != agent_id);
                 h.provider_subagents.remove(&agent_id);
                 h.conditional_timers.retain(|t| t.agent_id != agent_id);
@@ -458,6 +475,8 @@ impl WasmHost {
             }
             AgentRewound { agent, events, .. } => {
                 changed.clone_from(&agent.agent_id);
+                self.timeline_epochs
+                    .insert(changed.clone(), agent.timeline_epoch);
                 let mut timeline = Timeline::default();
                 for event in events {
                     timeline.insert(event);
@@ -902,6 +921,7 @@ mod tests {
         WasmHost {
             detail,
             timelines: HashMap::new(),
+            timeline_epochs: HashMap::new(),
             git_statuses: HashMap::new(),
             git_diffs: HashMap::new(),
             synced_composer_drafts: HashMap::new(),
@@ -1133,6 +1153,38 @@ mod tests {
             }),
         );
         assert_eq!(host.oldest("ag_1"), 0.0);
+    }
+
+    #[test]
+    fn snapshot_after_missed_rewind_drops_pre_rewind_turns_even_if_newer_events_exist() {
+        let mut host = test_host();
+        let snapshot = |timeline_epoch, latest_seq| {
+            json!({
+                "op": "agents_snapshot",
+                "request_id": "00000000-0000-0000-0000-000000000010",
+                "agents": [{
+                    "agent_id": "ag_1", "workspace_id": "ws_1", "cwd": "/tmp/demo",
+                    "title": "Demo", "provider": "codex", "mode": "default",
+                    "status": { "state": "idle" }, "latest_seq": latest_seq,
+                    "timeline_epoch": timeline_epoch,
+                    "created_at": "2026-12-09T09:00:00Z", "updated_at": "2026-12-09T09:00:00Z"
+                }]
+            })
+        };
+        send(&mut host, snapshot(1, 10));
+        send(
+            &mut host,
+            json!({
+                "op": "timeline_live", "event": user_prompt_event("ag_1", 10, 0, "old")
+            }),
+        );
+        send(&mut host, snapshot(1, 10));
+        assert_eq!(host.cursor("ag_1"), 10.0);
+        host.ensure_cached_stage("ag_1");
+        send(&mut host, snapshot(2, 12));
+        assert_eq!(host.cursor("ag_1"), 0.0);
+        assert!(host.event_list("ag_1").is_empty());
+        assert!(!host.stage_cache.borrow().contains_key("ag_1"));
     }
 
     #[test]

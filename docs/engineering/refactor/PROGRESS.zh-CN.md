@@ -3222,3 +3222,16 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 | `apps/ios/Sources/Store/OrbitIosStore+Parity.swift` | `b31931f8f632b4b3d7ddc2f721ca4b1f2ffbf59b` | 1927–1971 | iOS 接收 Core 搜索结果并整理列表 |
 
 侧栏 16 项测试及 Client Core 全目标严格 Clippy 通过。测试覆盖同一查询词在不同主机上的匹配、分支名与工作区标题，以及置顶和待审批会话。
+
+## 新会话的项目候选
+
+把 Launchpad 的项目候选构建移到 `sidebar/launchpad.rs`。新会话仍按主机筛选项目，同目录候选按置顶项目、活跃工作区、发现目录和当前目录的顺序去重。Desktop 和 iOS 的候选读取路径均已对照。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1644–1801、2471–2602、2731–2828 | 候选顺序、目录名、多主机列表 |
+| `crates/orbit-client-core/src/sidebar/launchpad.rs` | `d985158f1fe292d872127f6908eee0a7363e1840` | 1–165 | 提取后的候选构建 |
+| `apps/desktop/src/components/composer/composer-hero-header.tsx` | `3f1a1c58d5360af52f5af974aeccc0ec83547a30` | 132–175、307–332 | 项目选择与 Git 能力 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `f10c2744a7255815f536315d3687f71791d5d2e7` | 2045–2069 | 当前主机的项目候选 |
+
+侧栏 16 项测试、全目标严格 Clippy、格式和 diff 检查通过。

@@ -72,7 +72,8 @@ export interface BrowserBindings {
 type Wire = Args & {
   op: string;
   request_id?: string;
-  agent?: { agent_id: string };
+  agent?: { agent_id: string; latest_seq?: number };
+  events?: { seq: number }[];
 };
 type Reply = {
   resolve: (msg: Wire) => void;
@@ -84,10 +85,14 @@ type SideStreamSink = {
   accumulated: string;
   lastParseAt: number;
 };
+interface TimelineSubscription {
+  resumeFrom?: number;
+  loading?: Promise<void>;
+}
 interface Host {
   profile: Profile;
   model: HostModel;
-  subscriptions: Set<string>;
+  subscriptions: Map<string, TimelineSubscription>;
   workspaceFiles: Map<string, string[]>;
   sessionTelemetry: Map<string, SessionTelemetrySnapshot>;
   pending: Map<string, Reply>;
@@ -179,7 +184,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       profile,
       model: new this.wasm.WasmHost(profile, cached),
       active: true,
-      subscriptions: new Set(),
+      subscriptions: new Map(),
       workspaceFiles: new Map(),
       sessionTelemetry: new Map(),
       pending: new Map(),
@@ -514,6 +519,10 @@ export class WasmWebBackend implements OrbitTransportBackend {
           }
           h.pendingSideStreams.clear();
           if (h.active && phase === "online") {
+            // A new connection must not wait for a previous socket's rejected RPC.
+            for (const [id, sub] of h.subscriptions) {
+              if (sub.loading) h.subscriptions.set(id, { resumeFrom: sub.resumeFrom });
+            }
             h.model.connection("disconnected", err.message);
             this.notify(h);
           }
@@ -567,7 +576,26 @@ export class WasmWebBackend implements OrbitTransportBackend {
           awaitingPongSince = null;
           if (phase === "welcome" && msg.op !== "welcome")
             throw new Error("Expected authenticated host welcome");
+          const loaded = msg.op === "agents_snapshot"
+            ? [...h.subscriptions.keys()].filter((id) => h.model.cursor(id) > 0)
+            : null;
           const changed = h.model.receive(json);
+          // A rewind on another device while offline invalidates the old cursor.
+          if (loaded) {
+            for (const id of loaded) {
+              if (h.model.cursor(id) !== 0) continue;
+              h.subscriptions.set(id, {});
+              void this.timeline(h, id).catch(() => undefined);
+            }
+          }
+          if (msg.op === "agent_rewound" && msg.agent) {
+            const { agent_id, latest_seq } = msg.agent;
+            if (h.subscriptions.has(agent_id)) {
+              h.subscriptions.set(agent_id, {});
+              if (h.model.cursor(agent_id) < (latest_seq ?? 0))
+                void this.timeline(h, agent_id).catch(() => undefined);
+            }
+          }
           if (phase === "welcome") {
             phase = "online";
             h.noise = noise;
@@ -587,7 +615,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
               }
             }, 10000);
             this.refresh(h);
-            for (const id of h.subscriptions)
+            for (const id of h.subscriptions.keys())
               void this.timeline(h, id).catch(() => undefined);
             resolve();
           }
@@ -629,6 +657,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
             }
           }
           if (msg.op === "agent_deleted" && typeof msg.agent_id === "string") {
+            h.subscriptions.delete(msg.agent_id);
             h.sessionTelemetry.delete(msg.agent_id);
           }
           if (msg.op === "session_telemetry_updated" && msg.telemetry && typeof msg.telemetry === "object") {
@@ -784,18 +813,32 @@ export class WasmWebBackend implements OrbitTransportBackend {
         request_id: crypto.randomUUID(),
       });
   }
-  private async timeline(h: Host, id: string) {
-    h.subscriptions.add(id);
-    let more: boolean;
-    do {
-      const since_seq = h.model.cursor(id);
+  private timeline(h: Host, id: string) {
+    const sub = h.subscriptions.get(id) ?? {};
+    h.subscriptions.set(id, sub);
+    sub.loading ??= this.catchUpTimeline(h, id, sub).finally(() => {
+      sub.loading = undefined;
+    });
+    return sub.loading;
+  }
+  private async catchUpTimeline(h: Host, id: string, sub: TimelineSubscription) {
+    // Live events may already be ahead of the missing pages when we reconnect.
+    sub.resumeFrom ??= h.model.cursor(id);
+    while (h.subscriptions.get(id) === sub) {
+      const since_seq = sub.resumeFrom;
       const reply = await this.rpc(h, "subscribe_timeline", {
         agent_id: id,
         since_seq,
         tail_limit: since_seq ? null : 300,
       });
-      more = reply.has_more === true && h.model.cursor(id) > since_seq;
-    } while (more);
+      if (reply.has_more !== true) {
+        sub.resumeFrom = undefined;
+        return;
+      }
+      const next = reply.events?.at(-1)?.seq;
+      if (next == null || next <= since_seq) return;
+      sub.resumeFrom = next;
+    }
   }
 
   async invoke<T>(

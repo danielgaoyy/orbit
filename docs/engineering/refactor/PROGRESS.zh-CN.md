@@ -3257,3 +3257,23 @@ Client Core 四线程测试通过 406 项，忽略 1 项，严格 Clippy、格�
 | `crates/orbit-client-core/src/sidebar/tests.rs` | `f40cb93cfbf50917eefec4aaab6568cf0443fc0e` | 1–2161 | 由原文件逐行审阅及移动前后对照确认，覆盖项目归属、搜索和排序 |
 
 Client Core 四线程测试通过 406 项，忽略 1 项。全目标严格 Clippy 和 `orbit-client-wasm` 的 wasm32 编译检查通过。
+
+## 上游 Overview 子代理修复
+
+`102f6914` 合入 [PR #300](https://github.com/danielgaoyy/orbit/pull/300)。已完成的交互子代理仍显示在父会话 Overview。空闲运行时关闭前检查待发消息和运行代际，后续提示词可以恢复会话，用户仍可手动归档。ACP 工具更新和 Desktop 历史记录都读取延迟加载的 Orbit 工具参数。Android、iOS 和 HarmonyOS 对照了显式归档的过滤逻辑。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `3c2df79f195082de21859ca8b25423f7469cd41c` | 3270–3271、3380–3381、3573–3637 | 完成通知、后台归档与交互子代理休眠 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `8263bf8e081972fa2ae5774af395a6ebfb70fe00` | 1326–1335、1603–1609、1654 | 交互子代理分类与后台标志 |
+| `crates/orbit-daemon/src/manager/mod.rs` | `0265a13500c75b3cd6868e018a9432af8cd10055` | 1818–1946 | 运行时休眠、提示词锁顺序和进程清理 |
+| `crates/orbit-daemon/src/manager/spill_journal.rs` | `eb4b33ec48c4c0280f7656050bd089576035efae` | 1331–1339 | 尚未确认和持久化的投递 |
+| `crates/orbit-providers/src/managed_dispatch.rs` | `7016301f75b3121888fc5bf28875609d25443930` | 2–395 | 工具参数解析及已有字段在后续事件中的保留 |
+| `apps/desktop/src/lib/subagents.ts` | `fab611bd03e51feb2884beb1e0b37f2db2a72042` | 898–923、979–1065、1204–1221、1284 | 旧工具记录的解析和子代理匹配 |
+| `apps/ios/Sources/Sheets/SessionOverviewSheet.swift` | `90b3526ce72501d34348d04d59a539299905c0a3` | 174–192 | 子代理去重与归档过滤 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `115169f26e698d2e320eba1c4e7df43f80ba39b6` | 9419–9441 | 收集本机和其他主机已归档子代理 |
+| `apps/android/app/src/main/java/dev/orbit/android/ui/stage/StageRows.kt` | `a0f5bebf08b15d96a8bfb5bc6e4179d41c13a4fa` | 1589–1612、1626–1630 | 按主机过滤归档子代理 |
+| `apps/harmony/entry/src/main/ets/model/stores/OrbitSubagentCrewStore.ets` | `251b8e76949ec34bb765309d1363184193f64cca` | 210、484、588 | 仅按显式归档状态隐藏会话 |
+| `crates/orbit-cli/tests/e2e_orchestration.rs` | `886c7f99e0758c5de747fdb69982e49388167a08` | 3228–3475 | 运行中、完成、重连、追问和归档的 daemon 集成验证 |
+
+PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余新增测试和未列出的行随对应模块补审。上游改变的文件与原生 Stage 缓存及侧栏文件无交集。

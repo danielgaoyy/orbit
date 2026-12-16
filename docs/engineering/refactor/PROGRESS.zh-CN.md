@@ -3332,3 +3332,16 @@ Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过
 | `crates/orbit-cli/tests/e2e_relay_and_pty.rs` | `00e03749884167f0670b803494838e55a8cda473` | 380–452 | 实际中继连接上的附件上传 |
 
 旧版本和断开主机的回归测试、Client Core 全目标严格 Clippy、Relay E2E 通过。E2E 验证了单块 PNG 和三块文件的字节一致性、临时文件清理及超限提示。
+
+## Composer @ 提及候选
+
+将文件、目录、同组会话、规则与其他上下文候选放入 `composer/mentions.rs`，保持公共导入路径。比较原文确认候选类型、排序和截断逻辑逐字一致。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `522315205dc90cbf340bf46c12c25912660b558a` | 304–351、1127–1608 | URL 标签、文件状态优先级和候选排序 |
+| `crates/orbit-client-core/src/composer/mentions.rs` | `69701fd6554c7ff9f093505cef0dc184de997cc3` | 1–492 | 迁移后的候选生成 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `4c40935b22c08d241f23e3832c58b26d14bcd2ae` | 86–175 | 主机范围、当前目录和工作区输入 |
+| `crates/orbit-ffi-ohos/src/tests.rs` | `7829ba8f076b863cc85f4343377fa479ff382b7c` | 229–250 | HarmonyOS 菜单与提交映射用例 |
+
+Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod auxiliary;
 mod timeline;
 mod turns;
 mod views;
@@ -35,78 +36,6 @@ pub(super) fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) 
         }
         _ => (0, 0, 0),
     }
-}
-
-pub(super) fn pending_gate_items_equal(a: &[TimelineItemView], b: &[TimelineItemView]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.is_empty() {
-        return true;
-    }
-    a.iter().zip(b.iter()).all(|(lhs, rhs)| match (lhs, rhs) {
-        (
-            TimelineItemView::PermissionRequest {
-                seq: s1,
-                request_id: r1,
-                title: t1,
-                allowed_decisions: d1,
-                resolved_decision: res1,
-                guardian_assessment: g1,
-                diff_files: df1,
-                ..
-            },
-            TimelineItemView::PermissionRequest {
-                seq: s2,
-                request_id: r2,
-                title: t2,
-                allowed_decisions: d2,
-                resolved_decision: res2,
-                guardian_assessment: g2,
-                diff_files: df2,
-                ..
-            },
-        ) => {
-            s1 == s2
-                && r1 == r2
-                && t1 == t2
-                && d1 == d2
-                && res1 == res2
-                && g1.as_ref().map(|g| {
-                    (
-                        g.risk_level,
-                        g.confidence.to_bits(),
-                        g.decision,
-                        g.reason.as_str(),
-                    )
-                }) == g2.as_ref().map(|g| {
-                    (
-                        g.risk_level,
-                        g.confidence.to_bits(),
-                        g.decision,
-                        g.reason.as_str(),
-                    )
-                })
-                && df1 == df2
-        }
-        (
-            TimelineItemView::QuestionRequest {
-                seq: s1,
-                request_id: r1,
-                questions: q1,
-                resolved_answers: res1,
-                ..
-            },
-            TimelineItemView::QuestionRequest {
-                seq: s2,
-                request_id: r2,
-                questions: q2,
-                resolved_answers: res2,
-                ..
-            },
-        ) => s1 == s2 && r1 == r2 && q1.len() == q2.len() && res1 == res2,
-        _ => false,
-    })
 }
 
 pub(super) fn contains_ascii_case_insensitive_str(haystack: &str, needle: &str) -> bool {
@@ -670,15 +599,14 @@ impl OrbitAppCore {
                 insights.merge_outline(&full_outline);
                 let next_aux_rev = match prev_cached.as_deref() {
                     Some(prev) => {
-                        let aux_changed = !pending_gate_items_equal(
-                            &prev.pending_permissions,
+                        let aux_changed = auxiliary::auxiliary_changed(
+                            prev,
                             &pending_permissions,
-                        ) || !pending_gate_items_equal(
-                            &prev.pending_questions,
                             &pending_questions,
-                        ) || *prev.pending_plan_approval != pending_plan_approval
-                            || *prev.session_turn_diffs != session_turn_diffs
-                            || *prev.insights != insights;
+                            &pending_plan_approval,
+                            &session_turn_diffs,
+                            &insights,
+                        );
                         if aux_changed {
                             prev_aux_rev.saturating_add(1).max(1)
                         } else {
@@ -809,15 +737,14 @@ impl OrbitAppCore {
                         &fleet_nodes,
                     );
                     insights.merge_outline(&full_outline);
-                    let aux_changed = !pending_gate_items_equal(
-                        &cached.pending_permissions,
+                    let aux_changed = auxiliary::auxiliary_changed(
+                        &cached,
                         &pending_permissions,
-                    ) || !pending_gate_items_equal(
-                        &cached.pending_questions,
                         &pending_questions,
-                    ) || *cached.pending_plan_approval != pending_plan_approval
-                        || *cached.session_turn_diffs != session_turn_diffs
-                        || *cached.insights != insights;
+                        &pending_plan_approval,
+                        &session_turn_diffs,
+                        &insights,
+                    );
                     if aux_changed {
                         cached.pending_permissions = Arc::new(pending_permissions);
                         cached.pending_questions = Arc::new(pending_questions);

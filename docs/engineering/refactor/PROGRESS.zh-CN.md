@@ -3176,3 +3176,14 @@ Core 四线程测试通过 406 项，忽略 1 项。已有回归覆盖向前分�
 | `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `e277f06708108d1786c63c8d10d0f5c6d4c3c4d3` | 83–176 | 从受影响回合重建尾段 |
 
 Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。
+
+## 接手批次一百六十四 · 统一 Stage 附加数据的变更判断
+
+Stage 全量重建与增量刷新共用一次比较实现，判断待审批项、待回答问题、计划审批、会话改动和大纲等信息是否需要重新发送。沿用现有字段比较与版本更新顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `09ea9171055046f7baeeba72e6d20773332bc9e8` | 40–111、645–710、775–866 | 原比较逻辑与两个调用路径 |
+| `crates/orbit-client-core/src/app_core/stage_cache/auxiliary.rs` | `c4701c01adc5e4eebed75735c76e1f05e7a9b2b1` | 1–90 | 附加数据比较 |
+
+Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和未变更两条路径。包级全目标严格 Clippy、格式及 diff 检查通过。原生 Stage 缓存入口经本轮整理后由 1,450 行缩至 896 行。

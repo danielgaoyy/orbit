@@ -3601,14 +3601,13 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 
 | 文件 | Git blob | 实读行 | 核对内容 |
 | --- | --- | --- | --- |
-| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 1–2094 | 拆分前连接生命周期和移动端刷新 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 1–5、30–105、165–258、270–326、1780–2083 | 拆分前移动端刷新和调用者 |
 | `crates/orbit-client-core/src/app_core/transport/mobile.rs` | `b62721055e6197e0d7fe81569a8d44a53b679609` | 1–242 | 新移动端生命周期模块 |
-| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 1–5、30–105、165–258、270–326、1780–2083 | 拆分后调用者、同步刷新及订阅 |
 | `crates/orbit-client-core/src/app_core/timeline_sync.rs` | `60c0a919d3a8516746bd483553e9cc0bf30417b1` | 1–146 | 逐主机连续游标 |
 | `crates/orbit-client-core/src/app_core/tests.rs` | `66de1376fb434d82fc9f2e2058e90968b911643c` | 20402–20508、24010–24092、24230–24267 | 连接代际、后台与网络恢复 |
 | `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 83–103、350–398 | 接收队列及传输测试通道 |
 | `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `986c98e20c681f18d35af06e67b532eeec27554c` | 1–323 | 既有发件箱测试 |
 | `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `53c863d650f535405abe5b2ae21d629d848ea185` | 324–398 | 网络与前台请求/回执顺序回归 |
-| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `53c863d650f535405abe5b2ae21d629d848ea185` | 324–398 | 生命周期分模块及调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `53c863d650f535405abe5b2ae21d629d848ea185` | 324–398 | 移动端刷新行为回归 · 新增 |
 | `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 195–204、227、229、234、236–237、241、243、246、289、1788–2078 | 生命周期分模块及调用点 · 删除 |
 | `crates/orbit-client-core/src/app_core/transport.rs` | `a4648a5d4f9b8d9766e395631d3bd307e4e1403d` | 5–6、189–201、210、233、235、237–240、243–245、247、252、258–262、303、311–315 | 生命周期分模块及调用点 · 新增 |

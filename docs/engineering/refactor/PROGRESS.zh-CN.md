@@ -3209,3 +3209,16 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 | `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 888–1020 | 路径规范化与等价比较 |
 
 侧栏 16 项测试和 Client Core 全目标严格 Clippy 通过。测试覆盖嵌套 worktree 归属、Windows 路径、项目列表和 Launchpad，以及切换筛选条件。侧栏入口由 4,059 行减到 3,770 行，新增模块 299 行。
+
+## 侧栏搜索和筛选
+
+将查询词解析、主机与 Provider 过滤、会话和项目匹配，以及「活跃与未读」筛选移到 `sidebar/search.rs`。保留 `ParsedSidebarQuery` 的导入路径和匹配顺序。iOS 消费 Core 搜索结果，Desktop 的标题高亮与模糊匹配仍由其侧栏模型处理。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 557–757、2369–2828、2932–3084 | 搜索、工作区和项目列显示、跨主机查询用例 |
+| `crates/orbit-client-core/src/sidebar/search.rs` | `8a1f77c42ce39b2d638adc0e603c58593c8723ae` | 1–196 | 提取后的解析、筛选与匹配 |
+| `apps/desktop/src/components/sidebar/sidebar-model.ts` | `bfc51bc81a472c3ca4e2292f37a260a1d2a80f62` | 338–433 | Desktop 查询词与标题高亮 |
+| `apps/ios/Sources/Store/OrbitIosStore+Parity.swift` | `b31931f8f632b4b3d7ddc2f721ca4b1f2ffbf59b` | 1927–1971 | iOS 接收 Core 搜索结果并整理列表 |
+
+侧栏 16 项测试及 Client Core 全目标严格 Clippy 通过。测试覆盖同一查询词在不同主机上的匹配、分支名与工作区标题，以及置顶和待审批会话。

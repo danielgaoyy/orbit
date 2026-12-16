@@ -2904,7 +2904,7 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `c3006ad745aeb9d72077912a06bad5d38a37beb0` | 1014–1052 | 验证独立列表请求与两条旧分页请求 |
 | `docs/architecture/client-bridge.md` | `00e142795e3800e948c31653ba7ff5c8664cf22d` | 14 | 重连行为 |
 
-原行为在测试中送出两条重复订阅，其中一条带有断线前的分页位置。修复后 Client Core 16 项定向测试及全目标 Clippy 通过。前一提交 `4b2ae414` 的 Linux 整仓测试 2,017 通过、10 忽略，整仓 Clippy 和 doctor 通过。
+原行为在测试中送出两条重复订阅，其中一条带有断线前的分页位置。修复后 Client Core 16 项定向测试及全目标 Clippy 通过。前一提交 `4b2ae414` 的 Linux 整仓测试 2,012 通过、10 忽略（排除 5 次嵌套子进程），整仓 Clippy 和 doctor 通过。
 
 ## 接手批次一百四十七 · 归拢子代理历史与实时消息合并
 

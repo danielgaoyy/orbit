@@ -2487,3 +2487,20 @@ Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查�
 | `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 98–275、577–745 | 原代理记录、交接和清理 |
 
 规范化锁调用、限定名、空白与尾逗号后比对 65 个方法，只有 list_agents_filtered 发生其他变化。Store 全部 135 项及全目标 Clippy 通过。两个状态写入口仍有相同 SQL，待核对调用者后合并。
+
+## 接手批次一百三十一 · 主线同步后复测心跳查询
+
+本地提交在 #290 合入后重放，原 d7ba9062 对应 9adf9dc8。更新随库原始样本，复算使用 `python3 docs/engineering/refactor/evidence/heartbeat-lookup.py 9adf9dc8`，也可使用含本次修改的 HEAD。测试步骤及统计口径同批次一百二十六。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/heartbeat-lookup.py` | `c304caa197980a94621d447b04de3759ce6f7b0d` | 1–87 | 编译固定版本、轮换采样和峰值读取 |
+| `docs/engineering/refactor/evidence/heartbeat-lookup-linux-x86_64.csv` | `fe19fb8fe0a19ede32d336b7917f5663218eb2eb` | 1–3、600–601 | 核对首尾及脚本校验各档样本号 |
+
+两版各三组，每组 100 个样本。8 次未命中的 p50 / p95 / p99（毫秒）及进程峰值 RSS 中位（KiB）如下，差异只代表这个 Linux 文件库场景，未测设备能耗。
+
+| 普通计划 | f313043f | 9adf9dc8 | 峰值 RSS |
+| --- | --- | --- | --- |
+| 0 | 0.158 / 0.447 / 0.882 | 0.066 / 0.076 / 0.250 | 5852 → 5828 |
+| 128 | 5.076 / 7.590 / 8.216 | 0.164 / 0.389 / 0.559 | 7068 → 5896 |
+| 1024 | 40.785 / 44.348 / 45.746 | 1.097 / 1.603 / 1.663 | 15556 → 6368 |

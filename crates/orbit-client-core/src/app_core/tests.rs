@@ -1,6 +1,6 @@
 use orbit_protocol::RemoteMessageSearchHit;
 
-use super::composer_ops::version_supports_remote_attachments;
+use super::attachments::version_supports_remote_attachments;
 use super::message_search::{CandidateSearchHit, merge_and_rank_search_candidates};
 use super::preview_tunnel::{await_preview_tunnel_open_ack, enqueue_client_preview_tunnel_data};
 use super::workspace_ops::build_workspace_file_view;
@@ -14187,6 +14187,55 @@ fn recv_git_diff_request(
         }) => (request_id, cwd, path, staged),
         other => panic!("expected WireMessage::GetGitDiff, got {other:?}"),
     }
+}
+
+#[test]
+fn compose_prompt_reads_host_diff_only_when_needed() {
+    use crate::composer::{ComposePromptRequest, ComposerContextInput};
+
+    let (core, host_id, mut rx) = setup_connected_git_test_core();
+    core.fetch_git_diff(&host_id, "/repo", None, false);
+    let (request_id, cwd, path, _) = recv_git_diff_request(&core, &mut rx);
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::GitDiffResponse {
+            request_id,
+            cwd: cwd.clone(),
+            path,
+            unified_diff: "diff --git a/f b/f\n+from-host\n".into(),
+            repo_root: None,
+            repo_prefix: None,
+        },
+    );
+
+    let mut req = ComposePromptRequest {
+        provider: ProviderKind::Codex,
+        host_id: Some(host_id),
+        cwd: Some(cwd),
+        raw_text: "Continue".into(),
+        explicit_directive: None,
+        contexts: vec![],
+        quotes: vec![],
+        pastes: vec![],
+    };
+    assert_eq!(core.compose_prompt_for_host(&req).wire_prompt, "Continue");
+    assert_eq!(core.git_review_cache.lock().expect("cache").len(), 0);
+
+    req.raw_text = "/review".into();
+    req.contexts.push(ComposerContextInput::GitDiff {
+        staged: true,
+        label: "Staged".into(),
+        diff_text: Some("+selected".into()),
+    });
+    let explicit = core.compose_prompt_for_host(&req).wire_prompt;
+    assert!(explicit.contains("+selected"));
+    assert!(!explicit.contains("+from-host"));
+    assert_eq!(core.git_review_cache.lock().expect("cache").len(), 0);
+
+    req.contexts.clear();
+    let review = core.compose_prompt_for_host(&req).wire_prompt;
+    assert!(review.contains("+from-host"));
+    assert_eq!(core.git_review_cache.lock().expect("cache").len(), 1);
 }
 
 #[test]

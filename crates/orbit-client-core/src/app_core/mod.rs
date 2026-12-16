@@ -127,7 +127,9 @@ const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
 
 #[macro_use]
 mod rpc_mux;
+mod attachments;
 mod automation_ops;
+mod composer_drafts;
 mod composer_ops;
 mod fleet_mesh;
 mod git_review;
@@ -135,7 +137,10 @@ mod inbound;
 mod message_search;
 mod notifications;
 mod preview_tunnel;
+mod prompt_queue;
+mod prompt_send;
 mod provider_subagents;
+mod queue_steer;
 mod replica_writer;
 mod stage_cache;
 mod state;
@@ -155,6 +160,7 @@ pub(crate) use transcript_export::merge_persisted_and_memory_timeline;
 
 use git_review::*;
 use notifications::*;
+use prompt_queue::{clear_pending_queue_op_by_req, reconcile_pending_queue_ops};
 use provider_subagents::*;
 use replica_writer::*;
 use rpc_mux::*;

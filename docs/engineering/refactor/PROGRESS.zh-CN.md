@@ -3291,3 +3291,184 @@ PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余�
 | `crates/orbit-protocol/src/wire.rs` | `2ffc25db4045e9981d29c10202c3099334a4d8bc` | 3287–3295、3384–3390 | 既有查询和登录消息注释 |
 
 重放后 Core 406 项通过、1 项忽略，WASM 主机测试 7 项通过。Core 全目标严格 Clippy、wasm32 编译、工作区格式、文档索引与版本同步通过。侧栏入口由 4,059 行减至 1,146 行。计入拆出的实现与测试后 Rust 共净增 43 行。设备渲染与能耗仍待测量。
+
+## Composer 斜杠命令
+
+将命令菜单、前缀解析和工作流文案移到 `composer/slash_commands.rs`，保留 `composer` 的公共入口。和原文件对照，迁移的函数和类型定义逐字一致。用现有测试核对平台菜单、`/fork`、`/fast`、`/btw`、`/plan` 以及带转义的普通输入。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `4b4d22a6b378158a88f7af8e0e01b5f6f51b2a88` | 1–721、748–875、1047–1158、2250–2296、2478–2544、2572–2729 | 菜单和指令解析、文案、提交行为与现有用例 |
+| `crates/orbit-client-core/src/composer/slash_commands.rs` | `4d9f119289a8bddc80f514bb56c410040c996372` | 1–663 | 迁移定义与原文比较 |
+| `crates/orbit-client-wasm/src/lib.rs` | `e166a5e9f76c8e4f98736279c9e527ac17bfe1b2` | 249–279 | Web 菜单和提交入口 |
+| `crates/orbit-ffi-uniffi/src/conversions/composer_requests.rs` | `0eaf15cdcc928d0384e6eb7d8f8ae9654ebf04eb` | 1–47 | 平台枚举、命令结果和提交数据映射 |
+
+Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过。Composer 入口减少 652 行，新增命令模块 663 行。
+
+## Composer 草稿保存与同步
+
+将本机 SQLite 草稿、跨设备同步、发送前取消待发草稿和同步状态读取集中到 `app_core/composer_drafts.rs`。移动前后的方法逐字一致。核对了输入后节流、发送后清空，以及切换设备和重连时的更新顺序。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 2612–2819、3311–3332 | 草稿同步与 SQLite 接口 |
+| `crates/orbit-client-core/src/app_core/composer_drafts.rs` | `e37e09deea665c3a94b5b770a91f9b0e6748bd82` | 1–234 | 迁移方法与原文对照 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1045–1117 | 定时发送批次、锁释放与唤醒 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 2530–2593 | 更新与重连快照应用 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `464205c2bd03be7478fd22d9676ab3ad31a21249` | 21630–21729 | 输入清空、提交时保留清空动作 |
+| `crates/orbit-store/src/workspace_sync.rs` | `b54d89e44528639204653d8ac3b9338dff4764ce` | 1365–1402 | 本地草稿读写与删除 |
+
+3 项现有草稿测试和 Client Core 全目标严格 Clippy 通过。
+
+## Composer 附件上传
+
+将本地附件暂存、远端版本判断和分块确认移到 `app_core/attachments.rs`。用户仍通过原有入口暂存附件。远端断开时返回重连提示，连续分块收到确认后才返回远端路径。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `4c40935b22c08d241f23e3832c58b26d14bcd2ae` | 1–26、2807–3015 | 上传版本判断、本机回退、远端分块确认 |
+| `crates/orbit-client-core/src/app_core/attachments.rs` | `e8534af4c503b4faac6ace827d1c76e320caabef` | 1–237 | 上传方法迁移并收窄模块内部类型可见性 |
+| `crates/orbit-client-core/src/app_core/rpc_mux/replies.rs` | `9fc33a8bfc550685c2521b7b57dc9a1deb040ca1` | 229–231 | 按请求回传分块结果 |
+| `crates/orbit-cli/tests/e2e_relay_and_pty.rs` | `00e03749884167f0670b803494838e55a8cda473` | 380–452 | 实际中继连接上的附件上传 |
+
+旧版本和断开主机的回归测试、Client Core 全目标严格 Clippy、Relay E2E 通过。E2E 验证了单块 PNG 和三块文件的字节一致性、临时文件清理及超限提示。
+
+## Composer @ 提及候选
+
+将文件、目录、同组会话、规则与其他上下文候选放入 `composer/mentions.rs`，保持公共导入路径。比较原文确认候选类型、排序和截断逻辑逐字一致。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `522315205dc90cbf340bf46c12c25912660b558a` | 304–351、1127–1608 | URL 标签、文件状态优先级和候选排序 |
+| `crates/orbit-client-core/src/composer/mentions.rs` | `69701fd6554c7ff9f093505cef0dc184de997cc3` | 1–492 | 迁移后的候选生成 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `4c40935b22c08d241f23e3832c58b26d14bcd2ae` | 86–175 | 主机范围、当前目录和工作区输入 |
+| `crates/orbit-ffi-ohos/src/tests.rs` | `7829ba8f076b863cc85f4343377fa479ff382b7c` | 229–250 | HarmonyOS 菜单与提交映射用例 |
+
+Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
+
+## Composer 附件提示整理
+
+复用附件标签和路径清理逻辑，统一图片、PDF、音频、视频、暂存文件和工作区文件的提示构造。媒体路径仍按图片、PDF、音频、视频、普通文件的既有顺序进入发送内容，暂存媒体继续按扩展名归入对应分组。此次修改只整理重复分支，未改变提示文本、徽章顺序或跨平台入口。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `f312e3d05b9d7ffe894d3186fab861db19800e7f` | 399–1129、1280–1348、1593–1660 | 原提示构造、文件徽章与媒体扩展名回归 |
+| `crates/orbit-client-core/src/composer.rs` | `d4425cf523499de9d782eab5def1bf1658085dfe` | 190–253、571–632、957–988 | 提取后的标签和按类型拼接逻辑 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `132d132b7e3439c0eb9960f55d8c626de78d48ca` | 565–981、983–1052 | 发送提示的本机乐观状态、稳定消息 ID、回执和队列入口 |
+| `crates/orbit-ffi-uniffi/src/methods/fleet_stage.rs` | `d00e3fe9a0f6108721da30021d6ccb4d9f116efe` | 195–214 | 原生 Composer 入口映射 |
+| `crates/orbit-ffi-ohos/src/napi/composer.rs` | `22e875092fe438ceab64d5cb595095655b0d89c6` | 43–54 | HarmonyOS JSON 提示和提及入口 |
+
+本批运行时代码净减 70 行，分组时借用附件路径。Client Core 四线程测试 406 项通过、1 项忽略，全目标严格 Clippy 和 wasm32 编译通过。提示发送与失败回滚留到下一批。
+
+## Composer 发送与重试
+
+即时发送和等待确认的发送共用消息 ID 处理、本地消息登记、时间线更新和草稿清理。两条路径分别保留原有审批状态处理。等待回执的路径在重连后先检查已提交的时间线，传输失败、拒绝、断连或超时时由同一处调用回滚。锁外发送通知。对照了断线追赶逻辑，它还会处理重连状态和回退标志，因此保留独立处理。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `132d132b7e3439c0eb9960f55d8c626de78d48ca` | 1–36、554–982 | 发送接口与回滚 |
+| `crates/orbit-client-core/src/app_core/prompt_send.rs` | `10b23cd5ccd8cb647c44fb83262f99049be850db` | 1–406 | 重试、乐观消息、状态恢复 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1ee94906b03e3466b16ad4f85f29bc6fb28d0f06` | 1–85、95–167 | 模块注册与导入 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 1376–1437 | 断连与回滚的状态差异 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 13080–13218、13671–13739 | 断线重试、已确认消息去重、拒绝发送 |
+| `crates/orbit-ffi-uniffi/src/harmony_parity.rs` | `e587b72b820d1fcdb5c6899caa1b8a268a77b78c` | 931–946 | 原生发送行为和 ID |
+| `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 205–252 | HarmonyOS 发送与排队参数 |
+
+四项发送用例与 Core 全目标严格 Clippy 通过，运行时代码净减 21 行。队列删除、立即发送与排序在下一批核对。
+
+## Composer 队列编辑与快照
+
+排队、删除、排序和入站确认放在 `prompt_queue.rs`。本地同步操作、等待确认的操作和主机快照共用排序函数，复用原队列容量，按创建时间追加等待确认期间收到的新消息。删除在原位置保留恢复信息。比较迁移前后的回执处理，失败时恢复原相对位置的逻辑逐字相同。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `c57df51e3e62a6aba2b1b898073e59942df92ab2` | 550–1360 | 队列操作与两种立即发送入口 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 2306–2594 | 待答问题、快照、拒绝与回滚 |
+| `crates/orbit-client-core/src/app_core/prompt_queue.rs` | `4fb4739fa08eefa40fb2f2e5af160766289ae8a8` | 1–517 | 共享排序、乐观编辑与快照。后续回执处理按原文对照 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 2234–2258、2389–2413 | 收到回执后先更新队列再通知等待者 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b111ba691e0aad9ff7d58c59c2a8bdb701796bef` | 335–383、639–664、1292–1351 | 重连代际与断开后状态 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 12228–12580 | 重连、并发新增和回滚 |
+| `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 254–306 | HarmonyOS 队列入口 |
+| `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 263–299 | Desktop 删除队列消息 |
+
+按 queue、r5_02_full_channel 和 r6_03 筛选的 12 项测试通过，含排序被拒后保留新消息、删除被拒后原位恢复。Core 全目标严格 Clippy 通过。本批 Rust 净减 106 行。保留审批与提问的立即发送逻辑在下一批合并。
+
+## Composer 队列立即发送
+
+保留审批与待答问题的两个发送入口共用同一条路径。先取目标主机的会话和连接代际，释放锁后等待发送容量。提交时在同一写锁内核对主机连接、能力和待处理问题，登记回执并投递。同步入口仍在提交后台任务前返回校验错误，异步入口的容量等待和回执共用 20 秒期限。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `c57df51e3e62a6aba2b1b898073e59942df92ab2` | 852–1153 | 两条旧路径 |
+| `crates/orbit-client-core/src/app_core/queue_steer.rs` | `c358fcf256570da5d4a4a98d752c330030613b99` | 1–199 | 连接快照、容量等待和投递 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 489–523 | 预留通道和同一连接判定 |
+| `crates/orbit-client-core/src/app_core/rpc_mux.rs` | `934f56f50b473369471248c830bd9b682d4e5009` | 68–98 | 等待回执的登记 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 12976–13079、13221–13318 | 换代后新旧通道均无过期发送，旧通道满时仍能取消 |
+
+四项现有立即发送回归通过，Core 全目标严格 Clippy 通过。本批 Rust 净减 102 行。移动端真机验证待补。
+
+## Composer 按需读取主机差异
+
+iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主机测试通道接收 GitDiffResponse，旧实现发送 Continue 后触发了一次与内容无关的 Git 审阅缓存写入。缓存命中也会克隆解析后的文件列表。现在只在需要差异并且用户没有提供有效正文时取一次主机快照。遍历时借用原附件，缺失的 /review 差异按原顺序追加。保留外部 compose_prompt 的两种差异参数和原生端现有的快照选择规则。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `a0cdbbb939dabb3a5a8a76294a1a113fc3ca87bb` | 1–115 | 主机参数与差异准备 |
+| `crates/orbit-client-core/src/app_core/git_review.rs` | `e8a2d819572d8d302d9cd97a6fd62440b792448a` | 1–100、218–463 | 选择变更、加锁、缓存和投影 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 3173–3220 | 完整解析与 32 KiB 文本上限 |
+| `crates/orbit-client-core/src/composer.rs` | `d4425cf523499de9d782eab5def1bf1658085dfe` | 1–40、60–202、392–1078、1080–1220 | 请求、附件顺序、差异来源、命令与标签测试 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 1–34、14138–14230、22772–22870 | 复用 Git 通道与缓存检查 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `f8187dd1ea847879a5c11152c2581d5f1c43e212` | 14192–14240 | 普通发送、指定差异、自动附加 |
+| `apps/ios/Sources/Store/OrbitComposerState.swift` | `dc8f61661d261e321893176021226c8da4ba2cdc` | 800–845、975–1012 | 直接发送与排队 |
+| `apps/android/app/src/main/java/dev/orbit/android/ui/composer/OmniComposer.kt` | `e05df03c239cbe893dcdf4958e3d71020bd376ec` | 509–552 | 组装时传入当前目录与主机 |
+
+同一 Linux x86_64 进程、仓库 release 配置、CPU 7。把 `git diff f7841d61..5645eab3 -- crates/orbit-client-core/src` 的 12 文件、254,991 字节差异注入主机并预热审阅缓存。对照 f7841d61 的两个组装函数和本次候选。组装前准备相同 Codex 请求，每组 5 次取均值，新旧交替先后，预热 10 组后各取 100 组。以下为升序第 50、95、99 个样本，单位 ns。四份完整输出序列化后逐字节一致。仅计组装与返回对象释放，未计渲染、网络和模型响应。
+
+| 请求 | 原 p50 / p95 / p99 | 新 p50 / p95 / p99 | 输出字节 |
+| --- | --- | --- | --- |
+| Continue | 2389270 / 2525468 / 3505311 | 790 / 1030 / 1104 | 202 |
+| /review 自动附加 | 2370895 / 2514353 / 2577823 | 2393984 / 2523102 / 2804090 | 15205 |
+| /review 自带完整 diff | 2413847 / 2519642 / 2983053 | 2216 / 3648 / 30199 | 15194 |
+| Summarize 配图片、PDF、暂存视频与工作区文件 | 2411840 / 2572551 / 2660750 | 2104 / 4051 / 4366 | 653 |
+
+本机 `/tmp/slim-orbit-evidence/composer-compare/` 保留 compare.rs、sample.diff 和 results2。原始结果 SHA-256 为 `c96f73c3069ddcc10db3c0a210549d51932fccb8b97d26babfaab7ace0d8b17e`。自动附加仍承担审阅视图开销。没有推断整机内存或能耗收益。
+
+新增回归先失败后通过。首轮 Core 混合版本组网测试的 fleet ID 比较失败，同参数四线程复跑 Core 407、WASM 6、HarmonyOS 27、UniFFI 12 通过，1 忽略。保留首次失败记录，组网原因未定。整仓严格 Clippy 与 wasm32 编译通过。相对 f7841d61，九批运行时代码合计净减 258 行，测试净增 49 行。
+
+## Composer 测试归档
+
+将组装、命令、提及和调度的 15 项现有回归移到 `composer/tests.rs`。独立测试模块保留原有路径 `composer::tests`。移出前后去除空白和参数列表的可选尾逗号后内容一致，15 项全过。入口从 1,910 行降至 1,069 行，测试文件 841 行，运行时逻辑未变。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `cfc2e4786a0cf7319036ba590831fad76eea9ec8` | 40–59、203–391、1065–1106、1220–1910 | 权限等待的调度、引用格式、命令和附件用例 |
+| `crates/orbit-client-core/src/composer/tests.rs` | `d27def86d210c69032de8e5819f1c0a1b0cd4ea9` | 迁移对照 | 复用前两批已读测试区间，未重复计入覆盖 |
+
+## Composer 合入前复验与版本同步
+
+[侧栏 PR #305](https://github.com/danielgaoyy/orbit/pull/305) 的 13 项检查均通过，合入提交 `652e86d4` 的树与在 `398e1654` 上通过 git merge-tree 计算的 `2c5bc5bb946f21879ea129439e5431a21fe2d1fb` 一致。Composer 十批重放到这个合入点，仅台账末尾追加冲突。和重放前的 `e57c6f5e` 对照，整个 Client Core 目录相同。
+
+[版本同步 #304](https://github.com/danielgaoyy/orbit/pull/304) 把 0.15.34 改为 0.15.35，构建号为 15035。核对了发布说明、桌面模拟主机和各平台版本回退值。下表仅记录实际阅读的差异行。
+
+| 路径 | 851d0def 原 Blob 与行号 | 398e1654 新 Blob 与行号 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `078b748c0f1dab092f9326d44f09ec5f3996b335` · 256 | `550a77b1f76b72362b005a3dc23b4ac6b6d97585` · 13–25、269–270 |
+| `Cargo.lock` | `5e5bdc60916f5eb051f7e027cbe1cbec1bc16a61` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `4307d260da688484521511b59f8ab897ede2f6af` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `608b75ca5c15c1b69799858fda3d41af293a5b68` · 24 | `b6a1e08abc102405336a0f4d4bd00cc2d789f6c4` · 24 |
+| `apps/android/app/build.gradle.kts` | `bbf361057d2f98b133fe4a98445c9c03baa26750` · 49–50 | `76157aac331f6e29e81ea24ccfb9b69718592402` · 49–50 |
+| `apps/desktop/package-lock.json` | `72473838bd9aacf79b3dae23428811a91361385a` · 3、9 | `a1f8a03ca83b03ea038fcf6af1dd51a91309e994` · 3、9 |
+| `apps/desktop/package.json` | `6145642d6c521741feab52cdd83803d9b492eb83` · 4 | `0f488b7c262dbe5d3589c3d97c4061df8afaf741` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `4919b5eb8c8dbf699e10d108c7e81996a3054e20` · 60、223、227 | `4a3753f7043a26c998d604561de8c02d608aeac8` · 60、223、227 |
+| `apps/desktop/src-tauri/Cargo.lock` | `7b0654a39110dc77798c5f489f7bf1908606bf8d` · 3890、3922、3943、3979、3991、4012、4029、4047 | `5434bcc0252ad4964e42b81324d3aeaf129f4c17` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `e3587465ae5bbf81d5f7720b1c346d501e17ad43` · 3 | `cfb43b7b5884e2c8d484093308ba1a624d50a390` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `329295f9f5b1a19cc69002a935b2827f4cbf7d0d` · 4 | `33cba994b7b28aefda2ccc42bf144a6ae74c8682` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `7bfb9f1097542303d1b108fc9143895cc53cdd53` · 51 | `fbe79bd007dd5e98da16b1a1c47cef793a3fec44` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `fe96faf2624682e8d68587a71fefaaea096ef338` · 840 | `59e4020018c7e43858924e1441dcd9fc7c092c42` · 840 |
+| `apps/docs/package-lock.json` | `e583b916b2dd22d85b3975ff67ca2da460e8ac12` · 3、9 | `8f45b512135ec689b5f8433f0faa952af67a9706` · 3、9 |
+| `apps/docs/package.json` | `e0516354f774eff506c169a09b50a9c50c1cd06c` · 4 | `03c3a782312d4b5d83d18f6d198dd3d9b6a07cb3` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `8c5b75c77942185a441c210196af53de3ef18b7d` · 3 | `ee0951a5258b6566b44375ebb8a185063220f055` · 3 |
+| `apps/harmony/AppScope/app.json5` | `4f9c69e38062263a83b7901089af6cac01d8948e` · 5–6 | `9093838f7be9da3440a5cbdc9b6d3e75625fe838` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `115169f26e698d2e320eba1c4e7df43f80ba39b6` · 10585 | `0806424cb876bc6177a4b4fc2e8e3f43f2f43efa` · 10585 |
+| `apps/ios/project.yml` | `2f397169d5d7759d710415547d53fcfa56852146` · 13–14 | `76171536ac160bce2b756e91f0879b18367a2ef9` · 13–14 |
+
+在 `652e86d4` 上复验，Core 407、WASM 7、HarmonyOS 27、UniFFI 12 项通过，1 项忽略。此前失败的混合版本组网用例连续两轮通过。工作区全目标严格 Clippy 与 wasm32 编译通过。

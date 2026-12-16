@@ -505,20 +505,7 @@ impl OrbitStore {
         agent_id: &str,
         status: &AgentStatus,
     ) -> Result<Option<AgentSummary>, StoreError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let now_ms = now.timestamp_millis();
-        let status_json = serde_json::to_string(status)?;
-        {
-            let mut conn = self.write_conn()?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
-                params![status_json, now_str, agent_id],
-            )?;
-            sync_turn_lifecycle_for_status_in_tx(&tx, agent_id, status, now_ms, 0, "")?;
-            tx.commit()?;
-        }
+        self.update_agent_status(agent_id, status)?;
         self.get_agent(agent_id)
     }
 

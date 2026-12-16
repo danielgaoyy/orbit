@@ -2504,3 +2504,22 @@ Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查�
 | 0 | 0.158 / 0.447 / 0.882 | 0.066 / 0.076 / 0.250 | 5852 → 5828 |
 | 128 | 5.076 / 7.590 / 8.216 | 0.164 / 0.389 / 0.559 | 7068 → 5896 |
 | 1024 | 40.785 / 44.348 / 45.746 | 1.097 / 1.603 / 1.663 | 15556 → 6368 |
+
+## 接手批次一百三十二 · 合并不追加时间线的状态写入
+
+冲突隔离后的收尾与普通状态更新执行相同事务。复用写入方法，提交并释放写锁后再读取摘要。Running 和 AutonomousWakeup 两段 SQL 比对一致，合并匹配分支。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/workspaces.rs` | `fb11dbcc18c2ac676c4863dd4969a9ac904075f1` | 366–493 | 两种启动、等待授权和终止处理 |
+| `crates/orbit-store/src/workspaces.rs` | `38559c29f096aa5e9fdc023310411357fa7805dc` | 366–380、397–412 | 共用前台启动分支 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 914–1041 | 基线生命周期同步 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `c94b0a12fda8fdd5526b412b81de8d01e660b9a6` | 481–525 | 两个状态写入口 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `54ebdeacbeafa0951e6ee8d0a9dfd9b8825b6a45` | 497–512 | 提交之后读取 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1466–1501 | 事件读取检查 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 2805–2833 | 冲突时跳过时间线 |
+| `crates/orbit-daemon/src/manager/prompt_recovery.rs` | `667cb5e92f3b230018b41633c072f1a00abb4ed4` | 786–805 | 离线恢复关闭 |
+| `crates/orbit-protocol/src/agent.rs` | `dd1bbc1f027510a06061b163618c5c8c9ef5b73f` | 614–630、648–662 | 前台与唤醒语义 |
+| `crates/orbit-store/src/tests.rs` | `f49619466bf707423244d7cb205d67af4e0945ab` | 3414–3450 | 唤醒取代前一轮、空闲结束和时间线无新增 |
+
+Store 136 项、全目标 Clippy 和 Daemon 的 r30_01_02_03_comprehensive_regressions 通过。未更改前台计时和结束原因规则。

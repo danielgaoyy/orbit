@@ -373,37 +373,7 @@ pub(crate) fn sync_turn_lifecycle_for_status_in_tx(
 ) -> Result<(), StoreError> {
     let sgen = effective_shim_gen.trim();
     match status {
-        AgentStatus::Running { turn_id } => {
-            let tid = turn_id.trim();
-            if !tid.is_empty() {
-                tx.execute(
-                    "UPDATE turn_lifecycle
-                     SET state = 'ended',
-                         ended_at_ms = ?1,
-                         ended_shim_seq = CASE WHEN ?2 > 0 THEN ?2 ELSE COALESCE(ended_shim_seq, 0) END,
-                         end_reason = 'superseded'
-                     WHERE agent_id = ?3 AND turn_id != ?4 AND state != 'ended'",
-                    params![now_ms, effective_shim_seq as i64, agent_id, tid],
-                )?;
-                tx.execute(
-                    "INSERT INTO turn_lifecycle (
-                         agent_id, turn_id, shim_generation_id, state,
-                         started_at_ms, started_shim_seq, foreground_since_ms,
-                         ended_at_ms, ended_shim_seq, end_reason
-                     )
-                     VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?4, NULL, NULL, NULL)
-                     ON CONFLICT(agent_id, turn_id) DO UPDATE SET
-                         shim_generation_id = CASE WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id ELSE turn_lifecycle.shim_generation_id END,
-                         foreground_since_ms = CASE WHEN turn_lifecycle.state = 'running' THEN turn_lifecycle.foreground_since_ms ELSE excluded.foreground_since_ms END,
-                         state = 'running',
-                         ended_at_ms = NULL,
-                         ended_shim_seq = NULL,
-                         end_reason = NULL",
-                    params![agent_id, tid, sgen, now_ms, effective_shim_seq as i64],
-                )?;
-            }
-        }
-        AgentStatus::AutonomousWakeup { turn_id, .. } => {
+        AgentStatus::Running { turn_id } | AgentStatus::AutonomousWakeup { turn_id, .. } => {
             let tid = turn_id.trim();
             if !tid.is_empty() {
                 tx.execute(

@@ -3412,6 +3412,43 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn status_only_updates_track_wakeups_without_appending_timeline_events() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let agent = "ag_tail";
+    store.update_agent_status(
+        agent,
+        &AgentStatus::Running {
+            turn_id: "first".into(),
+        },
+    )?;
+    let wakeup = AgentStatus::AutonomousWakeup {
+        turn_id: "second".into(),
+        source: "timer".into(),
+    };
+    let active = store
+        .update_agent_status_without_timeline(agent, &wakeup)?
+        .expect("active");
+    assert_eq!(active.status, wakeup);
+    assert!(active.foreground_started_at_ms.is_some());
+    let settled = store
+        .update_agent_status_without_timeline(agent, &AgentStatus::Idle)?
+        .expect("idle");
+    assert_eq!(settled.status, AgentStatus::Idle);
+    assert!(settled.foreground_started_at_ms.is_none());
+    assert_eq!(settled.latest_seq, 0);
+    assert!(store.fetch_timeline_since(agent, 0, 10)?.0.is_empty());
+    let conn = store.read_conn()?;
+    for (turn, reason) in [("first", "superseded"), ("second", "idle")] {
+        let ended: String = conn.query_row(
+            "SELECT end_reason FROM turn_lifecycle WHERE agent_id = ?1 AND turn_id = ?2 AND state = 'ended'",
+            params![agent, turn], |row| row.get(0),
+        )?;
+        assert_eq!(ended, reason);
+    }
+    Ok(())
+}
+
+#[test]
 fn agent_filters_combine_parent_workspace_and_visibility() -> Result<(), StoreError> {
     let store = store_with_tail_agent();
     let mut child = store.get_agent("ag_tail")?.expect("parent");

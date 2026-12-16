@@ -102,8 +102,14 @@ Implemented in `crates/orbit-daemon/src/side_session.rs`, `side_context.rs`, `cr
 
 ### CLI Harness Updates & Live Model Refresh (`crates/orbit-providers/src/harness_update.rs`)
 
-- Inspects all 13 native coding CLIs plus installed ACP Registry agents (`WireMessage::ListCliHarnesses`), resolving server-side shell-free update plans (`SelfUpdate` such as `claude update` / `codex update` / `agy update` / `pi update --self` / `opencode upgrade` / `cursor-agent update` / `goose update`, or package managers `npm` / `brew` / `uv tool`, strictly rejecting shell pipelines like `curl ... | bash`).
+- Inspects all 13 native coding CLIs and installed Hermes by default, plus other installed ACP Registry agents on request (`WireMessage::ListCliHarnesses`), resolving server-side shell-free update plans (`SelfUpdate` such as `claude update` / `codex update` / `agy update` / `pi update --self` / `opencode upgrade` / `cursor-agent update` / `goose update`, or package managers `npm` / `brew` / `uv tool`, strictly rejecting shell pipelines like `curl ... | bash`).
+- `orbit harness update hermes` and `orbit harness update acp:hermes` select the same installed CLI. Both single and batch updates run the resolved Hermes executable with `update --yes`. Only registry ID `hermes` with command `hermes` qualifies for this plan. The install hint is never executed. Other registry entries require `--include-acp` or an explicit ACP ID.
 - `WireMessage::UpdateCliHarnesses` serializes updates under `cli_harness_update_lock`, deduplicates shared package-manager plans on batch update, and automatically clears `model-catalog-cache.json` to live-probe updated models across Claude, Codex, Antigravity, Pi (`pi --list-models`), and installed native ACP providers (`probe_all_provider_models_with_options(true)`), broadcasting `DaemonBroadcast::ProviderModelsUpdated`. Also exposed via `orbit harness {list, update, refresh-models}` and `orbit routing {show, pull-recommended}`.
+
+### Hermes credentials and model selection
+
+- The host's standard `hermes acp` installation manages its own credentials. Orbit can start browser authorization for ChatGPT (Codex) and Nous Portal, or add an API key for OpenRouter, OpenAI, Anthropic or DeepSeek. Custom commands, arguments and environment overrides disable guided sign-in.
+- After a successful sign-in or Hermes update the daemon probes the host's ACP model catalog and broadcasts `AcpAgentsUpdated`. The source selector filters this catalog, including existing custom endpoints. Choosing a model passes its complete ID to the Personal Agent configuration or the idle ACP session via `session/set_model`. Hermes selects credentials within the chosen pool. This leaves the host's global default model unchanged.
 
 ### Same-Harness Multi-Account Slots & Failover (`account_slots.rs`, `account_login.rs`)
 

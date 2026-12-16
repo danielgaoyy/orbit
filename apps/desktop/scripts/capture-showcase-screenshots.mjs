@@ -1690,6 +1690,8 @@ export function buildShowcaseFixture(theme, opts = {}) {
               cli_on_path: Boolean(window.__TAURI_INTERNALS__.cliInstalled), platform: navigator.platform };
           case "get_bridge_info":
             return { protocol_version: 2, core_version: ${JSON.stringify(WORKSPACE_VERSION)}, capabilities: [] };
+          case "check_app_update":
+            return { latest_version: ${JSON.stringify(WORKSPACE_VERSION)}, has_newer_version: false };
           case "get_app_version":
             return ${JSON.stringify(WORKSPACE_VERSION)};
           case "get_local_machine_info":

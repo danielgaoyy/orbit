@@ -97,6 +97,7 @@ Serves production static bundles over localhost and drives headless Chrome via C
 7. `mocked-tauri-multi-host-settings` (host switching preserves section and MCP config stays host-scoped)
 8. `mocked-tauri-windows-shell` (Windows desktop shell in an emulated browser environment)
 9. `mocked-tauri-side-question-history` (restored tool steps show activity only while the answer is streaming)
+10. `mocked-tauri-hermes-and-updates` (local and fleet update targets, Hermes CLI updates, sign-in and model selection in settings and a conversation)
 
 ### Web PWA Offline Launch Smoke (`apps/web/scripts/offline-smoke.mjs`)
 

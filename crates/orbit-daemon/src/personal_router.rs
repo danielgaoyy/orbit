@@ -320,29 +320,7 @@ impl PersonalRouterManager {
         let aid = acp_agent_id.to_string();
         let broadcast_tx = self.orchestrator.broadcast_tx.clone();
         tokio::spawn(async move {
-            let Some(spec) = orbit_providers::get_acp_agent_spec(&home, &aid) else {
-                return;
-            };
-            if let Ok(models) = orbit_providers::probe_acp_agent_models(&spec, None).await
-                && !models.is_empty()
-            {
-                let home_save = home.clone();
-                let aid_save = aid.clone();
-                if let Ok(Some(agents)) = tokio::task::spawn_blocking(move || {
-                    if orbit_providers::save_acp_agent_models(&home_save, &aid_save, &models)
-                        .is_ok()
-                    {
-                        Some(orbit_providers::list_acp_agents(&home_save))
-                    } else {
-                        None
-                    }
-                })
-                .await
-                {
-                    let _ = broadcast_tx
-                        .send(crate::manager::DaemonBroadcast::AcpAgentsUpdated(agents));
-                }
-            }
+            refresh_acp_models(home, aid, &broadcast_tx).await;
         });
     }
 
@@ -1864,16 +1842,39 @@ fn resolve_effective_router_provider(
     Ok((cfg.provider, cfg.acp_agent_id.clone()))
 }
 
-pub fn find_hermes_executable(user_home: &Path) -> Option<PathBuf> {
-    if let Some(p) = resolve_acp_agent_command("hermes") {
-        return Some(p);
+/// Persist then publish one consistent catalog after discovery, sign-in or an upgrade.
+/// A transient probe failure must not evict the last working model list.
+pub(crate) async fn refresh_acp_models(
+    home: PathBuf,
+    id: String,
+    tx: &tokio::sync::broadcast::Sender<crate::manager::DaemonBroadcast>,
+) {
+    let Ok(Some((home, spec))) = tokio::task::spawn_blocking(move || {
+        orbit_providers::get_acp_agent_spec(&home, &id).map(|spec| (home, spec))
+    })
+    .await
+    else {
+        return;
+    };
+    let Ok(models) = orbit_providers::probe_acp_agent_models(&spec, None).await else {
+        return;
+    };
+    if models.is_empty() {
+        return;
     }
-    let candidates = [
-        user_home.join(".hermes/hermes-agent/.venv/bin/hermes"),
-        user_home.join(".local/bin/hermes"),
-        user_home.join(".hermes/bin/hermes"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    if let Ok(Some(agents)) = tokio::task::spawn_blocking(move || {
+        orbit_providers::save_acp_agent_models(&home, &spec.id, &models).ok()?;
+        Some(orbit_providers::list_acp_agents(&home))
+    })
+    .await
+    {
+        let _ = tx.send(crate::manager::DaemonBroadcast::AcpAgentsUpdated(agents));
+    }
+}
+
+pub fn find_hermes_executable(user_home: &Path) -> Option<PathBuf> {
+    resolve_acp_agent_command("hermes")
+        .or_else(|| orbit_providers::acp_registry::hermes_fallback(user_home))
 }
 
 fn normalize_hermes_version_line(raw_line: &str) -> Option<String> {

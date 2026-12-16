@@ -802,6 +802,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
       "discover_projects",
       "list_models",
       "list_provider_models",
+      "list_acp_agents",
       "list_pending_permissions",
       "list_conditional_timers",
       "list_goal_runs",
@@ -1397,6 +1398,9 @@ export class WasmWebBackend implements OrbitTransportBackend {
           source_url: a.sourceUrl ?? null,
           reset_custom_overrides: Boolean(a.resetCustomOverrides),
         }, 30000));
+      case "refresh_acp_agents":
+        await this.rpc(h, "list_acp_agents", {}, 15000);
+        return;
       case "list_cli_harnesses":
         return (await this.rpc(h, cmd, {
           include_acp: Boolean(a.includeAcp),

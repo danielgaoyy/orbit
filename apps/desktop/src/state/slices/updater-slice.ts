@@ -362,7 +362,8 @@ export function createUpdaterSlice(ctx: OrbitStoreContext) {
           hostsToUpgrade.push(host);
           continue;
         }
-        if (isLocal && desktopNeedsUpdate && !onlyIdSet) continue;
+        // Desktop installs its bundled daemon, including for a local-only update.
+        if (isLocal && desktopNeedsUpdate) continue;
 
         const now = Date.now();
         if (!isLocal && !isHostOnline(host) && !host.ssh_alias) {

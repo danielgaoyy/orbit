@@ -35,6 +35,7 @@ export interface AccountLoginDialogProps {
   hostId: string;
   provider: ProviderKind;
   slotId?: string | null;
+  hermesProvider?: string;
   isolationKind?: AccountIsolationKind | null;
   /** When provided, automatically switches this conversation to the newly signed-in account. */
   autoSwitchAgentId?: string | null;
@@ -51,12 +52,17 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
   hostId,
   provider,
   slotId = null,
+  hermesProvider,
   isolationKind = null,
   autoSwitchAgentId = null,
   resumePartialTurn = false,
   onCompleted,
 }: AccountLoginDialogProps) {
   const { t } = useI18n();
+  const keyLogin = Boolean(hermesProvider && isolationKind === "api_key");
+  const hostName = useOrbitSelector((s) => s.fleet.hosts.find((h) => h.host_id === hostId)?.display_name ?? hostId);
+  const [keySent, setKeySent] = useState(false);
+  const attempt = useRef(0);
   const isLocalHost = useOrbitSelector((s) => {
     const h = s.fleet?.hosts.find((item) => item.host_id === hostId);
     return h ? h.is_local : true;
@@ -86,8 +92,22 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
 
   const liveSession =
     (sessionId ? activeLogins.find((s) => s.session_id === sessionId) : null) ?? localSession;
+  const pendingHermes = useRef<string | null>(null);
+  useEffect(() => {
+    pendingHermes.current = hermesProvider && liveSession &&
+      (liveSession.status === "starting" || liveSession.status === "waiting_for_browser")
+      ? liveSession.session_id : null;
+  }, [hermesProvider, liveSession]);
+  useEffect(() => () => {
+    if (pendingHermes.current) {
+      void orbitIpc.cancelAccountSlotLogin(hostId, pendingHermes.current).catch(() => null);
+      pendingHermes.current = null;
+    }
+  }, [hostId]);
 
   const beginLogin = useCallback(async () => {
+    const request = ++attempt.current;
+    setKeySent(false);
     setStartError(null);
     setLocalSession(null);
     setSessionId(null);
@@ -102,7 +122,12 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
         isolationKind,
         remoteMode: !isLocalHost,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== attempt.current) {
+        if (started && (started.status === "starting" || started.status === "waiting_for_browser")) {
+          void orbitIpc.cancelAccountSlotLogin(hostId, started.session_id).catch(() => null);
+        }
+        return;
+      }
       if (!started) {
         setStartError(t("accounts.loginRetry"));
         return;
@@ -110,7 +135,7 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
       setSessionId(started.session_id);
       setLocalSession(started);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== attempt.current) return;
       setStartError(String(err));
     }
   }, [hostId, isLocalHost, isolationKind, provider, slotId, t]);
@@ -127,7 +152,10 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
       handledCompletionRef.current = null;
       return;
     }
-    void beginLogin();
+    // Defer one microtask so StrictMode setup/cleanup cannot launch two sign-ins.
+    let cancelled = false;
+    queueMicrotask(() => { if (!cancelled) void beginLogin(); });
+    return () => { cancelled = true; attempt.current++; };
   }, [open, beginLogin]);
 
   // Auto-open the browser once as soon as the daemon captures the OAuth URL.
@@ -146,6 +174,10 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
     if (handledCompletionRef.current === liveSession.session_id) return;
     handledCompletionRef.current = liveSession.session_id;
 
+    if (hermesProvider) {
+      onCompleted?.(liveSession);
+      return;
+    }
     const finish = async () => {
       const accountLabel = liveSession.account_email ?? liveSession.slot_id;
       void orbitIpc.listAccountSlots(hostId).catch(() => null);
@@ -178,13 +210,14 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
     };
 
     void finish();
-  }, [autoSwitchAgentId, hostId, liveSession, onCompleted, onOpenChange, open, resumePartialTurn, t]);
+  }, [autoSwitchAgentId, hermesProvider, hostId, liveSession, onCompleted, onOpenChange, open, resumePartialTurn, t]);
 
   const handleCloseChange = useCallback(
     (nextOpen: boolean) => {
       if (!nextOpen && liveSession) {
         const activeStatus = liveSession.status;
         if (activeStatus === "starting" || activeStatus === "waiting_for_browser") {
+          pendingHermes.current = null;
           void orbitIpc.cancelAccountSlotLogin(hostId, liveSession.session_id).catch(() => null);
         }
       }
@@ -205,14 +238,15 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
       );
       if (updated && mountedRef.current) {
         setLocalSession(updated);
+        if (keyLogin) setKeySent(true);
         setCodeDraft("");
       }
     } catch (err) {
-      orbitActions.showToast(String(err));
+      if (mountedRef.current) orbitActions.showToast(String(err));
     } finally {
       if (mountedRef.current) setSubmittingCode(false);
     }
-  }, [codeDraft, hostId, liveSession, submittingCode]);
+  }, [codeDraft, hostId, keyLogin, liveSession, submittingCode]);
 
   const copyText = useCallback(
     async (kind: "url" | "code", value: string) => {
@@ -232,7 +266,7 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
     [t],
   );
 
-  const providerName = formatProviderLabel(provider);
+  const providerName = hermesProvider ? `Hermes · ${hermesProvider}` : formatProviderLabel(provider);
   const status = liveSession?.status ?? (startError ? "failed" : "starting");
   const isWaiting = status === "starting" || status === "waiting_for_browser";
 
@@ -245,14 +279,29 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
             <span>{t("accounts.loginDialogTitle", { provider: providerName })}</span>
           </DialogTitle>
           <DialogDescription className="text-[13px] leading-[1.45]">
-            {t("accounts.loginDialogDesc")}
+            {hermesProvider ? t("settings.hermesLoginHint", { host: hostName }) : t("accounts.loginDialogDesc")}
           </DialogDescription>
         </DialogHeader>
 
-        {status === "starting" && !liveSession?.auth_url && !liveSession?.device_code && (
+        {keyLogin && isWaiting && liveSession?.needs_code_input && !keySent && (
+          <form className="flex items-center gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            void handleSubmitCode();
+          }}>
+            <Input autoFocus type="password" autoComplete="off" spellCheck={false} aria-label="API Key"
+              placeholder="API Key" value={codeDraft} disabled={submittingCode}
+              onChange={(event) => setCodeDraft(event.target.value)} />
+            <Button type="submit" size="sm" disabled={submittingCode || !codeDraft.trim()}>
+              {submittingCode && <OrbitSpinner size={12} />}
+              {t("common.save")}
+            </Button>
+          </form>
+        )}
+
+        {status === "starting" && (!keyLogin || keySent || !liveSession) && !liveSession?.auth_url && !liveSession?.device_code && (
           <div className="bg-surface-recessed border-border-subtle flex items-center gap-2.5 rounded-xl border px-3.5 py-3 text-[13px]">
             <OrbitSpinner size={14} className="shrink-0" />
-            <span className="text-ink-secondary">{t("accounts.loginStepStarting")}</span>
+            <span className="text-ink-secondary">{t(hermesProvider ? "common.loading" : "accounts.loginStepStarting")}</span>
           </div>
         )}
 
@@ -268,7 +317,7 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
                     {t("accounts.loginStepBrowserTitle")}
                   </div>
                   <p className="text-ink-secondary mt-1 text-[12px] leading-[1.45] text-pretty">
-                    {t("accounts.loginStepBrowserTip")}
+                    {t(hermesProvider ? "accounts.loginWaiting" : "accounts.loginStepBrowserTip")}
                   </p>
                 </div>
               </div>
@@ -353,7 +402,7 @@ export const AccountLoginDialog = memo(function AccountLoginDialog({
               </form>
             )}
 
-            <p className="text-ink-muted text-[11px]">{t("accounts.loginWaiting")}</p>
+            {!hermesProvider && <p className="text-ink-muted text-[11px]">{t("accounts.loginWaiting")}</p>}
           </div>
         )}
 

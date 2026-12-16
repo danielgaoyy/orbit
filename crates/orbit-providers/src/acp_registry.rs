@@ -889,7 +889,34 @@ pub fn delete_custom_acp_agent(home_dir: &Path, agent_id: &str) -> Result<bool, 
 /// Resolve an ACP agent command to a concrete executable path on this host.
 pub fn resolve_acp_agent_command(command: &str) -> Option<PathBuf> {
     let search_dirs = crate::default_executable_search_dirs();
-    crate::resolve_command_path_in_dirs(command, &search_dirs)
+    crate::resolve_command_path_in_dirs(command, &search_dirs).or_else(|| {
+        if command.trim() != "hermes" {
+            return None;
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))?;
+        hermes_fallback(&PathBuf::from(home))
+    })
+}
+
+/// The router, ACP sessions, sign-in and CLI updates must all resolve the same installation.
+pub fn hermes_fallback(home: &Path) -> Option<PathBuf> {
+    [
+        ".hermes/hermes-agent/.hermes/bin",
+        ".hermes/hermes-agent/.venv/bin",
+        ".hermes/hermes-agent/venv/bin",
+        ".local/bin",
+        ".hermes/bin",
+        ".hermes/hermes-agent/.venv/Scripts",
+        ".hermes/hermes-agent/venv/Scripts",
+    ]
+    .into_iter()
+    .map(|dir| {
+        home.join(dir)
+            .join(format!("hermes{}", std::env::consts::EXE_SUFFIX))
+    })
+    .find(|path| crate::is_executable_file(path))
 }
 
 /// Merge built-in catalog, cached remote registry overlay, and user custom agents (custom wins).

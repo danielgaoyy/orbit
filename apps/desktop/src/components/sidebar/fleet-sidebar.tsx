@@ -1,3 +1,4 @@
+import { useOrbitUpdates } from "@/state/use-orbit-updates";
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -27,9 +28,7 @@ import {
   type AgentCardView,
   type HostCardView,
   type SidebarProjectGroupView,
-  compareSemver,
   isMacDesktop,
-  normalizeSemver,
 } from "@/lib/orbit-ipc";
 import { normalizeProjectPath } from "@/lib/projects";
 import { useImeCompositionGuard } from "@/lib/ime";
@@ -95,7 +94,6 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   orbitActions,
-  resolveFleetTargetVersion,
   threadScopeKey,
   useOrbitSelector,
 } from "@/state/orbit-store";
@@ -193,8 +191,6 @@ export const FleetSidebar = memo(function FleetSidebar() {
   const sidebarFilterFocusNonce = useOrbitSelector((s) => s.sidebarFilterFocusNonce);
   const hiddenProjectKeys = useOrbitSelector((s) => s.hiddenProjectKeys);
   const fleetHydrated = useOrbitSelector((s) => s.fleetHydrated);
-  const appVersion = useOrbitSelector((s) => s.appVersion);
-  const releaseUpdateInfo = useOrbitSelector((s) => s.releaseUpdateInfo);
   const fleetUpdate = useOrbitSelector((s) => s.fleetUpdate);
 
   const { t } = useI18n();
@@ -259,19 +255,8 @@ export const FleetSidebar = memo(function FleetSidebar() {
     openFilterBar();
   }, [sidebarFilterFocusNonce, openFilterBar]);
 
-  const hasFleetUpdatesAvailable = useMemo(() => {
-    if (releaseUpdateInfo?.has_newer_version) return true;
-    const target = resolveFleetTargetVersion(appVersion, releaseUpdateInfo);
-    if (!target) return false;
-    return fleet.hosts.some((h) => {
-      const online =
-        h.connection_state === "online_direct" || h.connection_state === "online_relay";
-      if (!online && !h.ssh_alias) return false;
-      const v = normalizeSemver(h.daemon_version);
-      return Boolean(v && compareSemver(v, target) < 0);
-    });
-  }, [appVersion, releaseUpdateInfo, fleet.hosts]);
-
+  const updates = useOrbitUpdates();
+  const hasFleetUpdatesAvailable = updates.local || updates.remote;
   const isFleetUpdating =
     fleetUpdate.phase === "upgrading_hosts" || fleetUpdate.phase === "upgrading_desktop";
   const activePersonalAgent = useOrbitSelector(selectPersonalAgentRef);

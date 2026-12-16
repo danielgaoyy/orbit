@@ -9,6 +9,8 @@
 //!   and are deleted immediately on completion, cancellation, or error.
 //! - `AccountLoginSession` NEVER carries OAuth access/refresh tokens, API keys, or local paths.
 
+mod hermes;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,6 +77,7 @@ impl AccountLoginManager {
 
     /// Start a guided one-click interactive login flow for `provider`.
     ///
+    /// - ACP `hermes:<pool>`: authenticate directly into the host Hermes credential pool.
     /// - `slot_id = None`: auto-creates a new isolated slot (cleaned up automatically if the user
     ///   cancels before signing in).
     /// - `slot_id = Some("default")`: signs into (or switches) the host's default CLI login.
@@ -92,6 +95,10 @@ impl AccountLoginManager {
     ) -> anyhow::Result<AccountLoginSession> {
         let mut created_fresh_slot = false;
         let (target_slot_id, target_isolation) = match slot_id.as_deref().map(str::trim) {
+            Some(id) if provider == ProviderKind::Acp && id.starts_with("hermes:") => (
+                id.to_owned(),
+                isolation_kind.unwrap_or(AccountIsolationKind::EnvDir),
+            ),
             Some(DEFAULT_ACCOUNT_SLOT_ID) => (
                 DEFAULT_ACCOUNT_SLOT_ID.to_string(),
                 AccountIsolationKind::EnvDir,
@@ -142,14 +149,19 @@ impl AccountLoginManager {
             remote_mode,
         )?;
 
-        let (program, args, env_overrides, initial_needs_code) = match build_login_command(
-            &slots_mgr,
-            provider,
-            &target_slot_id,
-            target_isolation,
-            remote_mode,
-            agy_override.as_deref(),
-        ) {
+        let login_command = if provider == ProviderKind::Acp {
+            hermes::command(&self.home_dir, &target_slot_id, target_isolation)
+        } else {
+            build_login_command(
+                &slots_mgr,
+                provider,
+                &target_slot_id,
+                target_isolation,
+                remote_mode,
+                agy_override.as_deref(),
+            )
+        };
+        let (program, args, env_overrides, initial_needs_code) = match login_command {
             Ok(spec) => spec,
             Err(err) => {
                 if created_fresh_slot {
@@ -161,12 +173,23 @@ impl AccountLoginManager {
         };
 
         let session_id = format!("alogin_{}", Uuid::new_v4().simple());
-        let shim_dir = create_browser_interceptor_dir(&self.home_dir, &session_id)?;
+        let shim_dir = if provider == ProviderKind::Acp {
+            None // Hermes uses --no-browser and device authorization on both local and remote hosts.
+        } else {
+            create_browser_interceptor_dir(&self.home_dir, &session_id)?
+        };
 
         let mut cmd = crate::platform::headless_tokio_command(&program);
+        let hermes_key = provider == ProviderKind::Acp && initial_needs_code;
+        // EOF allows Hermes to reuse a shared Nous login if already configured.
+        let device_login = provider == ProviderKind::Acp && !hermes_key;
         cmd.args(&args)
             .env("NO_COLOR", "1")
-            .stdin(std::process::Stdio::piped())
+            .stdin(if device_login {
+                std::process::Stdio::null()
+            } else {
+                std::process::Stdio::piped()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -248,7 +271,7 @@ impl AccountLoginManager {
                 session_id.clone(),
                 ActiveLoginHandle {
                     session: initial_session.clone(),
-                    stdin_tx: Some(stdin_tx),
+                    stdin_tx: (!device_login).then_some(stdin_tx),
                     cancel_tx: Some(cancel_tx),
                     cleanup_slot_on_abort: created_fresh_slot,
                     provider,
@@ -293,6 +316,7 @@ impl AccountLoginManager {
         }
         drop(line_tx);
 
+        let home = self.home_dir.clone();
         let active_bg = Arc::clone(&self.active);
         let ready_bg = Arc::clone(&ready_notify);
         let sid_bg = session_id.clone();
@@ -315,24 +339,17 @@ impl AccountLoginManager {
                         let _ = child.wait().await;
                         break Err("__cancelled__".to_string());
                     }
-                    maybe_line = line_rx.recv() => {
-                        if let Some(line) = maybe_line {
-                            let changed = apply_login_output_line(
-                                &active_bg,
-                                &sid_bg,
-                                &line,
-                                &mut last_error_line,
-                            )
-                            .await;
-                            if let Some(updated) = changed {
-                                ready_bg.notify_waiters();
-                                let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(updated));
-                            }
-                        } else {
-                            match child.wait().await {
-                                Ok(st) => break Ok(st),
-                                Err(e) => break Err(e.to_string()),
-                            }
+                    Some(line) = line_rx.recv() => {
+                        let changed = apply_login_output_line(
+                            &active_bg,
+                            &sid_bg,
+                            &line,
+                            &mut last_error_line,
+                        )
+                        .await;
+                        if let Some(updated) = changed {
+                            ready_bg.notify_waiters();
+                            let _ = broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(updated));
                         }
                     }
                     status_res = child.wait() => {
@@ -369,21 +386,40 @@ impl AccountLoginManager {
 
             match exit_outcome {
                 Ok(status) if status.success() => {
-                    let final_session = finalize_successful_login(
-                        &active_bg,
-                        &slots_mgr,
-                        &broadcast_tx,
-                        &sid_bg,
-                        (provider, target_isolation),
-                        &slot_bg,
-                        created_fresh_slot,
-                        agy_override.as_deref(),
-                    )
-                    .await;
+                    let final_session = if provider == ProviderKind::Acp {
+                        update_session(&active_bg, &sid_bg, |s| {
+                            s.status = AccountLoginSessionStatus::Completed;
+                            s.needs_code_input = false;
+                            s.detail = None;
+                            s.auth_url = None;
+                            s.device_code = None;
+                        })
+                        .await
+                    } else {
+                        finalize_successful_login(
+                            &active_bg,
+                            &slots_mgr,
+                            &broadcast_tx,
+                            &sid_bg,
+                            (provider, target_isolation),
+                            &slot_bg,
+                            created_fresh_slot,
+                            agy_override.as_deref(),
+                        )
+                        .await
+                    };
                     ready_bg.notify_waiters();
                     if let Some(sess) = final_session {
                         let _ =
                             broadcast_tx.send(DaemonBroadcast::AccountLoginSessionUpdated(sess));
+                    }
+                    if provider == ProviderKind::Acp {
+                        crate::personal_router::refresh_acp_models(
+                            home,
+                            "hermes".into(),
+                            &broadcast_tx,
+                        )
+                        .await;
                     }
                 }
                 Err(ref e) if e == "__cancelled__" => {
@@ -429,6 +465,9 @@ impl AccountLoginManager {
             }
         });
 
+        if hermes_key {
+            return Ok(initial_session);
+        }
         // Wait briefly for the CLI to print its OAuth URL or device code so the client gets it on
         // the very first RPC response and can open the browser instantaneously.
         let deadline = tokio::time::Instant::now() + INITIAL_URL_WAIT;
@@ -469,11 +508,24 @@ impl AccountLoginManager {
             anyhow::bail!("authorization code cannot be empty");
         }
         let (tx, sess) = {
-            let map = self.active.read().await;
+            let mut map = self.active.write().await;
             let handle = map
-                .get(session_id)
+                .get_mut(session_id)
                 .ok_or_else(|| anyhow::anyhow!("login session `{session_id}` not found"))?;
-            (handle.stdin_tx.clone(), handle.session.clone())
+            let tx = if handle.provider == ProviderKind::Acp {
+                if handle.session.status != AccountLoginSessionStatus::Starting
+                    || !handle.session.needs_code_input
+                    || trimmed.len() > 8192
+                    || trimmed.contains(char::is_control)
+                {
+                    anyhow::bail!("Invalid Hermes key submission");
+                }
+                handle.session.needs_code_input = false;
+                handle.stdin_tx.take()
+            } else {
+                handle.stdin_tx.clone()
+            };
+            (tx, handle.session.clone())
         };
         let tx = tx.ok_or_else(|| anyhow::anyhow!("login session does not accept code input"))?;
         tx.send(trimmed.to_string())
@@ -696,22 +748,28 @@ async fn apply_login_output_line(
         return None;
     }
 
-    let url = parse_auth_url_from_line(trimmed);
-    let device_code = parse_device_code_from_line(trimmed);
-    let lower = trimmed.to_ascii_lowercase();
-    let asks_code = lower.contains("paste the authorization code")
-        || lower.contains("enter the code")
-        || lower.contains("authorization code");
-    if lower.starts_with("error:") || lower.contains("failed to") {
-        *last_error_line = Some(trimmed.to_string());
-    }
-
+    let mut map = active.write().await;
+    let handle = map.get_mut(session_id)?;
+    let (url, device_code, asks_code) = if handle.provider == ProviderKind::Acp {
+        let (url, code) = hermes::browser_step(&handle.slot_id, trimmed);
+        (url, code, false)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("error:") || lower.contains("failed to") {
+            *last_error_line = Some(trimmed.to_string());
+        }
+        (
+            parse_auth_url_from_line(trimmed),
+            parse_device_code_from_line(trimmed),
+            lower.contains("paste the authorization code")
+                || lower.contains("enter the code")
+                || lower.contains("authorization code"),
+        )
+    };
     if url.is_none() && device_code.is_none() && !asks_code {
         return None;
     }
 
-    let mut map = active.write().await;
-    let handle = map.get_mut(session_id)?;
     let mut changed = false;
     if let Some(u) = url
         && handle.session.auth_url.as_deref() != Some(u.as_str())
@@ -747,7 +805,8 @@ fn prepare_login_env(cmd: &mut tokio::process::Command) {
     orbit_shim::sandbox::scrub_child_env(cmd);
 }
 
-#[allow(clippy::type_complexity)]
+type LoginCommand = (PathBuf, Vec<String>, Vec<(String, String)>, bool);
+
 fn build_login_command(
     slots_mgr: &AccountSlotsManager,
     provider: ProviderKind,
@@ -755,7 +814,7 @@ fn build_login_command(
     isolation: AccountIsolationKind,
     remote_mode: bool,
     agy_exe_override: Option<&Path>,
-) -> anyhow::Result<(PathBuf, Vec<String>, Vec<(String, String)>, bool)> {
+) -> anyhow::Result<LoginCommand> {
     let is_default = slot_id == DEFAULT_ACCOUNT_SLOT_ID;
     let slot_dir = slots_mgr.slot_dir(provider, slot_id);
 

@@ -180,6 +180,18 @@ impl WasmHost {
                 h.routing_ready_provider_count = ready_provider_count;
                 h.routing_distinct_family_count = distinct_family_count;
             }
+            AcpAgentsSnapshot { agents, .. } => {
+                let acp = orbit_protocol::ProviderKind::Acp;
+                let providers = &mut h.host.available_providers;
+                if agents.iter().any(|a| a.installed && a.spec.enabled) {
+                    if !providers.contains(&acp) {
+                        providers.push(acp);
+                    }
+                } else {
+                    providers.retain(|p| *p != acp);
+                }
+                h.acp_agents = agents;
+            }
             AccountSlotsSnapshot {
                 slots,
                 capabilities,

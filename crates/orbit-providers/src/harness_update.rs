@@ -1,5 +1,5 @@
 //! Safe, server-resolved CLI harness version probing and one-click updating for all 13 native
-//! coding agent CLIs plus safely allowlisted package-manager ACP Registry agents.
+//! coding agent CLIs, Hermes and safely allowlisted package-manager ACP Registry agents.
 //!
 //! Security boundary:
 //! - Clients never supply shell commands. Every update plan is resolved strictly server-side from
@@ -373,6 +373,25 @@ pub fn resolve_acp_update_plan(
     }
 }
 
+/// Only the fixed command resolved by Orbit qualifies for Hermes self-update. An ACP
+/// overlay with the same ID and a different executable must not inherit this permission.
+fn acp_harness_plan(
+    id: &str,
+    binary: &str,
+    executable: Option<&str>,
+    hint: Option<&str>,
+    find_tool: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Option<ResolvedUpdatePlan> {
+    if id == "hermes" && binary == "hermes" {
+        return Some(self_update_plan(
+            Path::new(executable?),
+            &["update", "--yes"],
+            "hermes update --yes".into(),
+        ));
+    }
+    resolve_acp_update_plan(hint, find_tool)
+}
+
 fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -548,7 +567,7 @@ fn output_indicates_up_to_date(stdout: &str, stderr: &str) -> bool {
     .any(|needle| combined.contains(needle))
 }
 
-/// Inspect all 13 native CLI harnesses (and optionally installed ACP registry agents), probing
+/// Inspect all 13 native CLI harnesses and Hermes (optionally other installed ACP agents), probing
 /// current versions concurrently and resolving safe server-side update plans.
 pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<CliHarnessStatus> {
     let home_owned = home_dir.to_path_buf();
@@ -562,14 +581,15 @@ pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<Cl
             .copied()
             .map(|kind| (kind, find_provider_executable_in(kind, &search_dirs)))
             .collect();
-        let acps = if include_acp {
-            list_acp_agents(&home_owned)
-                .into_iter()
-                .filter(|a| a.installed)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Hermes uses ACP for the session, but ships its own CLI and updater. Keep
+        // every other registry entry (including replacements) behind include_acp.
+        let acps = list_acp_agents(&home_owned)
+            .into_iter()
+            .filter(|a| {
+                a.installed
+                    && (include_acp || (a.spec.id == "hermes" && a.spec.command == "hermes"))
+            })
+            .collect();
         (natives, acps)
     })
     .await
@@ -622,7 +642,13 @@ pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<Cl
     for (offset, entry) in acp_entries.into_iter().enumerate() {
         let idx = acp_offset + offset;
         let sem = Arc::clone(&semaphore);
-        let plan = resolve_acp_update_plan(entry.spec.install_hint.as_deref(), &tool_finder);
+        let plan = acp_harness_plan(
+            &entry.spec.id,
+            &entry.spec.command,
+            entry.resolved_path.as_deref(),
+            entry.spec.install_hint.as_deref(),
+            &tool_finder,
+        );
         let resolved_path = entry.resolved_path.clone().map(PathBuf::from);
         join_set.spawn(async move {
             let version = match resolved_path.as_deref() {
@@ -667,6 +693,9 @@ pub async fn inspect_cli_harnesses(home_dir: &Path, include_acp: bool) -> Vec<Cl
 
 fn normalize_requested_harness_id(raw: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("hermes") {
+        return "acp:hermes".into();
+    }
     if let Some(rest) = trimmed.strip_prefix("acp:") {
         return format!("acp:{}", rest.trim());
     }
@@ -685,8 +714,10 @@ pub async fn update_cli_harnesses(
     harness_ids: &[String],
     include_acp: bool,
 ) -> CliHarnessUpdateReport {
-    let should_include_acp =
-        include_acp || harness_ids.iter().any(|id| id.trim().starts_with("acp:"));
+    let should_include_acp = include_acp
+        || harness_ids
+            .iter()
+            .any(|id| normalize_requested_harness_id(id).starts_with("acp:"));
     let current = inspect_cli_harnesses(home_dir, should_include_acp).await;
     let tool_finder = |name: &str| find_executable(name);
 
@@ -754,7 +785,13 @@ pub async fn update_cli_harnesses(
                 .map(Path::new)
                 .and_then(|p| resolve_native_update_plan(kind, p, &tool_finder))
         } else {
-            resolve_acp_update_plan(target.install_hint.as_deref(), &tool_finder)
+            acp_harness_plan(
+                target.acp_agent_id.as_deref().unwrap_or_default(),
+                &target.binary_name,
+                target.executable_path.as_deref(),
+                target.install_hint.as_deref(),
+                &tool_finder,
+            )
         };
 
         let Some(plan) = plan else {
@@ -987,6 +1024,30 @@ async fn execute_update_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hermes_uses_only_its_own_noninteractive_updater() {
+        let spec = crate::builtin_acp_catalog()
+            .into_iter()
+            .find(|s| s.id == "hermes")
+            .expect("Hermes");
+        let plan = |id, cmd, path| {
+            acp_harness_plan(id, cmd, path, spec.install_hint.as_deref(), &|_| None)
+        };
+        let update = plan("hermes", "hermes", Some("/opt/My Apps/hermes")).expect("update");
+        assert_eq!(update.method, CliUpdateMethod::SelfUpdate);
+        assert_eq!(update.program, Path::new("/opt/My Apps/hermes"));
+        assert_eq!(update.args, ["update", "--yes"]);
+        assert_eq!(normalize_requested_harness_id("hermes"), "acp:hermes");
+        assert!(plan("hermes", "hermes", None).is_none());
+        assert!(plan("hermes", "other", Some("/other")).is_none());
+        assert!(plan("other", "hermes", Some("/hermes")).is_none());
+        assert_eq!(
+            parse_cli_version_output("Hermes Agent v0.21.7+279.g63d0b94 (2026.9.24)", "")
+                .as_deref(),
+            Some("0.21.7+279.g63d0b94")
+        );
+    }
 
     #[test]
     fn parses_real_cli_version_strings() {

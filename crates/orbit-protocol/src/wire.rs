@@ -3287,7 +3287,7 @@ pub enum WireMessage {
         #[serde(default)]
         reset_custom_overrides: bool,
     },
-    /// Probe installed native (and optionally ACP registry) CLI harnesses, their detected versions,
+    /// Probe native CLIs, Hermes and optionally other ACP agents, their detected versions,
     /// and server-resolved safe update strategies.
     ListCliHarnesses {
         request_id: Uuid,
@@ -3384,6 +3384,7 @@ pub enum WireMessage {
         request_id: Option<Uuid>,
         state: Box<ConversationFailoverState>,
     },
+    /// ACP uses `hermes:<provider>` to target a host-managed Hermes credential pool.
     StartAccountSlotLogin {
         request_id: Uuid,
         provider: ProviderKind,

@@ -393,6 +393,9 @@ pub(super) struct CachedAgentStage {
     /// Snapshot `stage_input_epoch` from which this stage was projected.
     /// Used to guarantee monotonic forward progress under concurrent streaming deltas.
     pub(super) built_epoch: u64,
+    /// Session visibility context used to classify incoming `AgentMessage` items.
+    /// Forces a full rebuild if session tier or router metadata changes (e.g. cold hydration or detach).
+    pub(super) agent_message_context: crate::stage::AgentMessageRenderContext,
 }
 
 #[derive(Default)]
@@ -1558,27 +1561,59 @@ impl HostMemoryState {
         }
     }
 
-    pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {
+    pub(super) fn outline_prompt_for_event(
+        &self,
+        agent_id: &str,
+        event: &TimelineEvent,
+    ) -> Option<TimelineOutlinePrompt> {
         if event.seq == 0 {
-            return false;
+            return None;
         }
-        let next_prompt = match &event.payload {
+        match &event.payload {
             TimelinePayload::UserPrompt { text, badges, .. } => {
                 TimelineOutlinePrompt::from_user_prompt(event.seq, text, badges)
             }
             TimelinePayload::AgentMessage {
                 kind,
+                source_agent_id,
+                source_title,
+                event: msg_event,
                 text,
                 permission_context,
                 ..
-            } => TimelineOutlinePrompt::from_agent_message(
-                event.seq,
-                *kind,
-                text,
-                permission_context.is_some(),
-            ),
-            _ => return false,
-        };
+            } => {
+                let ctx = crate::stage::AgentMessageRenderContext::from_summary_iter(
+                    self.agents.get(agent_id),
+                    self.agents.values(),
+                );
+                let source_is_router = ctx.is_source_personal_router(source_agent_id.as_deref());
+                TimelineOutlinePrompt::from_agent_message_in_session(
+                    event.seq,
+                    *kind,
+                    text,
+                    msg_event.as_deref(),
+                    source_agent_id.as_deref(),
+                    source_title.as_deref(),
+                    permission_context.is_some(),
+                    ctx.session_kind,
+                    source_is_router,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn observe_outline_prompt(&mut self, event: &TimelineEvent) -> bool {
+        if event.seq == 0 {
+            return false;
+        }
+        if !matches!(
+            event.payload,
+            TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+        ) {
+            return false;
+        }
+        let next_prompt = self.outline_prompt_for_event(&event.agent_id, event);
         let prompts = self
             .full_outline_prompts
             .entry(event.agent_id.clone())
@@ -1648,27 +1683,7 @@ impl HostMemoryState {
         }
         if let Some(events) = self.timelines.get(agent_id) {
             for ev in events.iter() {
-                if ev.seq == 0 {
-                    continue;
-                }
-                let maybe_prompt = match &ev.payload {
-                    TimelinePayload::UserPrompt { text, badges, .. } => {
-                        TimelineOutlinePrompt::from_user_prompt(ev.seq, text, badges)
-                    }
-                    TimelinePayload::AgentMessage {
-                        kind,
-                        text,
-                        permission_context,
-                        ..
-                    } => TimelineOutlinePrompt::from_agent_message(
-                        ev.seq,
-                        *kind,
-                        text,
-                        permission_context.is_some(),
-                    ),
-                    _ => None,
-                };
-                if let Some(prompt) = maybe_prompt {
+                if let Some(prompt) = self.outline_prompt_for_event(agent_id, ev) {
                     combined.push(prompt);
                 }
             }

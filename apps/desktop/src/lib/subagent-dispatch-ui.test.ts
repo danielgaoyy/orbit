@@ -545,8 +545,9 @@ it("renders direct agent dispatches via right-aligned UserPromptBubble with outs
     "パーソナルエージェント から",
   );
 
-  // 4. Inline peer message (e.g. message_peer from @backend) renders via right-aligned UserPromptBubble
-  //    with outside top-right source label
+  // 4. Inline peer_message (e.g. message_peer from @backend):
+  //    - suppressed silently on primary user-facing conversations (`ag_frontend`)
+  //    - still rendered via right-aligned UserPromptBubble inside a delegated subagent (`ag_worker_legacy`)
   const peerMsg = {
     item_type: "agent_message", kind: "direct_message", seq: 20, message_id: "pm-1",
     source_agent_id: "ag_backend", source_host_id: "local", source_title: "@backend", event: "peer_message",
@@ -557,14 +558,19 @@ it("renders direct agent dispatches via right-aligned UserPromptBubble with outs
     folded_steps: [], notices: [], compactions: [], turn_diffs: [],
     live_segments: [{ kind: "agent_message", key: "pm-1", item: peerMsg }],
   };
-  const peerHtml = renderRow(TurnStageSection, {
+  const mainPeerHtml = renderRow(TurnStageSection, {
     hostId: "local", agentId: "ag_frontend", cwd: "/", hostArtifacts: [], turn: peerTurn, isTurnActive: false,
   }).html;
-  assert.match(peerHtml, /data-slot="delegated-directive-card"/);
-  assert.match(peerHtml, /prompt-bubble-surface/);
-  assert.match(peerHtml, /From @backend/);
-  assert.match(peerHtml, /Updated OpenAPI schema for login\./);
-  assert.doesNotMatch(peerHtml, /Undo to this point/);
+  assert.equal(mainPeerHtml, "");
+
+  const subagentPeerHtml = renderRow(TurnStageSection, {
+    hostId: "local", agentId: "ag_worker_legacy", cwd: "/", hostArtifacts: [], turn: peerTurn, isTurnActive: false,
+  }).html;
+  assert.match(subagentPeerHtml, /data-slot="delegated-directive-card"/);
+  assert.match(subagentPeerHtml, /prompt-bubble-surface/);
+  assert.match(subagentPeerHtml, /From @backend/);
+  assert.match(subagentPeerHtml, /Updated OpenAPI schema for login\./);
+  assert.doesNotMatch(subagentPeerHtml, /Undo to this point/);
 
   // 5. Historical create_agent worker (turn 0 persisted as UserPrompt with parent_agent_id=ag_router)
   //    renders with the elevated bubble + outside top-right attribution to Personal Agent (Scheme B)

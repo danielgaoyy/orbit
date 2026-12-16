@@ -2066,6 +2066,33 @@ pub(crate) fn render_timeline_event_view(
     markdown_cache: &mut SettledMarkdownCache,
     streaming_markdown_cache: &mut StreamingMarkdownCache,
 ) -> Option<TimelineItemView> {
+    render_timeline_event_view_in_session(
+        agent_id,
+        agent_cwd,
+        ev,
+        all_resolved_perms,
+        all_resolved_questions,
+        delivery_updates,
+        highlight_diff,
+        markdown_cache,
+        streaming_markdown_cache,
+        &crate::stage::AgentMessageRenderContext::delegated(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_timeline_event_view_in_session(
+    agent_id: &str,
+    agent_cwd: Option<&str>,
+    ev: &TimelineEvent,
+    all_resolved_perms: &HashMap<String, String>,
+    all_resolved_questions: &HashMap<String, Vec<Vec<String>>>,
+    delivery_updates: &HashMap<String, AgentMessageDeliveryFold>,
+    highlight_diff: bool,
+    markdown_cache: &mut SettledMarkdownCache,
+    streaming_markdown_cache: &mut StreamingMarkdownCache,
+    agent_message_ctx: &crate::stage::AgentMessageRenderContext,
+) -> Option<TimelineItemView> {
     let ts_ms = Some(ev.timestamp.timestamp_millis());
     let turn_id = ev
         .turn_id
@@ -2336,11 +2363,14 @@ pub(crate) fn render_timeline_event_view(
             let display_event = event
                 .clone()
                 .or_else(|| env_meta.as_ref().and_then(|m| m.event.clone()));
-            let (visibility, clean_text) = crate::stage::classify_agent_message(
+            let (visibility, clean_text) = crate::stage::classify_agent_message_in_session(
                 *kind,
                 text,
                 display_event.as_deref(),
+                display_source_agent_id.as_deref(),
+                display_source_title.as_deref(),
                 permission_context.is_some(),
+                agent_message_ctx,
             );
             Some(TimelineItemView::AgentMessage {
                 seq: ev.seq,
@@ -2799,6 +2829,27 @@ pub fn project_timeline_items(
     events: &[TimelineEvent],
     cwd: Option<&str>,
 ) -> Vec<TimelineItemView> {
+    project_timeline_items_with_context(
+        events,
+        cwd,
+        &crate::stage::AgentMessageRenderContext::delegated(),
+    )
+}
+
+pub fn project_timeline_items_for_agent(
+    events: &[TimelineEvent],
+    agent: Option<&AgentCardView>,
+    host_agents: &[AgentCardView],
+) -> Vec<TimelineItemView> {
+    let ctx = crate::stage::AgentMessageRenderContext::from_agent_card(agent, host_agents);
+    project_timeline_items_with_context(events, agent.map(|a| a.cwd.as_str()), &ctx)
+}
+
+pub fn project_timeline_items_with_context(
+    events: &[TimelineEvent],
+    cwd: Option<&str>,
+    agent_message_ctx: &crate::stage::AgentMessageRenderContext,
+) -> Vec<TimelineItemView> {
     let events = coalesce_timeline_slice(events);
     let (permissions, questions) = collect_resolved_gates(&events);
     let delivery = collect_delivery_updates(&events);
@@ -2807,7 +2858,7 @@ pub fn project_timeline_items(
     events
         .iter()
         .filter_map(|ev| {
-            render_timeline_event_view(
+            render_timeline_event_view_in_session(
                 &ev.agent_id,
                 cwd,
                 ev,
@@ -2817,6 +2868,7 @@ pub fn project_timeline_items(
                 true,
                 &mut markdown,
                 &mut streaming,
+                agent_message_ctx,
             )
         })
         .collect()

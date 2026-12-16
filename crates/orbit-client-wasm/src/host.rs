@@ -138,8 +138,11 @@ impl WasmHost {
 
     pub fn timeline(&self, agent_id: &str) -> Result<JsValue, JsError> {
         let agent = self.detail.agents.iter().find(|a| a.agent_id == agent_id);
-        let items =
-            project_timeline_items(&self.event_list(agent_id), agent.map(|a| a.cwd.as_str()));
+        let items = project_timeline_items_for_agent(
+            &self.event_list(agent_id),
+            agent,
+            &self.detail.agents,
+        );
         js(
             &serde_json::json!({"host_id":self.detail.host.host_id,"agent":agent,"items":items,"revision":self.detail.revision}),
         )

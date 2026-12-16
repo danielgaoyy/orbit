@@ -2416,11 +2416,13 @@ impl OrbitAppCore {
     pub fn detach_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
-            && let Some(ag) = h.agents.get_mut(agent_id)
         {
-            ag.parent_agent_id = None;
-            ag.parent_host_id = None;
-            ag.set_session_tier(orbit_protocol::SessionTier::Conversation);
+            if let Some(ag) = h.agents.get_mut(agent_id) {
+                ag.parent_agent_id = None;
+                ag.parent_host_id = None;
+                ag.set_session_tier(orbit_protocol::SessionTier::Conversation);
+            }
+            h.mark_stage_dirty(agent_id, 0, true);
         }
         self.dispatch_wire_queued(
             host_id,

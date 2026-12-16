@@ -10746,3 +10746,203 @@ fn legacy_v09_schema_cold_upgrade_and_idempotent_reopen_succeed() {
     let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
     let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
 }
+
+#[test]
+fn outline_prompts_suppress_peer_messages_on_primary_conversation_but_preserve_subagent_dispatches()
+{
+    let store = OrbitStore::open_in_memory().expect("in-memory store");
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_outline_peer".into(),
+            title: "Foundry".into(),
+            cwd: "/tmp/foundry".into(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: true,
+        })
+        .expect("ws");
+
+    let mk_agent = |id: &str, parent: Option<&str>, labels: HashMap<String, String>| AgentSummary {
+        agent_id: id.into(),
+        workspace_id: "ws_outline_peer".into(),
+        cwd: "/tmp/foundry".into(),
+        title: id.into(),
+        provider: ProviderKind::Codex,
+        model: None,
+        effort: None,
+        fast_mode: false,
+        mode: SessionMode::FullAccess,
+        status: AgentStatus::Idle,
+        parent_agent_id: parent.map(ToOwned::to_owned),
+        parent_host_id: None,
+        latest_seq: 0,
+        timeline_epoch: 0,
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+        background: false,
+        auto_archive: false,
+        profile_id: None,
+        labels,
+        attention: AttentionState::None,
+        last_activity_at: Some(now),
+        last_human_prompt_at: None,
+        queued_prompts: Vec::new(),
+        read_seq: 0,
+        is_pinned: false,
+        pinned_order: 0,
+        handle: None,
+        cluster_suggestion: None,
+        task_summary: None,
+        forked_from_agent_id: None,
+        forked_at_seq: None,
+        acp_agent_id: None,
+        has_pending_async_work: false,
+        waiting_on: None,
+        foreground_started_at_ms: None,
+        foreground_phase: None,
+    };
+
+    let main_ag = mk_agent("ag_main_conv", None, HashMap::new());
+    let child_ag = mk_agent("ag_child_peer", Some("ag_main_conv"), HashMap::new());
+    store.upsert_agent(&main_ag, None).expect("main");
+    store.upsert_agent(&child_ag, None).expect("child");
+    store
+        .upsert_single_replica_agent("h_devbox", &main_ag)
+        .expect("replica main");
+    store
+        .upsert_single_replica_agent("h_devbox", &child_ag)
+        .expect("replica child");
+
+    let human_ev = store
+        .append_timeline_event(
+            "ag_main_conv",
+            0,
+            Some("t1"),
+            TimelinePayload::UserPrompt {
+                message_id: "u1".into(),
+                text: "Coordinate Foundry V3".into(),
+                badges: Vec::new(),
+            },
+        )
+        .expect("human");
+    let peer_ev = store
+        .append_timeline_event(
+            "ag_main_conv",
+            0,
+            Some("t2"),
+            TimelinePayload::AgentMessage {
+                message_id: "pm1".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_child_peer".into()),
+                source_host_id: None,
+                source_title: Some("@p2-backend".into()),
+                event: Some("peer_message".into()),
+                text: "PlatformBridge.V3Repo aligned".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        )
+        .expect("peer");
+    let child_init_ev = store
+        .append_timeline_event(
+            "ag_child_peer",
+            0,
+            Some("ct1"),
+            TimelinePayload::AgentMessage {
+                message_id: "init1".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_main_conv".into()),
+                source_host_id: None,
+                source_title: Some("@lead".into()),
+                event: Some("initial_prompt".into()),
+                text: "Implement V3Repository".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        )
+        .expect("child init");
+    let child_peer_ev = store
+        .append_timeline_event(
+            "ag_child_peer",
+            0,
+            Some("ct2"),
+            TimelinePayload::AgentMessage {
+                message_id: "cpm1".into(),
+                kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                source_agent_id: Some("ag_worker".into()),
+                source_host_id: None,
+                source_title: Some("@p2-worker".into()),
+                event: Some("peer_message".into()),
+                text: "Please check go.mod".into(),
+                permission_context: None,
+                delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
+                delivery_turn_id: None,
+                blocking_turn_id: None,
+                queued_at_ms: None,
+                dispatched_at_ms: None,
+                settled_at_ms: None,
+            },
+        )
+        .expect("child peer");
+
+    store
+        .upsert_replica_timeline_events_batch_for_host(
+            "h_devbox",
+            &[human_ev.clone(), peer_ev.clone()],
+        )
+        .expect("rep main evs");
+    store
+        .upsert_replica_timeline_events_batch_for_host(
+            "h_devbox",
+            &[child_init_ev.clone(), child_peer_ev.clone()],
+        )
+        .expect("rep child evs");
+
+    let main_outline = store
+        .fetch_timeline_outline_prompts("ag_main_conv")
+        .expect("main outline");
+    assert_eq!(main_outline.len(), 1);
+    assert_eq!(main_outline[0].seq, human_ev.seq);
+
+    let main_rep_outline = store
+        .fetch_replica_outline_prompts_for_host("h_devbox", "ag_main_conv")
+        .expect("main rep outline");
+    assert_eq!(main_rep_outline.len(), 1);
+    assert_eq!(main_rep_outline[0].seq, human_ev.seq);
+
+    let child_outline = store
+        .fetch_timeline_outline_prompts("ag_child_peer")
+        .expect("child outline");
+    assert_eq!(child_outline.len(), 2);
+    assert_eq!(child_outline[0].seq, child_init_ev.seq);
+    assert_eq!(child_outline[1].seq, child_peer_ev.seq);
+
+    let child_rep_outline = store
+        .fetch_replica_outline_prompts_for_host("h_devbox", "ag_child_peer")
+        .expect("child rep outline");
+    assert_eq!(child_rep_outline.len(), 2);
+}

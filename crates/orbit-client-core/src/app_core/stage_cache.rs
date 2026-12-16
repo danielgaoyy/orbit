@@ -355,6 +355,13 @@ impl OrbitAppCore {
                 return None;
             }
             let cached = Arc::clone(host_state.stage_cache.get(agent_id)?);
+            let current_msg_ctx = stage::AgentMessageRenderContext::from_summary_iter(
+                host_state.agents.get(agent_id),
+                host_state.agents.values(),
+            );
+            if cached.agent_message_context != current_msg_ctx {
+                return None;
+            }
             let prefs_guard = self.thread_prefs.read().ok();
             let card = host_state.agents.get(agent_id).map(|ag| {
                 let pref = prefs_guard
@@ -381,22 +388,25 @@ impl OrbitAppCore {
         // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
         self.prehydrate_timeline_outside_lock(host_id, agent_id);
 
+        struct StageBuildSnapshot {
+            snapshot_epoch: u64,
+            dirty: Option<StageDirtyState>,
+            prev_cached: Option<Arc<CachedAgentStage>>,
+            raw_events: Vec<Arc<TimelineEvent>>,
+            full_outline: Vec<TimelineOutlinePrompt>,
+            provider_subagents: Vec<ProviderSubagentDescriptor>,
+            split_finish_reports: bool,
+            agent_message_context: stage::AgentMessageRenderContext,
+            current_agent_card: Option<AgentCardView>,
+            host_agent_cards: Vec<AgentCardView>,
+            fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef>,
+            markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
+            latest_seq: u64,
+        }
+
         enum StageReadSnapshot {
-            Ready(Option<AgentCardView>, Arc<CachedAgentStage>),
-            Build {
-                snapshot_epoch: u64,
-                dirty: Option<StageDirtyState>,
-                prev_cached: Option<Arc<CachedAgentStage>>,
-                raw_events: Vec<Arc<TimelineEvent>>,
-                full_outline: Vec<TimelineOutlinePrompt>,
-                provider_subagents: Vec<ProviderSubagentDescriptor>,
-                split_finish_reports: bool,
-                current_agent_card: Option<AgentCardView>,
-                host_agent_cards: Vec<AgentCardView>,
-                fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef>,
-                markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
-                latest_seq: u64,
-            },
+            Ready(Option<Box<AgentCardView>>, Arc<CachedAgentStage>),
+            Build(Box<StageBuildSnapshot>),
         }
 
         const MAX_STAGE_BUILD_ATTEMPTS: usize = 3;
@@ -414,8 +424,16 @@ impl OrbitAppCore {
                 let prefs_snapshot = self.thread_prefs.read().ok();
                 let dirty_opt = host_state.stage_dirty.get(agent_id).cloned();
                 let prev_cached_opt = host_state.stage_cache.get(agent_id).cloned();
+                let current_msg_ctx = stage::AgentMessageRenderContext::from_summary_iter(
+                    host_state.agents.get(agent_id),
+                    host_state.agents.values(),
+                );
+                let msg_ctx_changed = prev_cached_opt
+                    .as_ref()
+                    .is_some_and(|c| c.agent_message_context != current_msg_ctx);
 
                 if dirty_opt.is_none()
+                    && !msg_ctx_changed
                     && let Some(cached) = prev_cached_opt
                 {
                     let current_agent_card = host_state.agents.get(agent_id).map(|ag| {
@@ -434,11 +452,12 @@ impl OrbitAppCore {
                             has_active_goal,
                         )
                     });
-                    StageReadSnapshot::Ready(current_agent_card, cached)
+                    StageReadSnapshot::Ready(current_agent_card.map(Box::new), cached)
                 } else {
                     let timeline = host_state.timelines.get(agent_id);
                     let raw_events_len = timeline.map_or(0, |t| t.events.len());
                     let needs_aux_or_meta = prev_cached_opt.is_none()
+                        || msg_ctx_changed
                         || dirty_opt
                             .as_ref()
                             .is_none_or(|d| d.force_full || d.aux_dirty || d.meta_dirty)
@@ -533,7 +552,7 @@ impl OrbitAppCore {
                                 .map(|a| a.latest_seq)
                                 .unwrap_or(0)
                         });
-                    StageReadSnapshot::Build {
+                    StageReadSnapshot::Build(Box::new(StageBuildSnapshot {
                         snapshot_epoch: host_state
                             .stage_input_epoch
                             .get(agent_id)
@@ -564,16 +583,17 @@ impl OrbitAppCore {
                             .agents
                             .get(agent_id)
                             .is_some_and(|a| a.is_personal_router()),
+                        agent_message_context: current_msg_ctx,
                         current_agent_card,
                         host_agent_cards,
                         fleet_nodes,
                         markdown_caches: Arc::clone(&host_state.markdown_caches),
                         latest_seq,
-                    }
+                    }))
                 }
             };
 
-            let (
+            let StageBuildSnapshot {
                 snapshot_epoch,
                 dirty,
                 prev_cached,
@@ -581,42 +601,17 @@ impl OrbitAppCore {
                 full_outline,
                 provider_subagents,
                 split_finish_reports,
+                agent_message_context,
                 current_agent_card,
                 host_agent_cards,
                 fleet_nodes,
                 markdown_caches,
                 latest_seq,
-            ) = match snapshot {
+            } = match snapshot {
                 StageReadSnapshot::Ready(card, cached) => {
-                    return reader(card.as_ref(), Some(cached.as_ref()));
+                    return reader(card.as_deref(), Some(cached.as_ref()));
                 }
-                StageReadSnapshot::Build {
-                    snapshot_epoch,
-                    dirty,
-                    prev_cached,
-                    raw_events,
-                    full_outline,
-                    provider_subagents,
-                    split_finish_reports,
-                    current_agent_card,
-                    host_agent_cards,
-                    fleet_nodes,
-                    markdown_caches,
-                    latest_seq,
-                } => (
-                    snapshot_epoch,
-                    dirty,
-                    prev_cached,
-                    raw_events,
-                    full_outline,
-                    provider_subagents,
-                    split_finish_reports,
-                    current_agent_card,
-                    host_agent_cards,
-                    fleet_nodes,
-                    markdown_caches,
-                    latest_seq,
-                ),
+                StageReadSnapshot::Build(build) => *build,
             };
 
             // Heavy Markdown / Syntect / turn-slicing computation runs completely OUTSIDE `self.hosts` locks.
@@ -628,7 +623,11 @@ impl OrbitAppCore {
                 meta_dirty: true,
                 aux_dirty: true,
             });
+            let msg_ctx_changed = prev_cached
+                .as_ref()
+                .is_some_and(|c| c.agent_message_context != agent_message_context);
             let force_full = prev_cached.is_none()
+                || msg_ctx_changed
                 || dirty_state.force_full
                 || (dirty_state.aux_dirty && dirty_state.dirty_from_event_idx == Some(0))
                 || prev_cached
@@ -688,7 +687,9 @@ impl OrbitAppCore {
 
                 // Detect pure head-prepend suffix alignment so older-history pages reuse
                 // settled suffix `Arc<TimelineItemView>` instances with O(1) refcount bumps.
-                let suffix_reuse_prefix: Option<(usize, &CachedAgentStage)> =
+                let suffix_reuse_prefix: Option<(usize, &CachedAgentStage)> = if msg_ctx_changed {
+                    None
+                } else {
                     prev_cached.as_deref().and_then(|prev| {
                         let prev_len = prev.event_reuse_keys.len();
                         if prev_len > 0 && raw_events.len() >= prev_len {
@@ -700,7 +701,8 @@ impl OrbitAppCore {
                             }
                         }
                         None
-                    });
+                    })
+                };
 
                 {
                     let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
@@ -730,7 +732,7 @@ impl OrbitAppCore {
                         };
                         let rendered: Option<Arc<TimelineItemView>> = match reused {
                             Some(cached_opt) => cached_opt,
-                            None => render_timeline_event_view(
+                            None => render_timeline_event_view_in_session(
                                 agent_id,
                                 cwd,
                                 ev,
@@ -740,6 +742,7 @@ impl OrbitAppCore {
                                 ev_idx >= highlight_floor,
                                 settled,
                                 streaming,
+                                &agent_message_context,
                             )
                             .map(Arc::new),
                         };
@@ -850,6 +853,7 @@ impl OrbitAppCore {
                     .unwrap_or(agent_id);
                 insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
                 insights.merge_outline(&full_outline);
+                insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(&items));
                 let next_aux_rev = match prev_cached.as_deref() {
                     Some(prev) => {
                         let aux_changed = !pending_gate_items_equal(
@@ -913,6 +917,7 @@ impl OrbitAppCore {
                     delta_history: VecDeque::new(),
                     latest_seq,
                     built_epoch: snapshot_epoch,
+                    agent_message_context,
                 })
             } else {
                 let mut cached = prev_cached
@@ -939,7 +944,7 @@ impl OrbitAppCore {
                         for ev in raw_events.iter().skip(clamped_idx) {
                             cached.event_to_item_idx.push(cached.items.len());
                             cached.event_reuse_keys.push(immutable_event_reuse_key(ev));
-                            let rendered = render_timeline_event_view(
+                            let rendered = render_timeline_event_view_in_session(
                                 agent_id,
                                 cwd,
                                 ev,
@@ -949,6 +954,7 @@ impl OrbitAppCore {
                                 true,
                                 settled,
                                 streaming,
+                                &agent_message_context,
                             )
                             .map(Arc::new);
                             if let Some(ref item) = rendered {
@@ -1073,6 +1079,9 @@ impl OrbitAppCore {
                         &fleet_nodes,
                     );
                     insights.merge_outline(&full_outline);
+                    insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(
+                        &cached.items,
+                    ));
                     let aux_changed = !pending_gate_items_equal(
                         &cached.pending_permissions,
                         &pending_permissions,
@@ -1109,6 +1118,9 @@ impl OrbitAppCore {
                         &fleet_nodes,
                     );
                     next_insights.merge_outline(&full_outline);
+                    next_insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(
+                        &cached.items,
+                    ));
                     if next_insights != *cached.insights {
                         cached.insights = Arc::new(next_insights);
                         cached.aux_revision = cached.aux_revision.saturating_add(1);
@@ -1296,6 +1308,10 @@ impl OrbitAppCore {
             })
         };
         let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
+        let agent_message_context = stage::AgentMessageRenderContext::from_summary_iter(
+            host_state.agents.get(agent_id),
+            host_state.agents.values(),
+        );
         let timeline = host_state.timelines.get(agent_id);
         let events = timeline
             .map(|timeline| timeline.events.clone())
@@ -1372,7 +1388,7 @@ impl OrbitAppCore {
                 {
                     continue;
                 }
-                if let Some(item) = render_timeline_event_view(
+                if let Some(item) = render_timeline_event_view_in_session(
                     agent_id,
                     agent_cwd.as_deref(),
                     ev,
@@ -1382,6 +1398,7 @@ impl OrbitAppCore {
                     ev_idx >= highlight_floor,
                     settled,
                     streaming,
+                    &agent_message_context,
                 ) {
                     upserted_items.push(item);
                 }

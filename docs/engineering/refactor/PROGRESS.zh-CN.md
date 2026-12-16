@@ -2880,3 +2880,14 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `619b6ada023dc5b7478e347ecb8cb2a1b9374859` | 443–467 | 保留有效游标并移除失效订阅 |
 
 旧用例返回空订阅列表，修复后保留 ag_p1 的起点 1。相关 15 项和 Client Core 全目标 Clippy 通过。
+
+## 子代理时间线 · Linux 快照与查找测量
+
+从冻结基线 d5fd60e9 与候选 2465b413 提取真实快照归并和逻辑键函数，使用各自 Protocol 和锁文件、相同 release 配置编译。Linux x86-64、Xeon E5-2686 v4、Rust 1.100.1，采样进程固定到同一 CPU。每场景每规模交替 100 对进程，计时从已有原始缓存开始，JSON 逐字节一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `docs/engineering/refactor/evidence/subagent-projection.py` | `0b37ba8eb6810b78184f8420ecb9f237415b35ab` | 1–95 | 复算脚本 |
+| `docs/engineering/refactor/evidence/subagent-projection-linux-x86_64.csv` | `d77257309d847c63f03b4f7dbe0e75d1d5a42f8a` | 1–1201 | 原始样本 |
+
+4,096 行场景 p50/p95/p99（毫秒，最近秩）：普通快照 8.5467/9.5901/9.8281 → 4.0300/4.6870/5.1238，含重试 8.0109/9.1339/9.5437 → 4.0653/4.8294/4.9930，32 次逻辑键未命中 2.6927/3.1874/3.4127 → 0.1766/0.4208/0.8688。VmHWM 中位数（KiB）依次 22,352 → 15,696、20,720 → 14,724、8,880 → 8,876。包含初始缓存和进程开销。与磁盘、网络、Markdown、UI 帧和实机耗电分开验收。

@@ -3434,3 +3434,12 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 本机 `/tmp/slim-orbit-evidence/composer-compare/` 保留 compare.rs、sample.diff 和 results2。原始结果 SHA-256 为 `c96f73c3069ddcc10db3c0a210549d51932fccb8b97d26babfaab7ace0d8b17e`。自动附加仍承担审阅视图开销。没有推断整机内存或能耗收益。
 
 新增回归先失败后通过。首轮 Core 混合版本组网测试的 fleet ID 比较失败，同参数四线程复跑 Core 407、WASM 6、HarmonyOS 27、UniFFI 12 通过，1 忽略。保留首次失败记录，组网原因未定。整仓严格 Clippy 与 wasm32 编译通过。相对 f7841d61，九批运行时代码合计净减 258 行，测试净增 49 行。
+
+## Composer 测试归档
+
+将组装、命令、提及和调度的 15 项现有回归移到 `composer/tests.rs`。独立测试模块保留原有路径 `composer::tests`。移出前后去除空白和参数列表的可选尾逗号后内容一致，15 项全过。入口从 1,910 行降至 1,069 行，测试文件 841 行，运行时逻辑未变。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `cfc2e4786a0cf7319036ba590831fad76eea9ec8` | 40–59、203–391、1065–1106、1220–1910 | 权限等待的调度、引用格式、命令和附件用例 |
+| `crates/orbit-client-core/src/composer/tests.rs` | `d27def86d210c69032de8e5819f1c0a1b0cd4ea9` | 迁移对照 | 复用前两批已读测试区间，未重复计入覆盖 |

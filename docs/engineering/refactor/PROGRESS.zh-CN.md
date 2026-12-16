@@ -2867,3 +2867,16 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1326–1333 | 会话仍会向已订阅方广播事件 |
 
 原测试加迟到帧后在 739 行失败。修复后 15 项相关测试与 Client Core Clippy 通过。继续核对主机快照先于子代理描述到达的情况。
+
+## 接手批次一百四十五 · 父代理列表刷新保留尚未收到描述的子代理订阅
+
+现存父代理先打开子代理历史，另一父代理随后从列表消失。旧实现按子代理描述表裁剪所有订阅，连现存父代理的未完成历史也一起移除。以同一主机的父代理列表为准，分别裁剪描述和订阅。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4e3a7b794f4e0e5d2c8af9a4d0ffd77c36a1300a` | 355–444 | 主机快照与旧裁剪 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `f06e199b482aabdb8523ca15d0582e07c3d27b48` | 426 | 裁剪入口 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `2552bccccc8aa76e68b92686ec2bc12e618bec9e` | 48–59 | 使用父代理生命周期 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `619b6ada023dc5b7478e347ecb8cb2a1b9374859` | 443–467 | 保留有效游标并移除失效订阅 |
+
+旧用例返回空订阅列表，修复后保留 ag_p1 的起点 1。相关 15 项和 Client Core 全目标 Clippy 通过。

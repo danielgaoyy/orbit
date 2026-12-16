@@ -440,6 +440,32 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         hosts.insert(host_id.into(), mem);
     }
 
+    // An unrelated parent can disappear before the child's descriptor list arrives.
+    let parent = {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let host = hosts.get_mut(host_id).expect("host");
+        host.provider_subagents.insert("removed".into(), Vec::new());
+        host.subscribed_provider_subagents
+            .insert(("ag_p1".into(), "sub_a".into()), Some(1));
+        host.subscribed_provider_subagents
+            .insert(("removed".into(), "sub_a".into()), None);
+        host.agents["ag_p1"].clone()
+    };
+    core.handle_inbound_wire(
+        host_id,
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::new_v4(),
+            agents: vec![parent],
+        },
+    );
+    {
+        let hosts = core.hosts.read().expect("hosts");
+        assert_eq!(
+            collect_provider_subagent_resubscriptions(&hosts[host_id]),
+            vec![("ag_p1".into(), "sub_a".into(), 1)]
+        );
+    }
+
     // 1. Open provider subagent timeline -> tracks subscription and queues SubscribeProviderSubagent
     core.open_provider_subagent_timeline(host_id, "ag_p1", "sub_a");
     {

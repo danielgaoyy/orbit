@@ -45,6 +45,19 @@ impl HostMemoryState {
             || self.subscribed_provider_subagents.contains_key(key)
     }
 
+    pub(super) fn prune_provider_subagent_history(&mut self) {
+        let active_parent = |parent: &str| {
+            self.agents.get(parent).is_some_and(|agent| {
+                agent.archived_at.is_none() && !matches!(agent.status, AgentStatus::Closed)
+            })
+        };
+        self.provider_subagents
+            .retain(|parent, _| active_parent(parent));
+        self.subscribed_provider_subagents
+            .retain(|(parent, _), _| active_parent(parent));
+        self.enforce_provider_subagent_timeline_bounds(None);
+    }
+
     pub(super) fn remove_provider_subagent_history(&mut self, agent_id: &str) {
         self.provider_subagents.remove(agent_id);
         self.provider_subagent_timelines

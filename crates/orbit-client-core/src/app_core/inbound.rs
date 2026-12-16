@@ -423,18 +423,7 @@ impl OrbitAppCore {
                         host_id: host_id.to_string(),
                         agents: persisted_agents,
                     });
-                    let before_ps = state.provider_subagents.len();
-                    state.provider_subagents.retain(|parent_id, _| {
-                        state.agents.get(parent_id).is_some_and(|ag| {
-                            ag.archived_at.is_none() && !matches!(ag.status, AgentStatus::Closed)
-                        })
-                    });
-                    if state.provider_subagents.len() != before_ps {
-                        state
-                            .subscribed_provider_subagents
-                            .retain(|(pid, _), _| state.provider_subagents.contains_key(pid));
-                        state.enforce_provider_subagent_timeline_bounds(None);
-                    }
+                    state.prune_provider_subagent_history();
                     state
                         .session_telemetry
                         .retain(|aid, _| state.agents.contains_key(aid));

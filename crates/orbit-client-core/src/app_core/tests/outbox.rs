@@ -321,3 +321,78 @@ fn full_outbox_rejects_the_new_prompt_without_losing_queued_messages() {
         TimelinePayload::UserPrompt { text, .. } if text == "queued"
     ));
 }
+
+#[test]
+fn mobile_refresh_replays_the_outbox_only_on_foreground() {
+    let (core, host, mut rx) = setup_connected_git_test_core();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let state = hosts.get_mut(&host).expect("host");
+        state.is_local = true;
+        state.composer_draft_sync_supported = true;
+        state.active_timeline_agent_id = Some("active".into());
+        state.caught_up_agents.insert("active".into());
+    }
+    let queued = WireMessage::MarkAgentUnread {
+        request_id: Uuid::new_v4(),
+        agent_id: "active".into(),
+    };
+    core.store
+        .enqueue_pending_outbox(&host, &queued.to_json_string().expect("json"))
+        .expect("queue");
+
+    core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for foreground in [false, true] {
+                if foreground {
+                    core.on_app_foreground();
+                } else {
+                    core.on_network_changed();
+                }
+                let mut received = Vec::new();
+                // The outbox worker and refresh task may run in either order.
+                while received.len() < if foreground { 7 } else { 3 } {
+                    received.push(match rx.recv().await.expect("refresh frame") {
+                        crate::OutboundPayload::Wire(msg) => match msg {
+                            WireMessage::Ping { .. } => "ping",
+                            WireMessage::GetHostSyncState { .. } => "sync",
+                            WireMessage::ListWorkspaces { .. } => "workspaces",
+                            WireMessage::ListAgents { .. } => "agents",
+                            WireMessage::ListComposerDrafts => "drafts",
+                            WireMessage::SubscribeTimeline {
+                                agent_id,
+                                since_seq: 0,
+                                tail_limit: Some(300),
+                                ..
+                            } if agent_id == "active" => "timeline",
+                            _ => panic!("unexpected mobile refresh message"),
+                        },
+                        crate::OutboundPayload::ConfirmedWire(
+                            WireMessage::MarkAgentUnread { .. },
+                            receipt,
+                        ) => {
+                            receipt.send(Ok(())).expect("confirm replay");
+                            "replay"
+                        }
+                        _ => panic!("unexpected refresh payload"),
+                    });
+                }
+                if foreground {
+                    received.retain(|kind| *kind != "replay");
+                    assert_eq!(
+                        received,
+                        ["ping", "sync", "workspaces", "agents", "drafts", "timeline"]
+                    );
+                } else {
+                    assert_eq!(received, ["ping", "agents", "timeline"]);
+                    assert!(core.store.has_pending_outbox(&host).expect("pending"));
+                }
+                let hosts = core.hosts.read().expect("hosts");
+                assert!(hosts[&host].pending_tail_catchups.contains("active"));
+                assert!(!hosts[&host].caught_up_agents.contains("active"));
+            }
+        })
+        .await
+        .expect("mobile refresh");
+    });
+}

@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod mobile;
+
 pub(super) fn take_reconnect_requests(host: &mut HostMemoryState) -> Vec<WireMessage> {
     let mut requests = std::mem::take(&mut host.transient_requests);
     // Subscriptions are rebuilt from the host's current cursor and cache state.
@@ -184,6 +186,19 @@ pub(super) fn should_adopt_daemon_relay(
     is_local && !is_legacy_ssh_relay_without_ft(daemon_trimmed)
 }
 
+async fn send_timeline_subscriptions(handle: &HostSessionHandle, timelines: Vec<(String, u64)>) {
+    for (agent_id, since_seq) in timelines {
+        let _ = handle
+            .send_wire(WireMessage::SubscribeTimeline {
+                request_id: Uuid::new_v4(),
+                agent_id,
+                since_seq,
+                tail_limit: Some(300),
+            })
+            .await;
+    }
+}
+
 struct TimelineSubscriptions {
     timelines: Vec<(String, u64)>,
     parents: Vec<String>,
@@ -192,16 +207,7 @@ struct TimelineSubscriptions {
 
 impl TimelineSubscriptions {
     async fn send(self, handle: &HostSessionHandle) {
-        for (agent_id, since_seq) in self.timelines {
-            let _ = handle
-                .send_wire(WireMessage::SubscribeTimeline {
-                    request_id: Uuid::new_v4(),
-                    agent_id,
-                    since_seq,
-                    tail_limit: Some(300),
-                })
-                .await;
-        }
+        send_timeline_subscriptions(handle, self.timelines).await;
         for parent_agent_id in self.parents {
             let _ = handle
                 .send_wire(WireMessage::ListProviderSubagents {
@@ -224,7 +230,19 @@ impl TimelineSubscriptions {
     }
 }
 
-async fn refresh_host_state(handle: &HostSessionHandle) {
+async fn refresh_agents(handle: &HostSessionHandle) {
+    let _ = handle
+        .send_wire(WireMessage::ListAgents {
+            request_id: Uuid::new_v4(),
+            workspace_id: None,
+            include_archived: true,
+            include_background: false,
+            parent_agent_id: None,
+        })
+        .await;
+}
+
+async fn refresh_host_overview(handle: &HostSessionHandle) {
     let _ = handle
         .send_wire(WireMessage::GetHostSyncState {
             request_id: Uuid::new_v4(),
@@ -237,15 +255,11 @@ async fn refresh_host_state(handle: &HostSessionHandle) {
             include_background: false,
         })
         .await;
-    let _ = handle
-        .send_wire(WireMessage::ListAgents {
-            request_id: Uuid::new_v4(),
-            workspace_id: None,
-            include_archived: true,
-            include_background: false,
-            parent_agent_id: None,
-        })
-        .await;
+    refresh_agents(handle).await;
+}
+
+async fn refresh_host_state(handle: &HostSessionHandle) {
+    refresh_host_overview(handle).await;
     let _ = handle
         .send_wire(WireMessage::ListPendingPermissions {
             request_id: Uuid::new_v4(),
@@ -286,7 +300,7 @@ impl OrbitAppCore {
     }
 
     // Update catchup state while the host generation is locked. Send only after unlocking.
-    fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
+    fn prepare_timeline_catchups(&self, host: &mut HostMemoryState) -> Vec<(String, u64)> {
         let timelines = self.collect_timeline_resubscriptions(host);
         for (aid, since_seq) in &timelines {
             host.caught_up_agents.remove(aid);
@@ -294,6 +308,11 @@ impl OrbitAppCore {
                 host.pending_tail_catchups.insert(aid.clone());
             }
         }
+        timelines
+    }
+
+    fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
+        let timelines = self.prepare_timeline_catchups(host);
         TimelineSubscriptions {
             timelines,
             parents: collect_running_provider_subagent_parents(host),
@@ -1783,297 +1802,6 @@ impl OrbitAppCore {
             }
         }
         None
-    }
-
-    // --- Mobile App & Network Lifecycle Hooks (iOS / Android / HarmonyOS) ---
-
-    pub(super) async fn wait_inbound_liveness(
-        rx: &mut tokio::sync::broadcast::Receiver<ClientInboundEvent>,
-        timeout: Duration,
-    ) -> bool {
-        matches!(
-            tokio::time::timeout(timeout, rx.recv()).await,
-            Ok(
-                Ok(ClientInboundEvent::Wire(_) | ClientInboundEvent::Terminal(_))
-                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-            )
-        )
-    }
-
-    /// Invoked when a mobile client returns to foreground:
-    /// - Resets `reconnect_attempt = 0` and immediately reconnects disconnected hosts (preempting stalled dials).
-    /// - Sends a fresh `Ping` + `ListWorkspaces` + `ListAgents` (plus active timeline catch-ups)
-    ///   on connected hosts and verifies remote inbound liveness within 4s so suspended mobile
-    ///   sockets immediately detect staleness or catch up.
-    pub fn on_app_foreground(self: &Arc<Self>) {
-        type ConnectedRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
-
-        self.notifications
-            .app_in_background
-            .store(false, Ordering::Release);
-        let had_bg_changes = self
-            .notifications
-            .pending_bg_resync
-            .swap(false, Ordering::AcqRel);
-        let is_online = self.network_online.load(Ordering::Relaxed);
-
-        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
-        let mut connected: Vec<ConnectedRefresh> = Vec::new();
-        let mut resync_hosts: Vec<(String, Option<String>)> = Vec::new();
-
-        if let Ok(mut guard) = self.hosts.write() {
-            for (host_id, h) in guard.iter_mut() {
-                if had_bg_changes {
-                    resync_hosts.push((host_id.clone(), h.active_timeline_agent_id.clone()));
-                }
-                if let Some(ref handle) = h.session
-                    && h.profile.state != HostConnectionState::Disconnected
-                {
-                    let resubs = self.collect_timeline_resubscriptions(h);
-                    for (aid, since_seq) in &resubs {
-                        h.caught_up_agents.remove(aid);
-                        if *since_seq == 0 {
-                            h.pending_tail_catchups.insert(aid.clone());
-                        }
-                    }
-                    connected.push((
-                        host_id.clone(),
-                        handle.clone(),
-                        h.session_gen,
-                        h.is_local,
-                        resubs,
-                    ));
-                } else if is_online {
-                    h.reconnect_attempt = 0;
-                    h.ssh_heal_attempted = false;
-                    if !h.connecting_in_flight {
-                        reconnect_ids.push((host_id.clone(), false));
-                    } else if h
-                        .connect_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-                    {
-                        reconnect_ids.push((host_id.clone(), true));
-                    }
-                }
-            }
-        }
-
-        if had_bg_changes {
-            self.emit(|revision| CoreNotification::FleetChanged { revision });
-            for (hid, active_agent) in resync_hosts {
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: hid.clone(),
-                });
-                if let Some(agent_id) = active_agent {
-                    self.emit(|revision| CoreNotification::TimelineChanged {
-                        revision,
-                        host_id: hid,
-                        agent_id,
-                    });
-                }
-            }
-        }
-
-        for (host_id, force_preempt) in reconnect_ids {
-            self.connect_host_async_with_options(host_id, force_preempt);
-        }
-
-        for (host_id, handle, conn_gen, is_local, resubs) in connected {
-            self.flush_host_outbox(&host_id);
-            let core = Arc::clone(self);
-            self.runtime.spawn(async move {
-                let mut rx = handle.subscribe_wire();
-                let ping_res = handle
-                    .send_wire(WireMessage::Ping {
-                        ts_ms: unix_ms_now(),
-                    })
-                    .await;
-                if ping_res.is_err() {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                    return;
-                }
-                let _ = handle
-                    .send_wire(WireMessage::GetHostSyncState {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListWorkspaces {
-                        request_id: Uuid::new_v4(),
-                        include_archived: true,
-                        include_background: false,
-                    })
-                    .await;
-                let _ = handle
-                    .send_wire(WireMessage::ListAgents {
-                        request_id: Uuid::new_v4(),
-                        workspace_id: None,
-                        include_archived: true,
-                        include_background: false,
-                        parent_agent_id: None,
-                    })
-                    .await;
-                let draft_sync_ok = core
-                    .hosts
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(&host_id).map(|h| h.composer_draft_sync_supported))
-                    .unwrap_or(false);
-                if draft_sync_ok {
-                    let _ = handle.send_wire(WireMessage::ListComposerDrafts).await;
-                }
-                for (agent_id, since_seq) in resubs {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeTimeline {
-                            request_id: Uuid::new_v4(),
-                            agent_id,
-                            since_seq,
-                            tail_limit: Some(300),
-                        })
-                        .await;
-                }
-                if !is_local && !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await
-                {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                }
-            });
-        }
-        if is_online {
-            self.schedule_cloud_auto_sync(true);
-        }
-    }
-
-    /// Invoked when a mobile client enters background: pauses UI emissions, background pollers,
-    /// reconnect timers, and idle keepalive pings, then flushes queued replica writes and runs a
-    /// passive SQLite WAL checkpoint without dropping active Noise E2EE sessions.
-    pub fn on_app_background(&self) {
-        self.mark_app_background();
-        self.flush_mobile_replica();
-    }
-
-    pub fn mark_app_background(&self) {
-        self.notifications
-            .app_in_background
-            .store(true, Ordering::Release);
-    }
-
-    pub fn flush_mobile_replica(&self) {
-        self.replica_writer.flush_sync();
-        let _ = self.store.checkpoint_passive();
-    }
-
-    /// Invoked when mobile network reachability changes (e.g. Wi-Fi <-> Cellular).
-    pub fn on_network_changed(self: &Arc<Self>) {
-        self.on_network_state_changed_inner(true, false, true);
-    }
-
-    /// Reachability- and bearer-aware mobile network transition handler:
-    /// - When offline (`is_online == false`), suppresses reconnect dials to save battery.
-    /// - Preserves cold-start handshakes younger than `1.5s` when bearer did not change.
-    /// - Passes `is_cellular` into Happy Eyeballs routing so cellular connects race Relay at `0ms`.
-    pub fn on_network_state_changed(self: &Arc<Self>, is_online: bool, is_cellular: bool) {
-        self.on_network_state_changed_inner(is_online, is_cellular, false);
-    }
-
-    fn on_network_state_changed_inner(
-        self: &Arc<Self>,
-        is_online: bool,
-        is_cellular: bool,
-        force_preempt_young: bool,
-    ) {
-        type ConnectedNetRefresh = (String, HostSessionHandle, u64, bool, Vec<(String, u64)>);
-
-        let prev_cellular = self
-            .network_is_cellular
-            .swap(is_cellular, Ordering::Relaxed);
-        self.network_online.store(is_online, Ordering::Release);
-        if !is_online || self.notifications.app_in_background.load(Ordering::Relaxed) {
-            return;
-        }
-        let bearer_changed = prev_cellular != is_cellular;
-
-        let mut reconnect_ids: Vec<(String, bool)> = Vec::new();
-        let mut connected: Vec<ConnectedNetRefresh> = Vec::new();
-
-        if let Ok(mut guard) = self.hosts.write() {
-            for (host_id, h) in guard.iter_mut() {
-                h.reconnect_attempt = 0;
-                h.ssh_heal_attempted = false;
-                if let Some(ref handle) = h.session
-                    && h.profile.state != HostConnectionState::Disconnected
-                {
-                    let resubs = self.collect_timeline_resubscriptions(h);
-                    for (aid, since_seq) in &resubs {
-                        h.caught_up_agents.remove(aid);
-                        if *since_seq == 0 {
-                            h.pending_tail_catchups.insert(aid.clone());
-                        }
-                    }
-                    connected.push((
-                        host_id.clone(),
-                        handle.clone(),
-                        h.session_gen,
-                        h.is_local,
-                        resubs,
-                    ));
-                } else if !h.connecting_in_flight {
-                    reconnect_ids.push((host_id.clone(), false));
-                } else if force_preempt_young
-                    || bearer_changed
-                    || h.connect_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
-                {
-                    reconnect_ids.push((host_id.clone(), true));
-                }
-            }
-        }
-
-        for (host_id, force_preempt) in reconnect_ids {
-            self.connect_host_async_with_options(host_id, force_preempt);
-        }
-
-        for (host_id, handle, conn_gen, is_local, resubs) in connected {
-            let core = Arc::clone(self);
-            self.runtime.spawn(async move {
-                let mut rx = handle.subscribe_wire();
-                if handle
-                    .send_wire(WireMessage::Ping {
-                        ts_ms: unix_ms_now(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                    return;
-                }
-                let _ = handle
-                    .send_wire(WireMessage::ListAgents {
-                        request_id: Uuid::new_v4(),
-                        workspace_id: None,
-                        include_archived: true,
-                        include_background: false,
-                        parent_agent_id: None,
-                    })
-                    .await;
-                for (agent_id, since_seq) in resubs {
-                    let _ = handle
-                        .send_wire(WireMessage::SubscribeTimeline {
-                            request_id: Uuid::new_v4(),
-                            agent_id,
-                            since_seq,
-                            tail_limit: Some(300),
-                        })
-                        .await;
-                }
-                if is_local {
-                    return;
-                }
-                if !Self::wait_inbound_liveness(&mut rx, Duration::from_secs(4)).await {
-                    core.handle_unexpected_disconnect(&host_id, Some(conn_gen));
-                }
-            });
-        }
     }
 
     pub(super) fn require_online_session(

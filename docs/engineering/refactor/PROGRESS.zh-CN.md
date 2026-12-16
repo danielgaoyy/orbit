@@ -3594,3 +3594,21 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 | `crates/orbit-client-core/src/app_core/tests.rs` | `66de1376fb434d82fc9f2e2058e90968b911643c` | 24047、24063、24066–24067、24087、24090 | 通知派发和调用点 · 新增 |
 | `crates/orbit-client-core/src/app_core/transport.rs` | `e5c88d8439885e08c561a451b95652856753e6e2` | 519、876、1314、1330、1807–1808、1947、1980 | 通知派发和调用点 · 删除 |
 | `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 519、876–880、1318、1334、1811–1817、1956–1958、1991 | 通知派发和调用点 · 新增 |
+
+### 移动端前台和网络恢复刷新模块
+
+把前台、网络变更、连接活性检测和移动端主机列表/时间线刷新拆入 `transport/mobile.rs`，传输层剩余模块继续负责连接、握手、同步状态和媒体等。合并两种刷新共用的主机代际、时间线游标计算及订阅发送。前台继续刷新工作区与草稿，并排空持久发件箱。网络变更仍只刷新 Agent 和时间线，不主动重放队列。两条路径仍分别执行各自的断线重拨时机、后台检查和远端四秒活性确认。测试经测试发送通道断言消息集合、主机游标状态和队列回执顺序。Client Core 412 通过、1 忽略，严格全工作区 Clippy 通过，格式、差异和文档索引通过。测试净增 75 行，transport.rs 净减 310 行，新模块 242 行，合计运行时代码净减 68 行，测试增 75 行。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 1–2094 | 拆分前连接生命周期和移动端刷新 |
+| `crates/orbit-client-core/src/app_core/transport/mobile.rs` | `b62721055e6197e0d7fe81569a8d44a53b679609` | 1–242 | 新移动端生命周期模块 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 1–5、30–105、165–258、270–326、1780–2083 | 拆分后调用者、同步刷新及订阅 |
+| `crates/orbit-client-core/src/app_core/timeline_sync.rs` | `60c0a919d3a8516746bd483553e9cc0bf30417b1` | 1–146 | 逐主机连续游标 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `66de1376fb434d82fc9f2e2058e90968b911643c` | 20402–20508、24010–24092、24230–24267 | 连接代际、后台与网络恢复 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 83–103、350–398 | 接收队列及传输测试通道 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `986c98e20c681f18d35af06e67b532eeec27554c` | 1–323 | 既有发件箱测试 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `53c863d650f535405abe5b2ae21d629d848ea185` | 324–398 | 网络与前台请求/回执顺序回归 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `53c863d650f535405abe5b2ae21d629d848ea185` | 324–398 | 生命周期分模块及调用点 · 新增 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `63cfc558314e4506ce22c347dec9a6af79058b9a` | 195–204、227、229、234、236–237、241、243、246、289、1788–2078 | 生命周期分模块及调用点 · 删除 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `a4648a5d4f9b8d9766e395631d3bd307e4e1403d` | 5–6、189–201、210、233、235、237–240、243–245、247、252、258–262、303、311–315 | 生命周期分模块及调用点 · 新增 |

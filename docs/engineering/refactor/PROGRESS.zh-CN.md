@@ -3187,3 +3187,7 @@ Stage 全量重建与增量刷新共用一次比较实现，判断待审批项�
 | `crates/orbit-client-core/src/app_core/stage_cache/auxiliary.rs` | `c4701c01adc5e4eebed75735c76e1f05e7a9b2b1` | 1–90 | 附加数据比较 |
 
 Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和未变更两条路径。包级全目标严格 Clippy、格式及 diff 检查通过。原生 Stage 缓存入口经本轮整理后由 1,450 行缩至 896 行。
+
+## 原生 Stage 缓存 · 行为对照
+
+在 Rust 1.100.1 下以同一份历史数据和事件录制运行 `d559a4a4` 与 `ae01ce31`。覆盖首次打开会话、实时消息更新、历史视窗和向前翻页。两边各 2,760 条 JSON，共 19,709,575 字节。逐字节比较一致，SHA-256 均为 `9489763f8f97946753008bc904e962c29234a5536d31c33c3e27c111235f11c1`。证据保存在 `/tmp/slim-orbit-evidence/stage-native-{baseline,candidate}.json`，复用第二批的 `probe.rs`。本轮对照验证的是输出行为，设备上的性能与能耗测量仍待验收。

@@ -535,7 +535,8 @@ export function turnHasSubagentReferences(turn: StageTurnView): boolean {
     return seg.items.some((item) => {
       if (item.item_type !== "tool_call") return item.item_type === "agent_message";
       return item.detail.kind === "subagent" ||
-        (item.detail.kind === "generic" && classifyGenericSubagentTool(item.detail.tool_name) !== null);
+        (item.detail.kind === "generic" &&
+          classifyGenericSubagentTool(item.detail.tool_name, item.detail.arguments_json) !== null);
     });
   });
   subagentReferences.set(turn, hasReferences);

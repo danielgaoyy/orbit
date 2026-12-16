@@ -9416,6 +9416,29 @@ public final class OrbitIosStore: ObservableObject {
         activeManagedSubagentsWithHost.map(\.agent)
     }
 
+    public var archivedManagedSubagentIds: Set<String> {
+        var sources: [(String, FfiHostDetail)] = []
+        if let cur = currentHostDetail {
+            sources.append((cur.host.hostId, cur))
+        }
+        for (childHostId, detail) in hostDetailsByHostId where childHostId != currentHostDetail?.host.hostId {
+            sources.append((childHostId, detail))
+        }
+        let selectedHid = selectedHostId
+        var ids = Set<String>()
+        for (sourceHostId, detail) in sources {
+            for ag in detail.archivedAgents {
+                ids.insert(ag.agentId)
+            }
+            for ag in detail.agents where ag.archivedAtRfc3339 != nil
+                || isSubagentArchived(kind: "managed", id: ag.agentId, hostId: selectedHid)
+                || (sourceHostId != selectedHid && isSubagentArchived(kind: "managed", id: ag.agentId, hostId: sourceHostId)) {
+                ids.insert(ag.agentId)
+            }
+        }
+        return ids
+    }
+
     public func hostIdForManagedChild(_ childAgentId: String) -> String? {
         activeManagedSubagentsWithHost.first(where: { $0.agent.agentId == childAgentId })?.hostId ?? selectedHostId
     }

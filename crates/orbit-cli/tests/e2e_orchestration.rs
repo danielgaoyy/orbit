@@ -14,11 +14,13 @@ use chrono::Utc;
 use common::{
     add_peer_and_wait_online, assert_wait, assert_wait_sync, connect_direct_daemon,
     create_agent_rpc_result, create_workspace_rpc_result, default_create_agent_request,
-    default_create_workspace_request, ensure_mock_antigravity_installed,
-    ensure_mock_claude_installed, exec_create_agent_tool, exec_tool_ok, init_git_repo,
-    member_spec_direct, new_temp_dir, start_relay_with_daemon, wait_until_sync,
+    default_create_workspace_request, drop_core, ensure_mock_antigravity_installed,
+    ensure_mock_claude_installed, ensure_mock_codex_installed, exec_create_agent_tool,
+    exec_tool_ok, init_git_repo, member_spec_direct, new_temp_dir, open_and_connect_core,
+    spawn_daemon_with_uri, start_relay_with_daemon, wait_until_sync,
 };
 use orbit_client_core::HostSessionHandle;
+use orbit_client_core::app_core::OrbitAppCore;
 use orbit_daemon::spawn_embedded_daemon;
 use orbit_protocol::{
     AgentMessageKind, AgentProfile, AgentStatus, ConnectedHostStatus, McpToolPolicy, ProviderKind,
@@ -3208,6 +3210,254 @@ async fn scenario_18_antigravity_reactive_subagent_wakeup_and_anti_polling() {
     assert!(settled.structured.get("next_step").is_none());
 
     drop(client);
+}
+
+// ============================================================================
+// Scenario 19: Antigravity -> Codex Subagent Stays Visible in Overview After
+//              Completion (Even with `auto_archive: true` / `background: true`)
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_19_antigravity_codex_subagent_remains_visible_in_overview_after_completion() {
+    ensure_mock_antigravity_installed();
+    ensure_mock_codex_installed();
+    let home = new_temp_dir("s19");
+    let repo = new_temp_dir("s19_repo");
+    init_git_repo(&repo);
+
+    let (addr, rt, uri) = spawn_daemon_with_uri(&home, None).await;
+    let (core, host_id) = open_and_connect_core(home.join("s19_client.db"), uri.clone()).await;
+    let client = connect_direct_daemon(addr, &rt).await;
+
+    // 1. Create an interactive Antigravity parent session and settle turn 1.
+    let mut parent_req = default_create_agent_request(
+        repo.to_string_lossy().as_ref(),
+        ProviderKind::Antigravity,
+        "ECHO=S19_AGY_READY",
+    );
+    parent_req.mode = SessionMode::FullAccess;
+    let parent = create_agent_rpc_result(&client, parent_req, Duration::from_secs(20))
+        .await
+        .expect("create antigravity parent");
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            rt.store
+                .get_agent(&parent.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq > 0)
+        },
+        "antigravity parent must settle initial turn",
+    )
+    .await;
+    let _ = core.agent_stage(&host_id, &parent.agent_id);
+
+    // 2. Dispatch a Codex child subagent passing `auto_archive: true` and `background: true`
+    //    (reproducing the exact skill/LLM trigger that previously archived & hid the subagent
+    //    300ms after completion or dropped it on ListAgents resync).
+    let spawn = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "create_agent",
+        json!({
+            "provider": "codex",
+            "cwd": repo.to_string_lossy(),
+            "title": "Codex Subagent Audit",
+            "initial_prompt": "SLEEP_MS=800 ECHO=S19_CODEX_FINISHED",
+            "auto_archive": true,
+            "background": true,
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(!spawn.is_error, "create_agent codex failed: {}", spawn.text);
+    let child_id = spawn.structured["agent_id"]
+        .as_str()
+        .expect("codex child agent_id")
+        .to_string();
+
+    // 3. While Codex runs, Overview (`agent_stage.insights.subagents`) shows it as Running.
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            core.agent_stage(&host_id, &parent.agent_id)
+                .insights
+                .subagents
+                .iter()
+                .any(|s| {
+                    s.child_agent_id.as_deref() == Some(child_id.as_str())
+                        && s.status == orbit_protocol::ToolCallStatus::Running
+                })
+        },
+        "codex subagent must appear as Running in parent Overview while active",
+    )
+    .await;
+
+    // 4. Wait for Codex to finish with its real reply AND hibernate its runtime (300ms post-Idle),
+    //    then wait an extra 500ms to confirm it is NEVER soft-archived.
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let settled = rt
+                .store
+                .get_agent(&child_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.latest_seq > 0);
+            let has_reply = rt
+                .store
+                .fetch_timeline_since(&child_id, 0, 200)
+                .ok()
+                .is_some_and(|(evts, _)| {
+                    evts.iter().any(|e| {
+                        matches!(
+                            &e.payload,
+                            TimelinePayload::AssistantMessage { text, .. }
+                                if text.contains("S19_CODEX_FINISHED")
+                        )
+                    })
+                });
+            settled && has_reply
+        },
+        "codex subagent must complete with REPLY=S19_CODEX_FINISHED and settle to Idle",
+    )
+    .await;
+    assert_wait(
+        Duration::from_secs(10),
+        || {
+            let rt_chk = std::sync::Arc::clone(&rt);
+            let cid = child_id.clone();
+            async move {
+                !rt_chk
+                    .orchestrator
+                    .list_live_agent_ids()
+                    .await
+                    .iter()
+                    .any(|id| id == &cid)
+            }
+        },
+        "auto_archive on interactive child subagent must reclaim idle runtime process",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // 5. Verify daemon store state: Idle preserved, unarchived, non-background.
+    let settled_child = rt
+        .store
+        .get_agent(&child_id)
+        .expect("get child")
+        .expect("child exists");
+    assert_eq!(settled_child.status, AgentStatus::Idle);
+    assert!(
+        settled_child.archived_at.is_none(),
+        "completed Codex subagent must NOT be archived out of Overview: {settled_child:?}"
+    );
+    assert!(
+        !settled_child.background,
+        "interactive child subagent must NOT be hidden as background=true"
+    );
+
+    // 6. Connect a brand-new second client (`OrbitAppCore`) AFTER completion & hibernation and
+    //    verify a fresh `ListAgents { include_background: false }` snapshot STILL renders the
+    //    completed Codex subagent in Overview on both existing and newly connected clients.
+    let (fresh_core, fresh_host_id) =
+        open_and_connect_core(home.join("s19_client_fresh.db"), uri).await;
+    let _ = fresh_core.agent_stage(&fresh_host_id, &parent.agent_id);
+    assert_wait_sync(
+        Duration::from_secs(15),
+        || {
+            let check = |c: &OrbitAppCore, hid: &str| {
+                let stage = c.agent_stage(hid, &parent.agent_id);
+                let in_insights = stage.insights.subagents.iter().any(|s| {
+                    s.child_agent_id.as_deref() == Some(child_id.as_str())
+                        && s.status == orbit_protocol::ToolCallStatus::Completed
+                        && s.provider == Some(ProviderKind::Codex)
+                });
+                let in_host_detail = c.host_detail(hid).is_some_and(|hd| {
+                    hd.agents.iter().any(|a| {
+                        a.agent_id == child_id
+                            && a.archived_at_rfc3339.is_none()
+                            && a.provider == ProviderKind::Codex
+                    })
+                });
+                in_insights && in_host_detail
+            };
+            check(&core, &host_id) && check(&fresh_core, &fresh_host_id)
+        },
+        "completed Codex subagent must remain visible in Overview across existing and freshly reconnected clients",
+    )
+    .await;
+
+    // 7. Follow-up `send_agent_prompt` to the hibernated Codex child must resume cleanly and
+    //    keep the subagent visible & unarchived after completing the follow-up turn.
+    let followup = orbit_daemon::tools::execute_tool(
+        &rt,
+        Some(&parent.agent_id),
+        "send_agent_prompt",
+        json!({
+            "agent_id": child_id,
+            "prompt": "ECHO=S19_CODEX_FOLLOWUP",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !followup.is_error,
+        "follow-up send_agent_prompt to hibernated Codex child failed: {}",
+        followup.text
+    );
+    assert_wait_sync(
+        Duration::from_secs(20),
+        || {
+            let settled = rt
+                .store
+                .get_agent(&child_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| matches!(a.status, AgentStatus::Idle) && a.archived_at.is_none());
+            let has_followup = rt
+                .store
+                .fetch_timeline_since(&child_id, 0, 200)
+                .ok()
+                .is_some_and(|(evts, _)| {
+                    evts.iter().any(|e| {
+                        matches!(
+                            &e.payload,
+                            TimelinePayload::AssistantMessage { text, .. }
+                                if text.contains("S19_CODEX_FOLLOWUP")
+                        )
+                    })
+                });
+            settled && has_followup
+        },
+        "hibernated Codex subagent must resume cleanly on follow-up prompt and stay unarchived",
+    )
+    .await;
+
+    // 8. Explicitly archiving via client UI action ("Archive done") DOES hide it from Overview.
+    fresh_core.archive_agent(&fresh_host_id, &child_id);
+    assert_wait_sync(
+        Duration::from_secs(10),
+        || {
+            rt.store
+                .get_agent(&child_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.archived_at.is_some())
+                && !fresh_core
+                    .agent_stage(&fresh_host_id, &parent.agent_id)
+                    .insights
+                    .subagents
+                    .iter()
+                    .any(|s| s.child_agent_id.as_deref() == Some(child_id.as_str()))
+        },
+        "explicit user Archive action must still hide subagent from Overview",
+    )
+    .await;
+
+    drop(client);
+    drop_core(fresh_core).await;
+    drop_core(core).await;
 }
 
 #[path = "plugins/lifecycle.rs"]

@@ -895,17 +895,32 @@ export function extractSubagentMessageCall(
   item: Extract<TimelineItemView, { item_type: "tool_call" }>,
 ): SubagentMessageCallInfo | null {
   if (item.detail.kind !== "generic") return null;
-  if (classifyGenericSubagentTool(item.detail.tool_name) !== "message") return null;
-  const args = tryParseJsonObject(item.detail.arguments_json);
-  const recipient = readStringField(args, [
-    "handle",
-    "Recipient",
-    "recipient",
-    "agent_id",
-    "conversation_id",
-    "conversationId",
-  ]);
-  const message = readStringField(args, ["Message", "message", "prompt", "content", "text"]);
+  if (classifyGenericSubagentTool(item.detail.tool_name, item.detail.arguments_json) !== "message") {
+    return null;
+  }
+  const unwrapped = unwrapLazyOrbitMcpTool(item.detail.tool_name, item.detail.arguments_json);
+  const args = unwrapped ? unwrapped.args : tryParseJsonObject(item.detail.arguments_json);
+  const rawArgs = unwrapped ? unwrapped.rawArgs : item.detail.arguments_json;
+  const recipient =
+    readStringField(args, [
+      "handle",
+      "Recipient",
+      "recipient",
+      "agent_id",
+      "conversation_id",
+      "conversationId",
+    ]) ||
+    resultField(rawArgs, [
+      "handle",
+      "Recipient",
+      "recipient",
+      "agent_id",
+      "conversation_id",
+      "conversationId",
+    ]);
+  const message =
+    readStringField(args, ["Message", "message", "prompt", "content", "text"]) ||
+    resultField(rawArgs, ["Message", "message", "prompt", "content", "text"]);
   return {
     callId: item.call_id || `msg-${item.seq}`,
     recipient,
@@ -961,9 +976,93 @@ function isManagedDispatchTool(name: string | undefined): boolean {
   return /^(?:(?:mcp )?orbit )?(?:create agent|spawn workspace peer)$/.test(clean ?? "");
 }
 
-export function classifyGenericSubagentTool(toolName: string): "dispatch" | "message" | null {
-  const stripped = toolName.trim().replace(/^run\s+/i, "");
-  if (isManagedDispatchTool(toolName) || /^(?:invoke|spawn)\s+subagent$/i.test(stripped)) return "dispatch";
+function unquoteJsonString(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        return parsed.trim();
+      }
+    } catch {
+      // Fall through to raw trimmed string.
+    }
+  }
+  return trimmed;
+}
+
+function tryParseNestedJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    if (typeof parsed === "string") {
+      return tryParseJsonObject(parsed);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function unwrapLazyOrbitMcpTool(
+  toolName: string,
+  argumentsJson?: string | null,
+): { toolName: string; args: Record<string, unknown> | null; rawArgs: string } | null {
+  const clean = toolName.trim().toLowerCase().replace(/^run\s+/, "").replace(/[_\s/:.]+/g, " ");
+  if (clean !== "call mcp tool" || !argumentsJson) return null;
+  const outer = tryParseJsonObject(argumentsJson);
+  const server = unquoteJsonString(
+    outer
+      ? readStringField(outer, ["ServerName", "server_name", "serverName"])
+      : resultField(argumentsJson, ["ServerName", "server_name", "serverName"]),
+  );
+  const innerTool = unquoteJsonString(
+    outer
+      ? readStringField(outer, ["ToolName", "tool_name", "toolName"])
+      : resultField(argumentsJson, ["ToolName", "tool_name", "toolName"]),
+  );
+  if (!innerTool) return null;
+  const serverLower = server.toLowerCase();
+  const isOrbitServer =
+    serverLower === "orbit" ||
+    serverLower === "orbit-orchestrator" ||
+    serverLower === "orbit_orchestrator" ||
+    serverLower === "mcp_orbit" ||
+    serverLower === "mcp__orbit";
+  if (!isOrbitServer && !(serverLower === "" && isManagedDispatchTool(innerTool))) {
+    return null;
+  }
+  const rawInner = outer?.Arguments ?? outer?.arguments ?? outer?.args;
+  const innerArgs = tryParseNestedJsonObject(rawInner);
+  const canonicalName = innerTool.toLowerCase().startsWith("mcp__orbit__")
+    ? innerTool
+    : `mcp__orbit__${innerTool}`;
+  return {
+    toolName: canonicalName,
+    args: innerArgs,
+    rawArgs: innerArgs ? JSON.stringify(innerArgs) : argumentsJson,
+  };
+}
+
+export function classifyGenericSubagentTool(
+  toolName: string,
+  argumentsJson?: string | null,
+): "dispatch" | "message" | null {
+  const unwrapped = unwrapLazyOrbitMcpTool(toolName, argumentsJson);
+  const effectiveName = unwrapped ? unwrapped.toolName : toolName;
+  const stripped = effectiveName.trim().replace(/^run\s+/i, "");
+  if (isManagedDispatchTool(effectiveName) || /^(?:invoke|spawn)\s+subagent$/i.test(stripped)) {
+    return "dispatch";
+  }
   if (!stripped) return null;
   const firstToken = (stripped.split(/\s+/)[0] ?? "").toLowerCase();
   if (!firstToken) return null;
@@ -1102,19 +1201,25 @@ function resolveExactToolCall(
     }
     if (!managed && !matched) matched = matchByCall(subagents);
   } else if (item.detail.kind === "generic") {
-    const name = item.detail.tool_name;
+    const unwrapped = unwrapLazyOrbitMcpTool(item.detail.tool_name, item.detail.arguments_json);
+    const name = unwrapped ? unwrapped.toolName : item.detail.tool_name;
     const action = classifyGenericSubagentTool(name);
     if (!action) return null;
-    const args = tryParseJsonObject(item.detail.arguments_json ?? "");
+    const rawArgs = unwrapped ? unwrapped.rawArgs : (item.detail.arguments_json ?? "");
+    const args = unwrapped ? unwrapped.args : tryParseJsonObject(rawArgs);
     if (action === "message") {
-      const recipient = readStringField(args, ["Recipient", "recipient", "agent_id", "conversation_id", "conversationId", "child_agent_id"]);
-      matched = matchById(recipient) ?? matchByTitle(recipient) ?? matchByTitle(readStringField(args, ["Role", "role", "title", "handle"]));
+      const recipient =
+        readStringField(args, ["Recipient", "recipient", "agent_id", "conversation_id", "conversationId", "child_agent_id"]) ||
+        resultField(rawArgs, ["Recipient", "recipient", "agent_id", "conversation_id", "conversationId", "child_agent_id"]);
+      matched =
+        matchById(recipient) ??
+        matchByTitle(recipient) ??
+        matchByTitle(readStringField(args, ["Role", "role", "title", "handle"]));
       return matched ? { subagent: matched, action, linked: true } : null;
     }
 
     const titles = ["title", "handle", "toolSummary", "Role", "role", "TypeName", "type_name"];
     const ids = ["child_agent_id", "agent_id"];
-    const rawArgs = item.detail.arguments_json;
     const argumentField = (keys: readonly string[]) =>
       args ? readStringField(args, keys) : resultField(rawArgs, keys);
     title = resultField(item.output_preview, titles) || argumentField(titles);
@@ -1176,7 +1281,7 @@ export function resolveDelegationDispatches(
   const claimCounts = new Map<string, number>();
   for (const item of items) {
     const recipients = messagePeers !== sessionSubagents && item.detail.kind === "generic" &&
-      classifyGenericSubagentTool(item.detail.tool_name) === "message"
+      classifyGenericSubagentTool(item.detail.tool_name, item.detail.arguments_json) === "message"
       ? messagePeers : sessionSubagents;
     const match = resolveExactToolCall(item, recipients, fallbackHostId);
     if (!match) continue;

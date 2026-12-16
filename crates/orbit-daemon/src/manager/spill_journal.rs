@@ -1328,6 +1328,15 @@ impl UnfinalizedPromptTracker {
             .any(|(aid, _)| aid == agent_id)
     }
 
+    /// Returns `true` if `agent_id` has ANY prompt delivery awaiting receiver ack, delivered but
+    /// unfinalized, or still holding unflushed buffered events in memory.
+    pub(super) fn has_in_flight_prompt_for_agent(&self, agent_id: &str) -> bool {
+        self.awaiting_ack.keys().any(|(aid, _)| aid == agent_id)
+            || self.sent.keys().any(|(aid, _)| aid == agent_id)
+            || self.has_unfinalized_for_agent(agent_id)
+            || self.has_unflushed_in_memory_events(agent_id)
+    }
+
     /// Returns `true` while any buffered turn for `agent_id` still holds unflushed in-memory
     /// events (`mem_events` or `pending_spill`) not yet persisted to disk JSONL or replayed into
     /// SQLite. Upstream `shim_seq` cursor persistence MUST pause while this is `true` so a crash

@@ -3343,8 +3343,13 @@ pub(super) fn map_transcript_tool_detail(tool_name: &str, args: Option<&Value>) 
         return ToolCallDetail::Search { query, scope };
     }
 
-    if crate::managed_dispatch::is_launch(tool_name) {
-        return crate::managed_dispatch::detail(args.unwrap_or(&Value::Null), &Value::Null, None);
+    if crate::managed_dispatch::is_launch_call(tool_name, args) {
+        return crate::managed_dispatch::detail_for_call(
+            tool_name,
+            args.unwrap_or(&Value::Null),
+            &Value::Null,
+            None,
+        );
     }
 
     if is_subagent_launch_tool(tool_name, args) {
@@ -3361,6 +3366,12 @@ pub(super) fn map_transcript_tool_detail(tool_name: &str, args: Option<&Value>) 
             model,
             error_preview: None,
         };
+    }
+
+    if let Some(orbit_generic) =
+        crate::managed_dispatch::generic_orbit_mcp_detail(tool_name, args, None, Some(400))
+    {
+        return orbit_generic;
     }
 
     ToolCallDetail::Generic {

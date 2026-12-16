@@ -333,13 +333,95 @@ fn process_snapshot(pid: u32) -> Option<sysinfo::System> {
     Some(system)
 }
 
+/// Returns `true` when a Windows process image filename (from `QueryFullProcessImageNameW` /
+/// `sysinfo::Process::exe()`) matches either `<base_name>.exe` or an exact Orbit rename-aside
+/// backup filename created while a running `orbit.exe` is upgraded in place:
+/// - `orbit.exe.nsisbackup.<pid>.<ticks>[.bak]` (`hooks.nsh`, including negative signed 32-bit
+///   `GetTickCount` values after 24.85 days of uptime)
+/// - `orbit.exe.txbackup.<24-hex>` (Desktop `updater.rs`)
+/// - `orbit.exe.old` / `orbit.exe.old.<pid>[.<8-hex>]` (`stage_runtime`, `install.ps1`, `platform.rs`)
+///
+/// Rejects arbitrary suffixes (such as `orbit.exe.evil.exe`), path separators, and non-`orbit`
+/// backup names so process identity verification stays strictly bounded.
+pub fn matches_windows_executable_name(actual_file_name: &str, base_name: &str) -> bool {
+    if base_name.is_empty()
+        || actual_file_name.contains(['/', '\\'])
+        || base_name.contains(['/', '\\'])
+    {
+        return false;
+    }
+    let expected = format!("{base_name}.exe");
+    if actual_file_name.eq_ignore_ascii_case(&expected) {
+        return true;
+    }
+    if !base_name.eq_ignore_ascii_case("orbit") {
+        return false;
+    }
+    let Some(prefix) = actual_file_name.get(..expected.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(&expected) {
+        return false;
+    }
+    let rest = &actual_file_name[expected.len()..];
+    if rest.eq_ignore_ascii_case(".old") {
+        return true;
+    }
+    if let Some(after_old) = rest
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case(".old."))
+        .map(|_| &rest[5..])
+    {
+        return match after_old.split_once('.') {
+            None => !after_old.is_empty() && after_old.bytes().all(|b| b.is_ascii_digit()),
+            Some((pid, suffix)) => {
+                !pid.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && suffix.len() == 8
+                    && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+        };
+    }
+    if let Some(after_nsis) = rest
+        .get(..12)
+        .filter(|p| p.eq_ignore_ascii_case(".nsisbackup."))
+        .map(|_| &rest[12..])
+    {
+        let core = after_nsis
+            .len()
+            .checked_sub(4)
+            .filter(|&i| {
+                after_nsis.is_char_boundary(i) && after_nsis[i..].eq_ignore_ascii_case(".bak")
+            })
+            .map(|i| &after_nsis[..i])
+            .unwrap_or(after_nsis);
+        let Some((pid, ticks)) = core.split_once('.') else {
+            return false;
+        };
+        let is_nsis_int = |s: &str| {
+            let digits = s.strip_prefix('-').unwrap_or(s);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        return is_nsis_int(pid) && is_nsis_int(ticks);
+    }
+    if let Some(after_tx) = rest
+        .get(..10)
+        .filter(|p| p.eq_ignore_ascii_case(".txbackup."))
+        .map(|_| &rest[10..])
+    {
+        return after_tx.len() == 24 && after_tx.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 #[cfg(any(windows, test))]
 fn matches_shim_command(exe: &Path, cmd: &[std::ffi::OsString], socket: &Path) -> bool {
     let [_, subcommand, flag, value] = cmd else {
         return false;
     };
     exe.file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("orbit.exe"))
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches_windows_executable_name(name, "orbit"))
         && subcommand == "shim"
         && flag == "--socket"
         && crate::strip_windows_verbatim_prefix(Path::new(value))
@@ -363,7 +445,10 @@ fn verified_shim(rec: &ShimPidRecord, socket: &Path, terminate: bool) -> bool {
     let Some(exe) = process.exe() else {
         return false;
     };
-    if !process.name().eq_ignore_ascii_case("orbit.exe")
+    if !process
+        .name()
+        .to_str()
+        .is_some_and(|name| matches_windows_executable_name(name, "orbit"))
         || !matches_shim_command(exe, process.cmd(), socket)
     {
         return false;
@@ -1290,6 +1375,168 @@ mod windows_policy_tests {
         assert!(!valid_start_time(Some(0), 0, true));
         assert!(!valid_start_time(None, 1, true));
         assert!(valid_start_time(None, 1, false));
+
+        // Surviving shims whose `orbit.exe` image was renamed aside during an upgrade
+        // (NSIS / Desktop updater / install.ps1 / stage_runtime) remain verified.
+        for retired in [
+            "orbit.exe.nsisbackup.7184.210406",
+            "orbit.exe.nsisbackup.7184.-123456.bak",
+            "ORBIT.EXE.TXBACKUP.0123456789ABCDEF01234567",
+            "orbit.exe.old",
+            "orbit.exe.old.4242",
+            "orbit.exe.old.4242.a1b2c3d4",
+        ] {
+            assert!(
+                matches_windows_executable_name(retired, "orbit"),
+                "expected retired image accepted: {retired}"
+            );
+            assert!(
+                matches_shim_command(Path::new(retired), &args, path),
+                "expected surviving shim accepted: {retired}"
+            );
+        }
+        for rejected in [
+            "",
+            "orbit.exe.evil.exe",
+            "orbit.exe.bat",
+            "orbit.exe.old.",
+            "orbit.exe.old.abc",
+            "orbit.exe.old.4242.short",
+            "orbit.exe.old.4242.a1b2c3d4.extra",
+            "orbit.exe.nsisbackup.",
+            "orbit.exe.nsisbackup.7184",
+            "orbit.exe.nsisbackup.7184.-",
+            "orbit.exe.nsisbackup.7184.1.2",
+            "orbit.exe.nsisbackup.7184.1.bak.exe",
+            "orbit.exe.txbackup.short",
+            "orbit.exe.txbackup.0123456789abcdef0123456z",
+        ] {
+            assert!(
+                !matches_windows_executable_name(rejected, "orbit"),
+                "expected invalid name rejected: {rejected}"
+            );
+            assert!(
+                !matches_shim_command(Path::new(rejected), &args, path),
+                "expected invalid shim rejected: {rejected}"
+            );
+        }
+        // `matches_windows_executable_name` operates strictly on bare filenames, never paths.
+        for with_sep in [r"sub\orbit.exe", "sub/orbit.exe"] {
+            assert!(
+                !matches_windows_executable_name(with_sep, "orbit"),
+                "expected path separator rejected: {with_sep}"
+            );
+        }
+        // Non-orbit executables only match exact `<name>.exe` (no backup suffixes).
+        assert!(matches_windows_executable_name(
+            "cloudflared.exe",
+            "cloudflared"
+        ));
+        assert!(!matches_windows_executable_name(
+            "cloudflared.exe.old",
+            "cloudflared"
+        ));
+        assert!(!matches_windows_executable_name(
+            "cloudflared.exe.old.123",
+            "cloudflared"
+        ));
+        assert!(!matches_windows_executable_name(
+            "cloudflared.exe.nsisbackup.1.2",
+            "cloudflared"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn renamed_running_orbit_exe_preserves_process_identity() -> std::io::Result<()> {
+        const STAGE_ENV: &str = "ORBIT_TEST_RENAMED_EXE_STAGE";
+        const READY_ENV: &str = "ORBIT_TEST_RENAMED_EXE_READY";
+        const STOP_ENV: &str = "ORBIT_TEST_RENAMED_EXE_STOP";
+        if std::env::var(STAGE_ENV).as_deref() == Ok("sleep") {
+            let ready = PathBuf::from(
+                std::env::var_os(READY_ENV)
+                    .ok_or_else(|| std::io::Error::other("missing ready path"))?,
+            );
+            let stop = PathBuf::from(
+                std::env::var_os(STOP_ENV)
+                    .ok_or_else(|| std::io::Error::other("missing stop path"))?,
+            );
+            std::fs::write(&ready, b"ready")?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !stop.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            return Ok(());
+        }
+
+        struct KillChildGuard(Option<std::process::Child>);
+        impl Drop for KillChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let active = dir.path().join("orbit.exe");
+        let retired = dir.path().join("orbit.exe.nsisbackup.7184.210406");
+        let ready = dir.path().join("ready");
+        let stop = dir.path().join("stop");
+        std::fs::copy(std::env::current_exe()?, &active)?;
+
+        let child = std::process::Command::new(&active)
+            .args([
+                "--exact",
+                "process::windows_policy_tests::renamed_running_orbit_exe_preserves_process_identity",
+            ])
+            .env(STAGE_ENV, "sleep")
+            .env(READY_ENV, &ready)
+            .env(STOP_ENV, &stop)
+            .spawn()?;
+        let pid = child.id();
+        let mut guard = KillChildGuard(Some(child));
+
+        let wait_ready = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() && std::time::Instant::now() < wait_ready {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready.exists(), "copied orbit.exe child failed to start");
+
+        // Rename the running NTFS image in place (matching NSIS_HOOK_PREINSTALL).
+        std::fs::rename(&active, &retired)?;
+
+        let snapshot = process_snapshot(pid).expect("process snapshot");
+        let proc_info = snapshot
+            .process(sysinfo::Pid::from_u32(pid))
+            .expect("live renamed process");
+        let exe_name = proc_info
+            .exe()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .expect("renamed exe file name");
+        let proc_name = proc_info.name().to_str().expect("process name");
+
+        assert!(
+            exe_name.eq_ignore_ascii_case("orbit.exe.nsisbackup.7184.210406"),
+            "expected QueryFullProcessImageNameW to report renamed image, got: {exe_name}"
+        );
+        assert!(
+            matches_windows_executable_name(exe_name, "orbit"),
+            "renamed exe name must remain verified: {exe_name}"
+        );
+        assert!(
+            matches_windows_executable_name(proc_name, "orbit"),
+            "process name must remain verified: {proc_name}"
+        );
+
+        std::fs::write(&stop, b"stop")?;
+        if let Some(mut c) = guard.0.take() {
+            let status = c.wait()?;
+            assert!(status.success(), "child exit status: {status}");
+        }
+        Ok(())
     }
 
     #[test]

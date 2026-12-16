@@ -4,6 +4,8 @@ import type { AgentCardView, HostDetailView, SessionSubagentEntryView } from "./
 import {
   type ResolvedSubagentItem,
   areResolvedSubagentsEqual,
+  classifyGenericSubagentTool,
+  extractSubagentMessageCall,
   filterVisibleSubagents,
   formatSubagentRuntimeDisplay,
   inferNativeSubagentModel,
@@ -1000,5 +1002,124 @@ describe("subagent runtime agent & model metadata", () => {
     assert.equal(failedRow?.childModel, "claude-opus-4-6");
     assert.equal(failedRow?.agentLabel, "Claude Code");
     assert.ok(failedRow?.modelLabel?.includes("Opus"), `expected Opus model label, got ${failedRow?.modelLabel}`);
+  });
+
+  it("unwraps historical Antigravity call_mcp_tool Orbit dispatches and follow-up messages", () => {
+    const createArgsJson = JSON.stringify({
+      ServerName: "orbit",
+      ToolName: "create_agent",
+      Arguments: {
+        provider: "codex",
+        title: "Codex Reviewer",
+        initial_prompt: "Check overview bug",
+      },
+    });
+    assert.equal(classifyGenericSubagentTool("call_mcp_tool", createArgsJson), "dispatch");
+    assert.equal(classifyGenericSubagentTool("Run call_mcp_tool", createArgsJson), "dispatch");
+
+    const codexSub = makeSubagent({
+      key: "managed:host-1:ag_codex_hist",
+      callId: "ag_codex_hist",
+      title: "Codex Reviewer",
+      promptPreview: "Idle",
+      status: "completed",
+      isManaged: true,
+      childHostId: "host-1",
+      childAgentId: "ag_codex_hist",
+      childProvider: "codex",
+      providerSubagentId: null,
+    });
+    // Realistic TimelineItemView::ToolCall (no synthetic top-level output_preview field).
+    const dispatchItem = {
+      item_type: "tool_call" as const,
+      seq: 20,
+      call_id: "call_lazy_1",
+      status: "completed" as const,
+      summary_title: "Run call_mcp_tool",
+      diff_files: [],
+      detail: {
+        kind: "generic" as const,
+        tool_name: "Run call_mcp_tool",
+        arguments_json: createArgsJson,
+      },
+    };
+    const linked = resolveToolCallSubagent(dispatchItem, [codexSub], "host-1");
+    assert.ok(linked);
+    assert.equal(linked.action, "dispatch");
+    assert.equal(linked.linked, true);
+    assert.equal(linked.subagent.childAgentId, "ag_codex_hist");
+    assert.equal(linked.subagent.promptPreview, "Check overview bug");
+
+    // Quoted ServerName / ToolName and string-encoded Arguments (parity with Rust managed_dispatch.rs).
+    const quotedPeerArgsJson = JSON.stringify({
+      ServerName: '"orbit"',
+      ToolName: '"spawn_workspace_peer"',
+      Arguments: JSON.stringify({
+        provider: "codex",
+        handle: "reviewer",
+        initial_prompt: "Check diff",
+      }),
+    });
+    assert.equal(classifyGenericSubagentTool("call_mcp_tool", quotedPeerArgsJson), "dispatch");
+
+    const msgArgsJson = JSON.stringify({
+      ServerName: "orbit",
+      ToolName: "send_agent_prompt",
+      Arguments: {
+        agent_id: "ag_codex_hist",
+        prompt: "Also inspect tests",
+      },
+    });
+    assert.equal(classifyGenericSubagentTool("call_mcp_tool", msgArgsJson), "message");
+    const msgItem = {
+      item_type: "tool_call" as const,
+      seq: 21,
+      call_id: "call_lazy_msg",
+      status: "completed" as const,
+      summary_title: "call_mcp_tool",
+      diff_files: [],
+      detail: {
+        kind: "generic" as const,
+        tool_name: "call_mcp_tool",
+        arguments_json: msgArgsJson,
+      },
+    };
+    const extracted = extractSubagentMessageCall(msgItem);
+    assert.ok(extracted);
+    assert.equal(extracted.recipient, "ag_codex_hist");
+    assert.equal(extracted.message, "Also inspect tests");
+
+    // Quoted ServerName / ToolName + twice-encoded nested Arguments must also decode cleanly.
+    const doubleEncodedMsgJson = JSON.stringify({
+      ServerName: '"orbit"',
+      ToolName: '"send_agent_prompt"',
+      Arguments: JSON.stringify(
+        JSON.stringify({
+          agent_id: "ag_codex_hist",
+          prompt: "Double encoded follow-up",
+        }),
+      ),
+    });
+    assert.equal(classifyGenericSubagentTool("call_mcp_tool", doubleEncodedMsgJson), "message");
+    const extractedDouble = extractSubagentMessageCall({
+      ...msgItem,
+      seq: 22,
+      call_id: "call_lazy_msg_double",
+      detail: {
+        kind: "generic" as const,
+        tool_name: "call_mcp_tool",
+        arguments_json: doubleEncodedMsgJson,
+      },
+    });
+    assert.ok(extractedDouble);
+    assert.equal(extractedDouble.recipient, "ag_codex_hist");
+    assert.equal(extractedDouble.message, "Double encoded follow-up");
+
+    const externalArgsJson = JSON.stringify({
+      ServerName: "github",
+      ToolName: "create_agent",
+      Arguments: { title: "External" },
+    });
+    assert.equal(classifyGenericSubagentTool("call_mcp_tool", externalArgsJson), null);
   });
 });

@@ -1,6 +1,18 @@
 use super::super::prompt_delivery::PendingDispatchRecovery;
-use super::fast_mode_orchestrator_tests::test_orchestrator;
+use super::super::spill_journal::UnfinalizedSentPrompt;
+use super::super::{ControlSettlementFence, LiveAgentEntry};
+#[cfg(unix)]
+use super::fast_mode_orchestrator_tests::mk_spec;
+use super::fast_mode_orchestrator_tests::{spawn_acking_mock_driver, test_orchestrator};
+use chrono::Utc;
+use orbit_protocol::{
+    AgentStatus, AgentSummary, ProviderKind, SessionMode, WorkspaceSetupStatus, WorkspaceSummary,
+};
+use orbit_providers::driver::DriverCommand;
 use orbit_store::StoredPendingPromptDispatch;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 #[tokio::test]
@@ -44,5 +56,307 @@ async fn pending_dispatch_classification_allows_queued_live_agent_writer() {
         PendingDispatchRecovery::UncertainAfterRestart { turn_id, state }
             if turn_id == "turn" && state == "prepared"
     ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn close_idle_runtime_guarded_aborts_on_concurrent_followup_and_preserves_idle_status() {
+    let (dir, store, orch) = test_orchestrator("hibernate_guard").await;
+    let now = Utc::now();
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_hib".into(),
+            title: "Hibernate Test".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert workspace");
+    let aid = "ag_codex_hib";
+    store
+        .upsert_agent(
+            &AgentSummary {
+                agent_id: aid.into(),
+                workspace_id: "ws_hib".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                title: "Codex Child".into(),
+                provider: ProviderKind::Codex,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                status: AgentStatus::Idle,
+                parent_agent_id: Some("ag_agy_parent".into()),
+                parent_host_id: None,
+                latest_seq: 5,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: true,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("upsert child");
+
+    let (cmd_tx, mut cmd_rx, driver_handle) = spawn_acking_mock_driver(8);
+    let driver_gen = orch.bump_generation(aid).await;
+    orch.live_agents.write().await.insert(
+        aid.to_string(),
+        LiveAgentEntry {
+            generation: driver_gen,
+            shim_generation_id: String::new(),
+            cmd_tx,
+            evt_tx: None,
+            done_notify: Arc::new(tokio::sync::Notify::new()),
+            ingest_abort: tokio::spawn(async {}).abort_handle(),
+            persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+            deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+            persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            control_settlement_fence: Arc::new(ControlSettlementFence::new()),
+            ingest_progress: Arc::new(AtomicU64::new(0)),
+        },
+    );
+
+    // 1. Missing persistence ref must prevent resumable hibernation (M2).
+    assert!(
+        !orch
+            .close_idle_runtime_guarded(aid, Some(driver_gen), Some(5), true)
+            .await,
+        "non-resumable runtime without persistence_ref must not hibernate"
+    );
+    assert!(orch.live_agents.read().await.contains_key(aid));
+
+    store
+        .set_persistence_ref(aid, "thr_codex_hib_1")
+        .expect("set persistence ref");
+
+    // 2. Generation or sequence mismatch must abort hibernation (H1).
+    assert!(
+        !orch
+            .close_idle_runtime_guarded(aid, Some(driver_gen + 1), Some(5), true)
+            .await,
+        "stale generation must not retire a newer driver"
+    );
+    assert!(
+        !orch
+            .close_idle_runtime_guarded(aid, Some(driver_gen), Some(4), true)
+            .await,
+        "stale latest_seq must not retire after new timeline activity"
+    );
+    assert!(orch.live_agents.read().await.contains_key(aid));
+
+    // 3. Deterministic barrier between store eligibility check and `live_agents.write()` (H1):
+    // hold `live_agents.read()` while hibernation runs past the SQLite check, then record an
+    // in-flight follow-up prompt in `unfinalized_prompts` before releasing the read guard.
+    let read_barrier = orch.live_agents.read().await;
+    let orch_bg = Arc::clone(&orch);
+    let hib_task = tokio::spawn(async move {
+        orch_bg
+            .close_idle_runtime_guarded(aid, Some(driver_gen), Some(5), true)
+            .await
+    });
+    // Wait until `hib_task` passes SQLite checks and queues behind `read_barrier` for write lock.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    orch.unfinalized_prompts.write().await.register_dispatched(
+        aid,
+        "msg_followup_1",
+        UnfinalizedSentPrompt {
+            turn_id: "turn_followup_1".into(),
+            visible_text: "Follow-up prompt".into(),
+            badges: Vec::new(),
+            tree_oid: None,
+            deferred_driver_prompt: None,
+        },
+        true,
+    );
+    drop(read_barrier);
+
+    let retired_during_followup = tokio::time::timeout(Duration::from_secs(3), hib_task)
+        .await
+        .expect("hibernation task must finish")
+        .expect("hibernation task join");
+    assert!(
+        !retired_during_followup,
+        "concurrent in-flight follow-up prompt must abort idle hibernation"
+    );
+    assert!(
+        orch.live_agents.read().await.contains_key(aid),
+        "driver receiving follow-up prompt must remain live"
+    );
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "aborted hibernation must NOT send Shutdown to live driver"
+    );
+
+    // 4. Once follow-up finalizes, guarded hibernation retires the runtime while preserving
+    //    `AgentStatus::Idle` (never overwriting with `Closed`) and `archived_at = None`.
+    {
+        let mut tracker = orch.unfinalized_prompts.write().await;
+        tracker.sent.clear();
+        tracker.unfinalized_turns.clear();
+        tracker.active_turn_by_agent.clear();
+        tracker.current_live_turn_by_agent.clear();
+    }
+    assert!(
+        orch.close_idle_runtime_guarded(aid, Some(driver_gen), Some(5), true)
+            .await,
+        "settled resumable runtime with matching gen/seq must hibernate cleanly"
+    );
+    assert!(!orch.live_agents.read().await.contains_key(aid));
+    let cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .expect("shutdown cmd timeout")
+        .expect("shutdown cmd");
+    assert!(matches!(cmd, DriverCommand::Shutdown));
+    let stored = store.get_agent(aid).expect("get agent").expect("exists");
+    assert_eq!(
+        stored.status,
+        AgentStatus::Idle,
+        "hibernation must preserve settled Idle status instead of degrading to Closed"
+    );
+    assert!(
+        stored.archived_at.is_none(),
+        "hibernation must keep archived_at unset so Overview retains the child"
+    );
+
+    driver_handle.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_child_normalizes_background_across_direct_orchestrator_creation() {
+    let (dir, store, orch) = test_orchestrator("interactive_child_bg_norm").await;
+    let ws_dir = dir.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+    let now = Utc::now();
+    // Even if targeted at a `background: true` workspace AND passing `spec.background = true`
+    // (e.g., CLI `orbit run --background` or direct `CreateAgent` RPC), a child of an interactive
+    // parent must remain non-background (`M1`).
+    store
+        .upsert_workspace(&WorkspaceSummary {
+            workspace_id: "ws_bg_parent".into(),
+            title: "Background Workspace".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: true,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert bg ws");
+    store
+        .upsert_agent(
+            &AgentSummary {
+                agent_id: "ag_interactive_parent".into(),
+                workspace_id: "ws_bg_parent".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                title: "Antigravity Parent".into(),
+                provider: ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::FullAccess,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 1,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("upsert parent");
+
+    let mut spec = mk_spec(&ws_dir, ProviderKind::Codex, None, None, None);
+    spec.workspace_id = Some("ws_bg_parent".into());
+    spec.parent_agent_id = Some("ag_interactive_parent".into());
+    spec.background = true;
+    spec.auto_archive = true;
+
+    let child = orch
+        .create_and_start_agent_with_labels(spec, HashMap::new())
+        .await
+        .expect("create interactive child");
+    assert!(
+        !child.background,
+        "direct CreateAgent/CLI child of interactive parent must normalize background=false"
+    );
+    let visible = store
+        .list_agents_filtered(None, true, false, None)
+        .expect("list non-background agents");
+    assert!(
+        visible.iter().any(|a| a.agent_id == child.agent_id),
+        "interactive child must remain visible in ListAgents(include_background=false)"
+    );
+
+    let _ = orch.stop_and_wait_driver(&child.agent_id).await;
     let _ = std::fs::remove_dir_all(dir);
 }

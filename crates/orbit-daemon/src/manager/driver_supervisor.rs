@@ -16,6 +16,7 @@ Orbit MCP tools (`create_agent`, `send_agent_prompt`, `spawn_workspace_peer`) ru
 - After launching subagent(s), continue independent work or simply end your turn (call no more tools). Orbit will automatically wake this session with an `<orbit-system>` notification containing each child's result (or any permission request) as soon as it finishes.\n\
 - Finish notifications queue while your turn is active and deliver once your turn ends, so staying in a polling loop delays delivery.\n\
 - Only pass `wait=true` or call `orbit_agent(action=\"wait\")` when you explicitly need a blocking barrier inside the current turn.\n\
+- Leave finished subagents unarchived so the user can inspect them in Overview (Orbit reclaims idle runtimes automatically); only call `orbit_agent(action=\"archive\")` if the user asks to hide them, and reserve `kill` for force-stopping an active runaway turn.\n\
 </orbit_mcp_orchestration>";
 
 pub(crate) fn resolve_effective_system_prompt_append(

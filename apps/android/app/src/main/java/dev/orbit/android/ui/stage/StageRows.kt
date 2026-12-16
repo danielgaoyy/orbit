@@ -1586,6 +1586,30 @@ fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
     val parentAgentId = ui.selectedAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
     if (ui.isNewSessionMode) return emptyList()
 
+    val archivedManagedKeys = HashSet<String>()
+    val archivedManagedIds = HashSet<String>()
+    val details = buildList {
+        ui.hostDetail?.let { add(it) }
+        ui.hostDetailsByHostId.values.forEach { d ->
+            if (d.host.hostId != ui.hostDetail?.host?.hostId) {
+                add(d)
+            }
+        }
+    }
+    for (detail in details) {
+        val hid = detail.host.hostId
+        for (agent in detail.archivedAgents) {
+            archivedManagedKeys.add("$hid::${agent.agentId}")
+            archivedManagedIds.add(agent.agentId)
+        }
+        for (agent in detail.agents) {
+            if (agent.archivedAtRfc3339 != null) {
+                archivedManagedKeys.add("$hid::${agent.agentId}")
+                archivedManagedIds.add(agent.agentId)
+            }
+        }
+    }
+
     val managedChildren = resolveManagedChildSubagents(ui, parentHostId, parentAgentId)
     val managedByKey = managedChildren.associateBy { "${it.hostId}::${it.agent.agentId}" }
     val managedById = managedChildren.associateBy { it.agent.agentId }
@@ -1599,6 +1623,11 @@ fun resolveSessionSubagents(ui: OrbitUiState): List<ResolvedSessionSubagent> {
         val rawEntryHost = entry.hostId?.trim()?.takeIf { it.isNotEmpty() }
         val fallbackManaged = if (rawEntryHost == null && childId != null) managedById[childId] else null
         val entryHost = rawEntryHost ?: fallbackManaged?.hostId ?: parentHostId
+        if (childId != null) {
+            if ("$entryHost::$childId" in archivedManagedKeys || (rawEntryHost == null && childId in archivedManagedIds)) {
+                return@forEach
+            }
+        }
         val entryParentHost = entry.parentHostId?.trim()?.takeIf { it.isNotEmpty() } ?: parentHostId
         val entryParentAgent = entry.parentAgentId?.trim()?.takeIf { it.isNotEmpty() } ?: parentAgentId
         val liveManaged = childId?.let { managedByKey["$entryHost::$it"] } ?: fallbackManaged

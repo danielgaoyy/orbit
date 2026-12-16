@@ -1659,12 +1659,18 @@ fn map_agy_tool_detail(update: &Value, prev: Option<&ToolCallDetail>) -> ToolCal
     let raw_in = update.get("rawInput");
     let raw_out = update.get("rawOutput");
 
-    if crate::managed_dispatch::is_launch(title) {
+    if crate::managed_dispatch::is_launch_call_with_prev(title, raw_in, prev) {
         return crate::managed_dispatch::acp_detail(update, prev);
     }
 
     if matches!(prev, Some(ToolCallDetail::Subagent { .. })) {
         return agy_subagent_detail(update, prev);
+    }
+
+    if let Some(orbit_generic) =
+        crate::managed_dispatch::generic_orbit_mcp_detail(title, raw_in, prev, None)
+    {
+        return orbit_generic;
     }
 
     let out_preview = raw_out.and_then(|o| {

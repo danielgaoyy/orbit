@@ -1815,35 +1815,138 @@ impl AgentOrchestrator {
     /// Preserves settled terminal task outcomes (`Idle` -> Finished, `Error` -> Failed) so hibernating an
     /// idle process to save memory NEVER degrades a finished subagent into `Closed` (`Stopped`).
     pub async fn close_idle_runtime(&self, agent_id: &str) -> bool {
-        let had_live = self.live_agents.read().await.contains_key(agent_id);
-        if !had_live {
-            return false;
-        }
-        let aid_check = agent_id.to_string();
-        let eligible_status = self
-            .with_store(move |s| s.get_agent(&aid_check).ok().flatten().map(|a| a.status))
+        self.close_idle_runtime_guarded(agent_id, None, None, false)
             .await
-            .ok()
-            .flatten();
-        if !matches!(
-            eligible_status,
-            Some(AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed)
-        ) {
+    }
+
+    /// Race-safe conditional idle runtime retirement serialized under `agent_start_lock` and
+    /// linearized under `live_agents.write()` -> `unfinalized_prompts.read()` so a concurrent
+    /// follow-up prompt can NEVER be killed or overwritten with `Closed`.
+    pub(crate) async fn close_idle_runtime_guarded(
+        &self,
+        agent_id: &str,
+        expected_gen: Option<u64>,
+        expected_seq: Option<u64>,
+        require_resumable: bool,
+    ) -> bool {
+        let start_lock = self.agent_start_lock(agent_id).await;
+        let _start_guard = start_lock.lock().await;
+
+        let aid_check = agent_id.to_string();
+        let store_eligible = self
+            .with_store(move |s| {
+                let Some(ag) = s.get_agent(&aid_check).ok().flatten() else {
+                    return false;
+                };
+                if ag.archived_at.is_some() || !ag.queued_prompts.is_empty() {
+                    return false;
+                }
+                if !matches!(
+                    ag.status,
+                    AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
+                ) {
+                    return false;
+                }
+                if let Some(seq) = expected_seq
+                    && ag.latest_seq != seq
+                {
+                    return false;
+                }
+                if s.has_any_pending_prompt_dispatch(&aid_check)
+                    .unwrap_or(true)
+                {
+                    return false;
+                }
+                if require_resumable {
+                    if s.get_persistence_ref(&aid_check).ok().flatten().is_none() {
+                        return false;
+                    }
+                    if s.has_active_heartbeats_for_agent(&aid_check)
+                        .unwrap_or(true)
+                    {
+                        return false;
+                    }
+                    if s.has_finish_subscriptions_for_caller(&aid_check)
+                        .unwrap_or(true)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+        if !store_eligible || self.has_pending_human_gates(agent_id).await {
             return false;
         }
-        let _ = self.stop_and_wait_driver(agent_id).await;
+        if require_resumable
+            && let Some(delivery) = self.message_delivery().await
+            && delivery.has_pending(agent_id).await
+        {
+            return false;
+        }
+
+        // Linearization point matching prompt delivery's lock order (`live_agents` ->
+        // `unfinalized_prompts`, then `agent_generations`): if a follow-up prompt already entered
+        // Phase B it recorded itself in `unfinalized_prompts` and we abort; if it has not yet
+        // acquired `live_agents.read()`, bumping generation here forces clean FailedBeforeSend +
+        // resume once `_start_guard` releases.
+        let removed = {
+            let mut live_guard = self.live_agents.write().await;
+            let Some(entry) = live_guard.get(agent_id) else {
+                return false;
+            };
+            if let Some(exp_gen) = expected_gen
+                && entry.generation != exp_gen
+            {
+                return false;
+            }
+            if self
+                .slots
+                .with_existing_state(agent_id, |st| st.pending_initial_prompt)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            {
+                let tracker = self.unfinalized_prompts.read().await;
+                if tracker.has_in_flight_prompt_for_agent(agent_id) {
+                    return false;
+                }
+            }
+            let _next_gen = self.bump_generation(agent_id).await;
+            live_guard.remove(agent_id)
+        };
+
+        let Some(entry) = removed else {
+            return false;
+        };
+        self.unfinalized_prompts
+            .write()
+            .await
+            .clear_live_turn(agent_id);
+        let notified = entry.done_notify.notified();
+        let _ = entry.cmd_tx.send(DriverCommand::Shutdown).await;
+        if tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .is_err()
+        {
+            entry.ingest_abort.abort();
+        }
+        if let Ok(sock) = self.shim_socket_path("a", agent_id) {
+            kill_existing_shim(&sock).await;
+        }
+        kill_existing_shim(&self.legacy_shim_socket_path("agent", agent_id)).await;
+        self.clear_pending_requests(agent_id).await;
+        self.slots.with_existing_state_mut(agent_id, |st| {
+            st.pending_initial_prompt = false;
+        });
+        self.keep_awake.mark_agent_idle(agent_id);
+        self.subagent_scheduler.release_slot(agent_id);
+
         let aid = agent_id.to_string();
         if let Ok(Some(updated)) = self
             .with_store(move |s| {
-                // Only normalize if an unexpected transient state somehow persisted; preserve Idle/Error/Closed.
-                if let Ok(Some(cur)) = s.get_agent(&aid)
-                    && !matches!(
-                        cur.status,
-                        AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
-                    )
-                {
-                    let _ = s.update_agent_status(&aid, &AgentStatus::Closed);
-                }
                 let _ = Self::clear_permission_attention_in_store(s, &aid);
                 s.get_agent(&aid).ok().flatten()
             })

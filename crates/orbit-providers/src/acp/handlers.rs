@@ -460,10 +460,16 @@ pub(crate) fn map_acp_tool_detail(update: &Value, prev: Option<&ToolCallDetail>)
     let raw_in = update.get("rawInput");
     let raw_out = update.get("rawOutput");
 
-    if crate::managed_dispatch::is_launch(title)
+    if crate::managed_dispatch::is_launch_call_with_prev(title, raw_in, prev)
         || matches!(prev, Some(ToolCallDetail::Subagent { .. }))
     {
         return crate::managed_dispatch::acp_detail(update, prev);
+    }
+
+    if let Some(orbit_generic) =
+        crate::managed_dispatch::generic_orbit_mcp_detail(title, raw_in, prev, None)
+    {
+        return orbit_generic;
     }
 
     let out_preview = raw_out
@@ -1142,5 +1148,87 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn map_acp_tool_detail_unwraps_split_lazy_mcp_updates_and_preserves_omitted_args() {
+        let start = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "acp_c1",
+                "title": "Run call_mcp_tool",
+                "kind": "execute",
+                "status": "in_progress"
+            }),
+            None,
+        );
+        let done = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "acp_c1",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "orbit",
+                    "ToolName": "create_agent",
+                    "Arguments": {
+                        "provider": "codex",
+                        "title": "ACP Split Codex",
+                        "initial_prompt": "Check generic ACP split"
+                    }
+                },
+                "rawOutput": { "agent_id": "ag_acp_split_1" }
+            }),
+            Some(&start),
+        );
+        assert!(matches!(
+            done,
+            ToolCallDetail::Subagent {
+                child_agent_id: Some(ref cid),
+                ref role,
+                ref prompt_preview,
+                provider: Some(orbit_protocol::ProviderKind::Codex),
+                ..
+            } if cid == "ag_acp_split_1"
+                && role == "ACP Split Codex"
+                && prompt_preview == "Check generic ACP split"
+        ));
+
+        let msg_start = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "acp_c2",
+                "title": "Run call_mcp_tool",
+                "kind": "execute",
+                "status": "in_progress"
+            }),
+            None,
+        );
+        let msg_mid = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "acp_c2",
+                "status": "in_progress",
+                "rawInput": {
+                    "ServerName": "orbit",
+                    "ToolName": "send_agent_prompt",
+                    "Arguments": { "agent_id": "ag_acp_split_1", "prompt": "Follow up ACP" }
+                }
+            }),
+            Some(&msg_start),
+        );
+        let msg_done = map_acp_tool_detail(
+            &json!({
+                "toolCallId": "acp_c2",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "orbit",
+                    "ToolName": "send_agent_prompt"
+                }
+            }),
+            Some(&msg_mid),
+        );
+        assert!(matches!(
+            msg_done,
+            ToolCallDetail::Generic { ref tool_name, ref arguments_json }
+                if tool_name == "mcp__orbit__send_agent_prompt"
+                    && arguments_json.contains("ag_acp_split_1")
+                    && arguments_json.contains("Follow up ACP")
+        ));
     }
 }

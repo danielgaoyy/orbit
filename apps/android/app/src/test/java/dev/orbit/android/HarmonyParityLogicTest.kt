@@ -65,6 +65,7 @@ import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageVisibility
+import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiPermissionCheckpointRef
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostCard
@@ -78,7 +79,9 @@ import uniffi.orbit_ffi_uniffi.FfiProviderSubagentStatus
 import uniffi.orbit_ffi_uniffi.FfiQuotaDepletionForecast
 import uniffi.orbit_ffi_uniffi.FfiQuotaProbeStatus
 import uniffi.orbit_ffi_uniffi.FfiQuotaWindow
+import uniffi.orbit_ffi_uniffi.FfiSessionInsights
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
+import uniffi.orbit_ffi_uniffi.FfiSessionSubagentEntry
 import uniffi.orbit_ffi_uniffi.FfiStageTurn
 import uniffi.orbit_ffi_uniffi.FfiStepDisplayMode
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
@@ -717,6 +720,71 @@ class HarmonyParityLogicTest {
         assertEquals("host-a", provEntry.hostId)
         assertEquals("", provEntry.promptPreview)
         assertEquals(FfiToolStatus.RUNNING, provEntry.status)
+
+        // Archived managed children (in either `archivedAgents` or `agents` with archivedAt)
+        // must NOT reappear via `insights.subagents`, while unknown historical insights stay visible.
+        val archivedSplitChild = makeAgent(
+            "child-archived-split",
+            parentAgentId = "parent-1",
+            archivedAt = "2026-12-05T02:00:00Z",
+        )
+        val hostAWithArchived = hostADetail.copy(archivedAgents = listOf(archivedSplitChild))
+        val stageWithInsights = FfiAgentStage(
+            revision = 2uL,
+            hostId = "host-a",
+            agent = localParent,
+            turns = emptyList(),
+            pendingPermissions = emptyList(),
+            pendingQuestions = emptyList(),
+            sessionTurnDiffs = emptyList(),
+            insights = FfiSessionInsights(
+                subagents = listOf(
+                    FfiSessionSubagentEntry(
+                        id = "call_arch_1",
+                        role = "Archived Inline",
+                        promptPreview = "done",
+                        status = FfiToolStatus.COMPLETED,
+                        childAgentId = "child-archived",
+                        providerSubagentId = null,
+                        lastSeq = 1uL,
+                        hostId = "host-a",
+                    ),
+                    FfiSessionSubagentEntry(
+                        id = "call_arch_2",
+                        role = "Archived Split",
+                        promptPreview = "done",
+                        status = FfiToolStatus.COMPLETED,
+                        childAgentId = "child-archived-split",
+                        providerSubagentId = null,
+                        lastSeq = 2uL,
+                        hostId = null,
+                    ),
+                    FfiSessionSubagentEntry(
+                        id = "call_hist_1",
+                        role = "Historical Codex",
+                        promptPreview = "past run",
+                        status = FfiToolStatus.COMPLETED,
+                        childAgentId = "ag_unknown_historical",
+                        providerSubagentId = null,
+                        lastSeq = 3uL,
+                        hostId = "host-a",
+                    ),
+                ),
+                backgroundTasks = emptyList(),
+                touchedFiles = emptyList(),
+                detectedLocalUrls = emptyList(),
+            ),
+            latestSeq = 3uL,
+        )
+        val uiWithInsights = ui.copy(
+            hostDetail = hostAWithArchived,
+            hostDetailsByHostId = mapOf("host-a" to hostAWithArchived, "host-b" to hostBDetail),
+            agentStage = stageWithInsights,
+        )
+        val resolvedWithInsights = resolveSessionSubagents(uiWithInsights)
+        assertFalse(resolvedWithInsights.any { it.childAgentId == "child-archived" })
+        assertFalse(resolvedWithInsights.any { it.childAgentId == "child-archived-split" })
+        assertTrue(resolvedWithInsights.any { it.childAgentId == "ag_unknown_historical" })
     }
 
     @Test

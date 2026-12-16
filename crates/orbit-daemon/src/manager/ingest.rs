@@ -3267,6 +3267,8 @@ impl AgentOrchestrator {
                     None
                 };
             let ag_status_is_idle = matches!(ag.status, AgentStatus::Idle);
+            let ag_latest_seq = ag.latest_seq;
+            let ag_has_pending_async_work = ag.has_pending_async_work;
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
             if let Some(settled_ev) = session_settled_evt {
                 let _ = self.broadcast_tx.send(settled_ev);
@@ -3375,7 +3377,8 @@ impl AgentOrchestrator {
 
                 // Bounded non-blocking Turn-1 AI auto-naming & semantic summary
                 // (respects `orbit.title_locked = "1"` and `orbit.auto_named = "1"`).
-                if ag_needs_auto_naming && drained_prompt.is_none() && !auto_arch {
+                let auto_archive_hides_session = auto_arch && (!ag_is_subagent || ag_bg);
+                if ag_needs_auto_naming && drained_prompt.is_none() && !auto_archive_hides_session {
                     let mgr_bg = Arc::clone(self);
                     let aid_bg = agent_id.to_string();
                     tokio::spawn(async move {
@@ -3567,34 +3570,71 @@ impl AgentOrchestrator {
             } else if effects.should_check_auto_archive && auto_arch {
                 let mgr = Arc::clone(self);
                 let aid = agent_id.to_string();
-                tokio::spawn(async move {
-                    // Brief delay so finish subscriptions capture the settled snapshot before archive
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    let _ = mgr.archive_agent(&aid).await;
-                    let ws_id_chk = ws_id.clone();
-                    let should_archive_wt = mgr
-                        .with_store(move |s| {
-                            s.get_workspace(&ws_id_chk)
+                let hibernate_only = ag_is_subagent && !ag_bg;
+                let settled_gen = expected_gen;
+                let settled_seq = ag_latest_seq;
+                let has_own_async_work = ag_has_pending_async_work;
+                if !(hibernate_only && has_own_async_work) {
+                    tokio::spawn(async move {
+                        // Brief delay so finish subscriptions capture the settled snapshot first
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        if hibernate_only {
+                            // Interactive child subagents are already hidden from the Sidebar
+                            // (`SessionTier::Subagent`). Reclaim their idle resumable provider
+                            // runtime on completion while keeping `archived_at = None` so their
+                            // settled `Finished`/`Failed` outcome remains inspectable in the
+                            // parent's Overview panel until the user explicitly archives them.
+                            // Revalidate generation, sequence, resumability, and async obligations
+                            // atomically so an immediate follow-up turn is never killed.
+                            let aid_chk = aid.clone();
+                            let ag_now = mgr
+                                .with_store(move |s| s.get_agent(&aid_chk).ok().flatten())
+                                .await
                                 .ok()
-                                .flatten()
-                                .is_some_and(|ws| {
-                                    ws.is_worktree
-                                        && s.list_agents_filtered(
-                                            Some(&ws_id_chk),
-                                            false,
-                                            true,
-                                            None,
-                                        )
-                                        .map(|a| a.is_empty())
-                                        .unwrap_or(false)
-                                })
-                        })
-                        .await
-                        .unwrap_or(false);
-                    if should_archive_wt {
-                        let _ = mgr.archive_workspace(&ws_id).await;
-                    }
-                });
+                                .flatten();
+                            let no_async_obligations = ag_now
+                                .as_ref()
+                                .is_some_and(|a| !mgr.cached_has_pending_async_work(a));
+                            if no_async_obligations
+                                && mgr.are_all_subagents_settled_async(&aid).await
+                            {
+                                let _ = mgr
+                                    .close_idle_runtime_guarded(
+                                        &aid,
+                                        Some(settled_gen),
+                                        Some(settled_seq),
+                                        true,
+                                    )
+                                    .await;
+                            }
+                            return;
+                        }
+                        let _ = mgr.archive_agent(&aid).await;
+                        let ws_id_chk = ws_id.clone();
+                        let should_archive_wt = mgr
+                            .with_store(move |s| {
+                                s.get_workspace(&ws_id_chk)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|ws| {
+                                        ws.is_worktree
+                                            && s.list_agents_filtered(
+                                                Some(&ws_id_chk),
+                                                false,
+                                                true,
+                                                None,
+                                            )
+                                            .map(|a| a.is_empty())
+                                            .unwrap_or(false)
+                                    })
+                            })
+                            .await
+                            .unwrap_or(false);
+                        if should_archive_wt {
+                            let _ = mgr.archive_workspace(&ws_id).await;
+                        }
+                    });
+                }
             }
         }
         Ok(())

@@ -280,4 +280,20 @@ mod tests {
             "orbit skill must not reference retired flat `respond_to_permission` tool name"
         );
     }
+
+    #[test]
+    fn bundled_skills_keep_finished_subagents_unarchived_for_overview_inspection() {
+        for skill in BUNDLED_SKILLS {
+            assert!(
+                !skill.content.contains("auto_archive: true"),
+                "bundled skill `{}` must not tell agents to pass `auto_archive: true` on interactive subagents",
+                skill.id
+            );
+            assert!(
+                skill.content.contains("unarchived") && skill.content.contains("Overview"),
+                "bundled skill `{}` must instruct agents to leave finished subagents unarchived for Overview inspection",
+                skill.id
+            );
+        }
+    }
 }

@@ -2973,3 +2973,14 @@ Client Core 全套 405 通过、1 忽略，所有目标 Clippy 通过。公开�
 | `docs/architecture/client-bridge.md` | `7097a532c6b2ad3dca3ddfa665198cbedafa061c` | 14 | 同连接丢帧后的补页 |
 
 Client Core 406 通过、1 忽略，Clippy、WASM、格式、文档索引与 Desktop、Windows、Mobile guard 通过。测试直接驱动真实丢帧处理函数，未以外网负载模拟慢接收端。
+
+## 接手批次一百五十一 · 复核 Stage 的公共投影类型与导出
+
+沿同一基线复核 Stage 的数据类型、可选字段、旧默认值、分段序列化、折叠和停滞阈值。主 Stage 的整页、增量和头部拼接继续沿公开导出区进入各端，托管子代理身份处理在输出前完成。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 19–390、420–495、769–913 | 基线剩余段，序列化契约、切片与导出 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `1a7d082d4ddf154007c5d7fcf964e00ecad347f2` | 19–390、420–495、788–932 | 当前 DTO 与导出，字段和序列化属性与基线逐项对照 |
+
+本批次只记录审阅。统计覆盖 stage/mod.rs 全部 913 条基线行。功能测试沿用一百五十批记录，整仓复验仍在运行。

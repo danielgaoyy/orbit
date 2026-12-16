@@ -459,9 +459,9 @@ fn provider_subagent_catchup_paginates_resubscribes_and_cleans_on_agent_deleted(
         },
     );
     {
-        let hosts = core.hosts.read().expect("hosts");
+        let mut hosts = core.hosts.write().expect("hosts");
         assert_eq!(
-            collect_provider_subagent_resubscriptions(&hosts[host_id]),
+            collect_provider_subagent_resubscriptions(hosts.get_mut(host_id).expect("host")),
             vec![("ag_p1".into(), "sub_a".into(), 1)]
         );
     }
@@ -823,10 +823,18 @@ fn provider_subagent_reconnect_does_not_skip_unfinished_history_after_live_event
         }
     };
     let resubscribe = || {
-        let hosts = core.hosts.read().expect("hosts");
-        collect_provider_subagent_resubscriptions(&hosts["h_win"])
+        let mut hosts = core.hosts.write().expect("hosts");
+        collect_provider_subagent_resubscriptions(hosts.get_mut("h_win").expect("host"))
     };
     core.open_provider_subagent_timeline("h_win", "ag_win", "child");
+    // The socket can close even before the first page arrives.
+    core.handle_inbound_wire(
+        "h_win",
+        WireMessage::ProviderSubagentTimelineLive {
+            event: Box::new(event(3)),
+        },
+    );
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 0)]);
     let first = orbit_protocol::ProviderSubagentPageCursor {
         since_seq: 0,
         after_seq: 0,
@@ -863,6 +871,14 @@ fn provider_subagent_reconnect_does_not_skip_unfinished_history_after_live_event
         vec![1, 2, 3]
     );
 
+    // Reconnect must pin a nonzero cursor before receiving any page as well.
+    core.handle_inbound_wire(
+        "h_win",
+        WireMessage::ProviderSubagentTimelineLive {
+            event: Box::new(event(5)),
+        },
+    );
+    assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 3)]);
     let edits = orbit_protocol::ProviderSubagentPageCursor {
         since_seq: 3,
         after_seq: 0,

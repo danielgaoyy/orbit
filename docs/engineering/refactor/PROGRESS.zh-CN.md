@@ -2943,3 +2943,19 @@ Client Core 全套 403 通过、1 忽略，Client Core Clippy 及 WASM 编译通
 | `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 601–669 | 单主机 Stage 调用 |
 
 Client Core 全套 405 通过、1 忽略，所有目标 Clippy 通过。公开接口和序列化不变。平台行为仍需对照。
+
+## 接手批次一百四十九 · 在发出订阅前保存起点
+
+在 8b1b758e 将实时序号 3 放在第一页之前，断开时得到 3，预期 0。打开、预热和重连现在共用同一处写锁内起点记录，收到末页才解锁。保留旧守护进程单游标路径和预热命中时的零请求。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `7936bc83df25a74bd0c20b2b9d78d666e1a7640e` | 23–39、41–165、214–226、310–402 | 订阅和分页切换时机 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `ea34921d4ff4d2a0ce9c7b9aa658dc2f3581971d` | 23–39、214–226、327–338、375–388 | 三处起点调用和统一保存 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `c3006ad745aeb9d72077912a06bad5d38a37beb0` | 430–657、802–887、1016–1051 | 已有回放、重连与淘汰用例 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `a0899bb3acf41d946c4b74f17132d58e154a951d` | 459–467、823–901 | 首帧抢先、非零起点与内存压力 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 907–925、1762–1782 | 挂起游标和清理 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 545–628、865–912 | 重连期加锁与发送顺序 |
+| `docs/architecture/client-bridge.md` | `da6a1e06d77844f17d60fc02788984cdf9b2c8ac` | 14 | 补充首个回复前断连的恢复语义 |
+
+16 项定向测试与 Client Core 全目标 Clippy 通过。无新字段和依赖。待核对通道丢帧后的原地恢复。

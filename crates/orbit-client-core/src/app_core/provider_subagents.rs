@@ -21,7 +21,7 @@ pub(super) fn collect_running_provider_subagent_parents(h: &HostMemoryState) -> 
 }
 
 pub(super) fn collect_provider_subagent_resubscriptions(
-    h: &HostMemoryState,
+    h: &mut HostMemoryState,
 ) -> Vec<(String, String, u64)> {
     let mut keys: Vec<(String, String)> = h.subscribed_provider_subagents.keys().cloned().collect();
     if let Some(ref active) = h.active_provider_subagent
@@ -32,7 +32,7 @@ pub(super) fn collect_provider_subagent_resubscriptions(
     keys.sort();
     keys.into_iter()
         .map(|key| {
-            let since_seq = h.provider_subagent_since(&key);
+            let since_seq = h.begin_provider_subagent_catchup(&key);
             (key.0, key.1, since_seq)
         })
         .collect()
@@ -211,19 +211,18 @@ impl HostMemoryState {
         self.provider_subagent_access_order.push_back(key.clone());
     }
 
-    pub(super) fn provider_subagent_since(&self, key: &(String, String)) -> u64 {
-        self.subscribed_provider_subagents
-            .get(key)
-            .copied()
-            .flatten()
-            .or_else(|| {
-                self.provider_subagent_timelines
-                    .get(key)?
-                    .iter()
-                    .map(|e| e.seq)
-                    .max()
-            })
-            .unwrap_or(0)
+    // Pin before sending. Live frames may arrive before the first catchup reply.
+    fn begin_provider_subagent_catchup(&mut self, key: &(String, String)) -> u64 {
+        let restart = self
+            .subscribed_provider_subagents
+            .entry(key.clone())
+            .or_default();
+        *restart.get_or_insert_with(|| {
+            self.provider_subagent_timelines
+                .get(key)
+                .and_then(|events| events.iter().map(|e| e.seq).max())
+                .unwrap_or(0)
+        })
     }
 
     pub(super) fn is_provider_subagent_running(
@@ -332,14 +331,10 @@ impl OrbitAppCore {
             .and_then(|mut g| {
                 let host_state = g.get_mut(host_id)?;
                 host_state.active_provider_subagent = Some(key.clone());
-                host_state
-                    .subscribed_provider_subagents
-                    .entry(key.clone())
-                    .or_default();
                 if host_state.provider_subagent_timelines.contains_key(&key) {
                     host_state.touch_provider_subagent_lru(&key);
                 }
-                Some(host_state.provider_subagent_since(&key))
+                Some(host_state.begin_provider_subagent_catchup(&key))
             })
             .unwrap_or(0);
         self.dispatch_wire_queued(
@@ -383,14 +378,13 @@ impl OrbitAppCore {
             if host_state.session.is_none() {
                 return Some((has_events, None));
             }
-            host_state
-                .subscribed_provider_subagents
-                .entry(key.clone())
-                .or_default();
             if had_entry {
                 host_state.touch_provider_subagent_lru(&key);
             }
-            Some((has_events, Some(host_state.provider_subagent_since(&key))))
+            Some((
+                has_events,
+                Some(host_state.begin_provider_subagent_catchup(&key)),
+            ))
         });
         let Some((has_events, maybe_since)) = decision else {
             return false;

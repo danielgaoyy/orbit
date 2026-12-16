@@ -3120,3 +3120,26 @@ Wasm crate 六项测试通过，全目标严格 Clippy、格式检查、wasm32 �
 | `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `8fa34a3ce50acb2f6ca1df34f4381d1ad09730ab` | 1–222 | 三种读取方法 |
 
 Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式与 diff 检查通过。`stage_cache.rs` 从 1,450 行降为 1,234 行，新增的 222 行模块承载时间线读取。
+
+## 上游增量 · Windows 受管启动与私有目录权限
+
+`12550d5e` 修复了 v0.15.33 Windows 发布冒烟测试中 `orbit daemon up` 等待健康检查超时的问题。安装和启动流程现在批量检查私有文件与目录的权限，移除了阻塞服务接收健康检查请求的重复工作。启动继续读取已有身份，SQLite 在打开数据库前检查父目录与已有文件，在 WAL 初始化后检查随数据库生成的文件。检查服务健康的等待上限从 8 秒增至 20 秒。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-cli/src/cli/daemon_cmd.rs` | `cc20bd13386a6504a4ea7853154b612179c65bf0` | 222 | 前台启动及退出衔接 |
+| `crates/orbit-cli/src/service.rs` | `4087537ca39f3f42efa48b141e5d49505876c487` | 435 | 受管服务健康检查等待时间 |
+| `crates/orbit-cli/src/service/windows.rs` | `d277f0d990e4310727f4e532ba535eab8ad4e826` | 765–767、1426–1428、1551、1576–1632 | 安装和迁移按目录深度处理权限 |
+| `crates/orbit-client-core/src/windows_acl.rs` | `094e92ae6896512fd5efdb22f23d412bf4be036c` | 75–90、101–113、132–241、255、258、260、263–267、360–375、397–398、400–401、453–515 | Windows 客户端私有路径批处理与回归覆盖 |
+| `crates/orbit-daemon/src/mcp.rs` | `c485bdef485f979c2dc6cb0d5ef0280e456138b2` | 180–277 | MCP 凭据读取、初始化与并发收敛 |
+| `crates/orbit-daemon/src/server/auth.rs` | `f727e5ca0e88dca877394d52abefffe3bd21e54d` | 58–68、93–96、138–156、162 | 配对凭据初始化和复用 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `808f50947980ffa3d70663c8932e2b7b831c896d` | 47–49、115、120–123、380–458、567–655、1807–2170 | 启动与配置写入顺序、身份并发初始化、健康检查测试 |
+| `crates/orbit-relay/src/lib.rs` | `180d37abf76ce3e45a4692569e9e895d810e2be4` | 1176 | 保持 Relay 单路径输入 |
+| `crates/orbit-shim/src/lib.rs` | `1bc070f1a9a05d47166c89ae7ef718ea47cbf0a9` | 47–49 | 批量权限 API 导出 |
+| `crates/orbit-shim/src/private.rs` | `cd38473bdc4b6d97e691457831ba1b28a60a82cd` | 60–152、197–311、464–723 | 平台调用、路径编码、执行结果及测试 |
+| `crates/orbit-shim/src/private_acl.ps1` | `95da0972be18346cfb50bbbd9e5de78113c89e93` | 1–129 | 单路径和批量入口、每条路径应用权限的顺序 |
+| `crates/orbit-store/src/lib.rs` | `555530fb8ae6e0f4872bb8453305c76c34fa37dd` | 89–94、303–304、309–312、314–317、320–323、402–503 | 打开数据库时的权限处理及重开回归 |
+| `crates/orbit-store/src/migrations.rs` | `5b5529c08930ed8419a75134b70c229399d7d121` | 175–190、192–208、210–229、233–238、240、243–247 | 父目录、数据库文件与 WAL 等伴随文件的顺序 |
+| `scripts/check-windows-guards.mjs` | `355fe4e977d021faeb887e36be8f064c0de2a409` | 706–720、907–922 | PowerShell 调用约束及脚本自检 |
+
+本地 Windows 规则检查通过。上游 PR #296 的 13 项 CI 全部通过，包含 Windows Rust 测试与 Tauri 构建。此处沿用上游 CI 结果，Windows 设备上的启动耗时尚未实测。

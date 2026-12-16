@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.38] - 2026-12-16
+
+### Changed
+- **Orbit Cloud Sync (Cloudflare Workers + D1) with 1-Click GitHub & Google OAuth**: replaced GitHub Secret Gist / Personal Access Token Cloud Sync with a self-hostable Cloudflare Workers + D1 backend (`services/cloud-sync-worker/`) and 1-click browser sign-in for both **GitHub** (`read:user`, upstream token revoked immediately) and **Google** (`openid email profile` with PKCE `S256`), minting per-device 365-day sliding sessions with unlimited devices across Desktop, iOS, Android, HarmonyOS, and `orbit login` / `orbit sync` CLI while preserving full client-side zero-knowledge AES-256-GCM E2EE vaults, Instant Unlock, optional Manual Passphrase, and `orbit://sync-login?v=2&p=...` Device Links ([#311](https://github.com/danielgaoyy/orbit/pull/311)).
+
+### Fixed
+- **Permanent Fix for Repeated Cloud Sync `401: Bad credentials` Logouts**: eliminated GitHub OAuth App's 10-token-per-user eviction limit across multi-host fleets and mobile clients so devices stay signed in across months without unexpected re-authentication prompts ([#311](https://github.com/danielgaoyy/orbit/pull/311)).
+
+---
+
 ## [0.15.37] - 2026-12-16
 
 ### Added
@@ -289,7 +299,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.38...HEAD
+[0.15.38]: https://github.com/danielgaoyy/orbit/compare/v0.15.37...v0.15.38
+[0.15.37]: https://github.com/danielgaoyy/orbit/compare/v0.15.36...v0.15.37
 [0.15.36]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...v0.15.36
 [0.15.35]: https://github.com/danielgaoyy/orbit/compare/v0.15.34...v0.15.35
 [0.15.16]: https://github.com/danielgaoyy/orbit/compare/v0.15.15...v0.15.16

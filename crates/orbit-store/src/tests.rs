@@ -3412,6 +3412,35 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn deleting_an_agent_clears_its_field_versions_and_preserves_host_order() -> Result<(), StoreError>
+{
+    let store = store_with_tail_agent();
+    let mut other = store.get_agent("ag_tail")?.expect("agent");
+    other.agent_id = "other".into();
+    store.upsert_agent(&other, None)?;
+    let version = |id: &str| -> Result<Option<i64>, StoreError> {
+        Ok(store.read_conn()?.query_row(
+            "SELECT MAX(version) FROM agent_field_versions WHERE agent_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    };
+    store.update_agent_model("other", Some("first"), None)?;
+    let first = version("other")?.expect("first version");
+    store.update_agent_model("ag_tail", Some("second"), Some(true))?;
+    let second = version("ag_tail")?.expect("second version");
+    assert!(second > first);
+    store.archive_agent_soft("ag_tail")?;
+    assert_eq!(version("ag_tail")?, Some(second));
+    store.delete_agent("ag_tail")?;
+    assert_eq!(version("ag_tail")?, None);
+    assert_eq!(version("other")?, Some(first));
+    store.update_agent_model("other", Some("third"), None)?;
+    assert!(version("other")?.expect("third version") > second);
+    Ok(())
+}
+
+#[test]
 fn deleting_an_agent_removes_only_its_provider_timelines() -> Result<(), StoreError> {
     let store = store_with_tail_agent();
     let mut other = store.get_agent("ag_tail")?.expect("parent");

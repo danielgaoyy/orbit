@@ -2576,3 +2576,17 @@ Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。�
 | `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part1.rs` | `e700f3642175870c28d476e3507db268b6ec117a` | 7523–7592 | 注入检查点失败及重试 |
 
 验证通过 Store 138 项单测、全部目标 Clippy 和 Daemon R11 原子重放集成测试，覆盖检查点失败回滚、重试及广播去重。密集原位更新下的跨页补拉仍需对照客户端游标验证。
+
+## 接手批次一百三十六 · 永久删除代理时清理字段版本
+
+代理字段版本按代理和字段建主键，没有级联外键。永久删除时与控制操作在同一事务清理，保留主机级序号。归档和已有库升级均沿用原行为，不批量清理历史记录。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 516–550 | 控制操作和字段版本主键 |
+| `crates/orbit-store/src/workspaces/config.rs` | `cae489655ebb2874479abe8dbab11733c565318c` | 11–52、257–285 | 序号分配、模型和快速模式的本地更新 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `ddf6368893349cbb8b6551eda5bd78190c5b6e03` | 602–663 | 原删除事务 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `1553f13e7801214d31ec820015cdb5316978332d` | 638–649 | 清理该代理的字段版本 |
+| `crates/orbit-store/src/tests.rs` | `75d0eb3c24e0be186a3a32af874aea8149dc3e59` | 3414–3441 | 两个代理的归档、删除和后续写入顺序 |
+
+修复前回归用例在删除后读到 Some(2)，预期 None。修复后 Store 单测 139 项、Store 与整仓全目标 Clippy、格式、文档索引、版本和 Windows 守卫全部通过。整仓运行态测试正在进行。

@@ -640,6 +640,10 @@ impl OrbitStore {
             params![agent_id],
         )?;
         tx.execute(
+            "DELETE FROM agent_field_versions WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
             "DELETE FROM side_question_threads WHERE parent_agent_id = ?1",
             params![agent_id],
         )?;

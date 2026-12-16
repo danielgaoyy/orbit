@@ -1028,116 +1028,15 @@ impl OrbitAppCore {
                     if !state.wants_provider_subagent(&key) {
                         return;
                     }
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    let prev_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
-                    let batch_max_seq = events.iter().map(|e| e.seq).max();
-                    let mut seq_to_idx: HashMap<u64, usize> = list
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, e)| (e.seq, idx))
-                        .collect();
-                    // The index outlives edits to the backing events. Live comparisons can borrow.
-                    let owned_key = |payload: &TimelinePayload| {
-                        payload
-                            .provider_subagent_key()
-                            .map(|(tag, id)| (tag, id.to_owned()))
-                    };
-                    let mut logical_to_idx: HashMap<_, usize> = list
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, e)| owned_key(&e.payload).map(|k| (k, idx)))
-                        .collect();
-                    let mut advanced = false;
-                    let mut inserted_any = false;
-                    for ev in events {
-                        if ev.seq > prev_max_seq {
-                            advanced = true;
-                        }
-                        let lkey = owned_key(&ev.payload);
-                        if let Some(&idx) = seq_to_idx.get(&ev.seq) {
-                            list[idx] = ev;
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                        } else if let Some(ref k) = lkey
-                            && let Some(&idx) = logical_to_idx.get(k)
-                        {
-                            if ev.seq >= list[idx].seq {
-                                seq_to_idx.remove(&list[idx].seq);
-                                seq_to_idx.insert(ev.seq, idx);
-                                if ev.seq > list[idx].seq {
-                                    inserted_any = true;
-                                }
-                                list[idx] = ev;
-                            }
-                        } else {
-                            let idx = list.len();
-                            seq_to_idx.insert(ev.seq, idx);
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                            list.push(ev);
-                            inserted_any = true;
-                        }
-                    }
-                    list.sort_by_key(|e| e.seq);
-                    if has_more
-                        && let Some(page_end) = batch_max_seq
-                        && page_end > 0
-                    {
-                        // A whole page can replace cached rows without growing the timeline.
-                        // Old daemons only understand a single cursor and may repeat a page.
-                        let next = match page {
-                            Some(p) if page_end > p.after_seq => {
-                                Some((p.since_seq, Some(page_end)))
-                            }
-                            None if advanced || inserted_any => Some((page_end, None)),
-                            _ => None,
-                        };
-                        if let Some((since_seq, after_seq)) = next {
-                            if let Some(restart) = state.subscribed_provider_subagents.get_mut(&key)
-                            {
-                                *restart = Some(since_seq);
-                            }
-                            continue_subagent_catchup = Some((key.clone(), since_seq, after_seq));
-                        }
-                    } else if !has_more
-                        && let Some(restart) = state.subscribed_provider_subagents.get_mut(&key)
-                    {
-                        *restart = None;
-                    }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
+                    continue_subagent_catchup = state
+                        .apply_provider_subagent_page(&key, events, has_more, page)
+                        .map(|(since_seq, after_seq)| (key, since_seq, after_seq));
                     notify_host = true;
                 }
                 WireMessage::ProviderSubagentTimelineLive { event } => {
-                    let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
-                    if !state.wants_provider_subagent(&key) {
+                    if !state.apply_provider_subagent_live(*event) {
                         return;
                     }
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
-                        *slot = *event;
-                    } else if let Some(k) = event.payload.provider_subagent_key()
-                        && let Some(slot) = list
-                            .iter_mut()
-                            .find(|e| e.payload.provider_subagent_key() == Some(k))
-                    {
-                        if event.seq >= slot.seq {
-                            *slot = *event;
-                            list.sort_by_key(|e| e.seq);
-                        }
-                    } else {
-                        list.push(*event);
-                    }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
                     notify_host = true;
                 }
                 WireMessage::RewindPreviewResult {

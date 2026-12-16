@@ -45,6 +45,123 @@ impl HostMemoryState {
             || self.subscribed_provider_subagents.contains_key(key)
     }
 
+    pub(super) fn apply_provider_subagent_page(
+        &mut self,
+        key: &(String, String),
+        events: Vec<ProviderSubagentEvent>,
+        has_more: bool,
+        page: Option<orbit_protocol::ProviderSubagentPageCursor>,
+    ) -> Option<(u64, Option<u64>)> {
+        let list = self
+            .provider_subagent_timelines
+            .entry(key.clone())
+            .or_default();
+        let prev_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
+        let batch_max_seq = events.iter().map(|e| e.seq).max();
+        let mut seq_to_idx: HashMap<u64, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.seq, idx))
+            .collect();
+        // The index outlives edits to the backing events. Live comparisons can borrow.
+        let owned_key = |payload: &TimelinePayload| {
+            payload
+                .provider_subagent_key()
+                .map(|(tag, id)| (tag, id.to_owned()))
+        };
+        let mut logical_to_idx: HashMap<_, usize> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| owned_key(&e.payload).map(|k| (k, idx)))
+            .collect();
+        let mut advanced = false;
+        let mut inserted_any = false;
+        for ev in events {
+            if ev.seq > prev_max_seq {
+                advanced = true;
+            }
+            let lkey = owned_key(&ev.payload);
+            if let Some(&idx) = seq_to_idx.get(&ev.seq) {
+                list[idx] = ev;
+                if let Some(k) = lkey {
+                    logical_to_idx.insert(k, idx);
+                }
+            } else if let Some(ref k) = lkey
+                && let Some(&idx) = logical_to_idx.get(k)
+            {
+                if ev.seq >= list[idx].seq {
+                    seq_to_idx.remove(&list[idx].seq);
+                    seq_to_idx.insert(ev.seq, idx);
+                    if ev.seq > list[idx].seq {
+                        inserted_any = true;
+                    }
+                    list[idx] = ev;
+                }
+            } else {
+                let idx = list.len();
+                seq_to_idx.insert(ev.seq, idx);
+                if let Some(k) = lkey {
+                    logical_to_idx.insert(k, idx);
+                }
+                list.push(ev);
+                inserted_any = true;
+            }
+        }
+        list.sort_by_key(|e| e.seq);
+        let mut continuation = None;
+        if has_more
+            && let Some(page_end) = batch_max_seq
+            && page_end > 0
+        {
+            // A whole page can replace cached rows without growing the timeline.
+            // Old daemons only understand a single cursor and may repeat a page.
+            let next = match page {
+                Some(p) if page_end > p.after_seq => Some((p.since_seq, Some(page_end))),
+                None if advanced || inserted_any => Some((page_end, None)),
+                _ => None,
+            };
+            if let Some((since_seq, after_seq)) = next {
+                if let Some(restart) = self.subscribed_provider_subagents.get_mut(key) {
+                    *restart = Some(since_seq);
+                }
+                continuation = Some((since_seq, after_seq));
+            }
+        } else if !has_more && let Some(restart) = self.subscribed_provider_subagents.get_mut(key) {
+            *restart = None;
+        }
+        self.touch_provider_subagent_lru(key);
+        self.enforce_provider_subagent_timeline_bounds(Some(key));
+        continuation
+    }
+
+    pub(super) fn apply_provider_subagent_live(&mut self, event: ProviderSubagentEvent) -> bool {
+        let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
+        if !self.wants_provider_subagent(&key) {
+            return false;
+        }
+        let list = self
+            .provider_subagent_timelines
+            .entry(key.clone())
+            .or_default();
+        if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
+            *slot = event;
+        } else if let Some(k) = event.payload.provider_subagent_key()
+            && let Some(slot) = list
+                .iter_mut()
+                .find(|e| e.payload.provider_subagent_key() == Some(k))
+        {
+            if event.seq >= slot.seq {
+                *slot = event;
+                list.sort_by_key(|e| e.seq);
+            }
+        } else {
+            list.push(event);
+        }
+        self.touch_provider_subagent_lru(&key);
+        self.enforce_provider_subagent_timeline_bounds(Some(&key));
+        true
+    }
+
     pub(super) fn prune_provider_subagent_history(&mut self) {
         let active_parent = |parent: &str| {
             self.agents.get(parent).is_some_and(|agent| {

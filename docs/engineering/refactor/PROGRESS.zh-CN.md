@@ -2905,3 +2905,24 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `docs/architecture/client-bridge.md` | `00e142795e3800e948c31653ba7ff5c8664cf22d` | 14 | 重连行为 |
 
 原行为在测试中送出两条重复订阅，其中一条带有断线前的分页位置。修复后 Client Core 16 项定向测试及全目标 Clippy 通过。前一提交 `4b2ae414` 的 Linux 整仓测试 2,017 通过、10 忽略，整仓 Clippy 和 doctor 通过。
+
+## 接手批次一百四十七 · 归拢子代理历史与实时消息合并
+
+将原生子代理分页、实时更新、订阅状态和缓存放在同一模块。入站分发保留连接代际过滤、通知和锁外续页发送。审阅相邻的跨主机托管子代理谱系、SQLite 迁移和 Daemon 提交路径。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `f06e199b482aabdb8523ca15d0582e07c3d27b48` | 960–1142、2942–2955 | 描述更新、分页、实时合并、锁外续页 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 1019–1041、2841–2854 | 按主机进入合并并发送续页 |
+| `crates/orbit-client-core/src/app_core/provider_subagents.rs` | `7936bc83df25a74bd0c20b2b9d78d666e1a7640e` | 41–165 | 合并、去重、游标和 LRU |
+| `crates/orbit-client-core/src/subagents.rs` | `d6856f65c8ef703a66edeb9106c0cf655a16eaf3` | 1–657 | 谱系、排序、环和深度限制、跨端头像一致性 |
+| `crates/orbit-client-core/src/stage/mod.rs` | `cafa5b1e6688f4d1a179d10f752688fb80ae2536` | 496–768 | 匹配派发工具调用与托管子代理投影 |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 297–317、630–662、744–792 | 描述缓存、Stage 谱系、待办状态投影 |
+| `crates/orbit-store/src/orchestration/provider_subagents.rs` | `a808a9933f400f812e0f294321b77ae289ea96c7` | 1–295 | 描述录入、回放检查点、失败启动和运行结束 |
+| `crates/orbit-store/src/orchestration/provider_subagents/events.rs` | `c9074ed7179d6a02c51c43b71c2076dfd13e1492` | 1–543 | 写入、原位合并、旧库和分页查询 |
+| `crates/orbit-store/src/orchestration/provider_subagents/tests.rs` | `1dd93d07b7222b1731b94522e657aa8443a93eda` | 1–591 | 失败启动、父代理隔离、重试和补页 |
+| `crates/orbit-store/src/orchestration/schema.rs` | `f03679cfc7bd92d8a82c813beb7a2f300331feb8` | 142–210 | 表、索引和旧库迁移 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 1388–1483 | 事务提交后才发送实时事件，严格回放路径传播错误 |
+| `crates/orbit-daemon/src/server/rpc_fleet.rs` | `0aebbd81d2de5283c82055e9d5c6b9f73717371a` | 735–765 | 按父代理与子代理订阅并读一页 |
+
+Client Core 全套 403 通过、1 忽略，Client Core Clippy 及 WASM 编译通过。记录待复验的相邻边界为跨主机同名代理投影，以及推送排队期间收到同序号的更新。

@@ -70,7 +70,7 @@ orbit relay up --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
 orbit use-relay <YOUR_RELAY_HOST>:7878
 ```
 
-Or synchronize your encrypted host directory and mesh topology across all devices via zero-knowledge GitHub Secret Gist Cloud Sync:
+Or synchronize your encrypted host directory and mesh topology across all devices via zero-knowledge Orbit Cloud Sync (1-click GitHub or Google sign-in):
 
 ```bash
 orbit login --mesh

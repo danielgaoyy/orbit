@@ -32,6 +32,7 @@ import {
   ClientUiPreferencesDto,
   CliHarnessStatusDto,
   CliHarnessUpdateReportDto,
+  CloudAuthFlowStartDto,
   CloudSyncResultDto,
   CloudSyncStatusDto,
   ComposePromptRequestDto,
@@ -74,8 +75,6 @@ import {
   GitReviewDto,
   GitStashEntryDto,
   GitStatusSnapshotDto,
-  GithubDeviceFlowPollDto,
-  GithubDeviceFlowStartDto,
   GoalRunRecordDto,
   GuardianPolicyConfigDto,
   HighlightWorkspaceCodeRequestDto,
@@ -1288,8 +1287,8 @@ export class OrbitHarmonyStore {
   public set cloudSyncBusy(val: boolean) { this.cloudSyncStore.cloudSyncBusy = val; }
   public get deviceLinkUri(): string { return this.cloudSyncStore.deviceLinkUri; }
   public set deviceLinkUri(val: string) { this.cloudSyncStore.deviceLinkUri = val; }
-  public get githubDeviceFlow(): GithubDeviceFlowStartDto | null { return this.cloudSyncStore.githubDeviceFlow; }
-  public set githubDeviceFlow(val: GithubDeviceFlowStartDto | null) { this.cloudSyncStore.githubDeviceFlow = val; }
+  public get cloudAuthFlow(): CloudAuthFlowStartDto | null { return this.cloudSyncStore.cloudAuthFlow; }
+  public set cloudAuthFlow(val: CloudAuthFlowStartDto | null) { this.cloudSyncStore.cloudAuthFlow = val; }
   public get pushToken(): string { return this.cloudSyncStore.pushToken; }
   public set pushToken(val: string) { this.cloudSyncStore.pushToken = val; }
   public get pushStatusMessage(): string { return this.cloudSyncStore.pushStatusMessage; }
@@ -12580,7 +12579,7 @@ export class OrbitHarmonyStore {
     }
   }
 
-  // 6. Cloud Sync (GitHub Gist E2EE) & 7. Push Kit (delegated to OrbitCloudSyncAndPushStore)
+  // 6. Cloud Sync (Orbit Cloud Sync E2EE) & 7. Push Kit (delegated to OrbitCloudSyncAndPushStore)
 
   public refreshCloudSyncStatus(): void {
     this.cloudSyncStore.refreshCloudSyncStatus();
@@ -12590,8 +12589,8 @@ export class OrbitHarmonyStore {
     return this.cloudSyncStore.generateCloudSyncPassphrase();
   }
 
-  public async cloudSyncLoginWithToken(token: string): Promise<boolean> {
-    return await this.cloudSyncStore.cloudSyncLoginWithToken(token);
+  public cloudSyncSetServerUrl(serverUrl: string | null): boolean {
+    return this.cloudSyncStore.cloudSyncSetServerUrl(serverUrl);
   }
 
   public async cloudSyncUnlockWithPassphrase(passphrase: string): Promise<boolean> {
@@ -14198,12 +14197,19 @@ export class OrbitHarmonyStore {
     return await this.cloudSyncStore.setCloudSyncUnlockMode(passphrase);
   }
 
-  public async startGithubDeviceFlow(): Promise<void> {
-    await this.cloudSyncStore.startGithubDeviceFlow();
+  public async startCloudAuthFlow(
+    provider: string,
+    serverUrlOverride: string | null = null
+  ): Promise<CloudAuthFlowStartDto | null> {
+    return await this.cloudSyncStore.startCloudAuthFlow(provider, serverUrlOverride);
   }
 
-  public async pollGithubDeviceFlow(): Promise<string> {
-    return await this.cloudSyncStore.pollGithubDeviceFlow();
+  public async pollCloudAuthFlow(serverUrlOverride: string | null = null): Promise<string> {
+    return await this.cloudSyncStore.pollCloudAuthFlow(serverUrlOverride);
+  }
+
+  public cancelCloudAuthFlow(): void {
+    this.cloudSyncStore.cancelCloudAuthFlow();
   }
 
   public async upgradeHostDaemon(hostId: string): Promise<void> {

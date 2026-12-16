@@ -8,7 +8,8 @@ use orbit_client_core::app_core::{
     ClientProjectView, FleetOverviewView, HostCardView, HostDetailView,
 };
 use orbit_client_core::cloud_sync::{
-    CloudSyncDevicePollView, CloudSyncResultView, CloudSyncStatusView, GitHubDeviceFlowStartView,
+    CloudAuthFlowStartView, CloudAuthProvider, CloudSyncDevicePollView, CloudSyncResultView,
+    CloudSyncStatusView,
 };
 use orbit_client_core::contract::FleetSidebarRequest;
 use orbit_client_core::desktop_ops::{
@@ -101,16 +102,14 @@ core_blocking_try! {
         => |c| c.seed_ui_preferences_if_unset(patch);
     reorder_pinned_agents(ordered_keys: Vec<String>) -> Vec<String>
         => |c| c.reorder_pinned_agents(ordered_keys);
-    cloud_sync_set_github_client_id(client_id: Option<String>) -> CloudSyncStatusView
-        => |c| c.cloud_sync_set_github_client_id(client_id);
+    cloud_sync_set_server_url(server_url: Option<String>) -> CloudSyncStatusView
+        => |c| c.cloud_sync_set_server_url(server_url);
     cloud_sync_set_auto_sync(enabled: bool) -> CloudSyncStatusView
         => |c| c.cloud_sync_set_auto_sync(enabled);
-    cloud_sync_start_github_device_flow(client_id_override: Option<String>) -> GitHubDeviceFlowStartView
-        => |c| c.cloud_sync_start_github_device_flow(client_id_override);
-    cloud_sync_poll_github_device_flow(device_code: String, client_id_override: Option<String>) -> CloudSyncDevicePollView
-        => |c| c.cloud_sync_poll_github_device_flow(&device_code, client_id_override);
-    cloud_sync_login_with_token(token: String) -> CloudSyncStatusView
-        => |c| c.cloud_sync_login_with_token(&token);
+    cloud_sync_start_auth_flow(provider: CloudAuthProvider, server_url_override: Option<String>) -> CloudAuthFlowStartView
+        => |c| c.cloud_sync_start_auth_flow(provider, server_url_override);
+    cloud_sync_poll_auth_flow(flow_id: String, poll_secret: String, server_url_override: Option<String>) -> CloudSyncDevicePollView
+        => |c| c.cloud_sync_poll_auth_flow(&flow_id, &poll_secret, server_url_override);
     cloud_sync_unlock_with_passphrase(passphrase: String) -> CloudSyncResultView
         => |c| c.cloud_sync_unlock_with_passphrase(&passphrase);
     cloud_sync_now() -> CloudSyncResultView => |c| c.cloud_sync_now();

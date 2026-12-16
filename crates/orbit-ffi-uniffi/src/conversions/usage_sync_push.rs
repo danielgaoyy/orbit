@@ -1,7 +1,7 @@
 use orbit_client_core::app_core::{PushDevicesSnapshotView, RegisterPushDeviceRequest};
 use orbit_client_core::cloud_sync::{
-    CloudSyncDevicePollStatus, CloudSyncDevicePollView, CloudSyncResultView, CloudSyncState,
-    CloudSyncStatusView, GitHubDeviceFlowStartView,
+    CloudAuthFlowStartView, CloudAuthProvider, CloudSyncDevicePollStatus, CloudSyncDevicePollView,
+    CloudSyncResultView, CloudSyncState, CloudSyncStatusView,
 };
 use orbit_protocol::{PushDeviceRecord, PushPlatform, PushPreferences};
 
@@ -51,24 +51,24 @@ ffi_from_struct!(PushPreferences => FfiPushPreferences {
     quiet_start_hour, quiet_end_hour, push_gateway_url, has_gateway_auth_token
 });
 ffi_from_struct!(PushDevicesSnapshotView => FfiPushDevicesSnapshot { vec devices, preferences });
+ffi_bi_enum!(CloudAuthProvider <=> FfiCloudAuthProvider { Github, Google });
 ffi_from_enum!(CloudSyncState => FfiCloudSyncState { SignedOut, Locked, Ready, Syncing, Error });
 ffi_from_enum!(CloudSyncDevicePollStatus => FfiCloudSyncDevicePollStatus {
     Pending, SlowDown, Authorized, Expired, Denied
 });
 ffi_from_struct!(CloudSyncStatusView => FfiCloudSyncStatus {
-    state, provider, github_oauth_configured, github_client_id_override, account_login,
-    account_name, account_avatar_url, gist_id, gist_html_url, remote_vault_exists,
-    auto_sync_enabled, instant_unlock_enabled, last_synced_at_ms, last_vault_revision,
-    synced_host_count, synced_project_count, last_error
+    state, provider, server_configured, server_url_override, effective_server_url,
+    auth_provider, account_id, account_login, account_name, account_avatar_url,
+    remote_vault_exists, auto_sync_enabled, instant_unlock_enabled, last_synced_at_ms,
+    last_vault_revision, synced_host_count, synced_project_count, last_error
 });
-ffi_from_struct!(GitHubDeviceFlowStartView => FfiGitHubDeviceFlowStart {
-    device_code, user_code, verification_uri, expires_in_secs, interval_secs
+ffi_from_struct!(CloudAuthFlowStartView => FfiCloudAuthFlowStart {
+    flow_id, poll_secret, provider, authorize_url, expires_in_secs, interval_secs
 });
 ffi_from_struct!(CloudSyncDevicePollView => FfiCloudSyncDevicePoll {
     status, interval_secs, error, opt sync_status
 });
 ffi_from_struct!(CloudSyncResultView => FfiCloudSyncResult {
     hosts_added, hosts_updated, hosts_removed, projects_added, projects_updated,
-    projects_removed, preferences_updated, pushed_remote, vault_revision,
-    synced_at_ms, gist_html_url
+    projects_removed, preferences_updated, pushed_remote, vault_revision, synced_at_ms
 });

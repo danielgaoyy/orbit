@@ -749,10 +749,20 @@
     "zh-CN": "强制手动输入口令",
     "ja": "手動パスフレーズを必須にする"
   },
+  "sync_cloud_account_title": {
+    "en": "Sign in to Orbit Cloud Sync",
+    "zh-CN": "登录 Orbit 云同步",
+    "ja": "Orbit クラウド同期にサインイン"
+  },
   "sync_github_device_flow": {
-    "en": "Sign in with GitHub",
+    "en": "Continue with GitHub",
     "zh-CN": "使用 GitHub 登录",
-    "ja": "GitHub でサインイン"
+    "ja": "GitHub で続ける"
+  },
+  "sync_google_signin": {
+    "en": "Continue with Google",
+    "zh-CN": "使用 Google 登录",
+    "ja": "Google で続ける"
   },
   "push_title": {
     "en": "Push Kit & Notifications",
@@ -3205,9 +3215,9 @@
     "ja": "解除する"
   },
   "settings_sync_disconnect_message": {
-    "en": "Your encrypted GitHub Gist vault remains intact, and local hosts are preserved.",
-    "zh-CN": "您在 GitHub Gist 上的加密库与本地主机配置均会完整保留。",
-    "ja": "暗号化された GitHub Gist ボールトとローカルのホスト設定はそのまま保持されます。"
+    "en": "Your encrypted cloud vault remains intact on other devices, and local hosts are preserved.",
+    "zh-CN": "您其他设备上的加密云同步配置与本地主机均会完整保留。",
+    "ja": "暗号化されたクラウド保管庫とローカルのホスト設定はそのまま保持されます。"
   },
   "settings_sync_disconnect_title": {
     "en": "Disconnect Cloud Sync?",
@@ -3240,9 +3250,9 @@
     "ja": "生成"
   },
   "settings_sync_link_uri_placeholder": {
-    "en": "orbit://link/…",
-    "zh-CN": "orbit://link/…",
-    "ja": "orbit://link/…"
+    "en": "orbit://sync-login?v=2&p=…",
+    "zh-CN": "orbit://sync-login?v=2&p=…",
+    "ja": "orbit://sync-login?v=2&p=…"
   },
   "settings_sync_locked": {
     "en": "Locked",
@@ -3303,6 +3313,36 @@
     "en": "Unlocking…",
     "zh-CN": "正在解锁…",
     "ja": "ロック解除中…"
+  },
+  "settings_sync_waiting_browser": {
+    "en": "Finish signing in in your browser, then tap Verify Sign-In to connect.",
+    "zh-CN": "请在刚打开的浏览器页面中完成登录授权，完成后点击下方「验证登录」。",
+    "ja": "ブラウザでサインインを完了してから「サインインを確認」をタップしてください。"
+  },
+  "settings_sync_reopen_browser": {
+    "en": "Reopen Browser",
+    "zh-CN": "重新打开浏览器",
+    "ja": "ブラウザを再度開く"
+  },
+  "settings_sync_server_url_title": {
+    "en": "Sync Server URL",
+    "zh-CN": "同步服务器地址",
+    "ja": "同期サーバー URL"
+  },
+  "settings_sync_server_url_desc": {
+    "en": "Enter your Orbit Cloud Sync Worker URL (e.g. https://orbit-cloud-sync.your-name.workers.dev).",
+    "zh-CN": "输入您的 Orbit 云同步 Worker 地址（例如 https://orbit-cloud-sync.your-name.workers.dev）。",
+    "ja": "Orbit Cloud Sync Worker の URL を入力してください（例: https://orbit-cloud-sync.your-name.workers.dev）。"
+  },
+  "settings_sync_server_url_placeholder": {
+    "en": "https://orbit-cloud-sync.your-name.workers.dev",
+    "zh-CN": "https://orbit-cloud-sync.your-name.workers.dev",
+    "ja": "https://orbit-cloud-sync.your-name.workers.dev"
+  },
+  "settings_sync_server_url_input_a11y": {
+    "en": "Orbit Cloud Sync server URL",
+    "zh-CN": "Orbit 云同步服务器地址",
+    "ja": "Orbit クラウド同期サーバー URL"
   },
   "settings_sync_verify_signin": {
     "en": "Verify Sign-In",

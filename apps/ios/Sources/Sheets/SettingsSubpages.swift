@@ -1115,9 +1115,7 @@ struct OrbitSettingsCloudSyncPage: View {
     let focusKey: String?
 
     @Environment(\.orbitPalette) private var palette
-    @State private var cloudClientIdInput = ""
-    @State private var cloudTokenInput = ""
-    @State private var cloudUseTokenFallback = false
+    @State private var cloudServerUrlInput = ""
     @State private var cloudPassphraseInput = ""
     @State private var cloudConfirmPassphraseInput = ""
     @State private var cloudGeneratedKey: String? = nil
@@ -1126,24 +1124,35 @@ struct OrbitSettingsCloudSyncPage: View {
 
     private static let cardInsets = EdgeInsets(top: OrbitSpacing.lg, leading: OrbitSpacing.lg, bottom: OrbitSpacing.lg, trailing: OrbitSpacing.lg)
 
+    private func formatAccountHandle(_ status: FfiCloudSyncStatus) -> String {
+        if let login = status.accountLogin?.trimmingCharacters(in: .whitespacesAndNewlines), !login.isEmpty {
+            if status.authProvider == "github", !login.contains("@") {
+                return "@\(login)"
+            }
+            return login
+        }
+        return status.accountName ?? "Orbit Cloud"
+    }
+
     var body: some View {
         let status = store.cloudSyncStatus
         let state = status?.state ?? .signedOut
-        let oauthReady = status?.githubOauthConfigured ?? false
+        let serverConfigured = status?.serverConfigured ?? false
         let combinedError = store.cloudSyncError ?? status?.lastError
         let isAuthError = state == .error || (combinedError.map {
             let low = $0.lowercased()
             return low.contains("401") || low.contains("bad credentials") || low.contains("expired") || low.contains("revoked")
         } ?? false)
         let badge = statusBadgeInfo(state: state, isAuthError: isAuthError)
+        let reauthProvider: FfiCloudAuthProvider = (status?.authProvider == "google") ? .google : .github
 
         List {
             Section {
                 VStack(alignment: .leading, spacing: OrbitSpacing.md) {
-                    if let flow = store.cloudSyncDeviceFlow {
-                        deviceFlowContent(flow)
+                    if let flow = store.cloudSyncAuthFlow {
+                        authFlowContent(flow)
                     } else if state == .signedOut {
-                        signedOutContent(oauthReady: oauthReady)
+                        signedOutContent(serverConfigured: serverConfigured)
                     } else if state == .locked, let status {
                         lockedContent(status)
                     } else if let status {
@@ -1156,10 +1165,11 @@ struct OrbitSettingsCloudSyncPage: View {
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.danger)
 
-                            if (isAuthError || state == .error) && store.cloudSyncDeviceFlow == nil {
+                            if (isAuthError || state == .error) && store.cloudSyncAuthFlow == nil {
                                 Button {
-                                    store.startGithubCloudLogin(
-                                        clientIdOverride: cloudClientIdInput.isEmpty ? nil : cloudClientIdInput
+                                    store.startCloudLogin(
+                                        provider: reauthProvider,
+                                        serverUrlOverride: cloudServerUrlInput.isEmpty ? nil : cloudServerUrlInput
                                     )
                                 } label: {
                                     HStack(spacing: 6) {
@@ -1171,7 +1181,7 @@ struct OrbitSettingsCloudSyncPage: View {
                                                 .font(OrbitTypography.iconSmall)
                                                 .accessibilityHidden(true)
                                         }
-                                        Text(OrbitL10n.tr("Sign In Again with GitHub"))
+                                        Text(OrbitL10n.tr("Sign In Again"))
                                             .font(OrbitTypography.meta(.semibold))
                                     }
                                     .foregroundStyle(palette.onPrimary)
@@ -1188,7 +1198,7 @@ struct OrbitSettingsCloudSyncPage: View {
                 .orbitSubpageRowSurface(palette, focusKey: "cloud_sync", activeFocusKey: focusKey, insets: Self.cardInsets)
             } header: {
                 OrbitSubpageSectionHeader(
-                    title: OrbitL10n.tr("GitHub E2EE Vault"),
+                    title: OrbitL10n.tr("Orbit Cloud Vault"),
                     trailingBadgeText: badge?.text,
                     trailingBadgeColor: badge?.color
                 )
@@ -1207,6 +1217,9 @@ struct OrbitSettingsCloudSyncPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             store.refreshCloudSyncStatus()
+            if cloudServerUrlInput.isEmpty, let overrideUrl = store.cloudSyncStatus?.serverUrlOverride {
+                cloudServerUrlInput = overrideUrl
+            }
         }
         .onChange(of: store.cloudSyncStatus?.state) { nextState in
             if nextState == .ready {
@@ -1249,46 +1262,28 @@ struct OrbitSettingsCloudSyncPage: View {
         return nil
     }
 
-    private func deviceFlowContent(_ flow: FfiGitHubDeviceFlowStart) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            Text(OrbitL10n.tr("Enter this code on GitHub"))
-                .font(OrbitTypography.subhead(.semibold))
-                .foregroundStyle(palette.fgPrimary)
-
-            HStack {
-                Text(flow.userCode)
-                    .font(.system(.title3, design: .monospaced).weight(.bold))
-                    .monospacedDigit()
+    private func authFlowContent(_ flow: FfiCloudAuthFlowStart) -> some View {
+        let providerLabel = flow.provider == .google ? "Google" : "GitHub"
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: OrbitSpacing.sm) {
+                OrbitSpinnerRingView(color: palette.fgPrimary, size: 14)
+                    .accessibilityHidden(true)
+                Text(OrbitL10n.fmt("Waiting for %@ sign-in…", providerLabel))
+                    .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
-                Spacer()
-                Button {
-                    UIPasteboard.general.string = flow.userCode
-                    OrbitHaptics.trigger(.selection)
-                    store.showToast(OrbitL10n.tr("Code copied"))
-                } label: {
-                    Text(OrbitL10n.tr("Copy"))
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.accentSky)
-                        .padding(.horizontal, OrbitSpacing.xs)
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .trailing)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(OrbitL10n.tr("Copy code"))
             }
-            .padding(.horizontal, OrbitSpacing.md)
-            .padding(.vertical, OrbitSpacing.xs)
-            .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            Text(OrbitL10n.tr("Finish signing in in your browser. Orbit will connect automatically once approved."))
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.fgSecondary)
 
             HStack(spacing: OrbitSpacing.sm) {
                 Button {
-                    UIPasteboard.general.string = flow.userCode
-                    if let url = URL(string: flow.verificationUri) {
-                        // OAuth Device Flow intentionally opens in system browser.
+                    if let url = URL(string: flow.authorizeUrl) {
                         UIApplication.shared.open(url)
                     }
                 } label: {
-                    Text(OrbitL10n.tr("Copy & Open GitHub"))
+                    Text(OrbitL10n.tr("Reopen Browser"))
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.onPrimary)
                         .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
@@ -1298,7 +1293,7 @@ struct OrbitSettingsCloudSyncPage: View {
                 .buttonStyle(.borderless)
 
                 Button {
-                    store.cancelGithubCloudLogin()
+                    store.cancelCloudLogin()
                 } label: {
                     Text(OrbitL10n.tr("Cancel"))
                         .font(OrbitTypography.subhead(.medium))
@@ -1313,48 +1308,14 @@ struct OrbitSettingsCloudSyncPage: View {
     }
 
     @ViewBuilder
-    private func signedOutContent(oauthReady: Bool) -> some View {
-        Text(OrbitL10n.tr("Sync paired hosts & projects across devices via your own encrypted GitHub Secret Gist (gist scope only, zero Orbit servers)."))
+    private func signedOutContent(serverConfigured: Bool) -> some View {
+        Text(OrbitL10n.tr("Sync paired hosts, projects, and preferences across all your devices with end-to-end encryption. Sign in once with GitHub or Google — no manual tokens or device limits."))
             .font(OrbitTypography.meta(.regular))
             .foregroundStyle(palette.fgSecondary)
 
-        if !cloudUseTokenFallback {
-            if !oauthReady {
-                TextField(OrbitL10n.tr("GitHub OAuth Client ID (Ov23li...)"), text: $cloudClientIdInput)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(OrbitTypography.code(.regular))
-                    .foregroundStyle(palette.fgPrimary)
-                    .padding(.horizontal, OrbitSpacing.md)
-                    .frame(minHeight: OrbitSpacing.hitTarget)
-                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            Button {
-                store.startGithubCloudLogin(
-                    clientIdOverride: cloudClientIdInput.isEmpty ? nil : cloudClientIdInput
-                )
-            } label: {
-                HStack(spacing: 6) {
-                    if store.cloudSyncBusy {
-                        OrbitSpinnerRingView(color: palette.onPrimary, size: 13)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: "icloud.and.arrow.down")
-                            .font(OrbitTypography.iconSmall)
-                            .accessibilityHidden(true)
-                    }
-                    Text(OrbitL10n.tr("Sign in with GitHub"))
-                        .font(OrbitTypography.subhead(.semibold))
-                }
-                .foregroundStyle(palette.onPrimary)
-                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .disabled(store.cloudSyncBusy)
-        } else {
-            SecureField(OrbitL10n.tr("GitHub Token (gist scope)"), text: $cloudTokenInput)
+        if !serverConfigured {
+            TextField(OrbitL10n.tr("Orbit Cloud Sync URL (https://…workers.dev)"), text: $cloudServerUrlInput)
+                .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .font(OrbitTypography.code(.regular))
@@ -1362,51 +1323,61 @@ struct OrbitSettingsCloudSyncPage: View {
                 .padding(.horizontal, OrbitSpacing.md)
                 .frame(minHeight: OrbitSpacing.hitTarget)
                 .background(palette.recessed, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-            HStack(spacing: OrbitSpacing.sm) {
-                Button {
-                    store.loginCloudSyncWithToken(cloudTokenInput)
-                    cloudTokenInput = ""
-                } label: {
-                    Text(store.cloudSyncBusy ? OrbitL10n.tr("Verifying…") : OrbitL10n.tr("Continue with Token"))
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.onPrimary)
-                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                        .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .disabled(store.cloudSyncBusy)
-
-                Button {
-                    if let url = URL(string: "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync") {
-                        OrbitExternalLinkRouter.open(url)
-                    }
-                } label: {
-                    Text(OrbitL10n.tr("Create Token"))
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.accentSky)
-                        .padding(.horizontal, OrbitSpacing.xs)
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-            }
         }
+
+        let canStartLogin = serverConfigured || !cloudServerUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         Button {
-            cloudUseTokenFallback.toggle()
-            store.cloudSyncError = nil
+            store.startCloudLogin(
+                provider: .github,
+                serverUrlOverride: cloudServerUrlInput.isEmpty ? nil : cloudServerUrlInput
+            )
         } label: {
-            Text(cloudUseTokenFallback
-                ? OrbitL10n.tr("Use GitHub OAuth Device Login instead")
-                : OrbitL10n.tr("Or sign in with a Personal Access Token (gist)"))
-                .font(OrbitTypography.meta(.medium))
-                .foregroundStyle(palette.fgMuted)
-                .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget, alignment: .leading)
-                .contentShape(Rectangle())
+            HStack(spacing: 6) {
+                if store.cloudSyncBusy {
+                    OrbitSpinnerRingView(color: palette.onPrimary, size: 13)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(OrbitTypography.iconSmall)
+                        .accessibilityHidden(true)
+                }
+                Text(OrbitL10n.tr("Continue with GitHub"))
+                    .font(OrbitTypography.subhead(.semibold))
+            }
+            .foregroundStyle(palette.onPrimary)
+            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+            .background(palette.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .disabled(store.cloudSyncBusy || !canStartLogin)
+
+        Button {
+            store.startCloudLogin(
+                provider: .google,
+                serverUrlOverride: cloudServerUrlInput.isEmpty ? nil : cloudServerUrlInput
+            )
+        } label: {
+            HStack(spacing: 6) {
+                if store.cloudSyncBusy {
+                    OrbitSpinnerRingView(color: palette.fgPrimary, size: 13)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "globe")
+                        .font(OrbitTypography.iconSmall)
+                        .accessibilityHidden(true)
+                }
+                Text(OrbitL10n.tr("Continue with Google"))
+                    .font(OrbitTypography.subhead(.semibold))
+            }
+            .foregroundStyle(palette.fgPrimary)
+            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(store.cloudSyncBusy || !canStartLogin)
 
         OrbitHairline()
 
@@ -1433,7 +1404,7 @@ struct OrbitSettingsCloudSyncPage: View {
     private func lockedContent(_ status: FfiCloudSyncStatus) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("@\(status.accountLogin ?? "github")")
+                Text(formatAccountHandle(status))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Text(status.remoteVaultExists
@@ -1554,7 +1525,7 @@ struct OrbitSettingsCloudSyncPage: View {
     private func readyContent(_ status: FfiCloudSyncStatus) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("@\(status.accountLogin ?? "github")")
+                Text(formatAccountHandle(status))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.fgPrimary)
                 Text(OrbitL10n.fmt(
@@ -1616,7 +1587,7 @@ struct OrbitSettingsCloudSyncPage: View {
                 Text(OrbitL10n.tr("Require manual passphrase"))
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
-                Text(OrbitL10n.tr("Off = new devices auto-unlock cleanly via Dual-Gist."))
+                Text(OrbitL10n.tr("Off = new devices auto-unlock automatically without entering a passphrase."))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
             }
@@ -1643,21 +1614,6 @@ struct OrbitSettingsCloudSyncPage: View {
             }
             .buttonStyle(.borderless)
 
-            if let gistUrl = status.gistHtmlUrl, let url = URL(string: gistUrl), !gistUrl.isEmpty {
-                Text("·")
-                    .foregroundStyle(palette.fgMuted)
-                    .accessibilityHidden(true)
-                Button {
-                    OrbitExternalLinkRouter.open(url)
-                } label: {
-                    Text(OrbitL10n.tr("View Secret Gist"))
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.accentSky)
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-            }
             Spacer(minLength: OrbitSpacing.xs)
             Button {
                 OrbitHaptics.trigger(.warning)

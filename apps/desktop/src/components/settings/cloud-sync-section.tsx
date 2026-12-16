@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   Cloud,
   Copy,
   ExternalLink,
+  Globe,
   KeyRound,
   Link2,
   QrCode,
@@ -31,19 +32,15 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog-tabs";
 import { Field, FieldDescription, FieldError, FieldGroup } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { ShortcutKbd } from "@/components/ui/kbd";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { Segmented } from "@/components/ui/segmented";
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
-import { modSymbol } from "@/lib/keybindings";
-import { orbitIpc } from "@/lib/orbit-ipc";
+import { type CloudAuthProvider, type CloudSyncStatusView, orbitIpc } from "@/lib/orbit-ipc";
 import { cn } from "@/lib/utils";
 import { formatDeviceFlowCountdown } from "@/state/cloud-sync-device-poll";
 import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
-import type { CloudSyncDeviceFlowState } from "@/state/store-types";
-
-const SHORTCUT_SENTINEL = "__ORBIT_PASTE_SHORTCUT__";
+import type { CloudSyncAuthFlowState } from "@/state/store-types";
 
 function GithubMark({ className, ...props }: React.ComponentProps<"svg">) {
   return (
@@ -53,15 +50,25 @@ function GithubMark({ className, ...props }: React.ComponentProps<"svg">) {
   );
 }
 
-function renderShortcutHint(template: string, shortcutKeys: string) {
-  const parts = template.split(SHORTCUT_SENTINEL);
-  if (parts.length === 1) return template;
-  return parts.map((part, idx) => (
-    <Fragment key={idx}>
-      {part}
-      {idx < parts.length - 1 && <ShortcutKbd keys={shortcutKeys} size="xs" className="mx-1 align-middle" />}
-    </Fragment>
-  ));
+function GoogleMark({ className, ...props }: React.ComponentProps<"svg">) {
+  return (
+    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" className={cn("size-[15px] shrink-0", className)} {...props}>
+      <path d="M15.545 6.558a9.4 9.4 0 0 1 .139 1.626c0 2.434-.87 4.492-2.384 5.885h.002C11.978 15.292 10.158 16 8 16A8 8 0 1 1 8 0a7.7 7.7 0 0 1 5.352 2.082l-2.284 2.284A4.35 4.35 0 0 0 8 3.166c-2.087 0-3.86 1.408-4.492 3.304a4.8 4.8 0 0 0 0 3.063h.003c.635 1.893 2.405 3.301 4.492 3.301 1.078 0 2.004-.276 2.722-.764h-.003a3.7 3.7 0 0 0 1.599-2.431H8v-3.08z" />
+    </svg>
+  );
+}
+
+function providerDisplayName(provider: string | null | undefined): string {
+  return provider === "google" ? "Google" : "GitHub";
+}
+
+function formatAccountHandle(status: CloudSyncStatusView | null): string {
+  if (!status) return "Orbit Cloud";
+  const login = status.account_login?.trim();
+  if (login) {
+    return status.auth_provider === "github" && !login.includes("@") ? `@${login}` : login;
+  }
+  return status.account_name?.trim() || "Orbit Cloud";
 }
 
 function ConfirmPassphraseField({
@@ -95,25 +102,23 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
   const status = useOrbitSelector((s) => s.cloudSyncStatus);
   const busy = useOrbitSelector((s) => s.cloudSyncBusy);
   const storeError = useOrbitSelector((s) => s.cloudSyncError);
-  const deviceFlow = useOrbitSelector((s) => s.cloudSyncDeviceFlow);
+  const authFlow = useOrbitSelector((s) => s.cloudSyncAuthFlow);
   const lastResult = useOrbitSelector((s) => s.cloudSyncLastResult);
   const allRemoteHostsLackReachability = useOrbitSelector((s) => {
     const hosts = s.fleet.hosts;
     return hosts.length > 1 && !hosts.some((h) => Boolean((h.relay_url ?? "").trim()) || Boolean((h.ssh_alias ?? "").trim()));
   });
 
-  const [clientIdInput, setClientIdInput] = useState("");
-  const syncedClientIdRef = useRef<string | null>(null);
+  const [serverUrlInput, setServerUrlInput] = useState("");
+  const syncedServerUrlRef = useRef<string | null>(null);
+  const [serverUrlOpen, setServerUrlOpen] = useState(false);
   const [deviceLinkOpen, setDeviceLinkOpen] = useState(false);
   const [deviceLinkInput, setDeviceLinkInput] = useState("");
-  const [patOpen, setPatOpen] = useState(false);
-  const [patInput, setPatInput] = useState("");
   const [passphraseInput, setPassphraseInput] = useState("");
   const [confirmPassphraseInput, setConfirmPassphraseInput] = useState("");
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
-  const { copiedKey: copiedFlag, copy: copyWithFeedback } = useCopyFeedback<"code" | "key" | "link" | "manual">(1800);
-  const [manualCodeCopiedFor, setManualCodeCopiedFor] = useState<string | null>(null);
-  const [pendingAction, setPendingAction] = useState<"github" | "link" | "pat" | "unlock" | null>(null);
+  const { copiedKey: copiedFlag, copy: copyWithFeedback } = useCopyFeedback<"key" | "link" | "manual">(1800);
+  const [pendingAction, setPendingAction] = useState<"github" | "google" | "link" | "unlock" | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [clearHostsOnLogout, setClearHostsOnLogout] = useState(false);
   const [confirmSignOutOpen, setConfirmSignOutOpen] = useState(false);
@@ -133,26 +138,25 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const ime = useImeCompositionGuard();
-  const pasteShortcut = `${modSymbol()}V`;
 
   useEffect(() => { void orbitActions.refreshCloudSyncStatus(); }, []);
 
   useEffect(() => {
-    const override = status?.github_client_id_override ?? null;
-    if (override && syncedClientIdRef.current !== override) {
-      syncedClientIdRef.current = override;
-      setClientIdInput((prev) => prev || override);
+    const override = status?.server_url_override ?? null;
+    if (override && syncedServerUrlRef.current !== override) {
+      syncedServerUrlRef.current = override;
+      setServerUrlInput((prev) => prev || override);
     }
-  }, [status?.github_client_id_override]);
+  }, [status?.server_url_override]);
 
   const retryAfterUnixMs = status?.retry_after_unix_ms ?? null;
   useEffect(() => {
-    const needsTick = Boolean(deviceFlow) || Boolean(retryAfterUnixMs && retryAfterUnixMs > Date.now());
+    const needsTick = Boolean(authFlow) || Boolean(retryAfterUnixMs && retryAfterUnixMs > Date.now());
     if (!needsTick) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [deviceFlow?.device_code, deviceFlow?.expiresAtMs, retryAfterUnixMs]);
+  }, [authFlow?.flow_id, authFlow?.expiresAtMs, retryAfterUnixMs]);
 
   useEffect(() => { if (!busy) setPendingAction(null); }, [busy]);
 
@@ -182,18 +186,18 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
 
   const state = status?.state ?? "signed_out";
   const unlocked = state === "ready" || state === "syncing" || state === "error";
-  const needsCustomClientId = status?.github_oauth_configured === false;
-  const canStartGithubLogin = !needsCustomClientId || Boolean(clientIdInput.trim());
+  const needsCustomServerUrl = status?.server_configured === false;
+  const canStartLogin = !needsCustomServerUrl || Boolean(serverUrlInput.trim());
   const lastSynced = status?.last_synced_at_ms ? new Date(status.last_synced_at_ms).toLocaleString(locale) : t("settings.neverSynced");
   const displayError = localError ?? storeError ?? status?.last_error ?? null;
   const errorKind = status?.last_error_kind ?? null;
   const isRateLimitedError =
     errorKind === "rate_limited" ||
-    Boolean(displayError && /rate limit|abuse detection|429|too many requests/i.test(displayError));
+    Boolean(displayError && /rate limit|429|too many requests/i.test(displayError));
   const isAuthExpiredError =
     !isRateLimitedError &&
     (errorKind === "auth_expired" ||
-      Boolean(displayError && /401|bad credentials|revoked|unauthorized|missing.*gist/i.test(displayError)));
+      Boolean(displayError && /401|bad credentials|revoked|unauthorized|session.*expired/i.test(displayError)));
   const retryCountdownSecs =
     retryAfterUnixMs && retryAfterUnixMs > nowMs
       ? Math.max(1, Math.ceil((retryAfterUnixMs - nowMs) / 1000))
@@ -217,7 +221,7 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       : trimmedPass.length >= 6 && trimmedConfirm === trimmedPass
   );
 
-  const markCopied = async (which: "code" | "key" | "link" | "manual", text: string) => {
+  const markCopied = async (which: "key" | "link" | "manual", text: string) => {
     const ok = await copyWithFeedback(text, which);
     if (!ok) {
       const msg = "Failed to write to clipboard";
@@ -279,12 +283,19 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
     }
   };
 
-  const handleStartDeviceLogin = async () => {
+  const handleStartLogin = async (provider: CloudAuthProvider) => {
     setLocalError(null);
-    const trimmedCid = clientIdInput.trim();
-    if (needsCustomClientId && !trimmedCid) return setLocalError(t("settings.cloudClientHint"));
-    setPendingAction("github");
-    await orbitActions.startGithubCloudLogin(needsCustomClientId ? trimmedCid : null);
+    const trimmedUrl = serverUrlInput.trim();
+    if (needsCustomServerUrl && !trimmedUrl) return setLocalError(t("settings.cloudServerUrlHint"));
+    setPendingAction(provider);
+    await orbitActions.startCloudLogin(provider, trimmedUrl || null);
+  };
+
+  const handleSaveServerUrl = async () => {
+    setLocalError(null);
+    const trimmed = serverUrlInput.trim();
+    const ok = await orbitActions.setCloudServerUrl(trimmed || null);
+    if (ok) setServerUrlOpen(false);
   };
 
   const handleDeviceLinkLogin = async () => {
@@ -293,21 +304,6 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
     setPendingAction("link");
     if (await orbitActions.importCloudSyncDeviceLinkUri(deviceLinkInput)) {
       setDeviceLinkInput(""); setDeviceLinkOpen(false);
-    }
-  };
-
-  const handlePatLogin = async () => {
-    setLocalError(null);
-    const trimmed = patInput.trim();
-    if (!trimmed) return;
-    if (trimmed.startsWith("github_pat_")) {
-      setLocalError(t("settings.cloudPatFineGrainedUnsupported"));
-      return;
-    }
-    setPendingAction("pat");
-    if (await orbitActions.loginCloudSyncWithToken(trimmed)) {
-      setPatInput("");
-      setPatOpen(false);
     }
   };
 
@@ -335,65 +331,43 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
     syncing: t("common.syncing"),
     error: t("settings.cloudError"),
   }[state];
-  const vaultUrl = status?.gist_html_url;
   const startingGithub = busy && pendingAction === "github";
-  const remainingMs = deviceFlow ? Math.max(0, deviceFlow.expiresAtMs - nowMs) : 0;
-  const codeCopiedReady = Boolean(
-    deviceFlow && (deviceFlow.clipboardCopied || manualCodeCopiedFor === deviceFlow.device_code || copiedFlag === "code"),
-  );
+  const startingGoogle = busy && pendingAction === "google";
+  const remainingMs = authFlow ? Math.max(0, authFlow.expiresAtMs - nowMs) : 0;
+  const activeReauthProvider: CloudAuthProvider = status?.auth_provider === "google" ? "google" : "github";
 
-  const renderDeviceFlowCard = (flow: CloudSyncDeviceFlowState, withPrimaryAnchors: boolean) => (
-    <SettingCard settingId={withPrimaryAnchors ? "settings.cloudSyncTitle" : undefined}>
-      <div data-setting-id={withPrimaryAnchors ? "settings.signInGithub" : undefined} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <OrbitSpinner size={14} className="text-ink-primary" />
-          <span className="text-ink-primary text-[13px] font-medium">{t("settings.cloudWaitingAuth")}</span>
-        </div>
-        <span className={cn("font-mono text-[11px] tabular-nums", remainingMs < 60_000 ? "text-signal-warning font-medium" : "text-ink-muted")}>
-          {t("settings.cloudCodeExpiresIn", { time: formatDeviceFlowCountdown(remainingMs) })}
-        </span>
-      </div>
-      <div className="flex flex-col gap-3 p-4">
-        <div className="border-border-subtle bg-surface-recessed flex flex-col items-center gap-2 rounded-[10px] border px-4 py-4 text-center">
-          <code className="select-text text-ink-primary font-mono text-[24px] leading-none font-semibold tracking-[0.16em] tabular-nums">
-            {flow.user_code}
-          </code>
-          <p className="text-ink-secondary flex flex-wrap items-center justify-center gap-2 text-[12px] leading-snug text-pretty">
-            {codeCopiedReady ? <Check className="text-signal-success size-[13px] shrink-0" /> : <Copy className="text-ink-muted size-[13px] shrink-0" />}
-            <span>
-              {renderShortcutHint(
-                t(codeCopiedReady ? "settings.cloudCodeCopiedPasteHint" : "settings.cloudCodeCopyManualHint", { shortcut: SHORTCUT_SENTINEL }),
-                pasteShortcut,
-              )}
+  const renderAuthFlowCard = (flow: CloudSyncAuthFlowState, withPrimaryAnchors: boolean) => {
+    const providerName = providerDisplayName(flow.provider);
+    return (
+      <SettingCard settingId={withPrimaryAnchors ? "settings.cloudSyncTitle" : undefined}>
+        <div data-setting-id={withPrimaryAnchors ? "settings.signInGithub" : undefined} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <OrbitSpinner size={14} className="text-ink-primary" />
+            <span className="text-ink-primary text-[13px] font-medium">
+              {t("settings.cloudWaitingAuth", { provider: providerName })}
             </span>
-          </p>
+          </div>
+          <span className={cn("font-mono text-[11px] tabular-nums", remainingMs < 60_000 ? "text-signal-warning font-medium" : "text-ink-muted")}>
+            {t("settings.cloudCodeExpiresIn", { time: formatDeviceFlowCountdown(remainingMs) })}
+          </span>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={codeCopiedReady ? "outline" : "default"}
-              onClick={async () => { if (await markCopied("code", flow.user_code)) setManualCodeCopiedFor(flow.device_code); }}
-            >
-              {copiedFlag === "code" ? <Check data-icon="inline-start" className="text-signal-success" /> : <Copy data-icon="inline-start" />}
-              {copiedFlag === "code" ? t("common.copied") : t("settings.cloudCopyCode")}
-            </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => void orbitIpc.openExternalBrowserUrl(flow.verification_uri).catch((err) => setLocalError(String(err)))}>
+        <div className="flex flex-col gap-3 p-4">
+          <p className="text-ink-secondary text-[13px] leading-[1.5] text-pretty">
+            {t("settings.cloudBrowserWaitingHint")}
+          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={() => void orbitIpc.openExternalBrowserUrl(flow.authorize_url).catch((err) => setLocalError(String(err)))}>
               <ExternalLink data-icon="inline-start" />
               {t("settings.cloudReopenBrowser")}
             </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => orbitActions.cancelCloudLogin()}>
+              {t("common.cancel")}
+            </Button>
           </div>
-          <Button type="button" size="sm" variant="ghost" onClick={() => orbitActions.cancelGithubCloudLogin()}>
-            {t("common.cancel")}
-          </Button>
         </div>
-      </div>
-    </SettingCard>
-  );
-
-  const githubSignInLabel = startingGithub ? t("settings.cloudSigningIn") : t("settings.signInGithub");
-  const githubSignInIcon = startingGithub ? <OrbitSpinner size={14} /> : <GithubMark data-icon="inline-start" />;
+      </SettingCard>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -401,83 +375,47 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
 
       {state === "signed_out" ? (
         <div data-setting-fallback>
-          {deviceFlow ? (
-            renderDeviceFlowCard(deviceFlow, true)
+          {authFlow ? (
+            renderAuthFlowCard(authFlow, true)
           ) : (
             <SettingCard settingId="settings.cloudSyncTitle">
               <div data-setting-id="settings.signInGithub" className="flex flex-col items-start gap-4 p-4">
                 <div className="flex flex-col gap-2">
                   <div className="inline-flex flex-wrap items-center gap-2">
                     <Cloud className="text-ink-secondary size-[16px]" />
-                    <span className="text-ink-primary text-[13px] font-medium">GitHub</span>
+                    <span className="text-ink-primary text-[13px] font-medium">Orbit Cloud Sync</span>
                     <Badge variant="secondary">{stateLabel}</Badge>
                   </div>
                   <p className="text-ink-secondary text-[13px] leading-[1.5] text-pretty">{t("settings.cloudSignedOutSummary")}</p>
                 </div>
 
-                {needsCustomClientId ? (
-                  <form className="flex w-full flex-col items-start gap-3" {...imeFormProps(() => { if (!busy && canStartGithubLogin) void handleStartDeviceLogin(); })}>
-                    <Field>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <FieldDescription className="text-ink-secondary text-[12px]">{t("settings.cloudClientHint")}</FieldDescription>
-                        <Button type="button" size="xs" variant="link" className="h-auto p-0" onClick={() => void orbitIpc.openExternalBrowserUrl("https://github.com/settings/developers")}>
-                          {t("settings.cloudDeveloperSettings")}<ExternalLink data-icon="inline-end" />
-                        </Button>
-                      </div>
-                      <Input aria-label={t("settings.cloudGithubClientIdAria")} placeholder="Ov23li…" disabled={busy} value={clientIdInput} onChange={(e) => setClientIdInput(e.target.value)} />
-                    </Field>
-                    <Button type="submit" disabled={busy || !canStartGithubLogin}>{githubSignInIcon}{githubSignInLabel}</Button>
-                  </form>
-                ) : (
-                  <Button type="button" disabled={busy} onClick={() => void handleStartDeviceLogin()}>{githubSignInIcon}{githubSignInLabel}</Button>
+                {needsCustomServerUrl && (
+                  <Field className="w-full">
+                    <FieldDescription className="text-ink-secondary text-[12px]">{t("settings.cloudServerUrlHint")}</FieldDescription>
+                    <Input
+                      type="url"
+                      autoComplete="off"
+                      aria-label={t("settings.cloudServerUrlAria")}
+                      placeholder="https://orbit-cloud-sync.your-name.workers.dev"
+                      disabled={busy}
+                      value={serverUrlInput}
+                      onChange={(e) => setServerUrlInput(e.target.value)}
+                      className="font-mono text-[12px]"
+                    />
+                  </Field>
                 )}
-              </div>
 
-              <Collapsible open={patOpen} onOpenChange={(next) => { setPatOpen(next); if (next) setLocalError(null); }}>
-                <CollapsibleTrigger className={cn("group/pat text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
-                  <KeyRound className="text-ink-muted size-[14px] shrink-0" />
-                  <span className="flex-1 font-medium">{t("settings.cloudSignInPat")}</span>
-                  <ChevronRight className="text-ink-muted size-[13px] shrink-0 transition-transform group-data-[panel-open]/pat:rotate-90" />
-                </CollapsibleTrigger>
-                <CollapsibleContent>
-                  <form className="flex flex-col gap-3 px-4 pt-1 pb-4" {...imeFormProps(() => { if (!busy && patInput.trim()) void handlePatLogin(); })}>
-                    <Field>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <FieldDescription className="text-ink-secondary text-[12px] leading-[1.45]">{t("settings.cloudPatDesc")}</FieldDescription>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="link"
-                          className="h-auto p-0"
-                          onClick={() =>
-                            void orbitIpc.openExternalBrowserUrl(
-                              "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync",
-                            )
-                          }
-                        >
-                          {t("settings.cloudPatCreateLink")}<ExternalLink data-icon="inline-end" />
-                        </Button>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Input
-                          type="password"
-                          autoComplete="off"
-                          disabled={busy}
-                          aria-label={t("settings.cloudSignInPat")}
-                          value={patInput}
-                          onChange={(e) => setPatInput(e.target.value)}
-                          placeholder="ghp_…"
-                          className="min-w-0 flex-1 font-mono"
-                        />
-                        <Button type="submit" variant="outline" size="sm" disabled={busy || !patInput.trim()}>
-                          {busy && pendingAction === "pat" && <OrbitSpinner size={13} />}
-                          {t("settings.cloudPatConnect")}
-                        </Button>
-                      </div>
-                    </Field>
-                  </form>
-                </CollapsibleContent>
-              </Collapsible>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" disabled={busy || !canStartLogin} onClick={() => void handleStartLogin("github")}>
+                    {startingGithub ? <OrbitSpinner size={14} /> : <GithubMark data-icon="inline-start" />}
+                    {startingGithub ? t("settings.cloudSigningIn", { provider: "GitHub" }) : t("settings.signInGithub")}
+                  </Button>
+                  <Button type="button" variant="outline" disabled={busy || !canStartLogin} onClick={() => void handleStartLogin("google")}>
+                    {startingGoogle ? <OrbitSpinner size={14} /> : <GoogleMark data-icon="inline-start" />}
+                    {startingGoogle ? t("settings.cloudSigningIn", { provider: "Google" }) : t("settings.signInGoogle")}
+                  </Button>
+                </div>
+              </div>
 
               <Collapsible open={deviceLinkOpen} onOpenChange={(next) => { setDeviceLinkOpen(next); if (next) setLocalError(null); }}>
                 <CollapsibleTrigger className={cn("group/link text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
@@ -506,6 +444,50 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                   </form>
                 </CollapsibleContent>
               </Collapsible>
+
+              {!needsCustomServerUrl && (
+                <Collapsible open={serverUrlOpen} onOpenChange={(next) => { setServerUrlOpen(next); if (next) setLocalError(null); }}>
+                  <CollapsibleTrigger className={cn("group/srv text-ink-secondary hover:text-ink-primary flex w-full cursor-pointer items-center gap-2 px-4 py-3 text-left text-[13px]", SETTING_INTERACTIVE_ROW_CLASS)}>
+                    <Globe className="text-ink-muted size-[14px] shrink-0" />
+                    <span className="flex-1 font-medium">{t("settings.cloudServerUrlTitle")}</span>
+                    <ChevronRight className="text-ink-muted size-[13px] shrink-0 transition-transform group-data-[panel-open]/srv:rotate-90" />
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <form className="flex flex-col gap-3 px-4 pt-1 pb-4" {...imeFormProps(() => { if (!busy) void handleSaveServerUrl(); })}>
+                      <Field>
+                        <FieldDescription className="text-ink-secondary text-[12px] leading-[1.45]">{t("settings.cloudServerUrlHint")}</FieldDescription>
+                        <div className="flex items-center gap-2">
+                          <Input
+                            type="url" autoComplete="off" disabled={busy}
+                            aria-label={t("settings.cloudServerUrlAria")}
+                            value={serverUrlInput} onChange={(e) => setServerUrlInput(e.target.value)}
+                            placeholder={status?.effective_server_url ?? "https://orbit-cloud-sync.your-name.workers.dev"}
+                            className="min-w-0 flex-1 font-mono text-[12px]"
+                          />
+                          <Button type="submit" variant="outline" size="sm" disabled={busy}>
+                            {t("settings.cloudServerUrlSave")}
+                          </Button>
+                          {status?.server_url_override && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => {
+                                setServerUrlInput("");
+                                syncedServerUrlRef.current = null;
+                                void orbitActions.setCloudServerUrl(null);
+                              }}
+                            >
+                              {t("settings.cloudServerUrlReset")}
+                            </Button>
+                          )}
+                        </div>
+                      </Field>
+                    </form>
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
             </SettingCard>
           )}
         </div>
@@ -516,7 +498,10 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
               title={
                 <span className="inline-flex flex-wrap items-center gap-2">
                   <Cloud className="text-ink-secondary size-[16px]" />
-                  {status?.account_login ? `@${status.account_login}` : "GitHub"}
+                  <span>{formatAccountHandle(status)}</span>
+                  {status?.auth_provider && (
+                    <Badge variant="outline">{providerDisplayName(status.auth_provider)}</Badge>
+                  )}
                   <Badge variant={state === "ready" ? "success" : state === "error" ? "destructive" : "secondary"}>{stateLabel}</Badge>
                 </span>
               }
@@ -545,10 +530,10 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       <SettingErrorBanner
         message={displayErrorWithHint}
         action={
-          displayError && !deviceFlow ? (
+          displayError && !authFlow ? (
             isRateLimitedError ? undefined : isAuthExpiredError ? (
-              <Button variant="outline" size="sm" disabled={busy || !canStartGithubLogin} onClick={() => void handleStartDeviceLogin()}>
-                {t("settings.signInGithub")}
+              <Button variant="outline" size="sm" disabled={busy || !canStartLogin} onClick={() => void handleStartLogin(activeReauthProvider)}>
+                {activeReauthProvider === "google" ? t("settings.signInGoogle") : t("settings.signInGithub")}
               </Button>
             ) : unlocked ? (
               <Button variant="outline" size="sm" disabled={busy} onClick={() => void orbitActions.syncCloudNow()}>
@@ -559,8 +544,8 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
         }
       />
 
-      {deviceFlow && state !== "signed_out" && (
-        <SettingGroup title={t("settings.cloudVerification")}>{renderDeviceFlowCard(deviceFlow, false)}</SettingGroup>
+      {authFlow && state !== "signed_out" && (
+        <SettingGroup title={t("settings.cloudVerification")}>{renderAuthFlowCard(authFlow, false)}</SettingGroup>
       )}
 
       {state === "locked" && status && (
@@ -652,11 +637,11 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
                   else void orbitActions.setCloudSyncManualPassphraseMode(false);
                 }}
               />
-              {vaultUrl && (
-                <SettingRow title={t("settings.cloudRemoteVault")} description={t("settings.cloudSyncDesc")}>
-                  <Button variant="outline" size="sm" onClick={() => void orbitIpc.openExternalBrowserUrl(vaultUrl)}>
-                    GitHub <ExternalLink data-icon="inline-end" />
-                  </Button>
+              {status.effective_server_url && (
+                <SettingRow title={t("settings.cloudServerUrlTitle")} description={t("settings.cloudSyncDesc")}>
+                  <code className="border-border-subtle bg-surface-recessed text-ink-secondary max-w-[260px] truncate rounded-md border px-2 py-1 font-mono text-[11px] select-text">
+                    {status.effective_server_url}
+                  </code>
                 </SettingRow>
               )}
               <SettingRow settingId="settings.cloudHeadless" title={t("settings.cloudHeadless")} description={t("settings.cloudHeadlessDesc")}>

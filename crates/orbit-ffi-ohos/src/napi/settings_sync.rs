@@ -166,12 +166,9 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn cloud_sync_set_github_client_id_json(
-        &self,
-        client_id: Option<String>,
-    ) -> Result<String> {
+    pub fn cloud_sync_set_server_url_json(&self, server_url: Option<String>) -> Result<String> {
         self.facade
-            .cloud_sync_set_github_client_id_json(client_id)
+            .cloud_sync_set_server_url_json(server_url)
             .map_err(Error::from_reason)
     }
 
@@ -183,36 +180,27 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn cloud_sync_start_github_device_flow_json(
+    pub fn cloud_sync_start_auth_flow_json(
         &self,
         env: Env,
-        client_id_override: Option<String>,
+        provider: String,
+        server_url_override: Option<String>,
     ) -> Result<PromiseRaw<'_, String>> {
         run_mobile_deferred(env, &self.facade, move |facade| {
-            facade.cloud_sync_start_github_device_flow_json(client_id_override)
+            facade.cloud_sync_start_auth_flow_json(&provider, server_url_override)
         })
     }
 
     #[napi]
-    pub fn cloud_sync_poll_github_device_flow_json(
+    pub fn cloud_sync_poll_auth_flow_json(
         &self,
         env: Env,
-        device_code: String,
-        client_id_override: Option<String>,
+        flow_id: String,
+        poll_secret: String,
+        server_url_override: Option<String>,
     ) -> Result<PromiseRaw<'_, String>> {
         run_mobile_deferred(env, &self.facade, move |facade| {
-            facade.cloud_sync_poll_github_device_flow_json(&device_code, client_id_override)
-        })
-    }
-
-    #[napi]
-    pub fn cloud_sync_login_with_token_json(
-        &self,
-        env: Env,
-        token: String,
-    ) -> Result<PromiseRaw<'_, String>> {
-        run_mobile_deferred(env, &self.facade, move |facade| {
-            facade.cloud_sync_login_with_token_json(&token)
+            facade.cloud_sync_poll_auth_flow_json(&flow_id, &poll_secret, server_url_override)
         })
     }
 

@@ -2428,13 +2428,14 @@ internal fun SettingsCloudSyncSubpage(
                     )
                 },
                 status = liveUi.cloudSyncStatus ?: fallbackStatus,
-                deviceFlow = liveUi.cloudSyncDeviceFlow,
+                authFlow = liveUi.cloudSyncAuthFlow,
                 isBusy = liveUi.cloudSyncBusy,
                 errorMessage = liveUi.cloudSyncError,
                 onRefreshStatus = { store.refreshCloudSyncStatus() },
-                onStartDeviceFlow = { store.startGithubCloudLogin(it) },
-                onCancelDeviceFlow = { store.cancelGithubCloudLogin() },
-                onLoginWithToken = { store.loginCloudSyncWithToken(it) },
+                onStartAuthFlow = { provider, serverUrl, openBrowser ->
+                    store.startCloudLogin(provider, serverUrl, openBrowser)
+                },
+                onCancelAuthFlow = { store.cancelCloudLogin() },
                 onGeneratePassphrase = { store.generateCloudSyncPassphrase() },
                 onUnlockWithPassphrase = { store.unlockCloudSyncWithPassphrase(it) },
                 onSyncNow = { store.syncCloudNow() },

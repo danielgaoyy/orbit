@@ -1,0 +1,20 @@
+name = "orbit-cloud-sync"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+workers_dev = true
+
+# Bind your Cloudflare D1 database here after running:
+#   npx wrangler d1 create orbit-cloud-sync
+# Then replace `database_id` with the ID printed by Wrangler and run:
+#   npx wrangler d1 migrations apply orbit-cloud-sync --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "orbit-cloud-sync"
+database_id = "4561938b-a57f-48c8-94c9-3b7fb0fd4f06"
+
+[vars]
+# Optional: override the public origin used to construct OAuth callback URLs
+# (defaults to the incoming request origin, e.g. https://orbit-cloud-sync.<subdomain>.workers.dev).
+# PUBLIC_ORIGIN = "https://sync.yourdomain.com"
+# Session sliding expiration in days (default: 365 days; automatically extended on activity).
+SESSION_TTL_DAYS = "365"

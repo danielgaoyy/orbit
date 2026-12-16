@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  ORBIT_GITHUB_CLIENT_ID: ${{ vars.ORBIT_GITHUB_CLIENT_ID }}
+  ORBIT_CLOUD_SYNC_URL: ${{ vars.ORBIT_CLOUD_SYNC_URL }}
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -58,6 +58,7 @@ jobs:
           node scripts/gen-harmony-avatars.mjs --check
           node scripts/gen-mobile-avatars.mjs --check
           node scripts/gen-android-lucide-icons.mjs --check
+          npm --prefix services/cloud-sync-worker test
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

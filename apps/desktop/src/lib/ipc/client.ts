@@ -852,19 +852,18 @@ export const orbitIpc = {
   // Cloud Sync
   getCloudSyncStatus: (): Promise<T.CloudSyncStatusView> =>
     invokeOrFallback("get_cloud_sync_status", () => ({
-      state: "signed_out", provider: "github_gist", github_oauth_configured: false, github_client_id_override: null,
-      account_login: null, account_name: null, account_avatar_url: null, gist_id: null, gist_html_url: null,
+      state: "signed_out", provider: "orbit_cloud", server_configured: false, server_url_override: null, effective_server_url: null,
+      auth_provider: null, account_id: null, account_login: null, account_name: null, account_avatar_url: null,
       remote_vault_exists: false, auto_sync_enabled: true, instant_unlock_enabled: true,
       last_synced_at_ms: null, last_vault_revision: 0, synced_host_count: 0, synced_project_count: 0, last_error: null,
     })),
   cloudSyncGeneratePassphrase: (): Promise<string> => invokeOrFallback("cloud_sync_generate_passphrase", "orbit-DEMO-KEY1-KEY2-KEY3-KEY4"),
-  cloudSyncSetGithubClientId: (clientId: string | null): Promise<T.CloudSyncStatusView> => invoke("cloud_sync_set_github_client_id", { clientId }),
+  cloudSyncSetServerUrl: (serverUrl: string | null): Promise<T.CloudSyncStatusView> => invoke("cloud_sync_set_server_url", { serverUrl }),
   cloudSyncSetAutoSync: (enabled: boolean): Promise<T.CloudSyncStatusView> => invoke("cloud_sync_set_auto_sync", { enabled }),
-  cloudSyncStartGithubDeviceFlow: (clientIdOverride?: string | null): Promise<T.GitHubDeviceFlowStartView> =>
-    invoke("cloud_sync_start_github_device_flow", { clientIdOverride: clientIdOverride ?? null }),
-  cloudSyncPollGithubDeviceFlow: (deviceCode: string, clientIdOverride?: string | null): Promise<T.CloudSyncDevicePollView> =>
-    invoke("cloud_sync_poll_github_device_flow", { deviceCode, clientIdOverride: clientIdOverride ?? null }),
-  cloudSyncLoginWithToken: (token: string): Promise<T.CloudSyncStatusView> => invoke("cloud_sync_login_with_token", { token }),
+  cloudSyncStartAuthFlow: (provider: T.CloudAuthProvider, serverUrlOverride?: string | null): Promise<T.CloudAuthFlowStartView> =>
+    invoke("cloud_sync_start_auth_flow", { provider, serverUrlOverride: serverUrlOverride ?? null }),
+  cloudSyncPollAuthFlow: (flowId: string, pollSecret: string, serverUrlOverride?: string | null): Promise<T.CloudSyncDevicePollView> =>
+    invoke("cloud_sync_poll_auth_flow", { flowId, pollSecret, serverUrlOverride: serverUrlOverride ?? null }),
   cloudSyncUnlockWithPassphrase: (passphrase: string): Promise<T.CloudSyncResultView> => invoke("cloud_sync_unlock_with_passphrase", { passphrase }),
   cloudSyncNow: (): Promise<T.CloudSyncResultView> => invoke("cloud_sync_now"),
   cloudSyncExportDeviceLinkUri: (): Promise<string> => invoke("cloud_sync_export_device_link_uri"),

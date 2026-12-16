@@ -1,11 +1,13 @@
-//! Zero-Server, Zero-Database End-to-End Encrypted Cloud Sync via GitHub Secret Gist.
+//! Serverless End-to-End Encrypted Cloud Sync via Orbit Cloud Sync (Cloudflare Workers + D1).
 //!
-//! Architecture (BYOS — Bring Your Own Storage):
-//! - Identity & auth: GitHub OAuth Device Flow (RFC 8628, public `client_id`, zero backend server)
-//!   with optional Personal Access Token (`gist` scope) fallback.
-//! - Storage: A single user-owned GitHub Secret Gist (`orbit-cloud-vault.v1.enc.json`).
-//! - Confidentiality: Client-side Argon2id + AES-256-GCM (`orbit_crypto::vault`), so GitHub only
-//!   ever stores opaque ciphertext.
+//! Architecture:
+//! - Identity & auth: 1-click GitHub (`read:user`) or Google (`openid email profile`) OAuth Web Flow
+//!   mediated by the Orbit Cloud Sync Worker, issuing long-lived (365-day sliding) unlimited-device
+//!   Bearer sessions (`orb_v1_...`) with zero GitHub 10-token cap and zero manual PATs.
+//! - Storage: Opaque ciphertext blobs in Cloudflare D1 (`vaults` + optional `auto_unlock_keys`),
+//!   with strong `ETag` / `If-None-Match` conditional polling.
+//! - Confidentiality: Client-side Zstd + Argon2id / AES-256-GCM (`orbit_crypto::vault`), so the
+//!   sync server only ever stores opaque ciphertext.
 //! - Conflict resolution: Deterministic per-entity Last-Write-Wins (LWW) with soft-delete
 //!   tombstones across paired hosts, pinned projects, project order, and user preferences.
 
@@ -22,16 +24,10 @@ use orbit_crypto::{
 use orbit_store::{OrbitStore, StoredClientProject, StoredHostMeta, StoredHostProfile};
 use serde::{Deserialize, Serialize};
 
-/// Filename inside the user's GitHub Secret Gist holding the encrypted vault envelope.
-pub const CLOUD_VAULT_GIST_FILENAME: &str = "orbit-cloud-vault.v1.enc.json";
-pub const CLOUD_VAULT_GIST_DESCRIPTION: &str =
-    "Orbit Encrypted Cloud Sync Vault (E2EE — managed by Orbit, do not edit manually)";
 pub const CLOUD_VAULT_SCHEMA_VERSION: u32 = 1;
-
-pub const CLOUD_VAULT_KEY_GIST_FILENAME: &str = "orbit-cloud-vault-key.v1.json";
-pub const CLOUD_VAULT_KEY_GIST_DESCRIPTION: &str = "Orbit Zero-Friction Auto-Unlock Key (GitHub-account bound — delete this gist to revert to manual passphrase only)";
 pub const CLOUD_VAULT_KEY_FORMAT: &str = "orbit-auto-unlock-key-v1";
 pub const CLOUD_SYNC_DEVICE_LINK_PREFIX: &str = "orbit://sync-login";
+pub const CLOUD_SYNC_DEVICE_LINK_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AutoUnlockKeyEnvelope {
@@ -45,16 +41,12 @@ pub struct AutoUnlockKeyEnvelope {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone)]
-pub struct RemoteAutoUnlockKey {
-    pub gist_id: String,
-    pub envelope: AutoUnlockKeyEnvelope,
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CloudSyncDeviceLinkPayload {
     pub v: u32,
-    pub github_access_token: String,
+    pub session_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,11 +54,9 @@ pub struct CloudSyncDeviceLinkPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kdf_params: Option<orbit_crypto::VaultKdfParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gist_id: Option<String>,
+    pub auth_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_gist_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_login: Option<String>,
+    pub account_login: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
 }
@@ -77,7 +67,9 @@ pub fn encode_device_link_uri(
     let json =
         serde_json::to_vec(payload).map_err(|e| CloudSyncError::InvalidVault(e.to_string()))?;
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, json);
-    Ok(format!("{CLOUD_SYNC_DEVICE_LINK_PREFIX}?v=1&p={b64}"))
+    Ok(format!(
+        "{CLOUD_SYNC_DEVICE_LINK_PREFIX}?v={CLOUD_SYNC_DEVICE_LINK_VERSION}&p={b64}"
+    ))
 }
 
 pub fn decode_device_link_uri(raw: &str) -> Result<CloudSyncDeviceLinkPayload, CloudSyncError> {
@@ -120,28 +112,28 @@ pub fn decode_device_link_uri(raw: &str) -> Result<CloudSyncDeviceLinkPayload, C
         })?;
     let payload: CloudSyncDeviceLinkPayload = serde_json::from_slice(&decoded).map_err(|_| {
         CloudSyncError::InvalidVault(
-            "Unrecognized device link payload format; generate a fresh Device Link URI".into(),
+            "Unrecognized or legacy device link payload format; generate a fresh Device Link URI from an updated Orbit device".into(),
         )
     })?;
-    if payload.v != 1 || payload.github_access_token.trim().is_empty() {
+    if payload.v != CLOUD_SYNC_DEVICE_LINK_VERSION || payload.session_token.trim().is_empty() {
         return Err(CloudSyncError::InvalidVault(
             "Unsupported or expired device link version; generate a new Device Link URI".into(),
         ));
     }
+    if let Some(ref url) = payload.server_url {
+        normalize_cloud_sync_server_url(url)?;
+    }
     Ok(payload)
 }
 
-pub const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
-pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+/// Built-in official Orbit Cloud Sync Worker URL.
+/// Can be overridden at compile time (`ORBIT_CLOUD_SYNC_URL`), runtime (`ORBIT_CLOUD_SYNC_URL`),
+/// or per-device in Settings / CLI (`--server-url`).
+pub const BUILTIN_CLOUD_SYNC_URL: &str = "https://orbit-cloud-sync.daniel-gaoyy.workers.dev";
 
-/// Built-in public GitHub OAuth App Client ID for Orbit (RFC 8628 Device Flow — intentionally public,
-/// no client secret). Can be overridden at compile time via `ORBIT_GITHUB_CLIENT_ID`, at runtime via
-/// `ORBIT_GITHUB_CLIENT_ID`, or per-device in Settings / CLI.
-pub const BUILTIN_GITHUB_CLIENT_ID: &str = "Ov23lit3VKcNBq6uNUfp";
-
-pub const DEFAULT_GITHUB_CLIENT_ID: &str = match option_env!("ORBIT_GITHUB_CLIENT_ID") {
-    Some(id) if !id.is_empty() => id,
-    _ => BUILTIN_GITHUB_CLIENT_ID,
+pub const DEFAULT_CLOUD_SYNC_URL: &str = match option_env!("ORBIT_CLOUD_SYNC_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => BUILTIN_CLOUD_SYNC_URL,
 };
 
 pub const KV_CLOUD_SYNC_CONFIG: &str = "cloud_sync_config_v1";
@@ -156,9 +148,11 @@ const USER_AGENT: &str = concat!("Orbit-CloudSync/", env!("CARGO_PKG_VERSION"));
 #[derive(Debug, thiserror::Error)]
 pub enum CloudSyncError {
     #[error(
-        "GitHub OAuth Client ID is not configured; provide a Client ID or sign in with a GitHub token (`gist` scope)"
+        "Orbit Cloud Sync server URL is not configured; enter your deployed Cloudflare Worker URL (or set ORBIT_CLOUD_SYNC_URL)"
     )]
-    MissingClientId,
+    MissingServerUrl,
+    #[error("invalid Orbit Cloud Sync server URL: {0}")]
+    InvalidServerUrl(String),
     #[error("not signed in to Cloud Sync")]
     NotSignedIn,
     #[error("cloud vault is locked — enter your Sync Passphrase to unlock")]
@@ -167,20 +161,20 @@ pub enum CloudSyncError {
         "cloud vault passphrase changed on another device — enter the updated Sync Passphrase to unlock"
     )]
     PassphraseRotationRequired,
-    #[error("GitHub authentication failed: {0}")]
+    #[error("cloud authentication failed: {0}")]
     Auth(String),
-    #[error("GitHub token is missing the required `gist` scope")]
-    MissingGistScope,
-    #[error("network error communicating with GitHub: {0}")]
+    #[error("network error communicating with Orbit Cloud Sync: {0}")]
     Http(String),
-    #[error("GitHub API rate limit exceeded ({status}, retry in {retry_after_secs}s): {message}")]
+    #[error(
+        "Orbit Cloud Sync rate limit exceeded ({status}, retry in {retry_after_secs}s): {message}"
+    )]
     RateLimited {
         status: u16,
         retry_after_secs: u64,
         message: String,
     },
-    #[error("GitHub API error ({status}): {message}")]
-    GitHubApi { status: u16, message: String },
+    #[error("Orbit Cloud Sync API error ({status}): {message}")]
+    ServerApi { status: u16, message: String },
     #[error("vault cryptography error: {0}")]
     Crypto(#[from] VaultCryptoError),
     #[error("invalid cloud vault format: {0}")]
@@ -203,13 +197,12 @@ impl CloudSyncError {
     pub fn error_kind(&self) -> CloudSyncErrorKind {
         match self {
             Self::RateLimited { .. } => CloudSyncErrorKind::RateLimited,
-            Self::Auth(_)
-            | Self::MissingGistScope
-            | Self::NotSignedIn
-            | Self::GitHubApi { status: 401, .. } => CloudSyncErrorKind::AuthExpired,
+            Self::Auth(_) | Self::NotSignedIn | Self::ServerApi { status: 401, .. } => {
+                CloudSyncErrorKind::AuthExpired
+            }
             Self::VaultLocked | Self::PassphraseRotationRequired => CloudSyncErrorKind::VaultLocked,
             Self::Http(_)
-            | Self::GitHubApi {
+            | Self::ServerApi {
                 status: 500..=599 | 408,
                 ..
             } => CloudSyncErrorKind::Network,
@@ -218,21 +211,18 @@ impl CloudSyncError {
     }
 
     pub fn is_auth_expired(&self) -> bool {
-        matches!(
-            self,
-            Self::GitHubApi { status: 401, .. } | Self::MissingGistScope
-        )
+        matches!(self, Self::ServerApi { status: 401, .. })
     }
 
-    /// Returns `true` when an error during Device Flow polling is transient (network glitch,
+    /// Returns `true` when an error during auth polling is transient (network glitch,
     /// HTTP 5xx, or HTTP 429 rate limit) and polling should back off and retry instead of
-    /// aborting the user's verification code.
+    /// aborting the user's browser sign-in flow.
     pub fn is_transient_poll_error(&self) -> bool {
         matches!(
             self,
             Self::Http(_)
                 | Self::RateLimited { .. }
-                | Self::GitHubApi {
+                | Self::ServerApi {
                     status: 408 | 429 | 500..=599,
                     ..
                 }
@@ -244,9 +234,9 @@ impl CloudSyncError {
         match self {
             Self::RateLimited {
                 retry_after_secs, ..
-            } => Some((*retry_after_secs).clamp(60, 3600)),
-            Self::GitHubApi { status: 409, .. } => Some(10),
-            Self::GitHubApi {
+            } => Some((*retry_after_secs).clamp(15, 3600)),
+            Self::ServerApi { status: 409, .. } => Some(10),
+            Self::ServerApi {
                 status: 500..=599, ..
             }
             | Self::Http(_) => Some(15),
@@ -269,13 +259,42 @@ fn relay_has_fleet_token(url: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum CloudSyncProviderKind {
     #[default]
-    GithubGist,
+    OrbitCloud,
+    #[serde(other)]
+    Legacy,
 }
 
 impl CloudSyncProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::GithubGist => "github_gist",
+            Self::OrbitCloud | Self::Legacy => "orbit_cloud",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudAuthProvider {
+    #[default]
+    Github,
+    Google,
+}
+
+impl CloudAuthProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Google => "google",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CloudSyncError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github" => Ok(Self::Github),
+            "google" => Ok(Self::Google),
+            other => Err(CloudSyncError::Auth(format!(
+                "unsupported sign-in provider `{other}` (expected `github` or `google`)"
+            ))),
         }
     }
 }
@@ -302,10 +321,11 @@ pub enum CloudSyncDevicePollStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GitHubDeviceFlowStartView {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
+pub struct CloudAuthFlowStartView {
+    pub flow_id: String,
+    pub poll_secret: String,
+    pub provider: CloudAuthProvider,
+    pub authorize_url: String,
     pub expires_in_secs: u64,
     pub interval_secs: u64,
 }
@@ -322,13 +342,14 @@ pub struct CloudSyncDevicePollView {
 pub struct CloudSyncStatusView {
     pub state: CloudSyncState,
     pub provider: String,
-    pub github_oauth_configured: bool,
-    pub github_client_id_override: Option<String>,
+    pub server_configured: bool,
+    pub server_url_override: Option<String>,
+    pub effective_server_url: Option<String>,
+    pub auth_provider: Option<String>,
+    pub account_id: Option<String>,
     pub account_login: Option<String>,
     pub account_name: Option<String>,
     pub account_avatar_url: Option<String>,
-    pub gist_id: Option<String>,
-    pub gist_html_url: Option<String>,
     pub remote_vault_exists: bool,
     pub auto_sync_enabled: bool,
     pub instant_unlock_enabled: bool,
@@ -355,7 +376,6 @@ pub struct CloudSyncResultView {
     pub pushed_remote: bool,
     pub vault_revision: u64,
     pub synced_at_ms: i64,
-    pub gist_html_url: Option<String>,
 }
 
 /// Shared account-level Fleet Network fabric metadata synced across all logged-in devices.
@@ -373,7 +393,7 @@ pub struct SyncedFleetNetwork {
     pub updated_at_ms: i64,
 }
 
-/// Encrypted payload stored inside the GitHub Secret Gist (serialized as JSON, compressed, AES-256-GCM encrypted).
+/// Encrypted payload stored inside the Orbit Cloud Sync vault (serialized as JSON, compressed, AES-256-GCM encrypted).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CloudVaultPayload {
     pub schema_version: u32,
@@ -453,22 +473,20 @@ pub struct SyncedPreferenceEntry {
 pub struct PersistedCloudSyncConfig {
     #[serde(default)]
     pub provider: CloudSyncProviderKind,
-    #[serde(default)]
-    pub github_access_token: Option<String>,
-    #[serde(default)]
-    pub github_login: Option<String>,
-    #[serde(default)]
-    pub github_name: Option<String>,
-    #[serde(default)]
-    pub github_avatar_url: Option<String>,
-    #[serde(default)]
-    pub github_client_id: Option<String>,
-    #[serde(default)]
-    pub gist_id: Option<String>,
-    #[serde(default)]
-    pub gist_html_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_gist_id: Option<String>,
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_avatar_url: Option<String>,
     #[serde(default)]
     pub require_manual_passphrase: bool,
     #[serde(default)]
@@ -508,15 +526,14 @@ fn default_true() -> bool {
 impl Default for PersistedCloudSyncConfig {
     fn default() -> Self {
         Self {
-            provider: CloudSyncProviderKind::GithubGist,
-            github_access_token: None,
-            github_login: None,
-            github_name: None,
-            github_avatar_url: None,
-            github_client_id: None,
-            gist_id: None,
-            gist_html_url: None,
-            key_gist_id: None,
+            provider: CloudSyncProviderKind::OrbitCloud,
+            server_url: None,
+            session_token: None,
+            auth_provider: None,
+            account_id: None,
+            account_login: None,
+            account_name: None,
+            account_avatar_url: None,
             require_manual_passphrase: false,
             require_manual_passphrase_updated_at_ms: 0,
             cached_key_b64: None,
@@ -538,7 +555,7 @@ impl Default for PersistedCloudSyncConfig {
 
 impl PersistedCloudSyncConfig {
     pub fn is_signed_in(&self) -> bool {
-        self.github_access_token
+        self.session_token
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty())
     }
@@ -574,17 +591,18 @@ impl PersistedCloudSyncConfig {
         } else {
             CloudSyncState::Ready
         };
-        let resolved_cid = resolve_github_client_id(None, self.github_client_id.as_deref());
+        let resolved_url = resolve_cloud_sync_server_url(None, self.server_url.as_deref()).ok();
         CloudSyncStatusView {
             state,
-            provider: self.provider.as_str().to_string(),
-            github_oauth_configured: resolved_cid.is_some(),
-            github_client_id_override: self.github_client_id.clone(),
-            account_login: self.github_login.clone(),
-            account_name: self.github_name.clone(),
-            account_avatar_url: self.github_avatar_url.clone(),
-            gist_id: self.gist_id.clone(),
-            gist_html_url: self.gist_html_url.clone(),
+            provider: CloudSyncProviderKind::OrbitCloud.as_str().to_string(),
+            server_configured: resolved_url.is_some(),
+            server_url_override: self.server_url.clone(),
+            effective_server_url: resolved_url,
+            auth_provider: self.auth_provider.clone(),
+            account_id: self.account_id.clone(),
+            account_login: self.account_login.clone(),
+            account_name: self.account_name.clone(),
+            account_avatar_url: self.account_avatar_url.clone(),
             remote_vault_exists: self.remote_vault_exists,
             auto_sync_enabled: self.auto_sync_enabled,
             instant_unlock_enabled: !self.require_manual_passphrase,
@@ -678,33 +696,69 @@ pub fn generate_sync_passphrase() -> String {
     generate_recovery_passphrase()
 }
 
-/// Resolve the effective GitHub OAuth App Client ID in priority order:
-/// 1. Explicit caller override
-/// 2. Runtime `ORBIT_GITHUB_CLIENT_ID` environment variable
-/// 3. Previously saved override in local config
-/// 4. Compile-time `DEFAULT_GITHUB_CLIENT_ID`
-pub fn resolve_github_client_id(explicit: Option<&str>, saved: Option<&str>) -> Option<String> {
-    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(id.to_string());
+/// Validate and normalize an Orbit Cloud Sync Worker base URL.
+/// Enforces `https://` for remote hosts; permits `http://` strictly for loopback development/tests.
+pub fn normalize_cloud_sync_server_url(raw: &str) -> Result<String, CloudSyncError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(CloudSyncError::MissingServerUrl);
     }
-    if let Ok(env_id) = std::env::var("ORBIT_GITHUB_CLIENT_ID") {
-        let trimmed = env_id.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| CloudSyncError::InvalidServerUrl(e.to_string()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CloudSyncError::InvalidServerUrl("URL is missing a host".into()))?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => {
+            return Err(CloudSyncError::InvalidServerUrl(format!(
+                "scheme `{other}` is not allowed (use https://)"
+            )));
         }
     }
-    if let Some(id) = saved.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(id.to_string());
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CloudSyncError::InvalidServerUrl(
+            "URL must not include embedded credentials".into(),
+        ));
     }
-    let compiled = DEFAULT_GITHUB_CLIENT_ID.trim();
+    Ok(trimmed.to_string())
+}
+
+/// Resolve the effective Orbit Cloud Sync Worker URL in priority order:
+/// 1. Explicit caller override
+/// 2. Runtime `ORBIT_CLOUD_SYNC_URL` environment variable
+/// 3. Previously saved override in local config
+/// 4. Compile-time `DEFAULT_CLOUD_SYNC_URL` / `BUILTIN_CLOUD_SYNC_URL`
+pub fn resolve_cloud_sync_server_url(
+    explicit: Option<&str>,
+    saved: Option<&str>,
+) -> Result<String, CloudSyncError> {
+    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_cloud_sync_server_url(url);
+    }
+    if let Ok(env_url) = std::env::var("ORBIT_CLOUD_SYNC_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return normalize_cloud_sync_server_url(trimmed);
+        }
+    }
+    if let Some(url) = saved.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_cloud_sync_server_url(url);
+    }
+    let compiled = DEFAULT_CLOUD_SYNC_URL.trim();
     if !compiled.is_empty() {
-        return Some(compiled.to_string());
+        return normalize_cloud_sync_server_url(compiled);
     }
-    let builtin = BUILTIN_GITHUB_CLIENT_ID.trim();
+    let builtin = BUILTIN_CLOUD_SYNC_URL.trim();
     if !builtin.is_empty() {
-        return Some(builtin.to_string());
+        return normalize_cloud_sync_server_url(builtin);
     }
-    None
+    Err(CloudSyncError::MissingServerUrl)
 }
 
 /// Strip machine-local loopback URLs (`127.0.0.1`, `localhost`, `[::1]`) before uploading to the
@@ -1633,65 +1687,93 @@ pub fn delete_cli_sync_config(orbit_home: &Path) -> Result<(), CloudSyncError> {
     Ok(())
 }
 
-// --- GitHub OAuth Device Flow + Secret Gist HTTP Client ---
+// --- Orbit Cloud Sync (Cloudflare Workers + D1) HTTP Client ---
 
-#[derive(Debug, Clone)]
-pub struct GitHubUserProfile {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudUserProfile {
+    pub id: String,
+    pub provider: CloudAuthProvider,
     pub login: String,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-pub struct RemoteVaultGist {
-    pub gist_id: String,
-    pub html_url: String,
+pub struct RemoteVault {
     pub envelope: EncryptedVaultEnvelope,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-pub enum GistConditionalFetch {
+pub enum VaultConditionalFetch {
     NotModified,
     Updated {
-        gist: Box<RemoteVaultGist>,
+        vault: Box<RemoteVault>,
         etag: Option<String>,
     },
     NotFound,
 }
 
 #[derive(Debug, Clone)]
-pub enum DevicePollOutcome {
-    Pending,
-    SlowDown { interval_secs: u64 },
-    Authorized { access_token: String },
+pub enum AuthPollOutcome {
+    Pending {
+        interval_secs: Option<u64>,
+    },
+    SlowDown {
+        interval_secs: u64,
+    },
+    Authorized {
+        session_token: String,
+        user: CloudUserProfile,
+    },
     Expired,
-    Denied,
+    Denied {
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
-pub struct GitHubCloudClient {
+pub struct OrbitCloudClient {
     http: Arc<OnceLock<Result<reqwest::Client, String>>>,
-    web_base: String,
-    api_base: String,
+    /// Optional fixed base URL override (used primarily in tests).
+    fixed_base_url: Option<String>,
 }
 
-impl Default for GitHubCloudClient {
+impl Default for OrbitCloudClient {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GitHubCloudClient {
+impl OrbitCloudClient {
     pub fn new() -> Self {
-        Self::with_bases(DEFAULT_GITHUB_WEB_BASE, DEFAULT_GITHUB_API_BASE)
-    }
-
-    pub fn with_bases(web_base: impl Into<String>, api_base: impl Into<String>) -> Self {
         Self {
             http: Arc::new(OnceLock::new()),
-            web_base: web_base.into().trim_end_matches('/').to_string(),
-            api_base: api_base.into().trim_end_matches('/').to_string(),
+            fixed_base_url: None,
         }
+    }
+
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        Self {
+            http: Arc::new(OnceLock::new()),
+            fixed_base_url: (!trimmed.is_empty()).then_some(trimmed),
+        }
+    }
+
+    pub fn resolve_base_url(
+        &self,
+        explicit: Option<&str>,
+        saved: Option<&str>,
+    ) -> Result<String, CloudSyncError> {
+        if let Some(ref fixed) = self.fixed_base_url {
+            return normalize_cloud_sync_server_url(fixed);
+        }
+        resolve_cloud_sync_server_url(explicit, saved)
     }
 
     fn http_client(&self) -> Result<&reqwest::Client, CloudSyncError> {
@@ -1714,525 +1796,345 @@ impl GitHubCloudClient {
             .map_err(|e| CloudSyncError::Http(e.clone()))
     }
 
-    /// Initiate GitHub OAuth 2.0 Device Authorization Grant (`scope=gist`).
-    pub async fn start_device_flow(
+    /// Initiate 1-click browser OAuth sign-in via Orbit Cloud Sync Worker (`github` or `google`).
+    pub async fn start_auth_flow(
         &self,
-        client_id: &str,
-    ) -> Result<GitHubDeviceFlowStartView, CloudSyncError> {
-        let cid = client_id.trim();
-        if cid.is_empty() {
-            return Err(CloudSyncError::MissingClientId);
+        base_url: &str,
+        provider: CloudAuthProvider,
+        device_label: Option<&str>,
+    ) -> Result<CloudAuthFlowStartView, CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/auth/start");
+        let mut payload = serde_json::json!({
+            "provider": provider.as_str(),
+        });
+        if let Some(label) = device_label.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "device_label".into(),
+                serde_json::Value::String(label.to_string()),
+            );
         }
-        let url = format!("{}/login/device/code", self.web_base);
         let resp = self
             .http_client()?
             .post(&url)
             .header("Accept", "application/json")
-            .form(&[("client_id", cid), ("scope", "gist")])
+            .json(&payload)
             .send()
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let (status, headers, body) = read_github_json_response(
+        let (status, headers, body) = read_server_json_response(
             resp,
-            "failed to start GitHub Device Flow",
-            "invalid GitHub response",
+            "failed to start Orbit Cloud sign-in",
+            "invalid sign-in start response",
         )
         .await?;
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "failed to start GitHub Device Flow",
+                "failed to start Orbit Cloud sign-in",
             ));
         }
 
-        if body.get("error").is_some() {
-            let msg = body
-                .get("error_description")
-                .or_else(|| body.get("error"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("failed to start GitHub Device Flow")
-                .to_string();
-            return Err(CloudSyncError::Auth(msg));
-        }
-
-        let device_code = body
-            .get("device_code")
+        let flow_id = body
+            .get("flow_id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| CloudSyncError::Auth("missing device_code in GitHub response".into()))?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| CloudSyncError::Auth("missing flow_id in sync server response".into()))?
             .to_string();
-        let user_code = body
-            .get("user_code")
+        let poll_secret = body
+            .get("poll_secret")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| CloudSyncError::Auth("missing user_code in GitHub response".into()))?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CloudSyncError::Auth("missing poll_secret in sync server response".into())
+            })?
             .to_string();
-        let verification_uri = body
-            .get("verification_uri")
+        let authorize_url = body
+            .get("authorize_url")
             .and_then(|v| v.as_str())
-            .unwrap_or("https://github.com/login/device")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CloudSyncError::Auth("missing authorize_url in sync server response".into())
+            })?
             .to_string();
+        normalize_cloud_sync_server_url(&authorize_url)?;
+        let resolved_provider = body
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .and_then(|s| CloudAuthProvider::parse(s).ok())
+            .unwrap_or(provider);
         let expires_in_secs = body
-            .get("expires_in")
+            .get("expires_in_secs")
             .and_then(|v| v.as_u64())
-            .unwrap_or(900);
-        let interval_secs = body.get("interval").and_then(|v| v.as_u64()).unwrap_or(5);
+            .unwrap_or(600);
+        let interval_secs = body
+            .get("interval_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2);
 
-        Ok(GitHubDeviceFlowStartView {
-            device_code,
-            user_code,
-            verification_uri,
+        Ok(CloudAuthFlowStartView {
+            flow_id,
+            poll_secret,
+            provider: resolved_provider,
+            authorize_url,
             expires_in_secs,
             interval_secs,
         })
     }
 
-    /// Perform one poll against GitHub's Device Flow token endpoint.
-    pub async fn poll_device_flow_once(
+    /// Poll Orbit Cloud Sync Worker once for browser sign-in completion.
+    pub async fn poll_auth_flow_once(
         &self,
-        client_id: &str,
-        device_code: &str,
-    ) -> Result<DevicePollOutcome, CloudSyncError> {
-        let cid = client_id.trim();
-        if cid.is_empty() {
-            return Err(CloudSyncError::MissingClientId);
-        }
-        let url = format!("{}/login/oauth/access_token", self.web_base);
+        base_url: &str,
+        flow_id: &str,
+        poll_secret: &str,
+    ) -> Result<AuthPollOutcome, CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/auth/poll");
         let resp = self
             .http_client()?
             .post(&url)
             .header("Accept", "application/json")
-            .form(&[
-                ("client_id", cid),
-                ("device_code", device_code.trim()),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ])
+            .json(&serde_json::json!({
+                "flow_id": flow_id.trim(),
+                "poll_secret": poll_secret.trim(),
+            }))
             .send()
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let (status, headers, body) = read_github_json_response(
+        let (status, headers, body) = read_server_json_response(
             resp,
-            "failed to poll GitHub OAuth token",
-            "invalid token response",
+            "failed to poll Orbit Cloud sign-in",
+            "invalid sign-in poll response",
         )
         .await?;
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "GitHub OAuth token polling failed",
+                "Orbit Cloud sign-in polling failed",
             ));
         }
 
-        if let Some(token) = body
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(DevicePollOutcome::Authorized {
-                access_token: token.to_string(),
-            });
-        }
-
-        match body.get("error").and_then(|v| v.as_str()) {
-            Some("authorization_pending") => Ok(DevicePollOutcome::Pending),
-            Some("slow_down") => {
-                let interval = body.get("interval").and_then(|v| v.as_u64()).unwrap_or(10);
-                Ok(DevicePollOutcome::SlowDown {
-                    interval_secs: interval,
+        match body.get("status").and_then(|v| v.as_str()) {
+            Some("pending") => Ok(AuthPollOutcome::Pending {
+                interval_secs: body.get("interval_secs").and_then(|v| v.as_u64()),
+            }),
+            Some("slow_down") => Ok(AuthPollOutcome::SlowDown {
+                interval_secs: body
+                    .get("interval_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5),
+            }),
+            Some("expired") => Ok(AuthPollOutcome::Expired),
+            Some("denied") => Ok(AuthPollOutcome::Denied {
+                error: body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+            }),
+            Some("authorized") => {
+                let session_token = body
+                    .get("session_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CloudSyncError::Auth("missing session_token in authorized response".into())
+                    })?
+                    .to_string();
+                let user_val = body.get("user").ok_or_else(|| {
+                    CloudSyncError::Auth("missing user profile in authorized response".into())
+                })?;
+                let user: CloudUserProfile = serde_json::from_value(user_val.clone())
+                    .map_err(|e| CloudSyncError::Auth(format!("invalid user profile: {e}")))?;
+                Ok(AuthPollOutcome::Authorized {
+                    session_token,
+                    user,
                 })
             }
-            Some("expired_token") => Ok(DevicePollOutcome::Expired),
-            Some("access_denied") => Ok(DevicePollOutcome::Denied),
-            Some(other) => {
-                let desc = body
-                    .get("error_description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(other);
-                Err(CloudSyncError::Auth(desc.to_string()))
-            }
+            Some(other) => Err(CloudSyncError::Auth(format!(
+                "unexpected sign-in poll status `{other}`"
+            ))),
             None => Err(CloudSyncError::Auth(
-                "unexpected empty response from GitHub OAuth".into(),
+                "unexpected empty response from Orbit Cloud sign-in poll".into(),
             )),
         }
     }
 
-    /// Verify a GitHub access token and fetch the authenticated user's profile.
-    pub async fn verify_token(&self, token: &str) -> Result<GitHubUserProfile, CloudSyncError> {
-        let trimmed = token.trim();
+    /// Verify an Orbit Cloud session token (`orb_v1_...`) and fetch the authenticated user profile.
+    pub async fn verify_session(
+        &self,
+        base_url: &str,
+        session_token: &str,
+    ) -> Result<CloudUserProfile, CloudSyncError> {
+        let trimmed = session_token.trim();
         if trimmed.is_empty() {
-            return Err(CloudSyncError::Auth("GitHub token is empty".into()));
-        }
-        if trimmed.starts_with("github_pat_") {
             return Err(CloudSyncError::Auth(
-                "Fine-grained GitHub Personal Access Tokens (`github_pat_...`) do not support GitHub Gists. Create a Classic Personal Access Token (`ghp_...`) with the `gist` scope instead.".into(),
+                "Orbit Cloud session token is empty".into(),
             ));
         }
-        let url = format!("{}/user", self.api_base);
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/me");
         let resp = self
             .http_client()?
             .get(&url)
             .header("Authorization", format!("Bearer {trimmed}"))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Accept", "application/json")
             .send()
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let (status, headers, body) =
-            read_github_json_response(resp, "invalid GitHub token", "invalid user response")
-                .await?;
-        // Classic OAuth / classic PAT responses expose `X-OAuth-Scopes`; fine-grained PATs omit it.
-        let scopes_header = headers
-            .get("x-oauth-scopes")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-
-        if !status.is_success() {
-            return Err(github_api_error_from_response(
-                status,
-                &headers,
-                &body,
-                "invalid GitHub token",
-            ));
-        }
-
-        if let Some(ref scopes) = scopes_header {
-            let has_gist = scopes
-                .split(',')
-                .map(str::trim)
-                .any(|s| s.eq_ignore_ascii_case("gist"));
-            if !has_gist {
-                return Err(CloudSyncError::MissingGistScope);
-            }
-        }
-
-        let login = body
-            .get("login")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| CloudSyncError::Auth("missing login in GitHub user profile".into()))?
-            .to_string();
-        let name = body
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let avatar_url = body
-            .get("avatar_url")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-
-        Ok(GitHubUserProfile {
-            login,
-            name,
-            avatar_url,
-        })
-    }
-
-    /// Fetch both encrypted Vault Gist and optional Zero-Friction Auto-Unlock Key Gist.
-    /// Uses cached IDs first and scans `/gists` at most once for any missing gist.
-    pub async fn fetch_vault_and_auto_key(
-        &self,
-        token: &str,
-        cached_vault_gist_id: Option<&str>,
-        cached_key_gist_id: Option<&str>,
-    ) -> Result<(Option<RemoteVaultGist>, Option<RemoteAutoUnlockKey>), CloudSyncError> {
-        self.fetch_vault_and_auto_key_with_options(
-            token,
-            cached_vault_gist_id,
-            cached_key_gist_id,
-            true,
-        )
-        .await
-    }
-
-    /// Variant of [`Self::fetch_vault_and_auto_key`] that skips scanning for the companion
-    /// auto-unlock key gist when `need_auto_key` is `false` (manual passphrase mode), avoiding
-    /// up to 5 pages of `/gists` API calls on every login/sync.
-    pub async fn fetch_vault_and_auto_key_with_options(
-        &self,
-        token: &str,
-        cached_vault_gist_id: Option<&str>,
-        cached_key_gist_id: Option<&str>,
-        need_auto_key: bool,
-    ) -> Result<(Option<RemoteVaultGist>, Option<RemoteAutoUnlockKey>), CloudSyncError> {
-        let mut vault = if let Some(gid) = cached_vault_gist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.fetch_gist_by_id(token, gid).await?
-        } else {
-            None
-        };
-        let mut auto_key = if need_auto_key
-            && let Some(kid) = cached_key_gist_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            self.fetch_auto_unlock_key_by_id(token, kid).await?
-        } else {
-            None
-        };
-
-        if vault.is_some() && (!need_auto_key || auto_key.is_some()) {
-            return Ok((vault, auto_key));
-        }
-
-        // Scan up to 5 pages (500 gists) once for whichever gist is still missing
-        for page in 1..=5u32 {
-            let url = format!("{}/gists?per_page=100&page={page}", self.api_base);
-            let resp = self
-                .http_client()?
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-
-            let (status, headers, list) = read_github_json_response(
-                resp,
-                "failed to list gists",
-                "invalid gists list response",
-            )
-            .await?;
-
-            if !status.is_success() {
-                return Err(github_api_error_from_response(
-                    status,
-                    &headers,
-                    &list,
-                    "failed to list gists",
-                ));
-            }
-
-            let Some(arr) = list.as_array() else {
-                break;
-            };
-            for item in arr {
-                let Some(files) = item.get("files").and_then(|f| f.as_object()) else {
-                    continue;
-                };
-                let Some(gid) = item.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if vault.is_none() && files.contains_key(CLOUD_VAULT_GIST_FILENAME) {
-                    vault = self.fetch_gist_by_id(token, gid).await?;
-                }
-                if need_auto_key
-                    && auto_key.is_none()
-                    && files.contains_key(CLOUD_VAULT_KEY_GIST_FILENAME)
-                {
-                    auto_key = self.fetch_auto_unlock_key_by_id(token, gid).await?;
-                }
-                if vault.is_some() && (!need_auto_key || auto_key.is_some()) {
-                    return Ok((vault, auto_key));
-                }
-            }
-            if arr.len() < 100 {
-                break;
-            }
-        }
-        Ok((vault, auto_key))
-    }
-
-    async fn fetch_auto_unlock_key_by_id(
-        &self,
-        token: &str,
-        gist_id: &str,
-    ) -> Result<Option<RemoteAutoUnlockKey>, CloudSyncError> {
-        let url = format!("{}/gists/{}", self.api_base, gist_id.trim());
-        let resp = self
-            .http_client()?
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", token.trim()))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .await
-            .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-
-        if resp.status().as_u16() == 404 {
-            return Ok(None);
-        }
-        let (status, headers, body) = read_github_json_response(
+        let (status, headers, body) = read_server_json_response(
             resp,
-            "failed to fetch auto-unlock key gist",
-            "invalid key gist response",
+            "invalid Orbit Cloud session",
+            "invalid user profile response",
         )
         .await?;
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "failed to fetch auto-unlock key gist",
+                "invalid Orbit Cloud session",
             ));
         }
 
-        let Some(file_obj) = body
-            .get("files")
-            .and_then(|f| f.get(CLOUD_VAULT_KEY_GIST_FILENAME))
-        else {
-            return Ok(None);
+        serde_json::from_value::<CloudUserProfile>(body)
+            .map_err(|e| CloudSyncError::Auth(format!("invalid user profile response: {e}")))
+    }
+
+    /// Revoke the current device's session token on the sync server (best-effort).
+    pub async fn logout_session(
+        &self,
+        base_url: &str,
+        session_token: &str,
+        all_devices: bool,
+    ) -> Result<(), CloudSyncError> {
+        let trimmed = session_token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/auth/logout");
+        let resp = self
+            .http_client()?
+            .post(&url)
+            .header("Authorization", format!("Bearer {trimmed}"))
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({ "all_devices": all_devices }))
+            .send()
+            .await
+            .map_err(|e| CloudSyncError::Http(e.to_string()))?;
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 401 {
+            return Ok(());
+        }
+        let (status, headers, body) =
+            read_server_json_response(resp, "failed to revoke session", "invalid logout response")
+                .await?;
+        Err(server_api_error_from_response(
+            status,
+            &headers,
+            &body,
+            "failed to revoke session",
+        ))
+    }
+
+    /// Fetch the encrypted vault and optional instant-unlock key in a single round-trip.
+    pub async fn fetch_vault_and_auto_key(
+        &self,
+        base_url: &str,
+        session_token: &str,
+        include_key: bool,
+    ) -> Result<(Option<RemoteVault>, Option<AutoUnlockKeyEnvelope>), CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!(
+            "{base}/v1/vault/bundle?include_key={}",
+            if include_key { "true" } else { "false" }
+        );
+        let resp = self
+            .http_client()?
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", session_token.trim()))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| CloudSyncError::Http(e.to_string()))?;
+
+        let (status, headers, body) = read_server_json_response(
+            resp,
+            "failed to fetch cloud vault bundle",
+            "invalid vault bundle response",
+        )
+        .await?;
+
+        if !status.is_success() {
+            return Err(server_api_error_from_response(
+                status,
+                &headers,
+                &body,
+                "failed to fetch cloud vault bundle",
+            ));
+        }
+
+        let header_etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let vault = match body.get("vault") {
+            Some(v) if !v.is_null() => Some(parse_remote_vault(v, header_etag)?),
+            _ => None,
+        };
+        let auto_key = match body.get("auto_unlock_key") {
+            Some(v) if !v.is_null() => Some(parse_auto_unlock_key(v)?),
+            _ => None,
         };
 
-        let truncated = file_obj
-            .get("truncated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_content = if truncated {
-            let raw_url = file_obj
-                .get("raw_url")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CloudSyncError::InvalidVault("truncated key gist missing raw_url".into())
-                })?;
-            let raw_resp = self
-                .http_client()?
-                .get(raw_url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            read_github_raw_text_response(raw_resp, "failed to fetch truncated key gist").await?
-        } else {
-            file_obj
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CloudSyncError::InvalidVault("key gist file missing content".into())
-                })?
-                .to_string()
-        };
-
-        let envelope: AutoUnlockKeyEnvelope = serde_json::from_str(&raw_content)
-            .map_err(|e| CloudSyncError::InvalidVault(format!("malformed auto-unlock key: {e}")))?;
-        if envelope.format != CLOUD_VAULT_KEY_FORMAT || envelope.version != 1 {
-            return Err(CloudSyncError::InvalidVault(format!(
-                "unsupported auto-unlock key format {} v{}",
-                envelope.format, envelope.version
-            )));
-        }
-
-        Ok(Some(RemoteAutoUnlockKey {
-            gist_id: gist_id.trim().to_string(),
-            envelope,
-        }))
+        Ok((vault, auto_key))
     }
 
-    /// Find and download the user's Orbit Encrypted Vault Secret Gist (checking cached `gist_id` first).
-    pub async fn fetch_vault_gist(
+    /// Fetch the encrypted vault unconditionally.
+    pub async fn fetch_vault(
         &self,
-        token: &str,
-        cached_gist_id: Option<&str>,
-    ) -> Result<Option<RemoteVaultGist>, CloudSyncError> {
-        if let Some(gid) = cached_gist_id.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(vault) = self.fetch_gist_by_id(token, gid).await?
-        {
-            return Ok(Some(vault));
-        }
-        self.scan_gists_for_vault(token).await
-    }
-
-    async fn scan_gists_for_vault(
-        &self,
-        token: &str,
-    ) -> Result<Option<RemoteVaultGist>, CloudSyncError> {
-        for page in 1..=5u32 {
-            let url = format!("{}/gists?per_page=100&page={page}", self.api_base);
-            let resp = self
-                .http_client()?
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-
-            let (status, headers, list) = read_github_json_response(
-                resp,
-                "failed to list gists",
-                "invalid gists list response",
-            )
-            .await?;
-
-            if !status.is_success() {
-                return Err(github_api_error_from_response(
-                    status,
-                    &headers,
-                    &list,
-                    "failed to list gists",
-                ));
-            }
-
-            let Some(arr) = list.as_array() else {
-                break;
-            };
-            for item in arr {
-                let Some(files) = item.get("files").and_then(|f| f.as_object()) else {
-                    continue;
-                };
-                let Some(gid) = item.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if files.contains_key(CLOUD_VAULT_GIST_FILENAME) {
-                    return self.fetch_gist_by_id(token, gid).await;
-                }
-            }
-            if arr.len() < 100 {
-                break;
-            }
-        }
-        Ok(None)
-    }
-
-    async fn fetch_gist_by_id(
-        &self,
-        token: &str,
-        gist_id: &str,
-    ) -> Result<Option<RemoteVaultGist>, CloudSyncError> {
+        base_url: &str,
+        session_token: &str,
+    ) -> Result<Option<RemoteVault>, CloudSyncError> {
         match self
-            .fetch_gist_by_id_conditional(token, gist_id, None)
+            .fetch_vault_conditional(base_url, session_token, None)
             .await?
         {
-            GistConditionalFetch::Updated { gist, .. } => Ok(Some(*gist)),
-            GistConditionalFetch::NotModified | GistConditionalFetch::NotFound => Ok(None),
+            VaultConditionalFetch::Updated { vault, .. } => Ok(Some(*vault)),
+            VaultConditionalFetch::NotModified | VaultConditionalFetch::NotFound => Ok(None),
         }
     }
 
-    /// Fetch the user's Cloud Sync Vault Gist using `If-None-Match` (`ETag`) conditional requests
-    /// so instant polling costs zero payload decryption and preserves GitHub API rate limit on HTTP 304.
-    pub async fn fetch_vault_gist_conditional(
+    /// Fetch the encrypted vault using `If-None-Match` (`ETag`) conditional requests so
+    /// background polling transfers zero bytes on HTTP 304.
+    pub async fn fetch_vault_conditional(
         &self,
-        token: &str,
-        gist_id: &str,
+        base_url: &str,
+        session_token: &str,
         if_none_match: Option<&str>,
-    ) -> Result<GistConditionalFetch, CloudSyncError> {
-        self.fetch_gist_by_id_conditional(token, gist_id, if_none_match)
-            .await
-    }
-
-    async fn fetch_gist_by_id_conditional(
-        &self,
-        token: &str,
-        gist_id: &str,
-        if_none_match: Option<&str>,
-    ) -> Result<GistConditionalFetch, CloudSyncError> {
-        let url = format!("{}/gists/{}", self.api_base, gist_id.trim());
+    ) -> Result<VaultConditionalFetch, CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/vault");
         let mut req = self
             .http_client()?
             .get(&url)
-            .header("Authorization", format!("Bearer {}", token.trim()))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+            .header("Authorization", format!("Bearer {}", session_token.trim()))
+            .header("Accept", "application/json");
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.header("If-None-Match", etag);
         }
@@ -2242,197 +2144,104 @@ impl GitHubCloudClient {
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
         if resp.status().as_u16() == 304 {
-            return Ok(GistConditionalFetch::NotModified);
+            return Ok(VaultConditionalFetch::NotModified);
         }
         if resp.status().as_u16() == 404 {
-            return Ok(GistConditionalFetch::NotFound);
+            return Ok(VaultConditionalFetch::NotFound);
         }
-        let (status, headers, body) =
-            read_github_json_response(resp, "failed to fetch gist", "invalid gist response")
-                .await?;
-        let etag = headers
+
+        let (status, headers, body) = read_server_json_response(
+            resp,
+            "failed to fetch cloud vault",
+            "invalid vault response",
+        )
+        .await?;
+        let header_etag = headers
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "failed to fetch gist",
+                "failed to fetch cloud vault",
             ));
         }
 
-        let Some(file_obj) = body
-            .get("files")
-            .and_then(|f| f.get(CLOUD_VAULT_GIST_FILENAME))
-        else {
-            return Ok(GistConditionalFetch::NotFound);
-        };
-
-        let html_url = body
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let truncated = file_obj
-            .get("truncated")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let raw_content = if truncated {
-            let raw_url = file_obj
-                .get("raw_url")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    CloudSyncError::InvalidVault("truncated gist missing raw_url".into())
-                })?;
-            let raw_resp = self
-                .http_client()?
-                .get(raw_url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            read_github_raw_text_response(raw_resp, "failed to fetch truncated vault gist").await?
-        } else {
-            file_obj
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| CloudSyncError::InvalidVault("gist file missing content".into()))?
-                .to_string()
-        };
-
-        let envelope: EncryptedVaultEnvelope = serde_json::from_str(&raw_content)
-            .map_err(|e| CloudSyncError::InvalidVault(format!("malformed vault envelope: {e}")))?;
-        validate_envelope_header(&envelope)?;
-
-        Ok(GistConditionalFetch::Updated {
-            gist: Box::new(RemoteVaultGist {
-                gist_id: gist_id.trim().to_string(),
-                html_url,
-                envelope,
-            }),
+        let vault = parse_remote_vault(&body, header_etag)?;
+        let etag = vault.etag.clone();
+        Ok(VaultConditionalFetch::Updated {
+            vault: Box::new(vault),
             etag,
         })
     }
 
-    /// Create or update the user's Orbit Encrypted Vault Secret Gist, returning `(gist_id, html_url, etag)`.
-    pub async fn save_vault_gist_with_etag(
+    /// Upload an encrypted vault envelope to Orbit Cloud Sync, returning `(revision, etag)`.
+    pub async fn save_vault_with_etag(
         &self,
-        token: &str,
-        existing_gist_id: Option<&str>,
+        base_url: &str,
+        session_token: &str,
+        revision: u64,
         envelope: &EncryptedVaultEnvelope,
-    ) -> Result<(String, String, Option<String>), CloudSyncError> {
-        let content = serde_json::to_string_pretty(envelope)
-            .map_err(|e| CloudSyncError::InvalidVault(e.to_string()))?;
+    ) -> Result<(u64, Option<String>), CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/vault");
+        let resp = self
+            .http_client()?
+            .put(&url)
+            .header("Authorization", format!("Bearer {}", session_token.trim()))
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({
+                "envelope": envelope,
+                "revision": revision,
+            }))
+            .send()
+            .await
+            .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let (resp, creating) =
-            if let Some(gid) = existing_gist_id.map(str::trim).filter(|s| !s.is_empty()) {
-                let url = format!("{}/gists/{gid}", self.api_base);
-                let payload = serde_json::json!({
-                    "description": CLOUD_VAULT_GIST_DESCRIPTION,
-                    "files": {
-                        CLOUD_VAULT_GIST_FILENAME: {
-                            "content": content,
-                        }
-                    }
-                });
-                let r = self
-                    .http_client()?
-                    .patch(&url)
-                    .header("Authorization", format!("Bearer {}", token.trim()))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-                (r, false)
-            } else {
-                let url = format!("{}/gists", self.api_base);
-                let payload = serde_json::json!({
-                    "description": CLOUD_VAULT_GIST_DESCRIPTION,
-                    "public": false,
-                    "files": {
-                        CLOUD_VAULT_GIST_FILENAME: {
-                            "content": content,
-                        }
-                    }
-                });
-                let r = self
-                    .http_client()?
-                    .post(&url)
-                    .header("Authorization", format!("Bearer {}", token.trim()))
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-                (r, true)
-            };
-
-        let status = resp.status();
-        // If PATCH returned 404 (user manually deleted the gist on GitHub), transparently recreate it!
-        if !creating && status.as_u16() == 404 {
-            return Box::pin(self.save_vault_gist_with_etag(token, None, envelope)).await;
-        }
-
-        let (status, headers, body) = read_github_json_response(
+        let (status, headers, body) = read_server_json_response(
             resp,
-            "failed to save vault gist",
-            "invalid gist save response",
+            "failed to save cloud vault",
+            "invalid vault save response",
         )
         .await?;
-        let etag = headers
+        let header_etag = headers
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "failed to save vault gist",
+                "failed to save cloud vault",
             ));
         }
 
-        let id = body
-            .get("id")
+        let saved_rev = body
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(revision);
+        let etag = body
+            .get("etag")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| CloudSyncError::InvalidVault("gist save missing id".into()))?
-            .to_string();
-        let html_url = body
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        Ok((id, html_url, etag))
+            .map(ToOwned::to_owned)
+            .or(header_etag);
+        Ok((saved_rev, etag))
     }
 
-    /// Create or update the user's Orbit Encrypted Vault Secret Gist.
-    pub async fn save_vault_gist(
+    /// Upload or update the account's Zero-Friction Auto-Unlock Key envelope.
+    pub async fn save_auto_unlock_key(
         &self,
-        token: &str,
-        existing_gist_id: Option<&str>,
-        envelope: &EncryptedVaultEnvelope,
-    ) -> Result<(String, String), CloudSyncError> {
-        let (id, html_url, _) = self
-            .save_vault_gist_with_etag(token, existing_gist_id, envelope)
-            .await?;
-        Ok((id, html_url))
-    }
-
-    /// Create or update the companion private Secret Gist holding the Zero-Friction Auto-Unlock Key.
-    pub async fn save_auto_unlock_key_gist(
-        &self,
-        token: &str,
-        existing_key_gist_id: Option<&str>,
+        base_url: &str,
+        session_token: &str,
         key: &DerivedVaultKey,
-    ) -> Result<String, CloudSyncError> {
+    ) -> Result<(), CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/vault/key");
         let envelope = AutoUnlockKeyEnvelope {
             format: CLOUD_VAULT_KEY_FORMAT.to_string(),
             version: 1,
@@ -2441,116 +2250,111 @@ impl GitHubCloudClient {
             kdf_params: Some(key.kdf_params),
             updated_at_ms: now_unix_ms(),
         };
-        let content = serde_json::to_string_pretty(&envelope)
-            .map_err(|e| CloudSyncError::InvalidVault(e.to_string()))?;
+        let resp = self
+            .http_client()?
+            .put(&url)
+            .header("Authorization", format!("Bearer {}", session_token.trim()))
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({ "envelope": envelope }))
+            .send()
+            .await
+            .map_err(|e| CloudSyncError::Http(e.to_string()))?;
 
-        let (resp, creating) = if let Some(gid) = existing_key_gist_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let url = format!("{}/gists/{gid}", self.api_base);
-            let payload = serde_json::json!({
-                "description": CLOUD_VAULT_KEY_GIST_DESCRIPTION,
-                "files": {
-                    CLOUD_VAULT_KEY_GIST_FILENAME: {
-                        "content": content,
-                    }
-                }
-            });
-            let r = self
-                .http_client()?
-                .patch(&url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            (r, false)
-        } else {
-            let url = format!("{}/gists", self.api_base);
-            let payload = serde_json::json!({
-                "description": CLOUD_VAULT_KEY_GIST_DESCRIPTION,
-                "public": false,
-                "files": {
-                    CLOUD_VAULT_KEY_GIST_FILENAME: {
-                        "content": content,
-                    }
-                }
-            });
-            let r = self
-                .http_client()?
-                .post(&url)
-                .header("Authorization", format!("Bearer {}", token.trim()))
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-            (r, true)
-        };
-
-        let status = resp.status();
-        if !creating && status.as_u16() == 404 {
-            return Box::pin(self.save_auto_unlock_key_gist(token, None, key)).await;
-        }
-
-        let (status, headers, body) = read_github_json_response(
+        let (status, headers, body) = read_server_json_response(
             resp,
-            "failed to save auto-unlock key gist",
-            "invalid key gist save response",
+            "failed to save auto-unlock key",
+            "invalid auto-unlock key save response",
         )
         .await?;
 
         if !status.is_success() {
-            return Err(github_api_error_from_response(
+            return Err(server_api_error_from_response(
                 status,
                 &headers,
                 &body,
-                "failed to save auto-unlock key gist",
+                "failed to save auto-unlock key",
             ));
         }
-
-        body.get("id")
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| CloudSyncError::InvalidVault("key gist save missing id".into()))
+        Ok(())
     }
 
-    /// Delete a GitHub Gist by ID (ignores 404 Already Deleted).
-    pub async fn delete_gist(&self, token: &str, gist_id: &str) -> Result<(), CloudSyncError> {
-        let gid = gist_id.trim();
-        if gid.is_empty() {
-            return Ok(());
-        }
-        let url = format!("{}/gists/{gid}", self.api_base);
+    /// Delete the account's Auto-Unlock Key (used when switching to manual passphrase mode).
+    pub async fn delete_auto_unlock_key(
+        &self,
+        base_url: &str,
+        session_token: &str,
+    ) -> Result<(), CloudSyncError> {
+        let base = normalize_cloud_sync_server_url(base_url)?;
+        let url = format!("{base}/v1/vault/key");
         let resp = self
             .http_client()?
             .delete(&url)
-            .header("Authorization", format!("Bearer {}", token.trim()))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", format!("Bearer {}", session_token.trim()))
+            .header("Accept", "application/json")
             .send()
             .await
             .map_err(|e| CloudSyncError::Http(e.to_string()))?;
+
         let status = resp.status();
         if status.is_success() || status.as_u16() == 404 {
             return Ok(());
         }
-        let headers = resp.headers().clone();
-        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-        Err(github_api_error_from_response(
+        let (status, headers, body) = read_server_json_response(
+            resp,
+            "failed to delete auto-unlock key",
+            "invalid auto-unlock key delete response",
+        )
+        .await?;
+        Err(server_api_error_from_response(
             status,
             &headers,
             &body,
-            "failed to delete gist",
+            "failed to delete auto-unlock key",
         ))
     }
 }
 
-async fn read_github_json_response(
+fn parse_remote_vault(
+    val: &serde_json::Value,
+    header_etag: Option<String>,
+) -> Result<RemoteVault, CloudSyncError> {
+    let env_val = val
+        .get("envelope")
+        .ok_or_else(|| CloudSyncError::InvalidVault("vault response missing envelope".into()))?;
+    let envelope: EncryptedVaultEnvelope = serde_json::from_value(env_val.clone())
+        .map_err(|e| CloudSyncError::InvalidVault(format!("malformed vault envelope: {e}")))?;
+    validate_envelope_header(&envelope)?;
+    let revision = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(0);
+    let updated_at_ms = val
+        .get("updated_at_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(envelope.updated_at_ms);
+    let etag = val
+        .get("etag")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .or(header_etag);
+    Ok(RemoteVault {
+        envelope,
+        revision,
+        updated_at_ms,
+        etag,
+    })
+}
+
+fn parse_auto_unlock_key(val: &serde_json::Value) -> Result<AutoUnlockKeyEnvelope, CloudSyncError> {
+    let envelope: AutoUnlockKeyEnvelope = serde_json::from_value(val.clone())
+        .map_err(|e| CloudSyncError::InvalidVault(format!("malformed auto-unlock key: {e}")))?;
+    if envelope.format != CLOUD_VAULT_KEY_FORMAT || envelope.version != 1 {
+        return Err(CloudSyncError::InvalidVault(format!(
+            "unsupported auto-unlock key format {} v{}",
+            envelope.format, envelope.version
+        )));
+    }
+    Ok(envelope)
+}
+
+async fn read_server_json_response(
     resp: reqwest::Response,
     error_fallback: &str,
     parse_context: &str,
@@ -2582,7 +2386,7 @@ async fn read_github_json_response(
                 } else {
                     format!("{error_fallback} ({snippet})")
                 };
-                return Err(github_api_error_from_response(
+                return Err(server_api_error_from_response(
                     status,
                     &headers,
                     &serde_json::Value::Null,
@@ -2594,51 +2398,18 @@ async fn read_github_json_response(
     }
 }
 
-async fn read_github_raw_text_response(
-    resp: reqwest::Response,
-    error_fallback: &str,
-) -> Result<String, CloudSyncError> {
-    let status = resp.status();
-    let headers = resp.headers().clone();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| CloudSyncError::Http(e.to_string()))?;
-    if !status.is_success() {
-        let parsed = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
-        return Err(github_api_error_from_response(
-            status,
-            &headers,
-            &parsed,
-            error_fallback,
-        ));
-    }
-    Ok(text)
-}
-
-fn parse_rate_limit_retry_after_secs(
-    headers: &reqwest::header::HeaderMap,
-    now_unix_secs: u64,
-) -> u64 {
+fn parse_rate_limit_retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
     if let Some(secs) = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
-        return secs.clamp(60, 3600);
+        return secs.clamp(15, 3600);
     }
-    if let Some(reset_ts) = headers
-        .get("x-ratelimit-reset")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        let delta = reset_ts.saturating_sub(now_unix_secs).saturating_add(5);
-        return delta.clamp(60, 3600);
-    }
-    300
+    60
 }
 
-fn github_api_error_from_response(
+fn server_api_error_from_response(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &serde_json::Value,
@@ -2652,82 +2423,69 @@ fn github_api_error_from_response(
         .unwrap_or(fallback)
         .to_string();
     let status_u16 = status.as_u16();
-    let remaining_zero = headers
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == "0");
-    let has_retry_after = headers.contains_key(reqwest::header::RETRY_AFTER);
     let lower_msg = message.to_ascii_lowercase();
-    let msg_rate_limited = lower_msg.contains("rate limit")
-        || lower_msg.contains("abuse detection")
-        || lower_msg.contains("too many requests");
-    if status_u16 == 429
-        || (status_u16 == 403 && (remaining_zero || msg_rate_limited || has_retry_after))
-    {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let retry_after_secs = parse_rate_limit_retry_after_secs(headers, now_secs);
+    let msg_rate_limited =
+        lower_msg.contains("rate limit") || lower_msg.contains("too many requests");
+    if status_u16 == 429 || (status_u16 == 403 && msg_rate_limited) {
+        let retry_after_secs = parse_rate_limit_retry_after_secs(headers);
         CloudSyncError::RateLimited {
             status: status_u16,
             retry_after_secs,
             message,
         }
     } else {
-        CloudSyncError::GitHubApi {
+        CloudSyncError::ServerApi {
             status: status_u16,
             message,
         }
     }
 }
 
-/// Reconstruct a [`DerivedVaultKey`] from the Dual-Gist Auto-Unlock Key envelope, binding the salt
-/// and KDF parameters from the encrypted Vault Gist when available.
+/// Reconstruct a [`DerivedVaultKey`] from the Auto-Unlock Key envelope, binding the salt
+/// and KDF parameters from the encrypted Vault when available.
 pub fn derived_key_from_auto_unlock(
-    remote_key: &RemoteAutoUnlockKey,
-    remote_vault: Option<&RemoteVaultGist>,
+    remote_key: &AutoUnlockKeyEnvelope,
+    remote_vault: Option<&RemoteVault>,
 ) -> Result<DerivedVaultKey, CloudSyncError> {
     let (salt_b64, kdf_params) = if let Some(vault) = remote_vault {
         (vault.envelope.salt_b64.clone(), vault.envelope.kdf_params)
     } else {
         (
             remote_key
-                .envelope
                 .salt_b64
                 .clone()
                 .unwrap_or_else(orbit_crypto::generate_vault_salt_b64),
-            remote_key.envelope.kdf_params.unwrap_or_default(),
+            remote_key.kdf_params.unwrap_or_default(),
         )
     };
-    DerivedVaultKey::from_b64(&remote_key.envelope.key_b64, salt_b64, kdf_params)
+    DerivedVaultKey::from_b64(&remote_key.key_b64, salt_b64, kdf_params)
         .map_err(|e| CloudSyncError::InvalidVault(e.to_string()))
 }
 
-/// High-level helper used by both `OrbitAppCore` and `orbit` CLI to decrypt or initialize the remote vault
-/// given a passphrase, returning the derived key + optional remote payload + remote gist info.
+/// High-level helper used by both `OrbitClientCore` and `orbit` CLI to decrypt or initialize
+/// the remote vault given a passphrase.
 pub async fn unlock_remote_vault_with_passphrase(
-    client: &GitHubCloudClient,
-    token: &str,
-    cached_gist_id: Option<&str>,
+    client: &OrbitCloudClient,
+    base_url: &str,
+    session_token: &str,
     passphrase: &str,
 ) -> Result<
     (
         DerivedVaultKey,
-        Option<RemoteVaultGist>,
+        Option<RemoteVault>,
         Option<CloudVaultPayload>,
     ),
     CloudSyncError,
 > {
-    let remote = client.fetch_vault_gist(token, cached_gist_id).await?;
-    if let Some(gist) = remote {
+    let remote = client.fetch_vault(base_url, session_token).await?;
+    if let Some(vault) = remote {
         let key = derive_vault_key(
             passphrase,
-            &gist.envelope.salt_b64,
-            gist.envelope.kdf_params,
+            &vault.envelope.salt_b64,
+            vault.envelope.kdf_params,
         )?;
-        let payload: CloudVaultPayload = decrypt_vault_json(&key, &gist.envelope)?;
-        Ok((key, Some(gist), Some(payload)))
+        let payload: CloudVaultPayload = decrypt_vault_json(&key, &vault.envelope)?;
+        Ok((key, Some(vault), Some(payload)))
     } else {
         let key = derive_new_vault_key(passphrase)?;
         Ok((key, None, None))
@@ -2737,40 +2495,27 @@ pub async fn unlock_remote_vault_with_passphrase(
 /// High-level helper to decrypt a fetched remote vault using the locally cached derived key.
 pub fn decrypt_remote_with_cached_key(
     key: &DerivedVaultKey,
-    gist: &RemoteVaultGist,
+    vault: &RemoteVault,
 ) -> Result<CloudVaultPayload, CloudSyncError> {
-    if !key.matches_envelope(&gist.envelope) {
+    if !key.matches_envelope(&vault.envelope) {
         return Err(CloudSyncError::PassphraseRotationRequired);
     }
-    let payload: CloudVaultPayload = decrypt_vault_json(key, &gist.envelope)?;
+    let payload: CloudVaultPayload = decrypt_vault_json(key, &vault.envelope)?;
     Ok(payload)
 }
 
-/// Encrypt a `CloudVaultPayload` with `key` and upload it to GitHub Secret Gist, returning `(gist_id, html_url, etag)`.
+/// Encrypt a `CloudVaultPayload` with `key` and upload it to Orbit Cloud Sync, returning `(revision, etag)`.
 pub async fn push_vault_payload_with_etag(
-    client: &GitHubCloudClient,
-    token: &str,
-    existing_gist_id: Option<&str>,
+    client: &OrbitCloudClient,
+    base_url: &str,
+    session_token: &str,
     key: &DerivedVaultKey,
     payload: &CloudVaultPayload,
-) -> Result<(String, String, Option<String>), CloudSyncError> {
+) -> Result<(u64, Option<String>), CloudSyncError> {
     let envelope = encrypt_vault_json(key, payload, payload.updated_at_ms)?;
     client
-        .save_vault_gist_with_etag(token, existing_gist_id, &envelope)
+        .save_vault_with_etag(base_url, session_token, payload.revision, &envelope)
         .await
-}
-
-/// Encrypt a `CloudVaultPayload` with `key` and upload it to GitHub Secret Gist.
-pub async fn push_vault_payload(
-    client: &GitHubCloudClient,
-    token: &str,
-    existing_gist_id: Option<&str>,
-    key: &DerivedVaultKey,
-    payload: &CloudVaultPayload,
-) -> Result<(String, String), CloudSyncError> {
-    let (id, html_url, _) =
-        push_vault_payload_with_etag(client, token, existing_gist_id, key, payload).await?;
-    Ok((id, html_url))
 }
 
 #[cfg(test)]
@@ -2801,16 +2546,30 @@ mod tests {
     }
 
     #[test]
-    fn resolves_builtin_github_client_id_when_unset() {
-        assert_eq!(DEFAULT_GITHUB_CLIENT_ID, BUILTIN_GITHUB_CLIENT_ID);
+    fn resolves_and_validates_cloud_sync_server_urls() {
         assert_eq!(
-            resolve_github_client_id(Some("Ov23liOverride"), None).as_deref(),
-            Some("Ov23liOverride")
+            resolve_cloud_sync_server_url(Some("https://orbit-sync.example.workers.dev/"), None,)
+                .expect("https url"),
+            "https://orbit-sync.example.workers.dev"
         );
         assert_eq!(
-            resolve_github_client_id(None, None).as_deref(),
-            Some(BUILTIN_GITHUB_CLIENT_ID)
+            normalize_cloud_sync_server_url("http://127.0.0.1:8787/")
+                .expect("loopback http allowed"),
+            "http://127.0.0.1:8787"
         );
+        assert!(normalize_cloud_sync_server_url("http://example.com").is_err());
+        assert!(normalize_cloud_sync_server_url("javascript:alert(1)").is_err());
+
+        // Legacy `github_gist` persisted configs deserialize cleanly as signed-out OrbitCloud configs
+        let legacy_json = serde_json::json!({
+            "provider": "github_gist",
+            "github_access_token": "gho_legacy",
+            "auto_sync_enabled": false
+        });
+        let parsed: PersistedCloudSyncConfig =
+            serde_json::from_value(legacy_json).expect("legacy config deserializes");
+        assert!(!parsed.is_signed_in());
+        assert!(!parsed.auto_sync_enabled);
     }
 
     #[test]
@@ -3298,22 +3057,25 @@ mod tests {
     #[test]
     fn device_link_uri_roundtrip_and_validation() {
         let payload = CloudSyncDeviceLinkPayload {
-            v: 1,
-            github_access_token: "gho_test_token_12345".into(),
+            v: CLOUD_SYNC_DEVICE_LINK_VERSION,
+            session_token: "orb_v1_test_session_12345".into(),
+            server_url: Some("https://orbit-sync.example.workers.dev".into()),
             key_b64: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
             salt_b64: Some(orbit_crypto::generate_vault_salt_b64()),
             kdf_params: Some(orbit_crypto::VaultKdfParams::default()),
-            gist_id: Some("gist_vault_1".into()),
-            key_gist_id: Some("gist_key_1".into()),
-            github_login: Some("octocat".into()),
+            auth_provider: Some("github".into()),
+            account_login: Some("octocat".into()),
             relay_url: Some("wss://tunnel.trycloudflare.com?ft=tok_xyz".into()),
         };
         let uri = encode_device_link_uri(&payload).expect("encode uri");
         assert!(uri.starts_with(CLOUD_SYNC_DEVICE_LINK_PREFIX));
         let decoded = decode_device_link_uri(&uri).expect("decode uri");
-        assert_eq!(decoded.github_access_token, "gho_test_token_12345");
-        assert_eq!(decoded.gist_id.as_deref(), Some("gist_vault_1"));
-        assert_eq!(decoded.key_gist_id.as_deref(), Some("gist_key_1"));
+        assert_eq!(decoded.session_token, "orb_v1_test_session_12345");
+        assert_eq!(
+            decoded.server_url.as_deref(),
+            Some("https://orbit-sync.example.workers.dev")
+        );
+        assert_eq!(decoded.auth_provider.as_deref(), Some("github"));
         assert_eq!(
             decoded.relay_url.as_deref(),
             Some("wss://tunnel.trycloudflare.com?ft=tok_xyz")
@@ -3329,7 +3091,7 @@ mod tests {
         assert!(decode_device_link_uri(&bad_ver_uri).is_err());
 
         let empty_tok = CloudSyncDeviceLinkPayload {
-            github_access_token: "   ".into(),
+            session_token: "   ".into(),
             ..payload
         };
         let empty_tok_uri = encode_device_link_uri(&empty_tok).expect("encode empty tok");
@@ -3340,20 +3102,18 @@ mod tests {
     fn derived_key_from_auto_unlock_prefers_vault_kdf_metadata() {
         let key = orbit_crypto::generate_random_vault_key();
         let vault_salt = orbit_crypto::generate_vault_salt_b64();
-        let remote_key = RemoteAutoUnlockKey {
-            gist_id: "kid_1".into(),
-            envelope: AutoUnlockKeyEnvelope {
-                format: CLOUD_VAULT_KEY_FORMAT.into(),
-                version: 1,
-                key_b64: key.key_b64().to_string(),
-                salt_b64: Some(key.salt_b64.clone()),
-                kdf_params: Some(key.kdf_params),
-                updated_at_ms: 1000,
-            },
+        let remote_key = AutoUnlockKeyEnvelope {
+            format: CLOUD_VAULT_KEY_FORMAT.into(),
+            version: 1,
+            key_b64: key.key_b64().to_string(),
+            salt_b64: Some(key.salt_b64.clone()),
+            kdf_params: Some(key.kdf_params),
+            updated_at_ms: 1000,
         };
-        let dummy_vault = RemoteVaultGist {
-            gist_id: "vid_1".into(),
-            html_url: String::new(),
+        let dummy_vault = RemoteVault {
+            revision: 1,
+            updated_at_ms: 1000,
+            etag: Some("\"etag-1\"".into()),
             envelope: EncryptedVaultEnvelope {
                 format: orbit_crypto::CLOUD_VAULT_ENVELOPE_FORMAT.into(),
                 kdf: orbit_crypto::CLOUD_VAULT_KDF.into(),
@@ -3485,71 +3245,6 @@ mod tests {
     }
 
     #[test]
-    fn github_api_error_parses_403_and_429_rate_limit_headers() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-ratelimit-remaining", "0".parse().expect("hdr"));
-        let reset_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("now")
-            .as_secs()
-            + 120;
-        headers.insert(
-            "x-ratelimit-reset",
-            reset_at.to_string().parse().expect("hdr"),
-        );
-        let body = serde_json::json!({
-            "message": "API rate limit exceeded for user ID 123"
-        });
-        let err = github_api_error_from_response(
-            reqwest::StatusCode::FORBIDDEN,
-            &headers,
-            &body,
-            "fallback",
-        );
-        match err {
-            CloudSyncError::RateLimited {
-                status,
-                retry_after_secs,
-                ..
-            } => {
-                assert_eq!(status, 403);
-                assert!((110..=140).contains(&retry_after_secs));
-                assert_eq!(err.backoff_hint_secs(), Some(retry_after_secs));
-            }
-            other => panic!("expected RateLimited, got {other:?}"),
-        }
-
-        let mut headers_429 = reqwest::header::HeaderMap::new();
-        headers_429.insert(reqwest::header::RETRY_AFTER, "180".parse().expect("hdr"));
-        let err_429 = github_api_error_from_response(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            &headers_429,
-            &serde_json::json!({"message": "secondary rate limit"}),
-            "fallback",
-        );
-        assert!(matches!(
-            err_429,
-            CloudSyncError::RateLimited {
-                status: 429,
-                retry_after_secs: 180,
-                ..
-            }
-        ));
-
-        let err_401 = github_api_error_from_response(
-            reqwest::StatusCode::UNAUTHORIZED,
-            &reqwest::header::HeaderMap::new(),
-            &serde_json::json!({"message": "Bad credentials"}),
-            "fallback",
-        );
-        assert!(matches!(
-            err_401,
-            CloudSyncError::GitHubApi { status: 401, .. }
-        ));
-        assert_eq!(err_401.backoff_hint_secs(), None);
-    }
-
-    #[test]
     fn merge_with_network_adopts_remote_fleet_id_over_newer_local_bootstrap_and_syncs_mesh_participate()
      {
         let mut remote = CloudVaultPayload {
@@ -3623,30 +3318,41 @@ mod tests {
     }
 
     #[test]
-    fn cloud_sync_error_classification_and_abuse_detection() {
-        let abuse = github_api_error_from_response(
-            reqwest::StatusCode::FORBIDDEN,
-            &reqwest::header::HeaderMap::new(),
-            &serde_json::json!({
-                "message": "You have triggered an abuse detection mechanism and have been temporarily blocked."
-            }),
+    fn server_api_error_parses_rate_limit_and_401_auth_expiry() {
+        let mut headers_429 = reqwest::header::HeaderMap::new();
+        headers_429.insert(reqwest::header::RETRY_AFTER, "180".parse().expect("hdr"));
+        let err_429 = server_api_error_from_response(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &headers_429,
+            &serde_json::json!({"message": "too many requests"}),
             "fallback",
         );
         assert!(matches!(
-            abuse,
-            CloudSyncError::RateLimited { status: 403, .. }
+            err_429,
+            CloudSyncError::RateLimited {
+                status: 429,
+                retry_after_secs: 180,
+                ..
+            }
         ));
-        assert_eq!(abuse.error_kind(), CloudSyncErrorKind::RateLimited);
-        assert!(!abuse.is_auth_expired());
-        assert!(abuse.is_transient_poll_error());
+        assert_eq!(err_429.error_kind(), CloudSyncErrorKind::RateLimited);
+        assert!(!err_429.is_auth_expired());
+        assert!(err_429.is_transient_poll_error());
 
-        let auth_err = CloudSyncError::GitHubApi {
-            status: 401,
-            message: "Bad credentials".into(),
-        };
-        assert_eq!(auth_err.error_kind(), CloudSyncErrorKind::AuthExpired);
-        assert!(auth_err.is_auth_expired());
-        assert!(!auth_err.is_transient_poll_error());
+        let err_401 = server_api_error_from_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            &reqwest::header::HeaderMap::new(),
+            &serde_json::json!({"message": "Invalid or expired Orbit Cloud session"}),
+            "fallback",
+        );
+        assert!(matches!(
+            err_401,
+            CloudSyncError::ServerApi { status: 401, .. }
+        ));
+        assert_eq!(err_401.error_kind(), CloudSyncErrorKind::AuthExpired);
+        assert!(err_401.is_auth_expired());
+        assert!(!err_401.is_transient_poll_error());
+        assert_eq!(err_401.backoff_hint_secs(), None);
 
         let net_err = CloudSyncError::Http("connection reset".into());
         assert_eq!(net_err.error_kind(), CloudSyncErrorKind::Network);
@@ -3654,12 +3360,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_client_handles_html_429_and_validates_pat_scopes() {
+    async fn orbit_cloud_client_handles_auth_poll_and_html_429() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind mock github");
+            .expect("bind mock cloud sync");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             for _ in 0..3 {
@@ -3670,19 +3376,40 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                let resp = if first_line.contains("/login/device/code")
-                    || first_line.contains("/login/oauth/access_token")
-                {
+                let resp = if first_line.contains("/v1/auth/start") {
                     let body = "<html>Rate limit page</html>";
                     format!(
                         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
-                } else {
-                    // Classic PAT without `gist` scope
-                    let body = "{\"login\":\"octocat\"}";
+                } else if first_line.contains("/v1/auth/poll") {
+                    let body = serde_json::json!({
+                        "status": "authorized",
+                        "session_token": "orb_v1_test_tok_9876543210",
+                        "user": {
+                            "id": "usr_1",
+                            "provider": "google",
+                            "login": "alice@gmail.com",
+                            "name": "Alice",
+                            "avatar_url": null
+                        }
+                    })
+                    .to_string();
                     format!(
-                        "HTTP/1.1 200 OK\r\nX-OAuth-Scopes: read:user\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = serde_json::json!({
+                        "id": "usr_1",
+                        "provider": "google",
+                        "login": "alice@gmail.com",
+                        "name": "Alice",
+                        "avatar_url": null
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                 };
@@ -3691,53 +3418,46 @@ mod tests {
         });
 
         let base = format!("http://{addr}");
-        let client = GitHubCloudClient::with_bases(&base, &base);
+        let client = OrbitCloudClient::with_base_url(&base);
 
-        // 1. HTML 429 on start_device_flow maps cleanly to RateLimited (never JSON parse error)
-        //    (Retry-After: 45 is clamped to the 60s minimum safety floor)
+        // 1. HTML 429 on start_auth_flow maps cleanly to RateLimited
         let err_start = client
-            .start_device_flow("Iv1.testclient")
+            .start_auth_flow(&base, CloudAuthProvider::Github, Some("test-host"))
             .await
             .expect_err("429 should error");
         assert!(matches!(
             err_start,
             CloudSyncError::RateLimited {
                 status: 429,
-                retry_after_secs: 60,
+                retry_after_secs: 45,
                 ..
             }
         ));
 
-        // 2. HTML 429 on poll_device_flow_once also maps cleanly to RateLimited
-        let err_poll = client
-            .poll_device_flow_once("Iv1.testclient", "dev_code_123")
+        // 2. Authorized poll returns session token + Google profile
+        let poll_res = client
+            .poll_auth_flow_once(&base, "flow_1", "secret_1")
             .await
-            .expect_err("429 poll should error");
-        assert!(matches!(
-            err_poll,
-            CloudSyncError::RateLimited {
-                status: 429,
-                retry_after_secs: 60,
-                ..
+            .expect("poll ok");
+        match poll_res {
+            AuthPollOutcome::Authorized {
+                session_token,
+                user,
+            } => {
+                assert_eq!(session_token, "orb_v1_test_tok_9876543210");
+                assert_eq!(user.provider, CloudAuthProvider::Google);
+                assert_eq!(user.login, "alice@gmail.com");
             }
-        ));
-        assert!(err_poll.is_transient_poll_error());
+            other => panic!("expected Authorized, got {other:?}"),
+        }
 
-        // 3. Fine-grained PAT (`github_pat_`) is rejected before any network call
-        let err_fg = client
-            .verify_token("github_pat_11ABCDEF0123456789")
+        // 3. verify_session parses /v1/me profile
+        let me = client
+            .verify_session(&base, "orb_v1_test_tok_9876543210")
             .await
-            .expect_err("fine-grained PAT must be rejected");
-        assert!(matches!(err_fg, CloudSyncError::Auth(_)));
-        assert!(err_fg.to_string().contains("Fine-grained"));
-
-        // 4. Classic PAT missing `gist` scope is rejected with typed MissingGistScope error
-        let err_scope = client
-            .verify_token("ghp_1234567890abcdef")
-            .await
-            .expect_err("missing gist scope must be rejected");
-        assert!(matches!(err_scope, CloudSyncError::MissingGistScope));
-        assert!(err_scope.to_string().contains("gist"));
+            .expect("verify_session ok");
+        assert_eq!(me.id, "usr_1");
+        assert_eq!(me.login, "alice@gmail.com");
 
         let _ = server.await;
     }

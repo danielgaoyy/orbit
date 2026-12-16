@@ -13,6 +13,7 @@ import {
 } from "@/lib/i18n";
 import {
   type ClientUiPreferencesPatch,
+  type CloudAuthProvider,
   type CloudSyncStatusView,
   type ExternalEditorKind,
   type ProviderKind,
@@ -126,7 +127,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         cloudSyncStatus: status,
         cloudSyncLastResult: result,
         cloudSyncError: null,
-        ...(opts?.abortDeviceFlow ? { cloudSyncDeviceFlow: null } : {}),
+        ...(opts?.abortDeviceFlow ? { cloudSyncAuthFlow: null } : {}),
       }));
       await refreshCloudAndPrefs();
       notifyToast(formatCloudSyncToast(result));
@@ -873,26 +874,21 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async startGithubCloudLogin(clientIdOverride?: string | null): Promise<void> {
+    async startCloudLogin(
+      provider: CloudAuthProvider,
+      serverUrlOverride?: string | null,
+    ): Promise<void> {
       abortActiveDeviceFlow();
       const pollToken = cloudDeviceFlowPollToken;
       const abortController = new AbortController();
       cloudDeviceFlowAbort = abortController;
       setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
+      const providerLabel = provider === "google" ? "Google" : "GitHub";
       try {
-        const started = await orbitIpc.cloudSyncStartGithubDeviceFlow(clientIdOverride ?? null);
-        if (pollToken !== cloudDeviceFlowPollToken) return;
-
-        // Copy the user_code BEFORE launching the browser while Orbit still holds window focus.
-        let clipboardCopied = false;
-        try {
-          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(started.user_code);
-            clipboardCopied = true;
-          }
-        } catch {
-          clipboardCopied = false;
-        }
+        const started = await orbitIpc.cloudSyncStartAuthFlow(
+          provider,
+          serverUrlOverride ?? null,
+        );
         if (pollToken !== cloudDeviceFlowPollToken) return;
 
         const startedAtMs = Date.now();
@@ -900,21 +896,20 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         setState((s) => ({
           ...s,
           cloudSyncBusy: false,
-          cloudSyncDeviceFlow: {
+          cloudSyncAuthFlow: {
             ...started,
             startedAtMs,
             expiresAtMs,
-            clipboardCopied,
           },
           cloudSyncError: null,
         }));
 
-        // Automatically open GitHub's device verification page — no second click needed.
-        void orbitIpc.openExternalBrowserUrl(started.verification_uri).catch(() => undefined);
+        // Automatically open the OAuth sign-in page — 1-click sign-in, no code copy required.
+        void orbitIpc.openExternalBrowserUrl(started.authorize_url).catch(() => undefined);
 
-        // Poll GitHub Device Flow until authorized, cancelled, or expired.
-        // Window focus / visibilitychange accelerates wakeups without violating RFC 8628 intervals.
-        let intervalMs = Math.max(2000, started.interval_secs * 1000);
+        // Poll Orbit Cloud Sync Worker until authorized, cancelled, or expired.
+        // Window focus / visibilitychange wakes polling immediately on returning from browser.
+        let intervalMs = Math.max(1500, started.interval_secs * 1000);
         let lastPollAtMs = startedAtMs;
         while (pollToken === cloudDeviceFlowPollToken && Date.now() < expiresAtMs) {
           const wake = await waitForNextDevicePoll({
@@ -926,9 +921,10 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           if (pollToken !== cloudDeviceFlowPollToken || wake === "aborted") return;
           if (wake === "expired") break;
           try {
-            const polled = await orbitIpc.cloudSyncPollGithubDeviceFlow(
-              started.device_code,
-              clientIdOverride ?? null,
+            const polled = await orbitIpc.cloudSyncPollAuthFlow(
+              started.flow_id,
+              started.poll_secret,
+              serverUrlOverride ?? null,
             );
             lastPollAtMs = Date.now();
             if (pollToken !== cloudDeviceFlowPollToken) return;
@@ -936,49 +932,49 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
               continue;
             }
             if (polled.status === "slow_down") {
-              intervalMs = Math.max(intervalMs + 5000, (polled.interval_secs ?? 10) * 1000);
+              intervalMs = Math.max(intervalMs + 2000, (polled.interval_secs ?? 5) * 1000);
               continue;
             }
             if (polled.status === "authorized") {
               const status = polled.sync_status ?? (await orbitIpc.getCloudSyncStatus());
               setState((s) => ({
                 ...s,
-                cloudSyncDeviceFlow: null,
+                cloudSyncAuthFlow: null,
                 cloudSyncStatus: status,
                 cloudSyncError: status.state === "error" ? (status.last_error ?? null) : null,
               }));
-              // Bring Orbit Desktop back to the foreground as soon as GitHub approves.
+              // Bring Orbit Desktop back to the foreground as soon as sign-in completes.
               void orbitIpc.focusMainWindow().catch(() => undefined);
               if (status.state === "ready") {
                 await ctx.actions.reloadFleetAndHosts();
                 await ctx.actions.hydrateSyncedPreferencesFromCore();
                 notifyToast(
                   status.account_login
-                    ? `Signed in to GitHub as @${status.account_login}`
-                    : "Signed in to GitHub",
+                    ? `Signed in with ${providerLabel} as ${status.account_login}`
+                    : `Signed in with ${providerLabel}`,
                 );
               } else if (status.state === "error" && status.last_error) {
                 notifyToast(status.last_error);
               } else {
                 notifyToast(
                   status.account_login
-                    ? `Signed in to GitHub as @${status.account_login}`
-                    : "Signed in to GitHub",
+                    ? `Signed in with ${providerLabel} as ${status.account_login}`
+                    : `Signed in with ${providerLabel}`,
                 );
               }
               return;
             }
             setState((s) => ({
               ...s,
-              cloudSyncDeviceFlow: null,
-              cloudSyncError: polled.error ?? "GitHub authorization did not complete.",
+              cloudSyncAuthFlow: null,
+              cloudSyncError: polled.error ?? `${providerLabel} sign-in did not complete.`,
             }));
             return;
           } catch (err) {
             if (pollToken !== cloudDeviceFlowPollToken) return;
             setState((s) => ({
               ...s,
-              cloudSyncDeviceFlow: null,
+              cloudSyncAuthFlow: null,
               cloudSyncError: String(err),
             }));
             return;
@@ -987,8 +983,8 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         if (pollToken === cloudDeviceFlowPollToken) {
           setState((s) => ({
             ...s,
-            cloudSyncDeviceFlow: null,
-            cloudSyncError: "GitHub verification code expired — please start again.",
+            cloudSyncAuthFlow: null,
+            cloudSyncError: `${providerLabel} sign-in timed out — please start again.`,
           }));
         }
       } catch (err) {
@@ -996,7 +992,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
         setState((s) => ({
           ...s,
           cloudSyncBusy: false,
-          cloudSyncDeviceFlow: null,
+          cloudSyncAuthFlow: null,
           cloudSyncError: String(err),
         }));
       } finally {
@@ -1007,49 +1003,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
-    cancelGithubCloudLogin(): void {
+    cancelCloudLogin(): void {
       abortActiveDeviceFlow();
       setState((s) => ({
         ...s,
         cloudSyncBusy: false,
-        cloudSyncDeviceFlow: null,
+        cloudSyncAuthFlow: null,
         cloudSyncError: null,
       }));
-    },
-
-
-    async loginCloudSyncWithToken(token: string): Promise<boolean> {
-      abortActiveDeviceFlow();
-      setState((s) => ({ ...s, cloudSyncBusy: true, cloudSyncError: null }));
-      try {
-        const status = await orbitIpc.cloudSyncLoginWithToken(token.trim());
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncStatus: status,
-          cloudSyncError: status.state === "error" ? (status.last_error ?? null) : null,
-          cloudSyncDeviceFlow: null,
-        }));
-        if (status.state === "ready") {
-          await ctx.actions.reloadFleetAndHosts();
-          await ctx.actions.hydrateSyncedPreferencesFromCore();
-        }
-        notifyToast(
-          status.state === "error" && status.last_error
-            ? status.last_error
-            : status.account_login
-              ? `Signed in to GitHub as @${status.account_login}`
-              : "Signed in to GitHub",
-        );
-        return status.state !== "error";
-      } catch (err) {
-        setState((s) => ({
-          ...s,
-          cloudSyncBusy: false,
-          cloudSyncError: String(err),
-        }));
-        return false;
-      }
     },
 
     async importCloudSyncDeviceLinkUri(uri: string): Promise<boolean> {
@@ -1156,12 +1117,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async setCloudGithubClientId(clientId: string | null): Promise<void> {
+    async setCloudServerUrl(serverUrl: string | null): Promise<boolean> {
       try {
-        const status = await orbitIpc.cloudSyncSetGithubClientId(clientId);
+        const status = await orbitIpc.cloudSyncSetServerUrl(serverUrl);
         setState((s) => ({ ...s, cloudSyncStatus: status, cloudSyncError: null }));
+        return true;
       } catch (err) {
         setState((s) => ({ ...s, cloudSyncError: String(err) }));
+        return false;
       }
     },
 
@@ -1175,7 +1138,7 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           ...s,
           cloudSyncBusy: false,
           cloudSyncStatus: status,
-          cloudSyncDeviceFlow: null,
+          cloudSyncAuthFlow: null,
           cloudSyncLastResult: null,
           cloudSyncError: null,
         }));

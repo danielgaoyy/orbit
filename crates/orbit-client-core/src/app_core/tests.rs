@@ -5112,285 +5112,345 @@ fn stage_cache_lru_evicts_idle_agents_beyond_cap_while_keeping_running() {
     );
 }
 
-#[test]
-fn e2e_github_device_flow_and_multi_device_encrypted_sync() {
-    use std::sync::atomic::AtomicUsize;
+#[derive(Default)]
+struct MockOrbitCloudState {
+    poll_count: std::sync::atomic::AtomicUsize,
+    vault_envelope: Mutex<Option<serde_json::Value>>,
+    vault_revision: std::sync::atomic::AtomicU64,
+    key_envelope: Mutex<Option<serde_json::Value>>,
+    current_etag: Mutex<String>,
+    bundle_calls: std::sync::atomic::AtomicU32,
+    get_vault_calls: std::sync::atomic::AtomicU32,
+    put_vault_calls: std::sync::atomic::AtomicU32,
+    delete_key_calls: std::sync::atomic::AtomicU32,
+    total_requests: std::sync::atomic::AtomicU32,
+    force_rate_limit: AtomicBool,
+    return_stale_on_put: AtomicBool,
+    corrupt_after_put: AtomicBool,
+    static_etag: AtomicBool,
+}
+
+fn spawn_mock_orbit_cloud_server(
+    rt: &tokio::runtime::Runtime,
+    state: Arc<MockOrbitCloudState>,
+) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[derive(Default)]
-    struct MockGitHubState {
-        poll_count: AtomicUsize,
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
+    if state.current_etag.lock().expect("lock").is_empty() {
+        *state.current_etag.lock().expect("lock") = "\"etag-v1\"".to_string();
     }
-
-    let state = Arc::new(MockGitHubState::default());
-    let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
+    rt.block_on({
+        let state = Arc::clone(&state);
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let origin = format!("http://{addr}");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let st = Arc::clone(&state);
+                    let origin = origin.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 262_144];
+                        let mut total = 0usize;
+                        let header_end = loop {
+                            let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
                             if n == 0 {
-                                return;
+                                break None;
                             }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                            total += n;
+                            if let Some(pos) =
+                                buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                break Some(pos + 4);
+                            }
+                            if total >= buf.len() {
+                                break None;
+                            }
+                        };
+                        let Some(header_end) = header_end else {
+                            return;
+                        };
+                        let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_len: usize = headers_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        while total < header_end + content_len && total < buf.len() {
+                            let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            total += n;
+                        }
+                        let body_str = String::from_utf8_lossy(
+                            &buf[header_end..total.min(header_end + content_len)],
+                        )
+                        .to_string();
+                        let first_line = headers_str.lines().next().unwrap_or("");
+                        let parts: Vec<&str> = first_line.split_whitespace().collect();
+                        let method = parts.first().copied().unwrap_or("");
+                        let path = parts.get(1).copied().unwrap_or("");
+                        let if_none_match = headers_str.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("if-none-match") {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        });
 
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("POST", "/login/device/code") => (
-                                    "200 OK",
-                                    "",
-                                    serde_json::json!({
-                                        "device_code": "dev_code_123",
-                                        "user_code": "ORBT-9942",
-                                        "verification_uri": "https://github.com/login/device",
-                                        "expires_in": 900,
-                                        "interval": 5
-                                    })
-                                    .to_string(),
-                                ),
-                                ("POST", "/login/oauth/access_token") => {
-                                    let count = st.poll_count.fetch_add(1, Ordering::SeqCst);
-                                    if count == 0 {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({"error": "authorization_pending"})
-                                                .to_string(),
-                                        )
-                                    } else {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "access_token": "gho_test_token_xyz",
-                                                "token_type": "bearer",
-                                                "scope": "gist"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": "https://avatars.githubusercontent.com/u/583231"
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_orbit_001",
-                                            "html_url": "https://gist.github.com/octocat/gist_orbit_001",
-                                            "files": {
-                                                crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {}
-                                            }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_001",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_001",
-                                            "files": {
-                                                crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {}
-                                            }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_orbit_001") => {
-                                    let existing = st.vault_content.lock().expect("lock").clone();
-                                    if let Some(content) = existing {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_orbit_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_orbit_001",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": content,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        (
-                                            "404 Not Found",
-                                            "",
-                                            serde_json::json!({"message": "Not Found"}).to_string(),
-                                        )
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_001") => {
-                                    let existing = st.key_content.lock().expect("lock").clone();
-                                    if let Some(content) = existing {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_001",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": content,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        (
-                                            "404 Not Found",
-                                            "",
-                                            serde_json::json!({"message": "Not Found"}).to_string(),
-                                        )
-                                    }
-                                }
-                                ("POST", "/gists") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(content) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") =
-                                            Some(content.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_001"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let content = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(content);
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_orbit_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_orbit_001"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("PATCH", "/gists/gist_orbit_001") => {
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        let parsed: serde_json::Value =
-                                            serde_json::from_str(body_str).unwrap_or_default();
-                                        let content = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(content);
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_orbit_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_orbit_001"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        (
-                                            "404 Not Found",
-                                            "",
-                                            serde_json::json!({"message": "Not Found"}).to_string(),
-                                        )
-                                    }
-                                }
-                                ("PATCH", "/gists/gist_key_001") => {
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        let parsed: serde_json::Value =
-                                            serde_json::from_str(body_str).unwrap_or_default();
-                                        let content = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.key_content.lock().expect("lock") = Some(content);
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_001",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_001"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        (
-                                            "404 Not Found",
-                                            "",
-                                            serde_json::json!({"message": "Not Found"}).to_string(),
-                                        )
-                                    }
-                                }
-                                ("DELETE", "/gists/gist_key_001") => {
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                ("DELETE", "/gists/gist_orbit_001") => {
-                                    *st.vault_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => (
-                                    "404 Not Found",
-                                    "",
-                                    serde_json::json!({"message": "unhandled"}).to_string(),
-                                ),
-                            };
+                        st.total_requests.fetch_add(1, Ordering::SeqCst);
 
+                        if st.force_rate_limit.load(Ordering::SeqCst)
+                            && path.starts_with("/v1/vault")
+                        {
+                            let body = serde_json::json!({
+                                "error": "rate_limited",
+                                "message": "API rate limit exceeded"
+                            })
+                            .to_string();
                             let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
+                                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
                             );
                             let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+                            return;
+                        }
 
-    // --- Device A: Pre-configure manual passphrase mode before Device Flow sign-in, pair 2 hosts, pin project, sync ---
+                        let (status, extra_hdrs, resp_body) = match (method, path) {
+                            ("POST", "/v1/auth/start") => {
+                                let parsed: serde_json::Value =
+                                    serde_json::from_str(&body_str).unwrap_or_default();
+                                let provider = parsed["provider"].as_str().unwrap_or("github");
+                                (
+                                    "200 OK",
+                                    String::new(),
+                                    serde_json::json!({
+                                        "flow_id": "flow_123",
+                                        "poll_secret": "secret_456",
+                                        "provider": provider,
+                                        "authorize_url": format!("{origin}/v1/auth/authorize?state=st_123"),
+                                        "expires_in_secs": 600,
+                                        "interval_secs": 2
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                            ("POST", "/v1/auth/poll") => {
+                                let count = st.poll_count.fetch_add(1, Ordering::SeqCst);
+                                if count == 0 {
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({"status": "pending", "interval_secs": 2})
+                                            .to_string(),
+                                    )
+                                } else {
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "status": "authorized",
+                                            "session_token": "orb_v1_test_session_xyz",
+                                            "user": {
+                                                "id": "usr_octocat",
+                                                "provider": "github",
+                                                "login": "octocat",
+                                                "name": "The Octocat",
+                                                "avatar_url": "https://avatars.githubusercontent.com/u/583231"
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            }
+                            ("GET", "/v1/me") => (
+                                "200 OK",
+                                String::new(),
+                                serde_json::json!({
+                                    "id": "usr_octocat",
+                                    "provider": "github",
+                                    "login": "octocat",
+                                    "name": "The Octocat",
+                                    "avatar_url": "https://avatars.githubusercontent.com/u/583231",
+                                    "session_expires_at_ms": now_unix_ms() + 365 * 86_400_000i64
+                                })
+                                .to_string(),
+                            ),
+                            ("POST", "/v1/auth/logout") => (
+                                "200 OK",
+                                String::new(),
+                                serde_json::json!({"ok": true}).to_string(),
+                            ),
+                            ("GET", p) if p.starts_with("/v1/vault/bundle") => {
+                                st.bundle_calls.fetch_add(1, Ordering::SeqCst);
+                                let include_key = !p.contains("include_key=false");
+                                let vault_opt = st.vault_envelope.lock().expect("lock").clone();
+                                let key_opt = if include_key {
+                                    st.key_envelope.lock().expect("lock").clone()
+                                } else {
+                                    None
+                                };
+                                let etag = st.current_etag.lock().expect("lock").clone();
+                                let rev = st.vault_revision.load(Ordering::SeqCst);
+                                let vault_val = vault_opt.map(|env| {
+                                    serde_json::json!({
+                                        "envelope": env,
+                                        "revision": rev,
+                                        "updated_at_ms": now_unix_ms(),
+                                        "etag": etag,
+                                    })
+                                });
+                                let hdrs = if vault_val.is_some() {
+                                    format!("ETag: {etag}\r\n")
+                                } else {
+                                    String::new()
+                                };
+                                (
+                                    "200 OK",
+                                    hdrs,
+                                    serde_json::json!({
+                                        "vault": vault_val,
+                                        "auto_unlock_key": key_opt
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                            ("GET", "/v1/vault") => {
+                                st.get_vault_calls.fetch_add(1, Ordering::SeqCst);
+                                let existing = st.vault_envelope.lock().expect("lock").clone();
+                                if let Some(env) = existing {
+                                    let etag = st.current_etag.lock().expect("lock").clone();
+                                    if if_none_match.as_deref() == Some(etag.as_str()) {
+                                        ("304 Not Modified", format!("ETag: {etag}\r\n"), String::new())
+                                    } else {
+                                        let rev = st.vault_revision.load(Ordering::SeqCst);
+                                        (
+                                            "200 OK",
+                                            format!("ETag: {etag}\r\n"),
+                                            serde_json::json!({
+                                                "envelope": env,
+                                                "revision": rev,
+                                                "updated_at_ms": now_unix_ms(),
+                                                "etag": etag
+                                            })
+                                            .to_string(),
+                                        )
+                                    }
+                                } else {
+                                    (
+                                        "404 Not Found",
+                                        String::new(),
+                                        serde_json::json!({"error": "vault_not_found"}).to_string(),
+                                    )
+                                }
+                            }
+                            ("PUT", "/v1/vault") => {
+                                st.put_vault_calls.fetch_add(1, Ordering::SeqCst);
+                                let parsed: serde_json::Value =
+                                    serde_json::from_str(&body_str).unwrap_or_default();
+                                let rev = parsed["revision"]
+                                    .as_u64()
+                                    .unwrap_or_else(|| {
+                                        st.vault_revision.load(Ordering::SeqCst) + 1
+                                    });
+                                let mut env = parsed["envelope"].clone();
+                                if !st.return_stale_on_put.load(Ordering::SeqCst) {
+                                    if st.corrupt_after_put.load(Ordering::SeqCst)
+                                        && let Some(obj) = env.as_object_mut()
+                                    {
+                                        obj.insert(
+                                            "ciphertext_b64".into(),
+                                            serde_json::json!("AAAA_CORRUPTED"),
+                                        );
+                                    }
+                                    *st.vault_envelope.lock().expect("lock") = Some(env);
+                                    st.vault_revision.store(rev, Ordering::SeqCst);
+                                    if !st.static_etag.load(Ordering::SeqCst) {
+                                        let next_etag = format!("\"etag-rev-{rev}\"");
+                                        *st.current_etag.lock().expect("lock") = next_etag;
+                                    }
+                                }
+                                let etag = st.current_etag.lock().expect("lock").clone();
+                                (
+                                    "200 OK",
+                                    format!("ETag: {etag}\r\n"),
+                                    serde_json::json!({
+                                        "revision": rev,
+                                        "updated_at_ms": now_unix_ms(),
+                                        "etag": etag
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                            ("GET", "/v1/vault/key") => {
+                                if let Some(env) = st.key_envelope.lock().expect("lock").clone() {
+                                    (
+                                        "200 OK",
+                                        String::new(),
+                                        serde_json::json!({
+                                            "envelope": env,
+                                            "updated_at_ms": now_unix_ms()
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                    ("404 Not Found", String::new(), "{}".into())
+                                }
+                            }
+                            ("PUT", "/v1/vault/key") => {
+                                let parsed: serde_json::Value =
+                                    serde_json::from_str(&body_str).unwrap_or_default();
+                                *st.key_envelope.lock().expect("lock") =
+                                    Some(parsed["envelope"].clone());
+                                ("200 OK", String::new(), serde_json::json!({"ok": true}).to_string())
+                            }
+                            ("DELETE", "/v1/vault/key") => {
+                                st.delete_key_calls.fetch_add(1, Ordering::SeqCst);
+                                *st.key_envelope.lock().expect("lock") = None;
+                                ("200 OK", String::new(), serde_json::json!({"ok": true}).to_string())
+                            }
+                            _ => (
+                                "404 Not Found",
+                                String::new(),
+                                serde_json::json!({"message": "unhandled"}).to_string(),
+                            ),
+                        };
+
+                        let raw = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        }
+    })
+}
+
+#[test]
+fn e2e_orbit_cloud_auth_flow_and_multi_device_encrypted_sync() {
+    let state = Arc::new(MockOrbitCloudState::default());
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
+
+    // --- Device A: Pre-configure manual passphrase mode before OAuth sign-in, pair 2 hosts, pin project, sync ---
     let device_a = OrbitAppCore::open_in_memory().expect("device a");
-    device_a.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_a.set_cloud_sync_base_url_for_test(&base_url);
     {
         let mut cfg = load_sync_config_from_store(&device_a.store);
         cfg.require_manual_passphrase = true;
@@ -5401,24 +5461,33 @@ fn e2e_github_device_flow_and_multi_device_encrypted_sync() {
     assert!(!manual_st.instant_unlock_enabled);
 
     let started = device_a
-        .cloud_sync_start_github_device_flow(Some("Ov23liTestClient".into()))
-        .expect("start device flow");
-    assert_eq!(started.user_code, "ORBT-9942");
+        .cloud_sync_start_auth_flow(
+            crate::cloud_sync::CloudAuthProvider::Github,
+            Some(base_url.clone()),
+        )
+        .expect("start auth flow");
+    assert_eq!(started.flow_id, "flow_123");
+    assert_eq!(
+        started.provider,
+        crate::cloud_sync::CloudAuthProvider::Github
+    );
+    assert!(started.authorize_url.contains("/v1/auth/authorize"));
 
     let poll1 = device_a
-        .cloud_sync_poll_github_device_flow(&started.device_code, None)
+        .cloud_sync_poll_auth_flow(&started.flow_id, &started.poll_secret, None)
         .expect("poll 1");
     assert_eq!(poll1.status, CloudSyncDevicePollStatus::Pending);
 
     let poll2 = device_a
-        .cloud_sync_poll_github_device_flow(&started.device_code, None)
+        .cloud_sync_poll_auth_flow(&started.flow_id, &started.poll_secret, None)
         .expect("poll 2");
     assert_eq!(poll2.status, CloudSyncDevicePollStatus::Authorized);
     let st_a = poll2.sync_status.expect("sync status");
     assert_eq!(st_a.account_login.as_deref(), Some("octocat"));
+    assert_eq!(st_a.auth_provider.as_deref(), Some("github"));
     assert_eq!(st_a.state, crate::cloud_sync::CloudSyncState::Locked);
     assert!(!st_a.remote_vault_exists);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 
     let kp1 = orbit_crypto::HostIdentityKeypair::generate().expect("kp1");
     let kp2 = orbit_crypto::HostIdentityKeypair::generate().expect("kp2");
@@ -5470,25 +5539,26 @@ fn e2e_github_device_flow_and_multi_device_encrypted_sync() {
     assert!(unlock_a.pushed_remote);
     assert_eq!(unlock_a.vault_revision, 1);
 
-    // Verify zero-knowledge property: raw Gist on GitHub must NOT contain plaintext hostnames/projects!
-    let raw_gist = state
-        .vault_content
+    // Verify zero-knowledge property: raw vault on sync server must NOT contain plaintext!
+    let raw_vault = state
+        .vault_envelope
         .lock()
         .expect("lock")
-        .clone()
-        .expect("gist written");
-    assert!(raw_gist.contains("orbit-cloud-vault/v1"));
-    assert!(!raw_gist.contains("secret-studio-mac"));
-    assert!(!raw_gist.contains("UltraSecretApp"));
-    assert!(!raw_gist.contains("relay.private.local"));
+        .as_ref()
+        .expect("vault written")
+        .to_string();
+    assert!(raw_vault.contains("orbit-cloud-vault/v1"));
+    assert!(!raw_vault.contains("secret-studio-mac"));
+    assert!(!raw_vault.contains("UltraSecretApp"));
+    assert!(!raw_vault.contains("relay.private.local"));
 
     // --- Device B: Brand-new empty device signs in, fails wrong passphrase, unlocks with right one ---
     let device_b = OrbitAppCore::open_in_memory().expect("device b");
-    device_b.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_b.set_cloud_sync_base_url_for_test(&base_url);
 
     let st_b = device_b
-        .cloud_sync_login_with_token("gho_test_token_xyz")
-        .expect("token login");
+        .cloud_sync_login_with_session_for_test("orb_v1_test_session_xyz")
+        .expect("session login");
     assert_eq!(st_b.state, crate::cloud_sync::CloudSyncState::Locked);
     assert!(st_b.remote_vault_exists);
 
@@ -5514,7 +5584,6 @@ fn e2e_github_device_flow_and_multi_device_encrypted_sync() {
         .iter()
         .find(|h| h.host_id == h1_id)
         .expect("h1 on b");
-    // Loopback 127.0.0.1 must have been stripped before cloud upload!
     assert_eq!(
         synced_h1.direct_endpoints,
         vec!["ws://192.168.1.88:6868/ws".to_string()]
@@ -5544,170 +5613,13 @@ fn e2e_github_device_flow_and_multi_device_encrypted_sync() {
 
 #[test]
 fn cloud_sync_zero_passphrase_auto_unlock_and_device_link_qr_flow() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockGitHubDualGist {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-    }
-
-    let state = Arc::new(MockGitHubDualGist::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_1") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_1") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_1") | ("PATCH", "/gists/gist_vault_1") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("DELETE", "/gists/gist_key_1") => {
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     // (a) Device A signs in -> Ready immediately with zero passphrase
     let device_a = OrbitAppCore::open_in_memory().expect("device a");
-    device_a.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_a.set_cloud_sync_base_url_for_test(&base_url);
 
     let kp1 = orbit_crypto::HostIdentityKeypair::generate().expect("kp1");
     let h1_id = kp1.host_id().expect("h1");
@@ -5725,25 +5637,26 @@ fn cloud_sync_zero_passphrase_auto_unlock_and_device_link_qr_flow() {
         .expect("pair h1");
 
     let st_a = device_a
-        .cloud_sync_login_with_token("gho_zero_passphrase_tok")
+        .cloud_sync_login_with_session_for_test("orb_v1_zero_passphrase_tok")
         .expect("login a");
     assert_eq!(st_a.state, crate::cloud_sync::CloudSyncState::Ready);
     assert!(st_a.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
     let raw_vault = state
-        .vault_content
+        .vault_envelope
         .lock()
         .expect("lock")
-        .clone()
-        .expect("vault written");
+        .as_ref()
+        .expect("vault written")
+        .to_string();
     assert!(raw_vault.contains("orbit-cloud-vault/v1"));
     assert!(!raw_vault.contains("zero-friction-box"));
 
-    // (b) Device B signs in with just GitHub -> immediately Ready + all hosts synced with zero passphrase!
+    // (b) Device B signs in -> immediately Ready + all hosts synced with zero passphrase!
     let device_b = OrbitAppCore::open_in_memory().expect("device b");
-    device_b.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_b.set_cloud_sync_base_url_for_test(&base_url);
     let st_b = device_b
-        .cloud_sync_login_with_token("gho_zero_passphrase_tok")
+        .cloud_sync_login_with_session_for_test("orb_v1_zero_passphrase_tok")
         .expect("login b");
     assert_eq!(st_b.state, crate::cloud_sync::CloudSyncState::Ready);
     assert!(st_b.instant_unlock_enabled);
@@ -5755,12 +5668,12 @@ fn cloud_sync_zero_passphrase_auto_unlock_and_device_link_qr_flow() {
         Some("wss://cf-tunnel.trycloudflare.com?ft=fleet_secret")
     );
 
-    // (c) Device A exports 1-Scan Device Link URI -> Device C imports -> Ready with reused token + hosts!
+    // (c) Device A exports 1-Scan Device Link URI -> Device C imports -> Ready with hosts!
     let link_uri = device_a
         .cloud_sync_export_device_link_uri()
         .expect("export device link");
     let device_c = OrbitAppCore::open_in_memory().expect("device c");
-    device_c.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_c.set_cloud_sync_base_url_for_test(&base_url);
     let res_c = device_c
         .cloud_sync_import_device_link_uri(&link_uri)
         .expect("import device link");
@@ -5771,17 +5684,17 @@ fn cloud_sync_zero_passphrase_auto_unlock_and_device_link_qr_flow() {
     );
     assert_eq!(device_c.fleet_overview().hosts[0].host_id, h1_id);
 
-    // (d) Enabling manual passphrase mode verifies & re-encrypts vault, deletes remote key gist -> Device D lands in Locked and can unlock with the new passphrase
+    // (d) Enabling manual passphrase mode verifies & re-encrypts vault, deletes remote key -> Device D lands in Locked
     let manual_a = device_a
         .cloud_sync_enable_manual_passphrase("manual-device-d-passphrase")
         .expect("enable manual");
     assert!(!manual_a.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 
     let device_d = OrbitAppCore::open_in_memory().expect("device d");
-    device_d.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_d.set_cloud_sync_base_url_for_test(&base_url);
     let st_d = device_d
-        .cloud_sync_login_with_token("gho_zero_passphrase_tok")
+        .cloud_sync_login_with_session_for_test("orb_v1_zero_passphrase_tok")
         .expect("login d");
     assert_eq!(st_d.state, crate::cloud_sync::CloudSyncState::Locked);
     assert!(st_d.remote_vault_exists);
@@ -9699,168 +9612,12 @@ fn ensure_fleet_relay_fabric_upgrades_legacy_primary_and_propagates_to_offline_h
 }
 
 #[test]
-fn cloud_sync_backfills_auto_unlock_key_gist_for_pre_v011_vault_and_respects_manual_mode() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockBackfillGist {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-    }
-
-    let state = Arc::new(MockBackfillGist::default());
+fn cloud_sync_backfills_auto_unlock_key_and_respects_manual_mode() {
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_1") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "ETag: \"v1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_1") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_1") | ("PATCH", "/gists/gist_vault_1") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"v2\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("DELETE", "/gists/gist_key_1") => {
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
-
-    // 1. Seed a pre-v0.11.0 passphrase-protected vault with NO key gist yet.
+    // 1. Seed a passphrase-protected vault with NO auto-unlock key yet.
     let salt = orbit_crypto::generate_vault_salt_b64();
     let seed_key = orbit_crypto::derive_vault_key(
         "legacy-passphrase-123",
@@ -9874,251 +9631,57 @@ fn cloud_sync_backfills_auto_unlock_key_gist_for_pre_v011_vault_and_respects_man
         updated_at_ms: now_unix_ms(),
         ..Default::default()
     };
-    let seed_client = GitHubCloudClient::with_bases(&base_url, &base_url);
-    rt.block_on(crate::cloud_sync::push_vault_payload(
+    let seed_client = OrbitCloudClient::with_base_url(&base_url);
+    rt.block_on(crate::cloud_sync::push_vault_payload_with_etag(
         &seed_client,
-        "gho_pre_v011",
-        None,
+        &base_url,
+        "orb_v1_pre_v011",
         &seed_key,
         &seed_payload,
     ))
-    .expect("seed pre-v0.11.0 vault");
-    assert!(state.key_content.lock().expect("lock").is_none());
+    .expect("seed vault");
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 
-    // 2. Device A logs in (Locked because key gist is absent) and unlocks -> key gist backfilled!
+    // 2. Device A logs in (Locked because auto key is absent) and unlocks -> auto key backfilled!
     let device_a = OrbitAppCore::open_in_memory_with_discovery(false).expect("device a");
-    device_a.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_a.set_cloud_sync_base_url_for_test(&base_url);
     let st_locked = device_a
-        .cloud_sync_login_with_token("gho_pre_v011")
+        .cloud_sync_login_with_session_for_test("orb_v1_pre_v011")
         .expect("login a");
     assert_eq!(st_locked.state, crate::cloud_sync::CloudSyncState::Locked);
     device_a
         .cloud_sync_unlock_with_passphrase("legacy-passphrase-123")
         .expect("unlock a");
-    assert!(state.key_content.lock().expect("lock").is_some());
-    assert!(
-        load_sync_config_from_store(&device_a.store)
-            .key_gist_id
-            .is_some()
-    );
+    assert!(state.key_envelope.lock().expect("lock").is_some());
 
-    // 3. Cached-key device upgrading from v0.10.x (key_gist_id=None, key cached) also backfills on sync.
-    *state.key_content.lock().expect("lock") = None;
-    {
-        let mut cfg = load_sync_config_from_store(&device_a.store);
-        cfg.key_gist_id = None;
-        save_sync_config_to_store(&device_a.store, &cfg).expect("clear key gist id");
-    }
-    device_a.cloud_sync_now().expect("sync backfills key gist");
-    assert!(state.key_content.lock().expect("lock").is_some());
-
-    // 4. Enabling manual mode verifies passphrase, deletes key gist & propagates flag so peer C does NOT recreate it.
+    // 3. Enabling manual mode verifies passphrase, deletes auto key & propagates flag so peer C does NOT recreate it.
     device_a
         .cloud_sync_enable_manual_passphrase("legacy-passphrase-123")
         .expect("enable manual");
     device_a.cloud_sync_now().expect("push manual flag");
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 
     let device_c = OrbitAppCore::open_in_memory_with_discovery(false).expect("device c");
-    device_c.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    device_c.set_cloud_sync_base_url_for_test(&base_url);
     let st_c = device_c
-        .cloud_sync_login_with_token("gho_pre_v011")
+        .cloud_sync_login_with_session_for_test("orb_v1_pre_v011")
         .expect("login c");
     assert_eq!(st_c.state, crate::cloud_sync::CloudSyncState::Locked);
     device_c
         .cloud_sync_unlock_with_passphrase("legacy-passphrase-123")
         .expect("unlock c");
     assert!(!device_c.cloud_sync_status().instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 }
 
 #[test]
 fn cloud_sync_auto_scheduler_coalesces_dirty_bursts_and_backs_off_on_rate_limit() {
-    use std::sync::atomic::{AtomicBool, AtomicU32};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockStormServer {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-        gists_list_calls: AtomicU32,
-        get_vault_calls: AtomicU32,
-        patch_vault_calls: AtomicU32,
-        force_rate_limit: AtomicBool,
-    }
-
-    let state = Arc::new(MockStormServer::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            if st.force_rate_limit.load(Ordering::SeqCst)
-                                && (path.starts_with("/gists"))
-                            {
-                                let reset_ts = (now_unix_ms() / 1000).saturating_add(180);
-                                let rl_headers = format!(
-                                    "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset_ts}\r\n"
-                                );
-                                let body = serde_json::json!({
-                                    "message": "API rate limit exceeded for user ID 1"
-                                })
-                                .to_string();
-                                let raw = format!(
-                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n{rl_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                    body.len()
-                                );
-                                let _ = sock.write_all(raw.as_bytes()).await;
-                                return;
-                            }
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    st.gists_list_calls.fetch_add(1, Ordering::SeqCst);
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_1",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_1") => {
-                                    st.get_vault_calls.fetch_add(1, Ordering::SeqCst);
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "ETag: \"etag_get_1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_1") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_1") | ("PATCH", "/gists/gist_vault_1") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        st.patch_vault_calls.fetch_add(1, Ordering::SeqCst);
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"etag_push_1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_1",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_1"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
     let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
     core.pair_host(
         &PairingOffer {
@@ -10134,19 +9697,16 @@ fn cloud_sync_auto_scheduler_coalesces_dirty_bursts_and_backs_off_on_rate_limit(
         .expect("uri"),
     )
     .expect("pair");
-    core.cloud_sync_login_with_token("gho_storm_tok")
+    core.cloud_sync_login_with_session_for_test("orb_v1_storm_tok")
         .expect("login");
 
     let cfg_after_login = load_sync_config_from_store(&core.store);
-    assert_eq!(
-        cfg_after_login.last_etag.as_deref(),
-        Some("\"etag_push_1\"")
-    );
+    assert!(cfg_after_login.last_etag.is_some());
 
     // Reset counters & last_auto_ms, then fire a burst of dirty auto-sync triggers.
-    state.gists_list_calls.store(0, Ordering::SeqCst);
+    state.bundle_calls.store(0, Ordering::SeqCst);
     state.get_vault_calls.store(0, Ordering::SeqCst);
-    state.patch_vault_calls.store(0, Ordering::SeqCst);
+    state.put_vault_calls.store(0, Ordering::SeqCst);
     core.cloud_sync_last_auto_ms.store(0, Ordering::SeqCst);
 
     core.cloud_sync_update_preferences(HashMap::from([(
@@ -10163,7 +9723,7 @@ fn cloud_sync_auto_scheduler_coalesces_dirty_bursts_and_backs_off_on_rate_limit(
         while tokio::time::Instant::now() < deadline {
             if core.cloud_sync_last_auto_ms.load(Ordering::SeqCst) > 0
                 && !core.cloud_sync_in_flight.load(Ordering::SeqCst)
-                && state.patch_vault_calls.load(Ordering::SeqCst) >= 1
+                && state.put_vault_calls.load(Ordering::SeqCst) >= 1
             {
                 break;
             }
@@ -10172,14 +9732,14 @@ fn cloud_sync_auto_scheduler_coalesces_dirty_bursts_and_backs_off_on_rate_limit(
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
 
-    assert_eq!(state.gists_list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.bundle_calls.load(Ordering::SeqCst), 0);
     assert_eq!(state.get_vault_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(state.patch_vault_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.put_vault_calls.load(Ordering::SeqCst), 1);
 
-    // Simulated 403 rate limit records backoff window and user-facing message.
+    // Simulated 429 rate limit records backoff window and user-facing message.
     state.force_rate_limit.store(true, Ordering::SeqCst);
     let now_before = unix_ms_now();
-    let err = core.cloud_sync_now().expect_err("expected 403 rate limit");
+    let err = core.cloud_sync_now().expect_err("expected 429 rate limit");
     assert!(err.to_string().to_ascii_lowercase().contains("rate"));
     assert!(
         core.cloud_sync_backoff_until_ms.load(Ordering::SeqCst)
@@ -10473,171 +10033,13 @@ fn interrupt_optimistic_agent_settles_locally_and_cancels_on_agent_created() {
 
 #[test]
 fn cloud_sync_enable_manual_passphrase_reencrypts_random_vault_and_survives_logout() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockGistState {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-    }
-
-    let state = Arc::new(MockGistState::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_reg",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_reg",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_reg",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_reg",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_reg") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "ETag: \"v-reg-2\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_reg",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_reg",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_reg") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_reg",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_reg",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists")
-                                | ("PATCH", "/gists/gist_key_reg")
-                                | ("PATCH", "/gists/gist_vault_reg") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_reg",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_reg"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"v-reg-2\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_reg",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_reg"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("DELETE", "/gists/gist_key_reg") => {
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     // 1. Zero-passphrase setup (random vault key) with real fleet/project/preference data.
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("open core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
 
     let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
     let host_id = kp.host_id().expect("host_id");
@@ -10667,12 +10069,12 @@ fn cloud_sync_enable_manual_passphrase_reencrypts_random_vault_and_survives_logo
     .expect("update prefs");
 
     let login_status = core
-        .cloud_sync_login_with_token("gho_random_vault_tok")
+        .cloud_sync_login_with_session_for_test("orb_v1_random_vault_tok")
         .expect("zero-passphrase login");
     assert_eq!(login_status.state, crate::cloud_sync::CloudSyncState::Ready);
     assert!(login_status.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_some());
-    assert!(state.vault_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
+    assert!(state.vault_envelope.lock().expect("lock").is_some());
 
     // 2. Enable manual passphrase mode with a new recovery passphrase.
     let manual_status = core
@@ -10684,7 +10086,7 @@ fn cloud_sync_enable_manual_passphrase_reencrypts_random_vault_and_survives_logo
     );
     assert!(!manual_status.instant_unlock_enabled);
     assert!(
-        state.key_content.lock().expect("lock").is_none(),
+        state.key_envelope.lock().expect("lock").is_none(),
         "auto-key must be deleted after passphrase verification succeeds"
     );
     assert!(
@@ -10699,7 +10101,7 @@ fn cloud_sync_enable_manual_passphrase_reencrypts_random_vault_and_survives_logo
 
     // 4. Sign back in -> Locked, then unlock with the new passphrase and verify full recovery.
     let relogin = core
-        .cloud_sync_login_with_token("gho_random_vault_tok")
+        .cloud_sync_login_with_session_for_test("orb_v1_random_vault_tok")
         .expect("re-login");
     assert_eq!(relogin.state, crate::cloud_sync::CloudSyncState::Locked);
     assert!(relogin.remote_vault_exists);
@@ -10726,198 +10128,18 @@ fn cloud_sync_enable_manual_passphrase_reencrypts_random_vault_and_survives_logo
         "manual passphrase mode must stay enabled after re-login"
     );
     assert!(
-        state.key_content.lock().expect("lock").is_none(),
+        state.key_envelope.lock().expect("lock").is_none(),
         "auto-key must not be silently recreated after unlock"
     );
 }
 
 #[test]
 fn cloud_sync_enable_manual_passphrase_path_a_keeps_salt_without_reencrypting() {
-    use std::sync::atomic::AtomicU32;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockPathAServer {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-        patch_vault_calls: AtomicU32,
-        delete_key_calls: AtomicU32,
-    }
-
-    let state = Arc::new(MockPathAServer::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_a",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_a",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_a",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_a",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_a") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "ETag: \"va1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_a",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_a",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_a") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_a",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_a",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_a") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_a",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_a"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"va1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_a",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_a"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("PATCH", "/gists/gist_vault_a") => {
-                                    st.patch_vault_calls.fetch_add(1, Ordering::SeqCst);
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    let c = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string();
-                                    *st.vault_content.lock().expect("lock") = Some(c);
-                                    (
-                                        "200 OK",
-                                        "ETag: \"va2\"\r\n",
-                                        serde_json::json!({
-                                            "id": "gist_vault_a",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_a"
-                                        })
-                                        .to_string(),
-                                    )
-                                }
-                                ("DELETE", "/gists/gist_key_a") => {
-                                    st.delete_key_calls.fetch_add(1, Ordering::SeqCst);
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
-
-    // Seed a passphrase-derived vault plus its companion auto-unlock key gist.
+    // Seed a passphrase-derived vault plus its companion auto-unlock key.
     let seed_key =
         orbit_crypto::derive_new_vault_key("existing-vault-pass").expect("derive seed key");
     let original_salt = seed_key.salt_b64.clone();
@@ -10927,52 +10149,52 @@ fn cloud_sync_enable_manual_passphrase_path_a_keeps_salt_without_reencrypting() 
         updated_at_ms: now_unix_ms(),
         ..Default::default()
     };
-    let seed_client = GitHubCloudClient::with_bases(&base_url, &base_url);
+    let seed_client = OrbitCloudClient::with_base_url(&base_url);
     rt.block_on(async {
-        crate::cloud_sync::push_vault_payload(
+        crate::cloud_sync::push_vault_payload_with_etag(
             &seed_client,
-            "gho_path_a",
-            None,
+            &base_url,
+            "orb_v1_path_a",
             &seed_key,
             &seed_payload,
         )
         .await
         .expect("seed vault");
         seed_client
-            .save_auto_unlock_key_gist("gho_path_a", None, &seed_key)
+            .save_auto_unlock_key(&base_url, "orb_v1_path_a", &seed_key)
             .await
             .expect("seed auto key");
     });
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
     let st = core
-        .cloud_sync_login_with_token("gho_path_a")
+        .cloud_sync_login_with_session_for_test("orb_v1_path_a")
         .expect("login");
     assert_eq!(st.state, crate::cloud_sync::CloudSyncState::Ready);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
 
-    let patches_before = state.patch_vault_calls.load(Ordering::SeqCst);
+    let puts_before = state.put_vault_calls.load(Ordering::SeqCst);
     let enabled = core
         .cloud_sync_enable_manual_passphrase("existing-vault-pass")
         .expect("path A enable manual");
     assert!(!enabled.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        state.patch_vault_calls.load(Ordering::SeqCst),
-        patches_before,
-        "Path A must not re-encrypt or PATCH the vault"
+        state.put_vault_calls.load(Ordering::SeqCst),
+        puts_before,
+        "Path A must not re-encrypt or PUT the vault"
     );
 
-    let raw_env = state
-        .vault_content
+    let env_val = state
+        .vault_envelope
         .lock()
         .expect("lock")
         .clone()
         .expect("vault still present");
     let env: orbit_crypto::EncryptedVaultEnvelope =
-        serde_json::from_str(&raw_env).expect("parse envelope");
+        serde_json::from_value(env_val).expect("parse envelope");
     assert_eq!(
         env.salt_b64, original_salt,
         "Path A must preserve the existing remote envelope salt"
@@ -10981,210 +10203,12 @@ fn cloud_sync_enable_manual_passphrase_path_a_keeps_salt_without_reencrypting() 
 
 #[test]
 fn cloud_sync_enable_manual_passphrase_keeps_auto_key_when_verification_fails() {
-    use std::sync::atomic::{AtomicBool, AtomicU32};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockVerifyFailServer {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-        return_stale_on_patch: AtomicBool,
-        corrupt_after_patch: AtomicBool,
-        corrupt_next_get: AtomicBool,
-        delete_key_calls: AtomicU32,
-    }
-
-    let state = Arc::new(MockVerifyFailServer::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_vf",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_vf",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_vf",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_vf",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_vf") => {
-                                    if let Some(mut c) =
-                                        st.vault_content.lock().expect("lock").clone()
-                                    {
-                                        if st.corrupt_next_get.swap(false, Ordering::SeqCst)
-                                            && let Ok(mut env) = serde_json::from_str::<
-                                                orbit_crypto::EncryptedVaultEnvelope,
-                                            >(&c)
-                                        {
-                                            env.ciphertext_b64 = "AAAA".into();
-                                            c = serde_json::to_string(&env).unwrap_or(c);
-                                        }
-                                        (
-                                            "200 OK",
-                                            "ETag: \"vf1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_vf",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_vf",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_vf") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_vf",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_vf",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_vf") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_vf",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_vf"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"vf1\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_vf",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_vf"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("PATCH", "/gists/gist_vault_vf") => {
-                                    if !st.return_stale_on_patch.load(Ordering::SeqCst) {
-                                        let parsed: serde_json::Value =
-                                            serde_json::from_str(body_str).unwrap_or_default();
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        if st.corrupt_after_patch.swap(false, Ordering::SeqCst) {
-                                            st.corrupt_next_get.store(true, Ordering::SeqCst);
-                                        }
-                                    } else {
-                                        // Simulate stale remote envelope: keep old content on server.
-                                    }
-                                    (
-                                        "200 OK",
-                                        "ETag: \"vf2\"\r\n",
-                                        serde_json::json!({
-                                            "id": "gist_vault_vf",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_vf"
-                                        })
-                                        .to_string(),
-                                    )
-                                }
-                                ("DELETE", "/gists/gist_key_vf") => {
-                                    st.delete_key_calls.fetch_add(1, Ordering::SeqCst);
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
     let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
     let host_id = kp.host_id().expect("host_id");
     let offer = PairingOffer {
@@ -11198,12 +10222,12 @@ fn cloud_sync_enable_manual_passphrase_keeps_auto_key_when_verification_fails() 
     };
     core.pair_host(&offer.to_qr_uri().expect("uri"))
         .expect("pair");
-    core.cloud_sync_login_with_token("gho_verify_fail")
+    core.cloud_sync_login_with_session_for_test("orb_v1_verify_fail")
         .expect("login");
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
 
-    // Case 1: server returns stale (old) envelope on read-back after PATCH.
-    state.return_stale_on_patch.store(true, Ordering::SeqCst);
+    // Case 1: server returns stale (old) envelope on read-back after PUT.
+    state.return_stale_on_put.store(true, Ordering::SeqCst);
     let err = core
         .cloud_sync_enable_manual_passphrase("new-pass-stale")
         .expect_err("stale readback must fail verification");
@@ -11212,23 +10236,23 @@ fn cloud_sync_enable_manual_passphrase_keeps_auto_key_when_verification_fails() 
         "unexpected error: {err}"
     );
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 0);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
     assert!(!load_sync_config_from_store(&core.store).require_manual_passphrase);
     assert!(core.cloud_sync_status().instant_unlock_enabled);
 
     // Vault must still auto-unlock on a fresh device because auto-key was preserved.
     let fresh = OrbitAppCore::open_in_memory_with_discovery(false).expect("fresh");
-    fresh.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    fresh.set_cloud_sync_base_url_for_test(&base_url);
     let fresh_st = fresh
-        .cloud_sync_login_with_token("gho_verify_fail")
+        .cloud_sync_login_with_session_for_test("orb_v1_verify_fail")
         .expect("fresh auto-unlock");
     assert_eq!(fresh_st.state, crate::cloud_sync::CloudSyncState::Ready);
     assert_eq!(fresh.fleet_overview().hosts.len(), 1);
     assert_eq!(fresh.fleet_overview().hosts[0].host_id, host_id);
 
-    // Case 2: server accepts PATCH, then returns corrupted ciphertext on read-back.
-    state.return_stale_on_patch.store(false, Ordering::SeqCst);
-    state.corrupt_after_patch.store(true, Ordering::SeqCst);
+    // Case 2: server accepts PUT, then returns corrupted ciphertext on read-back.
+    state.return_stale_on_put.store(false, Ordering::SeqCst);
+    state.corrupt_after_put.store(true, Ordering::SeqCst);
     let err2 = core
         .cloud_sync_enable_manual_passphrase("new-pass-corrupt")
         .expect_err("tampered readback must fail verification");
@@ -11237,188 +10261,27 @@ fn cloud_sync_enable_manual_passphrase_keeps_auto_key_when_verification_fails() 
         "unexpected error: {err2}"
     );
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 0);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
     assert!(!load_sync_config_from_store(&core.store).require_manual_passphrase);
 }
 
 #[test]
 fn cloud_sync_set_manual_passphrase_mode_true_is_rejected_and_false_still_works() {
-    use std::sync::atomic::AtomicU32;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct MockRejectServer {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-        delete_key_calls: AtomicU32,
-    }
-
-    let state = Arc::new(MockRejectServer::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n",
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_rej",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_rej",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_rej",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_rej",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    ("200 OK", "", serde_json::Value::Array(items).to_string())
-                                }
-                                ("GET", "/gists/gist_vault_rej") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "ETag: \"rej2\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_rej",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_rej",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_rej") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_rej",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_rej",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", "", "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists")
-                                | ("PATCH", "/gists/gist_key_rej")
-                                | ("PATCH", "/gists/gist_vault_rej") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            "",
-                                            serde_json::json!({
-                                                "id": "gist_key_rej",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_rej"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        (
-                                            "200 OK",
-                                            "ETag: \"rej2\"\r\n",
-                                            serde_json::json!({
-                                                "id": "gist_vault_rej",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_rej"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("DELETE", "/gists/gist_key_rej") => {
-                                    st.delete_key_calls.fetch_add(1, Ordering::SeqCst);
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", "", String::new())
-                                }
-                                _ => ("404 Not Found", "", "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
 
     // Signed-out call to set_manual_passphrase_mode(true) is also rejected without mutating config.
     assert!(core.cloud_sync_set_manual_passphrase_mode(true).is_err());
     assert!(!load_sync_config_from_store(&core.store).require_manual_passphrase);
 
-    // Signed-in zero-passphrase vault: legacy set_manual_passphrase_mode(true) must reject and keep auto-key.
-    core.cloud_sync_login_with_token("gho_rej_tok")
+    // Signed-in zero-passphrase vault: set_manual_passphrase_mode(true) must reject and keep auto-key.
+    core.cloud_sync_login_with_session_for_test("orb_v1_rej_tok")
         .expect("login");
-    let key_before = state.key_content.lock().expect("lock").clone();
+    let key_before = state.key_envelope.lock().expect("lock").clone();
     assert!(key_before.is_some());
     let cfg_before = load_sync_config_from_store(&core.store);
 
@@ -11430,7 +10293,7 @@ fn cloud_sync_set_manual_passphrase_mode_true_is_rejected_and_false_still_works(
         "unexpected error: {err}"
     );
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(state.key_content.lock().expect("lock").clone(), key_before);
+    assert_eq!(state.key_envelope.lock().expect("lock").clone(), key_before);
     let cfg_after = load_sync_config_from_store(&core.store);
     assert_eq!(
         cfg_after.require_manual_passphrase,
@@ -11440,84 +10303,34 @@ fn cloud_sync_set_manual_passphrase_mode_true_is_rejected_and_false_still_works(
         cfg_after.require_manual_passphrase_updated_at_ms,
         cfg_before.require_manual_passphrase_updated_at_ms
     );
-    assert_eq!(cfg_after.key_gist_id, cfg_before.key_gist_id);
 
     // Turning manual mode ON via the verified API and then OFF via set_manual_passphrase_mode(false) still works.
     let manual = core
         .cloud_sync_enable_manual_passphrase("verified-pass-for-toggle")
         .expect("enable manual via verified api");
     assert!(!manual.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
 
     let instant = core
         .cloud_sync_set_manual_passphrase_mode(false)
         .expect("disable manual mode republishes auto-key");
     assert!(instant.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
 }
 
 #[test]
 fn cloud_sync_disable_manual_passphrase_serializes_with_cloud_sync_mutex() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let published_key_content: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let published_key_content = Arc::clone(&published_key_content);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let published = Arc::clone(&published_key_content);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                            let parsed: serde_json::Value =
-                                serde_json::from_str(body_str).unwrap_or_default();
-                            if let Some(content) = parsed["files"]
-                                [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                .as_str()
-                            {
-                                *published.lock().expect("lock") = Some(content.to_string());
-                            }
-                            let resp_body = serde_json::json!({
-                                "id": "gist_key_serialized",
-                                "html_url": "https://gist.github.com/octocat/gist_key_serialized"
-                            })
-                            .to_string();
-                            let raw = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
 
-    // Seed signed-in manual-passphrase state with an initial key and auto-sync disabled so
-    // no background auto-sync task interferes with assertions.
     let old_key = orbit_crypto::generate_random_vault_key();
     let mut initial_cfg = PersistedCloudSyncConfig {
-        github_access_token: Some("gho_mutex_tok".into()),
-        github_login: Some("octocat".into()),
-        gist_id: Some("gist_vault_old".into()),
+        session_token: Some("orb_v1_mutex_tok".into()),
+        account_login: Some("octocat".into()),
         require_manual_passphrase: true,
         require_manual_passphrase_updated_at_ms: 100,
         auto_sync_enabled: false,
@@ -11526,7 +10339,6 @@ fn cloud_sync_disable_manual_passphrase_serializes_with_cloud_sync_mutex() {
     initial_cfg.set_derived_key(&old_key);
     save_sync_config_to_store(&core.store, &initial_cfg).expect("save initial");
 
-    // Hold `cloud_sync_mutex` to simulate an active sync / passphrase rotation in flight.
     let hold_guard = core
         .runtime
         .block_on(Arc::clone(&core.cloud_sync_mutex).lock_owned());
@@ -11558,16 +10370,12 @@ fn cloud_sync_disable_manual_passphrase_serializes_with_cloud_sync_mutex() {
         "config must not be mutated before acquiring cloud_sync_mutex"
     );
 
-    // While still holding the lock, simulate the in-flight operation rotating the vault key
-    // and updating `gist_id` + `last_etag`.
     let rotated_key = orbit_crypto::generate_random_vault_key();
     let mut rotated_cfg = load_sync_config_from_store(&core.store);
-    rotated_cfg.gist_id = Some("gist_vault_rotated".into());
     rotated_cfg.last_etag = Some("\"rot_etag_2\"".into());
     rotated_cfg.set_derived_key(&rotated_key);
     save_sync_config_to_store(&core.store, &rotated_cfg).expect("save rotated");
 
-    // Release the lock and let `cloud_sync_set_manual_passphrase_mode(false)` proceed.
     drop(hold_guard);
 
     let status = worker
@@ -11583,69 +10391,34 @@ fn cloud_sync_disable_manual_passphrase_serializes_with_cloud_sync_mutex() {
 
     let persisted = load_sync_config_from_store(&core.store);
     assert!(!persisted.require_manual_passphrase);
-    assert_eq!(persisted.gist_id.as_deref(), Some("gist_vault_rotated"));
     assert_eq!(persisted.last_etag.as_deref(), Some("\"rot_etag_2\""));
-    assert_eq!(
-        persisted.key_gist_id.as_deref(),
-        Some("gist_key_serialized")
-    );
     assert_eq!(
         persisted.derived_key().expect("key").key_b64(),
         rotated_key.key_b64(),
         "rotated key must not be clobbered by stale pre-lock config"
     );
 
-    let uploaded = published_key_content
+    let uploaded = state
+        .key_envelope
         .lock()
         .expect("lock")
-        .clone()
-        .expect("auto-unlock key gist must be published");
+        .as_ref()
+        .expect("auto-unlock key must be published")
+        .to_string();
     assert!(
         uploaded.contains(rotated_key.key_b64().as_str()),
-        "published auto-unlock key gist must contain the rotated key"
+        "published auto-unlock key must contain the rotated key"
     );
 }
 
 #[test]
 fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
-    use std::sync::atomic::AtomicU32;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[derive(Default)]
-    struct CountingServer {
-        requests: AtomicU32,
-    }
-
-    let state = Arc::new(CountingServer::default());
+    let state = Arc::new(MockOrbitCloudState::default());
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 4096];
-                            let _ = sock.read(&mut buf).await;
-                            st.requests.fetch_add(1, Ordering::SeqCst);
-                            let raw = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
+    core.set_cloud_sync_base_url_for_test(&base_url);
 
     // (a) Signed out -> error, config unchanged, 0 remote calls.
     let cfg_signed_out = load_sync_config_from_store(&core.store);
@@ -11653,7 +10426,7 @@ fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
         core.cloud_sync_enable_manual_passphrase("some-pass")
             .is_err()
     );
-    assert_eq!(state.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(state.total_requests.load(Ordering::SeqCst), 0);
     let after_signed_out = load_sync_config_from_store(&core.store);
     assert_eq!(
         after_signed_out.require_manual_passphrase,
@@ -11664,9 +10437,8 @@ fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
     // (b) Signed in + unlocked, empty / whitespace passphrase -> error, config unchanged, 0 remote calls.
     {
         let mut cfg = load_sync_config_from_store(&core.store);
-        cfg.github_access_token = Some("gho_precond_tok".into());
-        cfg.github_login = Some("octocat".into());
-        cfg.key_gist_id = Some("gist_key_pre".into());
+        cfg.session_token = Some("orb_v1_precond_tok".into());
+        cfg.account_login = Some("octocat".into());
         let key = orbit_crypto::generate_random_vault_key();
         cfg.set_derived_key(&key);
         save_sync_config_to_store(&core.store, &cfg).expect("seed unlocked cfg");
@@ -11677,9 +10449,8 @@ fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
         core.cloud_sync_enable_manual_passphrase("   \t\n ")
             .is_err()
     );
-    assert_eq!(state.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(state.total_requests.load(Ordering::SeqCst), 0);
     let after_empty = load_sync_config_from_store(&core.store);
-    assert_eq!(after_empty.key_gist_id, cfg_unlocked.key_gist_id);
     assert_eq!(after_empty.cached_key_b64, cfg_unlocked.cached_key_b64);
     assert!(!after_empty.require_manual_passphrase);
     assert_eq!(after_empty.last_error, cfg_unlocked.last_error);
@@ -11695,9 +10466,8 @@ fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
         core.cloud_sync_enable_manual_passphrase("valid-pass")
             .is_err()
     );
-    assert_eq!(state.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(state.total_requests.load(Ordering::SeqCst), 0);
     let after_locked = load_sync_config_from_store(&core.store);
-    assert_eq!(after_locked.key_gist_id, cfg_locked.key_gist_id);
     assert!(after_locked.cached_key_b64.is_none());
     assert!(!after_locked.require_manual_passphrase);
     assert_eq!(after_locked.last_error, cfg_locked.last_error);
@@ -11705,207 +10475,15 @@ fn cloud_sync_enable_manual_passphrase_preconditions_leave_state_unchanged() {
 
 #[test]
 fn cloud_sync_enable_manual_passphrase_rejects_stale_etag_until_synced() {
-    use std::sync::atomic::AtomicU32;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct MockEtagServer {
-        vault_content: Mutex<Option<String>>,
-        key_content: Mutex<Option<String>>,
-        current_etag: Mutex<String>,
-        patch_vault_calls: AtomicU32,
-        delete_key_calls: AtomicU32,
-    }
-
-    let state = Arc::new(MockEtagServer {
-        vault_content: Mutex::new(None),
-        key_content: Mutex::new(None),
-        current_etag: Mutex::new("\"etag-v1\"".to_string()),
-        patch_vault_calls: AtomicU32::new(0),
-        delete_key_calls: AtomicU32::new(0),
-    });
+    let state = Arc::new(MockOrbitCloudState::default());
+    state.static_etag.store(true, Ordering::SeqCst);
+    *state.current_etag.lock().expect("lock") = "\"etag-v1\"".to_string();
     let rt = tokio::runtime::Runtime::new().expect("rt");
-    let base_url = rt.block_on({
-            let state = Arc::clone(&state);
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                let addr = listener.local_addr().expect("addr");
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((mut sock, _)) = listener.accept().await else {
-                            break;
-                        };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let mut buf = vec![0u8; 65_536];
-                            let n = sock.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                            let first_line = req.lines().next().unwrap_or("");
-                            let parts: Vec<&str> = first_line.split_whitespace().collect();
-                            let method = parts.first().copied().unwrap_or("");
-                            let path = parts.get(1).copied().unwrap_or("");
-                            let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
-
-                            let (status, headers, resp_body) = match (method, path) {
-                                ("GET", "/user") => (
-                                    "200 OK",
-                                    "X-OAuth-Scopes: gist\r\n".to_string(),
-                                    serde_json::json!({
-                                        "login": "octocat",
-                                        "name": "The Octocat",
-                                        "avatar_url": null
-                                    })
-                                    .to_string(),
-                                ),
-                                ("GET", p) if p.starts_with("/gists?") => {
-                                    let mut items = Vec::new();
-                                    if st.vault_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_vault_etag",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_etag",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    if st.key_content.lock().expect("lock").is_some() {
-                                        items.push(serde_json::json!({
-                                            "id": "gist_key_etag",
-                                            "html_url": "https://gist.github.com/octocat/gist_key_etag",
-                                            "files": { crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {} }
-                                        }));
-                                    }
-                                    (
-                                        "200 OK",
-                                        String::new(),
-                                        serde_json::Value::Array(items).to_string(),
-                                    )
-                                }
-                                ("GET", "/gists/gist_vault_etag") => {
-                                    if let Some(c) = st.vault_content.lock().expect("lock").clone() {
-                                        let etag = st.current_etag.lock().expect("lock").clone();
-                                        (
-                                            "200 OK",
-                                            format!("ETag: {etag}\r\n"),
-                                            serde_json::json!({
-                                                "id": "gist_vault_etag",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_etag",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", String::new(), "{}".into())
-                                    }
-                                }
-                                ("GET", "/gists/gist_key_etag") => {
-                                    if let Some(c) = st.key_content.lock().expect("lock").clone() {
-                                        (
-                                            "200 OK",
-                                            String::new(),
-                                            serde_json::json!({
-                                                "id": "gist_key_etag",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_etag",
-                                                "files": {
-                                                    crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME: {
-                                                        "content": c,
-                                                        "truncated": false
-                                                    }
-                                                }
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        ("404 Not Found", String::new(), "{}".into())
-                                    }
-                                }
-                                ("POST", "/gists") | ("PATCH", "/gists/gist_key_etag") => {
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    if let Some(c) = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_KEY_GIST_FILENAME]["content"]
-                                        .as_str()
-                                    {
-                                        *st.key_content.lock().expect("lock") = Some(c.to_string());
-                                        (
-                                            "200 OK",
-                                            String::new(),
-                                            serde_json::json!({
-                                                "id": "gist_key_etag",
-                                                "html_url": "https://gist.github.com/octocat/gist_key_etag"
-                                            })
-                                            .to_string(),
-                                        )
-                                    } else {
-                                        let c = parsed["files"]
-                                            [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                            .as_str()
-                                            .unwrap_or("")
-                                            .to_string();
-                                        *st.vault_content.lock().expect("lock") = Some(c);
-                                        let etag = st.current_etag.lock().expect("lock").clone();
-                                        (
-                                            "200 OK",
-                                            format!("ETag: {etag}\r\n"),
-                                            serde_json::json!({
-                                                "id": "gist_vault_etag",
-                                                "html_url": "https://gist.github.com/octocat/gist_vault_etag"
-                                            })
-                                            .to_string(),
-                                        )
-                                    }
-                                }
-                                ("PATCH", "/gists/gist_vault_etag") => {
-                                    st.patch_vault_calls.fetch_add(1, Ordering::SeqCst);
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(body_str).unwrap_or_default();
-                                    let c = parsed["files"]
-                                        [crate::cloud_sync::CLOUD_VAULT_GIST_FILENAME]["content"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string();
-                                    *st.vault_content.lock().expect("lock") = Some(c);
-                                    *st.current_etag.lock().expect("lock") =
-                                        "\"etag-v3\"".to_string();
-                                    (
-                                        "200 OK",
-                                        "ETag: \"etag-v3\"\r\n".to_string(),
-                                        serde_json::json!({
-                                            "id": "gist_vault_etag",
-                                            "html_url": "https://gist.github.com/octocat/gist_vault_etag"
-                                        })
-                                        .to_string(),
-                                    )
-                                }
-                                ("DELETE", "/gists/gist_key_etag") => {
-                                    st.delete_key_calls.fetch_add(1, Ordering::SeqCst);
-                                    *st.key_content.lock().expect("lock") = None;
-                                    ("204 No Content", String::new(), String::new())
-                                }
-                                _ => ("404 Not Found", String::new(), "{}".into()),
-                            };
-                            let raw = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                                resp_body.len()
-                            );
-                            let _ = sock.write_all(raw.as_bytes()).await;
-                        });
-                    }
-                });
-                format!("http://{addr}")
-            }
-        });
+    let base_url = spawn_mock_orbit_cloud_server(&rt, Arc::clone(&state));
 
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
-    core.set_cloud_sync_github_bases_for_test(&base_url, &base_url);
-    core.cloud_sync_login_with_token("gho_etag_tok")
+    core.set_cloud_sync_base_url_for_test(&base_url);
+    core.cloud_sync_login_with_session_for_test("orb_v1_etag_tok")
         .expect("login");
     assert_eq!(
         load_sync_config_from_store(&core.store)
@@ -11914,6 +10492,7 @@ fn cloud_sync_enable_manual_passphrase_rejects_stale_etag_until_synced() {
         Some("\"etag-v1\"")
     );
 
+    let puts_after_login = state.put_vault_calls.load(Ordering::SeqCst);
     // Simulate another device advancing the remote vault's ETag without this device syncing yet.
     *state.current_etag.lock().expect("lock") = "\"etag-v2-peer\"".to_string();
 
@@ -11924,9 +10503,12 @@ fn cloud_sync_enable_manual_passphrase_rejects_stale_etag_until_synced() {
         err.to_string().contains("Sync Now"),
         "unexpected error: {err}"
     );
-    assert_eq!(state.patch_vault_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.put_vault_calls.load(Ordering::SeqCst),
+        puts_after_login
+    );
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 0);
-    assert!(state.key_content.lock().expect("lock").is_some());
+    assert!(state.key_envelope.lock().expect("lock").is_some());
     assert!(!load_sync_config_from_store(&core.store).require_manual_passphrase);
 
     // Running Sync Now refreshes local ETag to match remote, then enabling manual mode succeeds.
@@ -11937,11 +10519,12 @@ fn cloud_sync_enable_manual_passphrase_rejects_stale_etag_until_synced() {
             .as_deref(),
         Some("\"etag-v2-peer\"")
     );
+    state.static_etag.store(false, Ordering::SeqCst);
     let enabled = core
         .cloud_sync_enable_manual_passphrase("fresh-pass-after-sync")
         .expect("enable succeeds after sync");
     assert!(!enabled.instant_unlock_enabled);
-    assert!(state.key_content.lock().expect("lock").is_none());
+    assert!(state.key_envelope.lock().expect("lock").is_none());
     assert_eq!(state.delete_key_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -20068,8 +18651,8 @@ fn scoped_mesh_opt_out_and_initial_cloud_sync_delete_guard() {
 
     // Simulate Cloud Sync signed in BEFORE first pull completes -> delete guard suppresses tombstones
     let mut sync_cfg = crate::cloud_sync::load_sync_config_from_store(&core.store);
-    sync_cfg.github_access_token = Some("gho_test_signed_in".into());
-    sync_cfg.github_login = Some("alice".into());
+    sync_cfg.session_token = Some("orb_v1_test_signed_in".into());
+    sync_cfg.account_login = Some("alice".into());
     crate::cloud_sync::save_sync_config_to_store(&core.store, &sync_cfg).expect("save sync cfg");
 
     let (s1, mut out1) = HostSessionHandle::new_test_channel();
@@ -24811,12 +23394,11 @@ fn cloud_sync_auth_expired_disables_etag_polling_and_exposes_structured_backoff(
     let future_backoff_ms = crate::cloud_sync::now_unix_ms() + 120_000;
     // 1. AuthExpired error suppresses background ETag polling while keeping token state visible
     let mut cfg = crate::cloud_sync::PersistedCloudSyncConfig {
-        provider: crate::cloud_sync::CloudSyncProviderKind::GithubGist,
+        provider: crate::cloud_sync::CloudSyncProviderKind::OrbitCloud,
         auto_sync_enabled: true,
-        github_access_token: Some("gho_revoked_token".into()),
-        github_login: Some("alice".into()),
-        gist_id: Some("gist_123".into()),
-        last_error: Some("GitHub API error 401: Bad credentials".into()),
+        session_token: Some("orb_v1_revoked_token".into()),
+        account_login: Some("alice".into()),
+        last_error: Some("Orbit Cloud Sync API error (401): Invalid or expired session".into()),
         last_error_kind: Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired),
         backoff_until_ms: None,
         ..Default::default()

@@ -85,7 +85,7 @@ impl SecretEnvelope {
         transform: impl Fn(&Self, &str, &str) -> Result<String, StoreError>,
     ) -> Result<String, StoreError> {
         let mut json: serde_json::Value = serde_json::from_str(raw)?;
-        for field in ["github_access_token", "cached_key_b64"] {
+        for field in ["session_token", "github_access_token", "cached_key_b64"] {
             if let Some(serde_json::Value::String(value)) = json.get_mut(field) {
                 *value = transform(self, field, value)?;
             }
@@ -116,20 +116,43 @@ impl SecretEnvelope {
             if !marker.starts_with(PREFIX) || self.open(CHECK_KEY, &marker)? != CHECK_KEY {
                 return Err(invalid());
             }
+            if self.0.is_some() {
+                // Upgrade existing keyed DBs so `session_token` is also trigger-guarded at rest.
+                for event in ["INSERT", "UPDATE"] {
+                    tx.execute_batch(&format!(
+                        "DROP TRIGGER IF EXISTS require_client_key_client_kv_{event};
+                         CREATE TRIGGER require_client_key_client_kv_{event}
+                         BEFORE {event} ON client_kv WHEN NEW.key='cloud_sync_config_v1' AND (
+                           COALESCE(substr(json_extract(NEW.value_json,'$.session_token'),1,7),'enc:v1:')!='enc:v1:' OR
+                           COALESCE(substr(json_extract(NEW.value_json,'$.github_access_token'),1,7),'enc:v1:')!='enc:v1:' OR
+                           COALESCE(substr(json_extract(NEW.value_json,'$.cached_key_b64'),1,7),'enc:v1:')!='enc:v1:')
+                         BEGIN SELECT RAISE(ABORT,'client database requires encrypted secrets'); END;"
+                    ))?;
+                }
+            }
         } else if self.0.is_some() {
             // Another process may still have the legacy database open. Enforce keyed
             // writes in SQLite itself so that handle cannot reintroduce plaintext.
             for event in ["INSERT", "UPDATE"] {
-                for (table,condition) in [
+                for (table, condition) in [
                     ("client_hosts", "substr(NEW.pairing_secret,1,7) != 'enc:v1:'"),
-                    ("client_pending_outbox","substr(NEW.payload_json,1,7) != 'enc:v1:'"),
-                    ("client_kv", "NEW.key='cloud_sync_config_v1' AND (
+                    (
+                        "client_pending_outbox",
+                        "substr(NEW.payload_json,1,7) != 'enc:v1:'",
+                    ),
+                    (
+                        "client_kv",
+                        "NEW.key='cloud_sync_config_v1' AND (
+                        COALESCE(substr(json_extract(NEW.value_json,'$.session_token'),1,7),'enc:v1:')!='enc:v1:' OR
                         COALESCE(substr(json_extract(NEW.value_json,'$.github_access_token'),1,7),'enc:v1:')!='enc:v1:' OR
-                        COALESCE(substr(json_extract(NEW.value_json,'$.cached_key_b64'),1,7),'enc:v1:')!='enc:v1:')"),
+                        COALESCE(substr(json_extract(NEW.value_json,'$.cached_key_b64'),1,7),'enc:v1:')!='enc:v1:')",
+                    ),
                 ] {
-                    tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS require_client_key_{table}_{event}
+                    tx.execute_batch(&format!(
+                        "CREATE TRIGGER IF NOT EXISTS require_client_key_{table}_{event}
                         BEFORE {event} ON {table} WHEN {condition}
-                        BEGIN SELECT RAISE(ABORT,'client database requires encrypted secrets'); END;"))?;
+                        BEGIN SELECT RAISE(ABORT,'client database requires encrypted secrets'); END;"
+                    ))?;
                 }
             }
             tx.execute(
@@ -252,7 +275,7 @@ mod tests {
             mesh_participate: true,
             meta: Default::default(),
         };
-        let config = serde_json::json!({"github_access_token":"github-private","cached_key_b64":"vault-private","auto_sync_enabled":true});
+        let config = serde_json::json!({"session_token":"orbit-session-private","github_access_token":"github-private","cached_key_b64":"vault-private","auto_sync_enabled":true});
         {
             let legacy = OrbitStore::open(&path)?;
             legacy.upsert_client_host(&host)?;
@@ -295,7 +318,7 @@ mod tests {
                 |r| r.get(0),
             )?;
             let json: serde_json::Value = serde_json::from_str(&stored)?;
-            for k in ["github_access_token", "cached_key_b64"] {
+            for k in ["session_token", "github_access_token", "cached_key_b64"] {
                 assert!(json[k].as_str().is_some_and(|s| s.starts_with(PREFIX)));
             }
             assert!(!stored.contains("-private"));

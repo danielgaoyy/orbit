@@ -4782,7 +4782,7 @@
     },
     {
       "name": "settings_sync_disconnect_message",
-      "value": "Your encrypted GitHub Gist vault remains intact, and local hosts are preserved."
+      "value": "Your encrypted cloud vault remains intact on other devices, and local hosts are preserved."
     },
     {
       "name": "settings_sync_disconnect_title",
@@ -4814,7 +4814,7 @@
     },
     {
       "name": "settings_sync_link_uri_placeholder",
-      "value": "orbit://link/…"
+      "value": "orbit://sync-login?v=2&p=…"
     },
     {
       "name": "settings_sync_locked",
@@ -4857,6 +4857,26 @@
       "value": "GitHub Personal Access Token"
     },
     {
+      "name": "settings_sync_reopen_browser",
+      "value": "Reopen Browser"
+    },
+    {
+      "name": "settings_sync_server_url_desc",
+      "value": "Enter your Orbit Cloud Sync Worker URL (e.g. https://orbit-cloud-sync.your-name.workers.dev)."
+    },
+    {
+      "name": "settings_sync_server_url_input_a11y",
+      "value": "Orbit Cloud Sync server URL"
+    },
+    {
+      "name": "settings_sync_server_url_placeholder",
+      "value": "https://orbit-cloud-sync.your-name.workers.dev"
+    },
+    {
+      "name": "settings_sync_server_url_title",
+      "value": "Sync Server URL"
+    },
+    {
       "name": "settings_sync_status_label",
       "value": "Status"
     },
@@ -4875,6 +4895,10 @@
     {
       "name": "settings_sync_verify_signin",
       "value": "Verify Sign-In"
+    },
+    {
+      "name": "settings_sync_waiting_browser",
+      "value": "Finish signing in in your browser, then tap Verify Sign-In to connect."
     },
     {
       "name": "settings_target_host_label",
@@ -6129,6 +6153,10 @@
       "value": "Steer subagent…"
     },
     {
+      "name": "sync_cloud_account_title",
+      "value": "Sign in to Orbit Cloud Sync"
+    },
+    {
       "name": "sync_device_link_qr",
       "value": "Device Link QR"
     },
@@ -6138,7 +6166,11 @@
     },
     {
       "name": "sync_github_device_flow",
-      "value": "Sign in with GitHub"
+      "value": "Continue with GitHub"
+    },
+    {
+      "name": "sync_google_signin",
+      "value": "Continue with Google"
     },
     {
       "name": "sync_manual_passphrase",

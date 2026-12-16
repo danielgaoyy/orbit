@@ -103,11 +103,10 @@ export class OrbitHarmonyCore {
   renderDiagramJson(reqJson: string): Promise<string>;
   cloudSyncStatusJson(): string;
   cloudSyncGeneratePassphrase(): string;
-  cloudSyncSetGithubClientIdJson(clientId?: string | null): string;
+  cloudSyncSetServerUrlJson(serverUrl?: string | null): string;
   cloudSyncSetAutoSyncJson(enabled: boolean): string;
-  cloudSyncStartGithubDeviceFlowJson(clientIdOverride?: string | null): Promise<string>;
-  cloudSyncPollGithubDeviceFlowJson(deviceCode: string, clientIdOverride?: string | null): Promise<string>;
-  cloudSyncLoginWithTokenJson(token: string): Promise<string>;
+  cloudSyncStartAuthFlowJson(provider: string, serverUrlOverride?: string | null): Promise<string>;
+  cloudSyncPollAuthFlowJson(flowId: string, pollSecret: string, serverUrlOverride?: string | null): Promise<string>;
   cloudSyncUnlockWithPassphraseJson(passphrase: string): Promise<string>;
   cloudSyncNowJson(): Promise<string>;
   cloudSyncExportDeviceLinkUri(): string;

@@ -58,14 +58,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cloud_sync::{
-    CloudSyncDevicePollStatus, CloudSyncDevicePollView, CloudSyncError, CloudSyncResultView,
-    CloudSyncStatusView, DevicePollOutcome, GistConditionalFetch, GitHubCloudClient,
-    GitHubDeviceFlowStartView, LocalHostSyncRecord, PersistedCloudSyncConfig,
-    SyncedPreferenceEntry, decrypt_remote_with_cached_key, filter_shareable_endpoints,
+    AuthPollOutcome, CloudAuthFlowStartView, CloudAuthProvider, CloudSyncDevicePollStatus,
+    CloudSyncDevicePollView, CloudSyncError, CloudSyncResultView, CloudSyncStatusView,
+    LocalHostSyncRecord, OrbitCloudClient, PersistedCloudSyncConfig, SyncedPreferenceEntry,
+    VaultConditionalFetch, decrypt_remote_with_cached_key, filter_shareable_endpoints,
     generate_sync_passphrase, is_legacy_ssh_relay_without_ft, is_loopback_endpoint,
     load_fleet_network_from_store, load_sync_config_from_store, load_sync_meta_from_store,
-    load_sync_prefs_from_store, merge_cloud_vault_with_network, now_unix_ms,
-    push_vault_payload_with_etag, resolve_github_client_id, save_fleet_network_to_store,
+    load_sync_prefs_from_store, merge_cloud_vault_with_network, normalize_cloud_sync_server_url,
+    now_unix_ms, push_vault_payload_with_etag, save_fleet_network_to_store,
     save_sync_config_to_store, save_sync_meta_to_store, save_sync_prefs_to_store,
     stored_host_from_synced, unlock_remote_vault_with_passphrase, vault_fingerprint,
 };
@@ -602,7 +602,7 @@ pub struct OrbitAppCore {
     sidebar_mutation_epoch: Arc<AtomicU64>,
     sidebar_cache: Mutex<SidebarViewCache>,
     git_review_cache: Mutex<GitReviewViewCache>,
-    cloud_sync_client: Arc<RwLock<GitHubCloudClient>>,
+    cloud_sync_client: Arc<RwLock<OrbitCloudClient>>,
     cloud_sync_in_flight: Arc<AtomicBool>,
     cloud_sync_auto_scheduled: Arc<AtomicBool>,
     cloud_sync_urgent_pending: Arc<AtomicBool>,
@@ -1005,7 +1005,7 @@ impl OrbitAppCore {
             cfg.auto_sync_enabled
                 && cfg.is_signed_in()
                 && cfg.derived_key().is_some()
-                && cfg.gist_id.is_some()
+                && cfg.last_error_kind != Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired)
         };
 
         let core = Arc::new(Self {
@@ -1027,7 +1027,7 @@ impl OrbitAppCore {
             sidebar_mutation_epoch: Arc::new(AtomicU64::new(0)),
             sidebar_cache: Mutex::new(SidebarViewCache::default()),
             git_review_cache: Mutex::new(GitReviewViewCache::default()),
-            cloud_sync_client: Arc::new(RwLock::new(GitHubCloudClient::new())),
+            cloud_sync_client: Arc::new(RwLock::new(OrbitCloudClient::new())),
             cloud_sync_in_flight: Arc::new(AtomicBool::new(false)),
             cloud_sync_auto_scheduled: Arc::new(AtomicBool::new(false)),
             cloud_sync_urgent_pending: Arc::new(AtomicBool::new(false)),
@@ -1301,7 +1301,6 @@ impl OrbitAppCore {
         let eligible = cfg.auto_sync_enabled
             && cfg.is_signed_in()
             && cfg.derived_key().is_some()
-            && cfg.gist_id.is_some()
             && cfg.last_error_kind != Some(crate::cloud_sync::CloudSyncErrorKind::AuthExpired);
         self.cloud_sync_poll_eligible
             .store(eligible, Ordering::Relaxed);

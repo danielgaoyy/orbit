@@ -88,9 +88,9 @@ class PushRoutingTest {
         assertFalse(pairConfirm.endpointSummary.contains("SUPER_SECRET_TOKEN"))
 
         val syncJson =
-            """{"v":1,"github_access_token":"gho_SECRET_ATTACKER_TOKEN","github_login":"attacker","relay_url":"wss://evil.example"}"""
+            """{"v":2,"session_token":"orb_v1_SECRET_ATTACKER_TOKEN","account_login":"attacker","server_url":"https://sync.evil.example","relay_url":"wss://evil.example"}"""
         val syncUri =
-            "orbit://sync-login?v=1&p=" +
+            "orbit://sync-login?v=2&p=" +
                 Base64.getUrlEncoder().withoutPadding().encodeToString(syncJson.toByteArray())
         val syncDisp = OrbitDeepLinkSecurityPolicy.resolveExternalAction(syncUri)
         assertTrue(syncDisp is ExternalDeepLinkDisposition.RequireConfirmation)
@@ -98,7 +98,7 @@ class PushRoutingTest {
         assertEquals(PendingDeepLinkKind.IMPORT_CLOUD_SYNC_DEVICE_LINK, syncConfirm.kind)
         assertEquals(syncUri, syncConfirm.uri)
         assertTrue(syncConfirm.endpointSummary.contains("@attacker"))
-        assertFalse(syncConfirm.endpointSummary.contains("gho_SECRET_ATTACKER_TOKEN"))
+        assertFalse(syncConfirm.endpointSummary.contains("orb_v1_SECRET_ATTACKER_TOKEN"))
 
         val openDisp =
             OrbitDeepLinkSecurityPolicy.resolveExternalAction("orbit://open?host=host-1&agent=agent-9")

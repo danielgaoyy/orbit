@@ -3096,3 +3096,15 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 | `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 时间线读取调用点及 Stage 投影依赖 |
 
 `host.rs` 从 789 行降到 626 行，入站 reducer 从 315 行增至 443 行，时间线状态模块 42 行，Stage 投影模块 239 行。Wasm crate 六项测试通过，全目标严格 Clippy、格式检查与 wasm32 发布构建通过。整体代码量略增，原因是 Rust 模块边界和可见性接线，不宣称本批减重。
+
+## 接手批次一百五十九 · 将 Wasm 主机副本测试移出实现文件
+
+`host.rs` 余下的 420 行是六个 Wasm 主机副本测试，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `760b27d7166fd7561ff134f7ef14bcb62cdfa894` | 1–206、205–626 | 实现边界及原测试完整模块 |
+| `crates/orbit-client-wasm/src/host.rs` | `6621ecb0c7e8c289f68fde90f2614032c5f0d74d` | 1–206 | 提取后绑定与模块接线 |
+| `crates/orbit-client-wasm/src/host/tests.rs` | `466e6ee3bb1297a2f89687276d664278cf51152a` | 1–420 | 新文件完整测试主体，与原模块逐段对照 |
+
+Wasm crate 六项测试通过，全目标严格 Clippy、格式检查、wasm32 发布构建及 diff 检查通过。`host.rs` 从 626 行减至 206 行，测试逻辑独立为 420 行文件。

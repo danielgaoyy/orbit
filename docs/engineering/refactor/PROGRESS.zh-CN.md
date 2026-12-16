@@ -3191,3 +3191,7 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 ## 原生 Stage 缓存 · 行为对照
 
 在 Rust 1.100.1 下以同一份历史数据和事件录制运行 `d559a4a4` 与 `ae01ce31`。覆盖首次打开会话、实时消息更新、历史视窗和向前翻页。两边各 2,760 条 JSON，共 19,709,575 字节。逐字节比较一致，SHA-256 均为 `9489763f8f97946753008bc904e962c29234a5536d31c33c3e27c111235f11c1`。证据保存在 `/tmp/slim-orbit-evidence/stage-native-{baseline,candidate}.json`，复用第二批的 `probe.rs`。本轮对照验证的是输出行为，设备上的性能与能耗测量仍待验收。
+
+## Web 历史恢复合入
+
+[PR #301](https://github.com/danielgaoyy/orbit/pull/301) 于 2026 年 12 月 16 日合入 `main`，提交 `38e06947`。六项必需检查、Windows Rust 与 Tauri 打包通过。合入树与评审分支 `d559a4a4` 一致。原生 Stage 提交接到该合入点后逐文件对照，与原分支 `ccbe06b5` 内容一致。

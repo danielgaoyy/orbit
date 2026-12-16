@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.39] - 2026-12-16
+
+### Added
+- **Zero-Hardcoding Dynamic Hermes Auth Discovery & Official Plugin Auto-Install**: dynamically introspect every supported Hermes login provider via Hermes's `--print-runtime-command` boundary (built-in providers, installed model-provider plugins, configured custom endpoints aligned with Hermes `credential_pool.py` pool keys, and uninstalled official catalog plugins such as `google` → **Google AI Ultra** OAuth and **Gemini** API key, while automatically skipping discontinued flows like `qwen-oauth`), broadcast them via backward-compatible `ProviderMultiAccountCapability.login_methods` across Rust, Desktop, and HarmonyOS, auto-install/enable required official plugins on click, and group OAuth / Custom endpoints / API Key providers with inline search in Desktop UI ([#314](https://github.com/danielgaoyy/orbit/pull/314)).
+- **Generic Secret-Safe Hermes OAuth & Remote Loopback Callback Relay**: handle all Hermes device-code, loopback PKCE, and manual-code PKCE OAuth flows cleanly (including SSRF-validated remote `127.0.0.1`/`localhost` callback URL relay pinned to the session's own `(host, port, path)` and duplicate-browser suppression) ([#314](https://github.com/danielgaoyy/orbit/pull/314)).
+
+### Changed
+- **Fast, Concurrent, Scoped CLI Harness Updates**: add `hermes update --check` preflight (reducing up-to-date Hermes checks from ~45–135s to ~2–3s while failing fast on unreachable release channels), scope `--version` probing and post-update model catalog refreshes to targeted harnesses, replace the daemon-wide serial update lock with per-target and per-package-manager locks for parallel self-updates, and dispatch per-CLI concurrent updates in Desktop **Settings → Agents** with live status and elapsed duration feedback ([#314](https://github.com/danielgaoyy/orbit/pull/314)).
+
+### Fixed
+- **Hermes API-Key Stdin Delivery & Cold-Cache Credential Visibility**: override Python's `getpass.getpass()` over piped `stdin` so Hermes API-key logins never hang or exit under `/dev/tty` / `process_group(0)` / Windows console buffers, recover flushed `stdout` from `hermes --version` when its passive update check times out, warm detected accounts at daemon startup, and subscribe `ComposerModelPicker` and `HostUsageSection` reactively to `account_slots` and `account_capabilities` ([#314](https://github.com/danielgaoyy/orbit/pull/314)).
+
+---
+
 ## [0.15.38] - 2026-12-16
 
 ### Changed

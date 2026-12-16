@@ -3359,3 +3359,19 @@ Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
 | `crates/orbit-ffi-ohos/src/napi/composer.rs` | `22e875092fe438ceab64d5cb595095655b0d89c6` | 43–54 | HarmonyOS JSON 提示和提及入口 |
 
 本批运行时代码净减 70 行，分组时借用附件路径。Client Core 四线程测试 406 项通过、1 项忽略，全目标严格 Clippy 和 wasm32 编译通过。提示发送与失败回滚留到下一批。
+
+## Composer 发送与重试
+
+即时发送和等待确认的发送共用消息 ID 处理、本地消息登记、时间线更新和草稿清理。两条路径分别保留原有审批状态处理。等待回执的路径在重连后先检查已提交的时间线，传输失败、拒绝、断连或超时时由同一处调用回滚。锁外发送通知。对照了断线追赶逻辑，它还会处理重连状态和回退标志，因此保留独立处理。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `132d132b7e3439c0eb9960f55d8c626de78d48ca` | 1–36、554–982 | 发送接口与回滚 |
+| `crates/orbit-client-core/src/app_core/prompt_send.rs` | `10b23cd5ccd8cb647c44fb83262f99049be850db` | 1–406 | 重试、乐观消息、状态恢复 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1ee94906b03e3466b16ad4f85f29bc6fb28d0f06` | 1–85、95–167 | 模块注册与导入 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 1376–1437 | 断连与回滚的状态差异 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 13080–13218、13671–13739 | 断线重试、已确认消息去重、拒绝发送 |
+| `crates/orbit-ffi-uniffi/src/harmony_parity.rs` | `e587b72b820d1fcdb5c6899caa1b8a268a77b78c` | 931–946 | 原生发送行为和 ID |
+| `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 205–252 | HarmonyOS 发送与排队参数 |
+
+四项发送用例与 Core 全目标严格 Clippy 通过，运行时代码净减 21 行。队列删除、立即发送与排序在下一批核对。

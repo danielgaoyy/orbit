@@ -137,6 +137,7 @@ mod inbound;
 mod message_search;
 mod notifications;
 mod preview_tunnel;
+mod prompt_send;
 mod provider_subagents;
 mod replica_writer;
 mod stage_cache;

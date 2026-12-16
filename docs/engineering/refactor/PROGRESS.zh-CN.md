@@ -2990,3 +2990,18 @@ Client Core 406 通过、1 忽略，Clippy、WASM、格式、文档索引与 Des
 `1dd9d158` 的 Linux 四线程整仓测试通过 2,016 项，忽略 10 项，失败 0 项，包含 406 项 Client Core 测试和 22 项编排端到端测试。统计时仅累加 `test result` 中 filtered out 为 0 的顶层结果，排除 5 条嵌套测试进程结果。整仓全目标 Clippy、格式、文档、版本、Windows 守卫、doctor 和 wasm32 检查通过。
 
 编排存储 PR #295 的 13 项检查通过后合入 `1b40c979`。将子代理模块的 18 个提交移到这个基线后，`git diff 67230402 78a848ba` 只包含 R19、R36 的测试夹具和两批台账。复跑两项恢复测试与千条子代理消息分页端到端测试，三项通过。跨平台 CI 和实机功耗仍待验证。
+
+## 接手批次一百五十二 · Web 时间线拒绝过期事件的副作用
+
+Web 已经按事件 epoch 拒收旧行，但卡片会先更新，旧补页的大纲和历史标志也会覆盖当前值。用真实 JSON 依次投递旧状态、旧补页、旧历史页，在修复前得到 Running、旧标题和最早可翻页序号 0，期望值为 Idle、当前标题和 10。现在拒收时也跳过通知、revision 递增和投影失效。空页没有事件代际，仍按原协议应用元数据。事件 epoch 与会话 timeline_epoch 独立，不能用后者过滤保留的旧历史。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `483c98b2b2bb37c3c08684281a364112dba8b2c8` | 1–1189 | 整个基线文件，主机副本、消息、时间线、投影和测试 |
+| `crates/orbit-client-wasm/src/host.rs` | `975632dbdcee085c0308d7c38a6b178cb0f2b67d` | 26–31、392–459、1138–1215 | 旧事件、整页过期、同代历史回补 |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `151cbbfa21d1eabb7d08c455aa468fb505ce4651` | 1–58、280–439、492–645、754–859、980–1041 | Web 连接、通知、订阅和翻页调用 |
+| `crates/orbit-protocol/src/agent.rs` | `dd1bbc1f027510a06061b163618c5c8c9ef5b73f` | 935–1036 | 摘要的时间线版本与兼容默认值 |
+| `crates/orbit-protocol/src/wire.rs` | `785d6a24aae690f5b78ff00adcafd485da47acba` | 1277–1309、1355–1406 | 回退、补页、历史页和实时事件 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1750–1908 | 回退时保留行不改事件代际，响应有字节上限 |
+
+WASM crate 5 项通过，包级全目标 Clippy、wasm32 目标、格式、文档和版本检查通过。Web 生产构建通过，有大分包提示。Chrome 在线和断网重载均通过，102 项缓存资源，WASM 12,951,600 字节，配对界面无浏览器错误。尚需验证同代回退截断后的补页和长历史浏览。

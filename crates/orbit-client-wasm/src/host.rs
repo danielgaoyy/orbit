@@ -23,6 +23,11 @@ struct Timeline {
 }
 
 impl Timeline {
+    // Empty pages still carry pagination metadata and have no event epoch.
+    fn is_stale_page(&self, events: &[TimelineEvent]) -> bool {
+        !events.is_empty() && events.iter().all(|event| event.epoch < self.epoch)
+    }
+
     fn insert(&mut self, event: TimelineEvent) {
         if event.epoch < self.epoch {
             return;
@@ -386,15 +391,16 @@ impl WasmHost {
             }
             TimelineLive { event } => {
                 changed.clone_from(&event.agent_id);
+                let timeline = self.timelines.entry(changed.clone()).or_default();
+                if event.epoch < timeline.epoch {
+                    return Ok(None);
+                }
                 if let TimelinePayload::StatusChanged { ref status } = event.payload
                     && let Some(card) = h.agents.iter_mut().find(|a| a.agent_id == changed)
                 {
                     apply_live_status_to_card(card, status);
                 }
-                self.timelines
-                    .entry(changed.clone())
-                    .or_default()
-                    .insert(*event);
+                timeline.insert(*event);
             }
             TimelineCatchup {
                 agent_id,
@@ -404,6 +410,9 @@ impl WasmHost {
                 ..
             } => {
                 let timeline = self.timelines.entry(agent_id.clone()).or_default();
+                if timeline.is_stale_page(&events) {
+                    return Ok(None);
+                }
                 let prev_epoch = timeline.epoch;
                 let prev_first_seq = timeline.events.first_key_value().map(|(seq, _)| *seq);
                 let mut min_incoming_seq: Option<u64> = None;
@@ -438,6 +447,9 @@ impl WasmHost {
                 ..
             } => {
                 let timeline = self.timelines.entry(agent_id.clone()).or_default();
+                if timeline.is_stale_page(&events) {
+                    return Ok(None);
+                }
                 for event in events {
                     timeline.insert(event);
                 }
@@ -1121,6 +1133,85 @@ mod tests {
             }),
         );
         assert_eq!(host.oldest("ag_1"), 0.0);
+    }
+
+    #[test]
+    fn stale_timeline_messages_leave_current_epoch_and_stage_unchanged() {
+        let mut host = test_host();
+        send(
+            &mut host,
+            json!({
+                "op": "agent_updated",
+                "agent": {
+                    "agent_id": "ag_1", "workspace_id": "ws_1", "cwd": "/tmp/demo",
+                    "title": "Demo", "provider": "codex", "mode": "default",
+                    "status": { "state": "idle" }, "latest_seq": 10, "timeline_epoch": 1,
+                    "created_at": "2026-12-09T09:00:00Z", "updated_at": "2026-12-09T09:00:00Z"
+                }
+            }),
+        );
+        let catchup = |epoch, text| {
+            json!({
+                "op": "timeline_catchup",
+                "request_id": "00000000-0000-0000-0000-000000000010",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 10, epoch, text)],
+                "outline_prompts": [{"seq": 10, "preview": text}],
+                "has_more": false,
+                "has_older_history": true
+            })
+        };
+        send(&mut host, catchup(1, "current branch"));
+        let revision = host.detail.revision;
+        let stage = host.compute_stage_delta("ag_1", 0.0, None);
+        assert!(stage.has_older_history);
+
+        let stale_live = json!({
+            "op": "timeline_live",
+            "event": {
+                "seq": 11,
+                "epoch": 0,
+                "agent_id": "ag_1",
+                "timestamp": "2026-12-09T09:00:00Z",
+                "payload": {
+                    "type": "status_changed",
+                    "status": { "state": "running", "turn_id": "old_turn" }
+                }
+            }
+        });
+        let live_change = send(&mut host, stale_live);
+
+        let catchup_change = send(&mut host, catchup(0, "discarded branch"));
+
+        let history_page = |epoch| {
+            json!({
+                "op": "timeline_history_page",
+                "request_id": "00000000-0000-0000-0000-000000000011",
+                "agent_id": "ag_1",
+                "events": [user_prompt_event("ag_1", 1, epoch, "first prompt")],
+                "has_more_older": false
+            })
+        };
+        let history_change = send(&mut host, history_page(0));
+        assert_eq!(
+            (
+                &host.detail.agents[0].status,
+                host.timelines["ag_1"].outline[0].preview.as_str(),
+                host.oldest("ag_1"),
+            ),
+            (&AgentStatus::Idle, "current branch", 10.0)
+        );
+        assert_eq!(
+            (live_change, catchup_change, history_change),
+            (None, None, None)
+        );
+        assert_eq!(host.cursor("ag_1"), 10.0);
+        assert_eq!(host.detail.revision, revision);
+        assert_eq!(host.projection_count.get(), 1);
+
+        assert_eq!(send(&mut host, history_page(1)).as_deref(), Some("ag_1"));
+        assert_eq!(host.oldest("ag_1"), 0.0);
+        assert_eq!(host.event_list("ag_1").len(), 2);
     }
 
     #[test]

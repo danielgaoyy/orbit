@@ -180,6 +180,10 @@ impl OrbitAppCore {
             .and_then(|list| list.iter().find(|ps| ps.subagent_id == subagent_id))
             .cloned();
 
+        // Match the main Stage lock order. Rendering only needs the snapshot and its host cache.
+        let markdown_caches = Arc::clone(&host_state.markdown_caches);
+        drop(hosts);
+
         let starts_with_prompt = raw_events
             .first()
             .is_some_and(|ev| matches!(ev.payload, TimelinePayload::UserPrompt { .. }));
@@ -247,10 +251,7 @@ impl OrbitAppCore {
         let cache_scope_id = format!("subagent:{parent_agent_id}:{subagent_id}");
         let mut items: Vec<TimelineItemView> = Vec::with_capacity(timeline_events.len());
         {
-            let mut caches = host_state
-                .markdown_caches
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
             let StageMarkdownCaches { settled, streaming } = &mut *caches;
             for ev in &timeline_events {
                 if let Some(item) = render_timeline_event_view(

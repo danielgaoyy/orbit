@@ -826,3 +826,55 @@ fn provider_subagent_reconnect_does_not_skip_unfinished_history_after_live_event
         .trim_for_memory_pressure(true);
     assert_eq!(resubscribe(), vec![("ag_win".into(), "child".into(), 0)]);
 }
+
+#[test]
+fn provider_subagent_render_releases_hosts_while_waiting_for_markdown() {
+    let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+    let mut host = subagent_host("render", "local", 6868);
+    let caches = Arc::clone(&host.markdown_caches);
+    let key = ("parent".to_owned(), "child".to_owned());
+    host.provider_subagent_timelines.insert(
+        key.clone(),
+        vec![ProviderSubagentEvent {
+            seq: 1,
+            parent_agent_id: key.0.clone(),
+            subagent_id: key.1.clone(),
+            timestamp: Utc::now(),
+            payload: TimelinePayload::AssistantMessage {
+                item_id: "id".into(),
+                text: "Response".into(),
+                streaming: false,
+            },
+        }],
+    );
+    core.hosts
+        .write()
+        .expect("hosts")
+        .insert("render".into(), host);
+
+    // Hold the renderer until the LRU update proves the worker has read its snapshot.
+    let paused = caches.lock().expect("markdown cache");
+    let reader = Arc::clone(&core);
+    let worker = std::thread::spawn(move || {
+        reader.provider_subagent_turns("render", "parent", "child", Some("Inspect"))
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut available = false;
+    while Instant::now() < deadline {
+        if let Ok(hosts) = core.hosts.try_write()
+            && hosts["render"].provider_subagent_access_order.back() == Some(&key)
+        {
+            available = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(paused);
+    let turns = worker.join().expect("render");
+    assert!(
+        available,
+        "render blocked all host updates on the markdown cache"
+    );
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].terminal_reply.is_some());
+}

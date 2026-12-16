@@ -2827,3 +2827,16 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `crates/orbit-protocol/src/tests.rs` | `3bb2841cb7b82bfd8c8ab74fc276d8a303542f2f` | 4227–4274 | 四种前缀、冒号、多字节、空值与通知 |
 
 四线程单元测试 Client Core 400 通过、1 忽略，Protocol 117 通过、Store 141 通过。三包 Clippy 全目标通过。未变更线上消息或数据库格式，耗时尚待实测。
+
+## 接手批次一百四十二 · 子代理等待 Markdown 时允许其他主机继续更新
+
+在渲染前锁住 Markdown 缓存，旧实现五秒内始终不能同时观察到 LRU 已更新和主机表可写。采用主会话的顺序，在同一把写锁下取得目录、事件、描述与该主机的缓存句柄，更新 LRU 后释放写锁，锁外生成回合。无回写。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 1349–1365 | 主时间线已有的缓存锁顺序 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `1169f07f0546a26bf620601f69530d726703e035` | 149–185、241–288 | 跨渲染持有主机锁 |
+| `crates/orbit-client-core/src/app_core/provider_subagents/projection.rs` | `5a4cce569fe197d52a2dcf71dd6ce561bd878046` | 180–189、251–256 | 提前释放锁 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `f2dbc59a7fbbb2ba2d3f380834bc915562b1f7d1` | 830–880 | 阻塞缓存时可写，最终保留回复 |
+
+原代码测试在 5.08 秒时失败。修复后 15 项主会话与子代理用例共 0.71 秒通过，Client Core Clippy 通过。测试中的五秒是竞争检测上限，不代表实际页面延时。

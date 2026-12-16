@@ -1069,9 +1069,45 @@ const MOCK_TAURI_MULTI_HOST_INIT_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
 const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
   const invoke = window.__TAURI_INTERNALS__.invoke;
   window.smokeUpdates = [];
+  window.smokeHermesSwitch = null;
+  window.smokeHermesDelete = null;
   let coreEvents;
   let hermesSignedIn = false;
   let hermesBusy = false;
+  let hermesSlots = [
+    {
+      slot_id: "hermes:openai-codex:01c227",
+      provider: "acp",
+      label: "hermes-wechat",
+      isolation_kind: "env_dir",
+      account_email: null,
+      is_system_default: false,
+      principal_hash: "hermes:openai-codex:01c227",
+      is_default: true,
+      auth_state: "ready",
+      cooldown_until: null,
+      created_at: "1970-01-01T00:00:00Z",
+      last_used_at: null,
+    },
+    {
+      slot_id: "hermes:openai-codex:43bd2b",
+      provider: "acp",
+      label: "device_code",
+      isolation_kind: "env_dir",
+      account_email: null,
+      is_system_default: false,
+      principal_hash: "hermes:openai-codex:43bd2b",
+      is_default: false,
+      auth_state: "ready",
+      cooldown_until: null,
+      created_at: "1970-01-01T00:00:01Z",
+      last_used_at: null,
+    },
+  ];
+  const makeAccountSlotsSnap = (base) => ({
+    ...base,
+    slots: [...(base?.slots ?? []), ...hermesSlots.map((s) => ({ ...s }))],
+  });
   window.smokeSetHermesBusy = (busy) => {
     hermesBusy = busy;
     coreEvents.onmessage({kind: "host_changed", revision: busy ? 90 : 91, host_id: "host_smoke_1"});
@@ -1083,6 +1119,21 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
       hermesSignedIn = true;
       coreEvents.onmessage({ kind: "host_changed", revision: 101, host_id: args.hostId });
       return { session_id: args.sessionId, status: "starting", needs_code_input: false };
+    }
+    if (cmd === "set_default_account_slot" && args.provider === "acp") {
+      window.smokeHermesSwitch = args.slotId;
+      hermesSlots = hermesSlots.map((s) => ({
+        ...s,
+        is_default: s.slot_id === args.slotId,
+      }));
+      const base = await invoke("list_account_slots", args);
+      return makeAccountSlotsSnap(base);
+    }
+    if (cmd === "delete_account_slot" && args.provider === "acp") {
+      window.smokeHermesDelete = args.slotId;
+      hermesSlots = hermesSlots.filter((s) => s.slot_id !== args.slotId);
+      const base = await invoke("list_account_slots", args);
+      return makeAccountSlotsSnap(base);
     }
     if (cmd === "check_app_update") return { has_newer_version: true, latest_version: "0.16.0", tag_name: "v0.16.0" };
     if (cmd === "perform_app_self_update") {
@@ -1105,6 +1156,7 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
       return { ...await window.__TAURI_INTERNALS__.invoke("get_personal_router_status"), config: args.config };
     }
     const result = await invoke(cmd, args);
+    if (cmd === "list_account_slots") return makeAccountSlotsSnap(result);
     if (cmd === "get_fleet_overview") result.hosts[1].daemon_protocol_version = 4;
     if (cmd === "get_fleet_overview" && window.smokeUpdates.length >= 2) result.hosts[1].daemon_version = "0.16.0";
     if (cmd === "get_host_detail" && window.smokeUpdates.includes(args.hostId)) {
@@ -1113,18 +1165,21 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
     }
     if (cmd === "get_host_detail" && result.agents[0]) {
       Object.assign(result.agents[0], {
-        provider: "acp", acp_agent_id: "hermes", model: "openai-codex:shared",
+        provider: "acp", acp_agent_id: "hermes", model: "openai-codex:gpt-6.3-astra",
         activity_state: hermesBusy ? "working" : "idle", is_running: hermesBusy,
       });
     }
     if (cmd === "get_host_detail") result.acp_agents = [{
       installed: true, spec: { id: "hermes", name: "Hermes Agent", command: "hermes", args: ["acp"], enabled: true },
-      available_models: [{id: "openai-codex:shared", label: "Codex model"}, {id: "nous:shared", label: "Nous model"}],
+      available_models: [
+        { id: "openai-codex:gpt-6.3-astra", label: "ChatGPT or Codex Subscription · gpt-6.3-astra" },
+        { id: "nous:hermes-4-405b", label: "Nous Portal · hermes-4-405b" },
+      ],
     }];
     if (cmd === "get_host_detail" && hermesSignedIn) {
       result.revision = 101;
       result.active_account_logins = [{session_id: "alogin_smoke", status: "completed", needs_code_input: false}];
-      result.acp_agents[0].available_models.push({id: "openrouter:org/model:free", label: "New model"});
+      result.acp_agents[0].available_models.push({ id: "openrouter:org/model:free", label: "OpenRouter · org/model:free" });
     }
     if (cmd === "list_cli_harnesses") result.push({
       harness_id: "acp:hermes", acp_agent_id: "hermes", display_name: "Hermes Agent",
@@ -1132,7 +1187,7 @@ const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
     });
     if (cmd === "get_personal_router_status") {
       result.host_capabilities.hermes_installed = true;
-      Object.assign(result.config, { provider: "acp", acp_agent_id: "hermes", model: "openai-codex:shared" });
+      Object.assign(result.config, { provider: "acp", acp_agent_id: "hermes", model: "openai-codex:gpt-6.3-astra" });
     }
     return result;
   };

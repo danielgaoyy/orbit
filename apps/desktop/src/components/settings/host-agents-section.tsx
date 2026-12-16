@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpCircle, CloudDownload, Plus, RotateCcw, RotateCw, Trash2 } from "lucide-react";
-import { HostAcpSection } from "./host-acp-section";
+import { ArrowUpCircle, CloudDownload, KeyRound, Plus, RotateCcw, RotateCw, Trash2 } from "lucide-react";
 import { HostPersonalRouterSection } from "./host-personal-router-section";
 import {
   buildTaskRoutingPresetPolicy,
@@ -192,11 +191,13 @@ export function HostAgentsSection({ hostId }: { hostId: string | null }) {
       {hostId ? (
         <HostAgentControls key={hostId} hostId={hostId} />
       ) : (
-        <Button className="self-start" size="sm" variant="outline" onClick={() => orbitActions.openSettings("add_host")}>
-          {t("settings.connectHost")}
-        </Button>
+        <>
+          <Button className="self-start" size="sm" variant="outline" onClick={() => orbitActions.openSettings("add_host")}>
+            {t("settings.connectHost")}
+          </Button>
+          <HostPersonalRouterSection />
+        </>
       )}
-      <HostPersonalRouterSection />
     </div>
   );
 }
@@ -426,7 +427,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
 
   const installed = PROVIDER_LIST.filter((p) => available.includes(p.id) || cliHarnessByProvider.get(p.id)?.installed);
   const cliRows = [...(showAll || (!installed.length && !hermes) ? PROVIDER_LIST : installed)];
-  if (hermes) cliRows.push({ id: "acp", bin: hermes.binary_name, label: hermes.display_name, shortLabel: "Hermes" });
+  if (hermes) cliRows.push({ id: "acp", bin: hermes.binary_name, label: "Hermes", shortLabel: "Hermes" });
   const effectiveConfig = pendingConfig ?? config;
 
   async function update(patch: Partial<OrchestrationConfig>) {
@@ -504,6 +505,66 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                 : versionTag
                   ? `${provider.bin} · ${versionTag}`
                   : provider.bin;
+            const updateAction = isInstalled ? (
+              rowUpdating ? (
+                <Badge variant="secondary" className="gap-1.5 text-[11px]">
+                  <OrbitSpinner size={11} />
+                  <span>{t("settings.agentUpdatingClis")}</span>
+                </Badge>
+              ) : outcome?.status === "upgraded" ? (
+                <Badge
+                  variant="secondary"
+                  title={outcome.summary ?? undefined}
+                  className="text-signal-success font-mono text-[11px] tabular-nums"
+                >
+                  {outcome.new_version
+                    ? `→ v${outcome.new_version}`
+                    : t("settings.agentCliUpgraded")}
+                </Badge>
+              ) : outcome?.status === "already_up_to_date" ? (
+                <Badge
+                  variant="outline"
+                  title={outcome.summary ?? undefined}
+                  className="text-ink-muted text-[11px]"
+                >
+                  {t("settings.agentCliUpToDate")}
+                </Badge>
+              ) : outcome?.status === "failed" ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={updatingAllClis || refreshingModels}
+                  title={outcome.error ?? undefined}
+                  onClick={() => void handleUpdateHarnesses([harnessId])}
+                >
+                  {t("common.retry")}
+                </Button>
+              ) : harness?.can_update ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={updatingAllClis || refreshingModels}
+                  title={harness.update_command_preview ?? undefined}
+                  onClick={() => void handleUpdateHarnesses([harnessId])}
+                >
+                  {t("settings.agentUpdateCli")}
+                </Button>
+              ) : null
+            ) : null;
+            const hermesAccountsAction =
+              provider.id === "acp" && isInstalled ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => orbitActions.openSettings(`host:${hostId}:usage`)}
+                >
+                  <KeyRound data-icon="inline-start" />
+                  {t("usage.hermesManageAccounts")}
+                </Button>
+              ) : null;
             return (
               <SettingResourceRow
                 key={provider.id}
@@ -516,53 +577,11 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                     : t("settings.agentNotInstalled")
                 }
                 action={
-                  isInstalled ? (
-                    rowUpdating ? (
-                      <Badge variant="secondary" className="gap-1.5 text-[11px]">
-                        <OrbitSpinner size={11} />
-                        <span>{t("settings.agentUpdatingClis")}</span>
-                      </Badge>
-                    ) : outcome?.status === "upgraded" ? (
-                      <Badge
-                        variant="secondary"
-                        title={outcome.summary ?? undefined}
-                        className="text-signal-success font-mono text-[11px] tabular-nums"
-                      >
-                        {outcome.new_version
-                          ? `→ v${outcome.new_version}`
-                          : t("settings.agentCliUpgraded")}
-                      </Badge>
-                    ) : outcome?.status === "already_up_to_date" ? (
-                      <Badge
-                        variant="outline"
-                        title={outcome.summary ?? undefined}
-                        className="text-ink-muted text-[11px]"
-                      >
-                        {t("settings.agentCliUpToDate")}
-                      </Badge>
-                    ) : outcome?.status === "failed" ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={updatingAllClis || refreshingModels}
-                        title={outcome.error ?? undefined}
-                        onClick={() => void handleUpdateHarnesses([harnessId])}
-                      >
-                        {t("common.retry")}
-                      </Button>
-                    ) : harness?.can_update ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={updatingAllClis || refreshingModels}
-                        title={harness.update_command_preview ?? undefined}
-                        onClick={() => void handleUpdateHarnesses([harnessId])}
-                      >
-                        {t("settings.agentUpdateCli")}
-                      </Button>
-                    ) : undefined
+                  hermesAccountsAction || updateAction ? (
+                    <div className="flex items-center gap-1.5">
+                      {hermesAccountsAction}
+                      {updateAction}
+                    </div>
                   ) : undefined
                 }
               />
@@ -576,52 +595,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         </SettingCard>
       </SettingGroup>
 
-      <SettingGroup title={t("settings.subTabProvidersRuntime")}>
-        <SettingCard>
-          <SettingToggleRow
-            settingId="settings.agentMcpInjector"
-            title={t("settings.agentMcpInjector")}
-            description={t("settings.agentMcpDesc")}
-            disabled={runtimeDisabled}
-            checked={effectiveConfig?.mcp_inject_enabled ?? true}
-            onChange={(mcp_inject_enabled) => void update({ mcp_inject_enabled })}
-          />
-          <SettingToggleRow
-            settingId="settings.agentKeepAwake"
-            title={t("settings.agentKeepAwake")}
-            description={awake?.active ? t("settings.agentAwakeActive", { count: awake.active_agents }) : t("settings.agentAwakeDesc")}
-            disabled={runtimeDisabled}
-            checked={effectiveConfig?.keep_awake_while_running ?? true}
-            onChange={(keep_awake_while_running) => void update({ keep_awake_while_running })}
-          />
-          <SettingToggleRow
-            settingId="settings.agentIdleCleanup"
-            title={t("settings.agentIdleCleanup")}
-            description={t("settings.agentIdleDesc")}
-            disabled={runtimeDisabled}
-            checked={effectiveConfig?.idle_cleanup_enabled ?? true}
-            onChange={(idle_cleanup_enabled) => void update({ idle_cleanup_enabled })}
-            extra={
-              <SettingSelect
-                size="sm"
-                value={idleTimeoutSecs}
-                disabled={runtimeDisabled || !effectiveConfig?.idle_cleanup_enabled}
-                ariaLabel={t("settings.agentIdleCleanup")}
-                options={idleTimeoutOptions}
-                onChange={(idle_timeout_secs) => void update({ idle_timeout_secs })}
-              />
-            }
-          />
-          <SettingToggleRow
-            settingId="settings.agentAutoResume"
-            title={t("settings.agentAutoResume")}
-            description={t("settings.agentResumeDesc")}
-            disabled={runtimeDisabled}
-            checked={effectiveConfig?.resume_on_startup ?? false}
-            onChange={(resume_on_startup) => void update({ resume_on_startup })}
-          />
-        </SettingCard>
-      </SettingGroup>
+      <HostPersonalRouterSection hostId={hostId} />
 
       {routingSnap && (() => {
         const catalogsList = providerCatalogs ?? EMPTY_CATALOGS;
@@ -853,37 +827,98 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         );
       })()}
 
-      <HostAcpSection hostId={hostId} />
-
-      <SettingGroup
-        title={t("settings.agentProfiles")}
-        settingId="settings.agentProfiles"
-        action={
-          <Button size="sm" variant="outline" onClick={() => setEditor("new")}>
-            <Plus />
-            {t("settings.agentNewProfile")}
-          </Button>
-        }
-      >
+      <SettingGroup title={t("settings.subTabProvidersRuntime")}>
         <SettingCard>
-          {!profiles.length && <p className="text-ink-secondary px-4 py-3 text-[13px]">{t("settings.agentNoProfiles")}</p>}
-          {profiles.map((profile) => (
-            <SettingResourceRow
-              key={profile.profile_id}
-              icon={<ProviderIcon provider={profile.provider} className="size-4" />}
-              title={profile.name}
-              description={profile.when_to_use}
-              status={[profile.model, profile.fast_mode && t("settings.agentFast")].filter(Boolean).join(" · ")}
-              onClick={() => setEditor(profile)}
-              action={
-                <Button variant="ghost" size="icon-sm" aria-label={t("settings.agentDeleteProfile", { name: profile.name })} onClick={() => setDeleting(profile)}>
-                  <Trash2 />
-                </Button>
-              }
-            />
-          ))}
+          <SettingToggleRow
+            settingId="settings.agentMcpInjector"
+            title={t("settings.agentMcpInjector")}
+            description={t("settings.agentMcpDesc")}
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.mcp_inject_enabled ?? true}
+            onChange={(mcp_inject_enabled) => void update({ mcp_inject_enabled })}
+          />
+          <SettingToggleRow
+            settingId="settings.agentKeepAwake"
+            title={t("settings.agentKeepAwake")}
+            description={awake?.active ? t("settings.agentAwakeActive", { count: awake.active_agents }) : t("settings.agentAwakeDesc")}
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.keep_awake_while_running ?? true}
+            onChange={(keep_awake_while_running) => void update({ keep_awake_while_running })}
+          />
+          <SettingToggleRow
+            settingId="settings.agentIdleCleanup"
+            title={t("settings.agentIdleCleanup")}
+            description={t("settings.agentIdleDesc")}
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.idle_cleanup_enabled ?? true}
+            onChange={(idle_cleanup_enabled) => void update({ idle_cleanup_enabled })}
+            extra={
+              <SettingSelect
+                size="sm"
+                value={idleTimeoutSecs}
+                disabled={runtimeDisabled || !effectiveConfig?.idle_cleanup_enabled}
+                ariaLabel={t("settings.agentIdleCleanup")}
+                options={idleTimeoutOptions}
+                onChange={(idle_timeout_secs) => void update({ idle_timeout_secs })}
+              />
+            }
+          />
+          <SettingToggleRow
+            settingId="settings.agentAutoResume"
+            title={t("settings.agentAutoResume")}
+            description={t("settings.agentResumeDesc")}
+            disabled={runtimeDisabled}
+            checked={effectiveConfig?.resume_on_startup ?? false}
+            onChange={(resume_on_startup) => void update({ resume_on_startup })}
+          />
         </SettingCard>
       </SettingGroup>
+
+      {profiles.length > 0 ? (
+        <SettingGroup
+          title={t("settings.agentProfiles")}
+          settingId="settings.agentProfiles"
+          action={
+            <Button size="sm" variant="outline" onClick={() => setEditor("new")}>
+              <Plus />
+              {t("settings.agentNewProfile")}
+            </Button>
+          }
+        >
+          <SettingCard>
+            {profiles.map((profile) => (
+              <SettingResourceRow
+                key={profile.profile_id}
+                icon={<ProviderIcon provider={profile.provider} className="size-4" />}
+                title={profile.name}
+                description={profile.when_to_use}
+                status={[profile.model, profile.fast_mode && t("settings.agentFast")].filter(Boolean).join(" · ")}
+                onClick={() => setEditor(profile)}
+                action={
+                  <Button variant="ghost" size="icon-sm" aria-label={t("settings.agentDeleteProfile", { name: profile.name })} onClick={() => setDeleting(profile)}>
+                    <Trash2 />
+                  </Button>
+                }
+              />
+            ))}
+          </SettingCard>
+        </SettingGroup>
+      ) : (
+        <SettingDisclosureCard
+          defaultOpen={false}
+          settingId="settings.agentProfiles"
+          title={t("settings.agentProfiles")}
+          meta={<span className="text-ink-muted text-[11px]">0</span>}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+            <p className="text-ink-secondary text-[13px]">{t("settings.agentNoProfiles")}</p>
+            <Button size="sm" variant="outline" onClick={() => setEditor("new")}>
+              <Plus />
+              {t("settings.agentNewProfile")}
+            </Button>
+          </div>
+        </SettingDisclosureCard>
+      )}
 
       {editor && (
         <ProfileEditor

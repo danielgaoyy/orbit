@@ -389,9 +389,45 @@ pub fn extract_control_rpc_response_from_stdout_line(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| err_val.to_string());
+            let detail = err_val
+                .get("data")
+                .filter(|v| !v.is_null())
+                .and_then(|data| match data {
+                    serde_json::Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }
+                    serde_json::Value::Object(map) => {
+                        ["details", "detail", "reason", "error", "message"]
+                            .iter()
+                            .find_map(|k| {
+                                map.get(*k)
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                    }
+                    _ => None,
+                })
+                .map(|d| {
+                    if d.chars().count() <= 240 {
+                        d
+                    } else {
+                        let mut out: String = d.chars().take(240).collect();
+                        out.push('…');
+                        out
+                    }
+                });
+            let combined = match detail {
+                Some(d) if !msg.to_ascii_lowercase().contains(&d.to_ascii_lowercase()) => {
+                    format!("{msg}: {d}")
+                }
+                _ => msg,
+            };
             let formatted = match code {
-                Some(c) => format!("control rejected ({c}): {msg}"),
-                None => format!("control rejected: {msg}"),
+                Some(c) => format!("control rejected ({c}): {combined}"),
+                None => format!("control rejected: {combined}"),
             };
             return Some((format!("n:{id_num}"), Some(formatted)));
         }

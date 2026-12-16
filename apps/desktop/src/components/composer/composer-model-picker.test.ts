@@ -84,14 +84,19 @@ describe("PopoverContent frameless surface & composer model picker", () => {
     );
   });
 
-  it("truncates long model IDs across primary rows, group rows, sub-models, and fixed ACP rows without overflowing", () => {
+  it("truncates long model IDs across primary rows, group rows, sub-models, and Hermes rows without overflowing", () => {
     const source = readFileSync(new URL("./composer-model-picker.tsx", import.meta.url), "utf8");
-    // Fixed ACP row must bound rawActiveModel instead of using unbounded shrink-0.
-    const acpFixedMatch = source.match(/\{rawActiveModel && \(([\s\S]*?)\)\}/);
-    assert.ok(acpFixedMatch, "expected fixed ACP rawActiveModel row");
-    assert.match(acpFixedMatch[1], /\bmax-w-\[55%\]/);
-    assert.match(acpFixedMatch[1], /\btruncate\b/);
-    assert.match(acpFixedMatch[1], /\bmin-w-0\b/);
+    // Hermes / ACP rows strip verbose prefixes via formatHermesModelDisplay, truncate safely,
+    // expose full id in native tooltip, and never render the old ACP Registry footer clutter.
+    assert.match(source, /formatHermesModelDisplay\(spec\)/);
+    assert.match(source, /"min-w-0 flex-1 truncate text-\[13px\]"/);
+    assert.match(source, /title=\{`\$\{display\.name\} \(\$\{spec\.id\}\)`\}/);
+    assert.doesNotMatch(source, /composer\.manageAcpAgents|composer\.acpAgents/);
+
+    // AccountLoginDialog MUST stay outside </Popover> so closing the popover cannot abort login.
+    const popoverCloseIdx = source.lastIndexOf("</Popover>");
+    const loginDialogIdx = source.lastIndexOf("<AccountLoginDialog");
+    assert.ok(popoverCloseIdx > 0 && loginDialogIdx > popoverCloseIdx, "AccountLoginDialog must mount outside </Popover>");
 
     // Primary model row & group row labels must never use unbounded shrink-0 + truncate.
     assert.match(
@@ -100,9 +105,8 @@ describe("PopoverContent frameless surface & composer model picker", () => {
     );
     // Level-2 sub-model label truncates while keeping effort badge shrink-0.
     assert.match(source, /"min-w-0 truncate text-\[13px\] leading-normal"/);
-    // Profile, ACP agent, and group rows expose native tooltips for truncated labels.
+    // Profile and group rows expose native tooltips for truncated labels.
     assert.match(source, /title=\{\[prof\.name, profMeta\]\.filter\(Boolean\)\.join\(" — "\)\}/);
-    assert.match(source, /title=\{item\.spec\.name\}/);
     assert.match(source, /:\s*\[row\.label, rowSecondary\]\.filter\(Boolean\)\.join\(" — "\)/);
   });
 });

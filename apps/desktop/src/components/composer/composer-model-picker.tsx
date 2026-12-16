@@ -1,5 +1,13 @@
-import { HermesSourceSelect } from "@/components/accounts/hermes-source-select";
-import { hermesSource } from "@/components/accounts/hermes-models";
+import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
+import { HermesAccountsInlinePanel } from "@/components/accounts/hermes-credentials-card";
+import {
+  formatHermesModelDisplay,
+  hermesSource,
+  hermesSources,
+  isHermesAccountSlot,
+  isStandardHermesSpec,
+  type HermesLoginMethod,
+} from "@/components/accounts/hermes-models";
 import {
   memo,
   useCallback,
@@ -9,7 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Check, ChevronDown, RotateCw, Sparkles, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, KeyRound, RotateCw, Sparkles, Zap } from "lucide-react";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import {
   DEFAULT_CUSTOM_THINKING_OPTIONS,
@@ -38,6 +46,7 @@ import {
 import {
   type AcpAgentAvailability,
   type AgentProfile,
+  type ProviderAccountSlot,
   type ProviderKind,
   type ProviderModelCatalog,
   type ReasoningEffort,
@@ -163,7 +172,10 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [hermesFilter, setHermesFilter] = useState("");
   const [acpModelQuery, setAcpModelQuery] = useState("");
-  const [acpCustomModelInput, setAcpCustomModelInput] = useState("");
+  const [hermesAccountsOpen, setHermesAccountsOpen] = useState(false);
+  const [hermesSlots, setHermesSlots] = useState<ProviderAccountSlot[]>([]);
+  const [hermesSlotBusy, setHermesSlotBusy] = useState(false);
+  const [hermesLogin, setHermesLogin] = useState<HermesLoginMethod | null>(null);
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
   const [hoveredModelKey, setHoveredModelKey] = useState<string | null>(null);
   const [hoveredSubKey, setHoveredSubKey] = useState<string | null>(null);
@@ -272,23 +284,68 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     () => activeAcpAvailability?.available_models ?? [],
     [activeAcpAvailability],
   );
-  const sourceFilter = effectiveAcpAgentId === "hermes" ? hermesFilter : "";
+
+  const browsedAcpAgentId: string | null = !canSwitchAgentEngine
+    ? activeAgentAcpId
+    : draftAcpAgentId && installedAcpAgents.some((a) => a.spec.id === draftAcpAgentId)
+      ? draftAcpAgentId
+      : (installedAcpAgents[0]?.spec.id ?? draftAcpAgentId ?? null);
+  const browsedAcpAvailability = useMemo(
+    () =>
+      browsedAcpAgentId
+        ? (hostAcpAgents.find((a) => a.spec.id === browsedAcpAgentId) ?? null)
+        : null,
+    [hostAcpAgents, browsedAcpAgentId],
+  );
+  const browsedAcpSpec = browsedAcpAvailability?.spec ?? null;
+  const browsedAcpModels = useMemo(
+    () => browsedAcpAvailability?.available_models ?? [],
+    [browsedAcpAvailability],
+  );
+  const isBrowsedHermes = browsedAcpAgentId === "hermes";
+  const allowHermesLogin = isBrowsedHermes && isStandardHermesSpec(browsedAcpSpec);
+  const hermesSourceList = useMemo(
+    () => (isBrowsedHermes ? hermesSources(browsedAcpModels) : []),
+    [isBrowsedHermes, browsedAcpModels],
+  );
+  const sourceFilter = isBrowsedHermes ? hermesFilter : "";
   useEffect(() => {
     setHermesFilter("");
-  }, [selectedHostId, selectedAgentId, effectiveAcpAgentId]);
+    setHermesAccountsOpen(false);
+  }, [selectedHostId, selectedAgentId, browsedAcpAgentId]);
+
+  const refreshHermesSlots = useCallback(async () => {
+    if (!selectedHostId) {
+      setHermesSlots([]);
+      return;
+    }
+    try {
+      const snap = await orbitIpc.listAccountSlots(selectedHostId);
+      if (snap) {
+        setHermesSlots(snap.slots.filter((s) => isHermesAccountSlot(s)));
+      }
+    } catch {
+      // Non-fatal: Hermes models remain usable even if slot probe fails
+    }
+  }, [selectedHostId]);
+
   const filteredAcpModels = useMemo(() => {
     const q = acpModelQuery.trim().toLowerCase();
     const candidates = sourceFilter
-      ? activeAcpModels.filter((m) => hermesSource(m.id) === sourceFilter)
-      : activeAcpModels;
+      ? browsedAcpModels.filter((m) => hermesSource(m.id) === sourceFilter)
+      : browsedAcpModels;
     if (!q) return candidates;
-    return candidates.filter(
-      (m) =>
+    return candidates.filter((m) => {
+      const display = formatHermesModelDisplay(m);
+      return (
         m.id.toLowerCase().includes(q) ||
         m.label.toLowerCase().includes(q) ||
-        (m.description ?? "").toLowerCase().includes(q),
-    );
-  }, [activeAcpModels, acpModelQuery, sourceFilter]);
+        display.name.toLowerCase().includes(q) ||
+        display.sourceLabel.toLowerCase().includes(q) ||
+        (m.description ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [browsedAcpModels, acpModelQuery, sourceFilter]);
 
   const catalogsArray = providerCatalogs as ProviderModelCatalog[];
   const activeCatalog = useMemo(
@@ -522,6 +579,55 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     [canSwitchAgentEngine, draftProfileId, profiles],
   );
 
+  const acpRailLabel = useMemo(() => {
+    if (installedAcpAgents.some((a) => a.spec.id === "hermes")) return "Hermes";
+    if (installedAcpAgents.length === 1) return installedAcpAgents[0].spec.name;
+    return t("composer.acpAgentFallback");
+  }, [installedAcpAgents, t]);
+
+  const browsedAcpHeaderLabel = useMemo(() => {
+    if (isBrowsedHermes) return "Hermes";
+    return browsedAcpSpec?.name ?? browsedAcpAgentId ?? t("composer.acpAgentFallback");
+  }, [isBrowsedHermes, browsedAcpSpec?.name, browsedAcpAgentId, t]);
+
+  const activeHermesCredential = useMemo(() => {
+    if (hermesSlots.length === 0) return null;
+    if (sourceFilter) {
+      const prefix = `hermes:${sourceFilter}:`;
+      const matching = hermesSlots.filter((s) => s.slot_id.startsWith(prefix));
+      if (matching.length > 0) {
+        return matching.find((s) => s.is_default) ?? matching[0];
+      }
+    }
+    return hermesSlots.find((s) => s.is_default) ?? hermesSlots[0];
+  }, [hermesSlots, sourceFilter]);
+
+  useEffect(() => {
+    if (modelPopoverOpen && effectiveBrowsedProvider === "acp" && isBrowsedHermes) {
+      void refreshHermesSlots();
+    }
+  }, [modelPopoverOpen, effectiveBrowsedProvider, isBrowsedHermes, refreshHermesSlots]);
+
+  const handleHermesSlotMutation = useCallback(
+    async (op: () => Promise<{ slots: ProviderAccountSlot[] } | null>) => {
+      if (hermesSlotBusy) return;
+      setHermesSlotBusy(true);
+      try {
+        const next = await op();
+        if (next) {
+          setHermesSlots(next.slots.filter((s) => isHermesAccountSlot(s)));
+        } else {
+          await refreshHermesSlots();
+        }
+      } catch (err) {
+        orbitActions.showToast(String(err));
+      } finally {
+        setHermesSlotBusy(false);
+      }
+    },
+    [hermesSlotBusy, refreshHermesSlots],
+  );
+
   const railProviderCount = detectedProviders.length + (hasInstalledAcp ? 1 : 0);
   const showAgentRail = canSwitchAgentEngine && railProviderCount > 1;
   const compactAgentRail = railProviderCount > 5;
@@ -531,22 +637,13 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const matched = activeAcpModels.find(
       (m) => m.id.toLowerCase() === rawActiveModel.toLowerCase(),
     );
-    const label = matched?.label?.trim() || rawActiveModel;
-    const dotParts = label.split("·").map((s) => s.trim()).filter(Boolean);
-    if (dotParts.length >= 2) {
-      return dotParts[dotParts.length - 1];
-    }
-    const colonIdx = label.indexOf(":");
-    if (colonIdx > 0 && colonIdx + 1 < label.length) {
-      return label.slice(colonIdx + 1).trim();
-    }
-    return label;
+    return formatHermesModelDisplay({ id: rawActiveModel, label: matched?.label }).name;
   }, [activeProvider, activeAcpModels, rawActiveModel]);
   const activeTriggerLabel = activeDraftProfile
     ? activeDraftProfile.name
     : activeProvider === "acp"
       ? (formattedAcpModelLabel ??
-          activeAcpSpec?.name ??
+          (effectiveAcpAgentId === "hermes" ? "Hermes" : activeAcpSpec?.name) ??
           effectiveAcpAgentId ??
           t("composer.acpAgentFallback"))
       : rawFormattedModelLabel === "Default"
@@ -657,6 +754,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   }
 
   return (
+    <>
     <Popover
       open={modelPopoverOpen}
       onOpenChange={(open) => {
@@ -664,6 +762,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         setModelPopoverOpen(open);
         if (open) {
           setBrowsedProvider(activeProvider);
+          setHermesAccountsOpen(false);
           setHoveredModelKey(null);
           setHoveredSubKey(null);
           if (selectedHostId && providerCatalogs.length === 0) {
@@ -738,12 +837,13 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                   {detectedProviders.length > 0 && (
                     <div className="bg-border-subtle my-0.5 h-px w-4 shrink-0" />
                   )}
-                  <SimpleTooltip label={t("composer.acpAgents")} side="left">
+                  <SimpleTooltip label={acpRailLabel} side="left">
                     <button
                       type="button"
-                      aria-label={t("composer.acpAgents")}
+                      aria-label={acpRailLabel}
                       onClick={() => {
                         setBrowsedProvider("acp");
+                        setHermesAccountsOpen(false);
                         scheduleFlyoutRow(null, null, true);
                         const fallbackId =
                           draftAcpAgentId &&
@@ -775,58 +875,94 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           {/* Compact Model Menu Card — shadcn-scale density, Level-2/3 cascading flyouts anchored flush */}
           <div
             ref={modelPopoverRef}
-            className="text-popover-foreground floating-surface border-border-default pointer-events-auto relative w-[226px] rounded-[11px] border p-1"
+            className={cn(
+              "text-popover-foreground floating-surface border-border-default pointer-events-auto relative rounded-[11px] border p-1",
+              effectiveBrowsedProvider === "acp" ? "w-[304px]" : "w-[226px]",
+            )}
           >
             <div
               onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
-              className="text-ink-muted flex h-[24px] items-center justify-between gap-1.5 px-2 text-[11px] font-medium tracking-[0.01em]"
+              className="text-ink-muted flex h-[26px] items-center justify-between gap-1.5 px-2 text-[11px] font-medium tracking-[0.01em]"
             >
-              <span className="flex min-w-0 items-center gap-1.5">
-                {!showAgentRail && (
-                  <ProviderIcon provider={effectiveBrowsedProvider} className="size-3.5 shrink-0" />
-                )}
-                <span className="truncate">
-                  {effectiveBrowsedProvider === "acp"
-                    ? t("composer.acpAgents")
-                    : (PROVIDERS.find((p) => p.id === effectiveBrowsedProvider)?.label ??
-                      effectiveBrowsedProvider)}
+              {effectiveBrowsedProvider === "acp" && isBrowsedHermes && hermesAccountsOpen ? (
+                <button
+                  type="button"
+                  onClick={() => setHermesAccountsOpen(false)}
+                  className="text-ink-primary hover:bg-accent -ml-1 flex h-[22px] cursor-pointer items-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium transition-colors"
+                >
+                  <ChevronLeft className="size-3.5" />
+                  <span>{t("composer.hermesBackToModels")}</span>
+                </button>
+              ) : (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {!showAgentRail && (
+                    <ProviderIcon provider={effectiveBrowsedProvider} className="size-3.5 shrink-0" />
+                  )}
+                  <span className="text-ink-secondary truncate font-medium">
+                    {effectiveBrowsedProvider === "acp"
+                      ? browsedAcpHeaderLabel
+                      : (PROVIDERS.find((p) => p.id === effectiveBrowsedProvider)?.label ??
+                        effectiveBrowsedProvider)}
+                  </span>
                 </span>
-              </span>
-              {selectedHostId && (
-                <SimpleTooltip label={t("composer.refreshModels")} side="top">
+              )}
+              <div className="flex shrink-0 items-center gap-1">
+                {effectiveBrowsedProvider === "acp" && isBrowsedHermes && selectedHostId && !hermesAccountsOpen && (
                   <button
                     type="button"
-                    disabled={refreshingModels}
-                    aria-label={t("composer.refreshModels")}
-                    onClick={async (e) => {
-                      e.stopPropagation();
-                      if (refreshingModels || !selectedHostId) return;
-                      setRefreshingModels(true);
-                      try {
-                        const catalogs = await orbitIpc.refreshProviderModelsNow(selectedHostId, true);
-                        const totalModels = catalogs.reduce((acc, c) => acc + c.models.length, 0);
-                        orbitActions.showToast(
-                          t("settings.agentModelsRefreshed", {
-                            models: totalModels,
-                            providers: catalogs.length,
-                          }),
-                        );
-                      } catch (err) {
-                        orbitActions.showToast(String(err));
-                      } finally {
-                        setRefreshingModels(false);
-                      }
-                    }}
-                    className="text-ink-muted hover:text-ink-primary hover:bg-accent flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors disabled:opacity-50"
+                    data-hermes-accounts-toggle="true"
+                    aria-label={t("composer.hermesAccountsAction")}
+                    onClick={() => setHermesAccountsOpen(true)}
+                    className="text-ink-secondary hover:text-ink-primary hover:bg-accent border-border-subtle flex h-[22px] max-w-[148px] cursor-pointer items-center gap-1 rounded-[6px] border px-1.5 text-[11px] font-medium transition-colors"
                   >
-                    {refreshingModels ? (
-                      <OrbitSpinner size={11} />
-                    ) : (
-                      <RotateCw className="size-[11px]" />
-                    )}
+                    <KeyRound className="text-ink-muted size-3 shrink-0" />
+                    <span className="truncate">
+                      {activeHermesCredential ? activeHermesCredential.label : t("composer.hermesAccountsAction")}
+                    </span>
                   </button>
-                </SimpleTooltip>
-              )}
+                )}
+                {selectedHostId && (
+                  <SimpleTooltip label={t("composer.refreshModels")} side="top">
+                    <button
+                      type="button"
+                      disabled={refreshingModels}
+                      aria-label={t("composer.refreshModels")}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        if (refreshingModels || !selectedHostId) return;
+                        setRefreshingModels(true);
+                        try {
+                          const catalogs = await orbitIpc.refreshProviderModelsNow(selectedHostId, true);
+                          if (effectiveBrowsedProvider === "acp" && isBrowsedHermes) {
+                            await Promise.all([
+                              orbitIpc.refreshAcpAgents(selectedHostId).catch(() => {}),
+                              refreshHermesSlots(),
+                            ]);
+                          }
+                          const totalModels = catalogs.reduce((acc, c) => acc + c.models.length, 0);
+                          orbitActions.showToast(
+                            t("settings.agentModelsRefreshed", {
+                              models: totalModels,
+                              providers: catalogs.length,
+                            }),
+                          );
+                        } catch (err) {
+                          orbitActions.showToast(String(err));
+                        } finally {
+                          setRefreshingModels(false);
+                        }
+                      }}
+                      className="text-ink-muted hover:text-ink-primary hover:bg-accent flex size-[20px] shrink-0 cursor-pointer items-center justify-center rounded-[5px] transition-colors disabled:opacity-50"
+                    >
+                      {refreshingModels ? (
+                        <OrbitSpinner size={11} />
+                      ) : (
+                        <RotateCw className="size-[11px]" />
+                      )}
+                    </button>
+                  </SimpleTooltip>
+                )}
+              </div>
             </div>
 
             <ScrollArea
@@ -900,76 +1036,116 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
               )}
 
               {effectiveBrowsedProvider === "acp" ? (
-                <div className="flex flex-col gap-0.5">
-                  {canSwitchAgentEngine ? (
-                    installedAcpAgents.map((item) => {
-                      const isSelectedAcp =
-                        activeProvider === "acp" && effectiveAcpAgentId === item.spec.id;
-                      return (
-                        <button
-                          key={item.spec.id}
-                          type="button"
-                          title={item.spec.name}
-                          onMouseEnter={() => scheduleFlyoutRow(null, null, true)}
-                          onClick={() => {
-                            orbitActions.setDraftConfig({
-                              provider: "acp",
-                              acpAgentId: item.spec.id,
-                              model: null,
-                              fastMode: false,
-                            });
-                            setModelPopoverOpen(false);
-                          }}
-                          className={cn(
-                            "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
-                            isSelectedAcp ? "bg-accent text-ink-primary" : "hover:bg-accent/65",
-                          )}
-                        >
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={cn(
-                                "truncate text-[13px]",
-                                isSelectedAcp ? "text-ink-primary font-medium" : "text-ink-secondary font-normal",
-                              )}
-                            >
-                              {item.spec.name}
-                            </span>
-                            {item.spec.source === "custom" && (
-                              <span className="text-ink-muted shrink-0 text-[11px]">
-                                {t("common.custom")}
-                              </span>
+                <div className="flex flex-col gap-1">
+                  {canSwitchAgentEngine && installedAcpAgents.length > 1 && !hermesAccountsOpen && (
+                    <div className="border-border-subtle flex flex-wrap gap-1 border-b px-1 pb-1.5">
+                      {installedAcpAgents.map((item) => {
+                        const isSelectedAcp = browsedAcpAgentId === item.spec.id;
+                        return (
+                          <button
+                            key={item.spec.id}
+                            type="button"
+                            onClick={() => {
+                              orbitActions.setDraftConfig({
+                                provider: "acp",
+                                acpAgentId: item.spec.id,
+                                model: null,
+                                fastMode: false,
+                              });
+                            }}
+                            className={cn(
+                              "h-[24px] cursor-pointer rounded-full px-2 text-[11.5px] transition-colors",
+                              isSelectedAcp
+                                ? "bg-accent text-ink-primary font-medium"
+                                : "text-ink-muted hover:bg-accent/65 hover:text-ink-primary",
                             )}
-                          </div>
-                          {isSelectedAcp && (
-                            <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
-                          )}
-                        </button>
-                      );
-                    })
+                          >
+                            {item.spec.id === "hermes" ? "Hermes" : item.spec.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {isBrowsedHermes && hermesAccountsOpen && selectedHostId ? (
+                    <HermesAccountsInlinePanel
+                      slots={hermesSlots}
+                      allowLogin={allowHermesLogin}
+                      busy={hermesSlotBusy}
+                      onSelectLoginMethod={(method) => {
+                        setModelPopoverOpen(false);
+                        setHermesAccountsOpen(false);
+                        setHermesLogin(method);
+                      }}
+                      onSetActive={(slotId) =>
+                        void handleHermesSlotMutation(() =>
+                          orbitIpc.setDefaultAccountSlot(selectedHostId, "acp", slotId),
+                        )
+                      }
+                      onRemove={(slotId) =>
+                        void handleHermesSlotMutation(() =>
+                          orbitIpc.deleteAccountSlot(selectedHostId, "acp", slotId),
+                        )
+                      }
+                      onManageInSettings={() => {
+                        setModelPopoverOpen(false);
+                        setHermesAccountsOpen(false);
+                        orbitActions.openSettings(`host:${selectedHostId}:usage`);
+                      }}
+                    />
                   ) : (
                     <div className="flex flex-col gap-1">
-                      <div className="text-ink-muted flex items-center justify-between gap-2 px-2 py-0.5 text-[11px] font-medium">
-                        <span className="min-w-0 truncate">
-                          {activeAcpSpec?.name ?? effectiveAcpAgentId ?? t("composer.acpAgentFallback")}
-                        </span>
-                        {rawActiveModel && (
-                          <span
-                            title={rawActiveModel}
-                            className="text-ink-tertiary min-w-0 max-w-[55%] shrink-0 truncate font-mono font-normal"
+                      {isBrowsedHermes && (hermesSourceList.length > 1 || Boolean(sourceFilter)) && (
+                        <div
+                          className="flex flex-wrap items-center gap-1 px-1 pt-0.5"
+                          role="group"
+                          aria-label={t("settings.hermesSource")}
+                        >
+                          <button
+                            type="button"
+                            data-hermes-source-pill=""
+                            onClick={() => {
+                              setHermesFilter("");
+                              setAcpModelQuery("");
+                            }}
+                            className={cn(
+                              "h-[22px] cursor-pointer rounded-full px-2 text-[11px] transition-colors",
+                              !sourceFilter
+                                ? "bg-accent text-ink-primary font-medium"
+                                : "text-ink-muted hover:bg-accent/65 hover:text-ink-primary",
+                            )}
                           >
-                            {rawActiveModel}
-                          </span>
-                        )}
-                      </div>
-                      {effectiveAcpAgentId === "hermes" && selectedHostId && (
-                        <HermesSourceSelect compact key={selectedHostId} hostId={selectedHostId}
-                          value={sourceFilter} models={activeAcpModels} spec={activeAcpSpec}
-                          onChange={(source) => { setHermesFilter(source); setAcpModelQuery(""); }} />
+                            {t("composer.hermesAllProviders")}
+                          </button>
+                          {hermesSourceList.map((src) => {
+                            const active = sourceFilter === src.value;
+                            return (
+                              <button
+                                key={src.value}
+                                type="button"
+                                data-hermes-source-pill={src.value}
+                                title={src.label}
+                                onClick={() => {
+                                  setHermesFilter(src.value);
+                                  setAcpModelQuery("");
+                                }}
+                                className={cn(
+                                  "h-[22px] max-w-[116px] cursor-pointer truncate rounded-full px-2 text-[11px] transition-colors",
+                                  active
+                                    ? "bg-accent text-ink-primary font-medium"
+                                    : "text-ink-muted hover:bg-accent/65 hover:text-ink-primary",
+                                )}
+                              >
+                                {src.shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
                       )}
                       {hermesBusy && (
                         <span className="text-ink-muted px-2 text-[11px]">{t("settings.hermesBusy")}</span>
                       )}
-                      {activeAcpModels.length > 6 && (
+                      {(browsedAcpModels.length > 6 || acpModelQuery.length > 0) && (
                         <div className="px-1">
                           <input
                             type="text"
@@ -980,27 +1156,42 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                           />
                         </div>
                       )}
-                      {activeAcpModels.length > 0 ? (
+                      {browsedAcpModels.length > 0 ? (
                         <ScrollArea
-                          className="max-h-[240px]"
-                          viewportClassName="max-h-[240px] flex flex-col gap-0.5 pr-1"
+                          className="max-h-[280px]"
+                          viewportClassName="max-h-[280px] flex flex-col gap-0.5 pr-1"
                         >
                           {filteredAcpModels.length === 0 ? (
-                            <div className="text-ink-muted px-2 py-3 text-center text-[12px]">
+                            <div className="text-ink-muted px-2 py-2.5 text-center text-[12px]">
                               {t("composer.noMatchingModels")}
                             </div>
                           ) : (
                             filteredAcpModels.map((spec) => {
+                              const display = isBrowsedHermes
+                                ? formatHermesModelDisplay(spec)
+                                : { name: spec.label || spec.id, source: "", sourceLabel: "", shortSource: "" };
                               const isSelectedModel =
+                                activeProvider === "acp" &&
+                                effectiveAcpAgentId === browsedAcpAgentId &&
                                 rawActiveModel?.toLowerCase() === spec.id.toLowerCase();
                               return (
                                 <button
                                   key={spec.id}
                                   type="button"
                                   disabled={hermesBusy}
-                                  title={`${spec.label} (${spec.id})`}
+                                  data-hermes-model-id={spec.id}
+                                  title={`${display.name} (${spec.id})`}
                                   onClick={() => {
-                                    handleSelectModelAndEffort("acp", spec.id, null);
+                                    if (canSwitchAgentEngine) {
+                                      orbitActions.setDraftConfig({
+                                        provider: "acp",
+                                        acpAgentId: browsedAcpAgentId,
+                                        model: spec.id,
+                                        fastMode: false,
+                                      });
+                                    } else {
+                                      handleSelectModelAndEffort("acp", spec.id, null);
+                                    }
                                     setAcpModelQuery("");
                                     setModelPopoverOpen(false);
                                   }}
@@ -1019,8 +1210,13 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                         : "text-ink-secondary font-normal",
                                     )}
                                   >
-                                    {spec.label}
+                                    {display.name}
                                   </span>
+                                  {isBrowsedHermes && !sourceFilter && display.shortSource && (
+                                    <span className="text-ink-faint shrink-0 text-[11px]">
+                                      {display.shortSource}
+                                    </span>
+                                  )}
                                   {isSelectedModel && (
                                     <Check className="text-ink-primary size-3.5 shrink-0 stroke-[1.9]" />
                                   )}
@@ -1028,53 +1224,46 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                               );
                             })
                           )}
+                          {(() => {
+                            const trimmed = acpModelQuery.trim();
+                            if (
+                              !trimmed ||
+                              browsedAcpModels.some((m) => m.id.toLowerCase() === trimmed.toLowerCase())
+                            ) {
+                              return null;
+                            }
+                            return (
+                              <button
+                                type="button"
+                                disabled={hermesBusy}
+                                onClick={() => {
+                                  if (canSwitchAgentEngine) {
+                                    orbitActions.setDraftConfig({
+                                      provider: "acp",
+                                      acpAgentId: browsedAcpAgentId,
+                                      model: trimmed,
+                                      fastMode: false,
+                                    });
+                                  } else {
+                                    handleSelectModelAndEffort("acp", trimmed, null);
+                                  }
+                                  setAcpModelQuery("");
+                                  setModelPopoverOpen(false);
+                                }}
+                                className="text-ink-secondary hover:bg-accent/65 hover:text-ink-primary mt-0.5 flex h-[28px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[12px] transition-colors disabled:opacity-50"
+                              >
+                                <span className="truncate">
+                                  {t("composer.hermesUseCustomModel", { model: trimmed })}
+                                </span>
+                              </button>
+                            );
+                          })()}
                         </ScrollArea>
                       ) : (
-                        <div className="text-ink-muted px-2 py-1.5 text-[11px] leading-[1.45]">
+                        <div className="text-ink-muted px-2 py-2 text-[12px] leading-[1.45]">
                           {t("composer.acpModelsPending")}
                         </div>
                       )}
-                      <form
-                        className="mt-0.5 flex items-center gap-1 px-1"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const next = acpCustomModelInput.trim();
-                          if (!next || hermesBusy) return;
-                          handleSelectModelAndEffort("acp", next, null);
-                          setAcpCustomModelInput("");
-                          setAcpModelQuery("");
-                          setModelPopoverOpen(false);
-                        }}
-                      >
-                        <input
-                          type="text"
-                          value={acpCustomModelInput}
-                          onChange={(e) => setAcpCustomModelInput(e.target.value)}
-                          placeholder={t("composer.customModelPlaceholder")}
-                          className="bg-surface-recessed border-border-subtle text-ink-primary placeholder:text-ink-faint focus:border-border-strong h-[28px] min-w-0 flex-1 rounded-[7px] border px-2 font-mono text-[11px] outline-none"
-                        />
-                        <button
-                          type="submit"
-                          disabled={hermesBusy || !acpCustomModelInput.trim()}
-                          className="bg-surface-recessed border-border-subtle text-ink-primary hover:bg-accent disabled:text-ink-faint h-[28px] shrink-0 cursor-pointer rounded-[7px] border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed"
-                        >
-                          {t("common.confirm")}
-                        </button>
-                      </form>
-                    </div>
-                  )}
-                  {selectedHostId && (
-                    <div className="border-border-subtle mt-1 border-t pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setModelPopoverOpen(false);
-                          orbitActions.openSettings(`host:${selectedHostId}:acp`);
-                        }}
-                        className="text-ink-muted hover:text-ink-primary hover:bg-accent/65 flex h-[26px] w-full cursor-pointer items-center rounded-[7px] px-2 text-left text-[13px] transition-colors"
-                      >
-                        {t("composer.manageAcpAgents")}
-                      </button>
                     </div>
                   )}
                 </div>
@@ -1501,5 +1690,24 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         </div>
       </PopoverContent>
     </Popover>
+    {hermesLogin && selectedHostId && (
+      <AccountLoginDialog
+        open
+        hostId={selectedHostId}
+        provider="acp"
+        slotId={`hermes:${hermesLogin.id}`}
+        isolationKind={hermesLogin.key ? "api_key" : "env_dir"}
+        hermesProvider={hermesLogin.name}
+        onOpenChange={(open) => {
+          if (!open) setHermesLogin(null);
+        }}
+        onCompleted={() => {
+          setHermesFilter(hermesLogin.id);
+          setHermesLogin(null);
+          void refreshHermesSlots();
+        }}
+      />
+    )}
+    </>
   );
 });

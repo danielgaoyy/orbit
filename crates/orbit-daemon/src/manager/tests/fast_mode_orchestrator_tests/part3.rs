@@ -12618,6 +12618,14 @@ def log_rx(method, rid, extra=None):
     with open(log_path, "a") as f:
         f.write(json.dumps({"method": method, "id": rid, "extra": extra}) + "\n")
 
+def publish_id(name, rid):
+    # Rust reads the ID as soon as the marker exists.
+    path = os.path.join(ctrl, name)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(rid))
+    os.replace(tmp, path)
+
 def wait_file(name, timeout=20.0):
     t0 = time.time()
     p = os.path.join(ctrl, name)
@@ -12630,16 +12638,14 @@ def wait_file(name, timeout=20.0):
     return True
 
 def handle_turn_e(rid):
-    with open(os.path.join(ctrl, "turn_e_seen"), "w") as f:
-        f.write(str(rid))
+    publish_id("turn_e_seen", rid)
     wait_file("release_late_interrupt_err", 20.0)
     if pending_interrupt_id is not None:
         emit({
             "id": pending_interrupt_id,
             "error": {"code": -32000, "message": "late-interrupt-error"},
         })
-        with open(os.path.join(ctrl, "late_interrupt_err_sent"), "w") as f:
-            f.write(str(pending_interrupt_id))
+        publish_id("late_interrupt_err_sent", pending_interrupt_id)
     wait_file("release_turn_e_finish", 20.0)
     emit({"id": rid, "result": {"turn": {"id": "nt_E"}}})
     emit({"method": "turn/started", "params": {"turn": {"id": "nt_E"}}})
@@ -12666,13 +12672,11 @@ for raw in sys.stdin:
         log_rx("initialized", None)
     elif method == "thread/start":
         log_rx("thread/start", rid)
-        with open(os.path.join(ctrl, "thread_start_seen"), "w") as f:
-            f.write(str(rid))
+        publish_id("thread_start_seen", rid)
         emit({"id": rid, "result": {"thread": {"id": "thr_r36_1"}, "model": "gpt-6.2-sol"}})
     elif method in ("thread/resume", "thread/fork"):
         log_rx(method, rid)
-        with open(os.path.join(ctrl, "thread_open_alt_seen"), "w") as f:
-            f.write(str(rid))
+        publish_id("thread_open_alt_seen", rid)
         if os.path.exists(os.path.join(ctrl, "hold_alt_err")):
             wait_file("release_alt_err", 20.0)
         emit({"id": rid, "error": {"code": -32000, "message": "open-alt-not-found"}})
@@ -12683,8 +12687,7 @@ for raw in sys.stdin:
         if text == "PROMPT_D":
             emit({"id": rid, "result": {"turn": {"id": "nt_D"}}})
             emit({"method": "turn/started", "params": {"turn": {"id": "nt_D"}}})
-            with open(os.path.join(ctrl, "turn_d_started"), "w") as f:
-                f.write(str(rid))
+            publish_id("turn_d_started", rid)
         elif text == "PROMPT_E":
             t = threading.Thread(target=handle_turn_e, args=(rid,), daemon=True)
             t.start()
@@ -12695,8 +12698,7 @@ for raw in sys.stdin:
     elif method == "turn/interrupt":
         pending_interrupt_id = rid
         log_rx("turn/interrupt", rid)
-        with open(os.path.join(ctrl, "interrupt_seen"), "w") as f:
-            f.write(str(rid))
+        publish_id("interrupt_seen", rid)
         wait_file("finish_d_without_interrupt_reply", 20.0)
         emit({"method": "turn/completed", "params": {"turn": {"id": "nt_D", "status": "completed"}}})
 "#,

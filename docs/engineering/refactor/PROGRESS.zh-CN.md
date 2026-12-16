@@ -2677,3 +2677,15 @@ Store 137 项及全目标 Clippy 通过。基线 orchestration.rs 已读完。�
 ## 编排存储模块 · 代码规模
 
 按 `git diff --name-only e3eabb0e f253be8f -- crates` 的 23 个 Rust 文件统计，保留注释和空行。测试目录、tests.rs、文件末尾的内联测试模块和两行测试模块声明计入测试。运行时代码 10,478 → 10,419 行（−59），测试 15,706 → 16,345 行（+639）。原编排文件冻结基线 3,834 行，合入点 3,904 行，拆分后入口 20 行。其余实现计入各子模块，移动不计为删减。额外证据为 87 行复算脚本和 600 条原始样本加表头，依赖与生成绑定未变。
+
+## 编排存储模块复验 · R36 模拟进程原子发布 RPC 编号
+
+PR #295 首轮 CI 在读取 interrupt_seen 时得到空串，预期为 1001。在模拟进程打开文件后、写入前同步观察路径，原实现已能读到空串。沿用相邻测试的同目录临时文件替换方式，六处编号文件都在关闭后才可见，保留原有断言、超时和等待顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `899eee46c02e34447e8d4aef4c03b4a7f47a45d9` | 12597–12706、12896–12985、13036–13055 | 旧模拟器与精确 ID、水位断言 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part3.rs` | `5263c1e73f1ff150c210bdcbe441705c263e79e1` | 12621–12628、12641、12648、12675、12679、12690、12701 | 同目录关闭后替换六个 RPC 文件 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part4.rs` | `aa6ac96b75f04363f4f1a3543876c5209b5ec0ef` | 1437–1447 | 既有保存模式 |
+
+05d06eab 的 Linux 四线程整仓测试 2,004 通过、10 忽略（排除嵌套进程重复统计），临时目录 doctor 通过。CI 49690865938 中 Daemon 725 通过、1 失败、1 忽略。修复后同一时序下目标从不存在变为完整的 1001，R36 连续四次通过，Daemon Clippy 和整仓格式检查通过。新增第 24 个 Rust 文件变更，测试净增改为 641 行，运行时仍减少 59 行。待复验远端 CI。

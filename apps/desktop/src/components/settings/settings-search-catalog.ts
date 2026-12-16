@@ -74,7 +74,6 @@ export const SETTING_ENTRIES = [
   ["agents", "settings.orchestratorModel", "orchestrator planner model architecture review routing recommended pull latest subagent 规划模型 编排 模型路由 推荐配置 拉取最新 子代理 オーケストレーター モデル 推奨"],
   ["agents", "settings.executorModel", "executor model coding debug verification routing 执行模型 编程 调试 エグゼキューター モデル"],
   ["agents", "settings.agentProfiles", "agent profiles presets 配置档 プロファイル"],
-  ["acp", "settings.subTabAcpRegistry", "acp registry custom agents 注册表 レジストリ"],
   ["router", "settings.personalAgentChooseHost", "personal agent router hermes host selection 个人代理 主机选择 ホスト選択"],
   ["router", "settings.hermesSource", "Hermes sign in provider models OAuth API key 登录方式 模型 服务商 ログイン モデル"],
   ["router", "settings.personalAgentEngineLabel", "personal router engine hermes 引擎 エンジン"],
@@ -94,6 +93,7 @@ export const SETTING_ENTRIES = [
 
   ["usage", "usage.dailyUsage", "7d 30d costs tokens chart activity 用量图表 トークン使用量"],
   ["usage", "usage.quotas", "quota capacity burn pace forecast depletion 额度 消耗预测 割当 予測"],
+  ["usage", "usage.hermesAccounts", "hermes sign in login oauth api key credentials accounts switch 登录 凭据 切换账号 ログイン 認証"],
 
   ["instructions", "settings.subTabInstructions", "AGENTS.md CLAUDE.md instruction files 规则文件 指示ファイル"],
   ["instructions", "context.workspace", "instructions workspace project cwd 项目选择 ワークスペース選択"],

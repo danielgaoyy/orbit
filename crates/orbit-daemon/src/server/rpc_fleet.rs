@@ -182,8 +182,32 @@ async fn handle_wire_rpc_fleet_inner(
     );
 
     let req = dispatch_slot_table!(ctx, req;
-        DeleteAccountSlot { request_id: r, provider, slot_id } => "delete_account_slot_failed" => |rt| rt.account_slots.delete_slot(provider, &slot_id);
-        SetDefaultAccountSlot { request_id: r, provider, slot_id } => "set_default_slot_failed" => |rt| rt.account_slots.set_default_slot(provider, &slot_id);
+        DeleteAccountSlot { request_id: r, provider, slot_id } => "delete_account_slot_failed" => |rt| async move {
+            let is_hermes = provider == orbit_protocol::ProviderKind::Acp && slot_id.starts_with("hermes:");
+            rt.account_slots.delete_slot(provider, &slot_id).await?;
+            if is_hermes {
+                crate::personal_router::refresh_acp_models(
+                    rt.home_dir.clone(),
+                    "hermes".into(),
+                    &rt.orchestrator.broadcast_tx,
+                )
+                .await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        SetDefaultAccountSlot { request_id: r, provider, slot_id } => "set_default_slot_failed" => |rt| async move {
+            let is_hermes = provider == orbit_protocol::ProviderKind::Acp && slot_id.starts_with("hermes:");
+            rt.account_slots.set_default_slot(provider, &slot_id).await?;
+            if is_hermes {
+                crate::personal_router::refresh_acp_models(
+                    rt.home_dir.clone(),
+                    "hermes".into(),
+                    &rt.orchestrator.broadcast_tx,
+                )
+                .await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
         SetAccountFailoverPolicy { request_id: r, policy } => "set_failover_policy_failed" => |rt| rt.account_slots.set_policy(policy);
     );
 

@@ -787,6 +787,14 @@ impl ControlCommandReceipt {
             .is_ok()
     }
 
+    pub fn has_live_waiter(&self) -> bool {
+        self.tx
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|tx| !tx.is_closed()))
+            .unwrap_or(false)
+    }
+
     pub fn send(&self, outcome: ControlCommandOutcome) {
         if let Ok(mut guard) = self.tx.lock()
             && let Some(tx) = guard.take()

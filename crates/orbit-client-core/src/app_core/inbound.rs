@@ -2236,13 +2236,24 @@ impl OrbitAppCore {
                     state.pending_rpcs.resolve_with(request_id, || catalogs);
                 }
                 WireMessage::Ack { request_id } => {
-                    state.agent_req_by_req_id.remove(&request_id);
+                    let acked_agent = state.agent_req_by_req_id.remove(&request_id);
                     state
                         .pending_optimistic_prompt_by_req_id
                         .remove(&request_id);
-                    state
-                        .pending_config_guards
-                        .retain(|_, g| g.req_id != request_id);
+                    let mut cleared_guard_agent: Option<String> = None;
+                    state.pending_config_guards.retain(|aid, g| {
+                        if g.req_id == request_id {
+                            cleared_guard_agent = Some(aid.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(aid) = cleared_guard_agent.or(acked_agent)
+                        && clear_local_config_error_notices(state, &aid)
+                    {
+                        push_notify_timeline(aid);
+                    }
                     clear_pending_queue_op_by_req(state, request_id, false);
                     state.pending_rpcs.resolve::<()>(request_id, ());
                 }
@@ -2499,6 +2510,9 @@ impl OrbitAppCore {
                                     .unwrap_or((false, false));
                                 let reset_status = is_pending_turn
                                     || (code == "send_prompt_failed" && !is_running_real_turn);
+                                if is_config_rpc_error_code(&code) {
+                                    let _ = clear_local_config_error_notices(state, &agent_id);
+                                }
                                 record_agent_rpc_error(
                                     state,
                                     &agent_id,
@@ -2955,6 +2969,38 @@ impl OrbitAppCore {
                 scope_key,
             });
         }
+    }
+}
+
+fn is_config_rpc_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "set_config_failed" | "set_model_failed" | "set_mode_failed"
+    )
+}
+
+fn clear_local_config_error_notices(state: &mut HostMemoryState, agent_id: &str) -> bool {
+    let Some(list) = state.timelines.get_mut(agent_id) else {
+        return false;
+    };
+    let before = list.len();
+    list.retain_local(|ev| {
+        !(ev.seq == 0
+            && matches!(
+                &ev.payload,
+                TimelinePayload::Notice { level, message }
+                    if level == "error"
+                        && (message.starts_with("[set_config_failed]")
+                            || message.starts_with("[set_model_failed]")
+                            || message.starts_with("[set_mode_failed]"))
+            ))
+    });
+    if list.len() != before {
+        state.mark_stage_dirty(agent_id, 0, true);
+        state.rewound_agents.insert(agent_id.to_string());
+        true
+    } else {
+        false
     }
 }
 

@@ -25258,3 +25258,143 @@ fn app_core_hides_peer_messages_on_main_stage_prunes_stale_outline_and_refreshes
             .all(|seg| !matches!(seg, stage::TurnLiveSegmentView::AgentMessage { .. }))
     );
 }
+
+#[test]
+fn local_set_config_failed_notices_deduplicate_and_clear_on_subsequent_ack() {
+    let (core, host_id, _out) = setup_connected_git_test_core();
+    let agent_id = "ag_hermes_cfg".to_string();
+    let now = Utc::now();
+
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::AgentsSnapshot {
+            request_id: Uuid::new_v4(),
+            agents: vec![AgentSummary {
+                agent_id: agent_id.clone(),
+                workspace_id: "ws_hermes".into(),
+                cwd: "/tmp".into(),
+                title: "Hermes".into(),
+                provider: ProviderKind::Acp,
+                model: Some("openai-codex:gpt-5".into()),
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::AcceptEdits,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 1,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: Some(now),
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: Some("hermes".into()),
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            }],
+        },
+    );
+
+    let req1 = Uuid::new_v4();
+    let req2 = Uuid::new_v4();
+    let req3 = Uuid::new_v4();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let state = hosts.get_mut(&host_id).expect("host");
+        state.agent_req_by_req_id.insert(req1, agent_id.clone());
+        state.agent_req_by_req_id.insert(req2, agent_id.clone());
+        state.agent_req_by_req_id.insert(req3, agent_id.clone());
+    }
+
+    // Two consecutive set_config_failed errors collapse to 1 local error notice (no stacking).
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::RpcError {
+            request_id: Some(req1),
+            code: "set_config_failed".into(),
+            message: "session/set_model rejected (-32603): Internal error".into(),
+        },
+    );
+    core.handle_inbound_wire(
+        &host_id,
+        WireMessage::RpcError {
+            request_id: Some(req2),
+            code: "set_config_failed".into(),
+            message: "session/set_model rejected (-32603): Internal error 2".into(),
+        },
+    );
+
+    {
+        let hosts = core.hosts.read().expect("hosts");
+        let timeline = hosts
+            .get(&host_id)
+            .expect("host")
+            .timelines
+            .get(&agent_id)
+            .expect("timeline");
+        let config_errors: Vec<_> = timeline
+            .iter()
+            .filter(|ev| {
+                ev.seq == 0
+                    && matches!(
+                        &ev.payload,
+                        TimelinePayload::Notice { level, message }
+                            if level == "error" && message.starts_with("[set_config_failed]")
+                    )
+            })
+            .collect();
+        assert_eq!(
+            config_errors.len(),
+            1,
+            "repeated config failures must not stack"
+        );
+        assert!(matches!(
+            &config_errors[0].payload,
+            TimelinePayload::Notice { message, .. } if message.contains("Internal error 2")
+        ));
+    }
+
+    // Subsequent Ack for that agent clears stale local config error notices.
+    core.handle_inbound_wire(&host_id, WireMessage::Ack { request_id: req3 });
+    {
+        let hosts = core.hosts.read().expect("hosts");
+        let timeline = hosts
+            .get(&host_id)
+            .expect("host")
+            .timelines
+            .get(&agent_id)
+            .expect("timeline");
+        let remaining = timeline
+            .iter()
+            .filter(|ev| {
+                ev.seq == 0
+                    && matches!(
+                        &ev.payload,
+                        TimelinePayload::Notice { level, message }
+                            if level == "error" && message.starts_with("[set_config_failed]")
+                    )
+            })
+            .count();
+        assert_eq!(
+            remaining, 0,
+            "subsequent Ack must clear stale local config errors"
+        );
+    }
+}

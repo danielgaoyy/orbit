@@ -677,22 +677,46 @@ export async function exerciseHermesAndUpdates(cdp) {
   await waitFor("remote and desktop updates", () => window.smokeUpdates.length === 3);
   assert.deepEqual(await evaluate(() => window.smokeUpdates), ["desktop", "host:ipv6:2001:db8::2", "desktop"]);
 
+  // Composer model picker: clean Hermes model names (no verbose provider truncation), zero ACP clutter
   await click('[data-composer-model-trigger="true"]');
-  await click('[aria-label="Hermes sign-in"]');
-  await click('[data-slot="select-item"]', "Nous Portal");
-  await click('[aria-label="Hermes sign-in"]');
-  await click('[data-slot="select-item"]', "DeepSeek");
-  await waitFor("composer sign-in", () => document.querySelector('input[type=password][aria-label="API Key"]'));
+  await waitFor("clean Hermes model row", () =>
+    document.querySelector('[data-hermes-model-id="openai-codex:gpt-6.3-astra"]')?.textContent?.includes("gpt-6.3-astra"),
+  );
+  const popoverText = await evaluate(() => document.querySelector('[data-slot="popover-content"]')?.textContent ?? "");
+  assert.equal(popoverText.includes("ChatGPT or Codex Subscription"), false, "verbose Hermes prefix must be stripped");
+  assert.equal(popoverText.includes("ACP Agents"), false, "ACP Agents heading must be removed");
+  assert.equal(popoverText.includes("Manage ACP agents"), false, "Manage ACP agents footer must be removed");
+
+  // Inline Hermes accounts: view credentials, switch active credential, and launch + cancel sign-in dialog safely
+  await click('[data-hermes-accounts-toggle="true"]');
+  await waitFor("inline Hermes accounts list", () =>
+    document.querySelector('[data-hermes-inline-slot="hermes:openai-codex:43bd2b"]'),
+  );
+  await click('[data-hermes-inline-slot="hermes:openai-codex:43bd2b"] button', "Use");
+  await waitFor("active Hermes credential switched", () => window.smokeHermesSwitch === "hermes:openai-codex:43bd2b");
+  await click('[data-hermes-inline-add="deepseek"]');
+  await waitFor("composer sign-in survives popover close", () => document.querySelector('input[type=password][aria-label="API Key"]'));
   await click('[role="dialog"] button', "Cancel");
   await waitFor("composer sign-in cancellation", () => window.smokeCancelled === "alogin_smoke");
   await evaluate(() => { window.smokeCancelled = null; });
+
+  // Re-open picker, filter by Nous pill, verify busy session blocks switching, then switch live when idle
+  await click('[data-composer-model-trigger="true"]');
+  await click('[data-hermes-source-pill="nous"]');
   await evaluate(() => window.smokeSetHermesBusy(true));
-  await waitFor("busy session cannot switch models", () => document.querySelector('button[title="Nous model (nous:shared)"]')?.disabled);
+  await waitFor("busy session cannot switch models", () => document.querySelector('[data-hermes-model-id="nous:hermes-4-405b"]')?.disabled);
   await evaluate(() => window.smokeSetHermesBusy(false));
-  await click('button[title="Nous model (nous:shared)"]');
-  await waitFor("live Hermes session switch", () => window.smokeSession?.model === "nous:shared");
+  await click('[data-hermes-model-id="nous:hermes-4-405b"]');
+  await waitFor("live Hermes session switch", () => window.smokeSession?.model === "nous:hermes-4-405b");
+
+  // Settings -> Agents: zero ACP Registry wall, Hermes CLI update, Personal Agent model & sign-in
   await open();
   await go("agents");
+  assert.equal(
+    await evaluate(() => Boolean(document.querySelector('[data-setting-id="settings.subTabAcpRegistry"]'))),
+    false,
+    "ACP Registry section must be removed from Settings -> Agents",
+  );
   await click('button[title="hermes update --yes"]');
   await waitFor("Hermes update", () => window.smokeHarness);
   assert.deepEqual(await evaluate(() => window.smokeHarness.harnessIds), ["acp:hermes"]);
@@ -701,12 +725,12 @@ export async function exerciseHermesAndUpdates(cdp) {
   await click('[aria-label="Hermes sign-in"]');
   await click('[data-slot="select-item"]', "Nous Portal");
   await click('[data-setting-id="settings.personalAgentModelLabel"] button');
-  assert.equal(await evaluate(() => !!window.smokeFindControl('[data-slot="select-item"]', "Codex model")), false);
-  await click('[data-slot="select-item"]', "Nous model");
-  await waitFor("provider-qualified Hermes model", () => window.smokeRouter?.config.model === "nous:shared");
+  assert.equal(await evaluate(() => !!window.smokeFindControl('[data-slot="select-item"]', "gpt-6.3-astra")), false);
+  await click('[data-slot="select-item"]', "hermes-4-405b");
+  await waitFor("provider-qualified Hermes model", () => window.smokeRouter?.config.model === "nous:hermes-4-405b");
   assert.equal(await evaluate(() => window.smokeRouter.hostId), "host_smoke_1");
-  await click('[aria-label="Hermes sign-in"]');
-  await click('[data-slot="select-item"]', "OpenRouter");
+  await click('[data-hermes-add-login="true"]');
+  await click('[data-hermes-login-method="openrouter"]');
   await waitFor("masked API key field", () => document.querySelector('input[type=password][aria-label="API Key"]'));
   assert.deepEqual(await evaluate(() => window.smokeLogin), ["host_smoke_1", "acp", "hermes:openrouter", "api_key"]);
   await click('input[type=password][aria-label="API Key"]');
@@ -714,7 +738,15 @@ export async function exerciseHermesAndUpdates(cdp) {
   await click('[role="dialog"] button[type="submit"]', "Save");
   await waitFor("signed-in source", () => document.querySelector('[aria-label="Hermes sign-in"]')?.innerText.includes("OpenRouter"));
   await click('[data-setting-id="settings.personalAgentModelLabel"] button');
-  await click('[data-slot="select-item"]', "New model");
+  await click('[data-slot="select-item"]', "org/model:free");
   await waitFor("refreshed model list", () => window.smokeRouter?.config.model === "openrouter:org/model:free");
   assert.equal(await evaluate(() => window.smokeCancelled), null);
+
+  // Settings -> Usage: dedicated Hermes sign-in & credentials section + credential removal
+  await go("usage");
+  await waitFor("Hermes credentials section in Usage", () =>
+    document.querySelector('[data-hermes-credential-id="hermes:openai-codex:01c227"]'),
+  );
+  await click('[data-hermes-credential-id="hermes:openai-codex:01c227"] button[aria-label="Delete"]');
+  await waitFor("Hermes credential removed", () => window.smokeHermesDelete === "hermes:openai-codex:01c227");
 }

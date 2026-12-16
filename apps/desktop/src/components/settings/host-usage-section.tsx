@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Folder, LogIn, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { AccountLoginDialog } from "@/components/accounts/account-login-dialog";
+import { HermesCredentialsSection } from "@/components/accounts/hermes-credentials-card";
+import {
+  isHermesAccountSlot,
+  isStandardHermesSpec,
+  type HermesLoginMethod,
+} from "@/components/accounts/hermes-models";
 import {
   SettingCard,
   SettingGroup,
@@ -36,6 +42,7 @@ import {
 import { t, useI18n } from "@/lib/i18n";
 import {
   PROVIDER_LIST,
+  type AcpAgentAvailability,
   type AccountIsolationKind,
   type AccountSlotsSnapshotView,
   type ProviderKind,
@@ -55,6 +62,7 @@ type RangeDaysKey = "7" | "30";
 type BreakdownView = "provider" | "model" | "project";
 
 const EMPTY_QUOTAS: readonly ProviderQuotaSnapshot[] = [];
+const EMPTY_ACP_AGENTS: readonly AcpAgentAvailability[] = [];
 const DEFAULT_VISIBLE_ROWS = 5;
 const QUOTA_PROBE_TTL_MS = 6_000;
 const lastQuotaProbeByHost = new Map<string, number>();
@@ -168,6 +176,11 @@ const usageRow = (model: UsageModelBreakdown, label: string): BreakdownRow => ({
 export function HostUsageSection({ hostId }: { hostId: string }) {
   const { t } = useI18n();
   const quotas = useOrbitSelector((s) => s.hostDetails[hostId]?.quotas ?? EMPTY_QUOTAS);
+  const acpAgents = useOrbitSelector((s) => s.hostDetails[hostId]?.acp_agents ?? EMPTY_ACP_AGENTS);
+  const hermesAgent = useMemo(
+    () => acpAgents.find((a) => a.spec.id === "hermes") ?? null,
+    [acpAgents],
+  );
   const [rangeDays, setRangeDays] = useState<RangeDays>(7);
   const [breakdownView, setBreakdownView] = useState<BreakdownView>("provider");
   const [breakdownExpanded, setBreakdownExpanded] = useState(false);
@@ -180,6 +193,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     provider: ProviderKind;
     slotId: string | null;
   }>({ open: false, provider: "antigravity", slotId: null });
+  const [hermesLogin, setHermesLogin] = useState<HermesLoginMethod | null>(null);
   const [slotBusy, setSlotBusy] = useState(false);
   const [loginPrompt, setLoginPrompt] = useState<{ command: string | null; hint: string } | null>(null);
   const [probingQuotas, setProbingQuotas] = useState(false);
@@ -337,8 +351,18 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
     { value: "model", label: t("usage.byModel") },
     { value: "project", label: t("usage.byProject") },
   ];
+  const { nativeSlots, hermesSlots } = useMemo(() => {
+    const all = slotsView?.slots ?? [];
+    return {
+      nativeSlots: all.filter((s) => !isHermesAccountSlot(s)),
+      hermesSlots: all.filter((s) => isHermesAccountSlot(s)),
+    };
+  }, [slotsView?.slots]);
+  const showHermesAccounts = Boolean(hermesAgent?.installed || hermesSlots.length > 0);
+  const allowHermesLogin = isStandardHermesSpec(hermesAgent?.spec);
+
   const atAccountCap = Boolean(
-    slotsView && countExtraManagedSlots(slotsView.slots, newProvider) >= 3,
+    slotsView && countExtraManagedSlots(nativeSlots, newProvider) >= 3,
   );
   const selectedProviderCapability = useMemo(
     () => slotsView?.capabilities.find((c) => c.provider === newProvider) ?? null,
@@ -654,7 +678,7 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
                 />
                 <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
                   {t("accounts.signedInCount", {
-                    count: countSignedInAccounts(slotsView.slots, newProvider),
+                    count: countSignedInAccounts(nativeSlots, newProvider),
                   })}
                 </Badge>
               </div>
@@ -672,10 +696,10 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
               </Button>
             </div>
 
-            {slotsView.slots.length === 0 ? (
+            {nativeSlots.length === 0 ? (
               <div className="text-ink-muted px-4 py-4 text-[13px]">{t("usage.noAccountSlots")}</div>
             ) : (
-              slotsView.slots.map((slot) => {
+              nativeSlots.map((slot) => {
                 const isSystemDefault =
                   Boolean(slot.is_system_default) || slot.slot_id === DEFAULT_ACCOUNT_SLOT_ID;
                 const displayName = formatAccountDisplayName(slot, t("accounts.defaultLabel"));
@@ -890,6 +914,40 @@ export function HostUsageSection({ hostId }: { hostId: string }) {
             }}
           />
         </SettingGroup>
+      )}
+
+      {showHermesAccounts && (
+        <>
+          <HermesCredentialsSection
+            slots={hermesSlots}
+            allowLogin={allowHermesLogin}
+            busy={slotBusy}
+            onSelectLoginMethod={(method) => setHermesLogin(method)}
+            onSetActive={(slotId) =>
+              void runSlotMutation(() => orbitIpc.setDefaultAccountSlot(hostId, "acp", slotId))
+            }
+            onRemove={(slotId) =>
+              void runSlotMutation(() => orbitIpc.deleteAccountSlot(hostId, "acp", slotId))
+            }
+          />
+          {hermesLogin && (
+            <AccountLoginDialog
+              open
+              hostId={hostId}
+              provider="acp"
+              slotId={`hermes:${hermesLogin.id}`}
+              isolationKind={hermesLogin.key ? "api_key" : "env_dir"}
+              hermesProvider={hermesLogin.name}
+              onOpenChange={(open) => {
+                if (!open) setHermesLogin(null);
+              }}
+              onCompleted={() => {
+                setHermesLogin(null);
+                void reloadSlots();
+              }}
+            />
+          )}
+        </>
       )}
 
       <SettingGroup title={t("usage.spend")}>

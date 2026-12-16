@@ -195,6 +195,7 @@ pub struct AccountSlotsManager {
     home_dir: PathBuf,
     store_data: Arc<RwLock<PersistedAccountsFile>>,
     detected_defaults: Arc<RwLock<HashMap<ProviderKind, DetectedDefaultAccount>>>,
+    detected_hermes: Arc<RwLock<Vec<ProviderAccountSlot>>>,
     last_default_scan_at: Arc<RwLock<Option<Instant>>>,
     failover_states: Arc<RwLock<HashMap<String, ConversationFailoverState>>>,
     blocked_prompts: Arc<RwLock<HashMap<String, BlockedPromptRecord>>>,
@@ -212,6 +213,7 @@ impl AccountSlotsManager {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
+            detected_hermes: Arc::new(RwLock::new(Vec::new())),
             last_default_scan_at: Arc::new(RwLock::new(None)),
             failover_states: Arc::new(RwLock::new(HashMap::new())),
             blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
@@ -230,6 +232,7 @@ impl AccountSlotsManager {
             home_dir: home_dir.to_path_buf(),
             store_data: Arc::new(RwLock::new(loaded)),
             detected_defaults: Arc::new(RwLock::new(HashMap::new())),
+            detected_hermes: Arc::new(RwLock::new(Vec::new())),
             last_default_scan_at: Arc::new(RwLock::new(None)),
             failover_states: Arc::new(RwLock::new(HashMap::new())),
             blocked_prompts: Arc::new(RwLock::new(HashMap::new())),
@@ -363,7 +366,8 @@ impl AccountSlotsManager {
     pub async fn list_effective_slots(&self) -> Vec<ProviderAccountSlot> {
         let persisted = self.store_data.read().await.slots.clone();
         let detected = self.detected_defaults.read().await.clone();
-        let mut out = Vec::with_capacity(persisted.len() + detected.len());
+        let hermes_slots = self.detected_hermes.read().await.clone();
+        let mut out = Vec::with_capacity(persisted.len() + detected.len() + hermes_slots.len());
 
         let provider_order = [
             ProviderKind::Antigravity,
@@ -405,8 +409,22 @@ impl AccountSlotsManager {
         {
             out.push(s);
         }
+        out.extend(hermes_slots);
         orbit_protocol::sort_provider_account_slots(&mut out);
         out
+    }
+
+    /// Refresh host-managed Hermes credential pools (`hermes auth list`).
+    /// Returns `true` when the detected Hermes credential list changed.
+    pub async fn refresh_hermes_credentials(&self) -> bool {
+        let next = crate::account_login::hermes::list_credentials(&self.home_dir).await;
+        let mut guard = self.detected_hermes.write().await;
+        if *guard == next {
+            false
+        } else {
+            *guard = next;
+            true
+        }
     }
 
     /// Return cached `(email, principal_hash)` for the host's default CLI login of `provider`.
@@ -493,15 +511,23 @@ impl AccountSlotsManager {
         *self.last_default_scan_at.write().await = Some(Instant::now());
 
         let agy_exe = self.antigravity_exe();
-        let (agy_res, codex_res, claude_res) = tokio::join!(
+        let (agy_res, codex_res, claude_res, hermes_res) = tokio::join!(
             probe_default_account_for(ProviderKind::Antigravity, agy_exe.as_deref()),
             probe_default_account_for(ProviderKind::Codex, None),
             probe_default_account_for(ProviderKind::ClaudeCode, None),
+            crate::account_login::hermes::list_credentials(&self.home_dir),
         );
 
         let quotas = self.last_known_quotas.read().await.clone();
         let now = Utc::now();
         let mut changed = false;
+        {
+            let mut hermes_guard = self.detected_hermes.write().await;
+            if *hermes_guard != hermes_res {
+                *hermes_guard = hermes_res;
+                changed = true;
+            }
+        }
         {
             let mut map = self.detected_defaults.write().await;
             for (provider, res) in [
@@ -911,6 +937,11 @@ impl AccountSlotsManager {
     }
 
     pub async fn delete_slot(&self, provider: ProviderKind, slot_id: &str) -> anyhow::Result<()> {
+        if provider == ProviderKind::Acp && slot_id.starts_with("hermes:") {
+            crate::account_login::hermes::remove_credential(&self.home_dir, slot_id).await?;
+            let _ = self.refresh_hermes_credentials().await;
+            return Ok(());
+        }
         if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
             anyhow::bail!(
                 "cannot remove the host's default {} CLI login slot",
@@ -947,6 +978,11 @@ impl AccountSlotsManager {
         provider: ProviderKind,
         slot_id: &str,
     ) -> anyhow::Result<()> {
+        if provider == ProviderKind::Acp && slot_id.starts_with("hermes:") {
+            crate::account_login::hermes::set_active_credential(&self.home_dir, slot_id).await?;
+            let _ = self.refresh_hermes_credentials().await;
+            return Ok(());
+        }
         if slot_id == DEFAULT_ACCOUNT_SLOT_ID {
             let mut data = self.store_data.write().await;
             for s in &mut data.slots {

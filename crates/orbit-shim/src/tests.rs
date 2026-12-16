@@ -5062,3 +5062,25 @@ fn pty_strip_inherited_ps_module_path_targets_only_windows_powershell5() {
         "PowerShell 7 (pwsh) PTY must preserve PSModulePath"
     );
 }
+
+#[test]
+fn extract_control_rpc_response_preserves_jsonrpc_error_data_details() {
+    let line_with_details = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32603,"message":"Internal error","data":{"details":"ImportError: stale hermes runtime"}}}"#;
+    let (rpc_key, err) =
+        extract_control_rpc_response_from_stdout_line(line_with_details).expect("control response");
+    assert_eq!(rpc_key, "n:42");
+    assert_eq!(
+        err.as_deref(),
+        Some("control rejected (-32603): Internal error: ImportError: stale hermes runtime")
+    );
+
+    let line_plain =
+        r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Invalid params"}}"#;
+    let (rpc_key_plain, err_plain) =
+        extract_control_rpc_response_from_stdout_line(line_plain).expect("plain response");
+    assert_eq!(rpc_key_plain, "n:7");
+    assert_eq!(
+        err_plain.as_deref(),
+        Some("control rejected (-32602): Invalid params")
+    );
+}

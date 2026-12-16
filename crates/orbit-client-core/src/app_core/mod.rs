@@ -140,6 +140,7 @@ mod preview_tunnel;
 mod prompt_queue;
 mod prompt_send;
 mod provider_subagents;
+mod queue_steer;
 mod replica_writer;
 mod stage_cache;
 mod state;

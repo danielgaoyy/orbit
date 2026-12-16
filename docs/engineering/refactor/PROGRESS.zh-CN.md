@@ -3392,3 +3392,17 @@ Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
 | `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 263–299 | Desktop 删除队列消息 |
 
 按 queue、r5_02_full_channel 和 r6_03 筛选的 12 项测试通过，含排序被拒后保留新消息、删除被拒后原位恢复。Core 全目标严格 Clippy 通过。本批 Rust 净减 106 行。保留审批与提问的立即发送逻辑在下一批合并。
+
+## Composer 队列立即发送
+
+保留审批与待答问题的两个发送入口共用同一条路径。先取目标主机的会话和连接代际，释放锁后等待发送容量。提交时在同一写锁内核对主机连接、能力和待处理问题，登记回执并投递。同步入口仍在提交后台任务前返回校验错误，异步入口的容量等待和回执共用 20 秒期限。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `c57df51e3e62a6aba2b1b898073e59942df92ab2` | 852–1153 | 两条旧路径 |
+| `crates/orbit-client-core/src/app_core/queue_steer.rs` | `c358fcf256570da5d4a4a98d752c330030613b99` | 1–199 | 连接快照、容量等待和投递 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 489–523 | 预留通道和同一连接判定 |
+| `crates/orbit-client-core/src/app_core/rpc_mux.rs` | `934f56f50b473369471248c830bd9b682d4e5009` | 68–98 | 等待回执的登记 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 12976–13079、13221–13318 | 换代后新旧通道均无过期发送，旧通道满时仍能取消 |
+
+四项现有立即发送回归通过，Core 全目标严格 Clippy 通过。本批 Rust 净减 102 行。移动端真机验证待补。

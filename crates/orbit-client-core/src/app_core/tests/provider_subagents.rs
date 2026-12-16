@@ -1011,3 +1011,42 @@ fn provider_subagent_retry_projection_preserves_boundaries_and_raw_history() {
     assert_eq!(raw.len(), 8);
     assert_eq!(raw[0].timestamp, now);
 }
+
+#[test]
+fn provider_subagent_reconnect_rebuilds_subscriptions_and_preserves_other_requests() {
+    let core = core_with_stage_turns(0);
+    core.open_provider_subagent_timeline("h_win", "ag_win", "child");
+    let list_request = Uuid::new_v4();
+    core.dispatch_wire_or_queue(
+        "h_win",
+        WireMessage::ListProviderSubagents {
+            request_id: list_request,
+            parent_agent_id: "ag_win".into(),
+        },
+    );
+    core.dispatch_wire_or_queue(
+        "h_win",
+        WireMessage::SubscribeProviderSubagent {
+            request_id: Uuid::new_v4(),
+            parent_agent_id: "ag_win".into(),
+            subagent_id: "child".into(),
+            since_seq: 0,
+            after_seq: Some(8),
+        },
+    );
+    let mut hosts = core.hosts.write().expect("hosts");
+    let host = hosts.get_mut("h_win").expect("host");
+    assert_eq!(host.transient_requests.len(), 3);
+    let outbox = take_reconnect_requests(host);
+    assert!(
+        matches!(
+            outbox.as_slice(),
+            [WireMessage::ListProviderSubagents { request_id, .. }] if *request_id == list_request
+        ),
+        "reconnect must discard old subagent page requests: {outbox:?}"
+    );
+    assert_eq!(
+        collect_provider_subagent_resubscriptions(host),
+        vec![("ag_win".into(), "child".into(), 0)]
+    );
+}

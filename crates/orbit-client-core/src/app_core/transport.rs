@@ -2,6 +2,13 @@
 
 use super::*;
 
+pub(super) fn take_reconnect_requests(host: &mut HostMemoryState) -> Vec<WireMessage> {
+    let mut requests = std::mem::take(&mut host.transient_requests);
+    // Subscriptions are rebuilt from the host's current cursor and cache state.
+    requests.retain(|request| !matches!(request, WireMessage::SubscribeProviderSubagent { .. }));
+    requests
+}
+
 pub(super) fn has_usable_direct_endpoints(profile: &SavedHostProfile) -> bool {
     profile
         .custom_direct_endpoint
@@ -570,7 +577,7 @@ impl OrbitAppCore {
                     h.blocked_terminal_slots.clear();
                     prune_pending_git_diff_requests_not_queued(h);
 
-                    let outbox = std::mem::take(&mut h.transient_requests);
+                    let outbox = take_reconnect_requests(h);
                     let queued_create_ids: HashSet<Uuid> = outbox
                         .iter()
                         .filter_map(|m| match m {

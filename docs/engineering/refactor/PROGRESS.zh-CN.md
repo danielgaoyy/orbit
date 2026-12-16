@@ -2891,3 +2891,17 @@ Protocol 116 项、Store 141 项、Client Core 子代理相关 11 项、嵌入�
 | `docs/engineering/refactor/evidence/subagent-projection-linux-x86_64.csv` | `d77257309d847c63f03b4f7dbe0e75d1d5a42f8a` | 1–1201 | 原始样本 |
 
 4,096 行场景 p50/p95/p99（毫秒，最近秩）：普通快照 8.5467/9.5901/9.8281 → 4.0300/4.6870/5.1238，含重试 8.0109/9.1339/9.5437 → 4.0653/4.8294/4.9930，32 次逻辑键未命中 2.6927/3.1874/3.4127 → 0.1766/0.4208/0.8688。VmHWM 中位数（KiB）依次 22,352 → 15,696、20,720 → 14,724、8,880 → 8,876。包含初始缓存和进程开销。与磁盘、网络、Markdown、UI 帧和实机耗电分开验收。
+
+## 接手批次一百四十六 · 连接恢复时重建子代理订阅
+
+新连接已根据本机缓存重建订阅。清理发送队列中旧连接留下的同类订阅和分页请求，避免重复补页，同时保留其他临时请求。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `c11c5fcacf5b43a30404d20bd7c0b4ce424b3e38` | 525–631、690–818、866–937、1340–1383、1858–1941 | 连接代际、会话队列、重订阅及离线发送 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 1–12、567–632、880–913 | 重建订阅时清理遗留请求 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `619b6ada023dc5b7478e347ecb8cb2a1b9374859` | 730–877 | 淘汰、删除、断线期间的旧页和实时消息 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `c3006ad745aeb9d72077912a06bad5d38a37beb0` | 1014–1052 | 验证独立列表请求与两条旧分页请求 |
+| `docs/architecture/client-bridge.md` | `00e142795e3800e948c31653ba7ff5c8664cf22d` | 14 | 重连行为 |
+
+原行为在测试中送出两条重复订阅，其中一条带有断线前的分页位置。修复后 Client Core 16 项定向测试及全目标 Clippy 通过。前一提交 `4b2ae414` 的 Linux 整仓测试 2,017 通过、10 忽略，整仓 Clippy 和 doctor 通过。

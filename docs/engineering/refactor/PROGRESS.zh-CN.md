@@ -3545,3 +3545,24 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 | `crates/orbit-client-core/src/app_core/state.rs` | `808d07595c5ec30843ebac8234ade8768d82e07b` | 1561、1563、1565、1574–1581、1651–1671 | 611407e6 删除 |
 | `crates/orbit-client-core/src/app_core/state.rs` | `16c93a74053ae5b5acf4524bc7fe0a31d25b3da3` | 396–398、1564–1568、1570、1572、1578–1580、1584–1616、1686 | 7f869e23 新增 |
 | `crates/orbit-client-core/src/app_core/tests.rs` | `987eeaefe272a6fba8c52de164ddd10732a90a08` | 24988–25260 | 7f869e23 新增 |
+
+### 发件箱已满时撤回未保存的消息
+
+在连接尚未恢复时，先排入一条消息和 99 个标记请求，再通过公开发送入口提交另一会话的消息。修复前 SQLite 拒绝写入，主机已经报错，但该会话仍是 `Running(pending)`，回归测试在 Idle 断言失败。现复用投递淘汰时的清理，按请求和消息 ID 清除占位并给出错误提示。仍保留主机错误，释放主机锁后发送通知。未改上限、重试、协议、数据库和等候 daemon 回执的异步路径。
+
+改后 4 项发件箱用例通过，含原有 100 行 ID 与顺序不变、另一会话消息和请求索引保留、失败会话回到空闲及仅有一条失败提示。运行时增加 29 行，回归测试增加 58 行。实机交互未测。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/outbox.rs` | `831f6242844e1c48618899d594144c585713f508` | 1–295 | 旧入队失败路径和异步淘汰 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `bea73b48741f0a4e6aa1702c256d2b0558fd9df5` | 1–265 | 重开、回执、拒绝与乐观回滚 |
+| `crates/orbit-client-core/src/app_core/prompt_send.rs` | `10b23cd5ccd8cb647c44fb83262f99049be850db` | 1–406 | 对照持久发送与直接等待回执 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` | 3234–3262 | 失败提示与缓存 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `16c93a74053ae5b5acf4524bc7fe0a31d25b3da3` | 1380–1445 | 只撤回序号为零的消息 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `b7f6156275cd0e57939255373cc9a655f34cf1a9` | 14006–14037、22015–22058 | 会话和主机夹具 |
+| `crates/orbit-store/src/client_replica.rs` | `1fc44cc385b080083490642592757600cc7610e8` | 75–145 | 队列容量、入队事务和行序 |
+| `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 179–210 | 桌面发送入口 |
+| `crates/orbit-ffi-uniffi/src/methods/session_tools.rs` | `7ba25b357432e050f4ed83ef83c761aa198a476c` | 84–111 | 移动端发送入口 |
+| `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 102–118 | HarmonyOS 发送入口 |
+| `crates/orbit-client-core/src/app_core/outbox.rs` | `ff2846019e8c64154cc65c4548429b321f180f49` | 5–32、87–100、276–306 | 复用失败清理和锁外通知 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `986c98e20c681f18d35af06e67b532eeec27554c` | 266–323 | 容量达到上限的发送测试 |

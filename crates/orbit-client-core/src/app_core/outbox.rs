@@ -2,6 +2,34 @@
 
 use super::*;
 
+impl HostMemoryState {
+    fn reject_outbox_prompt(
+        &mut self,
+        request_id: Uuid,
+        agent_id: &str,
+        message_id: Option<&str>,
+        reason: &str,
+    ) -> (bool, bool) {
+        self.agent_req_by_req_id.remove(&request_id);
+        self.pending_optimistic_prompt_by_req_id.remove(&request_id);
+        let Some(message_id) = message_id else {
+            return (false, false);
+        };
+        let (timeline_changed, host_changed) =
+            self.rollback_optimistic_prompt_by_message_id(agent_id, message_id);
+        if timeline_changed {
+            record_agent_rpc_error(
+                self,
+                agent_id,
+                reason,
+                format!("[send_prompt_failed] {reason}"),
+                false,
+            );
+        }
+        (timeline_changed, host_changed)
+    }
+}
+
 impl OrbitAppCore {
     fn enqueue_handle_wire(&self, handle: HostSessionHandle, msg: WireMessage) {
         if let Some(msg) = handle.try_send_wire_or_return_if_full(msg) {
@@ -59,29 +87,11 @@ impl OrbitAppCore {
                                                 agent_id: &str,
                                                 message_id: Option<&str>,
                                                 reason: &str| {
-                let mut mutated_timeline = false;
-                let mut mutated_host = false;
-                if let Ok(mut guard) = hosts.write()
-                    && let Some(h) = guard.get_mut(&host_id)
-                {
-                    h.agent_req_by_req_id.remove(&request_id);
-                    h.pending_optimistic_prompt_by_req_id.remove(&request_id);
-                    if let Some(mid) = message_id {
-                        let (mt, mh) =
-                            h.rollback_optimistic_prompt_by_message_id(agent_id, mid);
-                        mutated_timeline = mt;
-                        mutated_host = mh;
-                    }
-                    if mutated_timeline {
-                        record_agent_rpc_error(
-                            h,
-                            agent_id,
-                            reason,
-                            format!("[send_prompt_failed] {reason}"),
-                            false,
-                        );
-                    }
-                }
+                let (mutated_timeline, mutated_host) = {
+                    let Ok(mut guard) = hosts.write() else { return };
+                    let Some(h) = guard.get_mut(&host_id) else { return };
+                    h.reject_outbox_prompt(request_id, agent_id, message_id, reason)
+                };
                 if mutated_host {
                     let hid = host_id.clone();
                     emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
@@ -266,16 +276,35 @@ impl OrbitAppCore {
             .map_err(orbit_store::StoreError::from)
             .and_then(|json| self.store.enqueue_pending_outbox(host_id, &json));
         if let Err(error) = result {
+            let mut changed_agent = None;
             if let Ok(mut hosts) = self.hosts.write()
                 && let Some(h) = hosts.get_mut(host_id)
             {
                 h.last_error = Some(error.to_string());
+                if let WireMessage::SendPrompt(req) = &msg {
+                    let (timeline_changed, _) = h.reject_outbox_prompt(
+                        req.request_id,
+                        &req.agent_id,
+                        req.message_id.as_deref(),
+                        "Prompt could not be saved to the outbox",
+                    );
+                    if timeline_changed {
+                        changed_agent = Some(&req.agent_id);
+                    }
+                }
             }
             tracing::warn!(%host_id, %error, "could not queue host request");
             self.emit(|revision| CoreNotification::HostChanged {
                 revision,
                 host_id: host_id.to_owned(),
             });
+            if let Some(agent_id) = changed_agent {
+                self.emit(|revision| CoreNotification::TimelineChanged {
+                    revision,
+                    host_id: host_id.to_owned(),
+                    agent_id: agent_id.clone(),
+                });
+            }
             return;
         }
         self.flush_host_outbox(host_id);

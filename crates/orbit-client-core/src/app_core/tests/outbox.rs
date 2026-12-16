@@ -263,3 +263,61 @@ fn zyh_outbox_eviction_rolls_back_optimistic_prompt_immediately() {
         .collect();
     assert_eq!(prompts, vec![(1, "earlier prompt".to_string())]);
 }
+
+#[test]
+fn full_outbox_rejects_the_new_prompt_without_losing_queued_messages() {
+    let (core, host, _rx) = setup_connected_git_test_core();
+    let mut agent = timeline_gap_agent(Utc::now());
+    agent.status = AgentStatus::Idle;
+    let id = agent.agent_id.clone();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let state = hosts.get_mut(&host).expect("host");
+        state.session = None;
+        state.connecting_in_flight = true;
+        state.agents.insert(id.clone(), agent);
+    }
+    core.send_prompt(&host, "other", "queued");
+    for _ in 1..100 {
+        core.dispatch_wire_or_queue(
+            &host,
+            WireMessage::MarkAgentUnread {
+                request_id: Uuid::new_v4(),
+                agent_id: "other".into(),
+            },
+        );
+    }
+    let pending_ids = || {
+        core.store
+            .list_pending_outbox(&host)
+            .expect("rows")
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    let before = pending_ids();
+    assert_eq!(before.len(), 100);
+    core.send_prompt(&host, &id, "rejected");
+    assert_eq!(pending_ids(), before);
+    let hosts = core.hosts.read().expect("hosts");
+    let state = &hosts[&host];
+    assert!(
+        state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("outbox is full"))
+    );
+    assert_eq!(state.agents[&id].status, AgentStatus::Idle);
+    assert_eq!(state.agent_req_by_req_id.len(), 1);
+    assert_eq!(state.pending_optimistic_prompt_by_req_id.len(), 1);
+    assert_eq!(state.timelines[&id].len(), 1);
+    assert!(matches!(
+        &state.timelines[&id][0].payload,
+        TimelinePayload::Notice { level, message }
+            if level == "error" && message.contains("[send_prompt_failed]")
+    ));
+    assert!(matches!(
+        &state.timelines["other"][0].payload,
+        TimelinePayload::UserPrompt { text, .. } if text == "queued"
+    ));
+}

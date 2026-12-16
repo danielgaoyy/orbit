@@ -3020,3 +3020,22 @@ WASM crate 5 项通过，包级全目标 Clippy、wasm32 目标、格式、文�
 | `crates/orbit-daemon/src/server/rpc_collab.rs` | `881ea65823b48ac10edf0bb56eb5e589e36b51d1` | 228–327 | 尾页和前后翻页的不同语义 |
 
 Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查和 Tauri 格式通过。Web 构建及 Chrome 在线和离线配对界面通过，102 项缓存，WASM 12,951,600 字节。构建仍有分包和 WASM 特性检测提示。本机缺少 GLib/GObject 开发文件，Tauri Clippy 和测试在编译依赖时停止。模拟测试覆盖真实请求循环，游标与网络使用替身。实时更新穿插分页、重连及真实绑定仍待验证。
+
+## 接手批次一百五十四 · Web 补页在实时消息与重连之间保留进度
+
+同一会话收到序号 8 的直播消息后，序号 3 结束的补页错误地从 8 继续。改成读取响应末行后，断线重连仍从 8 开始。现在每台主机按会话保存未完成的分页进度，并合并同时打开的请求。断开连接保留位置，释放旧连接的任务。完整收齐后重新使用模型游标。回退替换订阅状态，删除会话取消续页和自动重订阅。协议、存储和客户端显示不变。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `apps/desktop/src/lib/wasm-web-backend.ts` | `8a539a214f369780837470ce09eeac2ecfa64854` | 72–95、181–190、516–530、576–591、603–611、645–656、803–838 | 订阅生命周期和逐页游标 |
+| `apps/desktop/src/lib/wasm-web-backend.test.ts` | `174480140c0f3703ece84b7b65752cbe75d0d143` | 1–140 | 重入、插入实时事件、断线、删除和重订阅 |
+| `crates/orbit-store/src/timeline.rs` | `423d0e241601ab4614c8140720bf752ca79ca59d` | 1496–1586 | 按序读取与大纲 |
+| `crates/orbit-daemon/src/server/session.rs` | `b6f592a4b7c6a02c2e6877e04e4e42abb6091e96` | 1209–1254、1295–1317 | RPC 回包与实时广播 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4857–4965 | 会话回退与可选文件恢复 |
+| `crates/orbit-crypto/src/lib.rs` | `807a314d7574bb35c16420d435dc1b88a8900792` | 352–378 | 配对数据结构 |
+| `crates/orbit-store/src/migrations.rs` | `64e69fc6c5af1f320176829d93dab11712e80a1c` | 232–287 | 临时库工作区、会话和事件结构 |
+| `crates/orbit-cli/src/cli/daemon_cmd.rs` | `f8e945e4dbba3fb92bfaebb528afe28633819900` | 752–797 | 本机配对端点与 JSON 输出 |
+
+- Linux、Node 26、生产 WASM 与模拟 WebSocket。旧游标 5000，回退到 4096，内联 1–96，插入实时 4097，补至 2096 后断开。重连从 2096 续至 4096，最后重放 4097。核对 4097 条连续事件和 4097 个 Stage 回合，无多余请求。
+- 真实 orbit 0.15.33 前台 daemon，临时独立 HOME 与 ORBIT_HOME，仅监听回环。SQLite 中一条 Idle 会话，序号 1–4500，每条 user_prompt 正文为十进制序号、空格和 2048 个 x。Node 加载生产 WASM 与 Web 后端，两条独立连接。第一条打开尾页 4201–4500，第二条发送 rewind_agent，to_before_seq 为 4097，不恢复文件。响应内联 1872 条，接收端最终 4096 条，逐项检查序号和全部正文一致。已关闭临时 daemon。
+- Desktop 681 项、生产构建、IPC 守卫、Chrome 9 项，Web 构建、在线和离线配对检查均通过。Tauri 本机依赖限制同上一批。删除后的迟到页是否仍写回模型需要单独验证。

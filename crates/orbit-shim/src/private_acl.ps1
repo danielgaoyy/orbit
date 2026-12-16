@@ -3,13 +3,18 @@ $ErrorActionPreference = 'Stop'
 $hasBatch = -not [string]::IsNullOrWhiteSpace($env:ORBIT_ACL_PATHS_B64)
 $hasSingle = -not [string]::IsNullOrWhiteSpace($env:ORBIT_ACL_PATH)
 if ($hasBatch -and $hasSingle) { throw 'Ambiguous ACL path input' }
+$requireDir = $false
 if ($hasBatch) {
     if ($env:ORBIT_ACL_PATHS_B64 -ne 'stdin') { throw 'Unsupported ACL batch mode' }
     $raw = [Console]::In.ReadToEnd().Trim()
     if ([string]::IsNullOrWhiteSpace($raw)) { throw 'Missing ACL paths' }
-    $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($raw))
-    $entries = @($decoded | ConvertFrom-Json)
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $decoded = $utf8.GetString([Convert]::FromBase64String($raw))
+    $parsed = ConvertFrom-Json -InputObject $decoded
+    if ($null -eq $parsed -or $parsed -isnot [System.Array]) { throw 'Expected JSON array of ACL paths' }
+    $entries = @($parsed)
     if ($entries.Count -eq 0) { throw 'Empty ACL paths' }
+    $requireDir = $true
 } else {
     if (!$hasSingle) { throw 'Missing ACL path' }
     $entries = @([pscustomobject]@{ path = $env:ORBIT_ACL_PATH; dir = $null })
@@ -57,7 +62,14 @@ foreach ($entry in $entries) {
     $item = Get-Item -Force -LiteralPath $p
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing reparse point' }
     $expectedDirProp = $entry.PSObject.Properties['dir']
-    if ($null -ne $expectedDirProp -and $null -ne $expectedDirProp.Value) {
+    if ($requireDir) {
+        if ($null -eq $expectedDirProp -or $expectedDirProp.Value -isnot [bool]) {
+            throw 'Invalid ACL entry dir flag'
+        }
+        if ([bool]$item.PSIsContainer -ne $expectedDirProp.Value) {
+            throw 'Unexpected private path type'
+        }
+    } elseif ($null -ne $expectedDirProp -and $null -ne $expectedDirProp.Value) {
         if ($expectedDirProp.Value -isnot [bool] -or [bool]$item.PSIsContainer -ne $expectedDirProp.Value) {
             throw 'Unexpected private path type'
         }

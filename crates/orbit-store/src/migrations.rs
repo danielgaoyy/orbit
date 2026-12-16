@@ -187,29 +187,25 @@ fn sqlite_sidecar_paths(path: &Path) -> Vec<std::path::PathBuf> {
 pub(crate) fn harden_sqlite_parent_and_precreate_batched(
     path: &Path,
     created_parent: bool,
-) -> std::io::Result<Vec<std::path::PathBuf>> {
+) -> std::io::Result<()> {
     orbit_shim::reject_if_symlink(path)?;
     let parent_to_harden = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && (created_parent || is_under_orbit_home(p)));
+    let existed = path.try_exists()?;
     let mut parent_already_hardened = false;
-    match std::fs::File::create_new(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            if let Some(parent) = parent_to_harden {
-                orbit_shim::harden_private_dir(parent)?;
-                parent_already_hardened = true;
-                match std::fs::File::create_new(path) {
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(err),
-                }
-            } else {
-                return Err(e);
-            }
+    if !existed {
+        // Harden any eligible parent BEFORE creating a missing database file so a permissive
+        // inheritable parent ACL can never expose an initial file handle to another principal.
+        if let Some(parent) = parent_to_harden {
+            orbit_shim::harden_private_dir(parent)?;
+            parent_already_hardened = true;
         }
-        Err(e) => return Err(e),
+        match std::fs::File::create_new(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
 
     let mut existing_sidecars = Vec::new();
@@ -230,26 +226,24 @@ pub(crate) fn harden_sqlite_parent_and_precreate_batched(
     for sidecar in &existing_sidecars {
         batch.push((sidecar.as_path(), false));
     }
-    orbit_shim::harden_private_paths(&batch)?;
-    Ok(existing_sidecars)
+    orbit_shim::harden_private_paths(&batch)
 }
 
 #[cfg(windows)]
-pub(crate) fn harden_sqlite_new_sidecars(
-    path: &Path,
-    already_hardened: &[std::path::PathBuf],
-) -> std::io::Result<()> {
-    let mut new_sidecars = Vec::new();
+pub(crate) fn harden_sqlite_post_open_sidecars(path: &Path) -> std::io::Result<()> {
+    // Unconditionally batch-harden all existing SQLite sidecars after `init_connection` so any
+    // sidecar created or replaced during WAL initialization / recovery gets a protected DACL.
+    let mut sidecars = Vec::new();
     for sidecar in sqlite_sidecar_paths(path) {
         orbit_shim::reject_if_symlink(&sidecar)?;
-        if sidecar.try_exists()? && !already_hardened.iter().any(|p| p == &sidecar) {
-            new_sidecars.push(sidecar);
+        if sidecar.try_exists()? {
+            sidecars.push(sidecar);
         }
     }
-    if new_sidecars.is_empty() {
+    if sidecars.is_empty() {
         return Ok(());
     }
-    let batch: Vec<(&Path, bool)> = new_sidecars.iter().map(|p| (p.as_path(), false)).collect();
+    let batch: Vec<(&Path, bool)> = sidecars.iter().map(|p| (p.as_path(), false)).collect();
     orbit_shim::harden_private_paths(&batch)
 }
 

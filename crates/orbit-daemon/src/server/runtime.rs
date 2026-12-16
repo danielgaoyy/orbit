@@ -390,6 +390,65 @@ pub struct DaemonRuntime {
     pub(crate) graceful_shutdown: crate::server::GracefulShutdownTrigger,
 }
 
+fn write_temp_keypair_file_0600(home_dir: &Path, raw: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    crate::platform::reject_link_or_reparse_point(home_dir)?;
+    let tmp_path = home_dir.join(format!(
+        ".host-keypair.json.tmp.{}",
+        Uuid::new_v4().simple()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(err) = crate::platform::harden_private_file(&tmp_path)
+        .and_then(|()| file.write_all(raw.as_bytes()))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    Ok(tmp_path)
+}
+
+fn load_or_create_host_keypair_with_hardened(
+    home_dir: &Path,
+    file_hardened: bool,
+) -> anyhow::Result<HostIdentityKeypair> {
+    let keypair_path = home_dir.join("host-keypair.json");
+    crate::platform::reject_link_or_reparse_point(&keypair_path)?;
+    if keypair_path.try_exists()? {
+        if !file_hardened {
+            crate::platform::harden_private_file(&keypair_path)?;
+        }
+        let raw = std::fs::read_to_string(&keypair_path)?;
+        return Ok(serde_json::from_str::<HostIdentityKeypair>(&raw)?);
+    }
+    let generated = HostIdentityKeypair::generate()?;
+    let raw = serde_json::to_string_pretty(&generated)?;
+    // Temp file + 0600 / protected DACL + exclusive hard_link publication so concurrent
+    // first-time bootstraps converge on a single host identity with zero overwrite race.
+    let tmp_path = write_temp_keypair_file_0600(home_dir, &raw)?;
+    let link_res = std::fs::hard_link(&tmp_path, &keypair_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(generated),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::platform::reject_link_or_reparse_point(&keypair_path)?;
+            crate::platform::harden_private_file(&keypair_path)?;
+            let winning = std::fs::read_to_string(&keypair_path)?;
+            Ok(serde_json::from_str::<HostIdentityKeypair>(&winning)?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn open_signed_store(
     home_dir: &Path,
     keypair: &HostIdentityKeypair,
@@ -560,17 +619,7 @@ impl DaemonRuntime {
         orbit_shim::harden_private_paths(&bootstrap_batch)?;
         orbit_providers::set_snapshot_orbit_home(home_dir);
 
-        let keypair = if keypair_exists {
-            let raw = std::fs::read_to_string(&keypair_path)?;
-            serde_json::from_str::<HostIdentityKeypair>(&raw)?
-        } else {
-            let generated = HostIdentityKeypair::generate()?;
-            let raw = serde_json::to_string_pretty(&generated)?;
-            // Temp file + 0600 / protected DACL + atomic rename (no readable window, no
-            // writing through a pre-planted symlink / junction).
-            crate::platform::write_private_file_atomic(&keypair_path, raw.as_bytes())?;
-            generated
-        };
+        let keypair = load_or_create_host_keypair_with_hardened(home_dir, keypair_exists)?;
 
         let persisted = DaemonPersistedConfig::load(home_dir);
         let pairing_secret =
@@ -1743,4 +1792,107 @@ where
         auth_fingerprints: current_auth_fp,
     });
     (snapshots, true)
+}
+
+#[cfg(test)]
+mod concurrent_bootstrap_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_bootstrap_converges_on_single_host_id() {
+        // 1. High-contention direct credential initialization on a completely empty home.
+        let empty_dir = tempfile::tempdir().expect("empty tempdir");
+        let empty_home = empty_dir.path().to_path_buf();
+        let cred_barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut cred_tasks = Vec::new();
+        for _ in 0..8 {
+            let h = empty_home.clone();
+            let b = Arc::clone(&cred_barrier);
+            cred_tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let kp = load_or_create_host_keypair_with_hardened(&h, false)
+                    .expect("concurrent keypair");
+                let sec = load_or_create_pairing_secret_with_hardened(&h, false, false)
+                    .expect("concurrent pairing secret");
+                let mcp = crate::mcp::load_or_create_mcp_token_with_hardened(&h, false, false)
+                    .expect("concurrent mcp token");
+                (kp.host_id().expect("host_id"), sec, mcp)
+            }));
+        }
+        let mut cred_results = Vec::new();
+        for t in cred_tasks {
+            cred_results.push(t.await.expect("join cred task"));
+        }
+        let persisted_empty_kp: HostIdentityKeypair = serde_json::from_str(
+            &std::fs::read_to_string(empty_home.join("host-keypair.json"))
+                .expect("read empty-home keypair"),
+        )
+        .expect("parse empty-home keypair");
+        let expected_empty_id = persisted_empty_kp.host_id().expect("empty-home host_id");
+        let expected_empty_sec =
+            read_pairing_secret_strict(&empty_home).expect("read empty-home pairing secret");
+        let expected_empty_mcp = std::fs::read_to_string(empty_home.join("mcp-token"))
+            .expect("read empty-home mcp token")
+            .trim()
+            .to_string();
+        for (hid, sec, mcp) in cred_results {
+            assert_eq!(hid, expected_empty_id);
+            assert_eq!(sec, expected_empty_sec);
+            assert_eq!(mcp, expected_empty_mcp);
+        }
+
+        // 2. Full concurrent `DaemonRuntime::bootstrap` with missing identity files
+        //    (pre-create schema-migrated `orbit.db` so SQLite's non-transactional column
+        //    migration does not obscure identity convergence testing).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        drop(OrbitStore::open(home.join("orbit.db")).expect("init schema"));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let h = home.clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                let rt = DaemonRuntime::bootstrap(&h)
+                    .await
+                    .expect("concurrent bootstrap");
+                (
+                    rt.host_info.host_id.clone(),
+                    rt.active_pairing_secret(),
+                    rt.mcp_token.clone(),
+                )
+            }));
+        }
+        let mut results = Vec::new();
+        for t in tasks {
+            results.push(t.await.expect("join bootstrap task"));
+        }
+        let persisted_raw = std::fs::read_to_string(home.join("host-keypair.json"))
+            .expect("read persisted keypair");
+        let persisted_kp: HostIdentityKeypair =
+            serde_json::from_str(&persisted_raw).expect("parse persisted keypair");
+        let persisted_host_id = persisted_kp.host_id().expect("persisted host_id");
+        let persisted_secret =
+            read_pairing_secret_strict(&home).expect("read persisted pairing secret");
+        let persisted_mcp = std::fs::read_to_string(home.join("mcp-token"))
+            .expect("read persisted mcp token")
+            .trim()
+            .to_string();
+        for (host_id, secret, mcp_token) in results {
+            assert_eq!(
+                host_id, persisted_host_id,
+                "all concurrent bootstrap callers must converge on the persisted host_id"
+            );
+            assert_eq!(
+                secret.as_deref(),
+                Some(persisted_secret.as_str()),
+                "all concurrent bootstrap callers must converge on the persisted pairing secret"
+            );
+            assert_eq!(
+                mcp_token, persisted_mcp,
+                "all concurrent bootstrap callers must converge on the persisted mcp token"
+            );
+        }
+    }
 }

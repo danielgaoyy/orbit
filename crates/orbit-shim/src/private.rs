@@ -66,6 +66,18 @@ pub fn harden_private_file(path: &Path) -> io::Result<()> {
     harden_private_paths(&[(path, false)])
 }
 
+#[cfg(any(windows, test))]
+fn dedup_exact_acl_entries(entries: Vec<(PathBuf, bool)>) -> Vec<(PathBuf, bool)> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for (path, dir) in entries {
+        if seen.insert(path.clone()) {
+            out.push((path, dir));
+        }
+    }
+    out
+}
+
 /// Harden one or more private directories/files in order. On Windows, all entries are applied
 /// in a single isolated Windows PowerShell 5.1 invocation to avoid repeated cold-start latency.
 pub fn harden_private_paths(entries: &[(&Path, bool)]) -> io::Result<()> {
@@ -101,7 +113,6 @@ pub fn harden_private_paths(entries: &[(&Path, bool)]) -> io::Result<()> {
     #[cfg(windows)]
     {
         let mut validated: Vec<(PathBuf, bool)> = Vec::with_capacity(entries.len());
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
         for &(path, dir) in entries {
             reject_if_symlink(path)?;
             let meta = fs::symlink_metadata(path)?;
@@ -112,14 +123,9 @@ pub fn harden_private_paths(entries: &[(&Path, bool)]) -> io::Result<()> {
                 ));
             }
             let clean = strip_windows_verbatim_prefix(&std::path::absolute(path)?);
-            let is_new = match clean.to_str() {
-                Some(s) => seen.insert(s.to_ascii_lowercase()),
-                None => true,
-            };
-            if is_new {
-                validated.push((clean, dir));
-            }
+            validated.push((clean, dir));
         }
+        let validated = dedup_exact_acl_entries(validated);
         apply_private_acl(&validated)
     }
     #[cfg(not(any(unix, windows)))]
@@ -565,6 +571,153 @@ mod tests {
         }
         assert!(harden_private_paths(&[(f1.as_path(), true)]).is_err());
         assert!(harden_private_paths(&[(shims.as_path(), false)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dedup_exact_acl_entries_preserves_distinct_case_paths() {
+        let deduped = dedup_exact_acl_entries(vec![
+            (PathBuf::from(r"C:\data\Profile.db"), false),
+            (PathBuf::from(r"C:\data\profile.db"), false),
+            (PathBuf::from(r"C:\data\Profile.db"), false),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![
+                (PathBuf::from(r"C:\data\Profile.db"), false),
+                (PathBuf::from(r"C:\data\profile.db"), false),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_acl_ps1_validates_ps5_batch_payloads_strictly() -> io::Result<()> {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub)?;
+        let f1 = dir.path().join("single.txt");
+        let f2 = dir.path().join("multi.txt");
+        fs::write(&f1, b"a")?;
+        fs::write(&f2, b"b")?;
+
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+        let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+
+        let run_batch_raw =
+            |raw_json: &str, also_set_single: bool| -> io::Result<std::process::Output> {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(raw_json.as_bytes());
+                let mut cmd = std::process::Command::new(&ps_exe);
+                cmd.env("PSModulePath", windows_powershell5_modules_dir(&root))
+                    .env("ORBIT_ACL_PATHS_B64", "stdin")
+                    .env("ORBIT_ACL_SERVICE", "registered-orbit-daemon")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        include_str!("private_acl.ps1"),
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                if also_set_single {
+                    cmd.env("ORBIT_ACL_PATH", &f1);
+                } else {
+                    cmd.env_remove("ORBIT_ACL_PATH");
+                }
+                let mut child = cmd.spawn()?;
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing stdin"))?;
+                let (write_res, out_res) = std::thread::scope(|s| {
+                    let writer = s.spawn(move || {
+                        let res = stdin.write_all(encoded.as_bytes());
+                        drop(stdin);
+                        res
+                    });
+                    let out = child.wait_with_output();
+                    let write = writer
+                        .join()
+                        .unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
+                    (write, out)
+                });
+                let out = out_res?;
+                let _ = write_res;
+                Ok(out)
+            };
+
+        // 1. Empty JSON array rejected
+        let empty = run_batch_raw("[]", false)?;
+        assert!(!empty.status.success(), "empty batch array must fail");
+
+        // 2. Non-array JSON object rejected
+        let non_array_json = serde_json::json!({
+            "path": strip_windows_verbatim_prefix(&std::path::absolute(&f1)?).to_string_lossy(),
+            "dir": false,
+        })
+        .to_string();
+        let non_array = run_batch_raw(&non_array_json, false)?;
+        assert!(!non_array.status.success(), "non-array JSON root must fail");
+
+        // 3. Missing `dir` property in batch mode rejected
+        let missing_dir_json = serde_json::json!([{
+            "path": strip_windows_verbatim_prefix(&std::path::absolute(&f1)?).to_string_lossy(),
+        }])
+        .to_string();
+        let missing_dir = run_batch_raw(&missing_dir_json, false)?;
+        assert!(
+            !missing_dir.status.success(),
+            "missing dir flag in batch must fail"
+        );
+
+        // 4. Ambiguous single + batch env vars rejected
+        let single_elem_json = serde_json::json!([{
+            "path": strip_windows_verbatim_prefix(&std::path::absolute(&f1)?).to_string_lossy(),
+            "dir": false,
+        }])
+        .to_string();
+        let ambiguous = run_batch_raw(&single_elem_json, true)?;
+        assert!(
+            !ambiguous.status.success(),
+            "ambiguous ACL inputs must fail"
+        );
+
+        // 5. Single-element JSON array in PowerShell 5.1 succeeds
+        let single_ok = run_batch_raw(&single_elem_json, false)?;
+        assert!(
+            single_ok.status.success(),
+            "single-element batch must succeed in PS 5.1: {}",
+            String::from_utf8_lossy(&single_ok.stderr)
+        );
+
+        // 6. Multi-element mixed dir + file array in PowerShell 5.1 succeeds
+        let multi_json = serde_json::json!([
+            {
+                "path": strip_windows_verbatim_prefix(&std::path::absolute(&sub)?).to_string_lossy(),
+                "dir": true,
+            },
+            {
+                "path": strip_windows_verbatim_prefix(&std::path::absolute(&f1)?).to_string_lossy(),
+                "dir": false,
+            },
+            {
+                "path": strip_windows_verbatim_prefix(&std::path::absolute(&f2)?).to_string_lossy(),
+                "dir": false,
+            }
+        ])
+        .to_string();
+        let multi_ok = run_batch_raw(&multi_json, false)?;
+        assert!(
+            multi_ok.status.success(),
+            "multi-element mixed batch must succeed in PS 5.1: {}",
+            String::from_utf8_lossy(&multi_ok.stderr)
+        );
         Ok(())
     }
 }

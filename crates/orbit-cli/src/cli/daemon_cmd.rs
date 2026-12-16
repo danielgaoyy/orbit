@@ -1054,7 +1054,7 @@ mod tests {
         assert!(!tmp.exists(), "audit verify must not create orbit.db");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn daemon_bootstrap_hardens_identity_and_serves_healthz_promptly() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home = tmp.path().to_path_buf();
@@ -1102,6 +1102,7 @@ mod tests {
 
         // Start daemon on ephemeral loopback port and verify `/healthz` responds promptly
         // without blocking on redundant post-bind ACL work.
+        let startup_started = std::time::Instant::now();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let home_for_server = home.clone();
         let server_task = tokio::spawn(async move {
@@ -1120,19 +1121,20 @@ mod tests {
             .await
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let startup_budget = Duration::from_secs(15);
         let bound_addr = loop {
-            if let Some(addr) = orbit_daemon::read_live_daemon_addr(&home) {
-                break addr;
-            }
             if server_task.is_finished() {
                 let res = server_task.await.expect("join exited daemon task");
                 panic!("daemon exited before publishing live listen address: {res:?}");
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
-                "daemon did not publish live listen address within 15s"
+                startup_started.elapsed() < startup_budget,
+                "daemon did not publish live listen address within {:?}",
+                startup_budget
             );
+            if let Some(addr) = orbit_daemon::read_live_daemon_addr(&home) {
+                break addr;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
 
@@ -1145,6 +1147,12 @@ mod tests {
         assert!(
             healthy,
             "daemon /healthz did not pass identity check on {bound_addr}"
+        );
+        assert!(
+            startup_started.elapsed() < startup_budget,
+            "daemon boot + /healthz exceeded startup budget {:?}: {:?}",
+            startup_budget,
+            startup_started.elapsed()
         );
 
         #[cfg(windows)]

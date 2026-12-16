@@ -146,11 +146,9 @@ fn run_private_acl_entries(entries: &[(&Path, bool)], service: &str) -> io::Resu
         if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
             return Err(io::Error::other("unexpected private path type"));
         }
-        let is_new = match abs.to_str() {
-            Some(s) => seen.insert(s.to_ascii_lowercase()),
-            None => true,
-        };
-        if is_new {
+        // Deduplicate exact normalized PathBuf values only (never ASCII-lowercase) so distinct
+        // files on case-sensitive Windows directories can never be silently omitted.
+        if seen.insert(abs.clone()) {
             validated.push((abs, dir));
         }
     }

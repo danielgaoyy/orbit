@@ -799,7 +799,7 @@ fn build_pack_tool_definitions() -> Vec<PackToolDefinition> {
         ),
         tool_def!(
             Core, "orbit_agent",
-            "Manage agents: list, status/activity (no poll loops), wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive, kill.",
+            "Manage agents: list, status/activity (no poll loops), wait (<=1800s), fork, update, set_mode, move_workspace, cancel, harvest, archive (hides UI), kill.",
             req: ["action"], strict: false,
             s: ["agent_id", "workspace_id", "target_workspace_id", "new_workspace_title", "branch", "base_ref", "title", "task_type", "initial_prompt", "summary_note", "model", "effort", "host_id", "mesh_id"],
             b: ["break_on_permission", "break_on_error", "suppress_finish_notifications", "worktree", "notify_on_finish", "append_to_workspace_board", "fast_mode", "include_archived", "include_background"],

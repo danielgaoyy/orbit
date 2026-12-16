@@ -21,9 +21,9 @@ Use Orbit's built-in MCP tools (or the `orbit` CLI) to coordinate multiple AI co
    - **Never poll** `orbit_agent(action="status"|"activity"|"list")` or `workspace_peers` in a loop: finish notifications queue while your turn is active and deliver once your turn ends, so polling inside the same turn delays delivery.
    - Only when you explicitly need an in-turn synchronization barrier (or when running as a standalone external MCP client where `notify_on_finish: false`), pass `wait=true` or make a single `orbit_agent(action="wait", agent_ids=[...], wait_mode="all"|"any", timeout_seconds=600, break_on_permission=true, break_on_error=false)` call (supports up to `1800s`, suppresses duplicate finish notifications for settled workers, and yields nested subagent concurrency slots without deadlocking).
    - Orbit bounds host-wide concurrent managed subagents (`max_concurrent_subagents`, default `8`) and nesting depth (`max_subagent_depth`, default `4`); pass `max_duration_secs` on `create_agent` when a worker needs a hard timeout.
-4. **Retire vs force-stop cleanly:**
-   - Pass `auto_archive: true` on ephemeral one-shot subagents whose sessions do not need follow-up turns.
-   - Use `orbit_agent(action="archive")` to retire a finished subagent (preserves its `Finished` / `Failed` outcome); reserve `orbit_agent(action="kill")` for force-stopping an active runaway turn (marks it `Stopped`).
+4. **Keep finished subagents inspectable — don't archive them automatically:**
+   - Leave finished subagents unarchived so the user can inspect their `Finished` / `Failed` outcome, transcript, and diff in the Overview panel (Orbit automatically reclaims idle provider processes via idle runtime cleanup without hiding the subagent).
+   - Only call `orbit_agent(action="archive")` when the user explicitly asks to dismiss/hide a subagent from Overview; reserve `orbit_agent(action="kill")` for force-stopping an active runaway turn (marks it `Stopped`).
 5. **Inherit permission modes by default:**
    - Omit `mode` (or pass `"inherit"`) on `create_agent`, `spawn_workspace_peer`, `orbit_schedule`, and `orbit_workflow` so child agents inherit your calling session's active permission mode (e.g., `full_access` propagates automatically; a subagent cannot escalate above its parent's mode).
    - For read-only reviews or analysis under a `FullAccess` session, omit `mode` and state the no-edit scope in `initial_prompt` — reserve explicit `mode: "plan"` (or a `Plan` profile) for intentional interactive Plan mode.

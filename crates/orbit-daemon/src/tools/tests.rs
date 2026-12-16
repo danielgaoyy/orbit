@@ -3903,3 +3903,164 @@ async fn active_inspection_detects_repeated_polling_and_clears_on_settlement_or_
 
     let _ = std::fs::remove_dir_all(&tmp_home);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_parent_create_agent_never_hides_child_as_background_worker() {
+    let exe = if std::path::Path::new("/usr/bin/true").exists() {
+        std::path::PathBuf::from("/usr/bin/true")
+    } else {
+        std::path::PathBuf::from("/bin/true")
+    };
+    orbit_providers::set_provider_executable_override(ProviderKind::Codex, exe);
+
+    let tmp_home =
+        std::env::temp_dir().join(format!("orbit_subagent_bg_test_{}", uuid::Uuid::new_v4()));
+    let ws_dir = tmp_home.join("repo");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+    let rt = DaemonRuntime::bootstrap(&tmp_home)
+        .await
+        .expect("bootstrap runtime");
+    let now = Utc::now();
+    rt.store
+        .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+            workspace_id: "ws_bg_vis".into(),
+            title: "Vis WS".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        })
+        .expect("upsert ws");
+    rt.store
+        .upsert_agent(
+            &orbit_protocol::AgentSummary {
+                agent_id: "ag_agy_parent".into(),
+                workspace_id: "ws_bg_vis".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                title: "Antigravity Parent".into(),
+                provider: orbit_protocol::ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: orbit_protocol::SessionMode::FullAccess,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 1,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: Some("agy".into()),
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+                has_pending_async_work: false,
+                waiting_on: None,
+                foreground_started_at_ms: None,
+                foreground_phase: None,
+            },
+            None,
+        )
+        .expect("upsert parent");
+
+    // Interactive parent passing `background: true` must still spawn a non-background subagent
+    // so client `ListAgents { include_background: false }` resyncs never drop it from Overview.
+    let child_res = execute_tool(
+        &rt,
+        Some("ag_agy_parent"),
+        "create_agent",
+        json!({
+            "provider": "codex",
+            "title": "Codex Worker",
+            "initial_prompt": "Check code",
+            "background": true,
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !child_res.is_error,
+        "create_agent failed: {}",
+        child_res.text
+    );
+    let child_id = child_res.structured["agent_id"]
+        .as_str()
+        .expect("child agent_id");
+    let stored_child = rt
+        .store
+        .get_agent(child_id)
+        .expect("get child")
+        .expect("child exists");
+    assert!(
+        !stored_child.background,
+        "child subagent of interactive parent must never be marked background=true"
+    );
+    let visible_agents = rt
+        .store
+        .list_agents_filtered(None, true, false, None)
+        .expect("list non-background agents");
+    assert!(
+        visible_agents.iter().any(|a| a.agent_id == child_id),
+        "child subagent must remain present in ListAgents(include_background=false)"
+    );
+
+    // Top-level external callers (`caller_id: None`) still honor explicit `background: true`.
+    let top_bg = execute_tool(
+        &rt,
+        None,
+        "create_agent",
+        json!({
+            "provider": "codex",
+            "cwd": ws_dir.to_string_lossy(),
+            "title": "Headless Job",
+            "initial_prompt": "Run background task",
+            "background": true,
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !top_bg.is_error,
+        "top-level create_agent failed: {}",
+        top_bg.text
+    );
+    let top_bg_id = top_bg.structured["agent_id"].as_str().expect("top bg id");
+    let stored_top = rt
+        .store
+        .get_agent(top_bg_id)
+        .expect("get top")
+        .expect("top exists");
+    assert!(
+        stored_top.background,
+        "external top-level caller must still honor explicit background=true"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_home);
+}

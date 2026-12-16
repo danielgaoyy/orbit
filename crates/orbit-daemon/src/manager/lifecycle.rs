@@ -1323,8 +1323,16 @@ impl AgentOrchestrator {
             attenuate_mesh_scope(parent_mesh_scope.as_ref(), labels_scope.as_ref())?;
         let effective_mesh_scope =
             attenuate_mesh_scope(scope_after_labels.as_ref(), spec.mesh_scope.as_ref())?;
-        let effective_background =
-            spec.background || parent_agent.as_ref().is_some_and(|p| p.background);
+        // Children of a non-background interactive session are already `SessionTier::Subagent`
+        // (excluded from the Sidebar) and run asynchronously by default; never mark them
+        // `background = true` across MCP, CLI (`orbit run`), or direct RPC so `ListAgents`
+        // snapshots (`include_background: false`) never drop them from Overview.
+        let parent_is_interactive = parent_agent.as_ref().is_some_and(|p| !p.background);
+        let effective_background = if parent_is_interactive {
+            false
+        } else {
+            spec.background || parent_agent.as_ref().is_some_and(|p| p.background)
+        };
 
         let computed_title = spec
             .title
@@ -1592,8 +1600,13 @@ impl AgentOrchestrator {
         if spec.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             agent_labels.insert("orbit.title_locked".into(), "1".into());
         }
+        let resolved_background = if parent_is_interactive {
+            false
+        } else {
+            effective_background || ws.background
+        };
         let resolved_tier = orbit_protocol::resolve_session_tier(
-            effective_background || ws.background,
+            resolved_background,
             spec.parent_agent_id.as_deref(),
             &agent_labels,
         );
@@ -1638,7 +1651,7 @@ impl AgentOrchestrator {
             created_at: now,
             updated_at: now,
             archived_at: None,
-            background: effective_background || ws.background,
+            background: resolved_background,
             auto_archive: spec.auto_archive,
             profile_id: profile
                 .as_ref()

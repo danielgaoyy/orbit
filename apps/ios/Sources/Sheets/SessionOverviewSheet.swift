@@ -171,14 +171,25 @@ struct SessionOverviewPanel: View {
         native: [FfiProviderSubagentDescriptor]
     ) -> [FfiSessionSubagentEntry] {
         let managedIds = Set(managed.map(\.agent.agentId))
+        let archivedManagedIds = store.archivedManagedSubagentIds
         let nativeIds = Set(native.map(\.subagentId))
         let managedTitles = Set(managed.map { $0.agent.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         return (insights?.subagents ?? []).filter { entry in
-            if let childId = entry.childAgentId, !childId.isEmpty, managedIds.contains(childId) {
-                return false
+            if let childId = entry.childAgentId, !childId.isEmpty {
+                let entryHost = entry.hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isArchivedOnEntryHost = (entryHost.map { !$0.isEmpty && store.isSubagentArchived(kind: "managed", id: childId, hostId: $0) }) ?? false
+                if managedIds.contains(childId)
+                    || archivedManagedIds.contains(childId)
+                    || store.isSubagentArchived(kind: "managed", id: childId)
+                    || isArchivedOnEntryHost {
+                    return false
+                }
             }
-            if let providerId = entry.providerSubagentId, !providerId.isEmpty, nativeIds.contains(providerId) {
-                return false
+            if let providerId = entry.providerSubagentId, !providerId.isEmpty {
+                if nativeIds.contains(providerId)
+                    || store.isSubagentArchived(kind: "native", id: providerId) {
+                    return false
+                }
             }
             let normRole = entry.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !normRole.isEmpty && managedTitles.contains(normRole) && (entry.childAgentId ?? "").isEmpty {

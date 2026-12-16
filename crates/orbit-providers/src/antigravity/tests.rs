@@ -1699,6 +1699,82 @@ fn managed_dispatch_partial_acp_and_transcript_results_link_orbit_thread() {
             );
         }
     }
+
+    // Antigravity lazy MCP wrapper `call_mcp_tool(ServerName="orbit", ToolName="create_agent", Arguments=...)`
+    let lazy_create_args = json!({
+        "ServerName": "orbit",
+        "ToolName": "create_agent",
+        "Arguments": {
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "title": "Codex Helper",
+            "initial_prompt": "Inspect subagent overview"
+        }
+    });
+    let lazy_started = map_agy_tool_detail(
+        &json!({
+            "title": "Run call_mcp_tool",
+            "kind": "execute",
+            "rawInput": lazy_create_args
+        }),
+        None,
+    );
+    let lazy_result = json!({
+        "content": [{ "type": "text", "text": "{\"agent_id\":\"ag_codex_lazy\",\"provider\":\"codex\",\"model\":\"gpt-5.4\"}" }]
+    });
+    let lazy_done = map_agy_tool_detail(
+        &json!({ "status": "completed", "rawOutput": lazy_result }),
+        Some(&lazy_started),
+    );
+    let lazy_replay = attach_transcript_tool_result(
+        map_transcript_tool_detail("call_mcp_tool", Some(&lazy_create_args)),
+        &lazy_result.to_string(),
+    );
+    for detail in [lazy_done, lazy_replay] {
+        assert!(
+            matches!(
+                detail,
+                ToolCallDetail::Subagent {
+                    child_agent_id: Some(ref id),
+                    ref role,
+                    ref prompt_preview,
+                    provider: Some(orbit_protocol::ProviderKind::Codex),
+                    model: Some(ref m),
+                    ..
+                } if id == "ag_codex_lazy"
+                    && role == "Codex Helper"
+                    && prompt_preview == "Inspect subagent overview"
+                    && m == "gpt-5.4"
+            ),
+            "lazy call_mcp_tool create_agent must link Codex subagent cleanly, got {detail:?}"
+        );
+    }
+
+    // Non-launch Orbit lazy MCP call (`send_agent_prompt`) unwraps to canonical `mcp__orbit__*`
+    // and is not clobbered into Shell when an update omits `rawInput` with `kind: "execute"`.
+    let lazy_msg_args = json!({
+        "ServerName": "orbit",
+        "ToolName": "send_agent_prompt",
+        "Arguments": { "agent_id": "ag_codex_lazy", "prompt": "Continue" }
+    });
+    let msg_start = map_agy_tool_detail(
+        &json!({
+            "title": "Run call_mcp_tool",
+            "kind": "execute",
+            "rawInput": lazy_msg_args
+        }),
+        None,
+    );
+    let msg_update = map_agy_tool_detail(
+        &json!({ "title": "Run call_mcp_tool", "kind": "execute", "status": "completed" }),
+        Some(&msg_start),
+    );
+    assert!(matches!(
+        msg_update,
+        ToolCallDetail::Generic { ref tool_name, ref arguments_json }
+            if tool_name == "mcp__orbit__send_agent_prompt"
+                && arguments_json.contains("ag_codex_lazy")
+    ));
 }
 
 #[test]
@@ -17130,4 +17206,94 @@ Task logs are available at: file:///C:/Users/Alice%20Smith/task-77.log\r\n";
     assert_eq!(tail, "step 1 ok\nstep 2 done");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn map_agy_tool_detail_unwraps_split_call_mcp_tool_updates() {
+    // Frame 1: execute-shaped wrapper with title only (no rawInput yet).
+    let start = map_agy_tool_detail(
+        &serde_json::json!({
+            "toolCallId": "c1",
+            "title": "Run call_mcp_tool",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+        None,
+    );
+    assert!(matches!(
+        &start,
+        ToolCallDetail::Shell { command, .. } if command == "Run call_mcp_tool"
+    ));
+
+    // Frame 2: omitted title, rawInput + rawOutput for Orbit create_agent.
+    let done = map_agy_tool_detail(
+        &serde_json::json!({
+            "toolCallId": "c1",
+            "status": "completed",
+            "rawInput": {
+                "ServerName": "orbit",
+                "ToolName": "create_agent",
+                "Arguments": {
+                    "provider": "codex",
+                    "title": "Codex Subagent",
+                    "initial_prompt": "Inspect split ACP update"
+                }
+            },
+            "rawOutput": { "agent_id": "ag_codex_split_1" }
+        }),
+        Some(&start),
+    );
+    assert!(matches!(
+        done,
+        ToolCallDetail::Subagent {
+            child_agent_id: Some(ref cid),
+            ref role,
+            ref prompt_preview,
+            provider: Some(ProviderKind::Codex),
+            ..
+        } if cid == "ag_codex_split_1"
+            && role == "Codex Subagent"
+            && prompt_preview == "Inspect split ACP update"
+    ));
+
+    // Non-launch split update preserving Arguments when follow-up omits Arguments.
+    let msg_start = map_agy_tool_detail(
+        &serde_json::json!({
+            "toolCallId": "c2",
+            "title": "Run call_mcp_tool",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+        None,
+    );
+    let msg_mid = map_agy_tool_detail(
+        &serde_json::json!({
+            "toolCallId": "c2",
+            "status": "in_progress",
+            "rawInput": {
+                "ServerName": "orbit",
+                "ToolName": "send_agent_prompt",
+                "Arguments": { "agent_id": "ag_codex_split_1", "prompt": "Verify tests" }
+            }
+        }),
+        Some(&msg_start),
+    );
+    let msg_done = map_agy_tool_detail(
+        &serde_json::json!({
+            "toolCallId": "c2",
+            "status": "completed",
+            "rawInput": {
+                "ServerName": "orbit",
+                "ToolName": "send_agent_prompt"
+            }
+        }),
+        Some(&msg_mid),
+    );
+    assert!(matches!(
+        msg_done,
+        ToolCallDetail::Generic { ref tool_name, ref arguments_json }
+            if tool_name == "mcp__orbit__send_agent_prompt"
+                && arguments_json.contains("ag_codex_split_1")
+                && arguments_json.contains("Verify tests")
+    ));
 }

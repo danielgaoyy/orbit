@@ -207,7 +207,7 @@ export class OrbitSubagentCrewStore {
         const archived = card.archived_at_rfc3339 !== undefined &&
           card.archived_at_rfc3339 !== null &&
           card.archived_at_rfc3339.length > 0;
-        if (archived || card.status.state === 'closed') {
+        if (archived) {
           return true;
         }
         const markedRev = this.archivedManagedMarkRevByKey.get(managedKey);
@@ -481,7 +481,7 @@ export class OrbitSubagentCrewStore {
             card.archived_at_rfc3339 !== undefined &&
             card.archived_at_rfc3339 !== null &&
             card.archived_at_rfc3339.trim().length > 0;
-          if (isCardArchived || card.status.state === 'closed') {
+          if (isCardArchived) {
             continue;
           }
           const subDepth = sub.depth !== undefined && sub.depth > 0 ? sub.depth : 1;
@@ -585,7 +585,7 @@ export class OrbitSubagentCrewStore {
         const archived = ag.archived_at_rfc3339 !== undefined &&
           ag.archived_at_rfc3339 !== null &&
           ag.archived_at_rfc3339.trim().length > 0;
-        if (archived || ag.status.state === 'closed') {
+        if (archived) {
           continue;
         }
         const childKey = `${candidateHostId}::${ag.agent_id}`;

@@ -265,7 +265,10 @@ export function resolveToolStepIcon(
     case "generic": {
       if (item.detail.kind === "generic") {
         if (parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json)) return Timer;
-        const subagentKind = classifyGenericSubagentTool(item.detail.tool_name);
+        const subagentKind = classifyGenericSubagentTool(
+          item.detail.tool_name,
+          item.detail.arguments_json,
+        );
         if (subagentKind === "dispatch") return GitBranch;
         if (subagentKind === "message") return MessageSquareText;
       }

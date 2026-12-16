@@ -151,8 +151,21 @@ pub(super) async fn execute_tool_inner(
             let cfg = ctx.resolve_spawn_config(args, true, Some(route_cwd.as_deref()), false).await?;
             let initial_prompt = opt_str_any(args, &["initial_prompt", "prompt"]).unwrap_or_default();
             let (title, workspace_id) = (opt_str(args, "title"), opt_str(args, "workspace_id"));
-            let background = opt_bool(args, "background").unwrap_or_else(|| ctx.caller.is_some_and(|c| c.background));
+            let caller_is_background = ctx.caller.is_some_and(|c| c.background);
+            let is_interactive_child = !creates_primary && !caller_is_background;
+            // Interactive child subagents are already `SessionTier::Subagent` (hidden from the
+            // Sidebar) and run asynchronously by default; never mark them `background = true`
+            // (which hides them from client `ListAgents` resyncs and drops them from Overview).
+            let background = if is_interactive_child {
+                false
+            } else {
+                opt_bool(args, "background").unwrap_or(caller_is_background)
+            };
             let auto_archive = bool_or(args, "auto_archive", false);
+            // Older remote daemons still soft-archive interactive children on `auto_archive: true`;
+            // suppress forwarding it for interactive remote children (remote IdleRuntimeCleanup
+            // still reclaims idle processes without hiding completed subagents from Overview).
+            let remote_auto_archive = if is_interactive_child { false } else { auto_archive };
             let (wait, explicit_notify, mut notify_on_finish) = resolve_wait_notify(args, ctx.caller_id);
             let idempotency_key = opt_str(args, "idempotency_key");
 
@@ -207,7 +220,7 @@ pub(super) async fn execute_tool_inner(
                             worktree: bool_or(args, "worktree", false), workspace_id,
                             parent_agent_id: effective_parent_id, parent_host_id: effective_parent_host,
                             parent_title: ctx.caller.map(caller_display_title), profile_id: cfg.profile_id,
-                            background, auto_archive, notify_on_finish: Some(false),
+                            background, auto_archive: remote_auto_archive, notify_on_finish: Some(false),
                             idempotency_key: idempotency_key.clone(), base_ref: opt_str(args, "base_ref"),
                             worktree_mode: parse_worktree_mode(opt_str(args, "worktree_mode").as_deref()),
                             branch: opt_str(args, "branch"), handle: opt_str(args, "handle"),

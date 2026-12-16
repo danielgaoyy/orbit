@@ -342,7 +342,7 @@ export function isSubagentOrMessageToolCall(
     return !isLegacyPlaceholder || item.status === "running";
   }
   if (item.detail.kind === "generic") {
-    return classifyGenericSubagentTool(item.detail.tool_name) !== null;
+    return classifyGenericSubagentTool(item.detail.tool_name, item.detail.arguments_json) !== null;
   }
   return false;
 }

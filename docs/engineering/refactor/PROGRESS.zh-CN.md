@@ -3070,3 +3070,15 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 | `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 完整的新投影与窗口增量模块 |
 
 原文件由 1,332 行减至 1,100 行，新模块 239 行，总量增加 7 行接线与局部可见性。Wasm 6 项测试通过，包级全目标 Clippy 与格式检查通过。
+
+## 接手批次一百五十七 · 独立单主机入站消息 reducer
+
+`WasmHost` 的单条 wire 消息 reducer 与缓存访问、Stage 投影挤在一起。把完整的 `receive_wire` 匹配和状态归并移至 `host/inbound.rs`，保留 `receive` 的绑定入口。消息种类、早退条件、revision 更新和代次过滤逐段原样搬移。没有抽取额外状态机，也没有调整消息处理顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `ec325e4fe0cd97a22190251ab867c6bd621825e3` | 1–18、133–191、184–494 | 模块接线、绑定入口和原 reducer |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `3fb82ae74db6f75c7c796ebee2b1015a61bf35de` | 1–315 | 完整搬移后的 reducer |
+| `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 同级 Stage 投影依赖 |
+
+主机文件由 1,100 行降至 789 行，入站模块 315 行，既有投影模块 239 行。Wasm 六项回归、包级严格 Clippy、格式检查和 wasm32 发布构建通过。

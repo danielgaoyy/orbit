@@ -2689,3 +2689,15 @@ PR #295 首轮 CI 在读取 interrupt_seen 时得到空串，预期为 1001。�
 | `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part4.rs` | `aa6ac96b75f04363f4f1a3543876c5209b5ec0ef` | 1437–1447 | 既有保存模式 |
 
 05d06eab 的 Linux 四线程整仓测试 2,004 通过、10 忽略（排除嵌套进程重复统计），临时目录 doctor 通过。CI 49690865938 中 Daemon 725 通过、1 失败、1 忽略。修复后同一时序下目标从不存在变为完整的 1001，R36 连续四次通过，Daemon Clippy 和整仓格式检查通过。新增第 24 个 Rust 文件变更，测试净增改为 641 行，运行时仍减少 59 行。待复验远端 CI。
+
+## 编排存储模块复验 · R19 模拟进程读取缓冲行
+
+CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限。把初始化帧和权限场景的提示帧放进同一次管道写入，旧夹具只回复了初始化帧。Python 的文本缓冲区可以预读下一行，文件描述符此时没有新数据。读取线程改用标准输入迭代器，仍按原队列顺序交付，并保留 EOF 信号。远端日志没有记录原始输入分组，不能确认是完全相同的时序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `26fb66fe418336549291e7669dcd6617e74bfb3c` | 1350–1810、2050–2255 | 会话夹具、等待权限、重启与恢复断言 |
+| `crates/orbit-daemon/src/manager/tests/fast_mode_orchestrator_tests/part2.rs` | `48ad47ffd826c7a262a34751968db668771c6d96` | 1393–1420 | 读取缓冲行及 EOF 信号 |
+| `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 268–302、377–392 | 权限事件分发与落库入口 |
+
+同一管道复现连续 5 次收到初始化回复和编号 9001 的权限请求。原 R19 完整用例连续两次通过，Daemon 全目标 Clippy 及整仓格式检查通过。运行时代码、超时和断言均未改，等待新一轮 CI。

@@ -1393,7 +1393,7 @@ async fn r19_01_through_r19_04_missing_frame_recovery_alive_busy_perm_legacy_rep
     let peer_script = home_dir.join("r19_acp_peer.py");
     std::fs::write(
         &peer_script,
-        r#"import json, os, pathlib, queue, select, sys, threading, time
+        r#"import json, os, pathlib, queue, sys, threading, time
 
 ctrl = pathlib.Path(sys.argv[1])
 ctrl.mkdir(parents=True, exist_ok=True)
@@ -1410,15 +1410,10 @@ def emit(obj):
         sys.stdout.flush()
 
 def reader_loop():
-    while True:
-        r, _, _ = select.select([sys.stdin], [], [], 0.02)
-        if not r:
-            continue
-        raw = sys.stdin.readline()
-        if not raw:
-            in_q.put(None)
-            return
+    # Drain Python's buffered input even when several lines arrive in one write.
+    for raw in sys.stdin:
         in_q.put(raw)
+    in_q.put(None)
 
 threading.Thread(target=reader_loop, daemon=True).start()
 

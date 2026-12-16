@@ -3099,7 +3099,7 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 
 ## 接手批次一百五十九 · 将 Wasm 主机副本测试移出实现文件
 
-`host.rs` 余下的 420 行是六个 Wasm 主机副本测试，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
+`host.rs` 余下的 420 行包含五个 Wasm 主机副本测试及其夹具，和绑定方法、状态字段放在同一文件。将整个测试模块移到 `host/tests.rs`，只在父模块保留 `#[cfg(test)] mod tests;`。逐段对照旧模块，除去外层模块和缩进后测试主体一致，测试名称、断言和数据均未改变。
 
 | 文件 | Blob | 实读行 | 审阅范围 |
 | --- | --- | --- | --- |
@@ -3108,3 +3108,90 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 | `crates/orbit-client-wasm/src/host/tests.rs` | `466e6ee3bb1297a2f89687276d664278cf51152a` | 1–420 | 新文件完整测试主体，与原模块逐段对照 |
 
 Wasm crate 六项测试通过，全目标严格 Clippy、格式检查、wasm32 发布构建及 diff 检查通过。`host.rs` 从 626 行减至 206 行，测试逻辑独立为 420 行文件。
+
+## 接手批次一百六十 · 独立原生时间线读取方法
+
+将 Core 的时间线全量视图、增量读取和工具调用 diff 移至 `stage_cache/timeline.rs`。读取按主机访问缓存，在写锁内取得事件快照并消费回退标志，释放主机锁后渲染；工具 diff 在锁外解析，未命中时读取本机副本。三种读取方法的实现逐字节一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0ff2ca81c0af612003cb0bbbf8e8518143daf1cd` | 236–343、345–675、740–850、923–1100、1234–1450 | 副本加载、快照与投影、增量窗口、原时间线读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `dbb3bd902a43521fc995cff1a83fc7268e5b8036` | 1–7、1100–1234 | 模块声明和缓存提交顺序 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `8fa34a3ce50acb2f6ca1df34f4381d1ad09730ab` | 1–222 | 三种读取方法 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式与 diff 检查通过。`stage_cache.rs` 从 1,450 行降为 1,234 行，新增的 222 行模块承载时间线读取。
+
+## 上游增量 · Windows 受管启动与私有目录权限
+
+`12550d5e` 修复了 v0.15.33 Windows 发布冒烟测试中 `orbit daemon up` 等待健康检查超时的问题。安装和启动流程现在批量检查私有文件与目录的权限，移除了阻塞服务接收健康检查请求的重复工作。启动继续读取已有身份，SQLite 在打开数据库前检查父目录与已有文件，在 WAL 初始化后检查随数据库生成的文件。检查服务健康的等待上限从 8 秒增至 20 秒。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-cli/src/cli/daemon_cmd.rs` | `cc20bd13386a6504a4ea7853154b612179c65bf0` | 222 | 前台启动及退出衔接 |
+| `crates/orbit-cli/src/service.rs` | `4087537ca39f3f42efa48b141e5d49505876c487` | 435 | 受管服务健康检查等待时间 |
+| `crates/orbit-cli/src/service/windows.rs` | `d277f0d990e4310727f4e532ba535eab8ad4e826` | 765–767、1426–1428、1551、1576–1632 | 安装和迁移按目录深度处理权限 |
+| `crates/orbit-client-core/src/windows_acl.rs` | `094e92ae6896512fd5efdb22f23d412bf4be036c` | 75–90、101–113、132–241、255、258、260、263–267、360–375、397–398、400–401、453–515 | Windows 客户端私有路径批处理与回归覆盖 |
+| `crates/orbit-daemon/src/mcp.rs` | `c485bdef485f979c2dc6cb0d5ef0280e456138b2` | 180–277 | MCP 凭据读取、初始化与并发收敛 |
+| `crates/orbit-daemon/src/server/auth.rs` | `f727e5ca0e88dca877394d52abefffe3bd21e54d` | 58–68、93–96、138–156、162 | 配对凭据初始化和复用 |
+| `crates/orbit-daemon/src/server/runtime.rs` | `808f50947980ffa3d70663c8932e2b7b831c896d` | 47–49、115、120–123、380–458、567–655、1807–2170 | 启动与配置写入顺序、身份并发初始化、健康检查测试 |
+| `crates/orbit-relay/src/lib.rs` | `180d37abf76ce3e45a4692569e9e895d810e2be4` | 1176 | 保持 Relay 单路径输入 |
+| `crates/orbit-shim/src/lib.rs` | `1bc070f1a9a05d47166c89ae7ef718ea47cbf0a9` | 47–49 | 批量权限 API 导出 |
+| `crates/orbit-shim/src/private.rs` | `cd38473bdc4b6d97e691457831ba1b28a60a82cd` | 60–152、197–311、464–723 | 平台调用、路径编码、执行结果及测试 |
+| `crates/orbit-shim/src/private_acl.ps1` | `95da0972be18346cfb50bbbd9e5de78113c89e93` | 1–129 | 单路径和批量入口、每条路径应用权限的顺序 |
+| `crates/orbit-store/src/lib.rs` | `555530fb8ae6e0f4872bb8453305c76c34fa37dd` | 89–94、303–304、309–312、314–317、320–323、402–503 | 打开数据库时的权限处理及重开回归 |
+| `crates/orbit-store/src/migrations.rs` | `5b5529c08930ed8419a75134b70c229399d7d121` | 175–190、192–208、210–229、233–238、240、243–247 | 父目录、数据库文件与 WAL 等伴随文件的顺序 |
+| `scripts/check-windows-guards.mjs` | `355fe4e977d021faeb887e36be8f064c0de2a409` | 706–720、907–922 | PowerShell 调用约束及脚本自检 |
+
+本地 Windows 规则检查通过。上游 PR #296 的 13 项 CI 全部通过，包含 Windows Rust 测试与 Tauri 构建。此处沿用上游 CI 结果，Windows 设备上的启动耗时尚未实测。
+
+## 接手批次一百六十一 · 归拢打开会话时的本地历史读取
+
+将本地 SQLite 时间线尾部、历史页标记、大纲、全量记录及缓存预加载移至原生时间线模块。打开会话时先在主机锁外查询并合并历史，再加锁检查实时事件是否已建立缓存。按主机查询和旧数据的回退规则沿用现有实现。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `dbb3bd902a43521fc995cff1a83fc7268e5b8036` | 1–346 | 缓存判断、事件类型及本地历史读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `1637d3ae073af29a32775088bc3a79b50ad8dcf1` | 1–123 | 模块入口与五个搬移的方法 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。对照脚本确认实现只改动模块位置和两处方法可见性。Web 生产构建及在线、离线冒烟测试通过，缓存 102 项资源，打包后的 Wasm 为 12,958,092 字节。
+
+## 接手批次一百六十二 · 独立打开较早历史时的 Stage 回合构建
+
+从 Stage 缓存刷新中拆出全量回合构建。向上翻页时依旧检查已渲染的历史尾段和回合边界，条件满足时复用已有回合。否则沿用完整投影。主机锁外的调用位置、回合索引和缓存发布顺序保持一致。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `0d13efada16ce9b6803f20a46a2febd56ce72106` | 237–1125 | 输入快照、全量与增量构建、缓存发布 |
+| `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `49f7d2d7bcf3a38c7a93271cffd4db7064e30793` | 1–82 | 回合投影和已加载尾段复用 |
+
+Core 四线程测试通过 406 项，忽略 1 项。已有回归覆盖向前分页、回合索引、历史尾段复用和并发实时更新。包级全目标严格 Clippy、格式及 diff 检查通过。
+
+## 接手批次一百六十三 · 归拢实时更新后的 Stage 回合计算
+
+将增量回合计算移入 Stage 回合投影模块。实时事件到达后，模块从变化的事件定位受影响的回合，重建所需的历史段，然后将变更起点交给原有的增量历史记录。完整投影和增量投影现在可以在同一个文件里对照。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `17797e36c351dc28af80ccf91fae0b7dbd3a571b` | 741–867、939–946 | 增量渲染、回合更新和变更起点 |
+| `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `e277f06708108d1786c63c8d10d0f5c6d4c3c4d3` | 83–176 | 从受影响回合重建尾段 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。
+
+## 接手批次一百六十四 · 统一 Stage 附加数据的变更判断
+
+Stage 全量重建与增量刷新共用一次比较实现，判断待审批项、待回答问题、计划审批、会话改动和大纲等信息是否需要重新发送。沿用现有字段比较与版本更新顺序。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `09ea9171055046f7baeeba72e6d20773332bc9e8` | 40–111、645–710、775–866 | 原比较逻辑与两个调用路径 |
+| `crates/orbit-client-core/src/app_core/stage_cache/auxiliary.rs` | `c4701c01adc5e4eebed75735c76e1f05e7a9b2b1` | 1–90 | 附加数据比较 |
+
+Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和未变更两条路径。包级全目标严格 Clippy、格式及 diff 检查通过。原生 Stage 缓存入口经本轮整理后由 1,450 行缩至 896 行。
+
+## 原生 Stage 缓存 · 行为对照
+
+在 Rust 1.100.1 下以同一份历史数据和事件录制运行 `d559a4a4` 与 `ae01ce31`。覆盖首次打开会话、实时消息更新、历史视窗和向前翻页。两边各 2,760 条 JSON，共 19,709,575 字节。逐字节比较一致，SHA-256 均为 `9489763f8f97946753008bc904e962c29234a5536d31c33c3e27c111235f11c1`。证据保存在 `/tmp/slim-orbit-evidence/stage-native-{baseline,candidate}.json`，复用第二批的 `probe.rs`。本轮对照验证的是输出行为，设备上的性能与能耗测量仍待验收。
+
+## Web 历史恢复合入
+
+[PR #301](https://github.com/danielgaoyy/orbit/pull/301) 于 2026 年 12 月 16 日合入 `main`，提交 `38e06947`。六项必需检查、Windows Rust 与 Tauri 打包通过。合入树与评审分支 `d559a4a4` 一致。原生 Stage 提交接到该合入点后逐文件对照，与原分支 `ccbe06b5` 内容一致。

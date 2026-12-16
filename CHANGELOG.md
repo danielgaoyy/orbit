@@ -10,6 +10,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.35] - 2026-12-16
+
+### Added
+- Update an installed Hermes CLI alongside other agents in Settings → Agents or with `orbit harness update`. Use `orbit harness update hermes` to update Hermes alone ([#302](https://github.com/danielgaoyy/orbit/pull/302)).
+- Sign in to Hermes from Personal Agent settings or the conversation model picker. Choose ChatGPT/Codex or Nous Portal in a browser, or enter an OpenRouter, OpenAI, Anthropic or DeepSeek API key. Choose a model to switch providers in an idle session ([#302](https://github.com/danielgaoyy/orbit/pull/302)).
+- When an Orbit upgrade is available, use the top-right arrow to update this computer. With multiple hosts, the menu also offers a fleet update that upgrades reachable remote hosts before relaunching Desktop ([#302](https://github.com/danielgaoyy/orbit/pull/302)).
+
+### Fixed
+- Recover subagent history across pages, reconnects and hosts, and keep completed interactive subagents visible in Overview ([#298](https://github.com/danielgaoyy/orbit/pull/298), [#300](https://github.com/danielgaoyy/orbit/pull/300)).
+- Restore Web conversation history after a remote rewind ([#301](https://github.com/danielgaoyy/orbit/pull/301)).
+
+---
+
 ## [0.15.34] - 2026-12-16
 
 *(Supersedes unpublished `v0.15.30`–`v0.15.33` tags after `windows-release-smoke` Phase 2 caught ~21 sequential Windows PowerShell 5.1 ACL cold starts and a blocking shutdown-future ACL call exceeding the 8-second Windows daemon health-check window.)*
@@ -253,7 +266,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Earlier releases (`v0.1.0` – `v0.15.3`) are listed with full auto-generated notes on [GitHub Releases](https://github.com/danielgaoyy/orbit/releases).
 
-[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.16...HEAD
+[Unreleased]: https://github.com/danielgaoyy/orbit/compare/v0.15.35...HEAD
+[0.15.35]: https://github.com/danielgaoyy/orbit/compare/v0.15.34...v0.15.35
 [0.15.16]: https://github.com/danielgaoyy/orbit/compare/v0.15.15...v0.15.16
 [0.15.15]: https://github.com/danielgaoyy/orbit/compare/v0.15.14...v0.15.15
 [0.15.14]: https://github.com/danielgaoyy/orbit/compare/v0.15.13...v0.15.14

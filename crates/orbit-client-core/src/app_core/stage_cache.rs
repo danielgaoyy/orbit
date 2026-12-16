@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod auxiliary;
+mod timeline;
+mod turns;
 mod views;
 
 pub(super) fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) {
@@ -33,78 +36,6 @@ pub(super) fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) 
         }
         _ => (0, 0, 0),
     }
-}
-
-pub(super) fn pending_gate_items_equal(a: &[TimelineItemView], b: &[TimelineItemView]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.is_empty() {
-        return true;
-    }
-    a.iter().zip(b.iter()).all(|(lhs, rhs)| match (lhs, rhs) {
-        (
-            TimelineItemView::PermissionRequest {
-                seq: s1,
-                request_id: r1,
-                title: t1,
-                allowed_decisions: d1,
-                resolved_decision: res1,
-                guardian_assessment: g1,
-                diff_files: df1,
-                ..
-            },
-            TimelineItemView::PermissionRequest {
-                seq: s2,
-                request_id: r2,
-                title: t2,
-                allowed_decisions: d2,
-                resolved_decision: res2,
-                guardian_assessment: g2,
-                diff_files: df2,
-                ..
-            },
-        ) => {
-            s1 == s2
-                && r1 == r2
-                && t1 == t2
-                && d1 == d2
-                && res1 == res2
-                && g1.as_ref().map(|g| {
-                    (
-                        g.risk_level,
-                        g.confidence.to_bits(),
-                        g.decision,
-                        g.reason.as_str(),
-                    )
-                }) == g2.as_ref().map(|g| {
-                    (
-                        g.risk_level,
-                        g.confidence.to_bits(),
-                        g.decision,
-                        g.reason.as_str(),
-                    )
-                })
-                && df1 == df2
-        }
-        (
-            TimelineItemView::QuestionRequest {
-                seq: s1,
-                request_id: r1,
-                questions: q1,
-                resolved_answers: res1,
-                ..
-            },
-            TimelineItemView::QuestionRequest {
-                seq: s2,
-                request_id: r2,
-                questions: q2,
-                resolved_answers: res2,
-                ..
-            },
-        ) => s1 == s2 && r1 == r2 && q1.len() == q2.len() && res1 == res2,
-        _ => false,
-    })
 }
 
 pub(super) fn contains_ascii_case_insensitive_str(haystack: &str, needle: &str) -> bool {
@@ -233,115 +164,6 @@ pub(super) fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummar
 }
 
 impl OrbitAppCore {
-    fn replica_timeline_tail_for_host(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-        limit: usize,
-    ) -> Result<(Vec<TimelineEvent>, bool), orbit_store::StoreError> {
-        let (evs, has_older) = self
-            .store
-            .fetch_replica_timeline_tail_for_host(host_id, agent_id, limit)?;
-        if !evs.is_empty() || host_id.is_empty() {
-            Ok((evs, has_older))
-        } else {
-            // Fallback ONLY for legacy un-attributed rows (`host_id = ""`), never another host.
-            self.store
-                .fetch_replica_timeline_tail_for_host("", agent_id, limit)
-        }
-    }
-
-    pub(super) fn replica_has_older_for_host(&self, host_id: &str, agent_id: &str) -> bool {
-        if self
-            .store
-            .get_replica_has_older_for_host(host_id, agent_id)
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        !host_id.is_empty()
-            && self
-                .store
-                .get_replica_has_older_for_host("", agent_id)
-                .unwrap_or(false)
-    }
-
-    fn replica_outline_prompts_for_host(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-    ) -> Option<Vec<TimelineOutlinePrompt>> {
-        let scoped = self
-            .store
-            .fetch_replica_outline_prompts_for_host(host_id, agent_id)
-            .ok()?;
-        if !scoped.is_empty() || host_id.is_empty() {
-            Some(scoped)
-        } else {
-            self.store
-                .fetch_replica_outline_prompts_for_host("", agent_id)
-                .ok()
-        }
-    }
-
-    fn replica_timeline_all_for_host(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-    ) -> Result<Vec<TimelineEvent>, orbit_store::StoreError> {
-        let evs = self
-            .store
-            .fetch_replica_timeline_all_for_host(host_id, agent_id)?;
-        if !evs.is_empty() || host_id.is_empty() {
-            Ok(evs)
-        } else {
-            self.store.fetch_replica_timeline_all_for_host("", agent_id)
-        }
-    }
-
-    pub(super) fn prehydrate_timeline_outside_lock(&self, host_id: &str, agent_id: &str) {
-        if agent_id.starts_with("opt_") {
-            return;
-        }
-        let already_loaded = self.hosts.read().ok().is_none_or(|guard| {
-            guard
-                .get(host_id)
-                .is_none_or(|h| h.timelines.contains_key(agent_id))
-        });
-        if already_loaded {
-            return;
-        }
-        let Ok((cached, local_has_older)) =
-            self.replica_timeline_tail_for_host(host_id, agent_id, 300)
-        else {
-            return;
-        };
-        if cached.is_empty() {
-            return;
-        }
-        let remote_has_older = self.replica_has_older_for_host(host_id, agent_id);
-        let replica_outline = self.replica_outline_prompts_for_host(host_id, agent_id);
-        let mut coalesced = Vec::with_capacity(cached.len());
-        for ev in cached {
-            coalesce_or_push_timeline(&mut coalesced, ev);
-        }
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(host_state) = guard.get_mut(host_id)
-            && !host_state.timelines.contains_key(agent_id)
-        {
-            if let Some(ref outline) = replica_outline {
-                host_state.merge_outline_prompts(agent_id, outline);
-            }
-            host_state
-                .timelines
-                .insert(agent_id.to_string(), coalesced.into());
-            host_state
-                .timeline_has_older
-                .insert(agent_id.to_string(), local_has_older || remote_has_older);
-            host_state.mark_stage_dirty(agent_id, 0, true);
-        }
-    }
-
     pub(super) fn ensure_stage_fresh_and_read<R>(
         &self,
         host_id: &str,
@@ -753,87 +575,12 @@ impl OrbitAppCore {
                     }
                 }
 
-                // Incremental head-prepend turn reuse: when older history events were prepended
-                // onto an unchanged suffix, only re-project the newly prepended prefix + Turn 0
-                // boundary and reuse `prev.turns[1..]` via O(1) `Arc::clone` (normalizing
-                // `turn_index` lazily on the sliced views returned to callers).
-                let (next_turns, next_turn_item_starts): (Vec<Arc<StageTurnView>>, Vec<usize>) =
-                    if !split_finish_reports
-                        && let Some((_, prev)) = suffix_reuse_prefix
-                        && prev.turns.len() > 1
-                        && prev.turn_item_starts.len() == prev.turns.len()
-                        && items.len() >= prev.items.len()
-                        && prev.turns[1..]
-                            .iter()
-                            .all(|t| !t.key.starts_with("turn-init-idx-"))
-                    {
-                        let prefix_items = items.len() - prev.items.len();
-                        let old_t1_start = prev.turn_item_starts[1];
-                        let boundary_item_end = prefix_items + old_t1_start;
-                        let suffix_items_match = boundary_item_end <= items.len()
-                            && items[boundary_item_end..]
-                                .iter()
-                                .zip(prev.items[old_t1_start..].iter())
-                                .all(|(a, b)| Arc::ptr_eq(a, b));
-                        let prefix_turn_ids: HashSet<&str> = items[..boundary_item_end]
-                            .iter()
-                            .filter_map(|it| it.turn_id())
-                            .collect();
-                        let no_cross_turn_id = suffix_items_match
-                            && (prefix_turn_ids.is_empty()
-                                || !items[boundary_item_end..].iter().any(|it| {
-                                    it.turn_id()
-                                        .is_some_and(|tid| prefix_turn_ids.contains(tid))
-                                }));
-                        if no_cross_turn_id {
-                            let head_sliced = stage::process_timeline_turns_slice_borrowed(
-                                &items[..boundary_item_end],
-                                0,
-                                0,
-                                cwd,
-                                false,
-                            );
-                            let mut merged_turns = Vec::with_capacity(
-                                head_sliced.turns.len() + prev.turns.len().saturating_sub(1),
-                            );
-                            merged_turns.extend(head_sliced.turns.into_iter().map(Arc::new));
-                            merged_turns.extend(prev.turns[1..].iter().cloned());
-
-                            let mut merged_starts = Vec::with_capacity(
-                                head_sliced.turn_item_starts.len()
-                                    + prev.turn_item_starts.len().saturating_sub(1),
-                            );
-                            merged_starts.extend(head_sliced.turn_item_starts);
-                            merged_starts.extend(
-                                prev.turn_item_starts[1..].iter().map(|&s| s + prefix_items),
-                            );
-                            (merged_turns, merged_starts)
-                        } else {
-                            let sliced = stage::process_timeline_turns_slice_borrowed(
-                                &items,
-                                0,
-                                0,
-                                cwd,
-                                split_finish_reports,
-                            );
-                            (
-                                sliced.turns.into_iter().map(Arc::new).collect(),
-                                sliced.turn_item_starts,
-                            )
-                        }
-                    } else {
-                        let sliced = stage::process_timeline_turns_slice_borrowed(
-                            &items,
-                            0,
-                            0,
-                            cwd,
-                            split_finish_reports,
-                        );
-                        (
-                            sliced.turns.into_iter().map(Arc::new).collect(),
-                            sliced.turn_item_starts,
-                        )
-                    };
+                let (next_turns, next_turn_item_starts) = turns::project_rebuilt_turns(
+                    &items,
+                    suffix_reuse_prefix,
+                    cwd,
+                    split_finish_reports,
+                );
                 let (
                     pending_permissions,
                     pending_questions,
@@ -856,15 +603,14 @@ impl OrbitAppCore {
                 insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(&items));
                 let next_aux_rev = match prev_cached.as_deref() {
                     Some(prev) => {
-                        let aux_changed = !pending_gate_items_equal(
-                            &prev.pending_permissions,
+                        let aux_changed = auxiliary::auxiliary_changed(
+                            prev,
                             &pending_permissions,
-                        ) || !pending_gate_items_equal(
-                            &prev.pending_questions,
                             &pending_questions,
-                        ) || *prev.pending_plan_approval != pending_plan_approval
-                            || *prev.session_turn_diffs != session_turn_diffs
-                            || *prev.insights != insights;
+                            &pending_plan_approval,
+                            &session_turn_diffs,
+                            &insights,
+                        );
                         if aux_changed {
                             prev_aux_rev.saturating_add(1).max(1)
                         } else {
@@ -964,94 +710,12 @@ impl OrbitAppCore {
                         }
                     }
 
-                    replace_from_turn_idx = if cached.turn_item_starts.is_empty() {
-                        0
-                    } else {
-                        cached
-                            .turn_item_starts
-                            .partition_point(|&start| start <= base_item_idx)
-                            .saturating_sub(1)
-                    };
-                    while replace_from_turn_idx > 0
-                        && cached.turn_item_starts[replace_from_turn_idx]
-                            == cached.turn_item_starts[replace_from_turn_idx - 1]
-                    {
-                        replace_from_turn_idx -= 1;
-                    }
-                    // Fixpoint widening (R8-02 / R9-02): scan the ENTIRE replay range
-                    // `cached.items[start_item_idx..]` (not just newly appended `base_item_idx..`)
-                    // until fixed point so any item in the replayed suffix whose authoritative
-                    // `turn_id` belongs to an earlier preserved turn pulls `replace_from_turn_idx`
-                    // back to that turn, keeping incremental projection identical to cold replay.
-                    let stage_turn_matches_id = |t: &stage::StageTurnView, tid: &str| -> bool {
-                        if t.user_prompt.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
-                            || t.agent_message.as_ref().and_then(TimelineItemView::turn_id)
-                                == Some(tid)
-                            || t.terminal_reply
-                                .as_ref()
-                                .and_then(TimelineItemView::turn_id)
-                                == Some(tid)
-                            || t.last_assistant_reply
-                                .as_ref()
-                                .and_then(TimelineItemView::turn_id)
-                                == Some(tid)
-                            || t.folded_steps.iter().any(|it| it.turn_id() == Some(tid))
-                            || t.notices.iter().any(|it| it.turn_id() == Some(tid))
-                        {
-                            return true;
-                        }
-                        t.live_segments.iter().any(|seg| match seg {
-                            stage::TurnLiveSegmentView::StepGroup { items, .. } => {
-                                items.iter().any(|it| it.turn_id() == Some(tid))
-                            }
-                            stage::TurnLiveSegmentView::AssistantMessage { item, .. }
-                            | stage::TurnLiveSegmentView::AgentMessage { item, .. }
-                            | stage::TurnLiveSegmentView::Notice { item, .. } => {
-                                item.turn_id() == Some(tid)
-                            }
-                            stage::TurnLiveSegmentView::Compaction { .. }
-                            | stage::TurnLiveSegmentView::Wakeup { .. } => false,
-                        })
-                    };
-                    let start_item_idx = loop {
-                        while replace_from_turn_idx > 0
-                            && cached.turn_item_starts[replace_from_turn_idx]
-                                == cached.turn_item_starts[replace_from_turn_idx - 1]
-                        {
-                            replace_from_turn_idx -= 1;
-                        }
-                        let candidate_start = if replace_from_turn_idx == 0 {
-                            0
-                        } else {
-                            cached.turn_item_starts[replace_from_turn_idx]
-                        };
-                        let mut widened = replace_from_turn_idx;
-                        for item in &cached.items[candidate_start..] {
-                            if let Some(tid) = item.turn_id()
-                                && let Some(earlier_idx) = cached.turns[..widened]
-                                    .iter()
-                                    .rposition(|t| stage_turn_matches_id(t.as_ref(), tid))
-                            {
-                                widened = earlier_idx;
-                            }
-                        }
-                        if widened == replace_from_turn_idx {
-                            break candidate_start;
-                        }
-                        replace_from_turn_idx = widened;
-                    };
-                    cached.turns.truncate(replace_from_turn_idx);
-                    cached.turn_item_starts.truncate(replace_from_turn_idx);
-
-                    let sliced = stage::process_timeline_turns_slice_borrowed(
-                        &cached.items,
-                        start_item_idx,
-                        replace_from_turn_idx as u32,
+                    replace_from_turn_idx = turns::reproject_changed_turns(
+                        &mut cached,
+                        base_item_idx,
                         cwd,
                         split_finish_reports,
                     );
-                    cached.turns.extend(sliced.turns.into_iter().map(Arc::new));
-                    cached.turn_item_starts.extend(sliced.turn_item_starts);
                 }
 
                 if dirty_state.aux_dirty {
@@ -1082,15 +746,14 @@ impl OrbitAppCore {
                     insights.prune_outline_seqs(&stage::collect_hidden_agent_message_seqs(
                         &cached.items,
                     ));
-                    let aux_changed = !pending_gate_items_equal(
-                        &cached.pending_permissions,
+                    let aux_changed = auxiliary::auxiliary_changed(
+                        &cached,
                         &pending_permissions,
-                    ) || !pending_gate_items_equal(
-                        &cached.pending_questions,
                         &pending_questions,
-                    ) || *cached.pending_plan_approval != pending_plan_approval
-                        || *cached.session_turn_diffs != session_turn_diffs
-                        || *cached.insights != insights;
+                        &pending_plan_approval,
+                        &session_turn_diffs,
+                        &insights,
+                    );
                     if aux_changed {
                         cached.pending_permissions = Arc::new(pending_permissions);
                         cached.pending_questions = Arc::new(pending_questions);
@@ -1241,227 +904,5 @@ impl OrbitAppCore {
             Some((latest_card, stage)) => reader(latest_card.as_ref(), Some(stage.as_ref())),
             None => reader(None, None),
         }
-    }
-
-    pub fn agent_timeline(&self, host_id: &str, agent_id: &str) -> AgentTimelineView {
-        let delta = self.agent_timeline_delta(host_id, agent_id, 0);
-        AgentTimelineView {
-            revision: delta.revision,
-            host_id: delta.host_id,
-            agent: delta.agent,
-            items: delta.upserted_items,
-        }
-    }
-
-    pub fn agent_timeline_delta(
-        &self,
-        host_id: &str,
-        agent_id: &str,
-        since_seq: u64,
-    ) -> AgentTimelineDeltaView {
-        let rev = self.revision.load(Ordering::SeqCst);
-        // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
-        self.prehydrate_timeline_outside_lock(host_id, agent_id);
-        let Ok(mut guard) = self.hosts.write() else {
-            return AgentTimelineDeltaView {
-                revision: rev,
-                host_id: host_id.to_string(),
-                agent: None,
-                latest_seq: since_seq,
-                upserted_items: Vec::new(),
-                resolved_permissions: HashMap::new(),
-                resolved_questions: HashMap::new(),
-                reset: false,
-            };
-        };
-        let has_running_subagents = agent_has_running_subagents(&guard, host_id, agent_id);
-        let Some(host_state) = guard.get_mut(host_id) else {
-            return AgentTimelineDeltaView {
-                revision: rev,
-                host_id: host_id.to_string(),
-                agent: None,
-                latest_seq: since_seq,
-                upserted_items: Vec::new(),
-                resolved_permissions: HashMap::new(),
-                resolved_questions: HashMap::new(),
-                reset: false,
-            };
-        };
-
-        let agent_card = {
-            let prefs_guard = self.thread_prefs.read().ok();
-            let has_armed_cond = collect_agents_with_armed_timers(host_state).contains(agent_id);
-            let has_active_goal = collect_agents_with_active_goals(host_state).contains(agent_id);
-            host_state.agents.get(agent_id).map(|a| {
-                let pref = prefs_guard
-                    .as_ref()
-                    .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
-                let mut card = agent_to_card_view_with_async_state(
-                    a,
-                    pref,
-                    has_running_subagents,
-                    has_armed_cond,
-                    has_active_goal,
-                );
-                annotate_agent_card_queue_state(&mut card, host_state);
-                card
-            })
-        };
-        let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
-        let agent_message_context = stage::AgentMessageRenderContext::from_summary_iter(
-            host_state.agents.get(agent_id),
-            host_state.agents.values(),
-        );
-        let timeline = host_state.timelines.get(agent_id);
-        let events = timeline
-            .map(|timeline| timeline.events.clone())
-            .unwrap_or_default();
-        let actual_max_seq = timeline.map_or(0, |timeline| timeline.max_seq);
-        let was_rewound = host_state.rewound_agents.remove(agent_id);
-        let needs_reset = was_rewound || (since_seq > 0 && actual_max_seq < since_seq);
-        let effective_since_seq = if needs_reset { 0 } else { since_seq };
-
-        let mut all_resolved_perms: HashMap<String, String> = HashMap::new();
-        let mut all_resolved_questions: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-        let mut delta_resolved_perms: HashMap<String, String> = HashMap::new();
-        let mut delta_resolved_questions: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-        let mut delivery_updates = collect_delivery_updates(&events);
-        let mut touched_delivery_ids: HashSet<String> = HashSet::new();
-        let mut latest_seq = if needs_reset {
-            actual_max_seq
-        } else {
-            since_seq
-        };
-        for ev in &events {
-            if ev.seq > latest_seq {
-                latest_seq = ev.seq;
-            }
-            match &ev.payload {
-                TimelinePayload::PermissionResolved {
-                    request_id,
-                    decision,
-                } => {
-                    all_resolved_perms.insert(request_id.clone(), decision.clone());
-                    if effective_since_seq == 0 || ev.seq > effective_since_seq {
-                        delta_resolved_perms.insert(request_id.clone(), decision.clone());
-                    }
-                }
-                TimelinePayload::QuestionResolved {
-                    request_id,
-                    answers,
-                } => {
-                    all_resolved_questions.insert(request_id.clone(), answers.clone());
-                    if effective_since_seq == 0 || ev.seq > effective_since_seq {
-                        delta_resolved_questions.insert(request_id.clone(), answers.clone());
-                    }
-                }
-                TimelinePayload::AgentMessageDeliveryUpdated { message_id, .. }
-                    if effective_since_seq > 0 && ev.seq > effective_since_seq =>
-                {
-                    touched_delivery_ids.insert(message_id.clone());
-                }
-                _ => {}
-            }
-        }
-        let _ = &mut delivery_updates;
-
-        let mut upserted_items = Vec::new();
-        let highlight_floor = events.len().saturating_sub(48);
-        let markdown_caches = Arc::clone(&host_state.markdown_caches);
-        drop(guard);
-        {
-            let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
-            let StageMarkdownCaches { settled, streaming } = &mut *caches;
-            for (ev_idx, ev) in events.iter().enumerate() {
-                let is_local_notice =
-                    ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
-                let is_updated_prompt = matches!(
-                    &ev.payload,
-                    TimelinePayload::AgentMessage { message_id, .. }
-                    | TimelinePayload::UserPrompt { message_id, .. }
-                        if touched_delivery_ids.contains(message_id)
-                );
-                if effective_since_seq > 0
-                    && ev.seq <= effective_since_seq
-                    && !is_local_notice
-                    && !is_updated_prompt
-                {
-                    continue;
-                }
-                if let Some(item) = render_timeline_event_view_in_session(
-                    agent_id,
-                    agent_cwd.as_deref(),
-                    ev,
-                    &all_resolved_perms,
-                    &all_resolved_questions,
-                    &delivery_updates,
-                    ev_idx >= highlight_floor,
-                    settled,
-                    streaming,
-                    &agent_message_context,
-                ) {
-                    upserted_items.push(item);
-                }
-            }
-        }
-
-        AgentTimelineDeltaView {
-            revision: rev,
-            host_id: host_id.to_string(),
-            agent: agent_card,
-            latest_seq,
-            upserted_items,
-            resolved_permissions: delta_resolved_perms,
-            resolved_questions: delta_resolved_questions,
-            reset: needs_reset,
-        }
-    }
-
-    pub fn get_tool_call_diff(&self, host_id: &str, agent_id: &str, seq: u64) -> Vec<DiffFileView> {
-        // Snapshot the raw unified diff string and immediately release `self.hosts.read()`
-        // BEFORE running syntect + similar diff parsing or hitting SQLite!
-        let raw_diff_from_mem: Option<String> = self.hosts.read().ok().and_then(|guard| {
-            guard.get(host_id).and_then(|h| {
-                h.timelines.get(agent_id).and_then(|evs| {
-                    evs.iter().find_map(|ev| {
-                        if ev.seq != seq {
-                            return None;
-                        }
-                        if let TimelinePayload::ToolCall {
-                            detail: ToolCallDetail::FileEdit { unified_diff, .. },
-                            ..
-                        } = &ev.payload
-                        {
-                            unified_diff.clone()
-                        } else {
-                            None
-                        }
-                    })
-                })
-            })
-        });
-        if let Some(raw) = raw_diff_from_mem {
-            return parse_unified_diff(&raw);
-        }
-        if !agent_id.starts_with("opt_")
-            && let Ok(evs) = self.replica_timeline_all_for_host(host_id, agent_id)
-            && let Some(raw) = evs.into_iter().find_map(|ev| {
-                if ev.seq != seq {
-                    return None;
-                }
-                if let TimelinePayload::ToolCall {
-                    detail: ToolCallDetail::FileEdit { unified_diff, .. },
-                    ..
-                } = ev.payload
-                {
-                    unified_diff
-                } else {
-                    None
-                }
-            })
-        {
-            return parse_unified_diff(&raw);
-        }
-        Vec::new()
     }
 }

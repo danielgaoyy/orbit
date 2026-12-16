@@ -1,7 +1,9 @@
 use super::super::prompt_delivery::PendingDispatchRecovery;
 use super::super::spill_journal::UnfinalizedSentPrompt;
 use super::super::{ControlSettlementFence, LiveAgentEntry};
-use super::fast_mode_orchestrator_tests::{mk_spec, spawn_acking_mock_driver, test_orchestrator};
+#[cfg(unix)]
+use super::fast_mode_orchestrator_tests::mk_spec;
+use super::fast_mode_orchestrator_tests::{spawn_acking_mock_driver, test_orchestrator};
 use chrono::Utc;
 use orbit_protocol::{
     AgentStatus, AgentSummary, ProviderKind, SessionMode, WorkspaceSetupStatus, WorkspaceSummary,

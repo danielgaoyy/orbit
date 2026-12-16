@@ -529,6 +529,19 @@ async fn scenario_06_idle_runtime_cleanup_veto_and_transparent_resume() {
                     .ok()
                     .flatten()
                     .is_some()
+                && runtime
+                    .store
+                    .fetch_timeline_since(&agent.agent_id, 0, 50)
+                    .ok()
+                    .is_some_and(|(events, _)| {
+                        events.iter().any(|e| {
+                            matches!(
+                                &e.payload,
+                                TimelinePayload::AssistantMessage { text, .. }
+                                    if text.contains("initial-turn")
+                            )
+                        })
+                    })
         })
         .await
     );

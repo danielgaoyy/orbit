@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.15.34] - 2026-12-16
+
+*(Supersedes unpublished `v0.15.30`–`v0.15.33` tags after `windows-release-smoke` Phase 2 caught ~21 sequential Windows PowerShell 5.1 ACL cold starts and a blocking shutdown-future ACL call exceeding the 8-second Windows daemon health-check window.)*
+
+### Fixed
+- **Batched Windows Private ACL Hardening & Fast Daemon Startup**: extended `crates/orbit-shim/src/private_acl.ps1` with strict Windows PowerShell 5.1 JSON-array stdin batching (`ORBIT_ACL_PATHS_B64=stdin`, mutually exclusive with `ORBIT_ACL_PATH`, strict UTF-8 & Boolean `dir` validation, exact `PathBuf` deduplication, and 128-entry chunking) via shared `orbit_shim::harden_private_paths` and `orbit_client_core::windows_acl::restrict_paths`; updated `DaemonRuntime::bootstrap`, `OrbitStore::open` (preserving parent-before-create ACL ordering and unconditional post-open sidecar hardening), `secure_identity`, and `service_resources` (level-by-level BFS) to cut ~21 sequential `powershell.exe` cold starts down to ~2 batched invocations; eliminated the blocking `secure_identity` call inside `axum::serve`'s graceful-shutdown future; added exclusive `hard_link` initial publication for `host-keypair.json` and `mcp-token`; preserved atomic `0700` Unix directory creation; normalized `.local\bin\orbit.exe` path separators and raised the Windows `install_supervised` health-check timeout from 8s to 20s; added live Windows PowerShell 5.1 batch, permissive-parent/sidecar SQLite, concurrent bootstrap, `umask 0000` Unix, and timed daemon `/healthz` regression tests ([#296](https://github.com/danielgaoyy/orbit/pull/296)).
+
+---
+
 ## [0.15.33] - 2026-12-16
 
 *(Supersedes unpublished `v0.15.30`–`v0.15.32` tags after `windows-release-smoke` Phase 2 caught Windows reporting renamed backup filenames for live pre-upgrade `orbit.exe` processes during `orbit daemon up` handoff.)*

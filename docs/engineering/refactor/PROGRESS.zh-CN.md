@@ -3375,3 +3375,20 @@ Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
 | `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 205–252 | HarmonyOS 发送与排队参数 |
 
 四项发送用例与 Core 全目标严格 Clippy 通过，运行时代码净减 21 行。队列删除、立即发送与排序在下一批核对。
+
+## Composer 队列编辑与快照
+
+排队、删除、排序和入站确认放在 `prompt_queue.rs`。本地同步操作、等待确认的操作和主机快照共用排序函数，复用原队列容量，按创建时间追加等待确认期间收到的新消息。删除在原位置保留恢复信息。比较迁移前后的回执处理，失败时恢复原相对位置的逻辑逐字相同。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `c57df51e3e62a6aba2b1b898073e59942df92ab2` | 550–1360 | 队列操作与两种立即发送入口 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `42f96d4ae4c03f9f6b3400adc0efa39fe2682012` | 2306–2594 | 待答问题、快照、拒绝与回滚 |
+| `crates/orbit-client-core/src/app_core/prompt_queue.rs` | `4fb4739fa08eefa40fb2f2e5af160766289ae8a8` | 1–517 | 共享排序、乐观编辑与快照。后续回执处理按原文对照 |
+| `crates/orbit-client-core/src/app_core/inbound.rs` | `4ec1ba72e3ec4de956ac0350e5b592771ce3912c` | 2234–2258、2389–2413 | 收到回执后先更新队列再通知等待者 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b111ba691e0aad9ff7d58c59c2a8bdb701796bef` | 335–383、639–664、1292–1351 | 重连代际与断开后状态 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `81ee174254520efaab60476ba4c6891f033ec286` | 12228–12580 | 重连、并发新增和回滚 |
+| `crates/orbit-ffi-ohos/src/facade/composer.rs` | `cda0ec4d4500c6a3ff0e3166e82c04815807890e` | 254–306 | HarmonyOS 队列入口 |
+| `apps/desktop/src-tauri/src/commands/stage.rs` | `c3418aaa2c699dfca981d4c39c64b9a6ab9f07b3` | 263–299 | Desktop 删除队列消息 |
+
+按 queue、r5_02_full_channel 和 r6_03 筛选的 12 项测试通过，含排序被拒后保留新消息、删除被拒后原位恢复。Core 全目标严格 Clippy 通过。本批 Rust 净减 106 行。保留审批与提问的立即发送逻辑在下一批合并。

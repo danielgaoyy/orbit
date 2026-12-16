@@ -2701,3 +2701,30 @@ CI 49694232106 第二次执行中，R19-02 在重启前未观察到等待权限�
 | `crates/orbit-daemon/src/manager/ingest.rs` | `d4c6c58dfcb35ffa1148528ddf683a805264df96` | 268–302、377–392 | 权限事件分发与落库入口 |
 
 同一管道复现连续 5 次收到初始化回复和编号 9001 的权限请求。原 R19 完整用例连续两次通过，Daemon 全目标 Clippy 及整仓格式检查通过。运行时代码、超时和断言均未改，等待新一轮 CI。
+
+## 上游增量 · `8b1aec1d` 版本同步
+
+子代理时间线独立工作树以 `05d06eab` 为起点，在 `ee66ddc9` 无冲突合入 #294。已对照 v0.15.33 的版本声明、锁文件、各端回退值、Smoke 夹具和变更说明，版本同步检查通过。没有改动 #295 分支。
+
+### `e3eabb0e` → `8b1aec1d`
+
+| 文件 | 原 Blob · 实读行 | 新 Blob · 实读行 |
+| --- | --- | --- |
+| `CHANGELOG.md` | `d6262156f24919fa7442c0eb3b88a26de9597fa8` · — | `377377b285447697dcea422ba6142bb1eaac3543` · 13–21 |
+| `Cargo.lock` | `9ee4395b41c31ae3a353ad73c0b851e2d28e86c4` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 | `46e7ecfa4dac3aa5577091721c7c0eb763744c3e` · 3040、3077、3109、3122、3143、3200、3221、3236、3248、3269、3287、3304、3322、3342 |
+| `Cargo.toml` | `9513de9f5d1908c0678b9efcb98b44a79b2ea22b` · 24 | `862f750cec14fd288ee8d1adeabb98fb99bf3b23` · 24 |
+| `apps/android/app/build.gradle.kts` | `9185a3562cc842d2597768228d7c9ab51c10a835` · 49–50 | `4b670e288ee3e04f47583ce642ac57285c21df64` · 49–50 |
+| `apps/desktop/package-lock.json` | `725033e5e33467c973b56b1b4c52a70b3d1dae23` · 3、9 | `05629a12b603af1acb6f685e914a4b96d1688b37` · 3、9 |
+| `apps/desktop/package.json` | `2365905e8e70febdd6f6fdb5609ea8474f67cbb4` · 4 | `e1a1e1cd26e3ab876d1c37e94eb9c48686e0e41b` · 4 |
+| `apps/desktop/scripts/smoke-render.mjs` | `506f290d9cd8489a287142393ba65c8d54843519` · 60、223、225 | `93e2c5457fea7d62cb15cd6863e69690e05da4ab` · 60、223、225 |
+| `apps/desktop/src-tauri/Cargo.lock` | `c7c13b5d9a58e281df83da274333458a5ef288a3` · 3890、3922、3943、3979、3991、4012、4029、4047 | `5d2978c848beab177cddb63e2a2250e701076d23` · 3890、3922、3943、3979、3991、4012、4029、4047 |
+| `apps/desktop/src-tauri/Cargo.toml` | `44a8ab4193a4be059d39a073bd2067eeae779149` · 3 | `3af46d4e5c7f4c7452ace5b9cd5fed73def7f67b` · 3 |
+| `apps/desktop/src-tauri/tauri.conf.json` | `4dddc08cc62098b691be974c3b98ae62dfe082ee` · 4 | `d7f2cd8ddf4a16dc60da01d26114cebc50334c6d` · 4 |
+| `apps/desktop/src/components/settings/general-section.tsx` | `24a94d1982e0fcd1887387faa1e5dd855b393504` · 51 | `e33fa7e44c23eb046125432c1b494cfd02090f9d` · 51 |
+| `apps/desktop/src/lib/ipc/client.ts` | `e5a277ffbcfc2ed8654042348909acdf512bf36b` · 840 | `454e540d5116f6101eda22ae33188894aa6df3cf` · 840 |
+| `apps/docs/package-lock.json` | `59b9ed9044b54c4df5bab34124dcacf55f07f7f4` · 3、9 | `e97466d2a67d31e7b0017e0e4aa34436e776e956` · 3、9 |
+| `apps/docs/package.json` | `442bdac8f6693ae11727b1a2d1774cef6c0a7d79` · 4 | `92916edca65be9ca89990232c0f584583eb9aed7` · 4 |
+| `apps/docs/src/data/landing-copy.ts` | `18020722ebc56a2c3271d35383ade7e917265e86` · 3 | `594be9217019afc5f52dc028dfcc675aebf5b907` · 3 |
+| `apps/harmony/AppScope/app.json5` | `c5478321f0e9920603635d1c0fd25f7476457def` · 5–6 | `637e151309daae4efc7c73e4388aaf224d4ba843` · 5–6 |
+| `apps/ios/Sources/Store/OrbitIosStore.swift` | `c37d232b76d63a4ccafb73e4d67840ddcf585f73` · 10562 | `888c444698b3655310e4604d9facd81bfb3dd9cd` · 10562 |
+| `apps/ios/project.yml` | `9132a69440dab67dff95335276b4fd1a8153276c` · 13–14 | `1fb3dd29dd2f2ca0308035dadfa33eff76109efc` · 13–14 |

@@ -271,9 +271,12 @@ impl OrbitStore {
             labels.remove("orbit.pre_archive_attention");
         }
         let next_labels_json = serde_json::to_string(&labels)?;
+        // A retry may still need to close the runtime, but must keep the original attention.
         conn.execute(
             "UPDATE agents
-             SET archived_at = ?1, status_json = ?2, attention_state = 'none', labels_json = ?3, updated_at = ?1
+             SET archived_at = ?1, status_json = ?2, attention_state = 'none',
+                 labels_json = CASE WHEN archived_at IS NULL THEN ?3 ELSE labels_json END,
+                 updated_at = ?1
              WHERE agent_id = ?4",
             params![now, normalized_status, next_labels_json, agent_id],
         )?;
@@ -312,7 +315,8 @@ impl OrbitStore {
             .unwrap_or_else(|| "none".to_string());
         let next_labels_json = serde_json::to_string(&labels)?;
         conn.execute(
-            "UPDATE agents SET archived_at = NULL, attention_state = ?1, labels_json = ?2, updated_at = ?3 WHERE agent_id = ?4",
+            "UPDATE agents SET archived_at = NULL, attention_state = ?1, labels_json = ?2, updated_at = ?3
+             WHERE agent_id = ?4 AND archived_at IS NOT NULL",
             params![restored_attention, next_labels_json, Utc::now().to_rfc3339(), agent_id],
         )?;
         Ok(())

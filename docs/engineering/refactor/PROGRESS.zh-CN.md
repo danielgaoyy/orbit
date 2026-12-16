@@ -2433,3 +2433,20 @@ Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解�
 | `docs/README.md` | `c67a389b872513d07d7be154edd225fdb4120cff` | 35 | 索引 |
 
 修改前 `unreadable_committed_receipts_never_repeat_create_requests` 工作区和代理均从 1 变 2，修改后数量不变、错误码符合预期。两轮编排 E2E 各 21 项全过，Daemon 与 CLI 全目标 Clippy、文档索引及版本检查通过。未改变请求哈希和存储格式，仍需整仓与平台验证。
+
+## 接手批次一百二十八 · 重试归档和恢复时保留提示
+
+重复归档仍需清理队列和运行状态，只在第一次归档时暂存原提示。恢复只更新尚在归档的行，避免重试覆盖刚出现的提示。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `400f7c5ae2b4ef3faaa1925f99ed2e7959d92876` | 236–320 | 归档清理和恢复 |
+| `crates/orbit-store/src/orchestration.rs` | `4f5fd20127dcdad2e37ffa9ae1924819240c8f97` | 273–282、317–322 | 按归档状态保存和恢复 |
+| `crates/orbit-store/src/orchestration.rs` | `be77da60a64e55570929a54092f9c272d9d4d7e0` | 553–637 | 原有归档行为 |
+| `crates/orbit-store/src/tests.rs` | `87f9bb2f875cc697887601586277795c0edd3d17` | 163–279、3332–3405 | 归档行为及代理夹具 |
+| `crates/orbit-store/src/tests.rs` | `2130a2e2361c0f703a695a4812c6732b1f1acb24` | 3340–3438 | 夹具和两条重试路径 |
+| `crates/orbit-store/src/workspace_sync.rs` | `b54d89e44528639204653d8ac3b9338dff4764ce` | 1874–1914 | 同步路径 |
+| `crates/orbit-protocol/src/orchestration.rs` | `db506b86db4e2ac04dadf951d3a64df79cf8b59b` | 125–151 | 状态类型 |
+| `crates/orbit-daemon/src/manager/lifecycle.rs` | `dbae8df198c00cd5b132f23ee95241e3f15eb618` | 4462–4505 | 生命周期调用 |
+
+修复前两条回归分别得到 None，预期为 Finished 和 Permission。修复后 Store 133 项通过，全目标 Clippy 无警告。仍待整仓复验。

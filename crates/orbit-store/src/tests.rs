@@ -3412,6 +3412,31 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn repeated_archive_keeps_the_original_attention_until_restore() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    store.set_agent_attention("ag_tail", AttentionState::Finished)?;
+    store.archive_agent_soft("ag_tail")?;
+    store.archive_agent_soft("ag_tail")?;
+    store.unarchive_agent("ag_tail")?;
+    let restored = store.get_agent("ag_tail")?.expect("agent");
+    assert_eq!(restored.attention, AttentionState::Finished);
+    assert!(!restored.labels.contains_key("orbit.pre_archive_attention"));
+    Ok(())
+}
+
+#[test]
+fn repeated_unarchive_preserves_new_attention() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    store.archive_agent_soft("ag_tail")?;
+    store.unarchive_agent("ag_tail")?;
+    store.set_agent_attention("ag_tail", AttentionState::Permission)?;
+    store.unarchive_agent("ag_tail")?;
+    let active = store.get_agent("ag_tail")?.expect("agent");
+    assert_eq!(active.attention, AttentionState::Permission);
+    Ok(())
+}
+
+#[test]
 fn outline_query_reads_only_this_agents_prompts_across_pages() {
     let store = store_with_tail_agent();
     let mut other = store

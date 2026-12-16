@@ -3345,3 +3345,17 @@ Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过
 | `crates/orbit-ffi-ohos/src/tests.rs` | `7829ba8f076b863cc85f4343377fa479ff382b7c` | 229–250 | HarmonyOS 菜单与提交映射用例 |
 
 Composer 15 项测试和 Client Core 全目标严格 Clippy 通过。
+
+## Composer 附件提示整理
+
+复用附件标签和路径清理逻辑，统一图片、PDF、音频、视频、暂存文件和工作区文件的提示构造。媒体路径仍按图片、PDF、音频、视频、普通文件的既有顺序进入发送内容，暂存媒体继续按扩展名归入对应分组。此次修改只整理重复分支，未改变提示文本、徽章顺序或跨平台入口。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `f312e3d05b9d7ffe894d3186fab861db19800e7f` | 399–1129、1280–1348、1593–1660 | 原提示构造、文件徽章与媒体扩展名回归 |
+| `crates/orbit-client-core/src/composer.rs` | `d4425cf523499de9d782eab5def1bf1658085dfe` | 190–253、571–632、957–988 | 提取后的标签和按类型拼接逻辑 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `132d132b7e3439c0eb9960f55d8c626de78d48ca` | 565–981、983–1052 | 发送提示的本机乐观状态、稳定消息 ID、回执和队列入口 |
+| `crates/orbit-ffi-uniffi/src/methods/fleet_stage.rs` | `d00e3fe9a0f6108721da30021d6ccb4d9f116efe` | 195–214 | 原生 Composer 入口映射 |
+| `crates/orbit-ffi-ohos/src/napi/composer.rs` | `22e875092fe438ceab64d5cb595095655b0d89c6` | 43–54 | HarmonyOS JSON 提示和提及入口 |
+
+本批运行时代码净减 70 行，分组时借用附件路径。Client Core 四线程测试 406 项通过、1 项忽略，全目标严格 Clippy 和 wasm32 编译通过。提示发送与失败回滚留到下一批。

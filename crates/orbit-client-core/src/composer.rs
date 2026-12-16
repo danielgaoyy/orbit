@@ -217,6 +217,23 @@ pub struct ComposedPromptView {
     pub is_empty: bool,
 }
 
+fn attachment_filename(filename: &str, path: &str) -> String {
+    if filename.trim().is_empty() {
+        basename_of_path(path)
+    } else {
+        filename.to_string()
+    }
+}
+
+fn attachment_badge(kind: &str, label: String, path: &str) -> PromptBadge {
+    let path = path.trim();
+    PromptBadge {
+        kind: kind.into(),
+        label,
+        path: (!path.is_empty()).then(|| path.to_string()),
+    }
+}
+
 fn inferred_staged_media_kind(filename: &str, path: &str) -> Option<&'static str> {
     let candidate = if filename.trim().is_empty() {
         path.trim()
@@ -554,122 +571,63 @@ pub fn compose_prompt(
         });
     }
 
-    let mut image_paths: Vec<String> = Vec::new();
-    let mut pdf_paths: Vec<String> = Vec::new();
-    let mut audio_paths: Vec<String> = Vec::new();
-    let mut video_paths: Vec<String> = Vec::new();
-    let mut staged_file_paths: Vec<String> = Vec::new();
-    let mut workspace_file_paths: Vec<String> = Vec::new();
+    let mut image_paths = Vec::new();
+    let mut pdf_paths = Vec::new();
+    let mut audio_paths = Vec::new();
+    let mut video_paths = Vec::new();
+    let mut staged_file_paths = Vec::new();
+    let mut workspace_file_paths = Vec::new();
     let mut context_blocks: Vec<String> = Vec::new();
 
     for ctx in &contexts {
         match ctx {
             ComposerContextInput::Image { path, filename } => {
-                let clean_path = path.trim();
-                badges.push(PromptBadge {
-                    kind: "image".into(),
-                    label: filename.clone(),
-                    path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                });
-                image_paths.push(path.clone());
+                badges.push(attachment_badge("image", filename.clone(), path));
+                image_paths.push(path.as_str());
             }
             ComposerContextInput::Pdf { path, filename } => {
-                let lbl = if filename.trim().is_empty() {
-                    basename_of_path(path)
-                } else {
-                    filename.clone()
-                };
-                let clean_path = path.trim();
-                badges.push(PromptBadge {
-                    kind: "pdf".into(),
-                    label: lbl,
-                    path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                });
-                pdf_paths.push(path.clone());
+                badges.push(attachment_badge(
+                    "pdf",
+                    attachment_filename(filename, path),
+                    path,
+                ));
+                pdf_paths.push(path.as_str());
             }
             ComposerContextInput::Audio { path, filename } => {
-                let lbl = if filename.trim().is_empty() {
-                    basename_of_path(path)
-                } else {
-                    filename.clone()
-                };
-                let clean_path = path.trim();
-                badges.push(PromptBadge {
-                    kind: "audio".into(),
-                    label: lbl,
-                    path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                });
-                audio_paths.push(path.clone());
+                badges.push(attachment_badge(
+                    "audio",
+                    attachment_filename(filename, path),
+                    path,
+                ));
+                audio_paths.push(path.as_str());
             }
             ComposerContextInput::Video { path, filename } => {
-                let lbl = if filename.trim().is_empty() {
-                    basename_of_path(path)
-                } else {
-                    filename.clone()
-                };
-                let clean_path = path.trim();
-                badges.push(PromptBadge {
-                    kind: "video".into(),
-                    label: lbl,
-                    path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                });
-                video_paths.push(path.clone());
+                badges.push(attachment_badge(
+                    "video",
+                    attachment_filename(filename, path),
+                    path,
+                ));
+                video_paths.push(path.as_str());
             }
             ComposerContextInput::StagedFile { path, filename } => {
-                let lbl = if filename.trim().is_empty() {
-                    basename_of_path(path)
-                } else {
-                    filename.clone()
+                let label = attachment_filename(filename, path);
+                let (kind, paths) = match inferred_staged_media_kind(&label, path) {
+                    Some("pdf") => ("pdf", &mut pdf_paths),
+                    Some("audio") => ("audio", &mut audio_paths),
+                    Some("video") => ("video", &mut video_paths),
+                    _ => ("file", &mut staged_file_paths),
                 };
-                let clean_path = path.trim();
-                match inferred_staged_media_kind(&lbl, path) {
-                    Some("pdf") => {
-                        badges.push(PromptBadge {
-                            kind: "pdf".into(),
-                            label: lbl,
-                            path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                        });
-                        pdf_paths.push(path.clone());
-                    }
-                    Some("audio") => {
-                        badges.push(PromptBadge {
-                            kind: "audio".into(),
-                            label: lbl,
-                            path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                        });
-                        audio_paths.push(path.clone());
-                    }
-                    Some("video") => {
-                        badges.push(PromptBadge {
-                            kind: "video".into(),
-                            label: lbl,
-                            path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                        });
-                        video_paths.push(path.clone());
-                    }
-                    _ => {
-                        badges.push(PromptBadge {
-                            kind: "file".into(),
-                            label: lbl,
-                            path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                        });
-                        staged_file_paths.push(path.clone());
-                    }
-                }
+                badges.push(attachment_badge(kind, label, path));
+                paths.push(path.as_str());
             }
             ComposerContextInput::WorkspaceFile { path } => {
                 let base = basename_of_path(path);
-                let clean_path = path.trim();
                 if !clean_user_text.contains(&format!("@{base}"))
                     && !clean_user_text.contains(&format!("@{path}"))
                 {
-                    badges.push(PromptBadge {
-                        kind: "file".into(),
-                        label: base,
-                        path: (!clean_path.is_empty()).then(|| clean_path.to_string()),
-                    });
+                    badges.push(attachment_badge("file", base, path));
                 }
-                workspace_file_paths.push(path.clone());
+                workspace_file_paths.push(path.as_str());
             }
             ComposerContextInput::GitDiff {
                 staged,
@@ -997,50 +955,22 @@ pub fn compose_prompt(
     }
 
     let mut ordered_blocks: Vec<String> = Vec::new();
-    if !image_paths.is_empty() {
-        ordered_blocks.push(
-            image_paths
-                .iter()
-                .map(|p| format!("Attached image file: `{p}`"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    if !pdf_paths.is_empty() {
-        ordered_blocks.push(
-            pdf_paths
-                .iter()
-                .map(|p| format!("Attached PDF file: `{p}`"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    if !audio_paths.is_empty() {
-        ordered_blocks.push(
-            audio_paths
-                .iter()
-                .map(|p| format!("Attached audio file: `{p}`"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    if !video_paths.is_empty() {
-        ordered_blocks.push(
-            video_paths
-                .iter()
-                .map(|p| format!("Attached video file: `{p}`"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    if !staged_file_paths.is_empty() {
-        ordered_blocks.push(
-            staged_file_paths
-                .iter()
-                .map(|p| format!("Attached file: `{p}`"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+    for (paths, label) in [
+        (image_paths, "Attached image file"),
+        (pdf_paths, "Attached PDF file"),
+        (audio_paths, "Attached audio file"),
+        (video_paths, "Attached video file"),
+        (staged_file_paths, "Attached file"),
+    ] {
+        if !paths.is_empty() {
+            ordered_blocks.push(
+                paths
+                    .into_iter()
+                    .map(|path| format!("{label}: `{path}`"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
     }
     if !workspace_file_paths.is_empty() {
         let joined = workspace_file_paths

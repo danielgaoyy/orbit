@@ -218,7 +218,7 @@ esac
         assert_eq!(report.results[0].new_version.as_deref(), Some("1.1.0"));
 
         let manager = AccountLoginManager::new(home);
-        let slots = AccountSlotsManager::open(home);
+        let slots = AccountSlotsManager::open(home).expect("open test accounts");
         let (tx, mut rx) = broadcast::channel(8);
         let session = manager
             .start_login(

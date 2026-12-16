@@ -2,48 +2,20 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 
 use orbit_client_core::{catalog, contract, personal_agent, stage, subagents, viewmodel::*};
 use orbit_crypto::PairingOffer;
-use orbit_protocol::{
-    AgentStatus, PROTOCOL_VERSION, ProviderSubagentStatus, TimelineEvent, TimelineOutlinePrompt,
-};
+use orbit_protocol::{AgentStatus, PROTOCOL_VERSION};
 use wasm_bindgen::prelude::*;
 
 use super::{error, from_js, js};
 
 mod inbound;
 mod projection;
+mod timeline;
 use projection::CachedStage;
-
-#[derive(Default)]
-struct Timeline {
-    events: BTreeMap<u64, TimelineEvent>,
-    epoch: u32,
-    outline: Vec<TimelineOutlinePrompt>,
-    older: bool,
-}
-
-impl Timeline {
-    // Empty pages still carry pagination metadata and have no event epoch.
-    fn is_stale_page(&self, events: &[TimelineEvent]) -> bool {
-        !events.is_empty() && events.iter().all(|event| event.epoch < self.epoch)
-    }
-
-    fn insert(&mut self, event: TimelineEvent) {
-        if event.epoch < self.epoch {
-            return;
-        }
-        if event.epoch > self.epoch {
-            self.events.clear();
-            self.outline.clear();
-            self.older = false;
-            self.epoch = event.epoch;
-        }
-        self.events.insert(event.seq, event);
-    }
-}
+use timeline::Timeline;
 
 #[wasm_bindgen]
 pub struct WasmHost {
@@ -178,141 +150,6 @@ impl WasmHost {
             .filter(|t| t.older)
             .and_then(|t| t.events.first_key_value())
             .map_or(0., |(seq, _)| *seq as f64)
-    }
-}
-
-impl WasmHost {
-    fn event_list(&self, agent: &str) -> Vec<TimelineEvent> {
-        self.timelines
-            .get(agent)
-            .map(|t| t.events.values().cloned().collect())
-            .unwrap_or_default()
-    }
-}
-
-fn agent_card_is_active_subagent(card: &AgentCardView) -> bool {
-    card.status.is_foreground_busy()
-        || matches!(
-            card.status,
-            AgentStatus::Initializing | AgentStatus::AwaitingPermission { .. }
-        )
-        || card.status.is_waiting()
-        || card.has_pending_async_work
-}
-
-fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
-    card.status = status.clone();
-    if !status.is_foreground_busy() {
-        card.foreground_phase = None;
-    } else if card.foreground_phase.is_none() {
-        card.foreground_phase = Some(orbit_protocol::ForegroundTurnPhase::Working);
-    }
-    if matches!(
-        status,
-        AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. }
-    ) {
-        card.waiting_on = None;
-    } else if let AgentStatus::Waiting { waiting_on, .. } = status {
-        card.waiting_on = (!waiting_on.is_empty()).then_some(*waiting_on);
-    }
-    orbit_client_core::viewmodel::reconcile_agent_card_activity(
-        card,
-        card.has_pending_async_work,
-        card.has_running_subagents,
-        card.has_armed_timers,
-        card.waiting_on.is_some_and(|w| w.goals > 0),
-    );
-}
-
-fn reconcile_agent_runtime_flags(h: &mut HostDetailView) {
-    let host_id = h.host.host_id.clone();
-    let armed_timer_agents: HashSet<&str> = h
-        .conditional_timers
-        .iter()
-        .filter(|t| t.state.is_armed())
-        .map(|t| t.agent_id.as_str())
-        .collect();
-
-    let mut active_parents: HashSet<(String, String)> = HashSet::new();
-    let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
-    for ag in &h.agents {
-        if ag.archived_at_rfc3339.is_some() {
-            continue;
-        }
-        if let Some(pid) = ag
-            .parent_agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let target_host = ag
-                .parent_host_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(host_id.as_str());
-            parent_by_agent.insert(
-                (host_id.clone(), ag.agent_id.clone()),
-                (target_host.to_string(), pid.to_string()),
-            );
-            if agent_card_is_active_subagent(ag) {
-                active_parents.insert((target_host.to_string(), pid.to_string()));
-            }
-        }
-    }
-    for (parent_agent_id, subs) in &h.provider_subagents {
-        let parent_inactive = h
-            .agents
-            .iter()
-            .find(|ag| &ag.agent_id == parent_agent_id)
-            .is_some_and(|ag| {
-                ag.archived_at_rfc3339.is_some()
-                    || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
-            });
-        if !parent_inactive
-            && subs
-                .iter()
-                .any(|ps| ps.status == ProviderSubagentStatus::Running)
-        {
-            active_parents.insert((host_id.clone(), parent_agent_id.clone()));
-        }
-    }
-    let active_ancestors = subagents::propagate_active_ancestors(active_parents, &parent_by_agent);
-
-    let active_goal_agents: HashSet<&str> = h
-        .goal_runs
-        .iter()
-        .filter(|g| {
-            matches!(
-                g.status,
-                orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
-            )
-        })
-        .map(|g| g.agent_id.as_str())
-        .collect();
-
-    for ag in &mut h.agents {
-        let has_running_sub = active_ancestors.contains(&(host_id.clone(), ag.agent_id.clone()));
-        let has_armed_timer = armed_timer_agents.contains(ag.agent_id.as_str());
-        let has_active_goal = active_goal_agents.contains(ag.agent_id.as_str());
-        let raw_pending = ag.has_pending_async_work;
-        orbit_client_core::viewmodel::reconcile_agent_card_activity(
-            ag,
-            raw_pending,
-            has_running_sub,
-            has_armed_timer,
-            has_active_goal,
-        );
-        if ag.has_pending_async_work
-            && !matches!(
-                ag.attention,
-                orbit_protocol::AttentionState::ManualUnread
-                    | orbit_protocol::AttentionState::Error
-                    | orbit_protocol::AttentionState::Permission
-            )
-        {
-            ag.is_unread = false;
-        }
     }
 }
 

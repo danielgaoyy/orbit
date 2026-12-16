@@ -3082,3 +3082,17 @@ Desktop 类型检查、681 项测试、构建、9 项 Chrome Smoke、IPC 检查�
 | `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 同级 Stage 投影依赖 |
 
 主机文件由 1,100 行降至 789 行，入站模块 315 行，既有投影模块 239 行。Wasm 六项回归、包级严格 Clippy、格式检查和 wasm32 发布构建通过。
+
+## 接手批次一百五十八 · 独立 Wasm 时间线状态与入站归并辅助函数
+
+时间线行、事件代次、大纲和历史页标志各自属于每个主机的时间线副本，移入 `host/timeline.rs`。从 `host.rs` 的顶部保留 JS 导出方法，事件列表由时间线模块提供。实时状态更新和 agent 运行标志归并本来就在 reducer 调用链中，随 reducer 一并放到 `host/inbound.rs`。处理顺序、代次比较和运行标志规则保持原样。本批没有基于假设场景新增防御分支。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-wasm/src/host.rs` | `760b27d7166fd7561ff134f7ef14bcb62cdfa894` | 1–166 | 状态字段、模块接线、绑定方法和投影入口 |
+| `crates/orbit-client-wasm/src/host.rs` | `2f2de0b66c7968dba237ca8a891a19d5bfb4dd1e` | 1–191 | 拆分前的时间线类型与事件列表实现 |
+| `crates/orbit-client-wasm/src/host/inbound.rs` | `550f7bc8cd055e1949f2341b6158377eba1a5a1b` | 1–315、316–443 | 已审 reducer 与新归并辅助函数 |
+| `crates/orbit-client-wasm/src/host/timeline.rs` | `46aad0ede3b2fc1e1a4512c46c78cdb96450fa57` | 1–42 | 时间线状态与事件访问完整实现 |
+| `crates/orbit-client-wasm/src/host/projection.rs` | `b49e81d2fd0b7b2a7c2935706221f5c9f465c28d` | 1–239 | 时间线读取调用点及 Stage 投影依赖 |
+
+`host.rs` 从 789 行降到 626 行，入站 reducer 从 315 行增至 443 行，时间线状态模块 42 行，Stage 投影模块 239 行。Wasm crate 六项测试通过，全目标严格 Clippy、格式检查与 wasm32 发布构建通过。整体代码量略增，原因是 Rust 模块边界和可见性接线，不宣称本批减重。

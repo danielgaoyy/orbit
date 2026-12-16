@@ -3195,3 +3195,17 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 ## Web 历史恢复合入
 
 [PR #301](https://github.com/danielgaoyy/orbit/pull/301) 于 2026 年 12 月 16 日合入 `main`，提交 `38e06947`。六项必需检查、Windows Rust 与 Tauri 打包通过。合入树与评审分支 `d559a4a4` 一致。原生 Stage 提交接到该合入点后逐文件对照，与原分支 `ccbe06b5` 内容一致。
+
+## 侧栏项目归属与路径
+
+侧栏创建项目组和归属现有工作区共用同一套根目录优先级。项目名与旧 worktree 路径匹配共用目录名提取。移动路径、归属和 Git 元数据函数到 `sidebar/projects.rs`，保留公共入口。Launchpad 的候选项目筛选仍按原有条件执行。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1–1899、1970–2369、3283–3430、3778–3826 | 侧栏投影、项目归属、会话与工作区折叠、目录格式 |
+| `crates/orbit-client-core/src/sidebar/projects.rs` | `17ac496b4fc524d12b1e80d01c55e71c26d76ca4` | 1–299 | 提取后的路径匹配、工作区归属和 Git 元数据 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1450–1660 | 主机快照、分支状态与释放读锁后的侧栏投影 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `1fbd5e64505c8111c2ae463582fc743a92ef7149` | 205–245 | 侧问题上下文复用分支解析 |
+| `crates/orbit-client-core/src/viewmodel.rs` | `d5f3d3bbdec80cd541daacee5005cac0ae821161` | 888–1020 | 路径规范化与等价比较 |
+
+侧栏 16 项测试和 Client Core 全目标严格 Clippy 通过。测试覆盖嵌套 worktree 归属、Windows 路径、项目列表和 Launchpad，以及切换筛选条件。侧栏入口由 4,059 行减到 3,770 行，新增模块 299 行。

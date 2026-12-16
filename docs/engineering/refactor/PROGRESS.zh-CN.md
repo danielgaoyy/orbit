@@ -3235,3 +3235,15 @@ Core 四线程测试通过 406 项，忽略 1 项，包含附加数据变更和�
 | `apps/ios/Sources/Store/OrbitIosStore.swift` | `f10c2744a7255815f536315d3687f71791d5d2e7` | 2045–2069 | 当前主机的项目候选 |
 
 侧栏 16 项测试、全目标严格 Clippy、格式和 diff 检查通过。
+
+## 侧栏和主机详情的会话排序
+
+把排序与手动顺序应用放到 `sidebar/ordering.rs`。侧栏与主机详情共用用户发言时间和创建时间的提取逻辑。主机详情继续只在发言时间相同时解析第二个排序键，侧栏继续为每条会话预先计算时间键。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/sidebar.rs` | `6c8533a9246b8f693c5aee6d8823ecee0884719f` | 1–4059 | 侧栏生产代码、测试夹具及 16 项回归，含跨主机审批、项目归属、排序与偏好 |
+| `crates/orbit-client-core/src/sidebar/ordering.rs` | `77dcc1008d01e205aa749fb47e4aafb253240d60` | 1–135 | 手动排序、稳定顺序、共用时间键 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `3ac6f77da5eca68a4b973cdd8856828798975d58` | 1331–1365 | 主机详情排序调用点 |
+
+Client Core 四线程测试通过 406 项，忽略 1 项，严格 Clippy、格式和 diff 检查通过。

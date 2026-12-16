@@ -2470,3 +2470,20 @@ Store 131 项及全目标 Clippy 严格检查通过，coverage.py 可完整解�
 | `crates/orbit-store/src/lib.rs` | `ea9cebbdb3b37d2d623eba49aee32d7fd71d9ded` | 330–334 | 写锁封装 |
 
 Store 134 项通过，全目标 Clippy 通过。版本与 Windows 守卫检查通过。上游 Windows 增量另记，整仓和平台验证待续。
+
+## 接手批次一百三十 · 工作区和代理操作按记录归位
+
+将工作区过滤和归档归入 workspaces，代理记录与配置分别置于其子模块。代理列表用借用的字符串按条件顺序绑定，去掉两次字符串复制和参数引用列表。保留队列及前台运行时间的批量回填。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-store/src/orchestration.rs` | `0b87a5faf2cce85f04d9aa9262647b3c4b26cbf9` | 1–437 | 工作区与代理操作、归档及状态更新 |
+| `crates/orbit-store/src/workspaces.rs` | `026956290325a2adbdbeeb649871aa0f0ef9fafc` | 1–755 | 代理记录、设置和交接 |
+| `crates/orbit-store/src/workspaces.rs` | `fb11dbcc18c2ac676c4863dd4969a9ac904075f1` | 1–24 | 模块入口与投影 |
+| `crates/orbit-store/src/workspaces/agents.rs` | `c94b0a12fda8fdd5526b412b81de8d01e660b9a6` | 147–148、174–178、198–277、476–527 | 过滤、回填与相邻状态更新 |
+| `crates/orbit-store/src/workspaces/config.rs` | `cae489655ebb2874479abe8dbab11733c565318c` | 1–32 | 配置模块和版本来源 |
+| `crates/orbit-store/src/orchestration.rs` | `17b85e9b70023daf9d0037166e5267871e958757` | 1–36 | 保留对外导出 |
+| `crates/orbit-store/src/tests.rs` | `13673ad3af5e6302b901d8a2664b1589b6258a13` | 3414–3440 | 工作区、父代理、后台和归档组合过滤 |
+| `crates/orbit-store/src/workspaces.rs` | `0cd3497d197311052f74119b3fd23d69fdb070ed` | 98–275、577–745 | 原代理记录、交接和清理 |
+
+规范化锁调用、限定名、空白与尾逗号后比对 65 个方法，只有 list_agents_filtered 发生其他变化。Store 全部 135 项及全目标 Clippy 通过。两个状态写入口仍有相同 SQL，待核对调用者后合并。

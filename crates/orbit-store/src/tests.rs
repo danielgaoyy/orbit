@@ -3412,6 +3412,33 @@ fn store_with_tail_agent() -> OrbitStore {
 }
 
 #[test]
+fn agent_filters_combine_parent_workspace_and_visibility() -> Result<(), StoreError> {
+    let store = store_with_tail_agent();
+    let mut child = store.get_agent("ag_tail")?.expect("parent");
+    child.agent_id = "child".into();
+    child.parent_agent_id = Some("ag_tail".into());
+    child.background = true;
+    store.upsert_agent(&child, None)?;
+    let children = |ws, parent| store.list_agents_filtered(ws, false, true, parent);
+    assert_eq!(children(None, None)?.len(), 2);
+    assert_eq!(children(Some("ws_1"), None)?.len(), 2);
+    assert_eq!(store.list_child_agents("ag_tail")?[0].agent_id, "child");
+    assert_eq!(children(Some("ws_1"), Some("ag_tail"))?.len(), 1);
+    assert!(children(Some("other"), Some("ag_tail"))?.is_empty());
+    assert!(children(Some("ws_1"), Some("other"))?.is_empty());
+    assert_eq!(store.list_agents(None)?.len(), 1);
+    store.archive_agent_soft("child")?;
+    assert!(store.list_child_agents("ag_tail")?.is_empty());
+    assert_eq!(
+        store
+            .list_agents_filtered(Some("ws_1"), true, true, Some("ag_tail"))?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn local_edits_version_only_the_requested_config_fields() -> Result<(), StoreError> {
     let store = store_with_tail_agent();
     let versions = || -> Result<Vec<(String, i64, String, String)>, StoreError> {

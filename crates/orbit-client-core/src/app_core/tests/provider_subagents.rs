@@ -1066,3 +1066,53 @@ fn provider_subagent_reconnect_rebuilds_subscriptions_and_preserves_other_reques
         vec![("ag_win".into(), "child".into(), 0)]
     );
 }
+
+#[test]
+fn provider_subagent_lag_restarts_only_the_current_host_generation() {
+    let core = core_with_stage_turns(0);
+    let (handle, mut out) = crate::HostSessionHandle::new_test_channel();
+    {
+        let mut hosts = core.hosts.write().expect("hosts");
+        let host = hosts.get_mut("h_win").expect("host");
+        host.session_gen = 2;
+        host.session = Some(handle.clone());
+        host.subscribed_timelines.insert("ag_win".into());
+        host.caught_up_agents.insert("ag_win".into());
+        host.subscribed_provider_subagents
+            .insert(("ag_win".into(), "child".into()), Some(7));
+    }
+    core.runtime
+        .block_on(core.resync_after_lag("h_win", 1, &handle));
+    assert!(
+        core.hosts.read().expect("hosts")["h_win"]
+            .caught_up_agents
+            .contains("ag_win")
+    );
+    assert!(out.try_recv().is_err());
+
+    core.runtime
+        .block_on(core.resync_after_lag("h_win", 2, &handle));
+    let mut children = Vec::new();
+    let mut main = false;
+    while let Ok(frame) = out.try_recv() {
+        match frame {
+            crate::OutboundPayload::Wire(WireMessage::SubscribeTimeline { agent_id, .. })
+                if agent_id == "ag_win" =>
+            {
+                main = true
+            }
+            crate::OutboundPayload::Wire(WireMessage::SubscribeProviderSubagent {
+                parent_agent_id,
+                subagent_id,
+                since_seq,
+                after_seq,
+                ..
+            }) => {
+                children.push((parent_agent_id, subagent_id, since_seq, after_seq));
+            }
+            _ => {}
+        }
+    }
+    assert!(main);
+    assert_eq!(children, vec![("ag_win".into(), "child".into(), 7, None)]);
+}

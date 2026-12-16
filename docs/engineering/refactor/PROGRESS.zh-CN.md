@@ -2959,3 +2959,17 @@ Client Core 全套 405 通过、1 忽略，所有目标 Clippy 通过。公开�
 | `docs/architecture/client-bridge.md` | `da6a1e06d77844f17d60fc02788984cdf9b2c8ac` | 14 | 补充首个回复前断连的恢复语义 |
 
 16 项定向测试与 Client Core 全目标 Clippy 通过。无新字段和依赖。待核对通道丢帧后的原地恢复。
+
+## 接手批次一百五十 · 补齐接收通道丢帧后的时间线同步
+
+复用原丢帧分支，在同一出站测试通道复现两处缺口。旧连接会清掉新连接的追赶标记，当前连接只补主时间线和子代理描述。重连与丢帧共用订阅收集和发送，检查连接代际后在锁内准备，释放锁再经所选连接发送。当前子代理按各自的挂起游标补页。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `40bb497c316cb3f0b749d5fb0c415205f9c1b5f5` | 505–628、680–806、809–912、2208–2312、2382–2472 | 原连接、丢帧、前后台与网络切换 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b111ba691e0aad9ff7d58c59c2a8bdb701796bef` | 187–297、617–630、707–718、806–865 | 共同准备和发送订阅，代际校验 |
+| `crates/orbit-client-core/src/app_core/timeline_sync.rs` | `60c0a919d3a8516746bd483553e9cc0bf30417b1` | 1–158 | 主时间线的连续副本游标与缺口看门狗 |
+| `crates/orbit-client-core/src/app_core/tests/provider_subagents.rs` | `1b66fdb786d0eef8b9a304993ca7570f0d55dfb2` | 1069–1118 | 测试通道验证旧代无写入、当前代同时补两类时间线 |
+| `docs/architecture/client-bridge.md` | `7097a532c6b2ad3dca3ddfa665198cbedafa061c` | 14 | 同连接丢帧后的补页 |
+
+Client Core 406 通过、1 忽略，Clippy、WASM、格式、文档索引与 Desktop、Windows、Mobile guard 通过。测试直接驱动真实丢帧处理函数，未以外网负载模拟慢接收端。

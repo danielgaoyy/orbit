@@ -70,6 +70,8 @@ import uniffi.orbit_ffi_uniffi.FfiClientPlatform
 import uniffi.orbit_ffi_uniffi.FfiClientProject
 import uniffi.orbit_ffi_uniffi.FfiClientUiPreferences
 import uniffi.orbit_ffi_uniffi.FfiClientUiPreferencesPatch
+import uniffi.orbit_ffi_uniffi.FfiCloudAuthFlowStart
+import uniffi.orbit_ffi_uniffi.FfiCloudAuthProvider
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncDevicePollStatus
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncStatus
 import uniffi.orbit_ffi_uniffi.FfiComposePromptRequest
@@ -92,7 +94,6 @@ import uniffi.orbit_ffi_uniffi.FfiFastModeSlashAction
 import uniffi.orbit_ffi_uniffi.FfiFleetSidebar
 import uniffi.orbit_ffi_uniffi.FfiFleetSidebarRequest
 import uniffi.orbit_ffi_uniffi.FfiForkAgentRequest
-import uniffi.orbit_ffi_uniffi.FfiGitHubDeviceFlowStart
 import uniffi.orbit_ffi_uniffi.FfiGitReview
 import uniffi.orbit_ffi_uniffi.FfiGoalControlAction
 import uniffi.orbit_ffi_uniffi.FfiHostCard
@@ -543,7 +544,7 @@ data class OrbitUiState(
     val sideQuestionsByScope: Map<String, List<SideQuestionEntry>> = emptyMap(),
     val sideQuestionDraftsByScope: Map<String, String> = emptyMap(),
     val cloudSyncStatus: FfiCloudSyncStatus? = null,
-    val cloudSyncDeviceFlow: FfiGitHubDeviceFlowStart? = null,
+    val cloudSyncAuthFlow: FfiCloudAuthFlowStart? = null,
     val cloudSyncBusy: Boolean = false,
     val cloudSyncError: String? = null,
     val pushRegistrationStatus: FfiPushRegistrationStatus? = null,
@@ -6667,7 +6668,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Cloud Sync (GitHub Secret Gist E2EE) ---
+    // --- Cloud Sync (Orbit Cloud Sync Worker + D1 E2EE) ---
 
     fun refreshCloudSyncStatus() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -6682,40 +6683,51 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         runCatching { core?.cloudSyncGeneratePassphrase() }.getOrNull().orEmpty()
     }
 
-    fun startGithubCloudLogin(clientIdOverride: String?) {
+    fun startCloudLogin(
+        provider: FfiCloudAuthProvider,
+        serverUrlOverride: String? = null,
+        onAuthorizeUrl: ((String) -> Unit)? = null,
+    ) {
         cloudSyncPollJob?.cancel()
         _state.update { it.copy(cloudSyncBusy = true, cloudSyncError = null) }
+        val cleanUrl = serverUrlOverride?.trim()?.ifEmpty { null }
+        val providerLabel = if (provider == FfiCloudAuthProvider.GOOGLE) "Google" else "GitHub"
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (!clientIdOverride.isNullOrBlank()) {
-                    runCatching { core?.cloudSyncSetGithubClientId(clientIdOverride) }
-                }
-                val flow = core?.cloudSyncStartGithubDeviceFlow(clientIdOverride)
+                val flow = core?.cloudSyncStartAuthFlow(provider, cleanUrl)
                     ?: throw IllegalStateException("Core not ready")
-                _state.update { it.copy(cloudSyncDeviceFlow = flow, cloudSyncBusy = false) }
+                _state.update { it.copy(cloudSyncAuthFlow = flow, cloudSyncBusy = false) }
+                onAuthorizeUrl?.let { open ->
+                    withContext(Dispatchers.Main) { open(flow.authorizeUrl) }
+                }
                 cloudSyncPollJob = viewModelScope.launch(Dispatchers.IO) {
-                    var intervalMs = (flow.intervalSecs.toLong().coerceAtLeast(5L)) * 1000L
+                    var intervalMs = (flow.intervalSecs.toLong().coerceAtLeast(2L)) * 1000L
                     val deadlineMs = SystemClock.elapsedRealtime() + flow.expiresInSecs.toLong() * 1000L
                     var completed = false
                     while (SystemClock.elapsedRealtime() < deadlineMs) {
                         delay(intervalMs)
                         val poll = runCatching {
-                            core?.cloudSyncPollGithubDeviceFlow(flow.deviceCode, clientIdOverride)
+                            core?.cloudSyncPollAuthFlow(flow.flowId, flow.pollSecret, cleanUrl)
                         }.getOrNull() ?: continue
                         when (poll.status) {
                             FfiCloudSyncDevicePollStatus.PENDING -> Unit
-                            FfiCloudSyncDevicePollStatus.SLOW_DOWN -> intervalMs += 5_000L
+                            FfiCloudSyncDevicePollStatus.SLOW_DOWN -> {
+                                val nextSecs = poll.intervalSecs?.toLong()?.coerceAtLeast(3L) ?: 5L
+                                intervalMs = maxOf(intervalMs + 2_000L, nextSecs * 1000L)
+                            }
                             FfiCloudSyncDevicePollStatus.AUTHORIZED -> {
                                 completed = true
                                 val nextStatus = poll.syncStatus ?: runCatching { core?.cloudSyncStatus() }.getOrNull()
                                 _state.update {
                                     it.copy(
-                                        cloudSyncDeviceFlow = null,
+                                        cloudSyncAuthFlow = null,
                                         cloudSyncStatus = nextStatus ?: it.cloudSyncStatus,
                                         cloudSyncError = null,
                                     )
                                 }
-                                postToast("Signed in to GitHub")
+                                reloadFleetInternal()
+                                _state.value.selectedHostId?.let { reloadHostDetailInternal(it) }
+                                postToast("Signed in with $providerLabel")
                                 break
                             }
                             FfiCloudSyncDevicePollStatus.EXPIRED,
@@ -6723,8 +6735,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                                 completed = true
                                 _state.update {
                                     it.copy(
-                                        cloudSyncDeviceFlow = null,
-                                        cloudSyncError = poll.error ?: "GitHub authorization did not complete.",
+                                        cloudSyncAuthFlow = null,
+                                        cloudSyncError = poll.error ?: "$providerLabel sign-in did not complete.",
                                     )
                                 }
                                 break
@@ -6734,8 +6746,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     if (!completed) {
                         _state.update {
                             it.copy(
-                                cloudSyncDeviceFlow = null,
-                                cloudSyncError = "GitHub authorization code expired. Please try again.",
+                                cloudSyncAuthFlow = null,
+                                cloudSyncError = "$providerLabel sign-in timed out. Please try again.",
                             )
                         }
                     }
@@ -6744,37 +6756,17 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 _state.update {
                     it.copy(
                         cloudSyncBusy = false,
-                        cloudSyncError = extractErrorMessage(t, "Failed to start GitHub login"),
+                        cloudSyncError = extractErrorMessage(t, "Failed to start $providerLabel sign-in"),
                     )
                 }
             }
         }
     }
 
-    fun cancelGithubCloudLogin() {
+    fun cancelCloudLogin() {
         cloudSyncPollJob?.cancel()
         cloudSyncPollJob = null
-        _state.update { it.copy(cloudSyncDeviceFlow = null, cloudSyncBusy = false) }
-    }
-
-    fun loginCloudSyncWithToken(token: String) {
-        val clean = token.trim()
-        if (clean.isEmpty()) return
-        _state.update { it.copy(cloudSyncBusy = true, cloudSyncError = null) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val st = core?.cloudSyncLoginWithToken(clean)
-                _state.update { it.copy(cloudSyncStatus = st ?: it.cloudSyncStatus, cloudSyncBusy = false) }
-                postToast("GitHub token verified")
-            } catch (t: Throwable) {
-                _state.update {
-                    it.copy(
-                        cloudSyncBusy = false,
-                        cloudSyncError = extractErrorMessage(t, "Failed to verify GitHub token"),
-                    )
-                }
-            }
-        }
+        _state.update { it.copy(cloudSyncAuthFlow = null, cloudSyncBusy = false) }
     }
 
     fun unlockCloudSyncWithPassphrase(passphrase: String) {
@@ -6835,7 +6827,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     }
 
     fun logoutCloudSync(clearLocalHosts: Boolean = false) {
-        cancelGithubCloudLogin()
+        cancelCloudLogin()
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val st = core?.cloudSyncLogout(clearLocalHosts)

@@ -4,6 +4,7 @@ import {
   SegmentButtonV2Items
 } from '@kit.ArkUI';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { openExternalWebUrl } from '../../model/OrbitDeviceBridge';
 import {
   OrbitAutoRevalidateController,
   createOrbitAutoRevalidateController
@@ -59,12 +60,12 @@ import {
 export struct OrbitSettingsCloudSyncPage {
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private autoRevalidate: OrbitAutoRevalidateController | null = null;
-  @Local private cloudTokenDraft: string = '';
+  @Local private serverUrlDraft: string = '';
   @Local private cloudPassphraseDraft: string = '';
   @Local private editingManualPassphrase: boolean = false;
   @Local private deviceLinkUriDraft: string = '';
   @Local private showDeviceLinkQr: boolean = false;
-  @Local private showAdvancedPat: boolean = false;
+  @Local private showServerUrlConfig: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
@@ -110,6 +111,13 @@ export struct OrbitSettingsCloudSyncPage {
     this.pageVisible = true;
     this.visibleEpoch += 1;
     this.ensureAutoRevalidate().setVisible(true);
+    if (
+      this.serverUrlDraft.length === 0 &&
+      this.store.cloudSyncStatus !== null &&
+      this.store.cloudSyncStatus.server_url_override !== null
+    ) {
+      this.serverUrlDraft = this.store.cloudSyncStatus.server_url_override;
+    }
   }
 
   aboutToDisappear(): void {
@@ -118,7 +126,6 @@ export struct OrbitSettingsCloudSyncPage {
     this.visibleEpoch += 1;
     this.autoRevalidate?.dispose();
     this.autoRevalidate = null;
-    this.cloudTokenDraft = '';
     this.cloudPassphraseDraft = '';
     this.editingManualPassphrase = false;
     this.deviceLinkUriDraft = '';
@@ -142,11 +149,11 @@ export struct OrbitSettingsCloudSyncPage {
   @Computed get syncDeviceLinkBindings(): OrbitSettingsControlBinding[] {
     return this.syncControlBinding('sync_device_link');
   }
-  @Computed get syncGhFlowBindings(): OrbitSettingsControlBinding[] {
-    return this.syncControlBinding('sync_gh_flow');
+  @Computed get syncAuthFlowBindings(): OrbitSettingsControlBinding[] {
+    return this.syncControlBinding('sync_auth_flow');
   }
-  @Computed get syncPatBindings(): OrbitSettingsControlBinding[] {
-    return this.syncControlBinding('sync_pat');
+  @Computed get syncServerUrlBindings(): OrbitSettingsControlBinding[] {
+    return this.syncControlBinding('sync_server_url');
   }
   @Computed get syncUnlockBindings(): OrbitSettingsControlBinding[] {
     return this.syncControlBinding('sync_unlock');
@@ -635,25 +642,20 @@ export struct OrbitSettingsCloudSyncPage {
 
             ListItem() {
               Column({ space: OrbitTokens.SPACE_SM }) {
-                Text($r('app.string.sync_github_device_flow'))
+                Text($r('app.string.sync_cloud_account_title'))
                   .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
 
                 ForEach(
-                  this.syncGhFlowBindings,
+                  this.syncAuthFlowBindings,
                   (ctrl: OrbitSettingsControlBinding): void => {
                     Column({ space: OrbitTokens.SPACE_SM }) {
-                      if (this.store.githubDeviceFlow !== null) {
-                        Text(this.store.githubDeviceFlow.user_code)
-                          .attributeModifier(orbitTextMono(ORBIT_COLOR.accentPrimary, FontWeight.Bold))
-                          .fontFeature('"tnum" 1')
+                      if (this.store.cloudAuthFlow !== null) {
+                        Text($r('app.string.settings_sync_waiting_browser'))
+                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        Text(this.store.githubDeviceFlow.verification_uri)
-                          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .copyOption(CopyOptions.LocalDevice)
                         Row({ space: OrbitTokens.SPACE_SM }) {
-                          Button($r('app.string.action_copy'), {
+                          Button($r('app.string.settings_sync_reopen_browser'), {
                             type: ButtonType.Capsule,
                             controlSize: ControlSize.SMALL,
                             stateEffect: true
@@ -670,12 +672,15 @@ export struct OrbitSettingsCloudSyncPage {
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                             .responseRegion(ORBIT_INLINE_PILL_HIT_REGIONS)
                             .layoutWeight(1)
-                            .accessibilityText($r('app.string.action_copy'))
+                            .accessibilityText($r('app.string.settings_sync_reopen_browser'))
                             .onClick((): void => {
                               if (!this.isSyncControlActive(ctrl)) {
                                 return;
                               }
-                              this.store.copyToClipboard(this.store.githubDeviceFlow?.user_code ?? '');
+                              const url = this.store.cloudAuthFlow?.authorize_url ?? '';
+                              if (url.length > 0) {
+                                openExternalWebUrl(this.getUIContext().getHostContext(), url);
+                              }
                             })
                           Button($r('app.string.settings_sync_verify_signin'), {
                             type: ButtonType.Capsule,
@@ -701,108 +706,33 @@ export struct OrbitSettingsCloudSyncPage {
                               if (!this.isSyncControlActive(ctrl)) {
                                 return;
                               }
-                              this.store.pollGithubDeviceFlow();
+                              const overrideUrl = this.serverUrlDraft.trim().length > 0
+                                ? this.serverUrlDraft.trim()
+                                : null;
+                              void this.store.pollCloudAuthFlow(overrideUrl);
                             })
                         }
                         .width('100%')
-                      } else {
-                        Button($r('app.string.sync_github_device_flow'), { type: ButtonType.Normal, stateEffect: true })
-                          .attributeModifier(
-                            orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
-                          )
+                        Button($r('app.string.action_cancel'), {
+                          type: ButtonType.Normal,
+                          stateEffect: true
+                        })
+                          .attributeModifier(orbitButtonMeta(ORBIT_COLOR.fgMuted, Color.Transparent))
                           .width('100%')
-                          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                          .borderRadius(OrbitTokens.RADIUS_MD)
-                          .enabled(!this.store.cloudSyncBusy)
-                          .accessibilityText($r('app.string.sync_github_device_flow'))
+                          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                          .accessibilityText($r('app.string.action_cancel'))
                           .onClick((): void => {
                             if (!this.isSyncControlActive(ctrl)) {
                               return;
                             }
-                            this.store.startGithubDeviceFlow();
+                            this.store.cancelCloudAuthFlow();
                           })
-                      }
-                    }
-                    .width('100%')
-                    .alignItems(HorizontalAlign.Start)
-                  },
-                  (ctrl: OrbitSettingsControlBinding): string => `sync_gh_${ctrl.renderKey}`
-                )
-              }
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(ORBIT_COLOR.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-              .alignItems(HorizontalAlign.Start)
-            }
-
-            ListItem() {
-              Column({ space: 0 }) {
-                Row({ space: OrbitTokens.SPACE_SM }) {
-                  Text($r('app.string.settings_sync_advanced_pat'))
-                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
-                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-
-                  OrbitDisclosureChevron({
-                    expanded: this.showAdvancedPat,
-                    iconSize: 12,
-                    slotSize: 18,
-                    iconColor: ORBIT_COLOR.fgMuted
-                  })
-                }
-                .width('100%')
-                .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                .padding({
-                  left: OrbitTokens.SPACE_LG,
-                  right: OrbitTokens.SPACE_LG,
-                  top: OrbitTokens.SPACE_SM,
-                  bottom: OrbitTokens.SPACE_SM
-                })
-                .alignItems(VerticalAlign.Center)
-                .focusable(true)
-                .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
-                .hoverEffect(HoverEffect.Highlight)
-                .accessibilityGroup(true)
-                .accessibilityRole(AccessibilityRoleType.BUTTON)
-                .accessibilityStateDescription(
-                  this.showAdvancedPat
-                    ? $r('app.string.a11y_state_expanded')
-                    : $r('app.string.a11y_state_collapsed')
-                )
-                .onClick((): void => {
-                  OrbitTheme.animateDisclosure(
-                    this.getUIContext(),
-                    this.store.shellStore.reducedMotion,
-                    (): void => {
-                      this.showAdvancedPat = !this.showAdvancedPat;
-                    }
-                  );
-                  this.store.triggerHapticPreset('selection');
-                })
-
-                if (this.showAdvancedPat) {
-                  Column({ space: OrbitTokens.SPACE_SM }) {
-                    Divider()
-                      .strokeWidth(OrbitTokens.HAIRLINE)
-                      .color(ORBIT_COLOR.hairline)
-                      .margin({ bottom: OrbitTokens.SPACE_XS })
-
-                    Text($r('app.string.settings_sync_pat_desc'))
-                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-
-                    ForEach(
-                      this.syncPatBindings,
-                      (ctrl: OrbitSettingsControlBinding): void => {
-                        Column({ space: OrbitTokens.SPACE_SM }) {
+                      } else {
+                        if (this.store.cloudSyncStatus === null || !this.store.cloudSyncStatus.server_configured) {
                           TextInput({
-                            placeholder: $r('app.string.settings_sync_pat_placeholder'),
-                            text: this.cloudTokenDraft
+                            placeholder: $r('app.string.settings_sync_server_url_placeholder'),
+                            text: this.serverUrlDraft
                           })
-                            .type(InputType.Password)
                             .attributeModifier(
                               orbitInputMono(
                                 ORBIT_COLOR.fgPrimary,
@@ -814,62 +744,219 @@ export struct OrbitSettingsCloudSyncPage {
                             .borderRadius(OrbitTokens.RADIUS_MD)
                             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                             .width('100%')
-                            .accessibilityText($r('app.string.settings_sync_pat_input_a11y'))
+                            .accessibilityText($r('app.string.settings_sync_server_url_input_a11y'))
                             .onChange((val: string): void => {
                               if (!this.isSyncControlActive(ctrl)) {
                                 return;
                               }
-                              this.cloudTokenDraft = val;
-                            })
-
-                          Button(
-                            this.store.cloudSyncBusy
-                              ? $r('app.string.common_connecting')
-                              : $r('app.string.settings_sync_connect_github'),
-                            { type: ButtonType.Normal, stateEffect: true }
-                          )
-                            .attributeModifier(
-                              orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
-                            )
-                            .width('100%')
-                            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-                            .borderRadius(OrbitTokens.RADIUS_MD)
-                            .enabled(!this.store.cloudSyncBusy && this.cloudTokenDraft.trim().length > 0)
-                            .accessibilityText($r('app.string.settings_sync_connect_github'))
-                            .onClick((): void => {
-                              if (!this.isSyncControlActive(ctrl)) {
-                                return;
-                              }
-                              dismissHarmonyKeyboard(this.getUIContext());
-                              const tokenVal = this.cloudTokenDraft;
-                              this.store.cloudSyncLoginWithToken(tokenVal).then((ok: boolean): void => {
-                                if (ok && this.isSyncControlActive(ctrl)) {
-                                  this.cloudTokenDraft = '';
-                                }
-                              }).catch((_err: Object): void => {});
+                              this.serverUrlDraft = val;
                             })
                         }
-                        .width('100%')
-                      },
-                      (ctrl: OrbitSettingsControlBinding): string => `sync_pat_${ctrl.renderKey}`
-                    )
+                        Button($r('app.string.sync_github_device_flow'), { type: ButtonType.Normal, stateEffect: true })
+                          .attributeModifier(
+                            orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
+                          )
+                          .width('100%')
+                          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                          .borderRadius(OrbitTokens.RADIUS_MD)
+                          .enabled(
+                            !this.store.cloudSyncBusy &&
+                            ((this.store.cloudSyncStatus !== null && this.store.cloudSyncStatus.server_configured) ||
+                              this.serverUrlDraft.trim().length > 0)
+                          )
+                          .accessibilityText($r('app.string.sync_github_device_flow'))
+                          .onClick((): void => {
+                            if (!this.isSyncControlActive(ctrl)) {
+                              return;
+                            }
+                            dismissHarmonyKeyboard(this.getUIContext());
+                            const overrideUrl = this.serverUrlDraft.trim().length > 0
+                              ? this.serverUrlDraft.trim()
+                              : null;
+                            this.store.startCloudAuthFlow('github', overrideUrl).then((started): void => {
+                              if (started !== null && this.isSyncControlActive(ctrl)) {
+                                openExternalWebUrl(
+                                  this.getUIContext().getHostContext(),
+                                  started.authorize_url
+                                );
+                              }
+                            }).catch((_err: Object): void => {});
+                          })
+                        Button($r('app.string.sync_google_signin'), { type: ButtonType.Normal, stateEffect: true })
+                          .attributeModifier(
+                            orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                          )
+                          .width('100%')
+                          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                          .borderRadius(OrbitTokens.RADIUS_MD)
+                          .enabled(
+                            !this.store.cloudSyncBusy &&
+                            ((this.store.cloudSyncStatus !== null && this.store.cloudSyncStatus.server_configured) ||
+                              this.serverUrlDraft.trim().length > 0)
+                          )
+                          .accessibilityText($r('app.string.sync_google_signin'))
+                          .onClick((): void => {
+                            if (!this.isSyncControlActive(ctrl)) {
+                              return;
+                            }
+                            dismissHarmonyKeyboard(this.getUIContext());
+                            const overrideUrl = this.serverUrlDraft.trim().length > 0
+                              ? this.serverUrlDraft.trim()
+                              : null;
+                            this.store.startCloudAuthFlow('google', overrideUrl).then((started): void => {
+                              if (started !== null && this.isSyncControlActive(ctrl)) {
+                                openExternalWebUrl(
+                                  this.getUIContext().getHostContext(),
+                                  started.authorize_url
+                                );
+                              }
+                            }).catch((_err: Object): void => {});
+                          })
+                      }
+                    }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Start)
+                  },
+                  (ctrl: OrbitSettingsControlBinding): string => `sync_auth_${ctrl.renderKey}`
+                )
+              }
+              .width('100%')
+              .padding(OrbitTokens.SPACE_LG)
+              .backgroundColor(ORBIT_COLOR.listCard)
+              .borderRadius(OrbitTokens.RADIUS_LG)
+              .alignItems(HorizontalAlign.Start)
+            }
+
+            if (this.store.cloudSyncStatus !== null && this.store.cloudSyncStatus.server_configured) {
+              ListItem() {
+                Column({ space: 0 }) {
+                  Row({ space: OrbitTokens.SPACE_SM }) {
+                    Text($r('app.string.settings_sync_server_url_title'))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+
+                    OrbitDisclosureChevron({
+                      expanded: this.showServerUrlConfig,
+                      iconSize: 12,
+                      slotSize: 18,
+                      iconColor: ORBIT_COLOR.fgMuted
+                    })
                   }
                   .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
                   .padding({
                     left: OrbitTokens.SPACE_LG,
                     right: OrbitTokens.SPACE_LG,
-                    top: 0,
-                    bottom: OrbitTokens.SPACE_LG
+                    top: OrbitTokens.SPACE_SM,
+                    bottom: OrbitTokens.SPACE_SM
                   })
-                  .alignItems(HorizontalAlign.Start)
-                  .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
+                  .alignItems(VerticalAlign.Center)
+                  .focusable(true)
+                  .attributeModifier(orbitInteractiveRowBg(Color.Transparent, ORBIT_COLOR.headerBtnPressed))
+                  .hoverEffect(HoverEffect.Highlight)
+                  .accessibilityGroup(true)
+                  .accessibilityRole(AccessibilityRoleType.BUTTON)
+                  .accessibilityStateDescription(
+                    this.showServerUrlConfig
+                      ? $r('app.string.a11y_state_expanded')
+                      : $r('app.string.a11y_state_collapsed')
+                  )
+                  .onClick((): void => {
+                    OrbitTheme.animateDisclosure(
+                      this.getUIContext(),
+                      this.store.shellStore.reducedMotion,
+                      (): void => {
+                        this.showServerUrlConfig = !this.showServerUrlConfig;
+                      }
+                    );
+                    this.store.triggerHapticPreset('selection');
+                  })
+
+                  if (this.showServerUrlConfig) {
+                    Column({ space: OrbitTokens.SPACE_SM }) {
+                      Divider()
+                        .strokeWidth(OrbitTokens.HAIRLINE)
+                        .color(ORBIT_COLOR.hairline)
+                        .margin({ bottom: OrbitTokens.SPACE_XS })
+
+                      Text($r('app.string.settings_sync_server_url_desc'))
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+
+                      ForEach(
+                        this.syncServerUrlBindings,
+                        (ctrl: OrbitSettingsControlBinding): void => {
+                          Column({ space: OrbitTokens.SPACE_SM }) {
+                            TextInput({
+                              placeholder: $r('app.string.settings_sync_server_url_placeholder'),
+                              text: this.serverUrlDraft
+                            })
+                              .attributeModifier(
+                                orbitInputMono(
+                                  ORBIT_COLOR.fgPrimary,
+                                  ORBIT_COLOR.fgMuted,
+                                  ORBIT_COLOR.subtleSurface
+                                )
+                              )
+                              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                              .borderRadius(OrbitTokens.RADIUS_MD)
+                              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
+                              .width('100%')
+                              .accessibilityText($r('app.string.settings_sync_server_url_input_a11y'))
+                              .onChange((val: string): void => {
+                                if (!this.isSyncControlActive(ctrl)) {
+                                  return;
+                                }
+                                this.serverUrlDraft = val;
+                              })
+
+                            Button($r('app.string.action_confirm'), { type: ButtonType.Normal, stateEffect: true })
+                              .attributeModifier(
+                                orbitButtonSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.subtleSurface)
+                              )
+                              .width('100%')
+                              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                              .borderRadius(OrbitTokens.RADIUS_MD)
+                              .enabled(!this.store.cloudSyncBusy)
+                              .accessibilityText($r('app.string.action_confirm'))
+                              .onClick((): void => {
+                                if (!this.isSyncControlActive(ctrl)) {
+                                  return;
+                                }
+                                dismissHarmonyKeyboard(this.getUIContext());
+                                const nextUrl = this.serverUrlDraft.trim().length > 0
+                                  ? this.serverUrlDraft.trim()
+                                  : null;
+                                if (this.store.cloudSyncSetServerUrl(nextUrl)) {
+                                  this.showServerUrlConfig = false;
+                                }
+                              })
+                          }
+                          .width('100%')
+                        },
+                        (ctrl: OrbitSettingsControlBinding): string => `sync_srv_${ctrl.renderKey}`
+                      )
+                    }
+                    .width('100%')
+                    .padding({
+                      left: OrbitTokens.SPACE_LG,
+                      right: OrbitTokens.SPACE_LG,
+                      top: 0,
+                      bottom: OrbitTokens.SPACE_LG
+                    })
+                    .alignItems(HorizontalAlign.Start)
+                    .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
+                  }
                 }
+                .width('100%')
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .borderRadius(OrbitTokens.RADIUS_LG)
+                .clip(true)
+                .alignItems(HorizontalAlign.Start)
               }
-              .width('100%')
-              .backgroundColor(ORBIT_COLOR.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-              .clip(true)
-              .alignItems(HorizontalAlign.Start)
             }
           } else if (this.store.cloudSyncStatus.state === 'locked') {
             ListItem() {

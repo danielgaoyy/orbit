@@ -1,5 +1,5 @@
 /**
- * Cloud Sync (GitHub Gist E2EE), Device Link QR, GitHub Device Flow,
+ * Cloud Sync (Orbit Cloud Sync Worker + D1 E2EE), Device Link QR, OAuth Web Flow,
  * HarmonyOS Push Kit registration, and remote daemon upgrade controller.
  *
  * Extracted from `OrbitHarmonyStore.ets` with:
@@ -22,10 +22,10 @@ import { orbitLogInfo, orbitLogWarn } from '../OrbitLogger';
 import { clonePushPreferences, defaultPushPreferences } from '../OrbitNotificationEngine';
 import { OrbitPreferencesStore } from '../OrbitPreferences';
 import {
+  CloudAuthFlowPollDto,
+  CloudAuthFlowStartDto,
   CloudSyncResultDto,
   CloudSyncStatusDto,
-  GithubDeviceFlowPollDto,
-  GithubDeviceFlowStartDto,
   HostCardDto,
   PushPreferencesDto,
   PushPreferenceField,
@@ -56,7 +56,7 @@ export class OrbitCloudSyncAndPushStore {
   @Trace public cloudSyncStatus: CloudSyncStatusDto | null = null;
   @Trace public cloudSyncBusy: boolean = false;
   @Trace public deviceLinkUri: string = '';
-  @Trace public githubDeviceFlow: GithubDeviceFlowStartDto | null = null;
+  @Trace public cloudAuthFlow: CloudAuthFlowStartDto | null = null;
   @Trace public pushToken: string = '';
   @Trace public pushStatusMessage: string = '';
   @Trace public pushSyncedHostIds: string[] = [];
@@ -143,7 +143,7 @@ export class OrbitCloudSyncAndPushStore {
     }
   }
 
-  // --- Cloud Sync (GitHub Gist E2EE) ---
+  // --- Cloud Sync (Orbit Cloud Sync E2EE) ---
 
   public refreshCloudSyncStatus(): void {
     const bridge = this.host.getBridge();
@@ -170,25 +170,22 @@ export class OrbitCloudSyncAndPushStore {
     }
   }
 
-  public async cloudSyncLoginWithToken(token: string): Promise<boolean> {
+  public cloudSyncSetServerUrl(serverUrl: string | null): boolean {
     const bridge = this.host.getBridge();
-    const clean = token.trim();
-    if (bridge === null || clean.length === 0 || this.cloudSyncBusy) {
+    if (bridge === null) {
       return false;
     }
-    this.cloudSyncBusy = true;
     try {
-      const json = await bridge.cloudSyncLoginWithTokenJson(clean);
-      this.applyCloudSyncStatus(JSON.parse(json) as CloudSyncStatusDto);
-      this.host.showToast('Connected GitHub account', false);
-      this.host.triggerHapticPreset('success');
+      const clean = serverUrl !== null && serverUrl.trim().length > 0 ? serverUrl.trim() : null;
+      this.applyCloudSyncStatus(JSON.parse(
+        bridge.cloudSyncSetServerUrlJson(clean)
+      ) as CloudSyncStatusDto);
+      this.host.triggerHapticPreset('selection');
       return true;
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncLoginWithTokenJson failed', err as Object);
-      this.host.showToast((err as Error).message || 'GitHub sign-in failed', true);
+      orbitLogWarn('OrbitStore', 'cloudSyncSetServerUrlJson failed', err as Object);
+      this.host.showToast((err as Error).message || 'Invalid Cloud Sync server URL', true);
       return false;
-    } finally {
-      this.cloudSyncBusy = false;
     }
   }
 
@@ -263,6 +260,7 @@ export class OrbitCloudSyncAndPushStore {
       this.applyCloudSyncStatus(JSON.parse(
         bridge.cloudSyncLogoutJson(clearLocalHosts)
       ) as CloudSyncStatusDto);
+      this.cloudAuthFlow = null;
       this.host.reloadFleet();
       this.host.showToast('Disconnected Cloud Sync', false);
       this.host.triggerHapticPreset('warning');
@@ -354,53 +352,71 @@ export class OrbitCloudSyncAndPushStore {
     }
   }
 
-  public async startGithubDeviceFlow(): Promise<void> {
+  public async startCloudAuthFlow(
+    provider: string,
+    serverUrlOverride: string | null = null
+  ): Promise<CloudAuthFlowStartDto | null> {
     const bridge = this.host.getBridge();
     if (bridge === null || this.cloudSyncBusy) {
-      return;
+      return null;
     }
+    const cleanUrl = serverUrlOverride !== null && serverUrlOverride.trim().length > 0
+      ? serverUrlOverride.trim()
+      : null;
     this.cloudSyncBusy = true;
     try {
-      const json = await bridge.cloudSyncStartGithubDeviceFlowJson(null);
-      this.githubDeviceFlow = JSON.parse(json) as GithubDeviceFlowStartDto;
-      this.host.copyToClipboard(
-        this.githubDeviceFlow.user_code,
-        `Copied code ${this.githubDeviceFlow.user_code}`
-      );
+      const json = await bridge.cloudSyncStartAuthFlowJson(provider, cleanUrl);
+      const started = JSON.parse(json) as CloudAuthFlowStartDto;
+      this.cloudAuthFlow = started;
+      return started;
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncStartGithubDeviceFlowJson failed', err as Object);
-      this.host.showToast((err as Error).message || 'GitHub sign-in unavailable', true);
+      orbitLogWarn('OrbitStore', 'cloudSyncStartAuthFlowJson failed', err as Object);
+      this.host.showToast((err as Error).message || 'Cloud sign-in unavailable', true);
+      return null;
     } finally {
       this.cloudSyncBusy = false;
     }
   }
 
-  public async pollGithubDeviceFlow(): Promise<string> {
+  public async pollCloudAuthFlow(serverUrlOverride: string | null = null): Promise<string> {
     const bridge = this.host.getBridge();
-    if (bridge === null || this.githubDeviceFlow === null) {
+    if (bridge === null || this.cloudAuthFlow === null) {
       return 'idle';
     }
+    const cleanUrl = serverUrlOverride !== null && serverUrlOverride.trim().length > 0
+      ? serverUrlOverride.trim()
+      : null;
     try {
-      const json = await bridge.cloudSyncPollGithubDeviceFlowJson(
-        this.githubDeviceFlow.device_code,
-        null
+      const json = await bridge.cloudSyncPollAuthFlowJson(
+        this.cloudAuthFlow.flow_id,
+        this.cloudAuthFlow.poll_secret,
+        cleanUrl
       );
-      const polled = JSON.parse(json) as GithubDeviceFlowPollDto;
+      const polled = JSON.parse(json) as CloudAuthFlowPollDto;
       if (polled.status === 'authorized') {
-        this.githubDeviceFlow = null;
-        this.refreshCloudSyncStatus();
+        const providerLabel = this.cloudAuthFlow.provider === 'google' ? 'Google' : 'GitHub';
+        this.cloudAuthFlow = null;
+        if (polled.sync_status !== undefined && polled.sync_status !== null) {
+          this.applyCloudSyncStatus(polled.sync_status);
+        } else {
+          this.refreshCloudSyncStatus();
+        }
         this.host.reloadFleet();
-        this.host.showToast('Signed in with GitHub', false);
+        this.host.showToast(`Signed in with ${providerLabel}`, false);
         this.host.triggerHapticPreset('success');
       } else if (polled.status === 'expired' || polled.status === 'denied') {
-        this.githubDeviceFlow = null;
-        this.host.showToast(`GitHub sign-in ${polled.status}`, true);
+        this.cloudAuthFlow = null;
+        this.host.showToast(polled.error || `Cloud sign-in ${polled.status}`, true);
       }
       return polled.status;
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'cloudSyncPollGithubDeviceFlowJson failed', err as Object);
+      orbitLogWarn('OrbitStore', 'cloudSyncPollAuthFlowJson failed', err as Object);
       return 'error';
     }
+  }
+
+  public cancelCloudAuthFlow(): void {
+    this.cloudAuthFlow = null;
   }
 
   public async upgradeHostDaemon(hostId: string): Promise<void> {

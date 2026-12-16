@@ -931,21 +931,19 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func cloudSyncImportDeviceLinkUri(uri: String) throws  -> FfiCloudSyncResult
     
-    func cloudSyncLoginWithToken(token: String) throws  -> FfiCloudSyncStatus
-    
     func cloudSyncLogout(clearLocalHosts: Bool) throws  -> FfiCloudSyncStatus
     
     func cloudSyncNow() throws  -> FfiCloudSyncResult
     
-    func cloudSyncPollGithubDeviceFlow(deviceCode: String, clientIdOverride: String?) throws  -> FfiCloudSyncDevicePoll
+    func cloudSyncPollAuthFlow(flowId: String, pollSecret: String, serverUrlOverride: String?) throws  -> FfiCloudSyncDevicePoll
     
     func cloudSyncSetAutoSync(enabled: Bool) throws  -> FfiCloudSyncStatus
     
-    func cloudSyncSetGithubClientId(clientId: String?) throws  -> FfiCloudSyncStatus
-    
     func cloudSyncSetManualPassphraseMode(requireManual: Bool) throws  -> FfiCloudSyncStatus
     
-    func cloudSyncStartGithubDeviceFlow(clientIdOverride: String?) throws  -> FfiGitHubDeviceFlowStart
+    func cloudSyncSetServerUrl(serverUrl: String?) throws  -> FfiCloudSyncStatus
+    
+    func cloudSyncStartAuthFlow(provider: FfiCloudAuthProvider, serverUrlOverride: String?) throws  -> FfiCloudAuthFlowStart
     
     func cloudSyncStatus()  -> FfiCloudSyncStatus
     
@@ -1806,16 +1804,6 @@ open func cloudSyncImportDeviceLinkUri(uri: String)throws  -> FfiCloudSyncResult
 })
 }
     
-open func cloudSyncLoginWithToken(token: String)throws  -> FfiCloudSyncStatus  {
-    return try  FfiConverterTypeFfiCloudSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_login_with_token(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(token),uniffiCallStatus
-    )
-})
-}
-    
 open func cloudSyncLogout(clearLocalHosts: Bool)throws  -> FfiCloudSyncStatus  {
     return try  FfiConverterTypeFfiCloudSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -1835,13 +1823,14 @@ open func cloudSyncNow()throws  -> FfiCloudSyncResult  {
 })
 }
     
-open func cloudSyncPollGithubDeviceFlow(deviceCode: String, clientIdOverride: String?)throws  -> FfiCloudSyncDevicePoll  {
+open func cloudSyncPollAuthFlow(flowId: String, pollSecret: String, serverUrlOverride: String?)throws  -> FfiCloudSyncDevicePoll  {
     return try  FfiConverterTypeFfiCloudSyncDevicePoll_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_github_device_flow(
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_auth_flow(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(deviceCode),
-        FfiConverterOptionString.lower(clientIdOverride),uniffiCallStatus
+        FfiConverterString.lower(flowId),
+        FfiConverterString.lower(pollSecret),
+        FfiConverterOptionString.lower(serverUrlOverride),uniffiCallStatus
     )
 })
 }
@@ -1856,16 +1845,6 @@ open func cloudSyncSetAutoSync(enabled: Bool)throws  -> FfiCloudSyncStatus  {
 })
 }
     
-open func cloudSyncSetGithubClientId(clientId: String?)throws  -> FfiCloudSyncStatus  {
-    return try  FfiConverterTypeFfiCloudSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
-        uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_github_client_id(
-            self.uniffiCloneHandle(),
-        FfiConverterOptionString.lower(clientId),uniffiCallStatus
-    )
-})
-}
-    
 open func cloudSyncSetManualPassphraseMode(requireManual: Bool)throws  -> FfiCloudSyncStatus  {
     return try  FfiConverterTypeFfiCloudSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -1876,12 +1855,23 @@ open func cloudSyncSetManualPassphraseMode(requireManual: Bool)throws  -> FfiClo
 })
 }
     
-open func cloudSyncStartGithubDeviceFlow(clientIdOverride: String?)throws  -> FfiGitHubDeviceFlowStart  {
-    return try  FfiConverterTypeFfiGitHubDeviceFlowStart_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+open func cloudSyncSetServerUrl(serverUrl: String?)throws  -> FfiCloudSyncStatus  {
+    return try  FfiConverterTypeFfiCloudSyncStatus_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
-    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_github_device_flow(
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_server_url(
             self.uniffiCloneHandle(),
-        FfiConverterOptionString.lower(clientIdOverride),uniffiCallStatus
+        FfiConverterOptionString.lower(serverUrl),uniffiCallStatus
+    )
+})
+}
+    
+open func cloudSyncStartAuthFlow(provider: FfiCloudAuthProvider, serverUrlOverride: String?)throws  -> FfiCloudAuthFlowStart  {
+    return try  FfiConverterTypeFfiCloudAuthFlowStart_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_auth_flow(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiCloudAuthProvider_lower(provider),
+        FfiConverterOptionString.lower(serverUrlOverride),uniffiCallStatus
     )
 })
 }
@@ -8281,6 +8271,76 @@ public func FfiConverterTypeFfiClientUiPreferencesPatch_lower(_ value: FfiClient
 }
 
 
+public struct FfiCloudAuthFlowStart: Equatable, Hashable {
+    public var flowId: String
+    public var pollSecret: String
+    public var provider: FfiCloudAuthProvider
+    public var authorizeUrl: String
+    public var expiresInSecs: UInt64
+    public var intervalSecs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(flowId: String, pollSecret: String, provider: FfiCloudAuthProvider, authorizeUrl: String, expiresInSecs: UInt64, intervalSecs: UInt64) {
+        self.flowId = flowId
+        self.pollSecret = pollSecret
+        self.provider = provider
+        self.authorizeUrl = authorizeUrl
+        self.expiresInSecs = expiresInSecs
+        self.intervalSecs = intervalSecs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiCloudAuthFlowStart: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCloudAuthFlowStart: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCloudAuthFlowStart {
+        return
+            try FfiCloudAuthFlowStart(
+                flowId: FfiConverterString.read(from: &buf), 
+                pollSecret: FfiConverterString.read(from: &buf), 
+                provider: FfiConverterTypeFfiCloudAuthProvider.read(from: &buf), 
+                authorizeUrl: FfiConverterString.read(from: &buf), 
+                expiresInSecs: FfiConverterUInt64.read(from: &buf), 
+                intervalSecs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiCloudAuthFlowStart, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.flowId, into: &buf)
+        FfiConverterString.write(value.pollSecret, into: &buf)
+        FfiConverterTypeFfiCloudAuthProvider.write(value.provider, into: &buf)
+        FfiConverterString.write(value.authorizeUrl, into: &buf)
+        FfiConverterUInt64.write(value.expiresInSecs, into: &buf)
+        FfiConverterUInt64.write(value.intervalSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCloudAuthFlowStart_lift(_ buf: RustBuffer) throws -> FfiCloudAuthFlowStart {
+    return try FfiConverterTypeFfiCloudAuthFlowStart.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCloudAuthFlowStart_lower(_ value: FfiCloudAuthFlowStart) -> RustBuffer {
+    return FfiConverterTypeFfiCloudAuthFlowStart.lower(value)
+}
+
+
 public struct FfiCloudSyncDevicePoll: Equatable, Hashable {
     public var status: FfiCloudSyncDevicePollStatus
     public var intervalSecs: UInt64?
@@ -8354,11 +8414,10 @@ public struct FfiCloudSyncResult: Equatable, Hashable {
     public var pushedRemote: Bool
     public var vaultRevision: UInt64
     public var syncedAtMs: Int64
-    public var gistHtmlUrl: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostsAdded: UInt32, hostsUpdated: UInt32, hostsRemoved: UInt32, projectsAdded: UInt32, projectsUpdated: UInt32, projectsRemoved: UInt32, preferencesUpdated: UInt32, pushedRemote: Bool, vaultRevision: UInt64, syncedAtMs: Int64, gistHtmlUrl: String?) {
+    public init(hostsAdded: UInt32, hostsUpdated: UInt32, hostsRemoved: UInt32, projectsAdded: UInt32, projectsUpdated: UInt32, projectsRemoved: UInt32, preferencesUpdated: UInt32, pushedRemote: Bool, vaultRevision: UInt64, syncedAtMs: Int64) {
         self.hostsAdded = hostsAdded
         self.hostsUpdated = hostsUpdated
         self.hostsRemoved = hostsRemoved
@@ -8369,7 +8428,6 @@ public struct FfiCloudSyncResult: Equatable, Hashable {
         self.pushedRemote = pushedRemote
         self.vaultRevision = vaultRevision
         self.syncedAtMs = syncedAtMs
-        self.gistHtmlUrl = gistHtmlUrl
     }
 
     
@@ -8397,8 +8455,7 @@ public struct FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer {
                 preferencesUpdated: FfiConverterUInt32.read(from: &buf), 
                 pushedRemote: FfiConverterBool.read(from: &buf), 
                 vaultRevision: FfiConverterUInt64.read(from: &buf), 
-                syncedAtMs: FfiConverterInt64.read(from: &buf), 
-                gistHtmlUrl: FfiConverterOptionString.read(from: &buf)
+                syncedAtMs: FfiConverterInt64.read(from: &buf)
         )
     }
 
@@ -8413,7 +8470,6 @@ public struct FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer {
         FfiConverterBool.write(value.pushedRemote, into: &buf)
         FfiConverterUInt64.write(value.vaultRevision, into: &buf)
         FfiConverterInt64.write(value.syncedAtMs, into: &buf)
-        FfiConverterOptionString.write(value.gistHtmlUrl, into: &buf)
     }
 }
 
@@ -8436,13 +8492,14 @@ public func FfiConverterTypeFfiCloudSyncResult_lower(_ value: FfiCloudSyncResult
 public struct FfiCloudSyncStatus: Equatable, Hashable {
     public var state: FfiCloudSyncState
     public var provider: String
-    public var githubOauthConfigured: Bool
-    public var githubClientIdOverride: String?
+    public var serverConfigured: Bool
+    public var serverUrlOverride: String?
+    public var effectiveServerUrl: String?
+    public var authProvider: String?
+    public var accountId: String?
     public var accountLogin: String?
     public var accountName: String?
     public var accountAvatarUrl: String?
-    public var gistId: String?
-    public var gistHtmlUrl: String?
     public var remoteVaultExists: Bool
     public var autoSyncEnabled: Bool
     public var instantUnlockEnabled: Bool
@@ -8454,16 +8511,17 @@ public struct FfiCloudSyncStatus: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(state: FfiCloudSyncState, provider: String, githubOauthConfigured: Bool, githubClientIdOverride: String?, accountLogin: String?, accountName: String?, accountAvatarUrl: String?, gistId: String?, gistHtmlUrl: String?, remoteVaultExists: Bool, autoSyncEnabled: Bool, instantUnlockEnabled: Bool, lastSyncedAtMs: Int64?, lastVaultRevision: UInt64, syncedHostCount: UInt32, syncedProjectCount: UInt32, lastError: String?) {
+    public init(state: FfiCloudSyncState, provider: String, serverConfigured: Bool, serverUrlOverride: String?, effectiveServerUrl: String?, authProvider: String?, accountId: String?, accountLogin: String?, accountName: String?, accountAvatarUrl: String?, remoteVaultExists: Bool, autoSyncEnabled: Bool, instantUnlockEnabled: Bool, lastSyncedAtMs: Int64?, lastVaultRevision: UInt64, syncedHostCount: UInt32, syncedProjectCount: UInt32, lastError: String?) {
         self.state = state
         self.provider = provider
-        self.githubOauthConfigured = githubOauthConfigured
-        self.githubClientIdOverride = githubClientIdOverride
+        self.serverConfigured = serverConfigured
+        self.serverUrlOverride = serverUrlOverride
+        self.effectiveServerUrl = effectiveServerUrl
+        self.authProvider = authProvider
+        self.accountId = accountId
         self.accountLogin = accountLogin
         self.accountName = accountName
         self.accountAvatarUrl = accountAvatarUrl
-        self.gistId = gistId
-        self.gistHtmlUrl = gistHtmlUrl
         self.remoteVaultExists = remoteVaultExists
         self.autoSyncEnabled = autoSyncEnabled
         self.instantUnlockEnabled = instantUnlockEnabled
@@ -8492,13 +8550,14 @@ public struct FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer {
             try FfiCloudSyncStatus(
                 state: FfiConverterTypeFfiCloudSyncState.read(from: &buf), 
                 provider: FfiConverterString.read(from: &buf), 
-                githubOauthConfigured: FfiConverterBool.read(from: &buf), 
-                githubClientIdOverride: FfiConverterOptionString.read(from: &buf), 
+                serverConfigured: FfiConverterBool.read(from: &buf), 
+                serverUrlOverride: FfiConverterOptionString.read(from: &buf), 
+                effectiveServerUrl: FfiConverterOptionString.read(from: &buf), 
+                authProvider: FfiConverterOptionString.read(from: &buf), 
+                accountId: FfiConverterOptionString.read(from: &buf), 
                 accountLogin: FfiConverterOptionString.read(from: &buf), 
                 accountName: FfiConverterOptionString.read(from: &buf), 
                 accountAvatarUrl: FfiConverterOptionString.read(from: &buf), 
-                gistId: FfiConverterOptionString.read(from: &buf), 
-                gistHtmlUrl: FfiConverterOptionString.read(from: &buf), 
                 remoteVaultExists: FfiConverterBool.read(from: &buf), 
                 autoSyncEnabled: FfiConverterBool.read(from: &buf), 
                 instantUnlockEnabled: FfiConverterBool.read(from: &buf), 
@@ -8513,13 +8572,14 @@ public struct FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer {
     public static func write(_ value: FfiCloudSyncStatus, into buf: inout [UInt8]) {
         FfiConverterTypeFfiCloudSyncState.write(value.state, into: &buf)
         FfiConverterString.write(value.provider, into: &buf)
-        FfiConverterBool.write(value.githubOauthConfigured, into: &buf)
-        FfiConverterOptionString.write(value.githubClientIdOverride, into: &buf)
+        FfiConverterBool.write(value.serverConfigured, into: &buf)
+        FfiConverterOptionString.write(value.serverUrlOverride, into: &buf)
+        FfiConverterOptionString.write(value.effectiveServerUrl, into: &buf)
+        FfiConverterOptionString.write(value.authProvider, into: &buf)
+        FfiConverterOptionString.write(value.accountId, into: &buf)
         FfiConverterOptionString.write(value.accountLogin, into: &buf)
         FfiConverterOptionString.write(value.accountName, into: &buf)
         FfiConverterOptionString.write(value.accountAvatarUrl, into: &buf)
-        FfiConverterOptionString.write(value.gistId, into: &buf)
-        FfiConverterOptionString.write(value.gistHtmlUrl, into: &buf)
         FfiConverterBool.write(value.remoteVaultExists, into: &buf)
         FfiConverterBool.write(value.autoSyncEnabled, into: &buf)
         FfiConverterBool.write(value.instantUnlockEnabled, into: &buf)
@@ -10954,72 +11014,6 @@ public func FfiConverterTypeFfiGitFileEntry_lift(_ buf: RustBuffer) throws -> Ff
 #endif
 public func FfiConverterTypeFfiGitFileEntry_lower(_ value: FfiGitFileEntry) -> RustBuffer {
     return FfiConverterTypeFfiGitFileEntry.lower(value)
-}
-
-
-public struct FfiGitHubDeviceFlowStart: Equatable, Hashable {
-    public var deviceCode: String
-    public var userCode: String
-    public var verificationUri: String
-    public var expiresInSecs: UInt64
-    public var intervalSecs: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(deviceCode: String, userCode: String, verificationUri: String, expiresInSecs: UInt64, intervalSecs: UInt64) {
-        self.deviceCode = deviceCode
-        self.userCode = userCode
-        self.verificationUri = verificationUri
-        self.expiresInSecs = expiresInSecs
-        self.intervalSecs = intervalSecs
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension FfiGitHubDeviceFlowStart: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiGitHubDeviceFlowStart: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiGitHubDeviceFlowStart {
-        return
-            try FfiGitHubDeviceFlowStart(
-                deviceCode: FfiConverterString.read(from: &buf), 
-                userCode: FfiConverterString.read(from: &buf), 
-                verificationUri: FfiConverterString.read(from: &buf), 
-                expiresInSecs: FfiConverterUInt64.read(from: &buf), 
-                intervalSecs: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiGitHubDeviceFlowStart, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.deviceCode, into: &buf)
-        FfiConverterString.write(value.userCode, into: &buf)
-        FfiConverterString.write(value.verificationUri, into: &buf)
-        FfiConverterUInt64.write(value.expiresInSecs, into: &buf)
-        FfiConverterUInt64.write(value.intervalSecs, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiGitHubDeviceFlowStart_lift(_ buf: RustBuffer) throws -> FfiGitHubDeviceFlowStart {
-    return try FfiConverterTypeFfiGitHubDeviceFlowStart.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiGitHubDeviceFlowStart_lower(_ value: FfiGitHubDeviceFlowStart) -> RustBuffer {
-    return FfiConverterTypeFfiGitHubDeviceFlowStart.lower(value)
 }
 
 
@@ -24932,6 +24926,72 @@ public func FfiConverterTypeFfiClientPlatform_lower(_ value: FfiClientPlatform) 
 
 
 
+public enum FfiCloudAuthProvider: Equatable, Hashable {
+    
+    case github
+    case google
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiCloudAuthProvider: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCloudAuthProvider: FfiConverterRustBuffer {
+    typealias SwiftType = FfiCloudAuthProvider
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCloudAuthProvider {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .github
+        
+        case 2: return .google
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiCloudAuthProvider, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .github:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .google:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCloudAuthProvider_lift(_ buf: RustBuffer) throws -> FfiCloudAuthProvider {
+    return try FfiConverterTypeFfiCloudAuthProvider.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCloudAuthProvider_lower(_ value: FfiCloudAuthProvider) -> RustBuffer {
+    return FfiConverterTypeFfiCloudAuthProvider.lower(value)
+}
+
+
+
+
 public enum FfiCloudSyncDevicePollStatus: Equatable, Hashable {
     
     case pending
@@ -37852,28 +37912,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_import_device_link_uri() != 18979) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_login_with_token() != 37302) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_logout() != 45701) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_now() != 58181) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_github_device_flow() != 17558) {
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_auth_flow() != 34484) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_auto_sync() != 54195) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_github_client_id() != 62078) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_manual_passphrase_mode() != 55160) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_github_device_flow() != 41593) {
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_server_url() != 25024) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_auth_flow() != 46908) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_status() != 50836) {

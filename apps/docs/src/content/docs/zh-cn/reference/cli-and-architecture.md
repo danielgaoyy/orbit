@@ -16,7 +16,7 @@ description: orbit 单二进制完整子命令速查、14 个 Rust Crate 与 6 �
 | `orbit relay up \| tunnel \| allow \| status \| down` | 启动与管理 `< 6 MB` 自托管零知识中继（`up` 公网 TCP，`tunnel` 零入站端口 Cloudflare Tunnel）。 |
 | `orbit use-relay [HOST:PORT \| SSH_ALIAS]` | 挂载中继地址、经 `~/.ssh/config` 自动部署中继，或加 `--clear` 切回局域网/Tailscale 直连。 |
 | `orbit pair [--rotate-secret]` | 输出多机 `orbit://pair/...` 配对码与终端二维码；`--rotate-secret` 轮换密钥并断开现有 E2EE 会话。 |
-| `orbit login \| sync \| logout` | 零服务器加密 GitHub Secret Gist 云同步（`--mesh` 自动编织多机 Mesh；`--device-link-stdin` 导入 Device Link）。 |
+| `orbit login \| sync \| logout` | 基于 Cloudflare Workers + D1 的零知识加密 Orbit 云同步（支持 `--provider github\|google`、`--mesh` 自动编织多机 Mesh、`--device-link-stdin` 导入 Device Link）。 |
 | `orbit upgrade [--all] [--force]` | 经 SHA-256 校验的自升级与热重启（`--all` 优先升级已连接的远端舰队主机）。 |
 
 ### 代理编排、工作树与自动化

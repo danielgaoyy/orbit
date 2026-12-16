@@ -16,7 +16,7 @@ All commands live inside the single static `orbit` binary (`crates/orbit-cli`).
 | `orbit relay up \| tunnel \| allow \| status \| down` | Run a self-hosted `< 6 MB` zero-knowledge Relay (public TCP via `up` or zero-inbound-port Cloudflare Tunnel via `tunnel`). |
 | `orbit use-relay [HOST:PORT \| SSH_ALIAS]` | Attach to a relay, auto-provision over `~/.ssh/config`, or `--clear` to revert to direct LAN/Tailscale. |
 | `orbit pair [--rotate-secret]` | Print a multi-host `orbit://pair/...` URI and terminal QR code; `--rotate-secret` rotates credentials and disconnects active E2EE sessions. |
-| `orbit login \| sync \| logout` | Zero-server encrypted GitHub Secret Gist Cloud Sync (`--mesh` wires fleet peers across machines; `--device-link-stdin` imports a Device Link session). |
+| `orbit login \| sync \| logout` | Zero-knowledge encrypted Orbit Cloud Sync via Cloudflare Workers + D1 (`--provider github\|google`, `--mesh` wires fleet peers across machines; `--device-link-stdin` imports a Device Link session). |
 | `orbit upgrade [--all] [--force]` | SHA-256-verified binary self-upgrade and hot-restart (`--all` upgrades connected remote fleet hosts first). |
 
 ### Orchestration, Worktrees & Automation

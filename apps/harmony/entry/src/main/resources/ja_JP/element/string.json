@@ -4782,7 +4782,7 @@
     },
     {
       "name": "settings_sync_disconnect_message",
-      "value": "暗号化された GitHub Gist ボールトとローカルのホスト設定はそのまま保持されます。"
+      "value": "暗号化されたクラウド保管庫とローカルのホスト設定はそのまま保持されます。"
     },
     {
       "name": "settings_sync_disconnect_title",
@@ -4814,7 +4814,7 @@
     },
     {
       "name": "settings_sync_link_uri_placeholder",
-      "value": "orbit://link/…"
+      "value": "orbit://sync-login?v=2&p=…"
     },
     {
       "name": "settings_sync_locked",
@@ -4857,6 +4857,26 @@
       "value": "GitHub パーソナルアクセストークン"
     },
     {
+      "name": "settings_sync_reopen_browser",
+      "value": "ブラウザを再度開く"
+    },
+    {
+      "name": "settings_sync_server_url_desc",
+      "value": "Orbit Cloud Sync Worker の URL を入力してください（例: https://orbit-cloud-sync.your-name.workers.dev）。"
+    },
+    {
+      "name": "settings_sync_server_url_input_a11y",
+      "value": "Orbit クラウド同期サーバー URL"
+    },
+    {
+      "name": "settings_sync_server_url_placeholder",
+      "value": "https://orbit-cloud-sync.your-name.workers.dev"
+    },
+    {
+      "name": "settings_sync_server_url_title",
+      "value": "同期サーバー URL"
+    },
+    {
       "name": "settings_sync_status_label",
       "value": "ステータス"
     },
@@ -4875,6 +4895,10 @@
     {
       "name": "settings_sync_verify_signin",
       "value": "サインインを確認"
+    },
+    {
+      "name": "settings_sync_waiting_browser",
+      "value": "ブラウザでサインインを完了してから「サインインを確認」をタップしてください。"
     },
     {
       "name": "settings_target_host_label",
@@ -6129,6 +6153,10 @@
       "value": "サブエージェントを誘導…"
     },
     {
+      "name": "sync_cloud_account_title",
+      "value": "Orbit クラウド同期にサインイン"
+    },
+    {
       "name": "sync_device_link_qr",
       "value": "デバイス連携 QR"
     },
@@ -6138,7 +6166,11 @@
     },
     {
       "name": "sync_github_device_flow",
-      "value": "GitHub でサインイン"
+      "value": "GitHub で続ける"
+    },
+    {
+      "name": "sync_google_signin",
+      "value": "Google で続ける"
     },
     {
       "name": "sync_manual_passphrase",

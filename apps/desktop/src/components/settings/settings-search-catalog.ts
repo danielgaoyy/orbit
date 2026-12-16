@@ -49,8 +49,8 @@ export const SETTING_ENTRIES = [
   ["voice", "voice.languageTitle", "dictation language 识别语言 認識言語"],
   ["voice", "voice.autoSpeakTitle", "read aloud speak responses 朗读 音声読み上げ"],
 
-  ["cloud_sync", "settings.cloudSyncTitle", "encrypted sync status 云同步状态 クラウド同期"],
-  ["cloud_sync", "settings.signInGithub", "github authentication sign in 登录 ログイン"],
+  ["cloud_sync", "settings.cloudSyncTitle", "encrypted sync status orbit cloud 云同步状态 クラウド同期"],
+  ["cloud_sync", "settings.signInGithub", "github google authentication sign in oauth 登录 ログイン"],
   ["cloud_sync", "settings.linkDeviceQr", "one scan device link qr code 扫码关联 デバイスリンク"],
   ["cloud_sync", "settings.cloudAutoSync", "automatic sync changes 自动同步 自動同期"],
   ["cloud_sync", "settings.cloudHeadless", "auto register headless server 自动注册无头服务器 ヘッドレス登録"],

@@ -1514,15 +1514,15 @@ export class OrbitCoreBridge
     });
   }
 
-  public cloudSyncSetAutoSyncJson(enabled: boolean): string {
-    return this.traceJsonSync('cloudSyncSetAutoSyncJson', (): string => {
-      return this.core.cloudSyncSetAutoSyncJson(enabled);
+  public cloudSyncSetServerUrlJson(serverUrl: string | null): string {
+    return this.traceJsonSync('cloudSyncSetServerUrlJson', (): string => {
+      return this.core.cloudSyncSetServerUrlJson(serverUrl);
     });
   }
 
-  public async cloudSyncLoginWithTokenJson(token: string): Promise<string> {
-    return await this.traceJsonAsync('cloudSyncLoginWithTokenJson', async (): Promise<string> => {
-      return await this.core.cloudSyncLoginWithTokenJson(token);
+  public cloudSyncSetAutoSyncJson(enabled: boolean): string {
+    return this.traceJsonSync('cloudSyncSetAutoSyncJson', (): string => {
+      return this.core.cloudSyncSetAutoSyncJson(enabled);
     });
   }
 
@@ -1568,18 +1568,22 @@ export class OrbitCoreBridge
     });
   }
 
-  public async cloudSyncStartGithubDeviceFlowJson(clientIdOverride: string | null): Promise<string> {
-    return await this.traceJsonAsync('cloudSyncStartGithubDeviceFlowJson', async (): Promise<string> => {
-      return await this.core.cloudSyncStartGithubDeviceFlowJson(clientIdOverride);
+  public async cloudSyncStartAuthFlowJson(
+    provider: string,
+    serverUrlOverride: string | null
+  ): Promise<string> {
+    return await this.traceJsonAsync('cloudSyncStartAuthFlowJson', async (): Promise<string> => {
+      return await this.core.cloudSyncStartAuthFlowJson(provider, serverUrlOverride);
     });
   }
 
-  public async cloudSyncPollGithubDeviceFlowJson(
-    deviceCode: string,
-    clientIdOverride: string | null
+  public async cloudSyncPollAuthFlowJson(
+    flowId: string,
+    pollSecret: string,
+    serverUrlOverride: string | null
   ): Promise<string> {
-    return await this.traceJsonAsync('cloudSyncPollGithubDeviceFlowJson', async (): Promise<string> => {
-      return await this.core.cloudSyncPollGithubDeviceFlowJson(deviceCode, clientIdOverride);
+    return await this.traceJsonAsync('cloudSyncPollAuthFlowJson', async (): Promise<string> => {
+      return await this.core.cloudSyncPollAuthFlowJson(flowId, pollSecret, serverUrlOverride);
     });
   }
 

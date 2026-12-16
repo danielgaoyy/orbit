@@ -1003,7 +1003,11 @@ struct SettingsAndQuotasSheet: View {
         case .locked: return OrbitL10n.tr("Locked")
         case .syncing: return OrbitL10n.tr("Syncing…")
         case .error: return OrbitL10n.tr("Auth Expired")
-        case .ready: return st.accountLogin.map { "@\($0)" } ?? OrbitL10n.tr("Synced")
+        case .ready:
+            if let login = st.accountLogin, !login.isEmpty {
+                return (st.authProvider == "github" && !login.contains("@")) ? "@\(login)" : login
+            }
+            return OrbitL10n.tr("Synced")
         }
     }
 

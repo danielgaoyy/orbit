@@ -1,6 +1,6 @@
 ---
 title: 多主机舰队与零知识中继
-description: 同时连接 Mac、Linux 与云端 GPU 守护进程，支持 Happy-Eyeballs 竞速、自托管零知识中继（TCP 或 Cloudflare Tunnel）、Peer-Bridge 多跳隧道与加密 GitHub Gist 云同步。
+description: 同时连接 Mac、Linux 与云端 GPU 守护进程，支持 Happy-Eyeballs 竞速、自托管零知识中继（TCP 或 Cloudflare Tunnel）、Peer-Bridge 多跳隧道与端到端加密 Orbit 云同步。
 ---
 
 Orbit 将**多主机舰队视为一等架构不变量**。每台物理工作站、Mac mini、Linux 构建机或云端 GPU 都拥有独立主机 ID 与静态 X25519 身份密钥对；Orbit 纯 Rust 客户端核心并发维护所有主机的连接池与独立单调序列游标。
@@ -49,14 +49,14 @@ orbit use-relay relay.example.com:7878
 
 ## 零知识云同步与自动隔离 Fleet Mesh
 
-无需自建中心数据库或 SaaS 后端，即可在桌面、Web 与移动端自动同步主机目录、中继路由、置顶项目与跨端 UI 偏好：
+支持使用 GitHub 或 Google 一键登录，在桌面、Web 与移动端自动同步主机目录、中继路由、置顶项目与跨端 UI 偏好：
 
 ```bash
-orbit login --mesh    # 通过 GitHub Device Flow 登录（或扫描 Device Link 二维码）
+orbit login --mesh    # 使用 GitHub 或 Google 一键登录（或扫描 Device Link 二维码）
 orbit sync --mesh     # 拉取/合并加密 Vault 并收敛跨机 Mesh 成员
 ```
 
-- **端侧本地加密**：Vault 在本地经 Zstd 压缩与 **AES-256-GCM** 加密后存入你的私有 GitHub Secret Gist；默认启用双 Gist 零口令秒解（Dual-Gist Instant Unlock），高安全偏好用户随时可切换为纯手动 **Argon2id** 同步口令模式。
-- **一扫即登 Device Link 二维码**：已登录设备可导出自包含 `orbit://sync-login` 二维码/URI，新设备一步登录并恢复全舰队且不额外消耗 GitHub OAuth Token 配额。
+- **端侧本地加密**：Vault 在本地经 Zstd 压缩与 **AES-256-GCM** 加密后存入 Orbit 云同步（Cloudflare Workers + D1）；默认启用零口令秒解（Instant Unlock），高安全偏好用户随时可切换为纯手动 **Argon2id** 同步口令模式。
+- **不限设备数与一扫即登 Device Link 二维码**：每台设备拥有独立的 365 天滑动会话（`orb_v1_...`），彻底告别 GitHub 10 个 Token 顶掉限制；已登录设备还可导出自包含 `orbit://sync-login?v=2&p=...` 二维码/URI 一步关联新设备。
 - **共享主机 Auto-Scoped Fleet Mesh**：多人共享的开发机按独立 `mesh_id` 逻辑隔离各自网格，并使用可随时吊销的最小权限 **Scoped Mesh Token** 互联，绝不将宿主主配对密钥复制到共享机器。
 - **自适应心跳与弱网秒切**：客户端内置入向保活看门狗，在 Wi-Fi 与蜂窝切换时立即抢占半开握手并重连，确保离网移动体验流畅不断流。

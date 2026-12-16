@@ -600,7 +600,7 @@ private fun settingsUiStateFlow(store: OrbitAndroidStore): Flow<OrbitUiState> =
             old.composer.effort == new.composer.effort &&
             old.pushDevicesSnapshot == new.pushDevicesSnapshot &&
             old.cloudSyncStatus == new.cloudSyncStatus &&
-            old.cloudSyncDeviceFlow == new.cloudSyncDeviceFlow &&
+            old.cloudSyncAuthFlow == new.cloudSyncAuthFlow &&
             old.cloudSyncBusy == new.cloudSyncBusy &&
             old.cloudSyncError == new.cloudSyncError &&
             old.guardianSnapshot == new.guardianSnapshot &&

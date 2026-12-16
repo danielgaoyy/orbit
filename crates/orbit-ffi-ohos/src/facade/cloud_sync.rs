@@ -1,8 +1,9 @@
 use super::{OhosCoreFacade, from_json, to_json_res};
 use orbit_client_core::app_core::RegisterPushDeviceRequest;
+use orbit_client_core::cloud_sync::CloudAuthProvider;
 
 impl OhosCoreFacade {
-    // --- Zero-Server E2EE Cloud Sync & Native Mobile Background Push ---
+    // --- End-to-End Encrypted Cloud Sync & Native Mobile Background Push ---
 
     ohos_sync_json! {
         pub fn cloud_sync_status_json(&self) => self.inner.cloud_sync_status();
@@ -11,16 +12,12 @@ impl OhosCoreFacade {
     }
 
     ohos_res_json! {
-        pub fn cloud_sync_set_github_client_id_json(&self, client_id: Option<String>) =>
-            self.inner.cloud_sync_set_github_client_id(client_id);
+        pub fn cloud_sync_set_server_url_json(&self, server_url: Option<String>) =>
+            self.inner.cloud_sync_set_server_url(server_url);
         pub fn cloud_sync_set_auto_sync_json(&self, enabled: bool) =>
             self.inner.cloud_sync_set_auto_sync(enabled);
-        pub fn cloud_sync_start_github_device_flow_json(&self, client_id_override: Option<String>) =>
-            self.inner.cloud_sync_start_github_device_flow(client_id_override);
-        pub fn cloud_sync_poll_github_device_flow_json(&self, device_code: &str, client_id_override: Option<String>) =>
-            self.inner.cloud_sync_poll_github_device_flow(device_code, client_id_override);
-        pub fn cloud_sync_login_with_token_json(&self, token: &str) =>
-            self.inner.cloud_sync_login_with_token(token);
+        pub fn cloud_sync_poll_auth_flow_json(&self, flow_id: &str, poll_secret: &str, server_url_override: Option<String>) =>
+            self.inner.cloud_sync_poll_auth_flow(flow_id, poll_secret, server_url_override);
         pub fn cloud_sync_unlock_with_passphrase_json(&self, passphrase: &str) =>
             self.inner.cloud_sync_unlock_with_passphrase(passphrase);
         pub fn cloud_sync_now_json(&self) => self.inner.cloud_sync_now();
@@ -57,6 +54,18 @@ impl OhosCoreFacade {
             device_id: String,
             live_activity_token: Option<String>,
         ) => self.inner.register_live_activity_token(&host_id, device_id, live_activity_token);
+    }
+
+    pub fn cloud_sync_start_auth_flow_json(
+        &self,
+        provider: &str,
+        server_url_override: Option<String>,
+    ) -> Result<String, String> {
+        let parsed = CloudAuthProvider::parse(provider).map_err(|e| e.to_string())?;
+        to_json_res(
+            self.inner
+                .cloud_sync_start_auth_flow(parsed, server_url_override),
+        )
     }
 
     pub fn cloud_sync_update_preferences_json(&self, patch_json: &str) -> Result<(), String> {

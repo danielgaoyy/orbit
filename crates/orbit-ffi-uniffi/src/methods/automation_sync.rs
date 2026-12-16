@@ -77,11 +77,11 @@ impl OrbitMobileCore {
         self.inner.cloud_sync_generate_passphrase()
     }
 
-    pub fn cloud_sync_set_github_client_id(
+    pub fn cloud_sync_set_server_url(
         &self,
-        client_id: Option<String>,
+        server_url: Option<String>,
     ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        ffi_res(self.inner.cloud_sync_set_github_client_id(client_id))
+        ffi_res(self.inner.cloud_sync_set_server_url(server_url))
     }
 
     pub fn cloud_sync_set_auto_sync(
@@ -91,32 +91,27 @@ impl OrbitMobileCore {
         ffi_res(self.inner.cloud_sync_set_auto_sync(enabled))
     }
 
-    pub fn cloud_sync_start_github_device_flow(
+    pub fn cloud_sync_start_auth_flow(
         &self,
-        client_id_override: Option<String>,
-    ) -> Result<FfiGitHubDeviceFlowStart, FfiOrbitError> {
+        provider: FfiCloudAuthProvider,
+        server_url_override: Option<String>,
+    ) -> Result<FfiCloudAuthFlowStart, FfiOrbitError> {
         ffi_res(
             self.inner
-                .cloud_sync_start_github_device_flow(client_id_override),
+                .cloud_sync_start_auth_flow(provider.into(), server_url_override),
         )
     }
 
-    pub fn cloud_sync_poll_github_device_flow(
+    pub fn cloud_sync_poll_auth_flow(
         &self,
-        device_code: String,
-        client_id_override: Option<String>,
+        flow_id: String,
+        poll_secret: String,
+        server_url_override: Option<String>,
     ) -> Result<FfiCloudSyncDevicePoll, FfiOrbitError> {
         ffi_res(
             self.inner
-                .cloud_sync_poll_github_device_flow(&device_code, client_id_override),
+                .cloud_sync_poll_auth_flow(&flow_id, &poll_secret, server_url_override),
         )
-    }
-
-    pub fn cloud_sync_login_with_token(
-        &self,
-        token: String,
-    ) -> Result<FfiCloudSyncStatus, FfiOrbitError> {
-        ffi_res(self.inner.cloud_sync_login_with_token(&token))
     }
 
     pub fn cloud_sync_unlock_with_passphrase(

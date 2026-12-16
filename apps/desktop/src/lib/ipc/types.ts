@@ -739,6 +739,8 @@ export interface LocalDaemonSyncResult {
 
 export type CloudSyncState = "signed_out" | "locked" | "ready" | "syncing" | "error";
 
+export type CloudAuthProvider = "github" | "google";
+
 export type CloudSyncDevicePollStatus =
   | "pending"
   | "slow_down"
@@ -756,13 +758,14 @@ export type CloudSyncErrorKind =
 export interface CloudSyncStatusView {
   state: CloudSyncState;
   provider: string;
-  github_oauth_configured: boolean;
-  github_client_id_override: string | null;
+  server_configured: boolean;
+  server_url_override: string | null;
+  effective_server_url: string | null;
+  auth_provider: CloudAuthProvider | string | null;
+  account_id: string | null;
   account_login: string | null;
   account_name: string | null;
   account_avatar_url: string | null;
-  gist_id: string | null;
-  gist_html_url: string | null;
   remote_vault_exists: boolean;
   auto_sync_enabled: boolean;
   instant_unlock_enabled: boolean;
@@ -775,10 +778,11 @@ export interface CloudSyncStatusView {
   retry_after_unix_ms?: number | null;
 }
 
-export interface GitHubDeviceFlowStartView {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
+export interface CloudAuthFlowStartView {
+  flow_id: string;
+  poll_secret: string;
+  provider: CloudAuthProvider;
+  authorize_url: string;
   expires_in_secs: number;
   interval_secs: number;
 }
@@ -801,7 +805,6 @@ export interface CloudSyncResultView {
   pushed_remote: boolean;
   vault_revision: number;
   synced_at_ms: number;
-  gist_html_url: string | null;
 }
 
 export interface ClientProjectView {

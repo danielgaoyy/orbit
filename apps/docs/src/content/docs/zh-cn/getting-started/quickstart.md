@@ -70,7 +70,7 @@ orbit relay up --port 7878 --allow-pubkey <YOUR_HOST_PUBKEY>
 orbit use-relay <YOUR_RELAY_HOST>:7878
 ```
 
-也可以通过零知识 GitHub Secret Gist 云同步在所有设备间自动同步主机目录与 Mesh 拓扑：
+也可以通过零知识 Orbit 云同步（支持 GitHub / Google 一键登录）在所有设备间自动同步主机目录与 Mesh 拓扑：
 
 ```bash
 orbit login --mesh

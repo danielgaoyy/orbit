@@ -1124,7 +1124,7 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var cloudSyncStatus: FfiCloudSyncStatus?
     @Published public private(set) var cloudSyncBusy: Bool = false
     @Published public var cloudSyncError: String?
-    @Published public private(set) var cloudSyncDeviceFlow: FfiGitHubDeviceFlowStart?
+    @Published public private(set) var cloudSyncAuthFlow: FfiCloudAuthFlowStart?
     private var cloudDeviceFlowTask: Task<Void, Never>?
 
     // 5.0 Parity State — Global Overview, Keychain, Push/LiveActivity, 6-Tab Automations, Git Write, Search, Router & Mesh
@@ -10842,7 +10842,7 @@ public final class OrbitIosStore: ObservableObject {
         showToast(OrbitL10n.fmt("Interrupting %@…", task.title))
     }
 
-    // MARK: - Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist)
+    // MARK: - End-to-End Encrypted Cloud Sync (Orbit Cloud Sync Worker + D1)
 
     public func refreshCloudSyncStatus() {
         guard let core else { return }
@@ -10858,24 +10858,36 @@ public final class OrbitIosStore: ObservableObject {
         core?.cloudSyncGeneratePassphrase() ?? ""
     }
 
-    public func startGithubCloudLogin(clientIdOverride: String? = nil) {
+    public func setCloudServerUrl(_ serverUrl: String?) {
+        let trimmed = serverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = (trimmed?.isEmpty == false) ? trimmed : nil
+        mutateCloudStatus { try $0.cloudSyncSetServerUrl(serverUrl: effective) }
+    }
+
+    public func startCloudLogin(provider: FfiCloudAuthProvider, serverUrlOverride: String? = nil) {
         guard let core = self.core else { return }
         cloudDeviceFlowTask?.cancel()
         cloudSyncBusy = true
         cloudSyncError = nil
-        let cleanCid = clientIdOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveCid = (cleanCid?.isEmpty == false) ? cleanCid : nil
+        let cleanUrl = serverUrlOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveUrl = (cleanUrl?.isEmpty == false) ? cleanUrl : nil
+        let providerLabel = provider == .google ? "Google" : "GitHub"
 
         cloudDeviceFlowTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let started: FfiGitHubDeviceFlowStart = try await Task.detached(priority: .userInitiated) {
-                    try core.cloudSyncStartGithubDeviceFlow(clientIdOverride: effectiveCid)
+                let started: FfiCloudAuthFlowStart = try await Task.detached(priority: .userInitiated) {
+                    try core.cloudSyncStartAuthFlow(provider: provider, serverUrlOverride: effectiveUrl)
                 }.value
                 guard !Task.isCancelled else { return }
                 self.cloudSyncBusy = false
-                self.cloudSyncDeviceFlow = started
+                self.cloudSyncAuthFlow = started
                 self.cloudSyncError = nil
+
+                if let url = URL(string: started.authorizeUrl) {
+                    // OAuth sign-in intentionally opens in the system browser.
+                    UIApplication.shared.open(url)
+                }
 
                 var intervalSecs = max(UInt64(2), started.intervalSecs)
                 let deadline = Date().addingTimeInterval(TimeInterval(started.expiresInSecs))
@@ -10884,9 +10896,10 @@ public final class OrbitIosStore: ObservableObject {
                     try? await Task.sleep(nanoseconds: intervalSecs * 1_000_000_000)
                     guard !Task.isCancelled else { return }
                     let polled: FfiCloudSyncDevicePoll = try await Task.detached(priority: .userInitiated) {
-                        try core.cloudSyncPollGithubDeviceFlow(
-                            deviceCode: started.deviceCode,
-                            clientIdOverride: effectiveCid
+                        try core.cloudSyncPollAuthFlow(
+                            flowId: started.flowId,
+                            pollSecret: started.pollSecret,
+                            serverUrlOverride: effectiveUrl
                         )
                     }.value
                     guard !Task.isCancelled else { return }
@@ -10894,80 +10907,48 @@ public final class OrbitIosStore: ObservableObject {
                     case .pending:
                         continue
                     case .slowDown:
-                        intervalSecs = max(intervalSecs + 5, polled.intervalSecs ?? 10)
+                        intervalSecs = max(intervalSecs + 2, polled.intervalSecs ?? 5)
                     case .authorized:
                         let nextStatus = polled.syncStatus ?? core.cloudSyncStatus()
-                        self.cloudSyncDeviceFlow = nil
+                        self.cloudSyncAuthFlow = nil
                         self.cloudSyncStatus = nextStatus
                         self.cloudSyncError = nil
                         self.hapticSuccess()
                         if let login = nextStatus.accountLogin {
-                            self.showToast(OrbitL10n.fmt("Signed in to GitHub as @%@", login))
+                            self.showToast(OrbitL10n.fmt("Signed in with %@ as %@", providerLabel, login))
                         } else {
-                            self.showToast(OrbitL10n.tr("Signed in to GitHub"))
+                            self.showToast(OrbitL10n.fmt("Signed in with %@", providerLabel))
                         }
                         if nextStatus.state == .ready {
                             self.syncCloudNow()
                         }
                         return
                     case .expired, .denied:
-                        self.cloudSyncDeviceFlow = nil
-                        self.cloudSyncError = polled.error ?? OrbitL10n.tr("GitHub authorization did not complete.")
+                        self.cloudSyncAuthFlow = nil
+                        self.cloudSyncError = polled.error ?? OrbitL10n.tr("Cloud sign-in did not complete.")
                         return
                     }
                 }
                 if !Task.isCancelled {
-                    self.cloudSyncDeviceFlow = nil
-                    self.cloudSyncError = OrbitL10n.tr("GitHub verification code expired — please try again.")
+                    self.cloudSyncAuthFlow = nil
+                    self.cloudSyncError = OrbitL10n.tr("Sign-in timed out — please try again.")
                 }
             } catch {
                 if !Task.isCancelled {
                     self.cloudSyncBusy = false
-                    self.cloudSyncDeviceFlow = nil
+                    self.cloudSyncAuthFlow = nil
                     self.cloudSyncError = Self.describeCloudSyncError(error)
                 }
             }
         }
     }
 
-    public func cancelGithubCloudLogin() {
+    public func cancelCloudLogin() {
         cloudDeviceFlowTask?.cancel()
         cloudDeviceFlowTask = nil
         cloudSyncBusy = false
-        cloudSyncDeviceFlow = nil
+        cloudSyncAuthFlow = nil
         cloudSyncError = nil
-    }
-
-    public func loginCloudSyncWithToken(_ token: String) {
-        guard let core = self.core else { return }
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            cloudSyncError = OrbitL10n.tr("GitHub token cannot be empty.")
-            return
-        }
-        cloudSyncBusy = true
-        cloudSyncError = nil
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let status: FfiCloudSyncStatus = try await Task.detached(priority: .userInitiated) {
-                    try core.cloudSyncLoginWithToken(token: trimmed)
-                }.value
-                self.cloudSyncBusy = false
-                self.cloudSyncStatus = status
-                self.cloudSyncError = nil
-                self.hapticSuccess()
-                if let login = status.accountLogin {
-                    self.showToast(OrbitL10n.fmt("Signed in to GitHub as @%@", login))
-                }
-                if status.state == .ready {
-                    self.syncCloudNow()
-                }
-            } catch {
-                self.cloudSyncBusy = false
-                self.cloudSyncError = Self.describeCloudSyncError(error)
-            }
-        }
     }
 
     public func unlockCloudSyncWithPassphrase(_ passphrase: String) {
@@ -11199,7 +11180,7 @@ public final class OrbitIosStore: ObservableObject {
         cloudDeviceFlowTask?.cancel()
         cloudDeviceFlowTask = nil
         mutateCloudStatus({ try $0.cloudSyncLogout(clearLocalHosts: clearLocalHosts) }) { store in
-            store.cloudSyncDeviceFlow = nil
+            store.cloudSyncAuthFlow = nil
             if clearLocalHosts { store.reloadFleet() }
             store.hapticLight()
             store.showToast(OrbitL10n.tr("Signed out of Cloud Sync"))
@@ -11271,7 +11252,7 @@ public final class OrbitIosStore: ObservableObject {
         cloudSyncStatus = status
         switch result {
         case let .success(value):
-            cloudSyncDeviceFlow = nil
+            cloudSyncAuthFlow = nil
             hydrateCloudSyncPreferences()
             reloadFleet()
             hapticSuccess()

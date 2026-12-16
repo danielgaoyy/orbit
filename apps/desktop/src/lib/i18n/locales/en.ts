@@ -1100,20 +1100,22 @@ export const en = {
   "settings.cloudError": "Sync error",
   "settings.cloudAccountSummary": "{hosts} host(s) · {projects} project(s) · Last sync: {time}",
   "settings.cloudSignedOutSummary":
-    "Sync paired hosts, pinned projects, and preferences across your devices. Everything is encrypted locally and stored privately in your own GitHub Secret Gist — no Orbit servers.",
+    "Sync paired hosts, pinned projects, and preferences across all your devices with end-to-end encryption. Sign in once with GitHub or Google — no manual tokens or device limits.",
   "settings.cloudLockedDesc": "Unlock your encrypted vault or create one to start syncing.",
   "settings.cloudSyncNow": "Sync now",
   "settings.cloudLastRun": "Last run added {added} host(s) and {projects} project(s), and updated {updated} host(s).",
-  "settings.cloudVerification": "GitHub verification",
-  "settings.cloudSigningIn": "Opening GitHub…",
-  "settings.cloudWaitingAuth": "Waiting for GitHub authorization…",
+  "settings.cloudVerification": "Browser sign-in",
+  "settings.cloudSigningIn": "Opening {provider}…",
+  "settings.cloudWaitingAuth": "Waiting for {provider} sign-in…",
   "settings.cloudCodeExpiresIn": "Expires in {time}",
-  "settings.cloudCodeCopiedPasteHint": "Copied to clipboard — paste with {shortcut} in browser",
-  "settings.cloudCodeCopyManualHint": "Copy this code, then paste with {shortcut} in browser",
-  "settings.cloudCopyCode": "Copy code",
+  "settings.cloudBrowserWaitingHint":
+    "Finish signing in in the browser window that just opened. Orbit will connect automatically once approved.",
   "settings.cloudReopenBrowser": "Reopen browser",
-  "settings.cloudClientHint": "Enter a public GitHub OAuth client ID with Device Flow enabled.",
-  "settings.cloudDeveloperSettings": "GitHub developer settings",
+  "settings.cloudServerUrlTitle": "Sync server",
+  "settings.cloudServerUrlHint":
+    "Enter your Orbit Cloud Sync Worker URL (e.g. https://orbit-cloud-sync.your-name.workers.dev).",
+  "settings.cloudServerUrlSave": "Save",
+  "settings.cloudServerUrlReset": "Reset default",
   "settings.cloudUnlock": "Unlock vault",
   "settings.cloudGenerateKey": "Generate recovery key",
   "settings.cloudStoreKey": "Save this recovery key in your password manager.",
@@ -1126,7 +1128,6 @@ export const en = {
   "settings.cloudAutoSyncDesc": "Sync paired hosts, pinned projects, and preferences in the background.",
   "settings.cloudHeadless": "Register headless servers",
   "settings.cloudHeadlessDesc": "Run this command on a Linux or macOS host to register it with this vault.",
-  "settings.cloudRemoteVault": "Encrypted vault",
   "settings.cloudSignOut": "Sign out",
   "settings.cloudSignOutTitle": "Sign out of Cloud Sync?",
   "settings.cloudSignOutDesc": "Remove sync credentials from this device. Other devices can still access your encrypted vault.",
@@ -1190,30 +1191,31 @@ export const en = {
   // Settings -> Cloud Sync
   "settings.cloudSyncTitle": "Cloud Sync",
   "settings.cloudSyncDesc":
-    "Zero-server end-to-end encrypted sync via your private GitHub Secret Gist.",
-  "settings.signInGithub": "Sign in with GitHub",
+    "End-to-end encrypted multi-device sync powered by Orbit Cloud Sync.",
+  "settings.signInGithub": "Continue with GitHub",
+  "settings.signInGoogle": "Continue with Google",
   "settings.importFromSignedInDevice": "Import from signed-in device",
   "settings.deviceLinkTab": "Device Link",
   "settings.deviceLinkTabDesc":
     "Paste an orbit://sync-login URI generated from another Orbit device to link your account, vault key, and fleet relay in one step.",
-  "settings.deviceLinkPlaceholder": "orbit://sync-login?v=1&p=…",
+  "settings.deviceLinkPlaceholder": "orbit://sync-login?v=2&p=…",
   "settings.deviceLinkConnect": "Link Device",
   "settings.linkDeviceQr": "Link Device (QR)",
   "settings.deviceLinkQrTitle": "1-Scan Device Link",
   "settings.deviceLinkQrDesc":
-    "Scan with Orbit iOS or copy the link URI to onboard another phone or computer in one step — no passphrase or extra GitHub login needed.",
+    "Scan with Orbit mobile or copy the link URI to onboard another phone or computer in one step — no passphrase or extra login needed.",
   "settings.deviceLinkQrHint":
-    "Contains your GitHub session and master vault key. Treat this QR as private.",
+    "Contains your Cloud Sync session and master vault key. Treat this QR as private.",
   "settings.copyDeviceLinkUri": "Copy Link URI",
   "settings.cloudSyncAdvancedTitle": "Advanced Security & Passphrase",
   "settings.cloudSyncInstantBadge": "Instant Auto-Unlock",
   "settings.cloudSyncManualBadge": "Manual Passphrase",
   "settings.cloudSyncRequireManualTitle": "Require manual passphrase on new devices",
   "settings.cloudSyncRequireManualDesc":
-    "Deletes the GitHub auto-unlock key after verifying a sync passphrase. New sign-ins must enter this passphrase — if lost, your cloud configuration cannot be recovered (Device Link QR still works).",
+    "Deletes the cloud auto-unlock key after verifying a sync passphrase. New sign-ins must enter this passphrase — if lost, your cloud configuration cannot be recovered (Device Link QR still works).",
   "settings.cloudSyncManualDialogTitle": "Set sync passphrase",
   "settings.cloudSyncManualDialogDesc":
-    "Verify or set a sync passphrase before removing the GitHub auto-unlock key.",
+    "Verify or set a sync passphrase before removing the cloud auto-unlock key.",
   "settings.cloudSyncManualWarning":
     "Once enabled, signing in on a new device or after signing out will require this passphrase. If you lose it, Orbit cannot recover your encrypted cloud configuration.",
   "settings.cloudSyncManualModeGenerate": "Generate recovery key",
@@ -2795,7 +2797,7 @@ export const en = {
 
   // Settings Hardcoded UI Strings (Cloud Sync, Host Connection, ACP)
   "settings.cloudSyncManualEnableFailed": "Failed to enable manual passphrase mode.",
-  "settings.cloudGithubClientIdAria": "GitHub OAuth Client ID",
+  "settings.cloudServerUrlAria": "Orbit Cloud Sync server URL",
   "settings.fleetHostId": "Host ID",
   "settings.acpId": "ID",
   "settings.acpNamePlaceholder": "My Coder",
@@ -3051,13 +3053,8 @@ export const en = {
   "media.streamOriginal": "Original",
   "media.streamFastTooltip": "Optimized remote preview stream for instant playback",
   "media.streamOriginalTooltip": "Original unmodified video stream",
-  "settings.cloudRateLimitWait": "GitHub rate limit reached. Try again in {seconds}s.",
-  "settings.cloudRateLimitNoReauth": "Your GitHub session is still valid — no need to sign in again.",
-  "settings.cloudPatFineGrainedUnsupported": "Fine-grained GitHub tokens (github_pat_...) do not support Gist API. Please create a Classic token with the `gist` scope.",
-  "settings.cloudSignInPat": "Sign in with Classic PAT (gist scope)",
-  "settings.cloudPatDesc": "Alternative to Device Flow if your network or browser blocks GitHub OAuth. Only requires the classic `gist` scope.",
-  "settings.cloudPatCreateLink": "Create classic token",
-  "settings.cloudPatConnect": "Connect with token",
+  "settings.cloudRateLimitWait": "Cloud Sync rate limit reached. Try again in {seconds}s.",
+  "settings.cloudRateLimitNoReauth": "Your Cloud Sync session is still valid — no need to sign in again.",
 } as const;
 
 export type MessageKey = keyof typeof en;

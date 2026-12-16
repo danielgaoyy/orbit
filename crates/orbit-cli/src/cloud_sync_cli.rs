@@ -1,21 +1,23 @@
 //! Headless & Interactive CLI Cloud Sync (`orbit login`, `orbit sync`, `orbit logout`).
 //!
-//! Uses GitHub OAuth Device Flow (`scope=gist`, zero Orbit servers) or a GitHub Personal Access
-//! Token (`gist` scope) to synchronize Orbit hosts, projects, and settings through an Argon2id +
-//! AES-256-GCM end-to-end encrypted GitHub Secret Gist.
+//! Uses 1-click GitHub or Google OAuth via the Orbit Cloud Sync Worker (Cloudflare Workers + D1)
+//! to synchronize Orbit hosts, projects, and settings through an Argon2id + AES-256-GCM
+//! end-to-end encrypted vault.
 
 use std::io::{IsTerminal, Read as _, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use orbit_client_core::cloud_sync::{
-    CloudSyncDeviceLinkPayload, CloudVaultPayload, DevicePollOutcome, GitHubCloudClient,
-    LocalHostSyncRecord, PersistedCloudSyncConfig, SyncedHostEntry, decode_device_link_uri,
+    AuthPollOutcome, CLOUD_SYNC_DEVICE_LINK_VERSION, CloudAuthProvider, CloudSyncDeviceLinkPayload,
+    CloudSyncProviderKind, CloudVaultPayload, LocalHostSyncRecord, OrbitCloudClient,
+    PersistedCloudSyncConfig, SyncedHostEntry, decode_device_link_uri,
     decrypt_remote_with_cached_key, delete_cli_sync_config, derived_key_from_auto_unlock,
     encode_device_link_uri, filter_shareable_endpoints, generate_sync_passphrase,
     is_legacy_ssh_relay_without_ft, load_cli_sync_config, load_fleet_network_from_store,
-    now_unix_ms, push_vault_payload_with_etag, resolve_github_client_id, save_cli_sync_config,
-    save_fleet_network_to_store, save_sync_config_to_store, unlock_remote_vault_with_passphrase,
+    normalize_cloud_sync_server_url, now_unix_ms, push_vault_payload_with_etag,
+    save_cli_sync_config, save_fleet_network_to_store, save_sync_config_to_store,
+    unlock_remote_vault_with_passphrase,
 };
 use orbit_client_core::desktop_ops::open_external_url;
 use orbit_crypto::PairingOffer;
@@ -56,25 +58,25 @@ fn hosts_to_cli_json_views(hosts: &[SyncedHostEntry]) -> Vec<serde_json::Value> 
 
 #[derive(clap::Args)]
 pub struct LoginArgs {
-    /// Optional GitHub Personal Access Token (`gist` scope) for non-interactive or fallback sign-in.
-    #[arg(long, env = "ORBIT_GITHUB_TOKEN")]
-    pub token: Option<String>,
-    /// Optional GitHub OAuth App Client ID for RFC 8628 Device Flow.
-    #[arg(long, env = "ORBIT_GITHUB_CLIENT_ID")]
-    pub client_id: Option<String>,
+    /// Sign-in provider (`github` or `google`).
+    #[arg(long, default_value = "github")]
+    pub provider: String,
+    /// Orbit Cloud Sync server URL (e.g. `https://orbit-cloud-sync.<subdomain>.workers.dev`).
+    #[arg(long, env = "ORBIT_CLOUD_SYNC_URL")]
+    pub server_url: Option<String>,
     /// Optional Sync Passphrase to unlock or initialize the encrypted Vault non-interactively.
     #[arg(long, env = "ORBIT_SYNC_PASSPHRASE")]
     pub passphrase: Option<String>,
-    /// Import an `orbit://sync-login?...` Device Link URI from an existing Orbit device without burning a GitHub OAuth token.
+    /// Import an `orbit://sync-login?v=2&p=...` Device Link URI from an existing Orbit device.
     #[arg(long, env = "ORBIT_DEVICE_LINK_URI")]
     pub device_link: Option<String>,
-    /// Read an `orbit://sync-login?...` Device Link URI from stdin (recommended over passing secrets in argv).
+    /// Read an `orbit://sync-login?v=2&p=...` Device Link URI from stdin (recommended over passing secrets in argv).
     #[arg(long)]
     pub device_link_stdin: bool,
-    /// Force a new GitHub OAuth Device Flow even if a valid cached GitHub session already exists locally.
+    /// Force a new browser sign-in even if a valid cached Orbit Cloud session already exists locally.
     #[arg(long)]
     pub reauth: bool,
-    /// Require manual Sync Passphrase entry on new devices instead of Dual-Gist Instant Unlock.
+    /// Require manual Sync Passphrase entry on new devices instead of Instant Unlock.
     #[arg(long)]
     pub manual_passphrase: bool,
     /// Skip registering this machine's local Orbit Daemon into the synced fleet.
@@ -93,14 +95,14 @@ pub struct SyncArgs {
     /// Also wire all other synced hosts into this machine's local Daemon Connected Hosts mesh.
     #[arg(long)]
     pub mesh: bool,
-    /// Print an `orbit://sync-login?...` 1-scan Device Link URI for onboarding another phone/laptop without consuming a GitHub token slot.
+    /// Print an `orbit://sync-login?v=2&p=...` 1-scan Device Link URI for onboarding another phone/laptop.
     #[arg(long)]
     pub export_device_link: bool,
 }
 
 pub struct LoginOptions {
-    pub token: Option<String>,
-    pub client_id: Option<String>,
+    pub provider: String,
+    pub server_url: Option<String>,
     pub passphrase: Option<String>,
     pub device_link: Option<String>,
     pub device_link_stdin: bool,
@@ -114,8 +116,8 @@ pub struct LoginOptions {
 impl LoginOptions {
     pub fn from_args(args: LoginArgs, json_mode: bool) -> Self {
         Self {
-            token: args.token,
-            client_id: args.client_id,
+            provider: args.provider,
+            server_url: args.server_url,
             passphrase: args.passphrase,
             device_link: args.device_link,
             device_link_stdin: args.device_link_stdin,
@@ -147,18 +149,17 @@ impl SyncOptions {
 }
 
 pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()> {
-    let client = GitHubCloudClient::new();
+    let client = OrbitCloudClient::new();
     let mut cfg = load_combined_sync_config(home_dir);
 
-    if let Some(ref cid) = opts.client_id {
-        let trimmed = cid.trim();
+    if let Some(ref raw_url) = opts.server_url {
+        let trimmed = raw_url.trim();
         if !trimmed.is_empty() {
-            cfg.github_client_id = Some(trimmed.to_string());
+            cfg.server_url = Some(normalize_cloud_sync_server_url(trimmed)?);
         }
     }
 
-    // Fast 1-Scan Device Link path: imports existing GitHub session + vault key directly
-    // without minting a new OAuth token against GitHub's 10-token cap.
+    // Fast 1-Scan Device Link path: imports existing Orbit Cloud session + vault key directly.
     if opts.device_link_stdin
         || opts
             .device_link
@@ -177,49 +178,45 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
                 .to_string()
         };
         let payload = decode_device_link_uri(&raw_uri)?;
-        let token = payload.github_access_token.trim().to_string();
-        let user = client.verify_token(&token).await?;
-        let (remote_gist, remote_auto_key) = client
-            .fetch_vault_and_auto_key(
-                &token,
-                payload.gist_id.as_deref().or(cfg.gist_id.as_deref()),
-                payload
-                    .key_gist_id
-                    .as_deref()
-                    .or(cfg.key_gist_id.as_deref()),
-            )
+        let base_url =
+            client.resolve_base_url(payload.server_url.as_deref(), cfg.server_url.as_deref())?;
+        let token = payload.session_token.trim().to_string();
+        let user = client.verify_session(&base_url, &token).await?;
+        let (remote_vault, remote_auto_key) = client
+            .fetch_vault_and_auto_key(&base_url, &token, payload.key_b64.is_none())
             .await?;
 
-        let account_changed = cfg.github_login.as_deref() != Some(user.login.as_str());
+        let account_changed = cfg.account_id.as_deref() != Some(user.id.as_str());
         if account_changed {
             cfg.clear_derived_key();
-            cfg.gist_id = None;
-            cfg.gist_html_url = None;
-            cfg.key_gist_id = None;
+            cfg.last_etag = None;
             cfg.last_synced_at_ms = None;
             cfg.last_vault_revision = 0;
+            cfg.remote_vault_exists = false;
         }
-        cfg.github_access_token = Some(token);
-        cfg.github_login = Some(user.login.clone());
-        cfg.github_name = user.name.clone();
-        cfg.github_avatar_url = user.avatar_url.clone();
+        cfg.provider = CloudSyncProviderKind::OrbitCloud;
+        if let Some(ref url) = payload.server_url {
+            cfg.server_url = Some(normalize_cloud_sync_server_url(url)?);
+        }
+        cfg.session_token = Some(token);
+        cfg.auth_provider = Some(user.provider.as_str().to_string());
+        cfg.account_id = Some(user.id.clone());
+        cfg.account_login = Some(user.login.clone());
+        cfg.account_name = user.name.clone();
+        cfg.account_avatar_url = user.avatar_url.clone();
         cfg.last_error = None;
-        if let Some(ref gist) = remote_gist {
-            cfg.gist_id = Some(gist.gist_id.clone());
-            cfg.gist_html_url = Some(gist.html_url.clone());
+        cfg.last_error_kind = None;
+        cfg.backoff_until_ms = None;
+        if let Some(ref vault) = remote_vault {
             cfg.remote_vault_exists = true;
-        } else if let Some(ref gid) = payload.gist_id {
-            cfg.gist_id = Some(gid.clone());
-        }
-        if let Some(ref auto_key) = remote_auto_key {
-            cfg.key_gist_id = Some(auto_key.gist_id.clone());
-        } else if let Some(ref kid) = payload.key_gist_id {
-            cfg.key_gist_id = Some(kid.clone());
+            if let Some(ref etag) = vault.etag {
+                cfg.last_etag = Some(etag.clone());
+            }
         }
 
         let key = if let Some(ref key_b64) = payload.key_b64 {
-            let (salt, params) = if let Some(ref gist) = remote_gist {
-                (gist.envelope.salt_b64.clone(), gist.envelope.kdf_params)
+            let (salt, params) = if let Some(ref vault) = remote_vault {
+                (vault.envelope.salt_b64.clone(), vault.envelope.kdf_params)
             } else {
                 (
                     payload
@@ -231,10 +228,10 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
             };
             orbit_crypto::DerivedVaultKey::from_b64(key_b64, salt, params)?
         } else if let Some(ref auto_key) = remote_auto_key {
-            derived_key_from_auto_unlock(auto_key, remote_gist.as_ref())?
+            derived_key_from_auto_unlock(auto_key, remote_vault.as_ref())?
         } else {
             anyhow::bail!(
-                "Device link URI has no vault key and no auto-unlock key gist exists; sign in with `--token` and `--passphrase`."
+                "Device link URI has no vault key and no auto-unlock key exists; sign in and pass `--passphrase`."
             );
         };
         cfg.set_derived_key(&key);
@@ -261,11 +258,15 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
         }
 
         if !opts.json_mode {
-            eprintln!("[✓] Linked device to GitHub @{} in 1 step.", user.login);
+            eprintln!(
+                "[✓] Linked device to Orbit Cloud ({}) as {} in 1 step.",
+                user.provider.as_str(),
+                user.login
+            );
         }
 
-        let remote_payload = if let Some(ref gist) = remote_gist {
-            Some(decrypt_remote_with_cached_key(&key, gist)?)
+        let remote_payload = if let Some(ref vault) = remote_vault {
+            Some(decrypt_remote_with_cached_key(&key, vault)?)
         } else {
             None
         };
@@ -273,11 +274,14 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
         let summary = execute_cli_sync(
             home_dir,
             &client,
+            &base_url,
             &mut cfg,
             &key,
             remote_payload.as_ref(),
-            !opts.no_register_host,
-            opts.sync_mesh,
+            CliSyncOptions {
+                register_this_host: !opts.no_register_host,
+                sync_mesh: opts.sync_mesh,
+            },
         )
         .await?;
 
@@ -286,8 +290,8 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "status": "signed_in",
-                    "github_login": cfg.github_login,
-                    "gist_html_url": cfg.gist_html_url,
+                    "auth_provider": cfg.auth_provider,
+                    "account_login": cfg.account_login,
                     "registered_this_host": summary.registered_host_id,
                     "vault_revision": summary.vault_revision,
                     "hosts": hosts_to_cli_json_views(&summary.active_hosts),
@@ -306,98 +310,64 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
         cfg.require_manual_passphrase_updated_at_ms = now_unix_ms();
     }
 
-    // 1. Obtain GitHub access token (PAT override, reuse valid local token unless `--reauth`,
-    //    OAuth Device Flow, or interactive token fallback)
-    let (token, reused_user) = if let Some(tok) = opts
-        .token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        (tok.to_string(), None)
-    } else if !opts.reauth
-        && let Some((tok, u)) = try_reuse_local_github_token(&client, home_dir, &cfg).await
+    let base_url =
+        client.resolve_base_url(opts.server_url.as_deref(), cfg.server_url.as_deref())?;
+    let auth_provider = CloudAuthProvider::parse(&opts.provider)?;
+
+    // 1. Obtain Orbit Cloud session token (reuse valid local session unless `--reauth`,
+    //    or run 1-click browser OAuth sign-in via the Cloudflare Worker)
+    let (token, user) = if !opts.reauth
+        && let Some((tok, u)) =
+            try_reuse_local_cloud_session(&client, &base_url, home_dir, &cfg).await
     {
         if !opts.json_mode {
             eprintln!(
-                "[✓] Reusing active GitHub session as @{} (pass --reauth to re-authenticate)",
+                "[✓] Reusing active Orbit Cloud session ({}) as {} (pass --reauth to re-authenticate)",
+                u.provider.as_str(),
                 u.login
             );
         }
-        (tok, Some(u))
-    } else if let Some(cid) =
-        resolve_github_client_id(opts.client_id.as_deref(), cfg.github_client_id.as_deref())
-    {
-        (run_interactive_device_flow(&client, &cid).await?, None)
+        (tok, u)
     } else {
-        if !std::io::stdin().is_terminal() {
-            anyhow::bail!(
-                "No GitHub OAuth Client ID is configured. Pass `--token <GITHUB_PAT>` (with `gist` scope), `--device-link`, or `--client-id <OAUTH_CLIENT_ID>`."
-            );
-        }
-        eprintln!("=== Orbit Cloud Sync (Zero-Server GitHub E2EE) ===");
-        eprintln!("No default GitHub OAuth Client ID is configured in this build.");
-        eprintln!(
-            "You can sign in immediately with a GitHub Personal Access Token (`gist` scope):"
-        );
-        eprintln!(
-            "  Create one at: https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync"
-        );
-        eprintln!(
-            "  (Or pass `--client-id <YOUR_GITHUB_OAUTH_CLIENT_ID>` for GitHub Device Flow.)\n"
-        );
-        (prompt_secret("Paste GitHub Token (`gist` scope): ")?, None)
+        run_interactive_browser_auth_flow(&client, &base_url, auth_provider).await?
     };
 
-    if token.trim().is_empty() {
-        anyhow::bail!("GitHub token cannot be empty");
-    }
-
-    let user = match reused_user {
-        Some(u) => u,
-        None => client.verify_token(&token).await?,
-    };
-    let account_changed = cfg.github_login.as_deref() != Some(user.login.as_str());
+    let account_changed = cfg.account_id.as_deref() != Some(user.id.as_str());
     if account_changed {
         cfg.clear_derived_key();
-        cfg.gist_id = None;
-        cfg.gist_html_url = None;
-        cfg.key_gist_id = None;
         cfg.last_etag = None;
         cfg.last_synced_at_ms = None;
         cfg.last_vault_revision = 0;
+        cfg.remote_vault_exists = false;
     }
-    cfg.github_access_token = Some(token.clone());
-    cfg.github_login = Some(user.login.clone());
-    cfg.github_name = user.name.clone();
-    cfg.github_avatar_url = user.avatar_url.clone();
+    cfg.provider = CloudSyncProviderKind::OrbitCloud;
+    cfg.session_token = Some(token.clone());
+    cfg.auth_provider = Some(user.provider.as_str().to_string());
+    cfg.account_id = Some(user.id.clone());
+    cfg.account_login = Some(user.login.clone());
+    cfg.account_name = user.name.clone();
+    cfg.account_avatar_url = user.avatar_url.clone();
     cfg.last_error = None;
     cfg.last_error_kind = None;
     cfg.backoff_until_ms = None;
     let _ = save_cli_sync_config(home_dir, &cfg);
 
-    let (remote_gist, remote_auto_key) = client
-        .fetch_vault_and_auto_key_with_options(
-            &token,
-            cfg.gist_id.as_deref(),
-            cfg.key_gist_id.as_deref(),
-            !cfg.require_manual_passphrase,
-        )
+    let (remote_vault, remote_auto_key) = client
+        .fetch_vault_and_auto_key(&base_url, &token, !cfg.require_manual_passphrase)
         .await?;
-    if let Some(ref gist) = remote_gist {
-        cfg.gist_id = Some(gist.gist_id.clone());
-        cfg.gist_html_url = Some(gist.html_url.clone());
+    if let Some(ref vault) = remote_vault {
         cfg.remote_vault_exists = true;
+        if let Some(ref etag) = vault.etag {
+            cfg.last_etag = Some(etag.clone());
+        }
     } else {
         cfg.remote_vault_exists = false;
-    }
-    if let Some(ref auto_key) = remote_auto_key {
-        cfg.key_gist_id = Some(auto_key.gist_id.clone());
     }
 
     if !opts.json_mode {
         eprintln!(
-            "[✓] Signed in to GitHub as @{}{}",
+            "[✓] Signed in to Orbit Cloud ({}) as {}{}",
+            user.provider.as_str(),
             user.login,
             user.name
                 .as_deref()
@@ -406,61 +376,57 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
         );
     }
 
-    // 2. Obtain master vault key via Dual-Gist Instant Unlock by default, or passphrase if
-    //    `--manual-passphrase` / `--passphrase` / legacy vault without auto-unlock key.
+    // 2. Obtain master vault key via Instant Unlock by default, or passphrase if
+    //    `--manual-passphrase` / `--passphrase` / passphrase-protected vault.
     let mut generated_recovery: Option<String> = None;
-    let (key, unlocked_gist, remote_payload) = if let Some(p) = opts
+    let (key, unlocked_vault, remote_payload) = if let Some(p) = opts
         .passphrase
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        unlock_remote_vault_with_passphrase(&client, &token, cfg.gist_id.as_deref(), p).await?
+        unlock_remote_vault_with_passphrase(&client, &base_url, &token, p).await?
     } else if !opts.manual_passphrase && !cfg.require_manual_passphrase {
         if let Some(ref auto_key) = remote_auto_key
-            && let Ok(key) = derived_key_from_auto_unlock(auto_key, remote_gist.as_ref())
+            && let Ok(key) = derived_key_from_auto_unlock(auto_key, remote_vault.as_ref())
         {
-            let remote_payload = if let Some(ref gist) = remote_gist {
-                Some(decrypt_remote_with_cached_key(&key, gist)?)
+            let remote_payload = if let Some(ref vault) = remote_vault {
+                Some(decrypt_remote_with_cached_key(&key, vault)?)
             } else {
                 None
             };
-            (key, remote_gist.clone(), remote_payload)
-        } else if remote_gist.is_none() {
+            (key, remote_vault.clone(), remote_payload)
+        } else if remote_vault.is_none() {
             let key = cfg
                 .derived_key()
                 .unwrap_or_else(orbit_crypto::generate_random_vault_key);
-            let kid = client
-                .save_auto_unlock_key_gist(&token, cfg.key_gist_id.as_deref(), &key)
-                .await?;
-            cfg.key_gist_id = Some(kid);
+            client.save_auto_unlock_key(&base_url, &token, &key).await?;
             (key, None, None)
-        } else if let Some(ref gist) = remote_gist
+        } else if let Some(ref vault) = remote_vault
             && let Some(cached) = cfg.derived_key()
-            && cached.matches_envelope(&gist.envelope)
+            && cached.matches_envelope(&vault.envelope)
         {
-            let remote_payload = Some(decrypt_remote_with_cached_key(&cached, gist)?);
-            (cached, remote_gist.clone(), remote_payload)
+            let remote_payload = Some(decrypt_remote_with_cached_key(&cached, vault)?);
+            (cached, remote_vault.clone(), remote_payload)
         } else {
             let pass = if !std::io::stdin().is_terminal() {
                 anyhow::bail!(
-                    "Existing passphrase-protected Orbit Vault found on GitHub; pass `--passphrase <PASSPHRASE>` (or `ORBIT_SYNC_PASSPHRASE`), or link from an unlocked device via `--device-link`."
+                    "Existing passphrase-protected Orbit Vault found; pass `--passphrase <PASSPHRASE>` (or `ORBIT_SYNC_PASSPHRASE`), or link from an unlocked device via `--device-link`."
                 );
             } else {
-                eprintln!("\nExisting passphrase-protected Orbit Cloud Vault found on GitHub.");
+                eprintln!("\nExisting passphrase-protected Orbit Cloud Vault found.");
                 prompt_secret("Enter your Sync Passphrase to unlock: ")?
             };
-            unlock_remote_vault_with_passphrase(&client, &token, cfg.gist_id.as_deref(), &pass)
-                .await?
+            unlock_remote_vault_with_passphrase(&client, &base_url, &token, &pass).await?
         }
     } else {
-        let passphrase = if remote_gist.is_some() {
+        let passphrase = if remote_vault.is_some() {
             if !std::io::stdin().is_terminal() {
                 anyhow::bail!(
-                    "Existing encrypted Orbit Vault found on GitHub; pass `--passphrase <PASSPHRASE>` (or `ORBIT_SYNC_PASSPHRASE`)."
+                    "Existing encrypted Orbit Vault found; pass `--passphrase <PASSPHRASE>` (or `ORBIT_SYNC_PASSPHRASE`)."
                 );
             }
-            eprintln!("\nExisting encrypted Orbit Cloud Vault found on GitHub.");
+            eprintln!("\nExisting encrypted Orbit Cloud Vault found.");
             prompt_secret("Enter your Sync Passphrase to unlock: ")?
         } else {
             if !std::io::stdin().is_terminal() {
@@ -468,7 +434,7 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
                     "Pass `--passphrase <PASSPHRASE>` (or `ORBIT_SYNC_PASSPHRASE`) to initialize your encrypted Orbit Vault."
                 );
             }
-            eprintln!("\nNo existing Orbit Cloud Vault found — creating a new E2EE Secret Gist.");
+            eprintln!("\nNo existing Orbit Cloud Vault found — creating a new E2EE vault.");
             let entered = prompt_secret(
                 "Create Sync Passphrase (leave blank to auto-generate a Recovery Key): ",
             )?;
@@ -484,24 +450,22 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
                 entered
             }
         };
-        unlock_remote_vault_with_passphrase(&client, &token, cfg.gist_id.as_deref(), &passphrase)
-            .await?
+        unlock_remote_vault_with_passphrase(&client, &base_url, &token, &passphrase).await?
     };
 
     cfg.set_derived_key(&key);
-    if let Some(ref gist) = unlocked_gist {
-        cfg.gist_id = Some(gist.gist_id.clone());
-        cfg.gist_html_url = Some(gist.html_url.clone());
+    if unlocked_vault.is_some() {
         cfg.remote_vault_exists = true;
     }
     if !opts.manual_passphrase {
         reconcile_cli_manual_passphrase_from_remote(&mut cfg, remote_payload.as_ref());
-        ensure_cli_auto_unlock_key_gist(
+        ensure_cli_auto_unlock_key(
             &client,
+            &base_url,
             &token,
-            &mut cfg,
+            &cfg,
             &key,
-            remote_gist.as_ref(),
+            remote_vault.as_ref(),
             remote_auto_key.as_ref(),
         )
         .await;
@@ -510,11 +474,14 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
     let summary = execute_cli_sync(
         home_dir,
         &client,
+        &base_url,
         &mut cfg,
         &key,
         remote_payload.as_ref(),
-        !opts.no_register_host,
-        opts.sync_mesh,
+        CliSyncOptions {
+            register_this_host: !opts.no_register_host,
+            sync_mesh: opts.sync_mesh,
+        },
     )
     .await?;
 
@@ -523,8 +490,8 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "status": "signed_in",
-                "github_login": cfg.github_login,
-                "gist_html_url": cfg.gist_html_url,
+                "auth_provider": cfg.auth_provider,
+                "account_login": cfg.account_login,
                 "recovery_passphrase": generated_recovery,
                 "registered_this_host": summary.registered_host_id,
                 "vault_revision": summary.vault_revision,
@@ -552,26 +519,21 @@ pub async fn cmd_login(home_dir: &Path, opts: LoginOptions) -> anyhow::Result<()
 pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> {
     let mut cfg = load_combined_sync_config(home_dir);
     let token = cfg
-        .github_access_token
+        .session_token
         .clone()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!("Not signed in to Orbit Cloud Sync. Run `orbit login` first.")
         })?;
 
-    let client = GitHubCloudClient::new();
-    let need_key_lookup = cfg.derived_key().is_none()
-        || (!cfg.require_manual_passphrase && cfg.key_gist_id.is_none());
-    let (remote_gist, remote_auto_key) = if !need_key_lookup && cfg.gist_id.is_some() {
-        (
-            client
-                .fetch_vault_gist(&token, cfg.gist_id.as_deref())
-                .await?,
-            None,
-        )
+    let client = OrbitCloudClient::new();
+    let base_url = client.resolve_base_url(None, cfg.server_url.as_deref())?;
+    let need_key_lookup = cfg.derived_key().is_none() && !cfg.require_manual_passphrase;
+    let (remote_vault, remote_auto_key) = if !need_key_lookup {
+        (client.fetch_vault(&base_url, &token).await?, None)
     } else {
         client
-            .fetch_vault_and_auto_key(&token, cfg.gist_id.as_deref(), cfg.key_gist_id.as_deref())
+            .fetch_vault_and_auto_key(&base_url, &token, true)
             .await?
     };
 
@@ -580,9 +542,8 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
     } else if !cfg.require_manual_passphrase
         && let Some(ref auto_key) = remote_auto_key
     {
-        let derived = derived_key_from_auto_unlock(auto_key, remote_gist.as_ref())?;
+        let derived = derived_key_from_auto_unlock(auto_key, remote_vault.as_ref())?;
         cfg.set_derived_key(&derived);
-        cfg.key_gist_id = Some(auto_key.gist_id.clone());
         derived
     } else {
         anyhow::bail!(
@@ -590,24 +551,26 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
         );
     };
 
-    let remote_payload = if let Some(ref gist) = remote_gist {
-        cfg.gist_id = Some(gist.gist_id.clone());
-        cfg.gist_html_url = Some(gist.html_url.clone());
+    let remote_payload = if let Some(ref vault) = remote_vault {
         cfg.remote_vault_exists = true;
-        Some(decrypt_remote_with_cached_key(&key, gist)?)
+        if let Some(ref etag) = vault.etag {
+            cfg.last_etag = Some(etag.clone());
+        }
+        Some(decrypt_remote_with_cached_key(&key, vault)?)
     } else {
         cfg.remote_vault_exists = false;
         None
     };
 
     reconcile_cli_manual_passphrase_from_remote(&mut cfg, remote_payload.as_ref());
-    if !cfg.require_manual_passphrase {
-        ensure_cli_auto_unlock_key_gist(
+    if !cfg.require_manual_passphrase && remote_auto_key.is_some() {
+        ensure_cli_auto_unlock_key(
             &client,
+            &base_url,
             &token,
-            &mut cfg,
+            &cfg,
             &key,
-            remote_gist.as_ref(),
+            remote_vault.as_ref(),
             remote_auto_key.as_ref(),
         )
         .await;
@@ -616,11 +579,14 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
     let summary = execute_cli_sync(
         home_dir,
         &client,
+        &base_url,
         &mut cfg,
         &key,
         remote_payload.as_ref(),
-        !opts.no_register_host,
-        opts.sync_mesh,
+        CliSyncOptions {
+            register_this_host: !opts.no_register_host,
+            sync_mesh: opts.sync_mesh,
+        },
     )
     .await?;
 
@@ -630,14 +596,14 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
             .and_then(|s| load_fleet_network_from_store(&s))
             .and_then(|n| n.primary_relay_url);
         Some(encode_device_link_uri(&CloudSyncDeviceLinkPayload {
-            v: 1,
-            github_access_token: token,
+            v: CLOUD_SYNC_DEVICE_LINK_VERSION,
+            session_token: token,
+            server_url: Some(base_url),
             key_b64: Some(key.key_b64().to_string()),
             salt_b64: Some(key.salt_b64),
             kdf_params: Some(key.kdf_params),
-            gist_id: cfg.gist_id.clone(),
-            key_gist_id: cfg.key_gist_id.clone(),
-            github_login: cfg.github_login.clone(),
+            auth_provider: cfg.auth_provider.clone(),
+            account_login: cfg.account_login.clone(),
             relay_url: primary_relay_url,
         })?)
     } else {
@@ -647,8 +613,8 @@ pub async fn cmd_sync(home_dir: &Path, opts: SyncOptions) -> anyhow::Result<()> 
     if opts.json_mode {
         let mut json = serde_json::json!({
             "status": "synced",
-            "github_login": cfg.github_login,
-            "gist_html_url": cfg.gist_html_url,
+            "auth_provider": cfg.auth_provider,
+            "account_login": cfg.account_login,
             "registered_this_host": summary.registered_host_id,
             "pushed_remote": summary.pushed_remote,
             "vault_revision": summary.vault_revision,
@@ -681,6 +647,18 @@ pub async fn cmd_logout(
     clear_local_hosts: bool,
     json_mode: bool,
 ) -> anyhow::Result<()> {
+    let prev_cli = load_combined_sync_config(home_dir);
+    if let Some(tok) = prev_cli
+        .session_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let client = OrbitCloudClient::new();
+        if let Ok(base_url) = client.resolve_base_url(None, prev_cli.server_url.as_deref()) {
+            let _ = client.logout_session(&base_url, tok, false).await;
+        }
+    }
     delete_cli_sync_config(home_dir)?;
 
     let desktop_db = home_dir.join("desktop-client.sqlite");
@@ -689,7 +667,7 @@ pub async fn cmd_logout(
     {
         let prev = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
         let cleared = PersistedCloudSyncConfig {
-            github_client_id: prev.github_client_id,
+            server_url: prev.server_url,
             auto_sync_enabled: prev.auto_sync_enabled,
             ..PersistedCloudSyncConfig::default()
         };
@@ -711,9 +689,7 @@ pub async fn cmd_logout(
         );
     } else {
         println!("[✓] Signed out of Orbit Cloud Sync on this machine.");
-        println!(
-            "    (Your encrypted GitHub Secret Gist was NOT deleted so other devices stay synced.)"
-        );
+        println!("    (Your encrypted cloud vault and other signed-in devices remain untouched.)");
     }
     Ok(())
 }
@@ -729,46 +705,29 @@ fn reconcile_cli_manual_passphrase_from_remote(
         cfg.require_manual_passphrase = remote.require_manual_passphrase;
         cfg.require_manual_passphrase_updated_at_ms =
             remote.require_manual_passphrase_updated_at_ms;
-        if cfg.require_manual_passphrase {
-            cfg.key_gist_id = None;
-        }
     }
 }
 
-async fn ensure_cli_auto_unlock_key_gist(
-    client: &GitHubCloudClient,
+async fn ensure_cli_auto_unlock_key(
+    client: &OrbitCloudClient,
+    base_url: &str,
     token: &str,
-    cfg: &mut PersistedCloudSyncConfig,
+    cfg: &PersistedCloudSyncConfig,
     key: &orbit_crypto::DerivedVaultKey,
-    remote_gist: Option<&orbit_client_core::cloud_sync::RemoteVaultGist>,
-    remote_auto_key: Option<&orbit_client_core::cloud_sync::RemoteAutoUnlockKey>,
+    remote_vault: Option<&orbit_client_core::cloud_sync::RemoteVault>,
+    remote_auto_key: Option<&orbit_client_core::cloud_sync::AutoUnlockKeyEnvelope>,
 ) {
     if cfg.require_manual_passphrase {
         return;
     }
     if let Some(ak) = remote_auto_key {
-        let matches = derived_key_from_auto_unlock(ak, remote_gist)
+        let matches = derived_key_from_auto_unlock(ak, remote_vault)
             .is_ok_and(|k| k.key_b64() == key.key_b64());
-        if matches {
-            cfg.key_gist_id = Some(ak.gist_id.clone());
-        } else {
-            match client
-                .save_auto_unlock_key_gist(token, Some(&ak.gist_id), key)
-                .await
-            {
-                Ok(kid) => cfg.key_gist_id = Some(kid),
-                Err(err) => {
-                    eprintln!("[!] Warning: failed to update stale auto-unlock key gist: {err}");
-                }
-            }
+        if !matches && let Err(err) = client.save_auto_unlock_key(base_url, token, key).await {
+            eprintln!("[!] Warning: failed to update stale auto-unlock key: {err}");
         }
-    } else if cfg.key_gist_id.is_none() {
-        match client.save_auto_unlock_key_gist(token, None, key).await {
-            Ok(kid) => cfg.key_gist_id = Some(kid),
-            Err(err) => {
-                eprintln!("[!] Warning: failed to publish auto-unlock key gist: {err}");
-            }
-        }
+    } else if let Err(err) = client.save_auto_unlock_key(base_url, token, key).await {
+        eprintln!("[!] Warning: failed to publish auto-unlock key: {err}");
     }
 }
 
@@ -781,19 +740,24 @@ struct CliSyncSummary {
     mesh_registered: usize,
 }
 
+struct CliSyncOptions {
+    register_this_host: bool,
+    sync_mesh: bool,
+}
+
 async fn execute_cli_sync(
     home_dir: &Path,
-    client: &GitHubCloudClient,
+    client: &OrbitCloudClient,
+    base_url: &str,
     cfg: &mut PersistedCloudSyncConfig,
     key: &orbit_crypto::DerivedVaultKey,
     remote_payload: Option<&CloudVaultPayload>,
-    register_this_host: bool,
-    sync_mesh: bool,
+    sync_opts: CliSyncOptions,
 ) -> anyhow::Result<CliSyncSummary> {
     let token = cfg
-        .github_access_token
+        .session_token
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("missing GitHub token"))?;
+        .ok_or_else(|| anyhow::anyhow!("missing Orbit Cloud session token"))?;
     let now_ms = now_unix_ms();
 
     // Load or create desktop client SQLite store if present (or initialize cleanly in `~/.orbit/desktop-client.sqlite`)
@@ -825,7 +789,7 @@ async fn execute_cli_sync(
     let mut registered_host_id = None;
     let local_identity = read_local_host_identity(home_dir);
     let local_daemon_secret = orbit_daemon::read_pairing_secret(home_dir);
-    if register_this_host {
+    if sync_opts.register_this_host {
         let local_rec =
             build_this_machine_sync_record(home_dir, now_ms, &local_hosts_map, remote_payload)
                 .await?;
@@ -1001,16 +965,9 @@ async fn execute_cli_sync(
     let _ = orbit_client_core::cloud_sync::save_sync_meta_to_store(&store, &local_meta);
 
     if outcome.needs_push {
-        let (gid, html_url, etag) = push_vault_payload_with_etag(
-            client,
-            &token,
-            cfg.gist_id.as_deref(),
-            key,
-            &outcome.merged,
-        )
-        .await?;
-        cfg.gist_id = Some(gid);
-        cfg.gist_html_url = Some(html_url);
+        let (saved_rev, etag) =
+            push_vault_payload_with_etag(client, base_url, &token, key, &outcome.merged).await?;
+        outcome.merged.revision = saved_rev.max(outcome.merged.revision);
         cfg.remote_vault_exists = true;
         cfg.last_etag = etag;
     }
@@ -1044,7 +1001,7 @@ async fn execute_cli_sync(
     // Optionally register all remote synced hosts into this machine's running Daemon connected-host mesh!
     // Also adopt the account fleet relay URL on this daemon if it is unset.
     let mut mesh_registered = 0usize;
-    if sync_mesh {
+    if sync_opts.sync_mesh {
         let fleet_relay = outcome
             .merged
             .fleet_network
@@ -1255,25 +1212,36 @@ async fn register_synced_hosts_into_local_daemon_mesh(
     registered
 }
 
-async fn run_interactive_device_flow(
-    client: &GitHubCloudClient,
-    client_id: &str,
-) -> anyhow::Result<String> {
-    let started = client.start_device_flow(client_id).await?;
-    eprintln!("=== Orbit Cloud Sync (GitHub E2EE) ===");
-    eprintln!("  1. Open : {}", started.verification_uri);
-    eprintln!("  2. Code : {}", started.user_code);
-    eprintln!("  (Scope  : `gist` only — Orbit cannot access your repositories)\n");
+async fn run_interactive_browser_auth_flow(
+    client: &OrbitCloudClient,
+    base_url: &str,
+    provider: CloudAuthProvider,
+) -> anyhow::Result<(String, orbit_client_core::cloud_sync::CloudUserProfile)> {
+    let device_label = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let started = client
+        .start_auth_flow(base_url, provider, device_label.as_deref())
+        .await?;
+    let label = match started.provider {
+        CloudAuthProvider::Github => "GitHub",
+        CloudAuthProvider::Google => "Google",
+    };
+    eprintln!("=== Orbit Cloud Sync ({label} Sign-In, E2EE) ===");
+    eprintln!("  Open in your browser to sign in (no code to type):");
+    eprintln!("  {}\n", started.authorize_url);
 
     let has_gui = cfg!(target_os = "macos")
         || cfg!(target_os = "windows")
         || std::env::var_os("DISPLAY").is_some()
         || std::env::var_os("WAYLAND_DISPLAY").is_some();
     if has_gui {
-        let _ = open_external_url(&started.verification_uri);
+        let _ = open_external_url(&started.authorize_url);
     }
 
-    eprint!("Waiting for GitHub authorization");
+    eprint!("Waiting for {label} sign-in");
     let _ = std::io::stderr().flush();
 
     let mut interval = started.interval_secs.max(2);
@@ -1282,34 +1250,43 @@ async fn run_interactive_device_flow(
     loop {
         if tokio::time::Instant::now() >= deadline {
             eprintln!();
-            anyhow::bail!("GitHub authorization timed out — please run `orbit login` again.");
+            anyhow::bail!("Orbit Cloud sign-in timed out — please run `orbit login` again.");
         }
         tokio::time::sleep(Duration::from_secs(interval)).await;
         match client
-            .poll_device_flow_once(client_id, &started.device_code)
+            .poll_auth_flow_once(base_url, &started.flow_id, &started.poll_secret)
             .await
         {
-            Ok(DevicePollOutcome::Pending) => {
+            Ok(AuthPollOutcome::Pending { interval_secs }) => {
+                if let Some(secs) = interval_secs {
+                    interval = secs.clamp(2, 15);
+                }
                 eprint!(".");
                 let _ = std::io::stderr().flush();
             }
-            Ok(DevicePollOutcome::SlowDown { interval_secs }) => {
-                interval = interval_secs.max(interval + 5);
+            Ok(AuthPollOutcome::SlowDown { interval_secs }) => {
+                interval = interval_secs.max(interval + 3);
             }
-            Ok(DevicePollOutcome::Authorized { access_token }) => {
+            Ok(AuthPollOutcome::Authorized {
+                session_token,
+                user,
+            }) => {
                 eprintln!();
-                return Ok(access_token);
+                return Ok((session_token, user));
             }
-            Ok(DevicePollOutcome::Expired) => {
+            Ok(AuthPollOutcome::Expired) => {
                 eprintln!();
-                anyhow::bail!("GitHub verification code expired — please run `orbit login` again.");
+                anyhow::bail!("Sign-in link expired — please run `orbit login` again.");
             }
-            Ok(DevicePollOutcome::Denied) => {
+            Ok(AuthPollOutcome::Denied { error }) => {
                 eprintln!();
-                anyhow::bail!("GitHub authorization was cancelled.");
+                anyhow::bail!(
+                    "{}",
+                    error.unwrap_or_else(|| "Sign-in was cancelled.".into())
+                );
             }
             Err(err) if err.is_transient_poll_error() => {
-                let wait = err.backoff_hint_secs().unwrap_or(interval + 5).clamp(5, 60);
+                let wait = err.backoff_hint_secs().unwrap_or(interval + 3).clamp(3, 60);
                 interval = interval.max(wait);
                 eprint!("!");
                 let _ = std::io::stderr().flush();
@@ -1322,14 +1299,15 @@ async fn run_interactive_device_flow(
     }
 }
 
-async fn try_reuse_local_github_token(
-    client: &GitHubCloudClient,
+async fn try_reuse_local_cloud_session(
+    client: &OrbitCloudClient,
+    base_url: &str,
     home_dir: &Path,
     primary_cfg: &PersistedCloudSyncConfig,
-) -> Option<(String, orbit_client_core::cloud_sync::GitHubUserProfile)> {
+) -> Option<(String, orbit_client_core::cloud_sync::CloudUserProfile)> {
     let mut candidates: Vec<String> = Vec::new();
     if let Some(tok) = primary_cfg
-        .github_access_token
+        .session_token
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1342,7 +1320,7 @@ async fn try_reuse_local_github_token(
     {
         let db_cfg = orbit_client_core::cloud_sync::load_sync_config_from_store(&store);
         if let Some(tok) = db_cfg
-            .github_access_token
+            .session_token
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1352,7 +1330,7 @@ async fn try_reuse_local_github_token(
         }
     }
     for tok in candidates {
-        if let Ok(user) = client.verify_token(&tok).await {
+        if let Ok(user) = client.verify_session(base_url, &tok).await {
             return Some((tok, user));
         }
     }
@@ -1387,15 +1365,11 @@ fn prompt_secret(prompt: &str) -> anyhow::Result<String> {
 
 fn print_sync_summary(cfg: &PersistedCloudSyncConfig, summary: &CliSyncSummary) {
     println!(
-        "\n[✓] Orbit Cloud Sync complete (vault rev #{}, GitHub @{})",
+        "\n[✓] Orbit Cloud Sync complete (vault rev #{}, {} / {})",
         summary.vault_revision,
-        cfg.github_login.as_deref().unwrap_or("unknown")
+        cfg.auth_provider.as_deref().unwrap_or("orbit"),
+        cfg.account_login.as_deref().unwrap_or("unknown")
     );
-    if let Some(ref url) = cfg.gist_html_url
-        && !url.is_empty()
-    {
-        println!("    Secret Gist : {url} (AES-256-GCM E2EE)");
-    }
     if let Some(ref hid) = summary.registered_host_id {
         println!("    This Host   : {hid} (registered & up to date)");
     }
@@ -1434,7 +1408,7 @@ fn print_sync_summary(cfg: &PersistedCloudSyncConfig, summary: &CliSyncSummary) 
         );
     }
     println!(
-        "\nNext: Sign in with GitHub in Orbit Desktop / iOS / Android to sync all hosts automatically."
+        "\nNext: Sign in with GitHub or Google in Orbit Desktop / iOS / Android / HarmonyOS to sync all hosts automatically."
     );
 }
 

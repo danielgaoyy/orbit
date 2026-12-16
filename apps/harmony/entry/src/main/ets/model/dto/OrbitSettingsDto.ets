@@ -4,13 +4,14 @@ import { ProviderModelSpecDto } from './OrbitComposerDto';
 export interface CloudSyncStatusDto {
   state: string; // 'signed_out' | 'locked' | 'ready' | 'syncing' | 'error'
   provider: string;
-  github_oauth_configured: boolean;
-  github_client_id_override: string | null;
+  server_configured: boolean;
+  server_url_override: string | null;
+  effective_server_url: string | null;
+  auth_provider: string | null;
+  account_id: string | null;
   account_login: string | null;
   account_name: string | null;
   account_avatar_url: string | null;
-  gist_id: string | null;
-  gist_html_url: string | null;
   remote_vault_exists: boolean;
   auto_sync_enabled: boolean;
   instant_unlock_enabled?: boolean;
@@ -19,20 +20,24 @@ export interface CloudSyncStatusDto {
   synced_host_count: number;
   synced_project_count: number;
   last_error: string | null;
+  last_error_kind?: string | null;
+  retry_after_unix_ms?: number | null;
 }
 
-export interface GithubDeviceFlowStartDto {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
-  expires_in: number;
-  interval: number;
+export interface CloudAuthFlowStartDto {
+  flow_id: string;
+  poll_secret: string;
+  provider: string; // 'github' | 'google'
+  authorize_url: string;
+  expires_in_secs: number;
+  interval_secs: number;
 }
 
-export interface GithubDeviceFlowPollDto {
+export interface CloudAuthFlowPollDto {
   status: string; // 'pending' | 'slow_down' | 'expired' | 'denied' | 'authorized'
-  interval_secs?: number;
-  cloud_status?: CloudSyncStatusDto | null;
+  interval_secs?: number | null;
+  error?: string | null;
+  sync_status?: CloudSyncStatusDto | null;
 }
 
 export interface CloudSyncResultDto {
@@ -46,7 +51,6 @@ export interface CloudSyncResultDto {
   pushed_remote: boolean;
   vault_revision: number;
   synced_at_ms: number;
-  gist_html_url: string | null;
 }
 
 export interface McpToolPolicyDto {

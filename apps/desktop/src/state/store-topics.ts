@@ -228,7 +228,7 @@ export const STATE_KEY_TOPIC: Readonly<Record<keyof OrbitUiState, StoreTopic>> =
   cloudSyncStatus: "cloud",
   cloudSyncBusy: "cloud",
   cloudSyncError: "cloud",
-  cloudSyncDeviceFlow: "cloud",
+  cloudSyncAuthFlow: "cloud",
   cloudSyncLastResult: "cloud",
 
   // ui

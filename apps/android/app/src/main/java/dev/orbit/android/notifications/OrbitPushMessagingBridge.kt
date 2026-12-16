@@ -151,11 +151,13 @@ object OrbitDeepLinkSecurityPolicy {
         val json = decodeBase64UrlUtf8(pValue)
         if (json != null) {
             val fields = extractSafeJsonFields(json)
-            val login = fields["github_login"]?.takeIf { it.isNotBlank() }?.let {
-                if (it.startsWith("@")) it else "@$it"
+            val rawLogin = (fields["account_login"] ?: fields["github_login"])?.takeIf { it.isNotBlank() }
+            val login = rawLogin?.let {
+                if (it.startsWith("@") || it.contains("@")) it else "@$it"
             }
+            val server = fields["server_url"]?.takeIf { it.isNotBlank() }
             val relay = fields["relay_url"]?.takeIf { it.isNotBlank() }
-            val parts = listOfNotNull(login, relay)
+            val parts = listOfNotNull(login, server, relay)
             if (parts.isNotEmpty()) return parts.joinToString(" · ")
         }
         return "External Cloud Sync account"
@@ -170,7 +172,7 @@ object OrbitDeepLinkSecurityPolicy {
     }
 
     private fun extractSafeJsonFields(json: String): Map<String, String> {
-        val allowedKeys = setOf("hostname", "host_id", "relay_url", "github_login")
+        val allowedKeys = setOf("hostname", "host_id", "relay_url", "account_login", "server_url", "github_login")
         val out = LinkedHashMap<String, String>()
         JSON_STRING_FIELD.findAll(json).forEach { match ->
             val key = match.groupValues[1]

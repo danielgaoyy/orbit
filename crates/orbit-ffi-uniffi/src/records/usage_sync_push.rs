@@ -138,6 +138,12 @@ pub struct FfiPushDevicesSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCloudAuthProvider {
+    Github,
+    Google,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiCloudSyncState {
     SignedOut,
     Locked,
@@ -159,13 +165,14 @@ pub enum FfiCloudSyncDevicePollStatus {
 pub struct FfiCloudSyncStatus {
     pub state: FfiCloudSyncState,
     pub provider: String,
-    pub github_oauth_configured: bool,
-    pub github_client_id_override: Option<String>,
+    pub server_configured: bool,
+    pub server_url_override: Option<String>,
+    pub effective_server_url: Option<String>,
+    pub auth_provider: Option<String>,
+    pub account_id: Option<String>,
     pub account_login: Option<String>,
     pub account_name: Option<String>,
     pub account_avatar_url: Option<String>,
-    pub gist_id: Option<String>,
-    pub gist_html_url: Option<String>,
     pub remote_vault_exists: bool,
     pub auto_sync_enabled: bool,
     pub instant_unlock_enabled: bool,
@@ -177,10 +184,11 @@ pub struct FfiCloudSyncStatus {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
-pub struct FfiGitHubDeviceFlowStart {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
+pub struct FfiCloudAuthFlowStart {
+    pub flow_id: String,
+    pub poll_secret: String,
+    pub provider: FfiCloudAuthProvider,
+    pub authorize_url: String,
     pub expires_in_secs: u64,
     pub interval_secs: u64,
 }
@@ -205,5 +213,4 @@ pub struct FfiCloudSyncResult {
     pub pushed_remote: bool,
     pub vault_revision: u64,
     pub synced_at_ms: i64,
-    pub gist_html_url: Option<String>,
 }

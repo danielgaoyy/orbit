@@ -783,21 +783,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_import_device_link_uri(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_login_with_token(
-    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_logout(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_now(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_github_device_flow(
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_auth_flow(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_auto_sync(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_github_client_id(
-    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_manual_passphrase_mode(
     ): Int
-    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_github_device_flow(
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_server_url(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_auth_flow(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_status(
     ): Int
@@ -1429,21 +1427,19 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_import_device_link_uri(`ptr`: Long,`uri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_login_with_token(`ptr`: Long,`token`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_logout(`ptr`: Long,`clearLocalHosts`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_now(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_github_device_flow(`ptr`: Long,`deviceCode`: RustBuffer.ByValue,`clientIdOverride`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_auth_flow(`ptr`: Long,`flowId`: RustBuffer.ByValue,`pollSecret`: RustBuffer.ByValue,`serverUrlOverride`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_auto_sync(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_github_client_id(`ptr`: Long,`clientId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_manual_passphrase_mode(`ptr`: Long,`requireManual`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_github_device_flow(`ptr`: Long,`clientIdOverride`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_server_url(`ptr`: Long,`serverUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_auth_flow(`ptr`: Long,`provider`: RustBuffer.ByValue,`serverUrlOverride`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2215,28 +2211,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_import_device_link_uri() and 0xFFFF) != 18979) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_login_with_token() and 0xFFFF) != 37302) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_logout() and 0xFFFF) != 45701) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_now() and 0xFFFF) != 58181) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_github_device_flow() and 0xFFFF) != 17558) {
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_poll_auth_flow() and 0xFFFF) != 34484) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_auto_sync() and 0xFFFF) != 54195) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_github_client_id() and 0xFFFF) != 62078) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_manual_passphrase_mode() and 0xFFFF) != 55160) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_github_device_flow() and 0xFFFF) != 41593) {
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_set_server_url() and 0xFFFF) != 25024) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_start_auth_flow() and 0xFFFF) != 46908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cloud_sync_status() and 0xFFFF) != 50836) {
@@ -3987,21 +3980,19 @@ public interface OrbitMobileCoreInterface {
     
     fun `cloudSyncImportDeviceLinkUri`(`uri`: kotlin.String): FfiCloudSyncResult
     
-    fun `cloudSyncLoginWithToken`(`token`: kotlin.String): FfiCloudSyncStatus
-    
     fun `cloudSyncLogout`(`clearLocalHosts`: kotlin.Boolean): FfiCloudSyncStatus
     
     fun `cloudSyncNow`(): FfiCloudSyncResult
     
-    fun `cloudSyncPollGithubDeviceFlow`(`deviceCode`: kotlin.String, `clientIdOverride`: kotlin.String?): FfiCloudSyncDevicePoll
+    fun `cloudSyncPollAuthFlow`(`flowId`: kotlin.String, `pollSecret`: kotlin.String, `serverUrlOverride`: kotlin.String?): FfiCloudSyncDevicePoll
     
     fun `cloudSyncSetAutoSync`(`enabled`: kotlin.Boolean): FfiCloudSyncStatus
     
-    fun `cloudSyncSetGithubClientId`(`clientId`: kotlin.String?): FfiCloudSyncStatus
-    
     fun `cloudSyncSetManualPassphraseMode`(`requireManual`: kotlin.Boolean): FfiCloudSyncStatus
     
-    fun `cloudSyncStartGithubDeviceFlow`(`clientIdOverride`: kotlin.String?): FfiGitHubDeviceFlowStart
+    fun `cloudSyncSetServerUrl`(`serverUrl`: kotlin.String?): FfiCloudSyncStatus
+    
+    fun `cloudSyncStartAuthFlow`(`provider`: FfiCloudAuthProvider, `serverUrlOverride`: kotlin.String?): FfiCloudAuthFlowStart
     
     fun `cloudSyncStatus`(): FfiCloudSyncStatus
     
@@ -4972,21 +4963,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `cloudSyncLoginWithToken`(`token`: kotlin.String): FfiCloudSyncStatus {
-            return FfiConverterTypeFfiCloudSyncStatus.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_login_with_token(
-        it,
-        
-        FfiConverterString.lower(`token`),_status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(FfiOrbitException::class)override fun `cloudSyncLogout`(`clearLocalHosts`: kotlin.Boolean): FfiCloudSyncStatus {
             return FfiConverterTypeFfiCloudSyncStatus.lift(
     callWithHandle {
@@ -5016,15 +4992,16 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `cloudSyncPollGithubDeviceFlow`(`deviceCode`: kotlin.String, `clientIdOverride`: kotlin.String?): FfiCloudSyncDevicePoll {
+    @Throws(FfiOrbitException::class)override fun `cloudSyncPollAuthFlow`(`flowId`: kotlin.String, `pollSecret`: kotlin.String, `serverUrlOverride`: kotlin.String?): FfiCloudSyncDevicePoll {
             return FfiConverterTypeFfiCloudSyncDevicePoll.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_github_device_flow(
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_poll_auth_flow(
         it,
         
-        FfiConverterString.lower(`deviceCode`),
-        FfiConverterOptionalString.lower(`clientIdOverride`),_status)
+        FfiConverterString.lower(`flowId`),
+        FfiConverterString.lower(`pollSecret`),
+        FfiConverterOptionalString.lower(`serverUrlOverride`),_status)
 }
     }
     )
@@ -5047,21 +5024,6 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `cloudSyncSetGithubClientId`(`clientId`: kotlin.String?): FfiCloudSyncStatus {
-            return FfiConverterTypeFfiCloudSyncStatus.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_github_client_id(
-        it,
-        
-        FfiConverterOptionalString.lower(`clientId`),_status)
-}
-    }
-    )
-    }
-    
-
-    
     @Throws(FfiOrbitException::class)override fun `cloudSyncSetManualPassphraseMode`(`requireManual`: kotlin.Boolean): FfiCloudSyncStatus {
             return FfiConverterTypeFfiCloudSyncStatus.lift(
     callWithHandle {
@@ -5077,14 +5039,30 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
 
     
-    @Throws(FfiOrbitException::class)override fun `cloudSyncStartGithubDeviceFlow`(`clientIdOverride`: kotlin.String?): FfiGitHubDeviceFlowStart {
-            return FfiConverterTypeFfiGitHubDeviceFlowStart.lift(
+    @Throws(FfiOrbitException::class)override fun `cloudSyncSetServerUrl`(`serverUrl`: kotlin.String?): FfiCloudSyncStatus {
+            return FfiConverterTypeFfiCloudSyncStatus.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiOrbitException) { _status ->
-    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_github_device_flow(
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_set_server_url(
         it,
         
-        FfiConverterOptionalString.lower(`clientIdOverride`),_status)
+        FfiConverterOptionalString.lower(`serverUrl`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `cloudSyncStartAuthFlow`(`provider`: FfiCloudAuthProvider, `serverUrlOverride`: kotlin.String?): FfiCloudAuthFlowStart {
+            return FfiConverterTypeFfiCloudAuthFlowStart.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cloud_sync_start_auth_flow(
+        it,
+        
+        FfiConverterTypeFfiCloudAuthProvider.lower(`provider`),
+        FfiConverterOptionalString.lower(`serverUrlOverride`),_status)
 }
     }
     )
@@ -12594,6 +12572,64 @@ public object FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffe
 
 
 
+data class FfiCloudAuthFlowStart (
+    var `flowId`: kotlin.String
+    , 
+    var `pollSecret`: kotlin.String
+    , 
+    var `provider`: FfiCloudAuthProvider
+    , 
+    var `authorizeUrl`: kotlin.String
+    , 
+    var `expiresInSecs`: kotlin.ULong
+    , 
+    var `intervalSecs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCloudAuthFlowStart: FfiConverterRustBuffer<FfiCloudAuthFlowStart> {
+    override fun read(buf: ByteBuffer): FfiCloudAuthFlowStart {
+        return FfiCloudAuthFlowStart(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiCloudAuthProvider.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCloudAuthFlowStart) = (
+            FfiConverterString.allocationSize(value.`flowId`) +
+            FfiConverterString.allocationSize(value.`pollSecret`) +
+            FfiConverterTypeFfiCloudAuthProvider.allocationSize(value.`provider`) +
+            FfiConverterString.allocationSize(value.`authorizeUrl`) +
+            FfiConverterULong.allocationSize(value.`expiresInSecs`) +
+            FfiConverterULong.allocationSize(value.`intervalSecs`)
+    )
+
+    override fun write(value: FfiCloudAuthFlowStart, buf: ByteBuffer) {
+            FfiConverterString.write(value.`flowId`, buf)
+            FfiConverterString.write(value.`pollSecret`, buf)
+            FfiConverterTypeFfiCloudAuthProvider.write(value.`provider`, buf)
+            FfiConverterString.write(value.`authorizeUrl`, buf)
+            FfiConverterULong.write(value.`expiresInSecs`, buf)
+            FfiConverterULong.write(value.`intervalSecs`, buf)
+    }
+}
+
+
+
 data class FfiCloudSyncDevicePoll (
     var `status`: FfiCloudSyncDevicePollStatus
     , 
@@ -12662,8 +12698,6 @@ data class FfiCloudSyncResult (
     var `vaultRevision`: kotlin.ULong
     , 
     var `syncedAtMs`: kotlin.Long
-    , 
-    var `gistHtmlUrl`: kotlin.String?
     
 ){
     
@@ -12690,7 +12724,6 @@ public object FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer<FfiClou
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterLong.read(buf),
-            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -12704,8 +12737,7 @@ public object FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer<FfiClou
             FfiConverterUInt.allocationSize(value.`preferencesUpdated`) +
             FfiConverterBoolean.allocationSize(value.`pushedRemote`) +
             FfiConverterULong.allocationSize(value.`vaultRevision`) +
-            FfiConverterLong.allocationSize(value.`syncedAtMs`) +
-            FfiConverterOptionalString.allocationSize(value.`gistHtmlUrl`)
+            FfiConverterLong.allocationSize(value.`syncedAtMs`)
     )
 
     override fun write(value: FfiCloudSyncResult, buf: ByteBuffer) {
@@ -12719,7 +12751,6 @@ public object FfiConverterTypeFfiCloudSyncResult: FfiConverterRustBuffer<FfiClou
             FfiConverterBoolean.write(value.`pushedRemote`, buf)
             FfiConverterULong.write(value.`vaultRevision`, buf)
             FfiConverterLong.write(value.`syncedAtMs`, buf)
-            FfiConverterOptionalString.write(value.`gistHtmlUrl`, buf)
     }
 }
 
@@ -12730,19 +12761,21 @@ data class FfiCloudSyncStatus (
     , 
     var `provider`: kotlin.String
     , 
-    var `githubOauthConfigured`: kotlin.Boolean
+    var `serverConfigured`: kotlin.Boolean
     , 
-    var `githubClientIdOverride`: kotlin.String?
+    var `serverUrlOverride`: kotlin.String?
+    , 
+    var `effectiveServerUrl`: kotlin.String?
+    , 
+    var `authProvider`: kotlin.String?
+    , 
+    var `accountId`: kotlin.String?
     , 
     var `accountLogin`: kotlin.String?
     , 
     var `accountName`: kotlin.String?
     , 
     var `accountAvatarUrl`: kotlin.String?
-    , 
-    var `gistId`: kotlin.String?
-    , 
-    var `gistHtmlUrl`: kotlin.String?
     , 
     var `remoteVaultExists`: kotlin.Boolean
     , 
@@ -12784,6 +12817,7 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
@@ -12798,13 +12832,14 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
     override fun allocationSize(value: FfiCloudSyncStatus) = (
             FfiConverterTypeFfiCloudSyncState.allocationSize(value.`state`) +
             FfiConverterString.allocationSize(value.`provider`) +
-            FfiConverterBoolean.allocationSize(value.`githubOauthConfigured`) +
-            FfiConverterOptionalString.allocationSize(value.`githubClientIdOverride`) +
+            FfiConverterBoolean.allocationSize(value.`serverConfigured`) +
+            FfiConverterOptionalString.allocationSize(value.`serverUrlOverride`) +
+            FfiConverterOptionalString.allocationSize(value.`effectiveServerUrl`) +
+            FfiConverterOptionalString.allocationSize(value.`authProvider`) +
+            FfiConverterOptionalString.allocationSize(value.`accountId`) +
             FfiConverterOptionalString.allocationSize(value.`accountLogin`) +
             FfiConverterOptionalString.allocationSize(value.`accountName`) +
             FfiConverterOptionalString.allocationSize(value.`accountAvatarUrl`) +
-            FfiConverterOptionalString.allocationSize(value.`gistId`) +
-            FfiConverterOptionalString.allocationSize(value.`gistHtmlUrl`) +
             FfiConverterBoolean.allocationSize(value.`remoteVaultExists`) +
             FfiConverterBoolean.allocationSize(value.`autoSyncEnabled`) +
             FfiConverterBoolean.allocationSize(value.`instantUnlockEnabled`) +
@@ -12818,13 +12853,14 @@ public object FfiConverterTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiClou
     override fun write(value: FfiCloudSyncStatus, buf: ByteBuffer) {
             FfiConverterTypeFfiCloudSyncState.write(value.`state`, buf)
             FfiConverterString.write(value.`provider`, buf)
-            FfiConverterBoolean.write(value.`githubOauthConfigured`, buf)
-            FfiConverterOptionalString.write(value.`githubClientIdOverride`, buf)
+            FfiConverterBoolean.write(value.`serverConfigured`, buf)
+            FfiConverterOptionalString.write(value.`serverUrlOverride`, buf)
+            FfiConverterOptionalString.write(value.`effectiveServerUrl`, buf)
+            FfiConverterOptionalString.write(value.`authProvider`, buf)
+            FfiConverterOptionalString.write(value.`accountId`, buf)
             FfiConverterOptionalString.write(value.`accountLogin`, buf)
             FfiConverterOptionalString.write(value.`accountName`, buf)
             FfiConverterOptionalString.write(value.`accountAvatarUrl`, buf)
-            FfiConverterOptionalString.write(value.`gistId`, buf)
-            FfiConverterOptionalString.write(value.`gistHtmlUrl`, buf)
             FfiConverterBoolean.write(value.`remoteVaultExists`, buf)
             FfiConverterBoolean.write(value.`autoSyncEnabled`, buf)
             FfiConverterBoolean.write(value.`instantUnlockEnabled`, buf)
@@ -14872,59 +14908,6 @@ public object FfiConverterTypeFfiGitFileEntry: FfiConverterRustBuffer<FfiGitFile
             FfiConverterString.write(value.`status`, buf)
             FfiConverterBoolean.write(value.`staged`, buf)
             FfiConverterBoolean.write(value.`untracked`, buf)
-    }
-}
-
-
-
-data class FfiGitHubDeviceFlowStart (
-    var `deviceCode`: kotlin.String
-    , 
-    var `userCode`: kotlin.String
-    , 
-    var `verificationUri`: kotlin.String
-    , 
-    var `expiresInSecs`: kotlin.ULong
-    , 
-    var `intervalSecs`: kotlin.ULong
-    
-){
-    
-
-    
-
-    
-    companion object
-}
-
-/**
- * @suppress
- */
-public object FfiConverterTypeFfiGitHubDeviceFlowStart: FfiConverterRustBuffer<FfiGitHubDeviceFlowStart> {
-    override fun read(buf: ByteBuffer): FfiGitHubDeviceFlowStart {
-        return FfiGitHubDeviceFlowStart(
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterULong.read(buf),
-            FfiConverterULong.read(buf),
-        )
-    }
-
-    override fun allocationSize(value: FfiGitHubDeviceFlowStart) = (
-            FfiConverterString.allocationSize(value.`deviceCode`) +
-            FfiConverterString.allocationSize(value.`userCode`) +
-            FfiConverterString.allocationSize(value.`verificationUri`) +
-            FfiConverterULong.allocationSize(value.`expiresInSecs`) +
-            FfiConverterULong.allocationSize(value.`intervalSecs`)
-    )
-
-    override fun write(value: FfiGitHubDeviceFlowStart, buf: ByteBuffer) {
-            FfiConverterString.write(value.`deviceCode`, buf)
-            FfiConverterString.write(value.`userCode`, buf)
-            FfiConverterString.write(value.`verificationUri`, buf)
-            FfiConverterULong.write(value.`expiresInSecs`, buf)
-            FfiConverterULong.write(value.`intervalSecs`, buf)
     }
 }
 
@@ -26414,6 +26397,40 @@ public object FfiConverterTypeFfiClientPlatform: FfiConverterRustBuffer<FfiClien
     override fun allocationSize(value: FfiClientPlatform) = 4UL
 
     override fun write(value: FfiClientPlatform, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiCloudAuthProvider {
+    
+    GITHUB,
+    GOOGLE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCloudAuthProvider: FfiConverterRustBuffer<FfiCloudAuthProvider> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiCloudAuthProvider.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiCloudAuthProvider) = 4UL
+
+    override fun write(value: FfiCloudAuthProvider, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }

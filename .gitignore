@@ -57,3 +57,8 @@ crates/orbit-ffi-ohos/dist/
 apps/web/dist/
 apps/web/node_modules/
 apps/web/src/generated/
+
+# Cloud Sync Worker (Cloudflare Workers + D1)
+services/cloud-sync-worker/node_modules/
+services/cloud-sync-worker/.wrangler/
+services/cloud-sync-worker/.dev.vars

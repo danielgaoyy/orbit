@@ -14,6 +14,7 @@ import type {
   BrowserElementRef,
   BrowserPolicyConfig,
   BrowserSessionSummary,
+  CloudAuthFlowStartView,
   CloudSyncResultView,
   CloudSyncStatusView,
   EventTriggerDelivery,
@@ -24,7 +25,6 @@ import type {
   ExtractedCodeBlock,
   FleetOverviewView,
   FleetSidebarView,
-  GitHubDeviceFlowStartView,
   GitReposInspectionView,
   GitReviewView,
   GoalRunRecord,
@@ -554,10 +554,9 @@ export interface StageRunningSubagentRef {
   provider_subagent_id?: string | null;
 }
 
-export interface CloudSyncDeviceFlowState extends GitHubDeviceFlowStartView {
+export interface CloudSyncAuthFlowState extends CloudAuthFlowStartView {
   startedAtMs: number;
   expiresAtMs: number;
-  clipboardCopied: boolean;
 }
 
 export interface OrbitUiState {
@@ -713,12 +712,12 @@ export interface OrbitUiState {
   releaseCheckError: string | null;
   fleetUpdate: FleetUpdateState;
 
-  // Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist)
+  // Zero-Knowledge E2EE Cloud Sync (Orbit Cloud Sync Worker + D1)
   cloudSyncStatus: CloudSyncStatusView | null;
   pathRulesByScope: Record<string, PathRulesSnapshotView>;
   cloudSyncBusy: boolean;
   cloudSyncError: string | null;
-  cloudSyncDeviceFlow: CloudSyncDeviceFlowState | null;
+  cloudSyncAuthFlow: CloudSyncAuthFlowState | null;
   cloudSyncLastResult: CloudSyncResultView | null;
 
   // Pure-Rust LSP Language Servers & File Diagnostics

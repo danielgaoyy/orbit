@@ -1,6 +1,6 @@
 ---
 title: Multi-Host Fleet & E2EE Relay
-description: Connect Mac, Linux, and Cloud GPU daemons simultaneously with Happy-Eyeballs routing, self-hosted zero-knowledge Relay (TCP or Cloudflare Tunnel), Peer-Bridge multi-hop tunnels, and encrypted GitHub Gist sync.
+description: Connect Mac, Linux, and Cloud GPU daemons simultaneously with Happy-Eyeballs routing, self-hosted zero-knowledge Relay (TCP or Cloudflare Tunnel), Peer-Bridge multi-hop tunnels, and encrypted Orbit Cloud Sync.
 ---
 
 Orbit treats **multi-host fleets as a first-class invariant**. Every workstation, Mac mini, Linux build server, or cloud GPU VM receives a unique host ID and static X25519 identity keypair. Orbit's Rust client core maintains concurrent connection pools and independent sequence cursors across every host simultaneously.
@@ -49,14 +49,14 @@ Some build servers or lab GPUs sit inside isolated corporate LANs with no direct
 
 ## Zero-Knowledge Cloud Sync & Auto-Scoped Fleet Mesh
 
-Sync your fleet host directory, relay routes, project pins, and cross-device UI preferences across Desktop, Web, and Mobile without running a central SaaS database:
+Sync your fleet host directory, relay routes, project pins, and cross-device UI preferences across Desktop, Web, and Mobile with 1-click GitHub or Google sign-in:
 
 ```bash
-orbit login --mesh    # Sign in with GitHub Device Flow (or scan a Device Link QR)
+orbit login --mesh    # 1-click GitHub or Google OAuth sign-in (or scan a Device Link QR)
 orbit sync --mesh     # Pull/merge encrypted vault changes and converge mesh peers
 ```
 
-- **Local client-side encryption**: Your vault is Zstd-compressed and encrypted locally with **AES-256-GCM** before uploading to a private GitHub Secret Gist. Dual-Gist Instant Unlock provides zero-passphrase onboarding by default, and security-conscious users can switch to manual-only **Argon2id** passphrase entry at any time.
-- **1-Scan Device Link QR**: Signed-in devices export a self-contained `orbit://sync-login` QR/URI so new devices sign in and hydrate the entire fleet in one step without minting extra GitHub OAuth tokens.
+- **Local client-side encryption**: Your vault is Zstd-compressed and encrypted locally with **AES-256-GCM** before uploading to Orbit Cloud Sync (Cloudflare Workers + D1). Instant Unlock provides zero-passphrase onboarding by default, and security-conscious users can switch to manual-only **Argon2id** passphrase entry at any time.
+- **Unlimited devices & 1-Scan Device Link QR**: Each device receives an independent 365-day sliding session (`orb_v1_...`) with zero GitHub 10-token cap, and signed-in devices can export a self-contained `orbit://sync-login?v=2&p=...` QR/URI to onboard new devices in one step.
 - **Auto-Scoped Fleet Mesh**: Shared build machines isolate each user's mesh logically using per-mesh identifiers and revocable least-privilege **Scoped Mesh Tokens**, ensuring peer daemons never receive a host's master pairing secret.
 - **Adaptive heartbeats & fast network handoff**: Clients run active keepalive watchdogs and preempt stalled dials immediately on Wi-Fi/cellular switches so Off-LAN mobile sessions reconnect without stalling.

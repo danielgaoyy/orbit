@@ -1863,13 +1863,14 @@ fun OrbitAppShell(
                                 DeviceLinkControls(ui, store) { presentModal(ActiveModalSheet.LINK_SCAN) }
                             },
                             status = ui.cloudSyncStatus,
-                            deviceFlow = ui.cloudSyncDeviceFlow,
+                            authFlow = ui.cloudSyncAuthFlow,
                             isBusy = ui.cloudSyncBusy,
                             errorMessage = ui.cloudSyncError,
                             onRefreshStatus = { store.refreshCloudSyncStatus() },
-                            onStartDeviceFlow = { store.startGithubCloudLogin(it) },
-                            onCancelDeviceFlow = { store.cancelGithubCloudLogin() },
-                            onLoginWithToken = { store.loginCloudSyncWithToken(it) },
+                            onStartAuthFlow = { provider, serverUrl, openBrowser ->
+                                store.startCloudLogin(provider, serverUrl, openBrowser)
+                            },
+                            onCancelAuthFlow = { store.cancelCloudLogin() },
                             onGeneratePassphrase = { store.generateCloudSyncPassphrase() },
                             onUnlockWithPassphrase = { store.unlockCloudSyncWithPassphrase(it) },
                             onSyncNow = { store.syncCloudNow() },

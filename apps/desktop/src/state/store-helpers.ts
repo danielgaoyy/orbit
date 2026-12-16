@@ -1000,7 +1000,7 @@ export function createDefaultInitialState(
     pathRulesByScope: {},
     cloudSyncBusy: false,
     cloudSyncError: null,
-    cloudSyncDeviceFlow: null,
+    cloudSyncAuthFlow: null,
     cloudSyncLastResult: null,
 
     locale: initialPrefs.locale ? resolveLocale(initialPrefs.locale) : getLocale(),

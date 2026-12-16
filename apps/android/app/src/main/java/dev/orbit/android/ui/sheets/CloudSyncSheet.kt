@@ -63,13 +63,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.orbit.android.R
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -80,22 +78,30 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.rememberOrbitHaptics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import uniffi.orbit_ffi_uniffi.FfiCloudAuthFlowStart
+import uniffi.orbit_ffi_uniffi.FfiCloudAuthProvider
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncState
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncStatus
-import uniffi.orbit_ffi_uniffi.FfiGitHubDeviceFlowStart
+
+private fun formatCloudAccountHandle(status: FfiCloudSyncStatus?): String {
+    val login = status?.accountLogin?.trim().orEmpty()
+    if (login.isNotEmpty()) {
+        return if (status?.authProvider == "github" && !login.contains("@")) "@$login" else login
+    }
+    return status?.accountName?.trim()?.ifEmpty { null } ?: "Orbit Cloud"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CloudSyncSheet(
     deviceLinkControls: @Composable () -> Unit,
     status: FfiCloudSyncStatus?,
-    deviceFlow: FfiGitHubDeviceFlowStart?,
+    authFlow: FfiCloudAuthFlowStart?,
     isBusy: Boolean,
     errorMessage: String?,
     onRefreshStatus: () -> Unit,
-    onStartDeviceFlow: (clientIdOverride: String?) -> Unit,
-    onCancelDeviceFlow: () -> Unit,
-    onLoginWithToken: (token: String) -> Unit,
+    onStartAuthFlow: (provider: FfiCloudAuthProvider, serverUrlOverride: String?, openBrowser: (String) -> Unit) -> Unit,
+    onCancelAuthFlow: () -> Unit,
     onGeneratePassphrase: suspend () -> String,
     onUnlockWithPassphrase: (passphrase: String) -> Unit,
     onSyncNow: () -> Unit,
@@ -154,13 +160,12 @@ fun CloudSyncSheet(
             CloudSyncContent(
                 deviceLinkControls = deviceLinkControls,
                 status = status,
-                deviceFlow = deviceFlow,
+                authFlow = authFlow,
                 isBusy = isBusy,
                 errorMessage = errorMessage,
                 onRefreshStatus = onRefreshStatus,
-                onStartDeviceFlow = onStartDeviceFlow,
-                onCancelDeviceFlow = onCancelDeviceFlow,
-                onLoginWithToken = onLoginWithToken,
+                onStartAuthFlow = onStartAuthFlow,
+                onCancelAuthFlow = onCancelAuthFlow,
                 onGeneratePassphrase = onGeneratePassphrase,
                 onUnlockWithPassphrase = onUnlockWithPassphrase,
                 onSyncNow = onSyncNow,
@@ -178,13 +183,12 @@ fun CloudSyncSheet(
 internal fun CloudSyncContent(
     deviceLinkControls: (@Composable () -> Unit)? = null,
     status: FfiCloudSyncStatus?,
-    deviceFlow: FfiGitHubDeviceFlowStart?,
+    authFlow: FfiCloudAuthFlowStart?,
     isBusy: Boolean,
     errorMessage: String?,
     onRefreshStatus: () -> Unit,
-    onStartDeviceFlow: (clientIdOverride: String?) -> Unit,
-    onCancelDeviceFlow: () -> Unit,
-    onLoginWithToken: (token: String) -> Unit,
+    onStartAuthFlow: (provider: FfiCloudAuthProvider, serverUrlOverride: String?, openBrowser: (String) -> Unit) -> Unit,
+    onCancelAuthFlow: () -> Unit,
     onGeneratePassphrase: suspend () -> String,
     onUnlockWithPassphrase: (passphrase: String) -> Unit,
     onSyncNow: () -> Unit,
@@ -201,11 +205,9 @@ internal fun CloudSyncContent(
     val pullState = rememberPullToRefreshState()
 
     val syncState = status?.state ?: FfiCloudSyncState.SIGNED_OUT
-    val oauthConfigured = status?.githubOauthConfigured == true
+    val serverConfigured = status?.serverConfigured == true
 
-    var useTokenAuth by remember { mutableStateOf(false) }
-    var clientIdInput by remember { mutableStateOf(status?.githubClientIdOverride.orEmpty()) }
-    var tokenInput by remember { mutableStateOf("") }
+    var serverUrlInput by remember { mutableStateOf(status?.serverUrlOverride.orEmpty()) }
     var passphraseInput by remember { mutableStateOf("") }
     var confirmPassphraseInput by remember { mutableStateOf("") }
     var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
@@ -369,64 +371,36 @@ internal fun CloudSyncContent(
                 Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md)) {
                     when (syncState) {
                         FfiCloudSyncState.SIGNED_OUT -> {
-                            if (deviceFlow != null) {
-                                Text(
-                                    text = stringResource(R.string.w2_settings_sync_enter_code),
-                                    style = typography.subheadSemiBold,
-                                    color = colors.fgPrimary,
-                                )
+                            if (authFlow != null) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.subtleFill)
-                                        .padding(start = OrbitSpacing.md, end = OrbitSpacing.xs, top = 6.dp, bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                 ) {
-                                    Text(
-                                        text = deviceFlow.userCode,
-                                        style = typography.title.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontFeatureSettings = "tnum",
-                                            letterSpacing = 1.sp,
-                                        ),
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
                                         color = colors.fgPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
                                     )
-                                    TextButton(
-                                        onClick = { copyText("Device code", deviceFlow.userCode) },
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                    ) {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.Copy,
-                                            contentDescription = null,
-                                            tint = colors.primary,
-                                            size = 14.dp,
-                                        )
-                                        Spacer(modifier = Modifier.size(4.dp))
-                                        Text(
-                                            text = stringResource(R.string.w2_settings_action_copy),
-                                            style = typography.metaSemiBold,
-                                            color = colors.primary,
-                                            maxLines = 1,
-                                        )
-                                    }
+                                    Text(
+                                        text = stringResource(R.string.w2_settings_sync_waiting_browser),
+                                        style = typography.subheadSemiBold,
+                                        color = colors.fgPrimary,
+                                    )
                                 }
+                                Text(
+                                    text = stringResource(R.string.w2_settings_sync_waiting_hint),
+                                    style = typography.subhead,
+                                    color = colors.fgSecondary,
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     PrimaryCloudButton(
-                                        label = stringResource(R.string.w2_settings_sync_copy_open_github),
+                                        label = stringResource(R.string.w2_settings_sync_reopen_browser),
                                         busy = false,
-                                        onClick = {
-                                            copyText("Device code", deviceFlow.userCode)
-                                            openUrl(deviceFlow.verificationUri)
-                                        },
+                                        onClick = { openUrl(authFlow.authorizeUrl) },
                                         modifier = Modifier.weight(1f),
                                     )
                                     Box(
@@ -436,7 +410,7 @@ internal fun CloudSyncContent(
                                             .background(colors.subtleFill)
                                             .clickable(role = Role.Button) {
                                                 haptics.perform(OrbitHapticTier.SELECTION)
-                                                onCancelDeviceFlow()
+                                                onCancelAuthFlow()
                                             }
                                             .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
                                         contentAlignment = Alignment.Center,
@@ -456,85 +430,54 @@ internal fun CloudSyncContent(
                                     color = colors.fgSecondary,
                                 )
 
-                                if (!useTokenAuth) {
-                                    if (!oauthConfigured) {
-                                        CloudTextField(
-                                            value = clientIdInput,
-                                            onValueChange = { clientIdInput = it },
-                                            placeholder = "GitHub OAuth Client ID (Ov23li…)",
-                                            secret = false,
-                                        )
-                                    }
-                                    PrimaryCloudButton(
-                                        label = stringResource(R.string.w2_settings_sync_sign_in_github),
-                                        busy = isBusy,
-                                        onClick = {
-                                            localValidationError = null
-                                            onStartDeviceFlow(clientIdInput.trim().ifEmpty { null })
-                                        },
-                                    )
-                                } else {
+                                if (!serverConfigured) {
                                     CloudTextField(
-                                        value = tokenInput,
-                                        onValueChange = { tokenInput = it },
-                                        placeholder = "GitHub Personal Access Token (gist scope)",
-                                        secret = true,
+                                        value = serverUrlInput,
+                                        onValueChange = { serverUrlInput = it },
+                                        placeholder = "https://orbit-cloud-sync.your-name.workers.dev",
+                                        secret = false,
                                     )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        PrimaryCloudButton(
-                                            label = if (isBusy) {
-                                                stringResource(R.string.w2_settings_sync_verifying)
-                                            } else {
-                                                stringResource(R.string.w2_settings_sync_continue_token)
-                                            },
-                                            busy = isBusy,
-                                            enabled = tokenInput.isNotBlank() && !isBusy,
-                                            onClick = {
-                                                localValidationError = null
-                                                val pat = tokenInput.trim()
-                                                tokenInput = ""
-                                                onLoginWithToken(pat)
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        TextButton(
-                                            onClick = {
-                                                openUrl(
-                                                    "https://github.com/settings/tokens/new?scopes=gist&description=Orbit%20Cloud%20Sync"
-                                                )
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.w2_settings_sync_create_pat),
-                                                style = typography.metaSemiBold,
-                                                color = colors.primary,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
                                 }
 
-                                TextButton(
+                                val canStart = !isBusy && (serverConfigured || serverUrlInput.isNotBlank())
+                                PrimaryCloudButton(
+                                    label = stringResource(R.string.w2_settings_sync_sign_in_github),
+                                    busy = isBusy,
+                                    enabled = canStart,
                                     onClick = {
-                                        haptics.perform(OrbitHapticTier.SELECTION)
-                                        useTokenAuth = !useTokenAuth
                                         localValidationError = null
+                                        onStartAuthFlow(
+                                            FfiCloudAuthProvider.GITHUB,
+                                            serverUrlInput.trim().ifEmpty { null },
+                                            ::openUrl,
+                                        )
                                     },
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = OrbitSpacing.touchTarget)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.subtleFill)
+                                        .clickable(enabled = canStart, role = Role.Button) {
+                                            haptics.perform(OrbitHapticTier.SELECTION)
+                                            localValidationError = null
+                                            onStartAuthFlow(
+                                                FfiCloudAuthProvider.GOOGLE,
+                                                serverUrlInput.trim().ifEmpty { null },
+                                                ::openUrl,
+                                            )
+                                        }
+                                        .padding(horizontal = OrbitSpacing.md, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
                                 ) {
                                     Text(
-                                        text = if (useTokenAuth) {
-                                            stringResource(R.string.w2_settings_sync_use_device)
-                                        } else {
-                                            stringResource(R.string.w2_settings_sync_use_token)
-                                        },
-                                        style = typography.metaMedium,
-                                        color = colors.fgMuted,
+                                        text = stringResource(R.string.w2_settings_sync_sign_in_google),
+                                        style = typography.subheadSemiBold,
+                                        color = if (canStart) colors.fgPrimary else colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -550,7 +493,7 @@ internal fun CloudSyncContent(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = "@${status?.accountLogin ?: "github"}",
+                                        text = formatCloudAccountHandle(status),
                                         style = typography.subheadSemiBold,
                                         color = colors.fgPrimary,
                                     )
@@ -722,7 +665,7 @@ internal fun CloudSyncContent(
                                     verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Text(
-                                        text = "@${status?.accountLogin ?: "github"}",
+                                        text = formatCloudAccountHandle(status),
                                         style = typography.subheadSemiBold,
                                         color = colors.fgPrimary,
                                     )
@@ -820,29 +763,8 @@ internal fun CloudSyncContent(
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.End,
                             ) {
-                                status?.gistHtmlUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                                    TextButton(
-                                        onClick = { openUrl(url) },
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
-                                    ) {
-                                        OrbitLucideIcon(
-                                            iconRes = OrbitLucideIcons.ArrowUpRight,
-                                            contentDescription = null,
-                                            tint = colors.fgSecondary,
-                                            size = 14.dp,
-                                        )
-                                        Spacer(modifier = Modifier.size(4.dp))
-                                        Text(
-                                            text = stringResource(R.string.w2_settings_sync_view_gist),
-                                            style = typography.metaMedium,
-                                            color = colors.fgSecondary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                } ?: Spacer(modifier = Modifier.size(1.dp))
-
                                 TextButton(
                                     onClick = { confirmDisconnect = true },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),

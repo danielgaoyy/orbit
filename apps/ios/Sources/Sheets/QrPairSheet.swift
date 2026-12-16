@@ -289,7 +289,7 @@ struct QrPairSheet: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(OrbitL10n.tr("One-Scan Device Link / GitHub Sync"))
+                    Text(OrbitL10n.tr("One-Scan Device Link / Cloud Sync"))
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                     Text(OrbitL10n.tr("Scan a Device Link QR from Orbit Desktop — logs in, unlocks, and imports all machines + relays in 1 step."))

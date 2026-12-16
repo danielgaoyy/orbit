@@ -3165,3 +3165,14 @@ Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy
 | `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `49f7d2d7bcf3a38c7a93271cffd4db7064e30793` | 1–82 | 回合投影和已加载尾段复用 |
 
 Core 四线程测试通过 406 项，忽略 1 项。已有回归覆盖向前分页、回合索引、历史尾段复用和并发实时更新。包级全目标严格 Clippy、格式及 diff 检查通过。
+
+## 接手批次一百六十三 · 归拢实时更新后的 Stage 回合计算
+
+将增量回合计算移入 Stage 回合投影模块。实时事件到达后，模块从变化的事件定位受影响的回合，重建所需的历史段，然后将变更起点交给原有的增量历史记录。完整投影和增量投影现在可以在同一个文件里对照。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `17797e36c351dc28af80ccf91fae0b7dbd3a571b` | 741–867、939–946 | 增量渲染、回合更新和变更起点 |
+| `crates/orbit-client-core/src/app_core/stage_cache/turns.rs` | `e277f06708108d1786c63c8d10d0f5c6d4c3c4d3` | 83–176 | 从受影响回合重建尾段 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。

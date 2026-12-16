@@ -80,3 +80,97 @@ pub(super) fn project_rebuilt_turns(
         )
     }
 }
+
+pub(super) fn reproject_changed_turns(
+    cached: &mut CachedAgentStage,
+    base_item_idx: usize,
+    cwd: Option<&str>,
+    split_finish_reports: bool,
+) -> usize {
+    let mut replace_from_turn_idx = if cached.turn_item_starts.is_empty() {
+        0
+    } else {
+        cached
+            .turn_item_starts
+            .partition_point(|&start| start <= base_item_idx)
+            .saturating_sub(1)
+    };
+    while replace_from_turn_idx > 0
+        && cached.turn_item_starts[replace_from_turn_idx]
+            == cached.turn_item_starts[replace_from_turn_idx - 1]
+    {
+        replace_from_turn_idx -= 1;
+    }
+    // Fixpoint widening (R8-02 / R9-02): scan the ENTIRE replay range
+    // `cached.items[start_item_idx..]` (not just newly appended `base_item_idx..`)
+    // until fixed point so any item in the replayed suffix whose authoritative
+    // `turn_id` belongs to an earlier preserved turn pulls `replace_from_turn_idx`
+    // back to that turn, keeping incremental projection identical to cold replay.
+    let stage_turn_matches_id = |t: &stage::StageTurnView, tid: &str| -> bool {
+        if t.user_prompt.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
+            || t.agent_message.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
+            || t.terminal_reply
+                .as_ref()
+                .and_then(TimelineItemView::turn_id)
+                == Some(tid)
+            || t.last_assistant_reply
+                .as_ref()
+                .and_then(TimelineItemView::turn_id)
+                == Some(tid)
+            || t.folded_steps.iter().any(|it| it.turn_id() == Some(tid))
+            || t.notices.iter().any(|it| it.turn_id() == Some(tid))
+        {
+            return true;
+        }
+        t.live_segments.iter().any(|seg| match seg {
+            stage::TurnLiveSegmentView::StepGroup { items, .. } => {
+                items.iter().any(|it| it.turn_id() == Some(tid))
+            }
+            stage::TurnLiveSegmentView::AssistantMessage { item, .. }
+            | stage::TurnLiveSegmentView::AgentMessage { item, .. }
+            | stage::TurnLiveSegmentView::Notice { item, .. } => item.turn_id() == Some(tid),
+            stage::TurnLiveSegmentView::Compaction { .. }
+            | stage::TurnLiveSegmentView::Wakeup { .. } => false,
+        })
+    };
+    let start_item_idx = loop {
+        while replace_from_turn_idx > 0
+            && cached.turn_item_starts[replace_from_turn_idx]
+                == cached.turn_item_starts[replace_from_turn_idx - 1]
+        {
+            replace_from_turn_idx -= 1;
+        }
+        let candidate_start = if replace_from_turn_idx == 0 {
+            0
+        } else {
+            cached.turn_item_starts[replace_from_turn_idx]
+        };
+        let mut widened = replace_from_turn_idx;
+        for item in &cached.items[candidate_start..] {
+            if let Some(tid) = item.turn_id()
+                && let Some(earlier_idx) = cached.turns[..widened]
+                    .iter()
+                    .rposition(|t| stage_turn_matches_id(t.as_ref(), tid))
+            {
+                widened = earlier_idx;
+            }
+        }
+        if widened == replace_from_turn_idx {
+            break candidate_start;
+        }
+        replace_from_turn_idx = widened;
+    };
+    cached.turns.truncate(replace_from_turn_idx);
+    cached.turn_item_starts.truncate(replace_from_turn_idx);
+
+    let sliced = stage::process_timeline_turns_slice_borrowed(
+        &cached.items,
+        start_item_idx,
+        replace_from_turn_idx as u32,
+        cwd,
+        split_finish_reports,
+    );
+    cached.turns.extend(sliced.turns.into_iter().map(Arc::new));
+    cached.turn_item_starts.extend(sliced.turn_item_starts);
+    replace_from_turn_idx
+}

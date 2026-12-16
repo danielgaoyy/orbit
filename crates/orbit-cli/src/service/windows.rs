@@ -762,7 +762,9 @@ pub(super) mod native {
         } else {
             super::super::resolve_user_home()
                 .ok_or_else(|| anyhow::anyhow!("missing profile"))?
-                .join(".local/bin/orbit.exe")
+                .join(".local")
+                .join("bin")
+                .join("orbit.exe")
         };
 
         let live = status.then(|| verified_live_daemon(&home)).flatten();
@@ -1421,7 +1423,9 @@ Probe $cmd $sid $local scm-migrate
         }
         let stable = super::super::resolve_user_home()
             .ok_or_else(|| anyhow::anyhow!("missing user profile"))?
-            .join(".local/bin/orbit.exe");
+            .join(".local")
+            .join("bin")
+            .join("orbit.exe");
         anyhow::ensure!(
             !bundled || independent_runtime(exe, &stable),
             "installer overlaps independent user runtime"
@@ -1544,7 +1548,7 @@ Probe $cmd $sid $local scm-migrate
     }
 
     fn service_resources(role: ServiceRole, home: &Path, grant: bool) -> anyhow::Result<()> {
-        use orbit_client_core::windows_acl::restrict_path;
+        use orbit_client_core::windows_acl::{restrict_path, restrict_paths};
         let name = if grant {
             role.unit_name()
         } else {
@@ -1569,49 +1573,63 @@ Probe $cmd $sid $local scm-migrate
             orbit_client_core::windows_acl::reject_links(&scratch)?;
             fs::create_dir_all(&scratch)?;
         }
-        let mut dirs = vec![home.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                let file = path
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or_default();
-                if dir == home
-                    && !matches!(
-                        file,
-                        "shims"
-                            | "scratch"
-                            | "runtime"
-                            | "logs"
-                            | "browser-profiles"
-                            | "account_slots"
-                            | "host-keypair.json"
-                            | "mcp-token"
-                            | "pairing-secret"
-                            | "accounts.json"
-                            | "daemon.lock"
-                            | "daemon.pid"
-                            | "daemon.json"
-                            | "config.json"
-                    )
-                    && !["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
-                        file.strip_suffix(suffix).is_some_and(|db| {
-                            db.ends_with(".db")
-                                || db.ends_with(".sqlite")
-                                || db.ends_with(".sqlite3")
+        // Traverse breadth-first by depth level so every parent directory is hardened before
+        // reading its children while batching each level into one isolated PowerShell invocation.
+        let mut level_dirs = vec![home.to_path_buf()];
+        while !level_dirs.is_empty() {
+            let mut next_level_dirs = Vec::new();
+            let mut batch: Vec<(PathBuf, bool)> = Vec::new();
+            for dir in level_dirs {
+                for entry in fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    let file = path
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or_default();
+                    if dir == home
+                        && !matches!(
+                            file,
+                            "shims"
+                                | "scratch"
+                                | "runtime"
+                                | "logs"
+                                | "browser-profiles"
+                                | "account_slots"
+                                | "host-keypair.json"
+                                | "mcp-token"
+                                | "pairing-secret"
+                                | "accounts.json"
+                                | "daemon.lock"
+                                | "daemon.pid"
+                                | "daemon.json"
+                                | "config.json"
+                        )
+                        && !["", "-wal", "-shm", "-journal"].iter().any(|suffix| {
+                            file.strip_suffix(suffix).is_some_and(|db| {
+                                db.ends_with(".db")
+                                    || db.ends_with(".sqlite")
+                                    || db.ends_with(".sqlite3")
+                            })
                         })
-                    })
-                {
-                    continue;
-                }
-                orbit_client_core::windows_acl::reject_links(&path)?;
-                let is_dir = path.symlink_metadata()?.is_dir();
-                restrict_path(&path, is_dir, name)?;
-                if is_dir {
-                    dirs.push(path);
+                    {
+                        continue;
+                    }
+                    orbit_client_core::windows_acl::reject_links(&path)?;
+                    let is_dir = path.symlink_metadata()?.is_dir();
+                    if is_dir {
+                        next_level_dirs.push(path.clone());
+                    }
+                    batch.push((path, is_dir));
                 }
             }
+            if !batch.is_empty() {
+                let refs: Vec<(&Path, bool)> = batch
+                    .iter()
+                    .map(|(p, is_dir)| (p.as_path(), *is_dir))
+                    .collect();
+                restrict_paths(&refs, name)?;
+            }
+            level_dirs = next_level_dirs;
         }
         Ok(())
     }

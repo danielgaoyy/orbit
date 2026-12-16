@@ -44,8 +44,9 @@ use crate::push::PushManager;
 use crate::sandbox;
 use crate::scheduler::ScheduleEngine;
 use crate::server::auth::{
-    MeshTokenRevocationEvent, PairingSecretCache, load_or_create_pairing_secret,
-    read_pairing_secret_strict, rotate_pairing_secret, spawn_pairing_secret_watcher,
+    MeshTokenRevocationEvent, PAIRING_SECRET_FILENAME, PairingSecretCache,
+    load_or_create_pairing_secret_with_hardened, read_pairing_secret_strict, rotate_pairing_secret,
+    spawn_pairing_secret_watcher,
 };
 use crate::server::catalog_cache::{
     load_fresh_model_catalog_cache, remove_model_catalog_cache, save_model_catalog_cache,
@@ -111,11 +112,15 @@ impl DaemonPersistedConfig {
             Err(e) => return Err(e),
         };
         edit(&mut cfg);
-        cfg.save(home)
+        cfg.save_without_reharden(home)
     }
 
     pub fn save(&self, home_dir: &Path) -> std::io::Result<()> {
         ensure_private_dir(home_dir)?;
+        self.save_without_reharden(home_dir)
+    }
+
+    fn save_without_reharden(&self, home_dir: &Path) -> std::io::Result<()> {
         let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let config_path = home_dir.join("config.json");
         use std::io::Write;
@@ -517,14 +522,45 @@ impl DaemonRuntime {
     /// shim recovery, connected hosts, finish subscriptions, scheduler, and idle cleanup.
     pub async fn bootstrap(home_dir: &Path) -> anyhow::Result<Arc<Self>> {
         orbit_providers::antigravity::install_log_opener(crate::plugins::open_log);
-        ensure_private_dir(home_dir)?;
-        ensure_private_dir(&home_dir.join("shims"))?;
-        ensure_private_dir(&home_dir.join("runtime"))?;
-        orbit_providers::set_snapshot_orbit_home(home_dir);
+        let shims_dir = home_dir.join("shims");
+        let runtime_dir = home_dir.join("runtime");
+        for dir in [home_dir, shims_dir.as_path(), runtime_dir.as_path()] {
+            crate::platform::reject_link_or_reparse_point(dir)?;
+            std::fs::create_dir_all(dir)?;
+        }
 
         let keypair_path = home_dir.join("host-keypair.json");
-        let keypair = if keypair_path.exists() {
-            crate::platform::harden_private_file(&keypair_path)?;
+        let pairing_path = home_dir.join(PAIRING_SECRET_FILENAME);
+        let mcp_path = home_dir.join("mcp-token");
+        for cred in [
+            keypair_path.as_path(),
+            pairing_path.as_path(),
+            mcp_path.as_path(),
+        ] {
+            crate::platform::reject_link_or_reparse_point(cred)?;
+        }
+        let keypair_exists = keypair_path.try_exists()?;
+        let pairing_exists = pairing_path.try_exists()?;
+        let mcp_exists = mcp_path.try_exists()?;
+
+        let mut bootstrap_batch: Vec<(&Path, bool)> = vec![
+            (home_dir, true),
+            (shims_dir.as_path(), true),
+            (runtime_dir.as_path(), true),
+        ];
+        if keypair_exists {
+            bootstrap_batch.push((keypair_path.as_path(), false));
+        }
+        if pairing_exists {
+            bootstrap_batch.push((pairing_path.as_path(), false));
+        }
+        if mcp_exists {
+            bootstrap_batch.push((mcp_path.as_path(), false));
+        }
+        orbit_shim::harden_private_paths(&bootstrap_batch)?;
+        orbit_providers::set_snapshot_orbit_home(home_dir);
+
+        let keypair = if keypair_exists {
             let raw = std::fs::read_to_string(&keypair_path)?;
             serde_json::from_str::<HostIdentityKeypair>(&raw)?
         } else {
@@ -537,10 +573,12 @@ impl DaemonRuntime {
         };
 
         let persisted = DaemonPersistedConfig::load(home_dir);
-        let pairing_secret = load_or_create_pairing_secret(home_dir)?;
+        let pairing_secret =
+            load_or_create_pairing_secret_with_hardened(home_dir, true, pairing_exists)?;
         let pairing_secret_cache =
             PairingSecretCache::new(home_dir.to_path_buf(), pairing_secret.clone());
-        let mcp_token = crate::mcp::load_or_create_mcp_token(home_dir)?;
+        let mcp_token =
+            crate::mcp::load_or_create_mcp_token_with_hardened(home_dir, true, mcp_exists)?;
         let listen_port = Arc::new(RwLock::new(
             persisted.listen_addr.map(|a| a.port()).unwrap_or(0),
         ));

@@ -703,6 +703,21 @@ function collectWindowsPs5IsolationErrors(sources) {
         "crates/orbit-client-core/src/windows_acl.rs::restrict_path must invoke powershell5_command(), not system_tool()",
       );
     }
+    const batchRestrictBody = extractRustFnBody(
+      sources.winAclRs,
+      /\bfn\s+run_private_acl_entries\s*\([^)]*\)[^{]*\{/,
+    );
+    if (
+      !batchRestrictBody ||
+      !batchRestrictBody.includes("powershell5_command()") ||
+      /system_tool\s*\(\s*r#?"WindowsPowerShell\\v1\.0\\powershell\.exe"#?\s*\)/.test(
+        batchRestrictBody,
+      )
+    ) {
+      localErrors.push(
+        "crates/orbit-client-core/src/windows_acl.rs::run_private_acl_entries must invoke powershell5_command(), not system_tool()",
+      );
+    }
   }
 
   if (sources.winServiceRs != null) {

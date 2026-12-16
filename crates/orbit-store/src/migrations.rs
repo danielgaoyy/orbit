@@ -172,32 +172,85 @@ pub(crate) fn harden_sqlite_db_and_sidecars(path: &Path) -> std::io::Result<()> 
 }
 
 #[cfg(windows)]
-pub(crate) fn harden_sqlite_parent_and_precreate(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| is_under_orbit_home(p)) {
-        orbit_shim::harden_private_dir(parent)?;
-    }
-    orbit_shim::reject_if_symlink(path)?;
-    match std::fs::File::create_new(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    harden_sqlite_db_and_sidecars(path)
+fn sqlite_sidecar_paths(path: &Path) -> Vec<std::path::PathBuf> {
+    ["-wal", "-shm", "-journal"]
+        .into_iter()
+        .map(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
+        })
+        .collect()
 }
 
 #[cfg(windows)]
-pub(crate) fn harden_sqlite_db_and_sidecars(path: &Path) -> std::io::Result<()> {
-    orbit_shim::harden_private_file(path)?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let sidecar = Path::new(&name);
-        orbit_shim::reject_if_symlink(sidecar)?;
+pub(crate) fn harden_sqlite_parent_and_precreate_batched(
+    path: &Path,
+    created_parent: bool,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    orbit_shim::reject_if_symlink(path)?;
+    let parent_to_harden = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && (created_parent || is_under_orbit_home(p)));
+    let mut parent_already_hardened = false;
+    match std::fs::File::create_new(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = parent_to_harden {
+                orbit_shim::harden_private_dir(parent)?;
+                parent_already_hardened = true;
+                match std::fs::File::create_new(path) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            } else {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    let mut existing_sidecars = Vec::new();
+    for sidecar in sqlite_sidecar_paths(path) {
+        orbit_shim::reject_if_symlink(&sidecar)?;
         if sidecar.try_exists()? {
-            orbit_shim::harden_private_file(sidecar)?;
+            existing_sidecars.push(sidecar);
         }
     }
-    Ok(())
+
+    let mut batch: Vec<(&Path, bool)> = Vec::with_capacity(2 + existing_sidecars.len());
+    if let Some(parent) = parent_to_harden
+        && !parent_already_hardened
+    {
+        batch.push((parent, true));
+    }
+    batch.push((path, false));
+    for sidecar in &existing_sidecars {
+        batch.push((sidecar.as_path(), false));
+    }
+    orbit_shim::harden_private_paths(&batch)?;
+    Ok(existing_sidecars)
+}
+
+#[cfg(windows)]
+pub(crate) fn harden_sqlite_new_sidecars(
+    path: &Path,
+    already_hardened: &[std::path::PathBuf],
+) -> std::io::Result<()> {
+    let mut new_sidecars = Vec::new();
+    for sidecar in sqlite_sidecar_paths(path) {
+        orbit_shim::reject_if_symlink(&sidecar)?;
+        if sidecar.try_exists()? && !already_hardened.iter().any(|p| p == &sidecar) {
+            new_sidecars.push(sidecar);
+        }
+    }
+    if new_sidecars.is_empty() {
+        return Ok(());
+    }
+    let batch: Vec<(&Path, bool)> = new_sidecars.iter().map(|p| (p.as_path(), false)).collect();
+    orbit_shim::harden_private_paths(&batch)
 }
 
 impl OrbitStore {

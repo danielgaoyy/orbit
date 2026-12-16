@@ -432,7 +432,7 @@ pub async fn install_supervised(
     };
 
     let health_timeout = if cfg!(windows) {
-        Duration::from_secs(8)
+        Duration::from_secs(20)
     } else {
         Duration::from_secs(4)
     };

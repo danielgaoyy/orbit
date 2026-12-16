@@ -55,9 +55,17 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result<PathBuf> {
+fn write_temp_secret_file_0600_inner(
+    home_dir: &Path,
+    secret: &str,
+    dir_already_hardened: bool,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    crate::platform::ensure_private_dir_hardened(home_dir)?;
+    if dir_already_hardened {
+        crate::platform::reject_link_or_reparse_point(home_dir)?;
+    } else {
+        crate::platform::ensure_private_dir_hardened(home_dir)?;
+    }
     let tmp_path = home_dir.join(format!(
         ".{PAIRING_SECRET_FILENAME}.tmp.{}",
         Uuid::new_v4().simple()
@@ -80,6 +88,10 @@ fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result
     }
     drop(file);
     Ok(tmp_path)
+}
+
+fn write_temp_secret_file_0600(home_dir: &Path, secret: &str) -> std::io::Result<PathBuf> {
+    write_temp_secret_file_0600_inner(home_dir, secret, false)
 }
 
 pub(crate) fn read_pairing_secret_strict(home_dir: &Path) -> anyhow::Result<String> {
@@ -123,15 +135,31 @@ pub fn read_pairing_secret(home_dir: &Path) -> Option<String> {
 /// secret with zero partial-write or world-readable window. Fails closed on corrupt/unreadable
 /// files or permission-hardening failures.
 pub fn load_or_create_pairing_secret(home_dir: &Path) -> anyhow::Result<String> {
+    load_or_create_pairing_secret_with_hardened(home_dir, false, false)
+}
+
+pub(crate) fn load_or_create_pairing_secret_with_hardened(
+    home_dir: &Path,
+    dir_hardened: bool,
+    file_hardened: bool,
+) -> anyhow::Result<String> {
     let secret_path = home_dir.join(PAIRING_SECRET_FILENAME);
-    if secret_path.exists() {
-        crate::platform::harden_private_dir(home_dir)?;
-        crate::platform::harden_private_file(&secret_path)?;
+    crate::platform::reject_link_or_reparse_point(&secret_path)?;
+    if secret_path.try_exists()? {
+        match (dir_hardened, file_hardened) {
+            (false, false) => {
+                crate::platform::reject_link_or_reparse_point(home_dir)?;
+                orbit_shim::harden_private_paths(&[(home_dir, true), (&secret_path, false)])?;
+            }
+            (false, true) => crate::platform::harden_private_dir(home_dir)?,
+            (true, false) => crate::platform::harden_private_file(&secret_path)?,
+            (true, true) => {}
+        }
         return read_pairing_secret_strict(home_dir);
     }
 
     let generated = orbit_crypto::generate_pairing_secret();
-    let tmp_path = write_temp_secret_file_0600(home_dir, &generated)?;
+    let tmp_path = write_temp_secret_file_0600_inner(home_dir, &generated, dir_hardened)?;
     let link_res = std::fs::hard_link(&tmp_path, &secret_path);
     let _ = std::fs::remove_file(&tmp_path);
     match link_res {

@@ -180,18 +180,37 @@ impl McpAuthScope {
 
 /// Load or create the 256-bit local MCP Bearer token (`$ORBIT_HOME/mcp-token`, mode `0600`).
 pub fn load_or_create_mcp_token(home_dir: &Path) -> anyhow::Result<String> {
+    load_or_create_mcp_token_with_hardened(home_dir, false, false)
+}
+
+pub(crate) fn load_or_create_mcp_token_with_hardened(
+    home_dir: &Path,
+    dir_hardened: bool,
+    file_hardened: bool,
+) -> anyhow::Result<String> {
     let token_path = home_dir.join("mcp-token");
-    crate::platform::ensure_private_dir_hardened(home_dir)?;
+    if !dir_hardened {
+        crate::platform::reject_link_or_reparse_point(home_dir)?;
+        std::fs::create_dir_all(home_dir)?;
+    }
     crate::platform::reject_link_or_reparse_point(&token_path)?;
     if token_path.try_exists()? {
-        crate::platform::harden_private_file(&token_path)?;
+        match (dir_hardened, file_hardened) {
+            (false, false) => {
+                orbit_shim::harden_private_paths(&[(home_dir, true), (&token_path, false)])?;
+            }
+            (false, true) => crate::platform::harden_private_dir(home_dir)?,
+            (true, false) => crate::platform::harden_private_file(&token_path)?,
+            (true, true) => {}
+        }
         let existing = std::fs::read_to_string(&token_path)?;
         let trimmed = existing.trim().to_string();
         if trimmed.len() >= 32 {
             return Ok(trimmed);
         }
+    } else if !dir_hardened {
+        crate::platform::harden_private_dir(home_dir)?;
     }
-    std::fs::create_dir_all(home_dir)?;
     let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     // Temp file + 0600 / protected Windows DACL + atomic rename: no world-readable window and
     // never writes through a pre-planted symlink / junction.

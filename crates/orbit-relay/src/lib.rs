@@ -1173,6 +1173,7 @@ fn relay_acl(path: &Path, role: &str, directory: bool) -> std::io::Result<()> {
                 "PSModulePath",
                 root.join(r"System32\WindowsPowerShell\v1.0\Modules"),
             )
+            .env_remove("ORBIT_ACL_PATHS_B64")
             .env("ORBIT_ACL_PATH", path)
             .env("ORBIT_ACL_SERVICE", role)
             .args([

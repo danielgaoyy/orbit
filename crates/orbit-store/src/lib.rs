@@ -86,8 +86,12 @@ pub use workspace_sync::{
 };
 
 pub(crate) use migrations::{ColumnCache, ensure_table_column};
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 pub(crate) use migrations::{harden_sqlite_db_and_sidecars, harden_sqlite_parent_and_precreate};
+#[cfg(windows)]
+pub(crate) use migrations::{
+    harden_sqlite_new_sidecars, harden_sqlite_parent_and_precreate_batched,
+};
 pub(crate) use prompt_queue::{load_all_queued_prompts_grouped, load_queued_prompts_for_agent};
 pub(crate) use timeline::{
     coalesce_key, find_user_prompt_by_message_id_conn, patch_agent_message_delivery_in_table,
@@ -296,23 +300,28 @@ impl OrbitStore {
         key: Option<[u8; 32]>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        #[cfg(windows)]
+        let mut created_parent = false;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             #[cfg(windows)]
             orbit_shim::reject_if_symlink(parent)?;
             #[cfg(windows)]
-            let new_dir = !parent.try_exists()?;
-            std::fs::create_dir_all(parent)?;
-            #[cfg(windows)]
-            if new_dir {
-                orbit_shim::harden_private_dir(parent)?;
+            {
+                created_parent = !parent.try_exists()?;
             }
+            std::fs::create_dir_all(parent)?;
         }
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         harden_sqlite_parent_and_precreate(path)?;
+        #[cfg(windows)]
+        let already_hardened_sidecars =
+            harden_sqlite_parent_and_precreate_batched(path, created_parent)?;
         let conn = Connection::open(path)?;
         let store = Self::init_connection(conn, key, Some(path.to_path_buf()))?;
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
+        #[cfg(windows)]
+        harden_sqlite_new_sidecars(path, &already_hardened_sidecars)?;
         Ok(store)
     }
 

@@ -198,10 +198,6 @@ pub async fn cmd_daemon(
             "--serve-web is only supported when running `orbit daemon` in the foreground"
         );
     }
-    #[cfg(windows)]
-    if matches!(&action, None | Some(DaemonAction::Up { .. })) {
-        secure_identity(&home_dir)?;
-    }
     match action {
         #[cfg(windows)]
         Some(DaemonAction::WindowsLifecycle {
@@ -215,8 +211,6 @@ pub async fn cmd_daemon(
                 .unwrap_or_else(default_daemon_listen);
             let effective_relay = relay.or(persisted.relay_url);
             let home_for_cleanup = home_dir.clone();
-            #[cfg(windows)]
-            let ready_home = home_dir.clone();
             run_daemon_until_with_web(
                 DaemonConfig {
                     home_dir,
@@ -225,16 +219,7 @@ pub async fn cmd_daemon(
                 },
                 exporter,
                 serve_web.map(web_assets::router).transpose()?,
-                async move {
-                    #[cfg(windows)]
-                    {
-                        if let Err(err) = secure_identity(&ready_home) {
-                            tracing::error!(%err,"failed to protect daemon credentials");
-                            return;
-                        }
-                    }
-                    orbit_daemon::wait_daemon_shutdown_signal().await;
-                },
+                orbit_daemon::wait_daemon_shutdown_signal(),
             )
             .await?;
             cleanup_live_addr_files(&home_for_cleanup);
@@ -248,8 +233,6 @@ pub async fn cmd_daemon(
             let runtime = DaemonRuntime::bootstrap(&home_dir).await?;
             let expected_host_id = runtime.host_info.host_id.clone();
             drop(runtime);
-            #[cfg(windows)]
-            secure_identity(&home_dir)?;
 
             let mut persisted = DaemonPersistedConfig::load(&home_dir);
             let live_addr = orbit_daemon::read_live_daemon_addr(&home_dir);
@@ -1069,5 +1052,140 @@ mod tests {
             .await
             .expect("audit verify on empty home");
         assert!(!tmp.exists(), "audit verify must not create orbit.db");
+    }
+
+    #[tokio::test]
+    async fn daemon_bootstrap_hardens_identity_and_serves_healthz_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_path_buf();
+        let keypair = HostIdentityKeypair::generate().expect("generate keypair");
+        let expected_host_id = keypair.host_id().expect("host_id");
+        std::fs::write(
+            home.join("host-keypair.json"),
+            serde_json::to_string_pretty(&keypair).expect("serialize keypair"),
+        )
+        .expect("write keypair");
+        std::fs::write(
+            home.join(orbit_daemon::PAIRING_SECRET_FILENAME),
+            orbit_crypto::generate_pairing_secret(),
+        )
+        .expect("write pairing secret");
+        std::fs::write(
+            home.join("mcp-token"),
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        )
+        .expect("write mcp token");
+
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let icacls = root.join(r"System32\icacls.exe");
+            for name in ["host-keypair.json", "pairing-secret", "mcp-token"] {
+                let grant = std::process::Command::new(&icacls)
+                    .arg(home.join(name))
+                    .args(["/grant", "*S-1-1-0:F"])
+                    .output()
+                    .expect("run icacls");
+                assert!(grant.status.success(), "icacls grant failed for {name}");
+            }
+        }
+
+        // First bootstrap (mirrors `orbit daemon up` pre-flight).
+        let pre = DaemonRuntime::bootstrap(&home)
+            .await
+            .expect("bootstrap pre-flight");
+        assert_eq!(pre.host_info.host_id, expected_host_id);
+        drop(pre);
+
+        // Start daemon on ephemeral loopback port and verify `/healthz` responds promptly
+        // without blocking on redundant post-bind ACL work.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let home_for_server = home.clone();
+        let server_task = tokio::spawn(async move {
+            run_daemon_until_with_web(
+                DaemonConfig {
+                    home_dir: home_for_server,
+                    listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    relay_url: None,
+                },
+                None,
+                None,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let bound_addr = loop {
+            if let Some(addr) = orbit_daemon::read_live_daemon_addr(&home) {
+                break addr;
+            }
+            if server_task.is_finished() {
+                let res = server_task.await.expect("join exited daemon task");
+                panic!("daemon exited before publishing live listen address: {res:?}");
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon did not publish live listen address within 15s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        let healthy = crate::service::wait_until_healthy_for_host_addr(
+            bound_addr,
+            Some(&expected_host_id),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            healthy,
+            "daemon /healthz did not pass identity check on {bound_addr}"
+        );
+
+        #[cfg(windows)]
+        {
+            for rel in [
+                "",
+                "shims",
+                "runtime",
+                "host-keypair.json",
+                "pairing-secret",
+                "mcp-token",
+                "orbit.db",
+            ] {
+                let target = if rel.is_empty() {
+                    home.clone()
+                } else {
+                    home.join(rel)
+                };
+                let check = orbit_client_core::windows_acl::powershell5_command()
+                    .env("ORBIT_TEST_PATH", &target)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+                    ])
+                    .output()
+                    .expect("run Get-Acl check");
+                assert!(
+                    check.status.success(),
+                    "expected protected ACL without Everyone on {}: {}",
+                    target.display(),
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
+
+        let _ = shutdown_tx.send(());
+        server_task
+            .await
+            .expect("join daemon task")
+            .expect("daemon clean shutdown");
     }
 }

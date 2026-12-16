@@ -59,44 +59,88 @@ pub fn reject_if_symlink(path: &Path) -> io::Result<()> {
 }
 
 pub fn harden_private_dir(path: &Path) -> io::Result<()> {
-    harden(path, true)
+    harden_private_paths(&[(path, true)])
 }
 
 pub fn harden_private_file(path: &Path) -> io::Result<()> {
-    harden(path, false)
+    harden_private_paths(&[(path, false)])
 }
 
-/// Only for files just created with create_new, which cannot have stale explicit ACEs.
-pub(crate) fn harden_new_file(path: &Path) -> io::Result<()> {
-    harden(path, false)
-}
-
-fn harden(path: &Path, dir: bool) -> io::Result<()> {
-    reject_if_symlink(path)?;
-    let meta = fs::symlink_metadata(path)?;
-    if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unexpected private path type",
-        ));
+/// Harden one or more private directories/files in order. On Windows, all entries are applied
+/// in a single isolated Windows PowerShell 5.1 invocation to avoid repeated cold-start latency.
+pub fn harden_private_paths(entries: &[(&Path, bool)]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != crate::transport::current_unix_uid()? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "private path owner mismatch",
-            ));
+        let uid = crate::transport::current_unix_uid()?;
+        for &(path, dir) in entries {
+            reject_if_symlink(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unexpected private path type",
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private path owner mismatch",
+                ));
+            }
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(if dir { 0o700 } else { 0o600 }),
+            )?;
         }
-        fs::set_permissions(
-            path,
-            fs::Permissions::from_mode(if dir { 0o700 } else { 0o600 }),
-        )?;
+        Ok(())
     }
     #[cfg(windows)]
-    apply_private_acl(path)?;
-    Ok(())
+    {
+        let mut validated: Vec<(PathBuf, bool)> = Vec::with_capacity(entries.len());
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        for &(path, dir) in entries {
+            reject_if_symlink(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unexpected private path type",
+                ));
+            }
+            let clean = strip_windows_verbatim_prefix(&std::path::absolute(path)?);
+            let is_new = match clean.to_str() {
+                Some(s) => seen.insert(s.to_ascii_lowercase()),
+                None => true,
+            };
+            if is_new {
+                validated.push((clean, dir));
+            }
+        }
+        apply_private_acl(&validated)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        for &(path, dir) in entries {
+            reject_if_symlink(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unexpected private path type",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Only for files just created with create_new, which cannot have stale explicit ACEs.
+pub(crate) fn harden_new_file(path: &Path) -> io::Result<()> {
+    harden_private_file(path)
 }
 
 /// Replace a sibling file without ever unlinking the destination first.
@@ -146,35 +190,115 @@ pub fn is_windows_powershell5_program(program: &str) -> bool {
     basename.eq_ignore_ascii_case("powershell.exe") || basename.eq_ignore_ascii_case("powershell")
 }
 
+#[cfg(any(windows, test))]
+#[derive(serde::Serialize)]
+struct AclBatchEntry<'a> {
+    path: &'a str,
+    dir: bool,
+}
+
+#[cfg(any(windows, test))]
+fn encode_acl_batch_payload(entries: &[(PathBuf, bool)]) -> io::Result<Option<String>> {
+    use base64::Engine as _;
+    let mut payload = Vec::with_capacity(entries.len());
+    for (path, dir) in entries {
+        let Some(text) = path.to_str() else {
+            return Ok(None);
+        };
+        payload.push(AclBatchEntry {
+            path: text,
+            dir: *dir,
+        });
+    }
+    let json = serde_json::to_vec(&payload).map_err(io::Error::other)?;
+    Ok(Some(base64::engine::general_purpose::STANDARD.encode(json)))
+}
+
 #[cfg(windows)]
-fn apply_private_acl(path: &Path) -> io::Result<()> {
+const ACL_BATCH_CHUNK_SIZE: usize = 128;
+
+#[cfg(windows)]
+fn apply_private_acl(entries: &[(PathBuf, bool)]) -> io::Result<()> {
+    use std::io::Write as _;
     use std::os::windows::process::CommandExt;
+    if entries.is_empty() {
+        return Ok(());
+    }
     let root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
-    let out =
-        std::process::Command::new(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-            .creation_flags(crate::process::WIN_CREATE_NO_WINDOW)
+    let ps_exe = root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let build_ps5 = || {
+        let mut cmd = std::process::Command::new(&ps_exe);
+        cmd.creation_flags(crate::process::WIN_CREATE_NO_WINDOW)
             .env("PSModulePath", windows_powershell5_modules_dir(&root))
-            .env(
-                "ORBIT_ACL_PATH",
-                strip_windows_verbatim_prefix(&std::path::absolute(path)?),
-            )
             .env("ORBIT_ACL_SERVICE", "registered-orbit-daemon")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 include_str!("private_acl.ps1"),
-            ])
+            ]);
+        cmd
+    };
+    let run_single = |path: &Path| -> io::Result<()> {
+        let out = build_ps5()
+            .env_remove("ORBIT_ACL_PATHS_B64")
+            .env("ORBIT_ACL_PATH", path)
             .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "cannot secure {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot secure {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    };
+    for chunk in entries.chunks(ACL_BATCH_CHUNK_SIZE) {
+        if chunk.len() == 1 {
+            run_single(&chunk[0].0)?;
+            continue;
+        }
+        let Some(encoded) = encode_acl_batch_payload(chunk)? else {
+            for (path, _) in chunk {
+                run_single(path)?;
+            }
+            continue;
+        };
+        let mut child = build_ps5()
+            .env_remove("ORBIT_ACL_PATH")
+            .env("ORBIT_ACL_PATHS_B64", "stdin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin pipe for ACL hardening"))?;
+        let (write_res, out_res) = std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let res = stdin.write_all(encoded.as_bytes());
+                drop(stdin);
+                res
+            });
+            let out = child.wait_with_output();
+            let write = writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("ACL stdin writer panicked")));
+            (write, out)
+        });
+        let out = out_res?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot secure {} private path(s): {}",
+                chunk.len(),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        write_res?;
     }
     Ok(())
 }
@@ -331,6 +455,116 @@ mod tests {
             child.status.success() && stdout.contains("1 passed"),
             "isolated harden_private_file child failed under poisoned PSModulePath:\nstdout: {stdout}\nstderr: {stderr}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_acl_batch_payload_round_trips_unicode_and_special_chars() -> io::Result<()> {
+        use base64::Engine as _;
+        let entries = vec![
+            (PathBuf::from(r"C:\Users\张 伟\O'Brien\.orbit"), true),
+            (
+                PathBuf::from(r#"C:\Users\张 伟\O'Brien\.orbit\pairing-secret"#),
+                false,
+            ),
+        ];
+        let encoded = encode_acl_batch_payload(&entries)?
+            .ok_or_else(|| io::Error::other("expected UTF-8 batch payload"))?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(io::Error::other)?;
+        let decoded: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+        let arr = decoded
+            .as_array()
+            .ok_or_else(|| io::Error::other("expected JSON array"))?;
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["path"], r"C:\Users\张 伟\O'Brien\.orbit");
+        assert_eq!(arr[0]["dir"], true);
+        assert_eq!(
+            arr[1]["path"],
+            r#"C:\Users\张 伟\O'Brien\.orbit\pairing-secret"#
+        );
+        assert_eq!(arr[1]["dir"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn harden_private_paths_validates_types_and_handles_empty_batch() -> io::Result<()> {
+        harden_private_paths(&[])?;
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub)?;
+        let file = sub.join("secret.txt");
+        fs::write(&file, b"secret")?;
+        harden_private_paths(&[
+            (dir.path(), true),
+            (sub.as_path(), true),
+            (file.as_path(), false),
+            (file.as_path(), false),
+        ])?;
+        assert!(harden_private_paths(&[(file.as_path(), true)]).is_err());
+        assert!(harden_private_paths(&[(sub.as_path(), false)]).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn harden_private_paths_batches_dirs_and_files_and_strips_everyone() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let shims = dir.path().join("shims");
+        fs::create_dir_all(&shims)?;
+        let f1 = dir.path().join("host-keypair.json");
+        let f2 = dir.path().join("pairing-secret");
+        let f3 = dir.path().join("mcp-token");
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+        let icacls = root.join(r"System32\icacls.exe");
+        for f in [&f1, &f2, &f3] {
+            fs::write(f, b"secret")?;
+            let grant = std::process::Command::new(&icacls)
+                .arg(f)
+                .args(["/grant", "*S-1-1-0:F"])
+                .output()?;
+            assert!(grant.status.success());
+        }
+        harden_private_paths(&[
+            (dir.path(), true),
+            (shims.as_path(), true),
+            (f1.as_path(), false),
+            (f2.as_path(), false),
+            (f3.as_path(), false),
+            (f2.as_path(), false),
+        ])?;
+        for target in [
+            dir.path(),
+            shims.as_path(),
+            f1.as_path(),
+            f2.as_path(),
+            f3.as_path(),
+        ] {
+            let check = std::process::Command::new(
+                root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            )
+            .env("PSModulePath", windows_powershell5_modules_dir(&root))
+            .env("ORBIT_TEST_PATH", target)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference='Stop'; $a = Get-Acl -LiteralPath $env:ORBIT_TEST_PATH; if (!$a.AreAccessRulesProtected -or $a.Sddl.Contains(';;;WD)')) { exit 1 }",
+            ])
+            .output()?;
+            assert!(
+                check.status.success(),
+                "expected protected ACL without Everyone on {}: {}",
+                target.display(),
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        assert!(harden_private_paths(&[(f1.as_path(), true)]).is_err());
+        assert!(harden_private_paths(&[(shims.as_path(), false)]).is_err());
         Ok(())
     }
 }

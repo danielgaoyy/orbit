@@ -3143,3 +3143,14 @@ Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy
 | `scripts/check-windows-guards.mjs` | `355fe4e977d021faeb887e36be8f064c0de2a409` | 706–720、907–922 | PowerShell 调用约束及脚本自检 |
 
 本地 Windows 规则检查通过。上游 PR #296 的 13 项 CI 全部通过，包含 Windows Rust 测试与 Tauri 构建。此处沿用上游 CI 结果，Windows 设备上的启动耗时尚未实测。
+
+## 接手批次一百六十一 · 归拢打开会话时的本地历史读取
+
+将本地 SQLite 时间线尾部、历史页标记、大纲、全量记录及缓存预加载移至原生时间线模块。打开会话时先在主机锁外查询并合并历史，再加锁检查实时事件是否已建立缓存。按主机查询和旧数据的回退规则沿用现有实现。
+
+| 文件 | Blob | 实读行 | 审阅范围 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `dbb3bd902a43521fc995cff1a83fc7268e5b8036` | 1–346 | 缓存判断、事件类型及本地历史读取 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `1637d3ae073af29a32775088bc3a79b50ad8dcf1` | 1–123 | 模块入口与五个搬移的方法 |
+
+Core 四线程测试通过 406 项，忽略 1 项。包级全目标严格 Clippy、格式及 diff 检查通过。对照脚本确认实现只改动模块位置和两处方法可见性。Web 生产构建及在线、离线冒烟测试通过，缓存 102 项资源，打包后的 Wasm 为 12,958,092 字节。

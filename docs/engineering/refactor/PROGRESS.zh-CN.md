@@ -3291,3 +3291,16 @@ PR #300 的 13 项 CI 检查全部通过。以上区间已纳入台账，其余�
 | `crates/orbit-protocol/src/wire.rs` | `2ffc25db4045e9981d29c10202c3099334a4d8bc` | 3287–3295、3384–3390 | 既有查询和登录消息注释 |
 
 重放后 Core 406 项通过、1 项忽略，WASM 主机测试 7 项通过。Core 全目标严格 Clippy、wasm32 编译、工作区格式、文档索引与版本同步通过。侧栏入口由 4,059 行减至 1,146 行。计入拆出的实现与测试后 Rust 共净增 43 行。设备渲染与能耗仍待测量。
+
+## Composer 斜杠命令
+
+将命令菜单、前缀解析和工作流文案移到 `composer/slash_commands.rs`，保留 `composer` 的公共入口。和原文件对照，迁移的函数和类型定义逐字一致。用现有测试核对平台菜单、`/fork`、`/fast`、`/btw`、`/plan` 以及带转义的普通输入。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/composer.rs` | `4b4d22a6b378158a88f7af8e0e01b5f6f51b2a88` | 1–721、748–875、1047–1158、2250–2296、2478–2544、2572–2729 | 菜单和指令解析、文案、提交行为与现有用例 |
+| `crates/orbit-client-core/src/composer/slash_commands.rs` | `4d9f119289a8bddc80f514bb56c410040c996372` | 1–663 | 迁移定义与原文比较 |
+| `crates/orbit-client-wasm/src/lib.rs` | `e166a5e9f76c8e4f98736279c9e527ac17bfe1b2` | 249–279 | Web 菜单和提交入口 |
+| `crates/orbit-ffi-uniffi/src/conversions/composer_requests.rs` | `0eaf15cdcc928d0384e6eb7d8f8ae9654ebf04eb` | 1–47 | 平台枚举、命令结果和提交数据映射 |
+
+Composer 15 项测试、Client Core 全目标严格 Clippy 和 WASM 编译通过。Composer 入口减少 652 行，新增命令模块 663 行。

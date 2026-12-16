@@ -3495,14 +3495,53 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 
 ### 持久发件箱模块化及上游合并
 
-- 合入 `origin/main` 的 `7f869e23`（PR #306），带入 Stage 对话过滤及跨层测试。核对了发件箱重叠区与当前改动，保留按请求 ID 回滚的直接调用，避免构造只用于传参的合成消息。当前分支已基于 `287fed60`，其合并父提交为 `cc7d19bc` 与 `7f869e23`。
-- 把通用发送、持久队列重放、失败清理和断线后重新连接入口从传输生命周期文件移入 `outbox.rs`。保留主机级写入互斥、获取主机状态后释放读锁再进行 SQLite 操作、通过回执删除行、仅对暂存请求重试以及错误通知在主机锁外发送的顺序。传输文件减少 290 行，新模块 295 行。
-- 审阅 `outbox.rs` blob `831f6242844e1c48618899d594144c585713f508` 行 1–295，`transport.rs` blob `b6c16c64169da5a476d8cbd8a89d402803bb29b2` 行 1–1590、1880–2130 及被移出段在变更前的行 1590–1879，`mod.rs` blob `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` 行 136–154。核对已有回执及重开、拒绝后后续消息继续投递测试 `tests.rs` blob `f8187dd1ea847879a5c11152c2581d5f1c43e212` 行 762–890、24724–24769。检查客户端桥接约定 `client-bridge.md` 的离线队列契约行 1–15、106。
-- 验证：发件箱筛选测试 4 项通过；Client Core 全套 410 项通过、1 项忽略；`cargo clippy -p orbit-client-core --all-targets -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。
-- 上游合并期间 `tests.rs` 增加了 3 项 Stage 回归；Client Core 总测试数相较合并前有所变化，未见发件箱行为冲突。重连时旧连接回执迟到的场景尚未证实会在实际连接生命周期中发生，当前未对此添加超时或取消逻辑。
+`287fed60` 合入 `7f869e23`（#306）。上游在 app_core 和 stage 各增加一个测试，tests.rs 自动合并，未修改 transport.rs。原台账误记为三项，并扩大了传输层的审阅范围，现按实际版本和已核对的行更正。
+
+将持久队列投递和重放移入 outbox.rs。暂存请求只在内存等待，持久请求在传输失败后保留到重试、回执成功或淘汰。原 1590–1878 与新 6–294 一致，运行时净增 6 行。筛选 4 项通过，Core 全套 410 通过、1 忽略，严格 Clippy、格式及差异检查通过。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `8d6d37cc419df1fb84324ed19521132b6ae17a01` | 1590–1879 | 移出队列方法 |
+| `crates/orbit-client-core/src/app_core/outbox.rs` | `831f6242844e1c48618899d594144c585713f508` | 1–295 | 主机写入互斥、锁外持久化、回执与回滚 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` | 136–154 | 模块注册 |
+| `docs/architecture/client-bridge.md` | `79efd545791a82d232eac0cd254f78bf50b66bb4` | 1–15、106 | 离线队列约定 |
 
 ### 发件箱回归用例归档
 
-- 将离线重开与回执、拒绝提示后继续投递、乐观提示回滚三项发件箱测试从总测试文件移至 `tests/outbox.rs`，共 263 行，保留现有测试逻辑和共享测试夹具。其余横跨多功能的用例继续留在原文件。
-- 审阅 `tests/outbox.rs` blob `bea73b48741f0a4e6aa1702c256d2b0558fd9df5` 行 1–265；改动前 `tests.rs` blob `f8187dd1ea847879a5c11152c2581d5f1c43e212` 行 762–894、24724–24853；当前 `tests.rs` blob `b7f6156275cd0e57939255373cc9a655f34cf1a9` 行 1–14。确认移出的范围只包含这三项独立队列测试。文件范围限定为当前顶层 app_core 测试模块。
-- 验证：筛选后的 3 项发件箱测试通过；全目标严格 Client Core Clippy、格式检查、差异空白检查及文档索引检查通过。上一步全套 Client Core 测试 410 项通过、1 项忽略；此次只移动测试，没有改动生产逻辑。
+移出离线重开、拒绝后继续投递及乐观消息回滚三项测试，测试净增 3 行。更正移动前文件版本。筛选 3 项通过，严格 Clippy、格式、差异与文档索引检查通过。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `970a2d3e52d887ab56768243ebe3315cc3aec202` | 1–14、761–893、24724–24853 | 共享夹具和移动前的测试 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `b7f6156275cd0e57939255373cc9a655f34cf1a9` | 1–14 | 声明子模块 |
+| `crates/orbit-client-core/src/app_core/tests/outbox.rs` | `bea73b48741f0a4e6aa1702c256d2b0558fd9df5` | 1–265 | 保持夹具和断言 |
+
+### 重连与意外断线的主机请求清理
+
+将两条路径共有的请求清理和待发检查集中起来。连接成功后不再重复过滤同一把写锁内已清理的 Git 和终端请求。队列编辑仍仅在掉线时清除，连接代际校验、按主机读取持久队列和解锁后通知的顺序保留。净减 47 行。Core 全套 410 通过、1 忽略。未引入新的计时器。传输层其余区间待续。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b6c16c64169da5a476d8cbd8a89d402803bb29b2` | 1–878、1280–1403、1579–1596 | 连接、重新订阅、异常断线与待发判断 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 340–550、1090–1146、1823–1880、2580–2625 | 会话通道、传输和重连 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `16c93a74053ae5b5acf4524bc7fe0a31d25b3da3` | 227–262、1375–1444、2410–2541 | 请求索引、回滚、清理 |
+| `crates/orbit-client-core/src/app_core/terminals.rs` | `c966ae67970dc185ef8f90f645f12f0d8fe2aba9` | 430–504 | 终端请求 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `b7f6156275cd0e57939255373cc9a655f34cf1a9` | 14006–14037、24743–24771 | 主机夹具与断线断言 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `1c97e68dd03a98fbb05df69cbf52a5994ba967a1` | 2708–2752 | 主机状态 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `e5c88d8439885e08c561a451b95652856753e6e2` | 1、257–287、450–451、680–699、1264–1312、1800–1845 | 共享清理函数及其调用 |
+
+#### 上游 #306 的 app_core 变动
+
+核对主会话对同伴消息的过滤、缓存、时间线、发送及回归用例。下表仅计入逐行读过的增删行，其余目录另记。
+
+| 文件 | Git blob | 实读行 | 核对内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `67c3dd05efee84827c3531427d0b80f6ceae06e6` | 1163、1165–1167 | 611407e6 删除 |
+| `crates/orbit-client-core/src/app_core/composer_ops.rs` | `a925a4904acbd1117fb1d00804e49e3e995f6273` | 1164–1169 | 7f869e23 新增 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `e116a0fff87c64645d14145a5f64c251c71d8d65` | 207–221、259、358、394、398、411、413、415–441、513、525、555、688 | 611407e6 删除 |
+| `crates/orbit-client-core/src/app_core/stage_cache.rs` | `6d625c170c258329ad5e87cc9eaab418232680df` | 180–186、213–228、230–231、249–255、258、277、282、377、408、414、418、426、432、434、436、448–450、452、512–514、526–527、557、567、603、666、693、703、746–748、784–786 | 7f869e23 新增 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `1637d3ae073af29a32775088bc3a79b50ad8dcf1` | 264 | 611407e6 删除 |
+| `crates/orbit-client-core/src/app_core/stage_cache/timeline.rs` | `92a3fe9e76e7e0fe52d8d20a99b3cb3af0a2f3b3` | 188–191、268、278 | 7f869e23 新增 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `808d07595c5ec30843ebac8234ade8768d82e07b` | 1561、1563、1565、1574–1581、1651–1671 | 611407e6 删除 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `16c93a74053ae5b5acf4524bc7fe0a31d25b3da3` | 396–398、1564–1568、1570、1572、1578–1580、1584–1616、1686 | 7f869e23 新增 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `987eeaefe272a6fba8c52de164ddd10732a90a08` | 24988–25260 | 7f869e23 新增 |

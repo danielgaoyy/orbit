@@ -1,4 +1,4 @@
-//! Multi-host connection lifecycle, reconnect backoff, wire outbox, and sync state.
+//! Multi-host connection lifecycle, reconnect backoff, and sync state.
 
 use super::*;
 
@@ -254,7 +254,37 @@ async fn refresh_host_state(handle: &HostSessionHandle) {
         .await;
 }
 
+impl HostMemoryState {
+    // Drop per-connection state, keeping cached timelines and the commands awaiting replay.
+    fn clear_session_requests(&mut self) {
+        self.caught_up_agents.clear();
+        self.timeline_loading_older.clear();
+        self.pending_timeline_before_requests.clear();
+        self.pending_tail_catchups.clear();
+        self.slot_attach_dispatched_gen.clear();
+        self.slot_confirmed_gen.clear();
+        self.pending_slot_frames.clear();
+        self.pending_slot_create_by_slot.clear();
+        self.pending_slot_create_by_req.clear();
+        self.pending_slot_attach_by_slot.clear();
+        self.pending_slot_attach_by_req.clear();
+        self.rebinding_drop_slots.clear();
+        self.pending_workspace_scripts_requests.clear();
+        self.applied_workspace_scripts_request_ids.clear();
+        self.suppressed_legacy_temp_slots.clear();
+        self.blocked_terminal_slots.clear();
+    }
+}
+
 impl OrbitAppCore {
+    fn host_requests_drained(&self, host_id: &str, host: &HostMemoryState) -> bool {
+        host.transient_requests.is_empty()
+            && self
+                .store
+                .has_pending_outbox(host_id)
+                .is_ok_and(|pending| !pending)
+    }
+
     // Update catchup state while the host generation is locked. Send only after unlocking.
     fn prepare_timeline_subscriptions(&self, host: &mut HostMemoryState) -> TimelineSubscriptions {
         let timelines = self.collect_timeline_resubscriptions(host);
@@ -417,28 +447,8 @@ impl OrbitAppCore {
             h.board_cas_supported = false;
             h.supports_media_preview = false;
             reset_host_composer_draft_session_state(h);
-            h.caught_up_agents.clear();
-            h.timeline_loading_older.clear();
-            h.pending_timeline_before_requests.clear();
-            h.pending_tail_catchups.clear();
-            h.slot_attach_dispatched_gen.clear();
-            h.slot_confirmed_gen.clear();
-            h.pending_slot_frames.clear();
-            h.pending_slot_create_by_slot.clear();
-            h.pending_slot_create_by_req.clear();
-            h.pending_slot_attach_by_slot.clear();
-            h.pending_slot_attach_by_req.clear();
-            h.rebinding_drop_slots.clear();
-            h.pending_workspace_scripts_requests.clear();
-            h.applied_workspace_scripts_request_ids.clear();
-            h.suppressed_legacy_temp_slots.clear();
-            h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            h.clear_session_requests();
+            if self.host_requests_drained(host_id, h) {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
             }
@@ -679,37 +689,8 @@ impl OrbitAppCore {
                     h.slot_confirmed_gen.clear();
                     h.suppressed_legacy_temp_slots.clear();
                     h.blocked_terminal_slots.clear();
-                    prune_pending_git_diff_requests_not_queued(h);
-
+                    // fail_pending_host_requests already retained queued Git and terminal requests.
                     let outbox = take_reconnect_requests(h);
-                    let queued_create_ids: HashSet<Uuid> = outbox
-                        .iter()
-                        .filter_map(|m| match m {
-                            WireMessage::CreateTerminal { request_id, .. }
-                            | WireMessage::AttachTerminal { request_id, .. } => Some(*request_id),
-                            _ => None,
-                        })
-                        .collect();
-                    h.pending_slot_create_by_slot.retain(|slot, entry| {
-                        let keep = queued_create_ids.contains(&entry.request_id);
-                        if !keep {
-                            h.pending_slot_frames.remove(slot);
-                        }
-                        keep
-                    });
-                    h.pending_slot_create_by_req
-                        .retain(|req_id, _| queued_create_ids.contains(req_id));
-                    h.pending_slot_attach_by_slot.retain(|slot, entry| {
-                        let keep = queued_create_ids.contains(&entry.request_id);
-                        if !keep {
-                            h.pending_slot_frames.remove(slot);
-                        }
-                        keep
-                    });
-                    h.pending_slot_attach_by_req
-                        .retain(|req_id, _| queued_create_ids.contains(req_id));
-                    h.rebinding_drop_slots
-                        .retain(|_, req_id| queued_create_ids.contains(req_id));
                     let subscriptions = self.prepare_timeline_subscriptions(h);
                     let resub_terms =
                         self.collect_reconnect_terminal_attaches(host_id, h, conn_gen, &outbox);
@@ -1286,20 +1267,18 @@ impl OrbitAppCore {
         host_id: &str,
         expected_gen: Option<u64>,
     ) {
-        let mut should_reconnect = false;
-        let mut did_disconnect = false;
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(h) = guard.get_mut(host_id)
         {
-            if h.session.is_none() {
+            let Ok(mut guard) = self.hosts.write() else {
                 return;
-            }
-            if let Some(gen_id) = expected_gen
-                && h.session_gen != gen_id
+            };
+            let Some(h) = guard.get_mut(host_id) else {
+                return;
+            };
+            if h.session.is_none()
+                || expected_gen.is_some_and(|generation| h.session_gen != generation)
             {
                 return;
             }
-            did_disconnect = true;
             // Non-destructive disconnect: keep ALL workspaces, agents & timelines intact!
             h.profile.state = HostConnectionState::Disconnected;
             h.via_ssh_tunnel = false;
@@ -1310,28 +1289,8 @@ impl OrbitAppCore {
             reset_host_composer_draft_session_state(h);
             h.session = None;
             let _ = h.session_gen_tx.send(h.session_gen);
-            h.caught_up_agents.clear();
-            h.timeline_loading_older.clear();
-            h.pending_timeline_before_requests.clear();
-            h.pending_tail_catchups.clear();
-            h.slot_attach_dispatched_gen.clear();
-            h.slot_confirmed_gen.clear();
-            h.pending_slot_frames.clear();
-            h.pending_slot_create_by_slot.clear();
-            h.pending_slot_create_by_req.clear();
-            h.pending_slot_attach_by_slot.clear();
-            h.pending_slot_attach_by_req.clear();
-            h.rebinding_drop_slots.clear();
-            h.pending_workspace_scripts_requests.clear();
-            h.applied_workspace_scripts_request_ids.clear();
-            h.suppressed_legacy_temp_slots.clear();
-            h.blocked_terminal_slots.clear();
-            if h.transient_requests.is_empty()
-                && self
-                    .store
-                    .has_pending_outbox(host_id)
-                    .is_ok_and(|pending| !pending)
-            {
+            h.clear_session_requests();
+            if self.host_requests_drained(host_id, h) {
                 h.agent_req_by_req_id.clear();
                 h.promote_pending_optimistic_prompts_to_catchup_check();
                 h.pending_queue_adds.clear();
@@ -1340,10 +1299,6 @@ impl OrbitAppCore {
                 h.pending_queue_reorders.clear();
             }
             fail_pending_host_requests(h, "Host disconnected before request completed");
-            should_reconnect = true;
-        }
-        if !did_disconnect {
-            return;
         }
         self.cancel_pending_composer_drafts_for_host(host_id);
         tracing::warn!(host_id = %host_id, "Host session disconnected unexpectedly; scheduling reconnect");
@@ -1352,9 +1307,7 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
-        if should_reconnect {
-            self.schedule_reconnect(host_id.to_string(), 1500);
-        }
+        self.schedule_reconnect(host_id.to_string(), 1500);
     }
 
     pub(super) fn schedule_reconnect(self: &Arc<Self>, host_id: String, delay_ms: u64) {

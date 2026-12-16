@@ -1,3 +1,5 @@
+import { HermesSourceSelect } from "@/components/accounts/hermes-source-select";
+import { hermesSource } from "@/components/accounts/hermes-models";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Check, ChevronRight, Copy, ExternalLink, Server } from "lucide-react";
 import { getCatalogForProvider } from "@/lib/model-catalog";
@@ -7,6 +9,7 @@ import {
   SettingErrorBanner,
   SettingGroup,
   SettingResourceRow,
+  SettingRow,
   SettingSelectRow,
   SettingTextField,
   SettingTextareaField,
@@ -18,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useI18n } from "@/lib/i18n";
 import {
+  isAgentTurnBusy,
   type HermesBridgeBundle,
   type PersonalRouterConfig,
   type PrimaryRouterSelection,
@@ -93,6 +97,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
   const [webhookSecretDraft, setWebhookSecretDraft] = useState("");
   const [pendingEngine, setPendingEngine] = useState<string | null>(null);
   const [draft, setDraft] = useState<PersonalRouterConfig>(INITIAL_DRAFT);
+  const [source, setSource] = useState<string | null>(null);
   const requestRef = useRef(0);
   const loadedHostRef = useRef<string | null>(null);
 
@@ -137,6 +142,8 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
 
   useEffect(() => { setError(null); void scanFleetHosts(); }, [scanFleetHosts]);
   useEffect(() => {
+    setSource(null);
+    setSaving(false);
     void loadStatus(effectiveHostId);
     return () => { requestRef.current++; };
   }, [effectiveHostId, loadStatus]);
@@ -184,29 +191,43 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
     return getCatalogForProvider(hostDetail.provider_catalogs ?? [], draft.provider).models;
   }, [hostDetail, draft.provider, draft.acp_agent_id]);
 
-  const currentRouterModel =
-    status?.router_agent?.model ?? draft.model ?? "";
+  const isHermes = draft.provider === "acp" && (draft.acp_agent_id ?? "hermes") === "hermes"
+    && status?.host_capabilities?.hermes_installed && loadedHostRef.current === effectiveHostId;
+  const currentRouterModel = status?.router_agent?.model ?? draft.model
+    ?? (isHermes ? availableRouterModels.find((model) => model.is_default)?.id : null) ?? "";
+  const hermesSpec = hostDetail?.acp_agents?.find((agent) => agent.spec.id === "hermes")?.spec;
+  const activeSource = isHermes ? source ?? hermesSource(currentRouterModel) : "";
+  const pickingModel = !!activeSource && activeSource !== hermesSource(currentRouterModel);
+  const routerAgent = hostDetail?.agents.find((agent) => agent.agent_id === status?.router_agent?.agent_id)
+    ?? status?.router_agent;
+  const hermesBusy = isHermes && isAgentTurnBusy(routerAgent);
+
+  useEffect(() => {
+    if (isHermes && effectiveHostId) void orbitIpc.refreshAcpAgents(effectiveHostId).catch(() => {});
+  }, [effectiveHostId, isHermes]);
 
   const routerModelOptions = useMemo(() => {
-    const opts: { value: string; label: string }[] = [
+    const opts: { value: string; label: string }[] = activeSource || (isHermes && status.router_agent) ? [] : [
       { value: "", label: t("common.default") },
     ];
     const seen = new Set<string>([""]);
-    if (currentRouterModel && !availableRouterModels.some((m) => m.id === currentRouterModel)) {
+    if (!pickingModel && currentRouterModel && !availableRouterModels.some((m) => m.id === currentRouterModel)) {
       opts.push({ value: currentRouterModel, label: currentRouterModel });
       seen.add(currentRouterModel);
     }
     for (const m of availableRouterModels) {
+      if (activeSource && hermesSource(m.id) !== activeSource) continue;
       if (!seen.has(m.id)) {
         opts.push({ value: m.id, label: m.label || m.id });
         seen.add(m.id);
       }
     }
     return opts;
-  }, [availableRouterModels, currentRouterModel, t]);
+  }, [activeSource, availableRouterModels, currentRouterModel, isHermes, pickingModel, status?.router_agent, t]);
 
   const applyModelSwitch = async (nextModelRaw: string) => {
-    if (!effectiveHostId) return;
+    if (!effectiveHostId || saving || loadedHostRef.current !== effectiveHostId) return;
+    const request = ++requestRef.current;
     const nextModel = nextModelRaw.trim() || null;
     const savedBefore = status?.config ?? null;
     const draftBefore = draft;
@@ -218,13 +239,14 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
         { ...(savedBefore ?? draftBefore), model: nextModel },
         Boolean(status?.router_agent?.agent_id || draftBefore.enabled),
       );
-      loadedHostRef.current = effectiveHostId;
+      if (request !== requestRef.current) return;
+      setSource(null);
       setStatus(snap);
       setDraft(rebaseDraftOntoSnapshot(snap.config, savedBefore, draftBefore));
     } catch (err) {
-      setError(errorMessage(err));
+      if (request === requestRef.current) setError(errorMessage(err));
     } finally {
-      setSaving(false);
+      if (request === requestRef.current) setSaving(false);
     }
   };
 
@@ -240,6 +262,7 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
         ...(savedBefore ?? draftBefore), enabled: true, provider, acp_agent_id: acpId, model: null, effort: null,
       }, true);
       loadedHostRef.current = effectiveHostId;
+      setSource(null);
       setStatus(snap);
       setDraft(rebaseDraftOntoSnapshot(snap.config, savedBefore, draftBefore));
       if (snap.router_agent?.agent_id) await commitPrimarySelection(effectiveHostId, snap.router_agent.agent_id);
@@ -392,13 +415,22 @@ export const HostPersonalRouterSection = memo(function HostPersonalRouterSection
                   else void applyEngineSwitch(val);
                 }}
               />
-              {routerModelOptions.length > 1 && (
+              {isHermes && (
+                <SettingRow settingId="settings.hermesSource" title={t("settings.hermesSource")}
+                  description={t("settings.hermesSourceHint")}>
+                  <HermesSourceSelect key={effectiveHostId} hostId={effectiveHostId}
+                    value={activeSource} onChange={setSource} disabled={pending} models={availableRouterModels}
+                    spec={hermesSpec} />
+                </SettingRow>
+              )}
+              {(isHermes || routerModelOptions.length > 1) && (
                 <SettingSelectRow
                   settingId="settings.personalAgentModelLabel"
                   title={t("settings.personalAgentModelLabel")}
-                  description={t("settings.personalAgentModelHint")}
-                  disabled={pending || !status}
-                  value={currentRouterModel}
+                  description={t(hermesBusy ? "settings.hermesBusy" : "settings.personalAgentModelHint")}
+                  disabled={pending || !status || hermesBusy || !routerModelOptions.length}
+                  placeholder={t(routerModelOptions.length ? "settings.hermesChoose" : "settings.hermesPending")}
+                  value={pickingModel ? null : currentRouterModel}
                   options={routerModelOptions}
                   onChange={(val) => void applyModelSwitch(val)}
                 />

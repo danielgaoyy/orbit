@@ -212,6 +212,9 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
   const awake = useOrbitSelector((s) => s.hostDetails[hostId]?.keep_awake_status);
   const profiles = useOrbitSelector((s) => s.hostDetails[hostId]?.profiles ?? EMPTY_PROFILES);
   const providerCatalogs = useOrbitSelector((s) => s.hostDetails[hostId]?.provider_catalogs);
+  const hermesModels = useOrbitSelector((s) =>
+    s.hostDetails[hostId]?.acp_agents?.find((item) => item.spec.id === "hermes")?.available_models?.length ?? 0,
+  );
   const [showAll, setShowAll] = useState(false);
   const [pendingConfig, setPendingConfig] = useState<OrchestrationConfig | null>(null);
   const updateSeqRef = useRef(0);
@@ -272,6 +275,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
     return map;
   }, [cliHarnesses]);
 
+  const hermes = cliHarnesses.find((item) => item.harness_id === "acp:hermes" && item.installed);
   const hasUpdatableCli = useMemo(
     () => cliHarnesses.some((h) => h.installed && h.can_update),
     [cliHarnesses],
@@ -420,7 +424,9 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
     finally { setRoutingBusy(false); }
   }, [hostId, routingBusy, setRoutingSnap]);
 
-  const installed = useMemo(() => PROVIDER_LIST.filter((p) => available.includes(p.id)), [available]);
+  const installed = PROVIDER_LIST.filter((p) => available.includes(p.id) || cliHarnessByProvider.get(p.id)?.installed);
+  const cliRows = [...(showAll || (!installed.length && !hermes) ? PROVIDER_LIST : installed)];
+  if (hermes) cliRows.push({ id: "acp", bin: hermes.binary_name, label: hermes.display_name, shortLabel: "Hermes" });
   const effectiveConfig = pendingConfig ?? config;
 
   async function update(patch: Partial<OrchestrationConfig>) {
@@ -483,12 +489,14 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
         }
       >
         <SettingCard>
-          {(showAll || !installed.length ? PROVIDER_LIST : installed).map((provider) => {
-            const count = providerCatalogs?.find((c) => c.provider === provider.id)?.models.length ?? 0;
-            const harness = cliHarnessByProvider.get(provider.id);
+          {cliRows.map((provider) => {
+            const count = provider.id === "acp" ? hermesModels
+              : providerCatalogs?.find((c) => c.provider === provider.id)?.models.length ?? 0;
+            const harness = provider.id === "acp" ? hermes : cliHarnessByProvider.get(provider.id);
+            const harnessId = harness?.harness_id ?? provider.id;
             const isInstalled = available.includes(provider.id) || Boolean(harness?.installed);
-            const rowUpdating = updatingAllClis || Boolean(updatingCliIds[provider.id]);
-            const outcome = cliUpdateResults[provider.id];
+            const rowUpdating = updatingAllClis || Boolean(updatingCliIds[harnessId]);
+            const outcome = cliUpdateResults[harnessId];
             const versionTag = harness?.installed_version ? `v${harness.installed_version}` : null;
             const description =
               outcome?.status === "failed" && outcome.error
@@ -539,7 +547,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                         variant="outline"
                         disabled={updatingAllClis || refreshingModels}
                         title={outcome.error ?? undefined}
-                        onClick={() => void handleUpdateHarnesses([provider.id])}
+                        onClick={() => void handleUpdateHarnesses([harnessId])}
                       >
                         {t("common.retry")}
                       </Button>
@@ -550,7 +558,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
                         variant="ghost"
                         disabled={updatingAllClis || refreshingModels}
                         title={harness.update_command_preview ?? undefined}
-                        onClick={() => void handleUpdateHarnesses([provider.id])}
+                        onClick={() => void handleUpdateHarnesses([harnessId])}
                       >
                         {t("settings.agentUpdateCli")}
                       </Button>
@@ -560,7 +568,7 @@ const HostAgentControls = memo(function HostAgentControls({ hostId }: { hostId: 
               />
             );
           })}
-          {installed.length > 0 && installed.length < PROVIDER_LIST.length && (
+          {(installed.length > 0 || hermes) && installed.length < PROVIDER_LIST.length && (
             <Button variant="ghost" className="w-full" onClick={() => setShowAll((v) => !v)}>
               {t(showAll ? "common.hide" : "settings.agentShowAll")}
             </Button>

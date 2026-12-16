@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withChrome, withPage } from "./chrome.mjs";
-import { exerciseLocalSettings, exerciseMultiHostSettings } from "./smoke-settings.mjs";
+import { exerciseHermesAndUpdates, exerciseLocalSettings, exerciseMultiHostSettings } from "./smoke-settings.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -221,6 +221,8 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
             cli_on_path: Boolean(window.__TAURI_INTERNALS__.cliInstalled), platform: navigator.platform };
         case "get_bridge_info":
           return { protocol_version: 2, core_version: "0.15.34", capabilities: [] };
+        case "check_app_update":
+          return { latest_version: mockHost.daemon_version, has_newer_version: false };
         case "get_app_version":
           return "0.15.34";
         case "export_host_pairing_uri":
@@ -1064,6 +1066,78 @@ const MOCK_TAURI_MULTI_HOST_INIT_SCRIPT = MOCK_TAURI_INIT_SCRIPT + `(() => {
   };
 })();`;
 
+const MOCK_HERMES_UPDATES = MOCK_TAURI_MULTI_HOST_INIT_SCRIPT + `(() => {
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  window.smokeUpdates = [];
+  let coreEvents;
+  let hermesSignedIn = false;
+  let hermesBusy = false;
+  window.smokeSetHermesBusy = (busy) => {
+    hermesBusy = busy;
+    coreEvents.onmessage({kind: "host_changed", revision: busy ? 90 : 91, host_id: "host_smoke_1"});
+  };
+  window.__TAURI_INTERNALS__.invoke = async (cmd, args = {}) => {
+    if (cmd === "subscribe_core_events") coreEvents = args.onEvent;
+    if (cmd === "submit_account_slot_login_code") {
+      if (args.code !== "test-only-key" || args.sessionId !== "alogin_smoke") throw new Error("Wrong login submission");
+      hermesSignedIn = true;
+      coreEvents.onmessage({ kind: "host_changed", revision: 101, host_id: args.hostId });
+      return { session_id: args.sessionId, status: "starting", needs_code_input: false };
+    }
+    if (cmd === "check_app_update") return { has_newer_version: true, latest_version: "0.16.0", tag_name: "v0.16.0" };
+    if (cmd === "perform_app_self_update") {
+      window.smokeUpdates.push("desktop");
+      throw new Error("mock download failure");
+    }
+    if (cmd === "upgrade_host_daemon_over_wire" || cmd === "sync_local_daemon") {
+      window.smokeUpdates.push(args.hostId);
+      return "ok";
+    }
+    if (cmd === "set_agent_config") window.smokeSession = args;
+    if (cmd === "update_cli_harnesses") window.smokeHarness = args;
+    if (cmd === "cancel_account_slot_login") window.smokeCancelled = args.sessionId;
+    if (cmd === "start_account_slot_login") {
+      window.smokeLogin = [args.hostId, args.provider, args.slotId, args.isolationKind];
+      return { session_id: "alogin_smoke", status: "starting", needs_code_input: true };
+    }
+    if (cmd === "configure_personal_router") {
+      window.smokeRouter = args;
+      return { ...await window.__TAURI_INTERNALS__.invoke("get_personal_router_status"), config: args.config };
+    }
+    const result = await invoke(cmd, args);
+    if (cmd === "get_fleet_overview") result.hosts[1].daemon_protocol_version = 4;
+    if (cmd === "get_fleet_overview" && window.smokeUpdates.length >= 2) result.hosts[1].daemon_version = "0.16.0";
+    if (cmd === "get_host_detail" && window.smokeUpdates.includes(args.hostId)) {
+      result.host.daemon_version = "0.16.0";
+      result.revision++;
+    }
+    if (cmd === "get_host_detail" && result.agents[0]) {
+      Object.assign(result.agents[0], {
+        provider: "acp", acp_agent_id: "hermes", model: "openai-codex:shared",
+        activity_state: hermesBusy ? "working" : "idle", is_running: hermesBusy,
+      });
+    }
+    if (cmd === "get_host_detail") result.acp_agents = [{
+      installed: true, spec: { id: "hermes", name: "Hermes Agent", command: "hermes", args: ["acp"], enabled: true },
+      available_models: [{id: "openai-codex:shared", label: "Codex model"}, {id: "nous:shared", label: "Nous model"}],
+    }];
+    if (cmd === "get_host_detail" && hermesSignedIn) {
+      result.revision = 101;
+      result.active_account_logins = [{session_id: "alogin_smoke", status: "completed", needs_code_input: false}];
+      result.acp_agents[0].available_models.push({id: "openrouter:org/model:free", label: "New model"});
+    }
+    if (cmd === "list_cli_harnesses") result.push({
+      harness_id: "acp:hermes", acp_agent_id: "hermes", display_name: "Hermes Agent",
+      binary_name: "hermes", installed: true, can_update: true, update_command_preview: "hermes update --yes",
+    });
+    if (cmd === "get_personal_router_status") {
+      result.host_capabilities.hermes_installed = true;
+      Object.assign(result.config, { provider: "acp", acp_agent_id: "hermes", model: "openai-codex:shared" });
+    }
+    return result;
+  };
+})();`;
+
 function paginatedSessionScript({ longReplies = false, history = false, delayHistory = false } = {}) {
   const makeParagraph = (text) => [
     {
@@ -1826,6 +1900,15 @@ async function main() {
         initScript: paginatedSessionScript({ longReplies: true }),
         colorScheme: "light",
         exercise: exerciseLocalSettings,
+        assertHealth: () => [],
+      }),
+      await runPass({
+        port,
+        serverUrl,
+        name: "mocked-tauri-hermes-and-updates",
+        initScript: MOCK_HERMES_UPDATES,
+        colorScheme: "light",
+        exercise: exerciseHermesAndUpdates,
         assertHealth: () => [],
       }),
       await runPass({

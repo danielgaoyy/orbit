@@ -41,6 +41,7 @@ import {
 } from "@/lib/workspace-navigation";
 import { buildRunningParentThreadKeys } from "@/components/sidebar/sidebar-model";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
+import { OrbitUpdateButton } from "./orbit-update-button";
 import { DirectorySignalGlyph } from "@/components/layout/directory-signal-glyph";
 
 const LazyWorkspaceSessionDirectoryContent = lazy(() =>
@@ -393,6 +394,7 @@ const TopBarSessionTabs = memo(function TopBarSessionTabs({
  *   Chrome-style session tabs (`TopBarSessionTabs`) + quick new-session (`+`), staying strictly
  *   one 40px row with smooth horizontal overflow scrolling and zero double-header clutter.
  * - Right (strict icon budget, zero visual duplication):
+ *   0. Conditional Orbit update shortcut
  *   1. Conversation actions (`MoreHorizontal`)
  *   2. 1px hairline divider
  *   3. View toggle: Overview (`⌘⌥O`) carrying a quiet semantic dot when hidden and activity/approval exists
@@ -1043,6 +1045,7 @@ export const TopBar = memo(function TopBar() {
         }}
         className="flex shrink-0 items-center gap-1"
       >
+        <OrbitUpdateButton />
         {hasActiveSession && selectedHostId && selectedAgentId && (
           <>
             <DropdownMenu>

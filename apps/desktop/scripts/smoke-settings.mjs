@@ -664,3 +664,57 @@ export async function exerciseMultiHostSettings(cdp) {
   await click("[data-settings-canvas] header button", "Hosts");
   await waitFor("fleet overview", () => document.querySelector("[data-settings-canvas] h1")?.innerText === "Hosts");
 }
+
+export async function exerciseHermesAndUpdates(cdp) {
+  const { click, evaluate, open, go, waitFor } = await settingsDriver(cdp);
+  const update = '[data-slot="orbit-update"] button';
+  await click(update, "Update this device");
+  await waitFor("desktop-only update", () => window.smokeUpdates.length);
+  assert.deepEqual(await evaluate(() => window.smokeUpdates), ["desktop"]);
+  // The first mock download fails. Retrying all must upgrade remote hosts before relaunching.
+  await click(update, "Update available");
+  await click('[role="menuitem"]', "Update all");
+  await waitFor("remote and desktop updates", () => window.smokeUpdates.length === 3);
+  assert.deepEqual(await evaluate(() => window.smokeUpdates), ["desktop", "host:ipv6:2001:db8::2", "desktop"]);
+
+  await click('[data-composer-model-trigger="true"]');
+  await click('[aria-label="Hermes sign-in"]');
+  await click('[data-slot="select-item"]', "Nous Portal");
+  await click('[aria-label="Hermes sign-in"]');
+  await click('[data-slot="select-item"]', "DeepSeek");
+  await waitFor("composer sign-in", () => document.querySelector('input[type=password][aria-label="API Key"]'));
+  await click('[role="dialog"] button', "Cancel");
+  await waitFor("composer sign-in cancellation", () => window.smokeCancelled === "alogin_smoke");
+  await evaluate(() => { window.smokeCancelled = null; });
+  await evaluate(() => window.smokeSetHermesBusy(true));
+  await waitFor("busy session cannot switch models", () => document.querySelector('button[title="Nous model (nous:shared)"]')?.disabled);
+  await evaluate(() => window.smokeSetHermesBusy(false));
+  await click('button[title="Nous model (nous:shared)"]');
+  await waitFor("live Hermes session switch", () => window.smokeSession?.model === "nous:shared");
+  await open();
+  await go("agents");
+  await click('button[title="hermes update --yes"]');
+  await waitFor("Hermes update", () => window.smokeHarness);
+  assert.deepEqual(await evaluate(() => window.smokeHarness.harnessIds), ["acp:hermes"]);
+  await click('[data-setting-id="settings.agentInstalledClis"] button', "Update all");
+  await waitFor("all installed CLIs including Hermes", () => window.smokeHarness.includeAcp && !window.smokeHarness.harnessIds.length);
+  await click('[aria-label="Hermes sign-in"]');
+  await click('[data-slot="select-item"]', "Nous Portal");
+  await click('[data-setting-id="settings.personalAgentModelLabel"] button');
+  assert.equal(await evaluate(() => !!window.smokeFindControl('[data-slot="select-item"]', "Codex model")), false);
+  await click('[data-slot="select-item"]', "Nous model");
+  await waitFor("provider-qualified Hermes model", () => window.smokeRouter?.config.model === "nous:shared");
+  assert.equal(await evaluate(() => window.smokeRouter.hostId), "host_smoke_1");
+  await click('[aria-label="Hermes sign-in"]');
+  await click('[data-slot="select-item"]', "OpenRouter");
+  await waitFor("masked API key field", () => document.querySelector('input[type=password][aria-label="API Key"]'));
+  assert.deepEqual(await evaluate(() => window.smokeLogin), ["host_smoke_1", "acp", "hermes:openrouter", "api_key"]);
+  await click('input[type=password][aria-label="API Key"]');
+  await cdp.send("Input.insertText", { text: "test-only-key" });
+  await click('[role="dialog"] button[type="submit"]', "Save");
+  await waitFor("signed-in source", () => document.querySelector('[aria-label="Hermes sign-in"]')?.innerText.includes("OpenRouter"));
+  await click('[data-setting-id="settings.personalAgentModelLabel"] button');
+  await click('[data-slot="select-item"]', "New model");
+  await waitFor("refreshed model list", () => window.smokeRouter?.config.model === "openrouter:org/model:free");
+  assert.equal(await evaluate(() => window.smokeCancelled), null);
+}

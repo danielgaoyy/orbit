@@ -21,15 +21,15 @@ use crate::cli::connection::{OrbitClient, RemoteRpcError};
 pub enum HarnessAction {
     /// List installed coding agent CLI harnesses, detected versions, and safe update commands.
     List {
-        /// Also include installed ACP Registry agents.
+        /// Include other installed ACP Registry agents in addition to native CLIs and Hermes.
         #[arg(long)]
         include_acp: bool,
     },
     /// One-click update one or more installed CLI harnesses (omit IDs to update all updatable harnesses).
     Update {
-        /// Optional harness IDs (e.g. `claude_code`, `codex`, `antigravity`, `acp:claude-acp`).
+        /// Optional harness IDs (e.g. `claude_code`, `codex`, `antigravity`, `hermes`, `acp:claude-acp`).
         harness_ids: Vec<String>,
-        /// Include updatable ACP Registry agents when updating all harnesses.
+        /// Include other updatable ACP Registry agents in addition to native CLIs and Hermes.
         #[arg(long)]
         include_acp: bool,
         /// Skip force-refreshing live provider model catalogs after updating.

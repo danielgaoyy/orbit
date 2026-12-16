@@ -1376,25 +1376,12 @@ impl DaemonRuntime {
                             | orbit_protocol::CliUpdateOutcomeStatus::AlreadyUpToDate
                     )
                 {
-                    let home = self.home_dir.clone();
-                    let id_owned = acp_id.to_string();
-                    if let Ok(Some(spec)) = tokio::task::spawn_blocking(move || {
-                        orbit_providers::get_acp_agent_spec(&home, &id_owned)
-                    })
-                    .await
-                        && let Ok(models) =
-                            orbit_providers::probe_acp_agent_models(&spec, None).await
-                        && !models.is_empty()
-                    {
-                        let home_save = self.home_dir.clone();
-                        let id_save = acp_id.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = orbit_providers::save_acp_agent_models(
-                                &home_save, &id_save, &models,
-                            );
-                        })
-                        .await;
-                    }
+                    crate::personal_router::refresh_acp_models(
+                        self.home_dir.clone(),
+                        acp_id.to_string(),
+                        &self.orchestrator.broadcast_tx,
+                    )
+                    .await;
                 }
             }
             report.models_refreshed = true;

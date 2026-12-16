@@ -339,6 +339,18 @@ impl WasmHost {
                 h.routing_ready_provider_count = ready_provider_count;
                 h.routing_distinct_family_count = distinct_family_count;
             }
+            AcpAgentsSnapshot { agents, .. } => {
+                let acp = orbit_protocol::ProviderKind::Acp;
+                let providers = &mut h.host.available_providers;
+                if agents.iter().any(|a| a.installed && a.spec.enabled) {
+                    if !providers.contains(&acp) {
+                        providers.push(acp);
+                    }
+                } else {
+                    providers.retain(|p| *p != acp);
+                }
+                h.acp_agents = agents;
+            }
             AccountSlotsSnapshot {
                 slots,
                 capabilities,
@@ -901,6 +913,37 @@ mod tests {
     fn send(host: &mut WasmHost, value: serde_json::Value) -> Option<String> {
         let raw = serde_json::to_string(&value).expect("serialize wire json");
         host.receive_wire(&raw).expect("receive wire message")
+    }
+
+    #[test]
+    fn acp_catalog_broadcast_updates_only_its_host() {
+        let mut host = test_host();
+        let mut other = test_host();
+        other.detail.host.host_id = "host_2".into();
+        let mut snapshot = json!({
+            "op": "acp_agents_snapshot",
+            "request_id": "00000000-0000-0000-0000-000000000000",
+            "agents": [{
+                "spec": {"id": "hermes", "name": "Hermes", "command": "hermes", "args": ["acp"]},
+                "installed": true,
+                "available_models": [{"id": "openrouter:org/model:free", "label": "Model"}]
+            }]
+        });
+        send(&mut host, snapshot.clone());
+        send(&mut host, snapshot.clone());
+        assert_eq!(
+            host.detail.host.available_providers,
+            [orbit_protocol::ProviderKind::Acp]
+        );
+        assert_eq!(
+            host.detail.acp_agents[0].available_models[0].id,
+            "openrouter:org/model:free"
+        );
+        assert!(other.detail.acp_agents.is_empty());
+        snapshot["agents"] = json!([]);
+        send(&mut host, snapshot);
+        assert!(host.detail.acp_agents.is_empty());
+        assert!(host.detail.host.available_providers.is_empty());
     }
 
     fn user_prompt_event(agent_id: &str, seq: u64, epoch: u32, text: &str) -> serde_json::Value {

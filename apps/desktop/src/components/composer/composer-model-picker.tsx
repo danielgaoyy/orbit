@@ -1,3 +1,5 @@
+import { HermesSourceSelect } from "@/components/accounts/hermes-source-select";
+import { hermesSource } from "@/components/accounts/hermes-models";
 import {
   memo,
   useCallback,
@@ -39,6 +41,7 @@ import {
   type ProviderKind,
   type ProviderModelCatalog,
   type ReasoningEffort,
+  isAgentTurnBusy,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import { ProviderIcon } from "@/components/ui/provider-icons";
@@ -112,7 +115,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       (a) => a.agent_id === s.selectedAgentId,
     );
     if (!ag) return "";
-    return `${ag.provider}\0${ag.acp_agent_id ?? ""}\0${ag.model ?? ""}\0${ag.effort ?? ""}\0${ag.fast_mode ? "1" : "0"}`;
+    const hermesBusy = ag.acp_agent_id === "hermes" && isAgentTurnBusy(ag);
+    return `${ag.provider}\0${ag.acp_agent_id ?? ""}\0${ag.model ?? ""}\0${ag.effort ?? ""}\0${ag.fast_mode ? "1" : "0"}\0${hermesBusy ? "1" : "0"}`;
   });
 
   const {
@@ -121,6 +125,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     activeAgentModel,
     activeAgentEffort,
     activeAgentFastMode,
+    hermesBusy,
   } = useMemo(() => {
     if (!activeAgentConfigKey) {
       return {
@@ -129,15 +134,17 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         activeAgentModel: null as string | null,
         activeAgentEffort: null as ReasoningEffort | null,
         activeAgentFastMode: false,
+        hermesBusy: false,
       };
     }
-    const [prov, acpId, model, effort, fast] = activeAgentConfigKey.split("\0");
+    const [prov, acpId, model, effort, fast, busy] = activeAgentConfigKey.split("\0");
     return {
       activeAgentProvider: (prov || null) as ProviderKind | null,
       activeAgentAcpId: acpId || null,
       activeAgentModel: model || null,
       activeAgentEffort: (effort || null) as ReasoningEffort | null,
       activeAgentFastMode: fast === "1",
+      hermesBusy: busy === "1",
     };
   }, [activeAgentConfigKey]);
 
@@ -154,6 +161,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
 
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
+  const [hermesFilter, setHermesFilter] = useState("");
   const [acpModelQuery, setAcpModelQuery] = useState("");
   const [acpCustomModelInput, setAcpCustomModelInput] = useState("");
   const [browsedProvider, setBrowsedProvider] = useState<ProviderKind>("codex");
@@ -264,16 +272,23 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     () => activeAcpAvailability?.available_models ?? [],
     [activeAcpAvailability],
   );
+  const sourceFilter = effectiveAcpAgentId === "hermes" ? hermesFilter : "";
+  useEffect(() => {
+    setHermesFilter("");
+  }, [selectedHostId, selectedAgentId, effectiveAcpAgentId]);
   const filteredAcpModels = useMemo(() => {
     const q = acpModelQuery.trim().toLowerCase();
-    if (!q) return activeAcpModels;
-    return activeAcpModels.filter(
+    const candidates = sourceFilter
+      ? activeAcpModels.filter((m) => hermesSource(m.id) === sourceFilter)
+      : activeAcpModels;
+    if (!q) return candidates;
+    return candidates.filter(
       (m) =>
         m.id.toLowerCase().includes(q) ||
         m.label.toLowerCase().includes(q) ||
         (m.description ?? "").toLowerCase().includes(q),
     );
-  }, [activeAcpModels, acpModelQuery]);
+  }, [activeAcpModels, acpModelQuery, sourceFilter]);
 
   const catalogsArray = providerCatalogs as ProviderModelCatalog[];
   const activeCatalog = useMemo(
@@ -946,6 +961,14 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                           </span>
                         )}
                       </div>
+                      {effectiveAcpAgentId === "hermes" && selectedHostId && (
+                        <HermesSourceSelect compact key={selectedHostId} hostId={selectedHostId}
+                          value={sourceFilter} models={activeAcpModels} spec={activeAcpSpec}
+                          onChange={(source) => { setHermesFilter(source); setAcpModelQuery(""); }} />
+                      )}
+                      {hermesBusy && (
+                        <span className="text-ink-muted px-2 text-[11px]">{t("settings.hermesBusy")}</span>
+                      )}
                       {activeAcpModels.length > 6 && (
                         <div className="px-1">
                           <input
@@ -974,6 +997,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                 <button
                                   key={spec.id}
                                   type="button"
+                                  disabled={hermesBusy}
                                   title={`${spec.label} (${spec.id})`}
                                   onClick={() => {
                                     handleSelectModelAndEffort("acp", spec.id, null);
@@ -981,7 +1005,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                                     setModelPopoverOpen(false);
                                   }}
                                   className={cn(
-                                    "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors",
+                                    "flex h-[28px] w-full cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[7px] px-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                                     isSelectedModel
                                       ? "bg-accent text-ink-primary"
                                       : "hover:bg-accent/65",
@@ -1015,7 +1039,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         onSubmit={(e) => {
                           e.preventDefault();
                           const next = acpCustomModelInput.trim();
-                          if (!next) return;
+                          if (!next || hermesBusy) return;
                           handleSelectModelAndEffort("acp", next, null);
                           setAcpCustomModelInput("");
                           setAcpModelQuery("");
@@ -1031,7 +1055,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         />
                         <button
                           type="submit"
-                          disabled={!acpCustomModelInput.trim()}
+                          disabled={hermesBusy || !acpCustomModelInput.trim()}
                           className="bg-surface-recessed border-border-subtle text-ink-primary hover:bg-accent disabled:text-ink-faint h-[28px] shrink-0 cursor-pointer rounded-[7px] border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed"
                         >
                           {t("common.confirm")}

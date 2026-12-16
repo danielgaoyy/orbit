@@ -3472,3 +3472,23 @@ iOS 和 Android 提交普通消息时会传入主机和目录。先用现有主�
 | `apps/ios/project.yml` | `2f397169d5d7759d710415547d53fcfa56852146` · 13–14 | `76171536ac160bce2b756e91f0879b18367a2ef9` · 13–14 |
 
 在 `652e86d4` 上复验，Core 407、WASM 7、HarmonyOS 27、UniFFI 12 项通过，1 项忽略。此前失败的混合版本组网用例连续两轮通过。工作区全目标严格 Clippy 与 wasm32 编译通过。
+
+## 离线发件箱投递与回滚
+
+[Composer PR #307](https://github.com/danielgaoyy/orbit/pull/307) 13 项 CI 全部通过。合入提交 `611407e6` 的树与预检结果 `b2297c3f1267975b3874a792c6412685d2f2326f` 相同。用独立脚本从 400 组原始样本复算分位数，与上表一致。本机归档 `~/.orbit/refactor-evidence/composer-fe050426.tar.gz` 包含对照源代码、输入、原始结果和复算方法。
+
+离线队列对每个主机串行写入，保留原来的连接检查、回执等待和重试次数。回滚直接传入请求、会话和消息 ID，去掉构造空 SendPrompt 的代码。正常投递、无法解析或编码、耗尽重试时共用同一行的 SQLite 删除操作。传输失败仍保留队首并暂停发送。
+
+| 路径 | Blob | 实读区间 | 审阅内容 |
+| --- | --- | --- | --- |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `b111ba691e0aad9ff7d58c59c2a8bdb701796bef` | 1520–1904 | 偏好通知、主机锁、出站回执与暂存 |
+| `crates/orbit-client-core/src/app_core/transport.rs` | `8d6d37cc419df1fb84324ed19521132b6ae17a01` | 1641–1690 | 直接使用消息标识，释放写锁后通知 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `f8187dd1ea847879a5c11152c2581d5f1c43e212` | 762–893、24725–24886 | 重开数据库、传输失败、直接回滚、相邻用例 |
+| `crates/orbit-client-core/src/app_core/tests.rs` | `5c9ceb3584a65f60565416a0adffb359747f8f79` | 24724–24769 | 两条消息经测试通道依次返回编码失败和成功 |
+| `crates/orbit-client-core/src/app_core/mod.rs` | `70282ebcd76a233d9a454bda1b9f666b3a22f1a7` | 1256–1280、3234–3291 | 通知、失败提示与锁外回调 |
+| `crates/orbit-client-core/src/app_core/state.rs` | `808d07595c5ec30843ebac8234ade8768d82e07b` | 1388–1440 | 仅清除未确认消息 |
+| `crates/orbit-client-core/src/app_core/prompt_send.rs` | `10b23cd5ccd8cb647c44fb83262f99049be850db` | 1–131、289–406 | 发送登记和异步失败的区别 |
+| `crates/orbit-client-core/src/native.rs` | `1aa6685606322564f5efc31a817a0a18a9fa2e23` | 521–540 | 传输回执 |
+| `crates/orbit-store/src/client_replica.rs` | `995c8fd924aece72a75c17e6865c860e647211dc` | 77–162 | 每台主机上限、按行号投递与持久化 |
+
+新用例最初把错误提示计作多余消息。核对现有行为后，改为检查一条失败提示、一条仍待确认的用户消息和最后清空的发件箱。修改生产代码前 4 项发件箱测试通过。修改后 Core 全套 408 项通过、1 忽略，全目标严格 Clippy 通过。运行时净减 35 行，测试净增 46 行。此批为行为等价重构，未改变重试策略或存储格式。连接恢复与搜索是后续审阅项。

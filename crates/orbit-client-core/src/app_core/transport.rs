@@ -1639,53 +1639,50 @@ impl OrbitAppCore {
                     s.on_notification(ev.clone());
                 }
             };
-            let rollback_evicted_send_prompt =
-                |hosts: &Arc<RwLock<HashMap<String, HostMemoryState>>>,
-                 host_id: &str,
-                 msg: &WireMessage,
-                 reason: &str| {
-                    if let WireMessage::SendPrompt(req) = msg {
-                        let mut mutated_timeline = false;
-                        let mut mutated_host = false;
-                        if let Ok(mut guard) = hosts.write()
-                            && let Some(h) = guard.get_mut(host_id)
-                        {
-                            h.agent_req_by_req_id.remove(&req.request_id);
-                            h.pending_optimistic_prompt_by_req_id.remove(&req.request_id);
-                            if let Some(ref mid) = req.message_id {
-                                let (mt, mh) =
-                                    h.rollback_optimistic_prompt_by_message_id(&req.agent_id, mid);
-                                mutated_timeline = mt;
-                                mutated_host = mh;
-                            }
-                            if mutated_timeline {
-                                record_agent_rpc_error(
-                                    h,
-                                    &req.agent_id,
-                                    reason,
-                                    format!("[send_prompt_failed] {reason}"),
-                                    false,
-                                );
-                            }
-                        }
-                        if mutated_host {
-                            let hid = host_id.to_string();
-                            emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
-                                revision: rev,
-                                host_id: hid,
-                            }));
-                        }
-                        if mutated_timeline {
-                            let hid = host_id.to_string();
-                            let aid = req.agent_id.clone();
-                            emit_ev(Box::new(move |rev| CoreNotification::TimelineChanged {
-                                revision: rev,
-                                host_id: hid,
-                                agent_id: aid,
-                            }));
-                        }
+            let rollback_evicted_send_prompt = |request_id: Uuid,
+                                                agent_id: &str,
+                                                message_id: Option<&str>,
+                                                reason: &str| {
+                let mut mutated_timeline = false;
+                let mut mutated_host = false;
+                if let Ok(mut guard) = hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.agent_req_by_req_id.remove(&request_id);
+                    h.pending_optimistic_prompt_by_req_id.remove(&request_id);
+                    if let Some(mid) = message_id {
+                        let (mt, mh) =
+                            h.rollback_optimistic_prompt_by_message_id(agent_id, mid);
+                        mutated_timeline = mt;
+                        mutated_host = mh;
                     }
-                };
+                    if mutated_timeline {
+                        record_agent_rpc_error(
+                            h,
+                            agent_id,
+                            reason,
+                            format!("[send_prompt_failed] {reason}"),
+                            false,
+                        );
+                    }
+                }
+                if mutated_host {
+                    let hid = host_id.clone();
+                    emit_ev(Box::new(move |rev| CoreNotification::HostChanged {
+                        revision: rev,
+                        host_id: hid,
+                    }));
+                }
+                if mutated_timeline {
+                    let hid = host_id.clone();
+                    let aid = agent_id.to_string();
+                    emit_ev(Box::new(move |rev| CoreNotification::TimelineChanged {
+                        revision: rev,
+                        host_id: hid,
+                        agent_id: aid,
+                    }));
+                }
+            };
             let _guard = writer.lock().await;
             let Some(handle) = hosts.read().ok().and_then(|hosts| {
                 let h = hosts.get(&host_id)?;
@@ -1716,48 +1713,43 @@ impl OrbitAppCore {
                 }
             };
             for row in rows {
+                let row_id = row.id;
+                let remove_row = || {
+                    let store = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || store.remove_pending_outbox(row_id))
+                };
                 if row.attempts >= MAX_OUTBOX_ATTEMPTS {
                     tracing::warn!(
                         %host_id,
-                        outbox_id = row.id,
+                        outbox_id = row_id,
                         attempts = row.attempts,
                         "evicting poison-pill outbox entry after max retries"
                     );
-                    if let Ok(evicted_msg) = WireMessage::from_json_str(&row.payload_json) {
+                    if let Ok(WireMessage::SendPrompt(req)) = WireMessage::from_json_str(&row.payload_json) {
                         rollback_evicted_send_prompt(
-                            &hosts,
-                            &host_id,
-                            &evicted_msg,
+                            req.request_id,
+                            &req.agent_id,
+                            req.message_id.as_deref(),
                             "Prompt could not be delivered after repeated retries",
                         );
                     }
-                    let rm_store = Arc::clone(&store);
-                    let row_id = row.id;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        rm_store.remove_pending_outbox(row_id)
-                    })
-                    .await;
+                    let _ = remove_row().await;
                     continue;
                 }
-                let msg: WireMessage = match WireMessage::from_json_str(&row.payload_json) {
+                let msg = match WireMessage::from_json_str(&row.payload_json) {
                     Ok(msg) => msg,
                     Err(error) => {
                         tracing::warn!(
                             %host_id,
-                            outbox_id = row.id,
+                            outbox_id = row_id,
                             %error,
                             "evicting unparseable stored outbox frame"
                         );
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await;
+                        let _ = remove_row().await;
                         continue;
                     }
                 };
-                let evicted_prompt_info = match &msg {
+                let prompt_ids = match &msg {
                     WireMessage::SendPrompt(req) => Some((
                         req.request_id,
                         req.agent_id.clone(),
@@ -1767,55 +1759,28 @@ impl OrbitAppCore {
                 };
                 match handle.send_wire_confirmed(msg).await {
                     Ok(()) => {
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await
-                        {
+                        if let Ok(Err(error)) = remove_row().await {
                             tracing::warn!(%host_id, outbox_id = row_id, %error, "outbox remove failed");
                         }
                     }
                     Err(crate::OutboxSendError::EncodeFailed) => {
                         tracing::warn!(
                             %host_id,
-                            outbox_id = row.id,
+                            outbox_id = row_id,
                             "evicting non-encodable outbox frame"
                         );
-                        if let Some((req_id, aid, mid)) = evicted_prompt_info {
-                            let synth = WireMessage::SendPrompt(Box::new(
-                                orbit_protocol::SendPromptRequest {
-                                    request_id: req_id,
-                                    agent_id: aid,
-                                    prompt: String::new(),
-                                    display_prompt: None,
-                                    badges: Vec::new(),
-                                    active_turn_behavior: orbit_protocol::ActiveTurnBehavior::default(),
-                                    message_id: mid,
-                                    caller_agent_id: None,
-                                    caller_host_id: None,
-                                    caller_title: None,
-                                    notify_on_finish: None,
-                                },
-                            ));
+                        if let Some((request_id, agent_id, message_id)) = prompt_ids {
                             rollback_evicted_send_prompt(
-                                &hosts,
-                                &host_id,
-                                &synth,
+                                request_id,
+                                &agent_id,
+                                message_id.as_deref(),
                                 "Prompt could not be encoded for transport",
                             );
                         }
-                        let rm_store = Arc::clone(&store);
-                        let row_id = row.id;
-                        let _ = tokio::task::spawn_blocking(move || {
-                            rm_store.remove_pending_outbox(row_id)
-                        })
-                        .await;
+                        let _ = remove_row().await;
                     }
                     Err(crate::OutboxSendError::TransportFailed) => {
                         let mark_store = Arc::clone(&store);
-                        let row_id = row.id;
                         let _ = tokio::task::spawn_blocking(move || {
                             mark_store.mark_outbox_attempt(row_id, "transport write failed")
                         })

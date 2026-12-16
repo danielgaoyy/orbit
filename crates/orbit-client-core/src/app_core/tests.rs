@@ -24722,6 +24722,52 @@ fn zyh_optimistic_prompt_committed_before_disconnect_is_preserved_on_reconnect_c
 }
 
 #[test]
+fn rejected_outbox_prompt_is_removed_before_the_next_delivery() {
+    let (core, host, mut rx) = setup_connected_git_test_core();
+    core.send_prompt(&host, "agent", "first");
+    core.send_prompt(&host, "agent", "second");
+    core.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (text, result) in [
+                ("first", Err(crate::OutboxSendError::EncodeFailed)),
+                ("second", Ok(())),
+            ] {
+                let Some(crate::OutboundPayload::ConfirmedWire(
+                    WireMessage::SendPrompt(req),
+                    receipt,
+                )) = rx.recv().await
+                else {
+                    panic!("expected a queued prompt")
+                };
+                assert_eq!(req.prompt, text);
+                if text == "second" {
+                    let hosts = core.hosts.read().expect("hosts");
+                    let state = &hosts[&host];
+                    let pending = &state.pending_optimistic_prompt_by_req_id;
+                    assert_eq!(pending.len(), 1);
+                    assert!(pending.contains_key(&req.request_id));
+                    let timeline = &state.timelines["agent"];
+                    assert_eq!(timeline.len(), 2);
+                    assert!(timeline.iter().any(|e| matches!(
+                        &e.payload, TimelinePayload::Notice { level, message }
+                            if level == "error" && message.contains("[send_prompt_failed]")
+                    )));
+                    assert!(timeline.iter().any(|e| matches!(
+                        &e.payload, TimelinePayload::UserPrompt { text, .. } if text == "second"
+                    )));
+                }
+                receipt.send(result).expect("receipt");
+            }
+            while core.store.has_pending_outbox(&host).expect("outbox") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("queued prompts settled");
+    });
+}
+
+#[test]
 fn zyh_outbox_eviction_rolls_back_optimistic_prompt_immediately() {
     let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
     let hid = "h_zyh_evict".to_string();
